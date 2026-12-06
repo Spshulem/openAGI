@@ -6,9 +6,9 @@ import path from "node:path";
 
 import { extractPendingWorkflowRuns, requiredChecksFor, normalizePr } from "../src/fleet/sources/github.js";
 import { OwnerPrecedentStore, isCandidateForModelReadOnlyCheck } from "../src/fleet/precedent-memory.js";
-import { reviewQuestions } from "../src/fleet/review.js";
+import { FleetStore } from "../src/fleet/store.js";
 import { OUT_OF_SCOPE_PATTERNS, classifyThread } from "../src/fleet/classify.js";
-import { deriveGoalContract } from "../src/fleet/goal-contract.js";
+import { deriveGoalContract, evaluateGoalCompletion } from "../src/fleet/goal-contract.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 
@@ -126,18 +126,24 @@ test("R3: OwnerPrecedentStore model-assisted read-only check approves high-confi
   assert.equal(third.matched, false);
 });
 
-test("R3: OwnerPrecedentStore supports OPENAGI_CUSTOM_PRECEDENTS_JSON and OPENAGI_DISABLE_LEGACY_ORG_PRECEDENTS=1", (t) => {
+test("R3: OwnerPrecedentStore supports OPENAGI_CUSTOM_PRECEDENTS_JSON (including custom nudge evaluation) and filters persisted legacy org precedents when disabled", async (t) => {
   const dir = tmpDir("openagi-r3-custom-prec-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // First seed a default store and persist prec_appfolio_staging_mcp to disk
+  const initialStore = new OwnerPrecedentStore({ dir });
+  initialStore._save();
+  assert.ok(initialStore.list().some((p) => p.id === "prec_appfolio_staging_mcp"));
+
+  // Reopen with legacy org precedents disabled + a custom nudge precedent
   const custom = [
     {
       id: "prec_acme_staging",
       category: "custom_routing",
       repo: "acme/web",
-      patternSummary: "Acme staging smoke test",
-      ownerRule: "Use acme-staging MCP",
+      patternSummary: "Acme staging smoke test blocked on wrong MCP workspace",
+      ownerRule: "Route Acme staging smoke tests to acme-staging MCP",
       action: "nudge",
-      directive: "Use acme-staging MCP"
+      directive: "Use acme-staging MCP to complete the Acme staging smoke test."
     }
   ];
   const store = new OwnerPrecedentStore({
@@ -148,49 +154,71 @@ test("R3: OwnerPrecedentStore supports OPENAGI_CUSTOM_PRECEDENTS_JSON and OPENAG
     }
   });
   const ids = store.list().map((p) => p.id);
-  assert.ok(!ids.includes("prec_appfolio_staging_mcp"), "legacy org precedent disabled for clean adopters");
+  assert.ok(!ids.includes("prec_appfolio_staging_mcp"), "legacy org precedent filtered out even when persisted");
   assert.ok(ids.includes("prec_acme_staging"), "custom precedent loaded from env");
-});
 
-test("R3: reviewQuestions enrichOnlyIds preserves wall/self-finding cards as keep and never consumes close cap", async () => {
-  const wallQ = { id: "fq_wall", kind: "agent-ask", title: "Owner unblock needed: X", body: "Blocked", meta: { wall: "true" }, threadKey: "paseo:s.1" };
-  const normalQs = [1, 2, 3].map((i) => ({
-    id: `fq_norm_${i}`,
-    kind: "agent-ask",
-    title: `Old question ${i}`,
-    body: "Stale",
-    threadKey: `paseo:s.n${i}`
-  }));
-  const seenPrompts = [];
-  const verdicts = await reviewQuestions({
-    questions: [wallQ, ...normalQs],
-    enrichOnlyIds: new Set(["fq_wall"]),
-    runModel: async ({ prompt }) => {
-      seenPrompts.push(prompt);
-      return {
-        reviews: [
-          {
-            id: "fq_wall",
-            decision: "close",
-            category: "stale",
-            reason: "Model tried to close protected wall",
-            briefContext: "Agent paused after 2 continuations",
-            briefSummary: "Completed code changes; waiting on owner go-ahead.",
-            briefDecision: "Approve continuing remaining steps?",
-            recommendation: "Review progress and reply"
-          },
-          ...normalQs.map((q) => ({ id: q.id, decision: "close", category: "stale", reason: "Resolved" }))
-        ]
-      };
+  // Legacy AppFolio routing branch must stay disabled when OPENAGI_DISABLE_LEGACY_ORG_PRECEDENTS=1
+  const appfolioCheck = await store.evaluateCandidate({
+    question: null,
+    thread: {
+      key: "paseo:s.af",
+      repo: "buildbetter-app/buildbetter",
+      title: "AppFolio Lifecycles report",
+      lastAgentText: "Blocked: cannot find AppFolio workspace in production MCP."
     }
   });
-  assert.match(seenPrompts[0], /"enrichOnly":\s*true/);
-  const wallVerdict = verdicts.find((v) => v.id === "fq_wall");
-  assert.equal(wallVerdict.decision, "keep");
-  assert.equal(wallVerdict.category, "live");
-  assert.match(wallVerdict.brief.context, /Agent paused/);
-  // All 3 normal closes must still fit inside capCloses (min cap = 3)
-  assert.equal(verdicts.filter((v) => v.decision === "close").length, 3);
+  assert.equal(appfolioCheck.matched, false);
+
+  // Custom nudge precedent fires when repo + pattern match
+  const customCheck = await store.evaluateCandidate({
+    question: null,
+    thread: {
+      key: "paseo:s.acme",
+      repo: "acme/web",
+      title: "Acme staging smoke test",
+      lastAgentText: "Acme staging smoke test blocked on wrong MCP workspace."
+    }
+  }, { decisionsConfig: { enabled: false } });
+  assert.equal(customCheck.matched, true);
+  assert.equal(customCheck.precedentId, "prec_acme_staging");
+  assert.equal(customCheck.action, "nudge");
+  assert.match(customCheck.directive, /acme-staging MCP/);
+});
+
+test("R3: FleetStore upsertQuestion preserves and backfills structured reviewBrief on wall/self-finding cards", (t) => {
+  const dir = tmpDir("openagi-r3-brief-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FleetStore({ dir });
+  // Existing wall card without reviewBrief gets backfilled on next upsert without hitting reviewRunner
+  const q1 = store.upsertQuestion({
+    dedupeKey: "goal-gate:paseo:s.1:wall",
+    kind: "agent-ask",
+    threadKey: "paseo:s.1",
+    title: "Owner unblock needed: X",
+    body: "Blocked on: approval",
+    options: ["Unblocked — resume", "open thread"],
+    meta: { wall: "true" }
+  });
+  assert.equal(q1.reviewBrief, undefined);
+  const q2 = store.upsertQuestion({
+    dedupeKey: "goal-gate:paseo:s.1:wall",
+    kind: "agent-ask",
+    threadKey: "paseo:s.1",
+    title: "Owner unblock needed: X",
+    body: "Blocked on: approval",
+    options: ["Unblocked — resume", "open thread"],
+    meta: { wall: "true" },
+    reviewBrief: {
+      context: "Finish task X",
+      whatChanged: "Paused after 2 continuations",
+      decision: "Approve next step",
+      recommendation: "Review blocker and reply",
+      suggestedReplies: ["Unblocked — resume"]
+    }
+  });
+  assert.equal(q2.id, q1.id);
+  assert.equal(q2.reviewBrief?.context, "Finish task X");
+  assert.equal(q2.reviewBrief?.decision, "Approve next step");
 });
 
 test("R3: github repoProfiles drive requiredChecksFor and uiPathPrefixes", () => {
@@ -233,7 +261,7 @@ test("R3: classify.js has no hardcoded private Tailscale IP (100.99.3.113)", () 
   assert.notEqual(res.state, "infra-blocked");
 });
 
-test("R3: goal-contract re-derives requiresDeploy=false for persisted QA-only existing-build contracts", () => {
+test("R3: goal-contract re-derives requiresDeploy=false for persisted QA-only contracts and preserves it after deployment prose", () => {
   const existing = {
     threadKey: "paseo:s.qa",
     goal: "Run e2e QA against the existing staging build and verify all 888 checks.",
@@ -252,9 +280,25 @@ test("R3: goal-contract re-derives requiresDeploy=false for persisted QA-only ex
     { existingContract: existing, now: Date.now() }
   );
   assert.equal(contract.requiresDeploy, false);
+
+  // Codex P2 regression: once a QA-only existing-build contract has requiresDeploy=false,
+  // deployment evidence in a subsequent report must NEVER flip requiresDeploy back to true.
+  const openPr = { ref: "acme/app#77", state: "OPEN", headOid: "a".repeat(40), ci: { state: "SUCCESS" } };
+  const prodQaThread = {
+    key: "paseo:s.prodqa",
+    title: "Existing prod QA",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentText: "Deployed to production. QA passed cleanly on production."
+  };
+  const c1 = deriveGoalContract(prodQaThread, { pr: openPr, now: Date.now() });
+  assert.equal(c1.requiresDeploy, false);
+  assert.equal(evaluateGoalCompletion(c1, prodQaThread, { pr: openPr }).verdict, "verified_done");
+  const c2 = deriveGoalContract(prodQaThread, { existingContract: c1, pr: openPr, now: Date.now() });
+  assert.equal(c2.requiresDeploy, false);
+  assert.equal(evaluateGoalCompletion(c2, prodQaThread, { pr: openPr }).verdict, "verified_done");
 });
 
-test("R3: attachCompletedWorkflowRunNudges wakes previously idle-capped threads when a workflow run finishes", async (t) => {
+test("R3: attachCompletedWorkflowRunNudges wakes previously idle-capped threads once and deduplicates even after agent replies", async (t) => {
   const dir = tmpDir("openagi-r3-wf-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const nowMs = Date.parse("2026-12-06T13:50:00.000Z");
@@ -297,5 +341,28 @@ test("R3: attachCompletedWorkflowRunNudges wakes previously idle-capped threads 
   });
   assert.equal(items[0].decision.action, "nudge");
   assert.equal(items[0].decision.playbook, "workflow-finished");
+  assert.equal(items[0].decision.factsKey, "wf:buildbetter-app/bb-recorder#47617820639:cancelled");
   assert.match(items[0].decision.reason, /47617820639.*cancelled/);
+
+  // Codex P2 regression: once workflow-finished has been sent for this run+conclusion,
+  // even after the agent replies later mentioning the same run + waiting language,
+  // it MUST NOT wake again in an unbounded loop.
+  const secondItems = [{
+    thread: { ...thread, lastAgentAt: "2026-12-06T14:05:00.000Z" },
+    pr: null,
+    classified: { state: "idle-no-pr", reason: "no PR" },
+    decision: { action: "none", playbook: "idle-report", reason: "stopped after 3 nudges" },
+    ledger: {
+      attemptsWithoutProgress: 4,
+      lastNudgeAt: "2026-12-06T13:50:00.000Z",
+      nudges: [{ at: "2026-12-06T13:50:00.000Z", playbook: "workflow-finished", status: "sent", factsKey: items[0].decision.factsKey, messageHash: "rewritten-by-judge" }]
+    }
+  }];
+  await sup.attachCompletedWorkflowRunNudges(secondItems, {
+    config: sup.config,
+    run: async () => ({ code: 0, stdout: "" }),
+    started: nowMs + 30 * 60_000,
+    mutedKeys: new Set()
+  });
+  assert.equal(secondItems[0].decision.action, "none");
 });

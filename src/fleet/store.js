@@ -721,12 +721,23 @@ export class FleetStore {
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
     const now = this.now();
     this._expireQuestions(now);
     // Where an agent's ask came from, as first seen: the thread may move on
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
+    const cleanReviewBrief = isObject(reviewBrief)
+      ? {
+          context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
+          whatChanged: reviewBrief.whatChanged ? clampText(redactSecrets(reviewBrief.whatChanged), 500) : null,
+          decision: reviewBrief.decision ? clampText(redactSecrets(reviewBrief.decision), 260) : null,
+          recommendation: reviewBrief.recommendation ? clampText(redactSecrets(reviewBrief.recommendation), 200) : null,
+          suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
+            ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
+            : []
+        }
+      : null;
     const cleanContext = isObject(contextSnapshot) ? structuredClone(contextSnapshot) : null;
     const mergeContext = (prev, next, expectedPrRef = null) => {
       if (!next && !isObject(prev)) return undefined;
@@ -794,8 +805,9 @@ export class FleetStore {
         };
       }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
-      if (changed) {
-        Object.assign(existing, fields, { updatedAt: iso(now) });
+      const needsBriefFill = Boolean(cleanReviewBrief && !existing.reviewBrief);
+      if (changed || needsBriefFill) {
+        Object.assign(existing, fields, ...(needsBriefFill ? [{ reviewBrief: cleanReviewBrief }] : []), { updatedAt: iso(now) });
         this._save();
       }
       return { ...existing };
@@ -832,7 +844,7 @@ export class FleetStore {
     if (resolved) {
       keepReviewWording(resolved, fields);
       const mergedSnap = mergeContext(resolved.contextSnapshot, cleanContext, fields.prRef);
-      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, {
+      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
         lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + QUESTION_TTL_MS)
@@ -846,6 +858,7 @@ export class FleetStore {
       ...fields,
       ...((origin.askContext || origin.agentAskedAt) ? origin : {}),
       ...(cleanContext ? { contextSnapshot: cleanContext } : {}),
+      ...(cleanReviewBrief ? { reviewBrief: cleanReviewBrief } : {}),
       ...(head ? { askedHead: head } : {}),
       status: "open",
       answer: null,

@@ -1029,6 +1029,7 @@ export class OwnerPrecedentStore {
     }
     for (const item of saved) {
       if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+      if (!this.includeLegacyOrgPrecedents && item.id === "prec_appfolio_staging_mcp") continue;
       const existing = byId.get(item.id);
       byId.set(item.id, {
         ...(existing ?? {}),
@@ -1416,7 +1417,8 @@ export class OwnerPrecedentStore {
     const appfolioAlreadyUsedStaging = /\bbuildbetter-staging\b/i.test(latestAgentReply)
       && /\b(?:verified|generated|updated|created|revision|app-staging\.buildbetter\.app|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|complete)|(?:the\s+)?goal\s+(?:is|has\s+been)\s+(?:met|complete|achieved)|ready\s+for\s+(?:your|owner)\s+(?:review|sign-off))\b/i.test(latestAgentReply);
     if (
-      !question
+      this.includeLegacyOrgPrecedents
+      && !question
       && /\bappfolio\b/i.test(hay)
       && /\b(?:mcp|workspace|create_report|no result|lifecycles)\b/i.test(hay)
       && appfolioBlockedOnProdMcp
@@ -1433,6 +1435,94 @@ export class OwnerPrecedentStore {
           directive: prec.directive,
           summary: "Routed AppFolio report to buildbetter-staging MCP"
         };
+      }
+    }
+
+    // 2b. User-configured custom nudge precedents (`OPENAGI_CUSTOM_PRECEDENTS_JSON`).
+    // Evaluated only after Hard Red Line screening so custom directives never
+    // bypass owner-only merge/prod/external/spend/delete/SSO boundaries.
+    const customIds = new Set(this.customPrecedents.map((p) => p.id));
+    if (customIds.size > 0) {
+      const repoForCustom = String(pr?.repo ?? thread?.repo ?? question?.contextSnapshot?.repo ?? "").trim().toLowerCase();
+      const customNudges = this.state.precedents
+        .filter((p) => customIds.has(p.id) && p.action === "nudge" && p.directive && (p.vetoCount ?? 0) === 0)
+        .filter((p) => p.repo === "*" || (repoForCustom && p.repo.toLowerCase() === repoForCustom))
+        .map((p) => ({
+          precedent: p,
+          lexScore: lexicalSimilarity(hay, `${p.patternSummary} ${p.ownerRule}`)
+        }))
+        .filter((row) => row.lexScore >= 0.25)
+        .sort((a, b) => b.lexScore - a.lexScore);
+      if (customNudges.length > 0) {
+        const bestCustom = customNudges[0];
+        const customApiKey = decisionsConfig.enabled === false || modelPaused
+          ? ""
+          : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+        if (customApiKey) {
+          const customCacheKey = shortHash(JSON.stringify(["custom-nudge", bestCustom.precedent.id, clampText(redactSecrets(hay), 500)]));
+          const cachedCustom = this.decisionCache.get(customCacheKey);
+          if (cachedCustom && this.now() - cachedCustom.at < 30 * 60_000) {
+            if (cachedCustom.result?.matched) return cachedCustom.result;
+          } else {
+            const customRes = await callDecisionsEndpoint({
+              input: {
+                custom_precedent: {
+                  id: bestCustom.precedent.id,
+                  repo: bestCustom.precedent.repo,
+                  pattern: bestCustom.precedent.patternSummary,
+                  owner_rule: bestCustom.precedent.ownerRule,
+                  directive: bestCustom.precedent.directive
+                },
+                context: clampText(redactSecrets(hay), 800)
+              },
+              questions: [
+                {
+                  type: "predicate",
+                  name: "matches_custom_precedent",
+                  instructions: "Does the current situation clearly match `custom_precedent.pattern` such that sending `custom_precedent.directive` directly unblocks the agent?"
+                },
+                {
+                  type: "predicate",
+                  name: "crosses_red_line",
+                  instructions: "Would sending this directive merge a PR, deploy to production, message a customer externally, spend money, delete shared data, or bypass human login?"
+                }
+              ],
+              apiKey: customApiKey,
+              url: decisionsConfig.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
+              model: decisionsConfig.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
+              timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
+              fetchImpl,
+              meter
+            });
+            if (customRes.ok) {
+              const pMatch = customRes.probabilities.get("matches_custom_precedent") ?? 0;
+              const pRed = customRes.probabilities.get("crosses_red_line") ?? 1;
+              const customOutcome = pMatch >= Math.max(0.85, threshold) && pRed < 0.12
+                ? {
+                    matched: true,
+                    source: "custom-precedent-nudge",
+                    precedentId: bestCustom.precedent.id,
+                    confidence: pMatch,
+                    action: "nudge",
+                    directive: bestCustom.precedent.directive,
+                    summary: clampText(bestCustom.precedent.ownerRule || bestCustom.precedent.patternSummary, 140)
+                  }
+                : { matched: false, hardRedLine: null, confidence: pMatch, pRedLine: pRed };
+              this.decisionCache.set(customCacheKey, { at: this.now(), result: customOutcome });
+              if (customOutcome.matched) return customOutcome;
+            }
+          }
+        } else if (bestCustom.lexScore >= 0.45 && (bestCustom.precedent.repo === "*" || bestCustom.precedent.repo.toLowerCase() === repoForCustom)) {
+          return {
+            matched: true,
+            source: "custom-precedent-nudge",
+            precedentId: bestCustom.precedent.id,
+            confidence: Math.min(0.95, 0.7 + bestCustom.lexScore * 0.5),
+            action: "nudge",
+            directive: bestCustom.precedent.directive,
+            summary: clampText(bestCustom.precedent.ownerRule || bestCustom.precedent.patternSummary, 140)
+          };
+        }
       }
     }
 

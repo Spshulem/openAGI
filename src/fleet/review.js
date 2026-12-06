@@ -106,7 +106,7 @@ export const REVIEW_SYSTEM_PROMPT = [
   "- the owner already answered or decided it, in this thread or another (stale, or done-elsewhere when another thread shows it)",
   "- it is a status line, a report table, an automation or watchdog run quoting another chat, a sweep prompt, or an unreadable blob, not a real ask (junk)",
   "- it asks the same thing as another open question about the same thread (duplicate: set duplicateOf to the id you keep). Two threads asking the same thing are two questions: each agent needs its own answer.",
-  "When unsure, keep. pinned: true means the owner reopened it after a review closed it: always keep it. enrichOnly: true means this is a supervisor wall or finding that always stays open: return decision \"keep\" and still fill in briefContext, briefSummary, briefDecision, and recommendation so the owner has full plain-English context.",
+  "When unsure, keep. pinned: true means the owner reopened it after a review closed it: always keep it.",
   "",
   "Weighing the evidence:",
   "- An owner message answers a question only if it came after the ask (lastUser.at later than the question's askedAt) and speaks to that exact thing. A yes to an earlier ask is not an answer.",
@@ -540,9 +540,8 @@ function capCloses(entries, settled) {
 // ownerNotes: the owner's own notes about this workspace (their private
 // SKILL.md), trusted, unlike anything copied from a transcript.
 // Throws when the model fails, so the caller can fail open.
-export async function reviewQuestions({ questions, others = [], contextFor = null, runModel, now = Date.now(), ownerNotes = "", enrichOnlyIds = null } = {}) {
+export async function reviewQuestions({ questions, others = [], contextFor = null, runModel, now = Date.now(), ownerNotes = "" } = {}) {
   if (typeof runModel !== "function") throw new TypeError("reviewQuestions needs runModel");
-  const enrichSet = enrichOnlyIds instanceof Set ? enrichOnlyIds : new Set();
   const list = (Array.isArray(questions) ? questions : []).filter((question) => question?.id);
   const entries = [];
   const overflow = [];
@@ -552,7 +551,6 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
     let context = null;
     try { context = contextFor ? contextFor(question) : null; } catch { context = null; }
     const entry = questionEntry(question, context);
-    if (enrichSet.has(question.id)) entry.enrichOnly = true;
     const length = dataJson(entry).length;
     if (size + length > PROMPT_MAX_CHARS) { overflow.push(question); continue; }
     entries.push(entry);
@@ -587,10 +585,7 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   const verdicts = new Map();
   for (const raw of reviews) {
     if (!isObject(raw) || !byId.has(raw.id) || verdicts.has(raw.id)) continue;
-    const adjusted = enrichSet.has(raw.id) && raw.decision === "close"
-      ? { ...raw, decision: "keep", category: "live", duplicateOf: undefined }
-      : raw;
-    verdicts.set(raw.id, cleanVerdict(adjusted, byId.get(raw.id), ids));
+    verdicts.set(raw.id, cleanVerdict(raw, byId.get(raw.id), ids));
   }
   // A question the model skipped is kept and counts as reviewed, so it is
   // not sent again every tick.
