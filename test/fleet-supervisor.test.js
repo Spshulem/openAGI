@@ -5469,6 +5469,43 @@ test("Paseo provider-auth question resolves on its own once the error clears", a
   assert.equal(delivered.length, 0);
 });
 
+test("Paseo provider-auth error with requiresAttention never emits a duplicate generic session-error card even after dismissal", async (t) => {
+  const astraErr = "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-astra)";
+  const agentState = {
+    id: "loopit",
+    provider: "codex",
+    cwd: "/workspace/docs",
+    status: "error",
+    model: "gpt-6.2-astra",
+    lastError: astraErr,
+    requiresAttention: true,
+    attentionReason: "error",
+    updatedAt: ago(2 * MIN),
+    lastUserMessageAt: ago(30 * MIN),
+    pendingPermissions: [],
+    options: { service_tier: "ultrafast" }
+  };
+  const threads = [paseoThread(agentState, "host", [{ timestamp: ago(2 * MIN), item: { type: "error", message: astraErr } }])];
+  const { supervisor } = fixture(t, {
+    mode: "auto", review: { enabled: false }, now: () => NOW,
+    env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
+    deps: { listPaseoThreads: async () => threads }
+  });
+  t.after(() => supervisor.stop());
+
+  await supervisor.tick({ reason: "test" });
+  const open1 = supervisor.getState().questions;
+  assert.equal(open1.length, 1);
+  assert.equal(open1[0].kind, "infra");
+  assert.equal(open1.filter((q) => q.kind === "session-error").length, 0);
+
+  // Dismissing the infra card must not fall through to creating a generic session-error card on the next tick.
+  supervisor.store.dismissQuestion(open1[0].id);
+  await supervisor.tick({ reason: "test" });
+  const open2 = supervisor.getState().questions;
+  assert.equal(open2.filter((q) => q.kind === "session-error").length, 0, "must not layer generic session-error card over infra-blocked thread");
+});
+
 test("Paseo genuine 503 overload still backs off, then resumes", async (t) => {
   let clock = NOW;
   const thread = paseoFailure("unexpected status 503 Service Unavailable");

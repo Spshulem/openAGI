@@ -667,10 +667,10 @@ const CONTEXT_REQUEST_RETRY_MS = 30 * 60_000;
 const CONTEXT_REQUEST_MAX_ATTEMPTS = 3;
 const CONTEXT_REQUEST_THREAD_COOLDOWN_MS = 6 * 60 * 60_000;
 
-// Infra blocks the policy resolves without the owner: limits wait for their
-// reset, overload and network back off, codex-lb and BuildBot3 wait for
-// recovery.
-const SUPERVISOR_RECOVERED_INFRA = new Set(["usage-limit", "session-limit", "overloaded", "network", "lb", "bb3"]);
+// Infra blocks owned by dedicated policy/failover handling (limits, overload,
+// network, lb, bb3, provider-auth, model-limit): never layer a duplicate
+// generic "session hit an error" card or precedent nudge on top.
+const SUPERVISOR_RECOVERED_INFRA = new Set(["usage-limit", "session-limit", "overloaded", "network", "lb", "bb3", "provider-auth", "model-limit"]);
 
 // Identifies one failure of a session (its error, not the scan time), so a
 // failover is attempted once per failure.
@@ -10049,7 +10049,18 @@ export class FleetSupervisor {
     // spends neither the thread's nudge budget nor its cooldown.
     const status = action.kind === "escalate-manager" && delivery.status === "sent" ? "escalated" : delivery.status;
     const thread = this.lastThreads.get(action.threadKey);
-    const threadActivityAt = thread ? (thread.lastAgentAt && Date.parse(thread.lastAgentAt) > Date.parse(thread.lastActivityAt ?? "") ? thread.lastAgentAt : thread.lastActivityAt) : null;
+    const existingUndelivered = this.store.ledgerFor(action.threadKey)?.undelivered;
+    const isUnconfirmedHold = /both unconfirmed; held, no automatic resend/i.test(String(delivery.detail ?? existingUndelivered?.reason ?? ""));
+    const latestTurnMs = thread ? Math.max(
+      Date.parse(thread.lastAgentAt ?? "") || 0,
+      Date.parse(thread.lastAgentFullAt ?? "") || 0,
+      Date.parse(thread.lastUserAt ?? "") || 0
+    ) : 0;
+    const threadActivityAt = thread
+      ? (isUnconfirmedHold && thread.kind === "paseo" && latestTurnMs > 0
+        ? new Date(latestTurnMs).toISOString()
+        : (thread.lastAgentAt && Date.parse(thread.lastAgentAt) > Date.parse(thread.lastActivityAt ?? "") ? thread.lastAgentAt : thread.lastActivityAt))
+      : null;
     // The route that actually ran: a presence-blocked app send may have gone
     // by a background route instead.
     // The policy's hash and facts, so the next decision can tell a repeat.
@@ -10705,14 +10716,20 @@ export class FleetSupervisor {
       const lastAgentMs = Date.parse(thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
       const latestActivityMs = Math.max(lastAgentMs, Date.parse(thread.lastActivityAt ?? "") || 0);
       if (latestActivityMs > 0 && started - latestActivityMs < config.limits.idleBeforeNudgeMs) continue;
-      // Preserve acknowledged unconfirmed-delivery holds until new thread activity arrives.
+      // Preserve unconfirmed-delivery holds (acked or unacked) until a real
+      // agent/owner turn arrives; Paseo metadata updatedAt churn must not clear it.
       const undelivered = ledger?.undelivered;
       const undeliveredLastMs = Date.parse(undelivered?.lastAt ?? "") || 0;
-      if (
-        undelivered?.ackedAt
-        && /both unconfirmed; held, no automatic resend/i.test(String(undelivered.reason ?? ""))
-        && !(latestActivityMs > undeliveredLastMs)
-      ) {
+      const isUnconfirmedHold = /both unconfirmed; held, no automatic resend/i.test(String(undelivered?.reason ?? ""));
+      const realTurnMs = Math.max(
+        Date.parse(thread.lastAgentAt ?? "") || 0,
+        Date.parse(thread.lastAgentFullAt ?? "") || 0,
+        Date.parse(thread.lastUserAt ?? "") || 0
+      );
+      const holdActivityMs = isUnconfirmedHold && thread.kind === "paseo" && realTurnMs > 0
+        ? realTurnMs
+        : latestActivityMs;
+      if (isUnconfirmedHold && !(holdActivityMs > undeliveredLastMs)) {
         continue;
       }
       // Never continue an older agent report after a newer non-supervisor owner turn.
@@ -11778,9 +11795,9 @@ export class FleetSupervisor {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (askedThreadKeys.has(thread.key) || store.mutedUntil(thread.key)) continue;
       if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
-      // A provider limit, overload or outage is the Supervisor's to wait out
-      // and resume (reset scheduling, backoff, provider failover): no
-      // "session hit an error" card and no precedent resend into it.
+      // Infra blocks owned by dedicated policy/failover handling (limits,
+      // overload, network, lb, bb3, provider-auth, model-limit): never layer a
+      // redundant generic "session hit an error" card or precedent nudge on top.
       if (classified.state === "infra-blocked" && SUPERVISOR_RECOVERED_INFRA.has(classified.infraKind)) continue;
 
       const activeGoal = this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? null);

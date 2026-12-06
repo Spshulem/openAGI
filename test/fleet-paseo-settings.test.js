@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { applyPaseoSessionSettings, readPaseoSessionSettings, summarizePaseoSettings } from "../src/fleet/paseo-settings.js";
+import { isHardRedLineAction } from "../src/fleet/preferences.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { registerFleetTools } from "../src/fleet/tools.js";
+import { extractActionTargetBinding, intentCovers, matchesActionTargetBinding } from "../src/owner-authority.js";
+import { ToolRegistry } from "../src/tool-registry.js";
 
 const CONFIG = { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws" } };
 
@@ -328,4 +332,111 @@ test("Paseo speed tier (service_tier) reads and updates via setOptions with read
   assert.equal(result.ok, true, result.detail);
   assert.deepEqual(calls, [{ service_tier: "priority" }]);
   assert.equal(result.settings.current.serviceTier, "priority");
+});
+
+test("Supervisor tools fleet_session_settings and fleet_update_session_settings inspect and switch serviceTier/model in-place with safety guards", async () => {
+  const state = {
+    id: "agent-1", provider: "codex", cwd: "/workspace/project", model: "gpt-6.2-sol",
+    thinkingOptionId: "xhigh", effectiveThinkingOptionId: "xhigh", status: "error",
+    pendingPermissions: [], updatedAt: "2026-12-06T22:13:00Z",
+    options: { service_tier: "ultrafast" },
+    controls: [
+      {
+        type: "select", key: "service_tier", label: "Speed", defaultValue: "default",
+        choices: [
+          { value: "default", label: "Normal" },
+          { value: "priority", label: "Fast" },
+          { value: "ultrafast", label: "Ultrafast" }
+        ]
+      },
+      {
+        type: "select", key: "permission_mode", label: "Permissions", defaultValue: "ask",
+        choices: [
+          { value: "ask", label: "Ask" },
+          { value: "full-access", label: "Full access" }
+        ]
+      }
+    ]
+  };
+  const mutations = [];
+  const ref = {
+    current: () => state,
+    refresh: async () => ({ agent: state }),
+    setModel: async (model) => { mutations.push(["model", model]); state.model = model; state.updatedAt = "2026-12-06T22:14:00Z"; },
+    setOptions: async (patch) => { mutations.push(["options", patch]); Object.assign(state.options, patch); state.updatedAt = "2026-12-06T22:15:00Z"; }
+  };
+  const factory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [] }) },
+    providers: {
+      snapshot: async () => ({
+        entries: [{
+          provider: "codex",
+          models: [
+            { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] },
+            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] }
+          ]
+        }]
+      })
+    },
+    agents: { ref: () => ref }, connect: async () => {}, close: async () => {}
+  });
+  const key = "paseo:host-1.agent-1";
+  const supervisor = {
+    getState: () => ({ snapshot: { threads: [{ key, title: "Customer support & call investigations" }] } }),
+    paseoSessionSettings: (k) => readPaseoSessionSettings(CONFIG, { serverId: k.split(":")[1].split(".")[0], agentId: k.split(".")[1], factory }),
+    updatePaseoSessionSettings: (k, body) => applyPaseoSessionSettings(CONFIG, { serverId: k.split(":")[1].split(".")[0], agentId: k.split(".")[1], body, factory })
+  };
+  const registry = new ToolRegistry();
+  registerFleetTools(registry, supervisor);
+
+  const readTool = registry.get("fleet_session_settings");
+  const updateTool = registry.get("fleet_update_session_settings");
+  assert.ok(readTool, "fleet_session_settings must be registered");
+  assert.ok(updateTool, "fleet_update_session_settings must be registered");
+
+  const inspected = await readTool.handler({ key });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.settings.current.serviceTier, "ultrafast");
+  assert.equal(inspected.settings.current.model, "gpt-6.2-sol");
+
+  // Label normalization ("Fast" -> "priority") + model switch + targetFingerprint pinning.
+  const prepared = await updateTool.prepareApprovalArgs({ key, serviceTier: "Fast", model: "gpt-6.2-astra" });
+  assert.equal(prepared.serviceTier, "priority");
+  assert.equal(prepared.model, "gpt-6.2-astra");
+  assert.equal(prepared.targetFingerprint, inspected.settings.targetFingerprint);
+  assert.equal(updateTool.ownerConfirm(prepared), false, "non-permission updates should not force manual code confirmation");
+  assert.equal(isHardRedLineAction("fleet_update_session_settings", prepared), false);
+
+  const updated = await updateTool.handler(prepared, { __confirmed: true });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.settings.current.serviceTier, "priority");
+  assert.equal(updated.settings.current.model, "gpt-6.2-astra");
+  assert.equal(mutations.length, 2);
+
+  // Permission updates remain guarded by explicit ownerConfirm, hard red-line check, and target-binding op.
+  const permPrepared = await updateTool.prepareApprovalArgs({ key, permissions: "full-access" });
+  assert.ok(updateTool.ownerConfirm(permPrepared), "permissions change must require explicit confirmation");
+  assert.equal(isHardRedLineAction("fleet_update_session_settings", permPrepared), true);
+  const nonPermBinding = extractActionTargetBinding("fleet_update_session_settings", prepared);
+  assert.equal(matchesActionTargetBinding(nonPermBinding, "fleet_update_session_settings", permPrepared), false, "non-permission approval cannot be widened to change permissions");
+
+  // Unsupported choice rejected early with supported choices listed.
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, serviceTier: "turbo-max" }),
+    /not supported.*priority \(Fast\)/i
+  );
+
+  // Busy session rejected early before touching Paseo.
+  state.status = "running";
+  state.activeTurn = { turnId: "t1", startedAt: "2026-12-06T22:16:00Z" };
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, serviceTier: "default" }),
+    /active turn running/i
+  );
+
+  // Owner intent coverage matches natural speed-tier and model remediation phrases without widening unrelated preference tools.
+  assert.equal(intentCovers("switch that tab from ultrafast to fast", "fleet_update_session_settings"), true);
+  assert.equal(intentCovers("move it back to astra instead of sol", "fleet_update_session_settings"), true);
+  assert.equal(intentCovers("unblock that tab", "fleet_update_session_settings"), true);
+  assert.equal(intentCovers("unblock that tab", "fleet_preferences"), false);
 });

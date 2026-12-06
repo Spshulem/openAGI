@@ -233,18 +233,27 @@ export const INTENT_FAMILIES = Object.freeze({
       String.raw`(?:track|set|add|create|update|manage|verify|continue|take\s+off|remove|drop|mark|close|snooze|pause|unpause|mute|unmute|stop)\b[^.!?\n]{0,90}?\b(?:goals?|outcomes?|active\s+work|definition\s+of\s+done|cadence|project\s+list|status\s+updates?|check[- ]?ins?|notifications?|preferences?|format)\b`,
       String.raw`(?:switch|move|fail\s*over|rotate|change|set|update)\b[^.!?\n]{0,90}?\b(?:provider|claude|antigravity|codex|openai|gpt|opus|sonnet|model)\b`
     ].join("|"),
-    tools: ["upsert_goal", "verify_goal_progress", "fleet_track_work", "fleet_act_active_work", "fleet_switch_provider", "fleet_preferences", "set_provider"]
+    tools: ["upsert_goal", "verify_goal_progress", "fleet_track_work", "fleet_act_active_work", "fleet_update_session_settings", "fleet_switch_provider", "fleet_preferences", "set_provider"]
   },
-  // This chat's own thinking depth or model: "set your reasoning effort to extra high",
-  // "think harder", "reset your effort", "switch your model to gpt-6.2-sol".
+  // Per-session Paseo settings adjustments & unblocking: "switch that tab from ultrafast to fast",
+  // "move it back to astra instead of sol", "unblock that tab".
+  session_settings: {
+    pattern: [
+      String.raw`(?:switch|move|change|set|update|downgrade|unblock|fix)\b[^.!?\n]{0,90}?\b(?:service[- ]?tier|speed(?:\s+tier)?|ultrafast|fast|normal|priority|astra|sol|model|reasoning(?:\s+effort)?|thinking(?:\s+effort)?)\b`,
+      String.raw`(?:unblock|fix)\b[^.!?\n]{0,60}?\b(?:the\s+|that\s+|this\s+)?(?:tab|session|chat)\b`
+    ].join("|"),
+    tools: ["fleet_update_session_settings"]
+  },
+  // This chat's own thinking depth or model, or a Paseo session's effort/model/speed:
+  // "set your reasoning effort to extra high", "switch model to gpt-6.2-astra", "switch to Fast".
   effort: {
     pattern: [
       String.raw`(?:set|change|switch|raise|increase|bump|turn\s+up|lower|decrease|reduce|turn\s+down|drop|put|reset|clear|use)\b[^.!?\n]{0,60}?\b(?:reasoning|thinking)(?:\s+(?:effort|level|depth|mode))?\b`,
       String.raw`(?:set|change|switch|raise|increase|bump|lower|decrease|reduce|reset|clear)\b[^.!?\n]{0,40}?\beffort\b`,
-      String.raw`(?:set|change|switch|update)\b[^.!?\n]{0,60}?\b(?:your|my|the)?\s*(?:model|provider)\b`,
+      String.raw`(?:set|change|switch|update)\b[^.!?\n]{0,60}?\b(?:your|my|the|that|this)?\s*(?:model|provider|speed(?:\s+tier)?|service[- ]?tier)\b`,
       String.raw`think\s+(?:harder|more|deeper|less|lighter)\b`
     ].join("|"),
-    tools: ["chat_reasoning_effort", "set_provider"]
+    tools: ["chat_reasoning_effort", "set_provider", "fleet_update_session_settings"]
   }
 });
 
@@ -637,6 +646,7 @@ const TARGET_BOUND_TOOLS = new Set([
   "fleet_organize_project",
   "fleet_request_closeout",
   "fleet_archive_session",
+  "fleet_update_session_settings",
   "fleet_deliver_secret"
 ]);
 
@@ -723,6 +733,8 @@ export function extractActionTargetBinding(toolName, args) {
   const rawOp = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
   const op = tool === "fleet_archive_session"
     ? `${rawOp || "archive"}:${args?.force === true ? "force" : "safe"}:${args?.requireCloseout === false ? "skip_closeout" : "closeout"}`
+    : tool === "fleet_update_session_settings"
+    ? `permissions:${args?.permissions ? "change" : "unchanged"}`
     : tool === "fleet_deliver_secret"
     ? `${args?.allowPlaintextFallback === true ? "plaintext" : "out_of_band"}:${(Array.isArray(args?.envNames) ? args.envNames : (args?.envName ? [args.envName] : [])).map((v) => String(v ?? "").trim()).filter(Boolean).sort().join(",")}`
     : rawOp;

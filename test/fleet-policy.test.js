@@ -2391,3 +2391,62 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   assert.equal(intransClassified.state, "waiting-ci", "intransitive 'will report back' must stay waiting-ci");
   assert.equal(intransClassified.wait?.source, "peer");
 });
+
+test("unconfirmed-delivery hold asks owner on first block and ignores Paseo metadata updatedAt bumps", () => {
+  const holdReason = "Previous delivery and its one status check are both unconfirmed; held, no automatic resend";
+  const thread = makeThread({
+    key: "paseo:srv_1.loop507",
+    kind: "paseo",
+    agentStatus: "aborted",
+    prRefs: [],
+    lastAgentAt: ago(120 * MIN),
+    lastUserAt: ago(180 * MIN),
+    // Paseo metadata updatedAt bumped AFTER the hold was recorded, with no new turn:
+    lastActivityAt: ago(2 * MIN)
+  });
+  const unackedLedger = {
+    nudges: [],
+    attemptsWithoutProgress: 0,
+    lastNudgeAt: null,
+    undelivered: { count: 1, since: ago(10 * MIN), lastAt: ago(10 * MIN), reason: holdReason, ackedAt: null, uncertain: true }
+  };
+  const askDecision = run(thread, { pr: null, ledger: unackedLedger }).decision;
+  assert.equal(askDecision.action, "ask-user", "hard unconfirmed-delivery hold must ask owner immediately instead of retrying");
+  assert.equal(askDecision.question.kind, "deliver");
+
+  // Once acknowledged, metadata-only updatedAt churn still holds in wait (no retry loop).
+  const ackedLedger = {
+    ...unackedLedger,
+    undelivered: { ...unackedLedger.undelivered, ackedAt: ago(5 * MIN) }
+  };
+  const heldDecision = run(thread, { pr: null, ledger: ackedLedger }).decision;
+  assert.equal(heldDecision.action, "wait");
+  assert.match(heldDecision.reason, /waiting for new thread activity/i);
+
+  // A genuine new owner or agent turn after streak.lastAt clears the hold.
+  const resumedThread = { ...thread, lastUserAt: ago(1 * MIN) };
+  const clearedDecision = run(resumedThread, { pr: null, ledger: ackedLedger }).decision;
+  assert.notEqual(clearedDecision.action, "ask-user");
+  assert.doesNotMatch(clearedDecision.reason, /waiting for new thread activity/i);
+});
+
+test("backoffIntent escalates immediately once retry budget is exhausted instead of waiting another dead delay", () => {
+  const thread = makeThread({
+    key: "paseo:srv_1.overloaded",
+    kind: "paseo",
+    agentStatus: "error",
+    prRefs: [],
+    lastAgentAt: ago(1 * MIN),
+    lastActivityAt: ago(1 * MIN),
+    error: { kind: "overloaded", text: "503 Service Unavailable", resetAt: null }
+  });
+  const exhaustedLedger = {
+    nudges: [],
+    attemptsWithoutProgress: 3,
+    lastNudgeAt: ago(20 * MIN),
+    lastProgressMark: { head: HEAD, unresolved: null }
+  };
+  const decision = run(thread, { pr: null, ledger: exhaustedLedger }).decision;
+  assert.equal(decision.action, "ask-user", "exhausted overload retries should escalate immediately without another dead backoff wait");
+  assert.equal(decision.question.kind, "stuck");
+});

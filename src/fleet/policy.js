@@ -408,6 +408,13 @@ function providerAuthIntent(ctx) {
 function backoffIntent(ctx, errorAt, kind) {
   const steps = ctx.limits.overloadBackoffMs;
   const attempts = attemptsWithoutProgress(ctx.ledger, ctx.progressMark);
+  const maxAttempts = ctx.playbooks.get("resume")?.maxAttempts ?? ctx.limits.maxNudgesWithoutProgress;
+  // Once the retry budget is already exhausted, stop backing off and hand
+  // immediately to resolveNudge -> stuckDecision (owner escalation / failover)
+  // rather than sitting through another dead delay window.
+  if (attempts >= maxAttempts) {
+    return nudge("resume", `${kind}; retry budget exhausted (${attempts})`, { immediate: true });
+  }
   const delay = steps[Math.min(attempts, steps.length - 1)];
   const backoffAt = addMs(errorAt, delay);
   // The provider's own "retry after" (errors.js retryHintAt, capped at an
@@ -832,23 +839,21 @@ function resolveNudge(ctx, intent, base) {
     if (heldOut(prior)) return stuckDecision(ctx, playbook, vars, attempts, decision, why);
     return { ...decision, action: "wait", reason: why };
   }
+  const undelivered = undeliveredStreak(ledger, thread, ctx.classified);
+  const isUnconfirmedHold = Boolean(undelivered && UNCONFIRMED_DELIVERY_HOLD_RE.test(String(undelivered.reason ?? "")));
+  if (isUnconfirmedHold) {
+    if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
+    return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
+  }
   if (!intent.immediate) {
     const idleUntil = addMs(latest(thread.lastAgentAt, thread.lastActivityAt), limits.idleBeforeNudgeMs);
     if (idleUntil && Date.parse(idleUntil) > now) return { ...decision, action: "wait", reason: "recently active", notBefore: idleUntil };
   }
   const cooledAt = addMs(ledger.lastNudgeAt, cooldownMs);
   if (cooledAt && Date.parse(cooledAt) > now) return { ...decision, action: "wait", reason: "cooldown", notBefore: cooledAt };
-  const undelivered = undeliveredStreak(ledger, thread, ctx.classified);
   if (undelivered) {
     // Asked once per failure streak: after the owner's answer it only retries.
     if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
-    // An unconfirmed Paseo delivery whose single status check also stayed
-    // unconfirmed will keep returning `blocked` until the thread shows new
-    // activity: once the owner has already been notified (`ackedAt`), hold in
-    // wait instead of re-evaluating decisionsGate and re-hitting the block.
-    if (undelivered.ackedAt && /both unconfirmed; held, no automatic resend/i.test(String(undelivered.reason ?? ""))) {
-      return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
-    }
     const retryAt = addMs(undelivered.lastAt, Math.min(UNDELIVERED_BACKOFF_MS * 2 ** (undelivered.count - 1), UNDELIVERED_BACKOFF_MAX_MS));
     if (retryAt && Date.parse(retryAt) > now) {
       return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); retry after backoff`, notBefore: retryAt };
@@ -1101,8 +1106,14 @@ const UNDELIVERED_ASK_MS = 30 * MIN;
 // owner hears it on the second failure.
 const CODEX_IDENTITY_BLOCK = /^(?:could not verify thread|ambiguous: two threads share this title)/;
 const IDENTITY_ASK_COUNT = 2;
+// A Paseo delivery whose single status check also stayed unconfirmed is a
+// hard hold in paseo-delivery.js: every automatic retry is guaranteed to
+// return `blocked` until the owner intervenes or a real new turn lands.
+// Escalate immediately instead of burning 3+ retries and judge calls.
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
 function undeliveredAskDue(ctx, streak) {
   if (streak.ackedAt) return false;
+  if (UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? ""))) return streak.count >= 1;
   if (ctx.thread.kind === "codex" && CODEX_IDENTITY_BLOCK.test(String(streak.reason ?? ""))) return streak.count >= IDENTITY_ASK_COUNT;
   return streak.count >= UNDELIVERED_ASK_COUNT && ctx.now - Date.parse(streak.since) >= UNDELIVERED_ASK_MS;
 }
@@ -1110,7 +1121,14 @@ function undeliveredAskDue(ctx, streak) {
 function undeliveredStreak(ledger, thread, classified = null) {
   const streak = ledger?.undelivered;
   if (!streak?.count || !Number.isFinite(Date.parse(streak.lastAt ?? "")) || !Number.isFinite(Date.parse(streak.since ?? ""))) return null;
-  const activity = Date.parse(latest(thread.lastAgentAt, thread.lastActivityAt) ?? "");
+  const isUnconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? ""));
+  const realTurnActivity = latest(thread.lastAgentAt, thread.lastAgentFullAt, thread.lastUserAt);
+  // Paseo metadata-only updatedAt bumps must not clear a hard unconfirmed
+  // delivery hold and restart the retry loop; require an actual agent/owner turn.
+  const activitySource = isUnconfirmedHold && thread.kind === "paseo" && realTurnActivity
+    ? realTurnActivity
+    : latest(thread.lastAgentAt, thread.lastActivityAt);
+  const activity = Date.parse(activitySource ?? "");
   if (Number.isFinite(activity) && activity > Date.parse(streak.lastAt)) return null;
   // Sends refused between a provider limit and its reset met the quota, not
   // a broken route: the resume after the reset is the first real attempt,

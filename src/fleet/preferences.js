@@ -97,6 +97,7 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
       "fleet_dispatch_goal",
       "fleet_send_message",
       "fleet_answer_question",
+      "fleet_update_session_settings",
       "fleet_switch_provider",
       "fleet_request_closeout",
       "reply_to_coding_agent"
@@ -173,6 +174,9 @@ export function isHardRedLineAction(toolName, args = null) {
     const action = String(args?.action ?? "archive").trim().toLowerCase();
     if (action === "unarchive") return false;
     return args?.force === true || args?.requireCloseout === false;
+  }
+  if (toolName === "fleet_update_session_settings") {
+    return Boolean(args?.permissions);
   }
   if (toolName === "fleet_act_active_work") {
     return HARD_RED_LINE_ACTIVE_WORK_OPS.has(String(args?.op ?? "").trim().toLowerCase());
