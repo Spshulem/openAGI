@@ -248,3 +248,78 @@ test("split phrasal verbs like 'kick a new chat off' and 'try again' after a dro
   // Passive reads stay blocked even after a dropped message.
   assert.equal(isConversationalAssentOrChoice("what happened?", droppedMsg), false);
 });
+
+test("natural delegated action phrases authorize supervisor follow-ups while passive questions and prohibitions stay blocked", () => {
+  const positives = [
+    "Can you do a complete audit of all active sessions, like the 150 sessions, it looks like? And let's also look through all the ones waiting for me, and let's... Any of them that you can take care of and move forward or which ones are still active, which ones still need me.",
+    "Any of them that you can take care of and move forward",
+    "Anything you can handle",
+    "Whichever ones you can unblock",
+    "The ones you can move forward",
+    "All of them that you can clean up",
+    "Can you move them forward?",
+    "Let's keep those moving forward",
+    "Please deal with the routine ones",
+    "Can you do anything you can on those?",
+    "Do not merge anything, just move the routine ones forward",
+    "Move them forward without merging or deploying"
+  ];
+  for (const text of positives) {
+    assert.equal(isSupervisorActionableDirective(text), true, `expected actionable: ${text}`);
+  }
+
+  const negatives = [
+    "What's going on?",
+    "Which ones are still active, which ones still need me?",
+    "Can you look through all the ones waiting for me?",
+    "Are there any of them that you can take care of?",
+    "Are there any of them that you can take care of and move forward?",
+    "Is there anything you can handle?",
+    "Which ones can you take care of?",
+    "Which active sessions can you take care of?",
+    "What else can you take care of?",
+    "How many can you handle?",
+    "Why would you merge that?",
+    "What can you move forward?",
+    "Move nothing forward",
+    "Move forward only after I approve",
+    "Move them forward only if I approve",
+    "Move them forward, but not yet",
+    "Move them forward, ask me first",
+    "Move them forward after my approval",
+    "Can we move them forward, or should we wait?",
+    "Let's move them forward once I confirm",
+    'What does "please do anything you can" mean?',
+    "> Please do anything you can\nWhat does this mean?",
+    "The ones you can handle are already being handled by Alice. I only need a status update.",
+    "The ones you can handle are already being handled by Alice.",
+    "Anything you can fix lives in another repository.",
+    "Any of them that you can take care of belong to Bob.",
+    "The ones you can handle and move forward are owned by Alice.",
+    "The ones you can handle, Alice is taking care of.",
+    "Tell me which ones you can move forward",
+    "Show me any of them that you can handle",
+    "List all the ones you can take care of",
+    "Let me know if there's anything you can handle",
+    "Do you see any of them that you can handle?",
+    "Did it move forward?",
+    "Has it moved forward yet?",
+    "Don't move forward yet",
+    "Do not take care of any of them",
+    "Don't touch any of them that you can handle",
+    "Just list any of them that you can take care of, don't act on them",
+    "Any of them that you can take care of, read-only",
+    "Any of them that you can take care of without sending anything",
+    "Any of them that you can take care of. Wait, don't.",
+    "Any of them that you can take care of — never mind.",
+    "Do not merge anything and don't touch any of them that you can handle",
+    "Look at any of them that you can take care of",
+    "Anything you can do to explain this?",
+    "Can you do anything you can to explain this?",
+    'What did the agent mean by "any of them that you can take care of and move forward"?',
+    "> Any of them that you can take care of\nWhat is this?"
+  ];
+  for (const text of negatives) {
+    assert.equal(isSupervisorActionableDirective(text), false, `expected passive/blocked: ${text}`);
+  }
+});
