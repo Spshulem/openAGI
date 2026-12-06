@@ -7678,6 +7678,10 @@ export class FleetSupervisor {
       const contractPrKey = mergeAttemptKey(effectivePr?.ref ?? contract.prRef ?? null);
       if (!contract.requiresProdDeploy && !contract.deployAuthorized && !contract.deployRevoked) {
         const recentActions = Array.isArray(store.state?.actions) ? store.state.actions : [];
+        const goalUpdatedMs = Date.parse(String(contract.goalUpdatedAt ?? ""));
+        const latestNonSupervisorOwnerMs = (!rawLastUserText.startsWith(SUPERVISOR_PREFIX) && !/^Owner\s+merged\b/i.test(rawLastUserText))
+          ? lastUserMs
+          : 0;
         const recentlyAuthorizedDeploy = recentActions.some((a) => {
           if (!a || a.status !== "done") return false;
           if (!/(?:^|-)(?:admin-)?merge-deploy$/i.test(String(a.playbook ?? ""))) return false;
@@ -7686,6 +7690,13 @@ export class FleetSupervisor {
           if (!Number.isFinite(actionMs)) return false;
           const ageMs = started - actionMs;
           if (ageMs < -60_000 || ageMs > 24 * 60 * 60_000) return false;
+          // Bind recovered authorization to the current goal version: reject any
+          // merge-deploy action that predates a goal/criteria edit or newer owner turn,
+          // or was recorded against a different goalDigest/goalUpdatedAt.
+          if (Number.isFinite(goalUpdatedMs) && actionMs < goalUpdatedMs) return false;
+          if (latestNonSupervisorOwnerMs > 0 && latestNonSupervisorOwnerMs > actionMs + 1000) return false;
+          if (a.goalDigest && contract.goalDigest && a.goalDigest !== contract.goalDigest) return false;
+          if (a.goalUpdatedAt && contract.goalUpdatedAt && a.goalUpdatedAt !== contract.goalUpdatedAt) return false;
           if (contractPrKey && mergeAttemptKey(a.prRef) === contractPrKey) return true;
           return !contractPrKey && a.threadKey === thread.key && ageMs <= 30 * 60_000;
         });
@@ -9357,11 +9368,13 @@ export class FleetSupervisor {
               const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
               deployDelivery = sent?.delivery ?? null;
             }
+            const existingContract = targetKey ? this.goalContracts.get(targetKey) : null;
             this.store.updateAction(mergedAction.id, {
-              deployDeliveryStatus: deployDelivery?.status ?? "failed"
+              deployDeliveryStatus: deployDelivery?.status ?? "failed",
+              ...(existingContract?.goalDigest ? { goalDigest: existingContract.goalDigest } : {}),
+              ...(existingContract?.goalUpdatedAt ? { goalUpdatedAt: existingContract.goalUpdatedAt } : {})
             });
             if (targetKey && ["sent", "queued"].includes(String(deployDelivery?.status ?? ""))) {
-              const existingContract = this.goalContracts.get(targetKey);
               if (existingContract && !existingContract.requiresProdDeploy) {
                 this.goalContracts.resetContinuations(targetKey, {
                   authorizeDeploy: true,

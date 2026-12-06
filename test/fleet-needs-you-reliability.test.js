@@ -518,6 +518,53 @@ test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-a
   });
   assert.equal(asksFailedDelivery.length, 1, "failed post-merge deploy delivery must keep the actionable deploy_approval gate visible");
 
+  // Case B3: if the owner edits the goal/criteria AFTER a prior Merge & Deploy,
+  // the pre-edit action must NOT re-authorize the revised goal.
+  supervisor.store.recordAction({
+    kind: "pr-merge",
+    playbook: "owner-merge-deploy",
+    threadKey: "paseo:srv.11244",
+    prRef: "buildbetter-app/buildbetter#11244",
+    status: "done",
+    deployDeliveryStatus: "sent",
+    by: "owner",
+    at: "2026-12-06T18:10:00.000Z",
+    reason: "Merged #11244"
+  });
+  supervisor.activeWork.trackWork({
+    threadKey: "paseo:srv.11244",
+    repo: "buildbetter-app/buildbetter",
+    prRef: "buildbetter-app/buildbetter#11244",
+    goal: "Merge #11244; check with me before deploying the revised staging scope and running QA.",
+    doneCriteria: "Revised staging QA passes cleanly."
+  });
+  // `now` is 18:15:00Z, so activeWork.goalUpdatedAt (18:15:00Z) is AFTER action.at (18:10:00Z).
+  const asksRevisedGoal = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.11244",
+        kind: "paseo",
+        title: "Revised staging scope",
+        prRefs: ["buildbetter-app/buildbetter#11244"],
+        lastUserText: "Merge #11244; check with me before deploying the revised staging scope and running QA.",
+        lastUserAt: "2026-12-06T17:00:00.000Z",
+        lastAgentAt: "2026-12-06T17:45:00.000Z",
+        lastActivityAt: "2026-12-06T17:45:00.000Z",
+        lastAgentText: "PR #11244 is merged. Ready to deploy revised staging scope — awaiting approval."
+      },
+      classified: { state: "needs-human", reason: "waiting on deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#11244", state: "MERGED", mergedAt: "2026-12-06T18:10:00.000Z" },
+      prUnreadable: false
+    }],
+    asks: asksRevisedGoal,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#11244", { ref: "buildbetter-app/buildbetter#11244", state: "MERGED", mergedAt: "2026-12-06T18:10:00.000Z" }]]),
+    started: now
+  });
+  assert.equal(asksRevisedGoal.length, 1, "a goal edited after Merge & Deploy must require fresh deploy approval");
+  assert.equal(supervisor.goalContracts.get("paseo:srv.11244")?.deployAuthorized, false);
+
   // Case C: production deploy_approval MUST NOT be suppressed even right after Merge & Deploy.
   const asksProd = [];
   supervisor.processGoalCompletionContracts({
