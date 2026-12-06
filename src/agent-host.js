@@ -770,7 +770,13 @@ export class AgentHost {
               return {
                 name: call.name,
                 arguments: turnScrubSecrets ? scrubValueStrings(durableArgs, turnScrubSecrets) : durableArgs,
-                ok: call.result?.ok ?? false
+                // The handler's own verdict: a tool that returns a failure
+                // value ({ok:false, …}) rather than throwing is wrapped in an
+                // outer ok, and must not read as done.
+                ok: (call.result?.ok ?? false) && call.result?.result?.ok !== false,
+                // Queued for the owner's approval instead of running: the
+                // outer ok only says the request was accepted.
+                ...(heldForApproval(call) ? { approval: true } : {})
               };
             })
           }
@@ -1793,6 +1799,11 @@ function toolCallWasAttempted(call) {
 // Only a card the store raised for this very call in this session counts,
 // and its words come from the store: a tool result (an MCP server's, say)
 // that echoes another card's id cannot dress it up as something else.
+function heldForApproval(call) {
+  const held = call?.result?.ok === true ? call.result.result : null;
+  return held?.executed === false && typeof held.status === "string" && held.status.startsWith("awaiting_");
+}
+
 function pendingApprovalsMetadata(toolCalls, store, sessionId) {
   const seen = new Map();
   for (const call of toolCalls ?? []) {

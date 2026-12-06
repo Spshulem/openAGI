@@ -95,8 +95,10 @@ export function createSharedConversation(store, { thread, sourceId } = {}) {
   return sharedConversations(store).conversations.find(c => c.id === id);
 }
 
-// Same projection as the G2 history view: user and assistant text only, never
-// tool calls, tool results or private metadata. Oldest-first; `before` pages
+// Same projection as the G2 history view: user and assistant text, plus the
+// names of the tools a reply used and whether each worked (so a client can
+// show "Used fleet status, web search" under it). Never tool arguments, tool
+// results or other private metadata. Oldest-first; `before` pages
 // toward older messages and `nextBefore` is the cursor for the next page.
 export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", liveTurns = null, queue = null } = {}) {
   if (!store?.getSession) throw fail("history_unavailable", 503, "Main history is not configured.");
@@ -224,8 +226,36 @@ function projectMessage(m) {
     // The turn this line belongs to: a client matches its own send and the
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),
-    ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {})
+    ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
+    ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {})
   };
+}
+
+// A reply's tool use, names and outcome only: never arguments or results.
+// `approval`: the call queued an approval for the owner instead of running,
+// so it is never shown as done. Replies stored since the flag existed mark
+// each held call; an older reply (no call carries the flag) is read from its
+// pendingApprovals: as many calls of that tool as it lists, latest first, so
+// a call of the same tool that ran is not relabelled.
+const TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
+const MAX_TOOLS = 40;
+function projectTools(calls, pendingApprovals) {
+  if (!Array.isArray(calls)) return {};
+  const named = calls.filter(c => typeof c?.name === "string" && TOOL_NAME.test(c.name)).slice(0, MAX_TOOLS);
+  const flagged = calls.some(c => c && typeof c === "object" && "approval" in c);
+  const held = new Set();
+  if (!flagged && Array.isArray(pendingApprovals)) {
+    const owed = new Map();
+    for (const p of pendingApprovals) if (typeof p?.toolName === "string") owed.set(p.toolName, (owed.get(p.toolName) ?? 0) + 1);
+    for (let i = named.length - 1; i >= 0; i--) {
+      const left = owed.get(named[i].name) ?? 0;
+      if (left > 0 && named[i].ok === true) { held.add(i); owed.set(named[i].name, left - 1); }
+    }
+  }
+  const tools = named.map((c, i) => (c.approval === true || held.has(i))
+    ? { name: c.name, ok: false, approval: true }
+    : { name: c.name, ok: c.ok === true });
+  return tools.length ? { tools } : {};
 }
 
 // Tells subscribers which shared thread changed after each stored message
