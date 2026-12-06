@@ -305,8 +305,9 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
     });
     const starveItems = [100001, 100002, 100003, 100004, 100005, 999999].map((id, i) => makeItem(i, String(id)));
     await supStarve.attachCompletedWorkflowRunNudges(starveItems, { config: supStarve.config, run: async () => ({ code: 1 }), started: nowMs, mutedKeys: new Set() });
-    await supStarve.attachCompletedWorkflowRunNudges(starveItems, { config: supStarve.config, run: async () => ({ code: 1 }), started: nowMs + 60_000, mutedKeys: new Set() });
-    assert.ok(failedLookups.includes("999999"), "6th candidate reached on second scan after first 5 failed reads were cached");
+    // Even after the 5m cache TTL expires, least-recently-checked ordering reaches the 6th candidate!
+    await supStarve.attachCompletedWorkflowRunNudges(starveItems, { config: supStarve.config, run: async () => ({ code: 1 }), started: nowMs + 6 * 60_000, mutedKeys: new Set() });
+    assert.ok(failedLookups.includes("999999"), "6th candidate reached on second scan even after TTL expiry");
     assert.equal(starveItems[5].decision.playbook, "workflow-finished");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

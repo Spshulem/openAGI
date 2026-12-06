@@ -10367,6 +10367,12 @@ export class FleetSupervisor {
       candidates.push({ item, route, runs });
     }
     if (!candidates.length) return;
+    // Order candidates least-recently-checked first (never-checked first) so 5+
+    // pending runs never starve later candidates even when ticks are >= 5m apart.
+    const oldestCheckAt = (runs) => Math.min(
+      ...runs.map(({ repo, runId }) => this._workflowRunCache.get(`${repo.toLowerCase()}#${runId}`)?.at ?? 0)
+    );
+    candidates.sort((a, b) => oldestCheckAt(a.runs) - oldestCheckAt(b.runs));
     let lookups = 0;
     for (const { item, route, runs } of candidates) {
       let completedRun = null;
