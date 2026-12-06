@@ -602,6 +602,106 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(outcomes.withLock { $0 }, [false])
     }
 
+    // Regression for TestFlight builds 2130/2162/2165 background crashes:
+    // BGTaskScheduler (`using: nil`) calls both launchHandler and
+    // expirationHandler on a private background serial queue. Calling them
+    // off the main thread must never trap on a Swift 6 @MainActor assertion.
+    @MainActor
+    func testBackgroundRefreshLaunchAndExpirationRunSafelyOnBackgroundQueue() async {
+        let registeredID = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let registeredQueueWasNil = OSAllocatedUnfairLock(initialState: false)
+        let launchedOffMain = OSAllocatedUnfairLock(initialState: false)
+        let rescheduled = OSAllocatedUnfairLock(initialState: 0)
+        let done = expectation(description: "background refresh completes")
+
+        var capturedHandler: (@Sendable (any BackgroundRefreshTask) -> Void)?
+        let ok = OpenAGIApp.registerBackgroundRefresh(
+            register: { identifier, queue, handler in
+                registeredID.withLock { $0 = identifier }
+                registeredQueueWasNil.withLock { $0 = (queue == nil) }
+                capturedHandler = handler
+                return true
+            },
+            handle: { task in
+                launchedOffMain.withLock { $0 = !Thread.isMainThread }
+                OpenAGIApp.handleBackgroundRefresh(
+                    task,
+                    reschedule: { rescheduled.withLock { $0 += 1 } },
+                    work: { true }
+                )
+            }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(registeredID.withLock { $0 }, OpenAGIApp.refreshTaskIdentifier)
+        XCTAssertTrue(registeredQueueWasNil.withLock { $0 })
+        guard let launchHandler = capturedHandler else { return XCTFail("missing launch handler") }
+
+        let backgroundQueue = DispatchQueue(label: "sh.openagi.test.bgtask")
+        let task = FakeBackgroundRefreshTask { _ in done.fulfill() }
+        backgroundQueue.async {
+            launchHandler(task)
+        }
+        let completed = await XCTWaiter.fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(completed, .completed)
+        XCTAssertTrue(launchedOffMain.withLock { $0 })
+        XCTAssertEqual(rescheduled.withLock { $0 }, 1)
+        XCTAssertEqual(task.completions, [true])
+
+        // Expiration fired on a background queue must also run without trapping,
+        // cancel the in-flight work, and finish with success == false once.
+        let started = expectation(description: "long refresh started")
+        let cancelled = expectation(description: "long refresh cancelled")
+        let expiredDone = expectation(description: "expired task completed")
+        let expiredOffMain = OSAllocatedUnfairLock(initialState: false)
+        let expiringTask = FakeBackgroundRefreshTask { _ in expiredDone.fulfill() }
+        backgroundQueue.async {
+            OpenAGIApp.handleBackgroundRefresh(
+                expiringTask,
+                reschedule: { rescheduled.withLock { $0 += 1 } },
+                work: {
+                    started.fulfill()
+                    do { try await Task.sleep(for: .seconds(30)) } catch { cancelled.fulfill(); return false }
+                    return true
+                }
+            )
+        }
+        let didStart = await XCTWaiter.fulfillment(of: [started], timeout: 5)
+        XCTAssertEqual(didStart, .completed)
+        backgroundQueue.async {
+            expiredOffMain.withLock { $0 = !Thread.isMainThread }
+            expiringTask.expirationHandler?()
+        }
+        let didCancel = await XCTWaiter.fulfillment(of: [cancelled, expiredDone], timeout: 5)
+        XCTAssertEqual(didCancel, .completed)
+        XCTAssertTrue(expiredOffMain.withLock { $0 })
+        XCTAssertEqual(expiringTask.completions, [false])
+    }
+
+    @MainActor
+    func testNotificationCallbacksResumeSafelyFromBackgroundQueue() async {
+        let authCompleted = expectation(description: "notification auth callback finished")
+        PushRegistrar.requestNotificationAuthorization(
+            request: { _, completion in
+                DispatchQueue.global().async { completion(true, nil) }
+            },
+            onComplete: { authCompleted.fulfill() }
+        )
+        let authResult = await XCTWaiter.fulfillment(of: [authCompleted], timeout: 5)
+        XCTAssertEqual(authResult, .completed)
+
+        let content = UNMutableNotificationContent()
+        content.title = "Test"
+        let request = UNNotificationRequest(identifier: "bg-callback-test", content: content, trigger: nil)
+        await ApprovalActionSender.addNotification(request) { _, completion in
+            DispatchQueue.global().async { completion(nil) }
+        }
+
+        let entries = await SupervisorAnswerSender.deliveredNotificationEntries { completion in
+            DispatchQueue.global().async { completion([]) }
+        }
+        XCTAssertTrue(entries.isEmpty)
+    }
+
     @MainActor
     func testForgettingDoesNotWaitForUnresponsivePushCleanup() async throws {
         let config = URLSessionConfiguration.ephemeral
@@ -749,5 +849,28 @@ final class PushKeyStoreTests: XCTestCase {
         PushKeyStore.clear()
         XCTAssertNil(PushKeyStore.load())
         XCTAssertNotEqual(try PushKeyStore.loadOrCreate(), key)
+    }
+}
+
+private final class FakeBackgroundRefreshTask: BackgroundRefreshTask, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _expirationHandler: (() -> Void)?
+    private var _completions: [Bool] = []
+    private let onComplete: (@Sendable (Bool) -> Void)?
+
+    init(onComplete: (@Sendable (Bool) -> Void)? = nil) {
+        self.onComplete = onComplete
+    }
+
+    var expirationHandler: (() -> Void)? {
+        get { lock.withLock { _expirationHandler } }
+        set { lock.withLock { _expirationHandler = newValue } }
+    }
+
+    var completions: [Bool] { lock.withLock { _completions } }
+
+    func setTaskCompleted(success: Bool) {
+        lock.withLock { _completions.append(success) }
+        onComplete?(success)
     }
 }

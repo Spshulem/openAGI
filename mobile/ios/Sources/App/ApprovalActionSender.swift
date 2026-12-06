@@ -95,8 +95,9 @@ enum ApprovalActionSender {
     }
 
     // Same identifier as the alert, so its buttons go away with it. A tap
-    // opens Inbox (ApprovalAction.open).
-    private static func postResult(_ outcome: ApprovalSendOutcome, actionID: String?, replacing notificationID: String) async {
+    // opens Inbox (ApprovalAction.open). Nonisolated because UserNotifications
+    // invokes completion handlers on a background XPC queue.
+    nonisolated private static func postResult(_ outcome: ApprovalSendOutcome, actionID: String?, replacing notificationID: String) async {
         let content = UNMutableNotificationContent()
         content.title = outcome.title
         content.body = outcome.body
@@ -104,8 +105,17 @@ enum ApprovalActionSender {
         if let actionID { content.userInfo = [ApprovalPushContent.actionIdKey: actionID] }
         if outcome != .approved && outcome != .denied { content.sound = .default }
         let request = UNNotificationRequest(identifier: notificationID, content: content, trigger: nil)
+        await addNotification(request)
+    }
+
+    nonisolated static func addNotification(
+        _ request: UNNotificationRequest,
+        add: @Sendable (UNNotificationRequest, @escaping @Sendable ((any Error)?) -> Void) -> Void = { req, completion in
+            UNUserNotificationCenter.current().add(req, withCompletionHandler: completion)
+        }
+    ) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            UNUserNotificationCenter.current().add(request) { _ in continuation.resume() }
+            add(request) { @Sendable _ in continuation.resume() }
         }
     }
 }
