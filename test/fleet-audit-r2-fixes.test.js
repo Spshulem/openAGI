@@ -121,6 +121,20 @@ test("goal-contract ignores negated deployment prose and already-merged nothing-
     assert.equal(pendingContract.milestones.some((m) => m.approvalFlags?.deploy === true), true);
     const pendingVerdict = evaluateGoalCompletion(pendingContract, tPendingDeploy, { pr: { ref: "org/repo#11250", state: "MERGED", ci: { state: "SUCCESS", failing: [], pending: [] } } });
     assert.equal(pendingVerdict.verdict, "blocked_on_owner");
+
+    // Clause-scoped negation: "No blockers remain; deploy to staging." MUST keep
+    // the pending deployment gate intact!
+    const tClauseDeploy = {
+      key: "paseo:srv_local.t-clause-deploy",
+      title: "Release staging clause test",
+      lastUserText: "Finish PR #11251 and run tests.",
+      lastAgentText: "- **Followup:** pending. No blockers remain; deploy to staging.",
+      lastAgentAt: "2026-12-06T08:00:00.000Z"
+    };
+    const clauseContract = store.syncThread(tClauseDeploy, { pr: { ref: "org/repo#11251", state: "MERGED", ci: { state: "SUCCESS", failing: [], pending: [] } } });
+    assert.equal(clauseContract.milestones.some((m) => m.approvalFlags?.deploy === true), true);
+    const clauseVerdict = evaluateGoalCompletion(clauseContract, tClauseDeploy, { pr: { ref: "org/repo#11251", state: "MERGED", ci: { state: "SUCCESS", failing: [], pending: [] } } });
+    assert.equal(clauseVerdict.verdict, "blocked_on_owner");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -192,10 +206,8 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
       lastActivityAt: "2026-12-06T10:50:00.000Z",
       lastAgentAt: "2026-12-06T10:50:00.000Z",
       lastAgentText: "CANARY_OK",
-      requiresAttention: true,
-      attentionReason: "finished",
       prRefs: [],
-      meta: { serverId: "srv_local", provider: "claude", paseoHistoryKnown: true, paseoLocal: true }
+      meta: { serverId: "srv_local", provider: "claude", paseoHistoryKnown: true, paseoLocal: true, requiresAttention: true, attentionReason: "finished" }
     };
     const tEnospc = {
       key: "paseo:srv_local.t-enospc",
@@ -206,10 +218,20 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
       lastActivityAt: "2026-12-06T10:50:00.000Z",
       lastAgentAt: "2026-12-06T10:50:00.000Z",
       lastAgentText: "Failure: build hit ENOSPC: no space left on device during package copies.",
-      requiresAttention: true,
-      attentionReason: "finished",
       prRefs: [],
-      meta: { serverId: "srv_local", provider: "codex", paseoHistoryKnown: true, paseoLocal: true }
+      meta: { serverId: "srv_local", provider: "codex", paseoHistoryKnown: true, paseoLocal: true, requiresAttention: true, attentionReason: "finished" }
+    };
+    const tEnospcFixed = {
+      key: "paseo:srv_local.t-enospc-fixed",
+      id: "t-enospc-fixed",
+      kind: "paseo",
+      title: "ENOSPC recovery fix",
+      agentStatus: "idle",
+      lastActivityAt: "2026-12-06T10:50:00.000Z",
+      lastAgentAt: "2026-12-06T10:50:00.000Z",
+      lastAgentText: "Implemented the ENOSPC recovery fix. All tests passed and the task is complete.",
+      prRefs: [],
+      meta: { serverId: "srv_local", provider: "codex", paseoHistoryKnown: true, paseoLocal: true, requiresAttention: true, attentionReason: "finished" }
     };
     const delivered = [];
     const gateSeen = [];
@@ -218,7 +240,7 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
       skip: { storage: true, bb3: true, lb: true, localVerify: true, review: true },
       deps: {
         now: () => nowMs,
-        listPaseoThreads: async () => [tRunWait, tStopped, tCanary, tEnospc],
+        listPaseoThreads: async () => [tRunWait, tStopped, tCanary, tEnospc, tEnospcFixed],
         fetchPrStates: async () => new Map([["org/bb-recorder#423", { ref: "org/bb-recorder#423", number: 423, state: "MERGED", isDraft: false, ci: { state: "SUCCESS", failing: [], pending: [] }, headOid: "abc1234" }]]),
         fetchPrStateLite: async () => new Map([["org/bb-recorder#423", { state: "MERGED" }]]),
         fetchWorkflowRunStatus: async () => parsedRun,
@@ -245,9 +267,47 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
     assert.ok(delivered.some((d) => d.thread?.key === tRunWait.key && /47617820639.*cancelled/i.test(d.message)));
     // Deliberately stopped thread must NEVER be restarted by a workflow completion!
     assert.ok(!delivered.some((d) => d.thread?.key === tStopped.key));
-    // Neither CANARY_OK nor ENOSPC failure generated a bogus `: finished` completed card!
+    // Neither CANARY_OK nor unresolved ENOSPC failure generated a bogus `: finished` completed card,
+    // while a genuinely finished session that fixed ENOSPC preserves its completion card!
     const openQs = sup.store.openQuestions();
     assert.ok(!openQs.some((q) => q.kind === "completed" && [tCanary.key, tEnospc.key].includes(q.threadKey)));
+    assert.ok(openQs.some((q) => q.kind === "completed" && q.threadKey === tEnospcFixed.key));
+
+    // Failed workflow lookups must be cached so 5 unavailable runs don't starve a 6th completed run on the next scan!
+    const failedLookups = [];
+    const supStarve = new FleetSupervisor({
+      dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "openagi-wf-starve-")),
+      deps: {
+        now: () => nowMs,
+        fetchWorkflowRunStatus: async (_repo, runId) => {
+          failedLookups.push(runId);
+          return runId === "999999" ? { repo: "org/repo", runId, status: "completed", conclusion: "success", htmlUrl: "https://github.com/org/repo/actions/runs/999999" } : null;
+        }
+      },
+      config: resolveFleetConfig({ OPENAGI_FLEET_MODE: "auto", OPENAGI_FLEET_PASEO: "1" })
+    });
+    const makeItem = (i, runId) => ({
+      thread: {
+        key: `paseo:srv_local.w${i}`,
+        id: `w${i}`,
+        kind: "paseo",
+        title: `Run ${i}`,
+        agentStatus: "idle",
+        lastActivityAt: "2026-12-06T07:00:00.000Z",
+        lastAgentAt: "2026-12-06T07:00:00.000Z",
+        lastAgentText: `Waiting on https://github.com/org/repo/actions/runs/${runId} which is still in progress.`,
+        meta: { serverId: "srv_local", provider: "codex", paseoHistoryKnown: true, paseoLocal: true }
+      },
+      classified: { state: "idle-no-pr" },
+      pr: null,
+      ledger: { nudges: [] },
+      decision: { action: "none" }
+    });
+    const starveItems = [100001, 100002, 100003, 100004, 100005, 999999].map((id, i) => makeItem(i, String(id)));
+    await supStarve.attachCompletedWorkflowRunNudges(starveItems, { config: supStarve.config, run: async () => ({ code: 1 }), started: nowMs, mutedKeys: new Set() });
+    await supStarve.attachCompletedWorkflowRunNudges(starveItems, { config: supStarve.config, run: async () => ({ code: 1 }), started: nowMs + 60_000, mutedKeys: new Set() });
+    assert.ok(failedLookups.includes("999999"), "6th candidate reached on second scan after first 5 failed reads were cached");
+    assert.equal(starveItems[5].decision.playbook, "workflow-finished");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

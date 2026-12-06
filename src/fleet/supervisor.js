@@ -10373,17 +10373,18 @@ export class FleetSupervisor {
       for (const { repo, runId } of runs) {
         const cacheKey = `${repo.toLowerCase()}#${runId}`;
         const cached = this._workflowRunCache.get(cacheKey);
-        let info = cached && started - cached.at < WORKFLOW_CACHE_TTL_MS ? cached.info : null;
-        if (!info && lookups < MAX_WORKFLOW_LOOKUPS_PER_TICK) {
+        const cacheHit = Boolean(cached && started - cached.at < WORKFLOW_CACHE_TTL_MS);
+        let info = cacheHit ? cached.info : null;
+        if (!cacheHit && lookups < MAX_WORKFLOW_LOOKUPS_PER_TICK) {
           lookups += 1;
           try {
             info = await fetcher(repo, runId, config, { run, throttle: this.githubThrottle });
           } catch {
             info = null;
           }
-          if (info) {
-            setBounded(this._workflowRunCache, cacheKey, { info, at: started }, 200);
-          }
+          // Cache both successful and failed/unavailable reads for the TTL
+          // window so dead/inaccessible runs never starve later candidates.
+          setBounded(this._workflowRunCache, cacheKey, { info: info ?? null, at: started }, 200);
         }
         if (info?.status === "completed") {
           completedRun = info;
@@ -11537,12 +11538,15 @@ export class FleetSupervisor {
       if (reviewedMs > 0 && stampMs > 0 && reviewedMs >= stampMs - 500) continue;
       const qKind = isErr ? "session-error" : "completed";
       // Suppress synthetic canary / smoke-test completion cards and never
-      // mislabel an active infra/disk failure or blocker as "finished".
+      // mislabel an unresolved disk failure or active blocker as "finished".
       if (qKind === "completed") {
         const titleStr = String(thread.title ?? "");
         const trimmedBody = bodySource.trim();
         if (/^CANARY_OK\b/i.test(trimmedBody) || /\b(?:routing\s+canary|response\s+smoke\s+test)\b/i.test(titleStr)) continue;
-        if (/\b(?:ENOSPC|no\s+space\s+left\s+on\s+device|remains?\s+blocked\s+(?:only\s+)?on|still\s+blocked\s+on)\b/i.test(trimmedBody)) continue;
+        const unresolvedDiskFailure = /(?:^|\n)\s*(?:[-*•]\s*)?(?:\*\*)?(?:failure|error|blocked\s+on)\s*:?\*?\*?\s*[^\n]*(?:ENOSPC|no\s+space\s+left\s+on\s+device)/i.test(trimmedBody)
+          || /\b(?:hit|failed\s+with|failing\s+with|blocked\s+(?:on|by))\s+[`'"]?(?:ENOSPC|no\s+space\s+left\s+on\s+device)\b/i.test(trimmedBody);
+        const activeInfraBlocker = /\b(?:remains?\s+blocked\s+(?:only\s+)?on|still\s+blocked\s+on)\b/i.test(trimmedBody);
+        if (unresolvedDiskFailure || activeInfraBlocker) continue;
       }
       const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 72);
       asks.push({

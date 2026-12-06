@@ -1531,7 +1531,19 @@ function hasAnyAffirmativeMilestoneMatch(text, targetRe, negatedPrefixRe = WORKF
   for (const sentence of sentences) {
     for (const m of sentence.matchAll(globalRe)) {
       const idx = m.index ?? 0;
-      const prefix = sentence.slice(Math.max(0, idx - 80), idx);
+      // Scope negation strictly to the current clause (stop at `;`, `:`, `,`, or dashes)
+      // so an unrelated prior clause like "No blockers remain; deploy to staging."
+      // never suppresses an affirmative deployment requirement.
+      const windowStart = Math.max(0, idx - 80);
+      const rawPrefix = sentence.slice(windowStart, idx);
+      const clauseBoundary = Math.max(
+        rawPrefix.lastIndexOf(";"),
+        rawPrefix.lastIndexOf(":"),
+        rawPrefix.lastIndexOf(","),
+        rawPrefix.lastIndexOf("—"),
+        rawPrefix.lastIndexOf("–")
+      );
+      const prefix = clauseBoundary >= 0 ? rawPrefix.slice(clauseBoundary + 1) : rawPrefix;
       if (!negatedPrefixRe.test(prefix)) return true;
     }
   }
