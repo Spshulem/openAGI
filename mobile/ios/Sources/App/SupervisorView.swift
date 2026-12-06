@@ -2122,10 +2122,14 @@ struct SupervisorView: View {
         }
         showToast(optimisticToastText(for: card, action: action))
         statusNote = nil
-        defer {
+        var unlocked = false
+        let unlockCard = {
+            guard !unlocked else { return }
+            unlocked = true
             inFlightCardIDs.remove(card.id)
             if busyCardID == card.id { busyCardID = nil }
         }
+        defer { unlockCard() }
 
         let noteTargetID = card.questionId ?? card.id
         let daemonHasCards = !(state?.cards.isEmpty ?? true)
@@ -2154,6 +2158,9 @@ struct SupervisorView: View {
                 let undoKey = (result.status == "archived_session") ? (card.threadKey ?? card.threadKeys.first) : nil
                 showToast(note.text, isError: false, undoThreadKey: undoKey)
             }
+            // Unlock before any background refresh so a slow daemon refresh
+            // after a failed tap never disables retry buttons on the card.
+            unlockCard()
             if let fresh = result.state {
                 accept(nextSequence(), fresh)
             } else {
@@ -2182,15 +2189,24 @@ struct SupervisorView: View {
             return false
         } catch let refusal as FleetCardActRefusal {
             // OpenAGI was reached and said no (or answered unreadably): its
-            // own reason, never "can't reach".
-            withAnimation(.spring(duration: 0.22)) {
-                optimisticallyDismissedCardIDs.remove(card.id)
+            // own reason, never "can't reach". When a 409 `stale` includes fresh
+            // state, apply it immediately so already-answered cards disappear
+            // and genuinely changed cards update their revision without looping.
+            if !refusal.isAlreadyHandled {
+                withAnimation(.spring(duration: 0.22)) {
+                    optimisticallyDismissedCardIDs.remove(card.id)
+                }
             }
             let note = SupervisorFormat.refusalNote(refusal, op: action.op)
             statusNote = note
             questionNote = (noteTargetID, note)
-            showToast(note.text, isError: true)
-            await refresh()
+            showToast(note.text, isError: note.isAlert)
+            unlockCard()
+            if let fresh = refusal.state {
+                accept(nextSequence(), fresh)
+            } else {
+                await refresh()
+            }
             return false
         } catch let error as DaemonError {
             withAnimation(.spring(duration: 0.22)) {
@@ -2200,6 +2216,7 @@ struct SupervisorView: View {
             statusNote = note
             questionNote = (noteTargetID, note)
             showToast(note.text, isError: true)
+            unlockCard()
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {
@@ -2536,10 +2553,12 @@ private struct SupervisorCardDeckView: View {
             }
             .onChange(of: card.id) { _, _ in detailsExpanded = false }
 
-            // An option is offered once, as its button: quick replies that
-            // copy an option, or carry bypass text, are dropped.
+            // An option is offered once, as its button: when the decision
+            // contract owns concrete choice buttons, omit separate quick-reply
+            // pills so the card never stacks two competing approve/hold rows.
             let quickReplies = DecisionContract.quickReplies(for: card)
-            if card.canReply, !quickReplies.isEmpty, !card.hasQuestionWalkthrough, card.kind != "preference", card.kind != "merge_ready", card.kind != "pr_ready" {
+            let contractHasChoices = card.decisionView != nil && DecisionContract.ownsActions(card) && !DecisionContract.choices(for: card).isEmpty
+            if card.canReply, !quickReplies.isEmpty, !contractHasChoices, !card.hasQuestionWalkthrough, card.kind != "preference", card.kind != "merge_ready", card.kind != "pr_ready" {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(quickReplies.prefix(3).enumerated()), id: \.offset) { _, quickReply in
@@ -2683,7 +2702,7 @@ private struct SupervisorCardDeckView: View {
                     drafts: QuestionItemsDraftStore.shared.drafts(questionID: card.questionId ?? card.id, items: card.questionItems)
                 )
             } else if let decisionView = card.decisionView {
-                DecisionContractView(view: decisionView, choices: DecisionContract.choices(for: card), style: .compact)
+                DecisionContractView(view: decisionView, choices: DecisionContract.displayChoices(for: card), style: .compact)
             } else {
                 legacyBriefContent
             }
@@ -4636,7 +4655,7 @@ private struct ThreadDetailSheet: View {
                             // Several questions: the contract's goal and
                             // status, then every question in full.
                             if let decisionView = card.decisionView {
-                                DecisionContractView(view: decisionView, choices: [], style: .full)
+                                DecisionContractView(view: decisionView, choices: [], style: .full, suppressNoOptionsHint: true)
                             }
                             if questionIsOpen {
                                 QuestionItemsSection(card: card, idPrefix: "thread")
@@ -4644,7 +4663,7 @@ private struct ThreadDetailSheet: View {
                         } else if let card, let decisionView = card.decisionView {
                             // The decision contract replaces the free-form
                             // brief: Goal, Status, Decision, Recommendation.
-                            DecisionContractView(view: decisionView, choices: DecisionContract.choices(for: card), style: .full)
+                            DecisionContractView(view: decisionView, choices: DecisionContract.displayChoices(for: card), style: .full)
                         } else {
                             if let ctx = trimmedNonEmpty(card?.brief?.context) {
                                 Text("Goal: \(ctx)").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
@@ -5201,7 +5220,8 @@ private struct ThreadDetailSheet: View {
     /// Options from the decision contract, each once: the recommended one
     /// filled and tagged, a bypass captioned. Reply opens an empty composer.
     private func contractActionBar(_ card: SupervisorCard) -> some View {
-        let choices = DecisionContract.choices(for: card)
+        let ownedChoices = DecisionContract.choices(for: card)
+        let choices = ownedChoices.isEmpty ? DecisionContract.displayChoices(for: card) : ownedChoices
         return VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                 DecisionChoiceButton(choice: choice, enabled: !questionBusy, fullWidth: true) {

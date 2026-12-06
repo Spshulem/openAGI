@@ -1946,6 +1946,10 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
 /// reached. The text says what the hub said, and that nothing was sent (or
 /// merged) only when the answer proves it.
 public struct FleetCardActRefusal: Error, Sendable, Equatable {
+    private struct StaleStateEnvelope: Decodable {
+        let state: FleetState?
+    }
+
     /// The HTTP status. A 2xx here is a reply this app could not read.
     public let status: Int
     /// The hub's own reason (its `error`), if it gave one.
@@ -1954,17 +1958,35 @@ public struct FleetCardActRefusal: Error, Sendable, Equatable {
     public let nothingSent: Bool
     /// The hub's refusal code, e.g. "stale" (the decision changed first).
     public let code: String?
+    /// Structured stale reason when `code == "stale"`: "resolved", "answered", or "superseded".
+    public let staleReason: String?
+    /// Fresh fleet state attached by the hub on 409 `stale` so the client updates immediately
+    /// instead of re-sending the same stale revision in a loop.
+    public let state: FleetState?
 
-    public init(status: Int, reason: String?, nothingSent: Bool, code: String? = nil) {
+    public static func == (lhs: FleetCardActRefusal, rhs: FleetCardActRefusal) -> Bool {
+        lhs.status == rhs.status
+            && lhs.reason == rhs.reason
+            && lhs.nothingSent == rhs.nothingSent
+            && lhs.code == rhs.code
+            && lhs.staleReason == rhs.staleReason
+    }
+
+    public init(status: Int, reason: String?, nothingSent: Bool, code: String? = nil,
+                staleReason: String? = nil, state: FleetState? = nil) {
         self.status = status
         self.reason = reason
         self.nothingSent = nothingSent
         self.code = code
+        self.staleReason = staleReason
+        self.state = state
     }
 
-    /// What the owner is told when the decision they confirmed changed or
-    /// was answered before their action reached OpenAGI (409 `stale`).
+    /// What the owner is told when the decision they confirmed changed
+    /// before their action reached OpenAGI (409 `stale` / `superseded`).
     public static let staleText = "This decision changed before it was sent. Nothing was sent. Review it again."
+    /// What the owner is told when the decision was already answered/resolved (409 `stale` / `resolved` or `answered`).
+    public static let alreadyHandledText = "Already answered — synced."
 
     public init(status: Int, body: Data) {
         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -1973,16 +1995,24 @@ public struct FleetCardActRefusal: Error, Sendable, Equatable {
         self.reason = raw.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
         self.nothingSent = (400..<500).contains(status) || json?["sent"] as? Bool == false || json?["ran"] as? String == "no"
         self.code = json?["code"] as? String
+        self.staleReason = (json?["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.state = (try? ProtocolDecoder.json.decode(StaleStateEnvelope.self, from: body))?.state
     }
 
-    /// A 409 `stale`: the decision changed before the action was sent.
+    /// A 409 `stale`: the decision changed or was already answered before the action was sent.
     public var stale: Bool { status == 409 && code == "stale" }
+
+    /// True when the 409 `stale` means this card was already answered/resolved (not changed).
+    public var isAlreadyHandled: Bool {
+        stale && (staleReason == "resolved" || staleReason == "answered")
+    }
 
     public var unreadable: Bool { (200..<300).contains(status) }
 
     /// `merging`: the action was a merge, so "nothing was merged" is said
     /// when (and only when) nothing was sent.
     public func message(merging: Bool = false) -> String {
+        if isAlreadyHandled { return Self.alreadyHandledText }
         if stale { return Self.staleText }
         if unreadable {
             return "OpenAGI answered (HTTP \(status)), but this app couldn't read the reply. It may have gone through: check the card before trying again."

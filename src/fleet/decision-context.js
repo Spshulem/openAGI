@@ -779,6 +779,9 @@ export function buildDecisionContext({
   if (!progress) missing.push("progress");
   if (!blocked) missing.push("blocked");
   if (!decision || !options.length) missing.push("decision");
+  if (askType === "decision" && !supplied && hasOpaqueReferenceWithoutExplanation({ decision, blocked, goal, assignment, options })) {
+    missing.push("plain_context");
+  }
 
   return {
     askType,
@@ -802,12 +805,31 @@ export function buildDecisionContext({
   };
 }
 
+// Detects asks that reference an opaque form/workspace/account/ID (e.g.,
+// "grant access to Default form 998171" or "grant Default workspace access")
+// without explaining in plain English what that resource is, who needs access,
+// and how it connects to the goal.
+const OPAQUE_RESOURCE_ASK_RE = /\b(?:(?:give|grant|provide|share|enable|open|sign\s+in\s+to|log\s+in\s+to|authenticate(?:\s+to|\s+with)?|connect)\s+(?:access\s+to\s+)?)?(?:(?:default|internal|admin|prod(?:uction)?|staging)\s+(?:form|workspace|account|org|portal|dashboard|tenant|env(?:ironment)?)(?:\s+#?\d{3,})?|(?:form|ticket|account|workspace|org|project|workflow|board|table|funnel)\s+#?\d{3,}|workspace\s+access)\b/i;
+const EXPLAINED_RESOURCE_RE = /\b(?:is\s+(?:a|an|the|our|buildbetter'?s)\s+[a-z][a-z0-9 -]{4,}|inbound\s+(?:booking|demo|lead|signup|routing)|lead[- ]routing|demo[- ]booking|booking[- ]to[- ]crm\s+form|crm\s+form|marketing\s+form|billing\s+portal|which\s+(?:handles|tracks|owns|routes|stores|captures|connects))\b|\([^)]{12,120}\)/i;
+
+export function hasOpaqueReferenceWithoutExplanation({ decision = "", blocked = "", goal = "", assignment = "", options = [] } = {}) {
+  const askText = [
+    String(decision ?? ""),
+    String(blocked ?? ""),
+    ...(Array.isArray(options) ? options.map((o) => `${o?.label ?? ""} ${o?.consequence ?? ""}`) : [])
+  ].join(" ");
+  if (!OPAQUE_RESOURCE_ASK_RE.test(askText)) return false;
+  const fullText = [askText, String(goal ?? ""), String(assignment ?? "")].join(" ");
+  return !EXPLAINED_RESOURCE_RE.test(fullText);
+}
+
 const PART_LABELS = {
   goal: "your original goal",
   assignment: "what you assigned the agent",
   progress: "what was verified or changed",
   blocked: "why the agent can't proceed alone",
-  decision: "the options for this decision"
+  decision: "the options for this decision",
+  plain_context: "plain-English explanation of any referenced tool, form, workspace, or ID (what it is, who/what needs access or action, why it serves the goal, and which agent is asking)"
 };
 
 // Plain-English rendering. `markdown` adds bold labels and links; the plain
@@ -882,8 +904,8 @@ export function buildContextRequestMessage(ctx) {
     "Assigned: <what Spencer asked you to do>",
     "Verified: <what you verified or tried>",
     "Changed: <what changed>",
-    "Blocked: <what is blocked and why you cannot proceed alone>",
-    "Decision: <the exact decision Spencer needs to make>",
+    "Blocked: <what is blocked and why you cannot proceed alone — explain any tool, form number, workspace, or account ID in plain English: '<X> is <what it is>; we need <access/action> for <who/what> because <goal> on <this agent/project>'>",
+    "Decision: <the exact decision Spencer needs to make, self-contained in plain English with zero unexplained IDs or jargon>",
     "Options:",
     "- <option> — <consequence>",
     "Recommendation: <your recommendation and why>",
@@ -898,6 +920,13 @@ export function buildContextRequestMessage(ctx) {
 export function shouldHoldForContext(question, ctx, nowMs = Date.now()) {
   if (!ctx || ctx.askType !== "decision" || ctx.complete) return false;
   if (question?.outreachId || question?.pushedAt) return false;
+  // Direct owner walls (access/blocker/deploy walls) may trigger non-blocking
+  // plain-English context enrichment, but must never be hidden from Needs You.
+  const isDirectWall = question?.meta?.wall === "true"
+    || question?.meta?.wall === true
+    || question?.meta?.ownerBlocker === true
+    || question?.meta?.ownerBlocker === "true";
+  if (isDirectWall && String(question?.body ?? "").trim()) return false;
   const req = question?.contextRequest;
   if (!req?.at || req.sent !== true) return false;
   const at = Date.parse(req.at);
