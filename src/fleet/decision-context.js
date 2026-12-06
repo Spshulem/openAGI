@@ -920,6 +920,13 @@ export function buildContextRequestMessage(ctx) {
 export function shouldHoldForContext(question, ctx, nowMs = Date.now()) {
   if (!ctx || ctx.askType !== "decision" || ctx.complete) return false;
   if (question?.outreachId || question?.pushedAt) return false;
+  // Direct owner walls (access/blocker/deploy walls) may trigger non-blocking
+  // plain-English context enrichment, but must never be hidden from Needs You.
+  const isDirectWall = question?.meta?.wall === "true"
+    || question?.meta?.wall === true
+    || question?.meta?.ownerBlocker === true
+    || question?.meta?.ownerBlocker === "true";
+  if (isDirectWall && String(question?.body ?? "").trim()) return false;
   const req = question?.contextRequest;
   if (!req?.at || req.sent !== true) return false;
   const at = Date.parse(req.at);

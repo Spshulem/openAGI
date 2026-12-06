@@ -2122,7 +2122,10 @@ struct SupervisorView: View {
         }
         showToast(optimisticToastText(for: card, action: action))
         statusNote = nil
+        var unlocked = false
         let unlockCard = {
+            guard !unlocked else { return }
+            unlocked = true
             inFlightCardIDs.remove(card.id)
             if busyCardID == card.id { busyCardID = nil }
         }

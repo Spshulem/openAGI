@@ -153,6 +153,11 @@ test("gateDecisionContext still requests plain_context non-blockingly for direct
   assert.equal(res.sent, true, "still asks owning agent to supply plain-English context in place");
   assert.equal(sentMessages.length, 1);
   assert.match(sentMessages[0], /plain-English explanation/i);
+  const card = buildSupervisorCard(sup.store.question(question.id), {
+    thread,
+    now: Date.parse("2026-12-06T03:10:00.000Z")
+  });
+  assert.equal(card.needsYou, true, "downstream buildSupervisorCard must keep direct-wall blocker visible in Needs You");
 });
 
 test("withPaseo retries once on transient pre-dispatch connect timeout without retrying operations", async () => {
