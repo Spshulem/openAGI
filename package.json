@@ -1,6 +1,6 @@
 {
   "name": "openagi",
-  "version": "0.0.102",
+  "version": "0.0.103",
   "private": true,
   "type": "module",
   "description": "Generic ABI runtime scaffold for directional adaptive scrutiny, tiered memory, and propagation.",
