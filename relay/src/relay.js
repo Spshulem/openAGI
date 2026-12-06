@@ -15,7 +15,10 @@ const PASS_TTL_S = 30 * 24 * 60 * 60;
 const BROADCAST_TTL_S = 8 * 60 * 60;
 const MIN_KV_TTL_S = 60;
 const PASS_AAD = "openagi-relay-pass:v1";
-const DEFAULT_BUNDLE_ID = "com.spencershulem.openagi";
+// The app id every build used before phones named their own (and the one a
+// pass without a bundle id was minted for).
+const LEGACY_BUNDLE_ID = "com.spencershulem.openagi";
+const BUNDLE_ID_RE = /^[A-Za-z0-9.-]{3,155}$/;
 const GONE_REASONS = new Set(["BadDeviceToken", "Unregistered", "ChannelNotRegistered"]);
 const SEND_TYPES = new Set(["alert", "activity-start", "activity-update", "activity-end"]);
 const ENVS = new Set(["sandbox", "production"]);
@@ -97,8 +100,25 @@ async function readJsonBody(request) {
   return body;
 }
 
-function bundleId(env) {
-  return (env && env.BUNDLE_ID) || DEFAULT_BUNDLE_ID;
+// The app id assumed for a phone that does not say which app it is.
+function defaultBundleId(env) {
+  return (env && env.BUNDLE_ID) || LEGACY_BUNDLE_ID;
+}
+
+// The app ids this relay pushes to (its APNs key is team-wide, so one relay
+// serves every app of the team): BUNDLE_IDS, comma-separated, plus the
+// default.
+function allowedBundleIds(env) {
+  const listed = String((env && env.BUNDLE_IDS) || "").split(",").map((id) => id.trim()).filter(Boolean);
+  return new Set([defaultBundleId(env), ...listed]);
+}
+
+// The APNs topic of a pass: the app it was registered for. A pass minted
+// before passes carried one was for the legacy app.
+function passBundleId(env, p) {
+  const id = p.b || LEGACY_BUNDLE_ID;
+  if (!allowedBundleIds(env).has(id)) throw new HttpError(400, "bundle_not_allowed");
+  return id;
 }
 
 function apnsHost(apnsEnv) {
@@ -229,6 +249,7 @@ export async function openPass(env, pass) {
     (p.s !== undefined && (typeof p.s !== "string" || !p.s)) ||
     (p.ch !== undefined && (typeof p.ch !== "string" || !p.ch)) ||
     (p.s === undefined) !== (p.ch === undefined) ||
+    (p.b !== undefined && (typeof p.b !== "string" || !BUNDLE_ID_RE.test(p.b))) ||
     !ENVS.has(p.env)
   ) {
     throw new HttpError(400, "bad_pass");
@@ -316,6 +337,14 @@ async function handleRegister(request, env) {
   if (!(await rateLimit(env.REGISTER_LIMITER, `register:${ip}`))) throw new HttpError(429, "rate_limited");
   const body = await readJsonBody(request);
   const { deviceToken, startToken, env: apnsEnv } = body;
+  // Which app this phone runs (its APNs topic). Absent: the default app.
+  let bid = defaultBundleId(env);
+  if (body.bundleId !== undefined && body.bundleId !== null) {
+    if (typeof body.bundleId !== "string" || !BUNDLE_ID_RE.test(body.bundleId) || !allowedBundleIds(env).has(body.bundleId)) {
+      throw new HttpError(400, "invalid_bundleId");
+    }
+    bid = body.bundleId;
+  }
   if (typeof deviceToken !== "string" || !HEX_TOKEN.test(deviceToken) || deviceToken.length % 2) {
     throw new HttpError(400, "invalid_deviceToken");
   }
@@ -327,11 +356,13 @@ async function handleRegister(request, env) {
 
   await passKey(env); // fail before touching APNs if misconfigured
   const claims = { d: deviceToken.toLowerCase() };
+  // Only a non-legacy app is named, so legacy passes keep their exact shape.
+  if (bid !== LEGACY_BUNDLE_ID) claims.b = bid;
   if (hasStart) {
     // Live Activity support: one broadcast channel per registration.
     const jwt = await apnsJwt(env);
     const r = await apnsFetch(
-      `${manageHost(apnsEnv)}/1/apps/${bundleId(env)}/channels`,
+      `${manageHost(apnsEnv)}/1/apps/${bid}/channels`,
       { authorization: `bearer ${jwt}`, "content-type": "application/json" },
       { "message-storage-policy": 1, "push-type": "LiveActivity" },
     );
@@ -344,7 +375,9 @@ async function handleRegister(request, env) {
 
   const iat = Math.floor(clock() / 1000);
   const pass = await sealPass(env, { ...claims, env: apnsEnv, iat, exp: iat + PASS_TTL_S });
-  return json(200, { pass });
+  // Echoed, so a phone can tell this relay bound its app (an older relay
+  // would mint a pass for the default app instead).
+  return json(200, { pass, bundleId: bid });
 }
 
 function validateSend(body) {
@@ -372,7 +405,7 @@ function validateSend(body) {
 }
 
 function buildRequest(env, p, s, nowSec, jwt) {
-  const bid = bundleId(env);
+  const bid = passBundleId(env, p);
   const base = { authorization: `bearer ${jwt}`, "content-type": "application/json" };
   if (s.type === "alert") {
     const headers = { ...base, "apns-topic": bid, "apns-push-type": "alert", "apns-priority": "10" };
@@ -475,7 +508,7 @@ async function handleUnregister(request, env) {
   }
   const jwt = await apnsJwt(env);
   const r = await apnsFetch(
-    `${manageHost(p.env)}/1/apps/${bundleId(env)}/channels`,
+    `${manageHost(p.env)}/1/apps/${passBundleId(env, p)}/channels`,
     { authorization: `bearer ${jwt}`, "apns-channel-id": p.ch },
     undefined,
     "DELETE",
