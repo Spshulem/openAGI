@@ -1369,7 +1369,9 @@ export function buildSupervisorCard(
   // as the recommendation.
   if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;
 
-  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves";
+  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true
+    || prefs.mergePolicy === "admin_when_owner_approves"
+    || prefs.mergePolicy === "auto_admin_when_green";
   const mergeOrReviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
   const asksMergeOrReviewer = isMergeReadyQuestion(question, row, prRef, prMeta)
     || Boolean(

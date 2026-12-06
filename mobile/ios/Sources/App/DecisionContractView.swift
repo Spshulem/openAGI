@@ -158,6 +158,23 @@ enum DecisionContract {
                 adminBypass: option.adminBypass
             ))
         }
+        // When the hub marks a green, mergeable PR card (including a coding
+        // agent's review-wait ask like "authorize merge after review?") as
+        // adminMergeEligible under the owner's preference, expose a 1-tap
+        // Admin merge button with the bypass caption so the owner never has to
+        // type "Admin merge" into chat. Uses `op: "merge"` which runs live
+        // admin-merge preflight under the owner's session.
+        if card.adminMergeEligible,
+           !out.contains(where: { $0.adminBypass || ["merge", "admin_merge", "merge_and_deploy"].contains($0.action.op.lowercased()) }) {
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "merge", label: "Admin merge", value: card.prRef ?? "admin_merge",
+                                             destructive: false, recommended: false, adminBypass: true),
+                label: "Admin merge",
+                consequence: "Runs live CI/conflict/head preflight and waives required human review.",
+                recommended: false,
+                adminBypass: true
+            ))
+        }
         // Stable: the recommended option leads, the rest keep the hub's order.
         return out.filter(\.recommended) + out.filter { !$0.recommended }
     }

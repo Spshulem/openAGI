@@ -268,7 +268,7 @@ export async function executeSafePrMerge({
   if (mergeState === "BLOCKED" && mergeable === "MERGEABLE" && reviewDecision === "REVIEW_REQUIRED") {
     const canAutoAdminWaiveReview = typeof allowAdminMerge === "boolean"
       ? allowAdminMerge
-      : mergePolicy === "admin_when_owner_approves";
+      : (mergePolicy === "admin_when_owner_approves" || mergePolicy === "auto_admin_when_green");
     if (!canAutoAdminWaiveReview) {
       return {
         status: "halted",

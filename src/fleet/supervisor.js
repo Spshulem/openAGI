@@ -39,7 +39,7 @@ import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdm
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
-import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
+import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
@@ -7486,14 +7486,24 @@ export class FleetSupervisor {
     const homeDir = this.config?.paths?.home ?? os.homedir();
     const codexHome = this.config?.paths?.codexHome ?? this.deps?.env?.CODEX_HOME ?? null;
     const claudeHome = this.config?.paths?.claudeHome ?? this.deps?.env?.CLAUDE_CONFIG_DIR ?? null;
-    return this.historyMiner.mine({
+    const res = this.historyMiner.mine({
       homeDir,
       codexHome,
       claudeHome,
+      dataDir: this.dataDir,
+      store: this.store,
       maxFiles,
       minSessions,
       precedentStore: this.precedentMemory
     });
+    try {
+      const synced = syncLearnedMergeHabitsToPreferences(this.store.preferences(), {
+        minedHabits: res?.habits ?? this.historyMiner.listHabits(),
+        precedents: this.precedentMemory.list()
+      });
+      if (synced?.updated) this.store.savePreferences(synced.prefs);
+    } catch { /* non-fatal preference sync */ }
+    return res;
   }
 
   maybeMinePrecedentHistory(now = this.now()) {
@@ -8933,6 +8943,12 @@ export class FleetSupervisor {
         this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`);
         this.resolveOutreach(target.question, "merged", "acted");
         cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: "admin merge" });
+        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
+          type: "admin_merge",
+          question: target.question,
+          prRef: issued.prRef,
+          now: this.now()
+        }));
         this.emitFleet("pr-admin-merged");
       } else {
         this.emitFleet("pr-admin-merge-halted");
@@ -9145,7 +9161,9 @@ export class FleetSupervisor {
         this.emitFleet("pr-merge-started");
         const prefs = this.store.preferences();
         const allowAdminMerge = cardActorBy === "owner"
-          && (prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves");
+          && (prefs.allowAdminMergeOnOwnerApproval === true
+            || prefs.mergePolicy === "admin_when_owner_approves"
+            || prefs.mergePolicy === "auto_admin_when_green");
         const expectedHeadSha = this.mergeHeadFor(prRef, card, question, currentState.cards);
         const mergeOutcome = await executeSafePrMerge({
           throttle: this.githubThrottle,
@@ -9171,6 +9189,14 @@ export class FleetSupervisor {
           this.resolveOutreach(question, "merged", "acted");
           // The PR's other cards (a duplicate ask) go too: it is merged.
           const cleared = this.clearMergedPrCards(mergeOutcome.prRef ?? prRef, { exceptId: question.id, cards: currentState.cards });
+          if (mergeOutcome.adminMerged) {
+            this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
+              type: "admin_merge",
+              question,
+              prRef: mergeOutcome.prRef ?? prRef,
+              now: this.now()
+            }));
+          }
           this.recordOwnerActivity();
           const mergedAction = this.store.recordAction({
             kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
@@ -11558,6 +11584,61 @@ export class FleetSupervisor {
             }
             continue;
           }
+        }
+      }
+      // Opt-in learned auto-admin-merge policy: ONLY runs when the owner
+      // explicitly opted into `mergePolicy: "auto_admin_when_green"`, and only
+      // on green, mergeable, non-draft PRs whose sole GitHub blocker is
+      // REVIEW_REQUIRED (never on watch-only threads, failing CI, or conflicts).
+      if (
+        this.mode === "auto"
+        && store.preferences().mergePolicy === "auto_admin_when_green"
+        && askPrRef
+        && askPr
+        && askPr.state === "OPEN"
+        && askPr.isDraft !== true
+        && askPr.mergeable === "MERGEABLE"
+        && askPr.reviewDecision === "REVIEW_REQUIRED"
+        && askPr.mergeState === "BLOCKED"
+        && ["SUCCESS", "PASS", "NEUTRAL", "NONE"].includes(String(askPr.ci?.state ?? "").toUpperCase())
+        && ["ready", "agent-ask", "agent-card"].includes(fields.kind)
+        && (fields.kind === "ready" || fields.mergeAsk || /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review)\b/i.test(`${fields.title ?? ""} ${fields.body ?? ""}`))
+        && !(fields.threadKey && (byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly))
+        && !(fields.threadKey && store.mutedUntil(fields.threadKey))
+      ) {
+        const autoMergeOut = await executeSafePrMerge({
+          throttle: this.githubThrottle,
+          prRef: askPrRef,
+          expectedHeadSha: askPr.headSha ?? null,
+          mergePolicy: "auto_admin_when_green",
+          allowAdminMerge: true,
+          config: this.config,
+          ghBin: this.config.bins?.gh ?? "gh",
+          run: this.deps.run ?? runCommand
+        }).catch(() => null);
+        if (autoMergeOut && (autoMergeOut.status === "merged" || autoMergeOut.status === "already_merged")) {
+          this.recordPrOutcome(autoMergeOut.prRef ?? askPrRef, this.mergeOutcomeRecord(autoMergeOut, autoMergeOut.headRefOid ?? askPr.headSha ?? null), { via: "live-action" });
+          store.resolveQuestion(question.id, `auto admin merged ${askPrRef}`);
+          this.resolveOutreach(question, "merged", "acted");
+          this.clearMergedPrCards(autoMergeOut.prRef ?? askPrRef, { exceptId: question.id });
+          const { prefs: updatedPrefs } = recordAutonomousSliceAction(store.preferences(), {
+            slice: null,
+            threadKey: fields.threadKey ?? null,
+            summary: clampText(`Auto Admin-merged ${askPrRef} (green, REVIEW_REQUIRED only)`, 160),
+            now: started
+          });
+          store.savePreferences(updatedPrefs);
+          store.recordAction({
+            kind: "pr-admin-merge",
+            playbook: "auto-admin-merge",
+            threadKey: fields.threadKey ?? null,
+            questionId: question.id,
+            prRef: askPrRef,
+            status: "done",
+            by: "supervisor",
+            reason: autoMergeOut.detail
+          });
+          continue;
         }
       }
       // Historical Owner-Decision Precedent Engine: auto-resolve read-only permissions

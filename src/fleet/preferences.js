@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { clampText, clampTextLines, redactSecrets } from "./contracts.js";
 
-export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves"]);
+export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves", "auto_admin_when_green"]);
 export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resume_owner"]);
 export const CADENCE_MODES = Object.freeze(["off", "quiet_until_ready", "balanced", "detailed"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
@@ -258,7 +258,12 @@ export const DEFERRAL_ANSWERS = new Set([
 const PROMPT_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
 const DISMISSAL_PROMPT_STREAK = 3;
 const SLICE_GRADUATION_STREAK = 3;
+const ADMIN_MERGE_REMEMBER_STREAK = 2;
+const ADMIN_MERGE_AUTO_STREAK = 3;
 const AUTONOMOUS_LOG_MAX = 50;
+const ADMIN_MERGE_SEEN_MAX = 64;
+const ADMIN_MERGE_ANSWER_RE = /\b(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin)\b/i;
+const ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|do\s+not\s+admin[- ]?merge|don['’]?t\s+admin[- ]?merge|keep\s+(?:human\s+)?review)\b/i;
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -313,7 +318,8 @@ export function defaultPreferences(env = process.env) {
     autoSlices,
     streaks: {
       dismissals: 0,
-      slices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, { approvals: 0, vetoes: 0 }]))
+      slices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, { approvals: 0, vetoes: 0 }])),
+      adminMergeReviewWaiver: { approvals: 0, vetoes: 0, seenKeys: [] }
     },
     dismissedPrompts: {},
     ciMergeWatchPrompt: null,
@@ -335,7 +341,7 @@ export function normalizePreferences(raw) {
   const mergePolicy = MERGE_POLICIES.includes(raw.mergePolicy) ? raw.mergePolicy : base.mergePolicy;
   const allowAdminMergeOnOwnerApproval = typeof raw.allowAdminMergeOnOwnerApproval === "boolean"
     ? raw.allowAdminMergeOnOwnerApproval
-    : mergePolicy === "admin_when_owner_approves";
+    : (mergePolicy === "admin_when_owner_approves" || mergePolicy === "auto_admin_when_green");
   const defaultPermittedNudges = DEFAULT_NUDGE_MODES.includes(raw.defaultPermittedNudges)
     ? raw.defaultPermittedNudges
     : base.defaultPermittedNudges;
@@ -378,9 +384,18 @@ export function normalizePreferences(raw) {
       }
     }
   }
+  const rawAdminWaiver = isObject(raw.streaks?.adminMergeReviewWaiver) ? raw.streaks.adminMergeReviewWaiver : null;
+  const seenKeys = Array.isArray(rawAdminWaiver?.seenKeys)
+    ? [...new Set(rawAdminWaiver.seenKeys.map((k) => clampText(String(k ?? "").trim().toLowerCase(), 140)).filter(Boolean))].slice(-ADMIN_MERGE_SEEN_MAX)
+    : [];
   const streaks = {
     dismissals: Number.isInteger(raw.streaks?.dismissals) && raw.streaks.dismissals >= 0 ? raw.streaks.dismissals : 0,
-    slices: { ...base.streaks.slices }
+    slices: { ...base.streaks.slices },
+    adminMergeReviewWaiver: {
+      approvals: Number.isInteger(rawAdminWaiver?.approvals) && rawAdminWaiver.approvals >= 0 ? rawAdminWaiver.approvals : 0,
+      vetoes: Number.isInteger(rawAdminWaiver?.vetoes) && rawAdminWaiver.vetoes >= 0 ? rawAdminWaiver.vetoes : 0,
+      seenKeys
+    }
   };
   if (isObject(raw.streaks?.slices)) {
     for (const key of Object.keys(SAFE_SLICES)) {
@@ -583,8 +598,50 @@ export function recordPreferenceSignal(rawPrefs, { type, question = null, answer
     return prefs;
   }
 
+  if (type === "admin_merge") {
+    const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+    const dedupeKey = clampText(String(prRef ?? question?.prRef ?? question?.id ?? "").trim().toLowerCase(), 140);
+    if (!dedupeKey || !waiver.seenKeys.includes(dedupeKey)) {
+      waiver.approvals += 1;
+      if (dedupeKey) {
+        waiver.seenKeys = [...waiver.seenKeys, dedupeKey].slice(-ADMIN_MERGE_SEEN_MAX);
+      }
+    }
+    prefs.streaks.adminMergeReviewWaiver = waiver;
+    return prefs;
+  }
+
+  if (type === "admin_merge_veto") {
+    const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+    waiver.approvals = 0;
+    waiver.vetoes += 1;
+    prefs.streaks.adminMergeReviewWaiver = waiver;
+    if (prefs.mergePolicy === "auto_admin_when_green") {
+      prefs.mergePolicy = "admin_when_owner_approves";
+    }
+    return prefs;
+  }
+
   if (type === "answer") {
     prefs.streaks.dismissals = 0;
+    const contextText = [question?.title, question?.body, question?.prRef].filter(Boolean).join(" ");
+    if (ADMIN_MERGE_ANSWER_RE.test(normalizedAnswer)) {
+      const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+      const dedupeKey = clampText(String(prRef ?? question?.prRef ?? question?.id ?? "").trim().toLowerCase(), 140);
+      if (!dedupeKey || !waiver.seenKeys.includes(dedupeKey)) {
+        waiver.approvals += 1;
+        if (dedupeKey) waiver.seenKeys = [...waiver.seenKeys, dedupeKey].slice(-ADMIN_MERGE_SEEN_MAX);
+      }
+      prefs.streaks.adminMergeReviewWaiver = waiver;
+    } else if ((question?.prRef || /\b(?:merge|review|approve)\b/i.test(contextText)) && ADMIN_MERGE_VETO_RE.test(normalizedAnswer)) {
+      const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+      waiver.approvals = 0;
+      waiver.vetoes += 1;
+      prefs.streaks.adminMergeReviewWaiver = waiver;
+      if (prefs.mergePolicy === "auto_admin_when_green") {
+        prefs.mergePolicy = "admin_when_owner_approves";
+      }
+    }
     const slice = classifyQuestionSlice(question);
     if (slice && AFFIRMATIVE_ANSWERS.has(normalizedAnswer)) {
       const entry = prefs.streaks.slices[slice] ?? { approvals: 0, vetoes: 0 };
@@ -666,7 +723,18 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
       if (MERGE_POLICIES.includes(next)) {
         prefs.mergePolicy = next;
         prefs.ciMergeWatchPrompt = null;
+        if (next === "admin_when_owner_approves" || next === "auto_admin_when_green") {
+          prefs.allowAdminMergeOnOwnerApproval = true;
+        }
       }
+      return prefs;
+    }
+    if (choice === "veto:auto_admin_when_green") {
+      prefs.mergePolicy = "admin_when_owner_approves";
+      const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+      waiver.approvals = 0;
+      waiver.vetoes += 1;
+      prefs.streaks.adminMergeReviewWaiver = waiver;
       return prefs;
     }
   }
@@ -691,12 +759,12 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
     prefs.mergePolicy = patch.mergePolicy;
     prefs.ciMergeWatchPrompt = null;
     if (typeof patch.allowAdminMergeOnOwnerApproval !== "boolean") {
-      prefs.allowAdminMergeOnOwnerApproval = patch.mergePolicy === "admin_when_owner_approves";
+      prefs.allowAdminMergeOnOwnerApproval = patch.mergePolicy === "admin_when_owner_approves" || patch.mergePolicy === "auto_admin_when_green";
     }
   }
   if (typeof patch.allowAdminMergeOnOwnerApproval === "boolean") {
     prefs.allowAdminMergeOnOwnerApproval = patch.allowAdminMergeOnOwnerApproval;
-    if (!patch.allowAdminMergeOnOwnerApproval && prefs.mergePolicy === "admin_when_owner_approves") {
+    if (!patch.allowAdminMergeOnOwnerApproval && (prefs.mergePolicy === "admin_when_owner_approves" || prefs.mergePolicy === "auto_admin_when_green")) {
       prefs.mergePolicy = "manual_confirm";
     }
   }
@@ -954,5 +1022,118 @@ export function buildProgressivePreferenceCards(rawPrefs, { now = Date.now() } =
     });
   }
 
+  const adminWaiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+  const adminRememberId = "pref:merge:admin_when_owner_approves";
+  if (!prefs.allowAdminMergeOnOwnerApproval
+      && adminWaiver.approvals >= ADMIN_MERGE_REMEMBER_STREAK
+      && (adminWaiver.vetoes ?? 0) === 0
+      && !isSnoozed(prefs, adminRememberId, now)) {
+    cards.push({
+      id: adminRememberId,
+      questionId: null,
+      kind: "preference",
+      kindLabel: "Preference",
+      headline: "Remember Admin merge on your PR approvals?",
+      summary: `You used Admin merge ${adminWaiver.approvals} times with 0 overrides when only a required human review remained. Want Supervisor to waive REVIEW_REQUIRED automatically whenever you approve a merge?`,
+      recommendation: "Learned from your recent merge history. Runs full live CI/conflict/head preflight every time.",
+      brief: {
+        context: `${adminWaiver.approvals} Admin merge approvals with 0 overrides`,
+        whatChanged: "When you approve a green PR blocked only by REVIEW_REQUIRED, Supervisor will run safe Admin merge automatically instead of halting.",
+        decision: "Remember Admin merge for your approvals or keep asking each time?"
+      },
+      suggestedReplies: [],
+      canReply: false,
+      threadKey: null,
+      threadKeys: [],
+      repo: null,
+      branch: null,
+      workspace: null,
+      prRef: null,
+      prUrl: null,
+      prNumber: null,
+      headSha: null,
+      ciState: null,
+      mergeState: null,
+      noticedAt: iso(now),
+      answerIn: "here",
+      risky: false,
+      options: ["Remember this", "Keep asking"],
+      primaryAction: { op: "preference", label: "Remember this", value: "mergePolicy:admin_when_owner_approves", destructive: false },
+      secondaryAction: { op: "preference", label: "Keep asking", value: `keep:${adminRememberId}`, destructive: false },
+      timeline: [
+        { at: iso(now), label: "Learned habit", detail: `${adminWaiver.approvals} Admin merge approvals · 0 overrides` }
+      ],
+      resources: [],
+      openChat: null
+    });
+  }
+
+  const autoAdminId = "pref:merge:auto_admin_when_green";
+  if (prefs.allowAdminMergeOnOwnerApproval
+      && prefs.mergePolicy !== "auto_admin_when_green"
+      && adminWaiver.approvals >= ADMIN_MERGE_AUTO_STREAK
+      && (adminWaiver.vetoes ?? 0) === 0
+      && !isSnoozed(prefs, autoAdminId, now)) {
+    cards.push({
+      id: autoAdminId,
+      questionId: null,
+      kind: "preference",
+      kindLabel: "Preference",
+      headline: "Auto Admin-merge green, review-only PRs?",
+      summary: `You consistently Admin-merge (${adminWaiver.approvals}× with 0 overrides) when CI & checks are green and only REVIEW_REQUIRED remains. Want Supervisor to auto Admin-merge those PRs without interrupting you?`,
+      recommendation: "Learned from your history. Only waives REVIEW_REQUIRED after live preflight confirms green checks, mergeable, non-draft, and 0 unresolved threads; revert anytime.",
+      brief: {
+        context: `${adminWaiver.approvals} consistent Admin merge decisions · 0 overrides`,
+        whatChanged: "Supervisor can automatically Admin-merge green, mergeable, non-draft PRs whose only remaining GitHub gate is REVIEW_REQUIRED instead of asking you on every PR.",
+        decision: "Enable auto Admin-merge for green review-only PRs or keep confirming each PR?"
+      },
+      suggestedReplies: [],
+      canReply: false,
+      threadKey: null,
+      threadKeys: [],
+      repo: null,
+      branch: null,
+      workspace: null,
+      prRef: null,
+      prUrl: null,
+      prNumber: null,
+      headSha: null,
+      ciState: null,
+      mergeState: null,
+      noticedAt: iso(now),
+      answerIn: "here",
+      risky: false,
+      options: ["Auto Admin-merge", "Keep confirming"],
+      primaryAction: { op: "preference", label: "Auto Admin-merge", value: "mergePolicy:auto_admin_when_green", destructive: false },
+      secondaryAction: { op: "preference", label: "Keep confirming", value: `keep:${autoAdminId}`, destructive: false },
+      timeline: [
+        { at: iso(now), label: "Learned habit", detail: `${adminWaiver.approvals} Admin merge approvals · 0 overrides` }
+      ],
+      resources: [],
+      openChat: null
+    });
+  }
+
   return cards;
+}
+
+// Seeds the dynamic admin-merge streak from mined historical habits without
+// double-counting or overriding an owner veto.
+export function syncLearnedMergeHabitsToPreferences(rawPrefs, { minedHabits = [], precedents = [] } = {}) {
+  const prefs = normalizePreferences(rawPrefs);
+  const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+  if ((waiver.vetoes ?? 0) > 0) return { prefs, updated: false };
+  const fromHabits = (Array.isArray(minedHabits) ? minedHabits : []).find((h) => h?.id === "mined_owner_is_reviewer_and_admin_merge");
+  const fromPrecs = (Array.isArray(precedents) ? precedents : []).find((p) => p?.id === "mined_owner_is_reviewer_and_admin_merge");
+  if ((fromPrecs?.vetoCount ?? 0) > 0) return { prefs, updated: false };
+  const observed = Math.max(
+    Number(fromHabits?.sessionCount) || 0,
+    Number(fromPrecs?.approvalCount) || 0
+  );
+  if (observed > waiver.approvals) {
+    waiver.approvals = observed;
+    prefs.streaks.adminMergeReviewWaiver = waiver;
+    return { prefs, updated: true };
+  }
+  return { prefs, updated: false };
 }
