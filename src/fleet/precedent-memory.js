@@ -1548,12 +1548,14 @@ export class OwnerPrecedentStore {
       }
     }
 
-    // 1c. Deterministic non-red-line continuation for idle-report asks whose ONLY
-    // actionable choice is a pure continuation ("continue", "continue verification",
-    // "continue recovery") — Hard Red Lines already ran above and returned early.
+    // 1c. Deterministic non-red-line continuation for REVIEWED idle-report asks whose
+    // ONLY actionable choice after review is a pure continuation/verification step
+    // ("continue", "continue verification", "continue recovery") — never intercepting
+    // unreviewed `decisionsGate` ask-owner escalations or product/approval choices.
     if (
       question?.kind === "agent-ask"
       && question?.playbook === "idle-report"
+      && Boolean(question?.reviewedAt)
       && !question?.mergeAsk
       && !question?.meta?.ownerGate
       && question?.meta?.ownerBlocker !== "true"
@@ -1566,8 +1568,11 @@ export class OwnerPrecedentStore {
         && /^(?:continue(?:\s+(?:verification|recovery|investigation|work|working|watching|checking|monitoring))?|keep\s+going|resume|proceed)$/i.test(realOptions[0])
         ? realOptions[0]
         : null;
+      const askTitle = String(question.title ?? "");
+      const isContinueTitle = /\b(?:continue|resume|keep\s+going|hosted\s+verification|re-?run\s+(?:ci|checks|verification))\b/i.test(askTitle)
+        && !/\b(?:pricing|choose|approve|sign[- ]?off|passkey|touch\s*id|paste\s+.*code|refund|restore|credentials?|secret)\b/i.test(askTitle);
       const idleContPrec = this.state.precedents.find((p) => p.id === "prec_idle_continue");
-      if (continueOpt && (!idleContPrec || (idleContPrec.vetoCount ?? 0) === 0)) {
+      if (continueOpt && isContinueTitle && (!idleContPrec || (idleContPrec.vetoCount ?? 0) === 0)) {
         return {
           matched: true,
           source: "deterministic-idle-continue",

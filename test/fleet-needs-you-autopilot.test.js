@@ -99,6 +99,7 @@ test("evaluateCandidate auto-continues single-action non-red-line idle-report co
       id: "fq_cont1",
       kind: "agent-ask",
       playbook: "idle-report",
+      reviewedAt: "2026-12-06T18:55:00.000Z",
       title: "buildbetter #11240: authorize hosted verification?",
       body: "PR #11240 focused tests pass; hosted verification run was incomplete.",
       options: ["continue verification", "open thread"]
@@ -109,12 +110,27 @@ test("evaluateCandidate auto-continues single-action non-red-line idle-report co
   assert.equal(autoContinue.source, "deterministic-idle-continue");
   assert.equal(autoContinue.answer, "continue verification");
 
+  // Unreviewed decisionsGate ask-owner escalations MUST NOT be intercepted.
+  const unreviewedPricing = await store.evaluateCandidate({
+    question: {
+      id: "fq_unrev",
+      kind: "agent-ask",
+      playbook: "idle-report",
+      title: "Need owner call",
+      body: "Waiting for product call on pricing.",
+      options: ["continue", "open thread"]
+    },
+    thread: { key: "paseo:srv.c0", lastAgentText: "Waiting for product call on pricing." }
+  }, { decisionsConfig: { enabled: false } });
+  assert.equal(unreviewedPricing.matched, false);
+
   // Multi-option owner decision MUST NOT auto-answer.
   const multiChoice = await store.evaluateCandidate({
     question: {
       id: "fq_multi",
       kind: "agent-ask",
       playbook: "idle-report",
+      reviewedAt: "2026-12-06T18:55:00.000Z",
       title: "buildbetter #11242: cut staging release?",
       body: "Should I cut staging release now or wait for next cut?",
       options: ["continue", "wait for next cut", "open thread"]
@@ -129,7 +145,8 @@ test("evaluateCandidate auto-continues single-action non-red-line idle-report co
       id: "fq_prod",
       kind: "agent-ask",
       playbook: "idle-report",
-      title: "buildbetter: deploy to production?",
+      reviewedAt: "2026-12-06T18:55:00.000Z",
+      title: "buildbetter: continue deploy to production?",
       body: "Ready to deploy to production now.",
       options: ["continue", "open thread"]
     },
