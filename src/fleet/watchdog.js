@@ -36,7 +36,11 @@ const DEPENDENCY_BLOCKER_RE = new RegExp([
   String.raw`\b(?:(?:origin\/)?main|master|default\s+branch)\s+(?:is|remains?)\s+(?:red|broken|failing)\b`,
   String.raw`\b(?:production\s+gate|deploy(?:ment)?|release|pipeline|pr|branch|workstream|task)\s+(?:is\s+)?blocked\s+(?:on|by)\s+(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?|staging|ci|another\s+(?:agent|pr|branch|session|workstream)|upstream|pr\s*#\d+|https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/pull\/\d+|buildbot\d?)\b`,
   String.raw`\b(?:couldn['’]?t|could\s+not|cannot|can['’]?t|unable\s+to)\s+(?:complete|finish|deploy|ship|merge|proceed|continue)\b[^.!?\n]{0,90}\bblocked\s+(?:on|by)\b`,
-  String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`
+  String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`,
+  String.raw`\b(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:(?:tell|notify|ping|let)\s+(?:me|us)(?:\s+know)?(?=\s+(?:when|once)\b)|(?:unblock|free|clear|fix|finish)\s+(?:the\s+)?(?:disk|space|cleanup|host|queue|blocker|buildbot ?3|bb3|main|ci|pipeline|deploy|infra|pulumi|terraform|pr)\b)`,
+  String.raw`\bwaiting\s+(?:on|for)\s+(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host)\b`,
+  String.raw`\b(?:buildbot ?3|bb3)\s+(?:(?:(?:disk\s+)?cleanup|recovery|reclaim)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)|queue\s+(?:is\s+)?(?:paused|blocked|stalled|backed\s+up))\b`,
+  String.raw`\b(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free\b`
 ].join("|"), "i");
 
 const LOCAL_PERMISSION_SNAG_RE = /\b(?:i\s+(?:do not|don['’]?t)\s+have\s+(?:write\s+)?(?:access|permission)|permission denied|operation not permitted|\beacces\b|\beperm\b|read[- ]only file system|blocked by (?:a |the )?(?:sandbox|hook|guard)|outside (?:your |the )?(?:workspace|allowed|sandbox))\b/i;
@@ -48,18 +52,144 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|upstream|dependency|pr\s*#?\d+|branch)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|are\s+now\s+|now\s+|back\s+to\s+)?(?:green|fixed|resolved|passing|healthy|unblocked|merged|applied|cleared)\b`,
   String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
 ].join("|"), "i");
+const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:(?:now\s+has|is\s+up\s+to)\s+(?:[5-9]\d|\d{3,})\s*(?:gb|gib)\s+free|(?:is\s+|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again))|queue\s+is\s+moving\s+again)\b/i;
+const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|enospc|cleanup|space|queue|host|50\s*gib)\b/i;
 
-function dependencyResolvedByLine(depLine, line) {
+const PENDING_AFTER_CONDITION_RE = /\b(?:approv(?:es?|al)|confirm(?:s|ation)?|signs?\s*off|sign-?off|allows?|grants?|finish(?:es)?|completes?|clears?|frees?|runs?|applies?|apply|merges?|unblocks?|reclaims?|recovers?|resolves?|fixes?|fix|passes?|pass|succeeds?|succeed|gives?|says?|say|go[- ]?ahead|permission|review)\b/i;
+const COMPLETED_PAST_AFTER_RE = /\b(?:approved|confirmed|signed\s*off|allowed|granted|finished|completed|cleared|freed|ran|applied|merged|unblocked|reclaimed|recovered|resolved|fixed|passed|succeeded|gave|said|reviewed|was|were|had|did)\b/i;
+
+function matchNonConditionalResolution(line, regex) {
   const s = String(line ?? "");
-  if (!s || !DEPENDENCY_RESOLVED_RE.test(s)) return false;
+  if (!s) return false;
+  const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
+  const re = new RegExp(regex.source, flags);
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const prefix = s.slice(Math.max(0, m.index - 80), m.index);
+    const clausePrefix = prefix.split(/[.;!?\n]/).at(-1) ?? prefix;
+    const suffix = s.slice(m.index + m[0].length, m.index + m[0].length + 80);
+    const clauseSuffix = suffix.split(/[.;!?\n]/)[0] ?? suffix;
+    const nextPunct = s.slice(m.index + m[0].length).match(/[.;!?\n]/);
+    const endsWithQuestion = nextPunct?.[0] === "?";
+    const interrogativeBefore = /^\s*(?:is|are|was|were|has|have|had|did|do|does|can|could|will|would|should|whether)\b/i.test(clausePrefix)
+      || /\b(?:whether|asking\s+if|wondering\s+if|check(?:ing)?\s+if|verify(?:ing)?\s+if)\b/i.test(clausePrefix);
+    const conditionalBefore = endsWithQuestion
+      || interrogativeBefore
+      || /\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
+      || /\bafter\b[^,]*$/i.test(clausePrefix);
+    let conditionalAfter = /^\s*,?\s*(?:(?:only\s+)?(?:once|when|if)\b|unless\b|pending\b|waiting\s+(?:on|for)\b)/i.test(clauseSuffix);
+    if (!conditionalAfter) {
+      const afterMatch = /^\s*,?\s*(only\s+)?after\b([^,.;!?]{0,80})/i.exec(clauseSuffix);
+      if (afterMatch) {
+        const isOnlyAfter = Boolean(afterMatch[1]);
+        const afterClause = afterMatch[2] ?? "";
+        const hasFutureModal = /\b(?:will|must|needs?\s+to|has\s+to|should|pending|waiting)\b/i.test(afterClause);
+        const isCompletedPast = !hasFutureModal && COMPLETED_PAST_AFTER_RE.test(afterClause);
+        if (!isCompletedPast && (isOnlyAfter || hasFutureModal || PENDING_AFTER_CONDITION_RE.test(afterClause))) {
+          conditionalAfter = true;
+        }
+      }
+    }
+    if (!conditionalBefore && !conditionalAfter) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function dependencyResolvedByLine(depLine, line) {
+  const s = String(line ?? "");
+  if (!s) return false;
+  const dep = String(depLine ?? "");
+  const matchedGeneral = matchNonConditionalResolution(s, DEPENDENCY_RESOLVED_RE);
+  const isHostDiskBlocker = HOST_OR_DISK_BLOCKER_RE.test(dep);
+  const matchedHostCleanup = isHostDiskBlocker && matchNonConditionalResolution(s, HOST_CLEANUP_RESOLVED_RE);
+  if (!matchedGeneral && !matchedHostCleanup) return false;
+  if (matchedHostCleanup) return true;
+  const mentionsBlockerResolved = /\b(?:is\s+now\s+unblocked|(?:upstream|dependency|blocker)\b[^.!?\n]{0,30}\b(?:resolved|cleared|fixed|merged|unblocked))\b/i.test(s);
   const depPrNums = [...new Set([
-    ...[...String(depLine ?? "").matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
-    ...[...String(depLine ?? "").matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
+    ...[...dep.matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
+    ...[...dep.matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
   ])];
   if (depPrNums.length > 0) {
     const mentionsSamePr = depPrNums.some((num) => new RegExp(`(?:#${num}\\b|\\bpr\\s*#?${num}\\b|/pull/${num}\\b)`, "i").test(s));
-    const mentionsBlockerResolved = /\b(?:is\s+now\s+unblocked|(?:upstream|dependency|blocker)\b[^.!?\n]{0,30}\b(?:resolved|cleared|fixed|merged|unblocked))\b/i.test(s);
     return mentionsSamePr || mentionsBlockerResolved;
+  }
+  const depIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(dep);
+  const depIsInfraIac = /\b(?:pulumi|terraform)\b/i.test(dep);
+  if (isHostDiskBlocker && !depIsMain && !depIsInfraIac) {
+    return mentionsBlockerResolved || HOST_OR_DISK_BLOCKER_RE.test(s);
+  }
+  if (depIsMain && !isHostDiskBlocker && !depIsInfraIac) {
+    return mentionsBlockerResolved || /\b(?:(?:origin\/)?main|master|default\s+branch|ci|workflow|pipeline)\b/i.test(s);
+  }
+  if (depIsInfraIac && !isHostDiskBlocker && !depIsMain) {
+    return mentionsBlockerResolved || /\b(?:pulumi|terraform|infra(?:structure)?|deploy(?:ment)?|eks|cluster|iam)\b/i.test(s);
+  }
+  return true;
+}
+
+export function replyClearedDependencyWithoutRelapse(depLine, text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  const dep = String(depLine ?? "");
+  const rawSentences = s.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
+  const statements = [];
+  for (const sent of rawSentences) {
+    if (sent.endsWith("?")) {
+      statements.push(sent);
+      continue;
+    }
+    const clauses = sent
+      .split(/(?<=;)\s+|\s*,\s*(?=(?:but|however|yet|though|although|while|still|and|except)\b)|\s+\b(?=(?:but|however)\b)/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    statements.push(...clauses);
+  }
+  let lastResolvedIdx = -1;
+  for (let i = 0; i < statements.length; i += 1) {
+    if (dependencyResolvedByLine(dep, statements[i])) lastResolvedIdx = i;
+  }
+  if (lastResolvedIdx < 0) return false;
+  const relapseRe = /\b(?:blocked\s+again|still\s+blocked|remains?\s+blocked|(?:disk\s+)?cleanup\s+(?:is\s+)?(?:blocked|paused)|disk\s+(?:is\s+)?(?:still\s+)?full|out\s+of\s+(?:disk\s+)?space)\b/i;
+  const depPrNums = [...new Set([
+    ...[...dep.matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
+    ...[...dep.matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
+  ])];
+  const depIsHostDisk = HOST_OR_DISK_BLOCKER_RE.test(dep);
+  const depIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(dep);
+  const depIsInfraIac = /\b(?:pulumi|terraform)\b/i.test(dep);
+  const stmtMatchesWatchedDomain = (stmt) => {
+    if (depPrNums.length > 0) {
+      const mentionsSamePr = depPrNums.some((num) => new RegExp(`(?:#${num}\\b|\\bpr\\s*#?${num}\\b|/pull/${num}\\b)`, "i").test(stmt));
+      const mentionsOtherPr = /(?:#\d{1,7}\b|\bpr\s*#?\d{1,7}\b|\/pull\/\d{1,7}\b)/i.test(stmt);
+      if (mentionsOtherPr && !mentionsSamePr) return false;
+    }
+    const stmtIsHostDisk = HOST_OR_DISK_BLOCKER_RE.test(stmt);
+    const stmtIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(stmt);
+    const stmtIsInfraIac = /\b(?:pulumi|terraform|eks|iam|aws|gcp|ec2|s3|rds|kms|cluster|k8s|kubernetes|helm|cloudflare|vercel)\b/i.test(stmt);
+    const stmtGenericRelapse = /\b(?:blocked\s+again|still\s+blocked|remains?\s+blocked)\b/i.test(stmt)
+      && !stmtIsHostDisk
+      && !stmtIsMain
+      && !stmtIsInfraIac;
+    if (stmtGenericRelapse) return true;
+    if (depIsHostDisk && !depIsMain && !depIsInfraIac) {
+      return stmtIsHostDisk || (!stmtIsMain && !stmtIsInfraIac && (OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt)));
+    }
+    if (depIsMain && !depIsHostDisk && !depIsInfraIac) {
+      return stmtIsMain || (!stmtIsHostDisk && !stmtIsInfraIac && (OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt)));
+    }
+    if (depIsInfraIac && !depIsHostDisk && !depIsMain) {
+      return stmtIsInfraIac || (!stmtIsHostDisk && !stmtIsMain && (OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt)));
+    }
+    return true;
+  };
+  for (let j = lastResolvedIdx + 1; j < statements.length; j += 1) {
+    const stmt = statements[j];
+    const hasBlocker = DEPENDENCY_BLOCKER_RE.test(stmt) || OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt) || relapseRe.test(stmt);
+    if (hasBlocker && stmtMatchesWatchedDomain(stmt)) {
+      return false;
+    }
   }
   return true;
 }
@@ -349,18 +479,22 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
     || dependencyResolvedByLine(depLine, statements[depIdx].replace(DEPENDENCY_BLOCKER_RE, " "))
   );
   if (depLine && !depResolvedAfter) {
+    const waitingOnSibling = /\b(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\b/i.test(reportJoined);
     return {
       kind: "dependency-blocker",
       subkind: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)
         ? "main-red"
-        : /\b(?:pulumi|terraform|infra(?:structure)?|staging)\b/i.test(depLine)
+        : /\b(?:pulumi|terraform|infra(?:structure)?|staging|buildbot ?3|bb3|remote-dev)\b/i.test(depLine)
           ? "shared-infra"
           : "cross-agent-dependency",
       resolution: "coordinate-or-ask",
       playbook: "unblock-dependency",
+      waitingOnSibling,
       snagLabel: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)
         ? "red main branch"
-        : "external or shared-infra blocker",
+        : /\b(?:buildbot ?3|bb3|remote-dev)\b/i.test(depLine)
+          ? "BuildBot3 / remote-dev dependency"
+          : "external or shared-infra blocker",
       summary: clampText(redactSecrets(stripMarkdown(depLine)), 240),
       ownerBlocker: true
     };

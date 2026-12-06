@@ -101,6 +101,9 @@ final class FleetConsumer: ObservableObject {
   private var hasSupervisor = false
   /// When each `stillSending` wait ends.
   private var sendingDeadline: [String: Date] = [:]
+  /// The `stillSending` waits that are a Merge or Admin Merge (not an
+  /// answer): the hub's attempt on the card says when they are over.
+  private var mergeWaits: Set<String> = []
   /// One follow-up refresh while a tick runs: a tick that throws never emits
   /// its "fleet" event, and `running` must not stick.
   private var runningRecheck: Task<Void, Never>?
@@ -174,32 +177,50 @@ final class FleetConsumer: ObservableObject {
 
   /// Step 1 of owner-only Admin Merge: runs live GitHub preflight on the hub
   /// to verify CI green, clean mergeability, and that ONLY required review is waived.
+  /// Every outcome lands in the card's note: a refusal (throttled until when,
+  /// review policy, head moved), a closed card and what replaced it, a merge
+  /// of the same PR already running, or a preview with no confirmation.
   func previewAdminMerge(_ question: FleetQuestion) async -> FleetAdminMergeOutcome? {
     let id = question.id
+    if let pending = pendingMergeNote(id) {
+      report(question, pending.text, isError: pending.isError)
+      return nil
+    }
     guard !inFlight.contains(id), !stillSending.contains(id) else { return nil }
     inFlight.insert(id)
     defer { inFlight.remove(id) }
-    notes[id] = nil
+    notes[id] = FleetNote(text: "Checking the PR live on GitHub before Admin Merge…", isError: false)
 
     let cardId = cardBriefs[id]?.id ?? id
     let encoded = cardId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardId
-    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 45)
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 90)
     req.httpBody = try? JSONSerialization.data(withJSONObject: ["preview": true])
     do {
-      let (data, response) = try await URLSession.shared.data(for: req)
+      let (data, response) = try await send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       let decoded = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data)
-      if let state = decoded?.state { apply(state) }
+      if let state = decoded?.state { apply(state) } else { await refresh() }
       if (200..<300).contains(code), let outcome = decoded?.result {
         if !outcome.ok {
-          report(question, outcome.detail ?? "Admin Merge preflight blocked.", isError: true)
+          // A merge of this PR already running is news, not a failure.
+          report(question, outcome.detail ?? "Admin Merge preflight refused. Nothing was merged.", isError: outcome.status != "in_progress")
+          return outcome
         }
+        guard outcome.consent != nil else {
+          report(question, "Admin Merge preview came back without a confirmation, so nothing can be merged. Preview again.", isError: true)
+          return nil
+        }
+        notes[id] = nil
         return outcome
       }
-      report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge preview failed.", isError: true)
+      report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge preview failed (HTTP \(code)). Nothing was merged.", isError: true)
+      return nil
+    } catch let error as URLError where error.code == .timedOut {
+      report(question, "Admin Merge preview is still checking GitHub. Nothing was merged; its result will show on this card.", isError: false)
+      await refresh()
       return nil
     } catch {
-      report(question, "Couldn't reach the supervisor for Admin Merge preview.", isError: true)
+      report(question, "Couldn't reach the supervisor for Admin Merge preview. Nothing was merged.", isError: true)
       return nil
     }
   }
@@ -207,29 +228,96 @@ final class FleetConsumer: ObservableObject {
   /// Step 2 of owner-only Admin Merge: executes the single-use previewed consent token.
   func confirmAdminMerge(_ question: FleetQuestion, consent: FleetAdminMergeConsent) async {
     let id = question.id
-    guard !inFlight.contains(id), !stillSending.contains(id) else { return }
+    guard !inFlight.contains(id), !stillSending.contains(id) else {
+      report(question, "This card's last action is still running. Its result will show here.", isError: false)
+      return
+    }
     inFlight.insert(id)
     defer { inFlight.remove(id) }
-    notes[id] = nil
+    notes[id] = FleetNote(text: "Admin Merge running: checking the PR live, then merging…", isError: false)
 
     let cardId = cardBriefs[id]?.id ?? id
     let encoded = cardId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardId
-    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 60)
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 150)
     req.httpBody = try? JSONSerialization.data(withJSONObject: ["consent": consent.payload])
     do {
-      let (data, response) = try await URLSession.shared.data(for: req)
+      let (data, response) = try await send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       let decoded = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data)
       if let state = decoded?.state { apply(state) } else { await refresh() }
       if (200..<300).contains(code), let outcome = decoded?.result {
-        report(question, outcome.detail ?? (outcome.ok ? "Merged via Admin Merge." : "Admin Merge halted."), isError: !outcome.ok)
+        report(question, outcome.detail ?? (outcome.ok ? "Merged via Admin Merge." : "Admin Merge halted. Nothing was merged."), isError: !outcome.ok)
       } else {
-        report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge failed.", isError: true)
+        report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge failed (HTTP \(code)). Check GitHub before retrying.", isError: true)
       }
+    } catch let error as URLError where error.code == .timedOut {
+      markStillSending(id)
+      mergeWaits.insert(id)
+      report(question, "Admin Merge is still running on the fleet computer. Its result will show on this card; don't confirm again.", isError: false)
+      await refresh()
     } catch {
       report(question, "Couldn't confirm Admin Merge result. Check GitHub before retrying.", isError: true)
       await refresh()
     }
+  }
+
+  /// The card's own Merge (op "merge" or "merge_and_deploy"): the hub's
+  /// guarded merge, one attempt per PR across every card. Never sent as an
+  /// answer, which would merge nothing.
+  func mergeCard(_ question: FleetQuestion, op: String = "merge") async {
+    let id = question.id
+    if let pending = pendingMergeNote(id) {
+      report(question, pending.text, isError: pending.isError)
+      return
+    }
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return }
+    inFlight.insert(id)
+    defer { inFlight.remove(id) }
+    notes[id] = FleetNote(text: "Merge running: checking the PR live on GitHub first…", isError: false)
+
+    let cardId = cardBriefs[id]?.id ?? id
+    var req = request(path: Self.cardActPath(cardId), method: "POST", timeout: 150)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["op": op])
+    do {
+      let (data, response) = try await send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
+      let note = Self.mergeActNote(statusCode: code, data: data)
+      report(question, note.text, isError: note.isError)
+    } catch let error as URLError where error.code == .timedOut {
+      markStillSending(id)
+      mergeWaits.insert(id)
+      report(question, "Merge is still running on the fleet computer. Its result will show on this card; don't merge again.", isError: false)
+      await refresh()
+    } catch {
+      report(question, "Couldn't reach the supervisor. Nothing was merged.", isError: true)
+    }
+  }
+
+  /// A Merge or Admin Merge that timed out here and has since finished on
+  /// the hub (halted keeps its question open): stop waiting, re-enable the
+  /// card, and show the hub's outcome instead of "still running".
+  private func reconcileMergeWaits(_ state: FleetState) {
+    for id in mergeWaits {
+      // Its own card, or (duplicate cards collapse into one) the card for
+      // the same PR, which carries that PR's attempt.
+      let pr = state.questions.first(where: { $0.id == id })?.prRef?.lowercased()
+      let attempt = cardBriefs[id]?.mergeAttempt
+        ?? pr.flatMap { ref in cardBriefs.values.first(where: { $0.prRef?.lowercased() == ref && $0.mergeAttempt != nil })?.mergeAttempt }
+      guard let attempt, !attempt.isPending else { continue }
+      stillSending.remove(id)
+      sendingDeadline[id] = nil
+      mergeWaits.remove(id)
+      if let note = Self.mergeAttemptNote(attempt) { notes[id] = note } else { notes[id] = nil }
+    }
+    mergeWaits.formIntersection(stillSending)
+  }
+
+  /// A Merge or Admin Merge of this card's PR already running (from any
+  /// card): what to show instead of sending another.
+  private func pendingMergeNote(_ id: String) -> FleetNote? {
+    guard let attempt = cardBriefs[id]?.mergeAttempt, attempt.isPending else { return nil }
+    return Self.mergeAttemptNote(attempt)
   }
 
   private func decide(_ question: FleetQuestion, body: [String: Any], dismissed: Bool) async {
@@ -1210,6 +1298,7 @@ final class FleetConsumer: ObservableObject {
     }
     openQuestionIDs = Set(state.questions.map(\.id))
     cardBriefs = Dictionary(state.cards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    reconcileMergeWaits(state)
     reconcileQuestionItems(closed: oldQuestions.map(\.id).filter { !open.contains($0) })
     threads = state.threads
     activityEvents = state.activityEvents
@@ -1484,6 +1573,44 @@ final class FleetConsumer: ObservableObject {
     fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     if let date = fractional.date(from: value) { return date }
     return ISO8601DateFormatter().date(from: value)
+  }
+
+  /// What a card Merge's reply says, for its note: the hub's own detail
+  /// (merged, halted with the reason, joined the running merge), a closed
+  /// card and what replaced it, or the HTTP failure.
+  static func mergeActNote(statusCode: Int, data: Data) -> FleetNote {
+    let result = (try? JSONDecoder().decode(FleetCardActResponse.self, from: data))?.result
+    switch statusCode {
+    case 200..<300:
+      guard let result else { return FleetNote(text: "The supervisor gave no merge result. Check the PR before trying again.", isError: true) }
+      let merged = result.status == "merged" || result.status == "already_merged"
+      let watching = result.status == "watching_ci" || result.status == "queued_when_green"
+      let fallback = merged ? "Merged." : watching ? "Waiting for CI, then merging." : "Not merged."
+      return FleetNote(text: result.detail ?? fallback, isError: !(result.ok || merged || watching))
+    case 401:
+      return FleetNote(text: "Daemon sign-in failed. Nothing was merged.", isError: true)
+    case 503:
+      return FleetNote(text: "Supervisor isn't available. Nothing was merged.", isError: true)
+    default:
+      return FleetNote(text: serverError(data) ?? "Merge failed (HTTP \(statusCode)). Nothing was merged.", isError: true)
+    }
+  }
+
+  /// The hub's merge attempt for a card's PR, as its note: running,
+  /// merged, or the exact reason it stopped. Nil when there is none.
+  static func mergeAttemptNote(_ attempt: FleetMergeAttempt?) -> FleetNote? {
+    guard let attempt else { return nil }
+    let what = attempt.kind == "admin_merge" ? "Admin Merge" : (attempt.kind == "admin_merge_preview" ? "Admin Merge check" : "Merge")
+    switch attempt.status {
+    case "pending":
+      return FleetNote(text: attempt.detail ?? "\(what) is running. Its result will show here.", isError: false)
+    case "merged":
+      return FleetNote(text: attempt.detail ?? "Merged.", isError: false)
+    case "previewed", "watching":
+      return attempt.detail.map { FleetNote(text: $0, isError: false) }
+    default:
+      return FleetNote(text: attempt.detail ?? "\(what) stopped. Nothing was merged.", isError: true)
+    }
   }
 
   private static func serverError(_ data: Data) -> String? {

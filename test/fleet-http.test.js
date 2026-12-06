@@ -271,3 +271,33 @@ test("dashboard navigation exposes the Supervisor entry point", async (t) => {
   assert.equal(overview.status, 200, "Supervisor's destination remains available");
   assert.match(await overview.text(), /Supervisor/);
 });
+
+// 2026-12-03: "merge" tapped on an outreach copy of a PR's merge card was
+// sent as an answer, which merges nothing. The owner's tap runs the card's
+// guarded Merge instead, and its refusal comes back to the device.
+test("an owner's outreach Merge on a PR merge card runs the card's guarded Merge and reports its outcome", async (t) => {
+  const { fleet, runtime, url } = await boot(t);
+  const baseState = fleet.getState.bind(fleet);
+  fleet.getState = () => {
+    const s = baseState();
+    s.questions.push({ id: "fq_ready", dedupeKey: "reconcile:x", kind: "ready", threadKey: "paseo:h.a", prRef: "o/r#9", title: "only a human approval left", body: "", options: ["merge", "open thread", "dismiss"], status: "open", answer: null, createdAt: "2026-09-26T00:00:00.000Z" });
+    return s;
+  };
+  const acts = [];
+  fleet.actCard = async (id, input) => {
+    acts.push([id, input.op, input.actor]);
+    return { ok: false, kind: "merge", status: "halted", reason: "github_rate_limited", detail: "Not merged: o/r#9. GitHub's GraphQL rate limit for this account is used up until 15:08 UTC." };
+  };
+  const item = runtime.outreach.append({
+    type: "fleet-question", sourceRef: { kind: "fleet", id: "fq_ready" }, title: "only a human approval left", summary: "",
+    needsDecision: true, actions: ["merge", "open thread", "dismiss"], dedupeOpen: true
+  });
+  // The Mac app's own outreach client says who it is: the owner's tap.
+  const raw = await fetch(url + "/outreach/" + item.id + "/act", { method: "POST", headers: { ...AUTH, "X-OpenAGI-Client": "openagi-mac" }, body: JSON.stringify({ action: "merge" }) });
+  const res = { status: raw.status, body: await raw.json() };
+  assert.equal(res.status, 409);
+  assert.match(res.body.error, /until 15:08 UTC/);
+  assert.deepEqual(acts, [["fq_ready", "merge", "owner"]]);
+  assert.equal(fleet.calls.filter(([name]) => name === "answerQuestion").length, 0, "never sent as an answer");
+  assert.equal(runtime.outreach.get(item.id).status, "unseen", "still actionable");
+});

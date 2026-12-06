@@ -374,6 +374,24 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                     "queue": ["revision": 3, "items": items, "ended": []]])
                 return
             }
+            if ProcessInfo.processInfo.arguments.contains("--ui-rich-chat") {
+                // A compact reply: the tools it used, a table that has to
+                // fit a phone, a list and a code block. Synthetic.
+                let reply = "## Fleet summary\n\nTwo sessions need you; the rest are green.\n\n"
+                    + "| Session | State | Next step |\n|---|---|---|\n"
+                    + "| docs-build | Waiting on CI | Merge once the synthetic docs check passes and the preview link opens |\n"
+                    + "| qa-bucket | Needs you | Approve the rename of the synthetic staging bucket |\n"
+                    + "| api-tests | Green | Nothing to do |\n\n"
+                    + "- Review **qa-bucket** first.\n- Then merge `docs-build`.\n\n"
+                    + "```\nopenagi fleet status --synthetic\n```"
+                finish(object: ["thread": "agent", "messages": [
+                    ["id": "rich-one", "role": "user", "text": "How is the fleet?", "at": Self.date],
+                    ["id": "rich-two", "role": "assistant", "text": reply, "at": Self.date,
+                     "tools": [["name": "fleet_status", "ok": true], ["name": "github_pr_checks", "ok": true],
+                               ["name": "github_pr_checks", "ok": true], ["name": "web_search", "ok": false]]]
+                ]])
+                return
+            }
             if ProcessInfo.processInfo.arguments.contains("--ui-long-chat") {
                 finish(object: ["thread": "agent", "messages": [
                     ["id": "history-one", "role": "user", "text": "yes", "at": Self.date],

@@ -348,6 +348,47 @@ test("observeSharedThreads ignores other sessions and unwraps cleanly", () => {
   assert.throws(() => sharedThreadHistory(store, "owner"), { status: 400 });
 });
 
+test("history names the tools a reply used, never their arguments or results", () => {
+  const store = new InMemoryAgentStore();
+  store.appendMessage("devices:agent:main", { role: "user", content: "check the fleet" });
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "All green.", metadata: { toolCalls: [
+    { name: "fleet_status", arguments: { token: "secret-arg" }, ok: true },
+    { name: "web_search", arguments: { query: "secret query" }, ok: false },
+    { name: "bad name with spaces", arguments: {}, ok: true },
+    { name: 42, ok: true }
+  ] } });
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Nothing to run.", metadata: { toolCalls: [] } });
+  // Held for the owner's approval: accepted, not run.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Asked you first.", metadata: { toolCalls: [
+    { name: "send_message", arguments: {}, ok: true, approval: true },
+    { name: "fleet_status", arguments: {}, ok: true }
+  ] } });
+  // Stored before the flag: the reply's pendingApprovals names it.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Asked earlier.", metadata: {
+    toolCalls: [{ name: "add_task", arguments: {}, ok: true }],
+    pendingApprovals: [{ id: "act_1", toolName: "add_task", summary: "Add a synthetic task" }] } });
+  // The same tool ran and was held in one reply: only the held call asked.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Restored one, asked about the other.", metadata: {
+    toolCalls: [{ name: "fleet_archive_session", arguments: {}, ok: true },
+                { name: "fleet_archive_session", arguments: {}, ok: true, approval: true }],
+    pendingApprovals: [{ id: "act_2", toolName: "fleet_archive_session", summary: "Force-archive a synthetic session" }] } });
+  // An older reply with the same mix: as many calls as it lists, latest first.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Older mix.", metadata: {
+    toolCalls: [{ name: "fleet_archive_session", arguments: {}, ok: true },
+                { name: "fleet_archive_session", arguments: {}, ok: true }],
+    pendingApprovals: [{ id: "act_3", toolName: "fleet_archive_session", summary: "Force-archive another" }] } });
+  const page = sharedThreadHistory(store, "agent", { limit: 10 });
+  const [user, used, none, held, older, mixed, olderMixed] = page.messages;
+  assert.deepEqual(held.tools, [{ name: "send_message", ok: false, approval: true }, { name: "fleet_status", ok: true }]);
+  assert.deepEqual(older.tools, [{ name: "add_task", ok: false, approval: true }]);
+  assert.deepEqual(mixed.tools, [{ name: "fleet_archive_session", ok: true }, { name: "fleet_archive_session", ok: false, approval: true }]);
+  assert.deepEqual(olderMixed.tools, [{ name: "fleet_archive_session", ok: true }, { name: "fleet_archive_session", ok: false, approval: true }]);
+  assert.equal(user.tools, undefined, "only replies carry tools");
+  assert.deepEqual(used.tools, [{ name: "fleet_status", ok: true }, { name: "web_search", ok: false }]);
+  assert.equal(none.tools, undefined, "no tools, no field");
+  assert.equal(JSON.stringify(page).includes("secret"), false);
+});
+
 test("shared history pages back through messages the store has archived", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-shared-archive-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

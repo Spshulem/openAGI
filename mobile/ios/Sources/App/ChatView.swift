@@ -1434,8 +1434,15 @@ private struct MessageBubbleRow: View {
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(Theme.muted)
                     .accessibilityIdentifier("chat-delivery-unknown")
-            } else if !message.text.isEmpty {
-                MarkdownContent(blocks: MarkdownParser.parse(message.text))
+            } else {
+                // The tools it used, one quiet row above the text. While it
+                // streams, the step running now is the working line's, not
+                // the row's.
+                let finished = ChatToolSummary.finishedSteps(message)
+                if !finished.isEmpty { ChatToolsRow(steps: finished) }
+                if !message.text.isEmpty {
+                    MarkdownContent(blocks: MarkdownParser.parse(message.text))
+                }
             }
             if message.isStreaming {
                 ChatWorkingLine(text: message.activity ?? "Thinking")

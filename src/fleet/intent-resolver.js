@@ -278,7 +278,7 @@ export async function executeSafePrMerge({
         prRef,
         headRefOid: liveSha || null,
         adminMergeOffered: true,
-        detail: `${prRef} still needs the approving review its branch rules require. Merge never bypasses that; use Admin Merge if you deliberately want to waive the required review.`
+        detail: `${prRef} still needs the approving review its branch rules require. Ordinary Merge does not bypass that by default; use Admin Merge (fleet_admin_merge) to waive the required review for this PR, or enable allowAdminMergeOnOwnerApproval via fleet_preferences to remember this for future owner-approved merges.`
       };
     }
     const preflight = await preflightAdminMerge({

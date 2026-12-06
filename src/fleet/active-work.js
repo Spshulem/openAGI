@@ -1067,7 +1067,7 @@ export class ActiveWorkManager {
             updatedAt: nowIso
           }
         } : {}),
-        ...(input.awaitingFollowup !== undefined ? { awaitingFollowup: Boolean(input.awaitingFollowup) } : {}),
+        ...(input.awaitingFollowup !== undefined ? { awaitingFollowup: Boolean(input.awaitingFollowup), awaitingFollowupSource: null } : {}),
         updatedAt: nowIso
       };
       this.state.items = this.state.items.map((it) => (it.id === existing.id ? item : it));
@@ -1142,6 +1142,7 @@ export class ActiveWorkManager {
             }
           : null,
         awaitingFollowup: Boolean(input.awaitingFollowup),
+        awaitingFollowupSource: null,
         untrustedSignals: null,
         decisionsVerdict: null,
         lastEvaluatedMark: null,
@@ -1381,6 +1382,7 @@ export class ActiveWorkManager {
       // More work was found after an earlier "0 remaining": the batch is no
       // longer waiting for sign-off, so continuations may resume.
       item.awaitingFollowup = false;
+      item.awaitingFollowupSource = null;
       item.updatedAt = nowIso;
       this._save();
       const { byKey: sessionsByKey } = this._knownSessionsByKey();
@@ -1432,6 +1434,7 @@ export class ActiveWorkManager {
 
     const readyForOwnerSignoff = (explicitRemaining === 0) || pAccomplished >= 0.85;
     item.awaitingFollowup = readyForOwnerSignoff;
+    item.awaitingFollowupSource = null;
     item.updatedAt = nowIso;
     this._save();
     const { byKey: sessionsByKey } = this._knownSessionsByKey();
@@ -1934,6 +1937,7 @@ export class ActiveWorkManager {
     // boundary. Without verifiedAfterId the time itself is included.
     verifiedSince = null,
     verifiedAfterId = null,
+    offset = 0,
     limit = 50
   } = {}) {
     const nowMs = this.now();
@@ -1941,6 +1945,7 @@ export class ActiveWorkManager {
     const aliases = this.store?.projectAliases?.() ?? {};
     const filterProjectSlug = project ? slugKey(resolveCanonicalProjectName(project, aliases)) : null;
     const filterThemeSlug = theme ? slugKey(theme) : null;
+    const safeOffset = Math.max(0, Number.isInteger(offset) ? offset : (Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0));
     const maxItems = Math.max(1, Math.min(200, Number(limit) || 50));
 
     const { byKey: sessionsByKey } = this._knownSessionsByKey();
@@ -1975,22 +1980,22 @@ export class ActiveWorkManager {
       const ms = Date.parse(it.verifiedAt ?? "") || 0;
       return ms > sinceMs || (ms === sinceMs && (!afterId || String(it.id) > afterId));
     };
-    const visibleItems = verifiedOnly
+    const allVisibleItems = verifiedOnly
       ? scoped
         .filter((it) => it.outcomeVerified === true && (it.state === "done" || it.followThroughState === "done"))
         .filter((it) => !Number.isFinite(sinceMs) || afterCursor(it))
         .sort(Number.isFinite(sinceMs)
           ? byVerification
           : (a, b) => (Date.parse(b.verifiedAt ?? "") || 0) - (Date.parse(a.verifiedAt ?? "") || 0))
-        .slice(0, maxItems)
       : scoped
         .filter((it) => {
           if (!includeSnoozed && it.followThroughState === "snoozed") return false;
           if (!includeDone && it.followThroughState === "done") return false;
           return true;
         })
-        .sort(sortRanked)
-        .slice(0, maxItems);
+        .sort(sortRanked);
+    const visibleItems = allVisibleItems.slice(safeOffset, safeOffset + maxItems);
+    const hasMoreItems = safeOffset + visibleItems.length < allVisibleItems.length;
 
     // Only mirror prompts that were actually emitted on this computer. This
     // preserves the per-pass prompt cap when a hosted hub renders the same
@@ -2090,6 +2095,11 @@ export class ActiveWorkManager {
       projectSummaries,
       digest,
       items: visibleItems,
+      totalMatching: allVisibleItems.length,
+      offset: safeOffset,
+      limit: maxItems,
+      hasMore: hasMoreItems,
+      nextOffset: hasMoreItems ? safeOffset + visibleItems.length : null,
       prompts,
       recheckNotifications,
       proposedProjects: openProposals,
@@ -2607,7 +2617,7 @@ export class ActiveWorkManager {
                   goalUpdatedAt: nowIso,
                   nextAction: `Assign an owner to ${openPr.ref}`,
                   cadence: normalizeCadence("daily"),
-                  permittedNudges: "propose_only",
+                  permittedNudges: normalizePermittedNudges(this.supervisor?.store?.preferences?.()?.defaultPermittedNudges).permittedNudges,
                   owner: { kind: "unassigned", threadKey: null, label: null, host: null },
                   prRef: openPr.ref,
                   evidenceLinks: mergeEvidenceLinks([], [{
@@ -2639,6 +2649,7 @@ export class ActiveWorkManager {
                   remainingCount: null,
                   remainingCountSource: null,
                   awaitingFollowup: false,
+                  awaitingFollowupSource: null,
                   untrustedSignals: null,
                   decisionsVerdict: null,
                   lastEvaluatedMark: null,
@@ -2916,7 +2927,10 @@ export class ActiveWorkManager {
           item.remainingCount = untrusted.observedRemainingCount;
           item.remainingCountSource = "untrusted_transcript";
           if (untrusted.observedRemainingCount === 0 && !item.outcomeVerified && (prevRemaining === null || prevRemaining >= 0)) {
-            item.awaitingFollowup = true;
+            if (!item.awaitingFollowup) {
+              item.awaitingFollowup = true;
+              item.awaitingFollowupSource = "auto_untrusted_zero_remaining";
+            }
           }
         }
       }
@@ -3098,7 +3112,7 @@ export class ActiveWorkManager {
         goal: input.goal || `Track active work in ${proposal.project}`,
         doneCriteria: input.doneCriteria || `Outcome verified for ${proposal.project}`,
         cadence: input.cadence ?? "daily",
-        permittedNudges: input.permittedNudges ?? "propose_only",
+        ...(input.permittedNudges !== undefined ? { permittedNudges: input.permittedNudges } : {}),
         threadKey: proposal.sampleSessionKeys?.[0] ?? null
       });
       proposal.status = "enrolled";
@@ -3390,7 +3404,8 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           theme: { type: "string", maxLength: 120, description: "Optional theme filter (e.g. 'Ads', 'Content', 'QA', 'Release')" },
           includeSnoozed: { type: "boolean", description: "Include currently snoozed items" },
           includeDone: { type: "boolean", description: "Include verified completed items" },
-          limit: { type: "integer", minimum: 1, maximum: 100, description: "Max items to return (default 50)" }
+          offset: { type: "integer", minimum: 0, description: "Pagination offset into ranked Active Work items (default 0)" },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max items to return (default 50, up to 200)" }
         },
         additionalProperties: false
       },
@@ -3399,6 +3414,7 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
         theme: typeof args.theme === "string" && args.theme.trim() ? args.theme.trim() : null,
         includeSnoozed: args.includeSnoozed === true,
         includeDone: args.includeDone === true,
+        ...(Number.isInteger(args.offset) && args.offset >= 0 ? { offset: args.offset } : {}),
         limit: Number.isInteger(args.limit) ? args.limit : 50
       })
     });

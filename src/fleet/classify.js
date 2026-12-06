@@ -10,6 +10,190 @@ const DELIBERATE_STOP_MS = 60_000;
 // Re-exported for callers that already import it from here.
 export { SUPERVISOR_PREFIX };
 
+const PEER_AGENT_NOUN_SRC = String.raw`(?:agents?|subagents?|coordinators?|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+(?:agents?|sessions?|workers?))`;
+const PEER_AGENT_ENTITY_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_ENTITY_GLOBAL_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "gi");
+const PEER_AGENT_COORD_TAIL_RE = new RegExp(String.raw`^(?:\s*,\s*and\s+|\s*,\s*|\s+and\s+)(?:the\s+|a\s+|an\s+|other\s+|another\s+)?((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_CLAUSE_VERB_RE = /(?:\b(?:wait(?:ing|s|ed)?|will|won['’]?t|report(?:s|ed|ing)?|repl(?:y|ies|ied)|respond(?:s|ed|ing)?|finish(?:es|ed|ing)?|complete(?:s|d|ing)?|unblock(?:s|ed|ing)?|clear(?:s|ed|ing)?|free(?:s|d|ing)?|came|is|are|was|were|has|have|had|run(?:s|ning)?|ran|check(?:s|ed|ing)?|start(?:s|ed|ing)?|continu(?:e|es|ed|ing)|tell(?:s|ing)?|told|notif(?:y|ies|ied)|ping(?:s|ed|ing)?|no\s+longer)\b|['’]ll\b)/i;
+const PEER_AGENT_WAIT_NEGATION_RE = /\b(?:no(?:\s+longer)?|neither|none|not|never|without|stopped|won['’]?t|will\s+not|doesn['’]?t|does\s+not|don['’]?t|do\s+not|isn['’]?t|is\s+not|aren['’]?t|are\s+not)\b/i;
+
+export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
+  new RegExp(String.raw`\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b[^.?!\n]{0,60}\bwill\s+(?:(?:tell|notify|ping|alert|update|message|let)\s+(?:me|us)|report\s+back(?:\s+to\s+(?:me|us))?|reply|respond)\b`, "i"),
+  new RegExp(String.raw`(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b`, "i"),
+  new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|tell(?:s)?\s+(?:me|us)|notif(?:y|ies)\s+(?:me|us)|let(?:s)?\s+(?:me|us)\s+know)\b`, "i")
+]);
+
+const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
+const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|both|all(?:\s+of\s+them)?|which|who|(?:(?:the|that)\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_PLURAL_RESOLVE_RE = /\b(?:they|both|all(?:\s+of\s+them)?|(?:the|both|all)\s+(?:agents|subagents|sessions|coordinators))\b/i;
+const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|are\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|(?:has|have)\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
+const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
+const PEER_AGENT_FUTURE_CONDITIONAL_RE = /\b(?:when|whenever|once|after|as\s+soon\s+as)\b[^,.?!\n]{0,60}\b(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|clear(?:s)?|free(?:s)?|come(?:s)?\s+back|tell(?:s)?|notif(?:y|ies)|let(?:s)?|(?:is|are)\s+(?:done|finished|complete(?:d)?|ready|freed|cleared|back\s+up)|(?:has|have)\s+(?:finished|completed|replied|responded|cleared|freed))\b/i;
+const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
+const PEER_AGENT_GENERIC_ONLY_RE = /^(?:agents?|subagents?|coordinators?|peer\s+agents?|other\s+agents?|another\s+agent|other\s+sessions?|another\s+session)$/i;
+
+function normalizePeerIdentity(raw) {
+  let norm = String(raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  // Strip leading non-identifying filler words before the actor phrase.
+  norm = norm.replace(/^(?:(?:waiting|wait|on|for|once|when|and|the|a|an|that|this|my|our|your|from|by|to|of|is|was|are|were)\s+)+/i, "").trim();
+  return norm || null;
+}
+
+function extractAllPeerIdentities(text) {
+  const out = [];
+  const seen = new Set();
+  for (const m of String(text ?? "").matchAll(PEER_AGENT_ENTITY_GLOBAL_RE)) {
+    const id = normalizePeerIdentity(m[1]);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function splitPeerClauses(text) {
+  const rawSegments = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|though)\b\s*|,\s+\b(?:so|therefore)\b\s+/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const clauses = [];
+  for (const seg of rawSegments) {
+    const parts = seg.split(/\s*,?\s+\band\b\s+/i);
+    if (parts.length <= 1) {
+      clauses.push(seg);
+      continue;
+    }
+    let current = parts[0];
+    for (let i = 1; i < parts.length; i += 1) {
+      const nextPart = parts[i];
+      if (PEER_AGENT_CLAUSE_VERB_RE.test(current) && PEER_AGENT_CLAUSE_VERB_RE.test(nextPart)) {
+        clauses.push(current.trim());
+        current = nextPart;
+      } else {
+        current = `${current} and ${nextPart}`;
+      }
+    }
+    if (current.trim()) clauses.push(current.trim());
+  }
+  return clauses;
+}
+
+const PEER_AGENT_CANCEL_WAIT_RE = /\b(?:no\s+longer\s+(?:waiting|blocked)|stopped\s+waiting|not\s+waiting(?:\s+(?:anymore|any\s+longer))?)\b/i;
+const PEER_AGENT_MODAL_OR_CONDITIONAL_RE = /(?:\b(?:until|will|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to)\b|['’]ll\b)/i;
+
+const PEER_AGENT_INTERROGATIVE_RE = /(?:\?\s*$|\b(?:whether|wondering|checking\s+(?:if|whether)|see(?:ing)?\s+(?:if|whether)|verify(?:ing)?\s+(?:if|whether)|confirm(?:ing)?\s+(?:if|whether)|ask(?:ing|ed)?\s+(?:if|whether))\b|^\s*(?:has|have|did|is|are|was|were|does|do)\s+(?:it|they|(?:the|that)\s+))/i;
+
+function isPeerWaitResolutionFragment(fragment) {
+  const s = String(fragment ?? "").trim();
+  if (!s || PEER_AGENT_INTERROGATIVE_RE.test(s)) return false;
+  if (PEER_AGENT_CANCEL_WAIT_RE.test(s) && !PEER_AGENT_MODAL_OR_CONDITIONAL_RE.test(s) && !PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) {
+    return true;
+  }
+  if (PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
+  if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
+  const verbRe = new RegExp(PEER_AGENT_RESOLVE_VERB_RE.source, "gi");
+  for (const vm of s.matchAll(verbRe)) {
+    const beforeVerb = s.slice(0, vm.index);
+    if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(beforeVerb)) return true;
+  }
+  return false;
+}
+
+export function isWaitingOnPeerAgent(text) {
+  const s = stripMarkdown(String(text ?? "")).trim();
+  if (!s) return false;
+  const clauses = splitPeerClauses(s);
+  const pendingPeers = new Set();
+  let lastPeerId = null;
+  let activePeerAntecedent = null;
+  const pronounWaitRe = /\b(?:once|when)\s+(?:it|they)\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|clear(?:s)?|notif(?:y|ies)\s+(?:me|us)|tell(?:s)?\s+(?:me|us))\b/i;
+
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i];
+    let matched = null;
+    for (const re of PEER_AGENT_WAIT_PATTERNS) {
+      const m = re.exec(clause);
+      if (m) {
+        matched = m;
+        break;
+      }
+    }
+    if (!matched && activePeerAntecedent) {
+      matched = pronounWaitRe.exec(clause);
+    }
+    if (matched) {
+      const sepIdx = Math.max(
+        clause.lastIndexOf(",", matched.index),
+        clause.lastIndexOf(":", matched.index),
+        clause.lastIndexOf(";", matched.index),
+        clause.lastIndexOf("—", matched.index),
+        clause.lastIndexOf(" - ", matched.index)
+      );
+      const waitSpan = clause.slice(sepIdx >= 0 ? sepIdx + 1 : 0, matched.index + matched[0].length);
+      if (PEER_AGENT_WAIT_NEGATION_RE.test(waitSpan)) {
+        continue;
+      }
+      const peerIds = extractAllPeerIdentities(waitSpan);
+      let restTail = clause.slice(matched.index + matched[0].length);
+      while (restTail) {
+        const cm = PEER_AGENT_COORD_TAIL_RE.exec(restTail);
+        if (!cm) break;
+        const extraId = normalizePeerIdentity(cm[1]);
+        if (extraId && !peerIds.includes(extraId)) peerIds.push(extraId);
+        restTail = restTail.slice(cm[0].length);
+      }
+      const addedPeers = peerIds.length > 0 ? peerIds : [activePeerAntecedent ?? lastPeerId ?? "__generic__"];
+      for (const peerId of addedPeers) {
+        pendingPeers.add(peerId);
+        lastPeerId = peerId;
+        activePeerAntecedent = peerId;
+      }
+      if (isPeerWaitResolutionFragment(restTail)) {
+        for (const peerId of addedPeers) pendingPeers.delete(peerId);
+        if (pendingPeers.size === 0) activePeerAntecedent = null;
+      }
+      continue;
+    }
+    if (isPeerWaitResolutionFragment(clause)) {
+      if (pendingPeers.size > 0) {
+        const resolvedIds = extractAllPeerIdentities(clause).filter((id) => !PEER_AGENT_GENERIC_ONLY_RE.test(id));
+        if (resolvedIds.length > 0) {
+          for (const resolvedId of resolvedIds) {
+            const specificMatches = [...pendingPeers].filter(
+              (p) => p !== "__generic__"
+                && !PEER_AGENT_GENERIC_ONLY_RE.test(p)
+                && (p === resolvedId || p.endsWith(` ${resolvedId}`) || resolvedId.endsWith(` ${p}`))
+            );
+            if (specificMatches.length > 0) {
+              for (const p of specificMatches) pendingPeers.delete(p);
+            } else {
+              for (const p of [...pendingPeers]) {
+                if (p === "__generic__" || PEER_AGENT_GENERIC_ONLY_RE.test(p)) pendingPeers.delete(p);
+              }
+            }
+          }
+        } else if (PEER_AGENT_PLURAL_RESOLVE_RE.test(clause) || (PEER_AGENT_CANCEL_WAIT_RE.test(clause) && !/\b(?:on|for)\s+it\b/i.test(clause))) {
+          pendingPeers.clear();
+        } else if (pendingPeers.size === 1) {
+          pendingPeers.clear();
+        } else if (lastPeerId) {
+          pendingPeers.delete(lastPeerId);
+        }
+      }
+      activePeerAntecedent = pendingPeers.size > 0 ? [...pendingPeers].at(-1) : null;
+      continue;
+    }
+    const mentionedPeers = extractAllPeerIdentities(clause);
+    if (mentionedPeers.length > 0) {
+      activePeerAntecedent = mentionedPeers.at(-1);
+    } else if (WAITING_PATTERNS.some((pattern) => pattern.test(clause))) {
+      activePeerAntecedent = null;
+    }
+  }
+  return pendingPeers.size > 0;
+}
+
 // The agent ended its turn to wait on CI, a verify, or a deploy.
 export const WAITING_PATTERNS = Object.freeze([
   /\bCI (?:is |still )*(?:running|pending|queued|in progress)\b/i,
@@ -154,6 +338,7 @@ const WATCH_BY_STATE = Object.freeze({
 export const WATCH_GROUPS = Object.freeze(["you", "working", "waiting", "push", "blocked", "quiet"]);
 
 function waitLabel(wait) {
+  if (wait?.source === "peer") return "another agent";
   if (wait?.taskKind === "full") return "BuildBot3 full run";
   if (wait?.taskKind === "quick") return "bb-quick";
   if (wait?.source === "task") return "a background task";
@@ -406,10 +591,26 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   const blocked = section && pr?.state === "OPEN" ? withoutMergeCalls(section) : section;
   const listed = blocked?.mergeCalls.length ? dropLines(text, blocked.lines) : text;
   const askText = pr?.state === "OPEN" ? dropInlineMergeCalls(listed) : listed;
-  // "CI is pending. Blocked on your approval.": an explicit owner ask beats
-  // a wait the agent only wrote down.
-  if (wait?.source === "text" && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length) && !settled) wait = null;
-  if (wait) return result("waiting-ci", wait.reason, { wait, infraKind: wait.taskKind ? "bb3" : null });
+  // "CI is pending. Blocked on your approval.": an explicit owner ask or
+  // diagnosed human-only auth/IAM wall beats a wait the agent only wrote down.
+  const peerDiag = wait?.source === "peer" && !settled ? diagnoseAgentBlocker(thread, { pr, now, limits }) : null;
+  if (
+    (wait?.source === "text" || wait?.source === "peer")
+    && !settled
+    && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length || peerDiag?.kind === "owner-wall")
+  ) {
+    wait = null;
+  }
+  if (wait) {
+    const waitInfraKind = wait.taskKind
+      ? "bb3"
+      : (wait.source === "peer" && text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text)) ? "bb3" : null);
+    return result("waiting-ci", wait.reason, {
+      wait,
+      infraKind: waitInfraKind,
+      ...(peerDiag?.kind === "dependency-blocker" ? { snag: peerDiag } : {})
+    });
+  }
   if (localVerify) {
     return result("local-verify", "heavy verification on the laptop", {
       localVerify: { pid: localVerify.pid ?? null, ageSec: localVerify.ageSec ?? null }
@@ -574,7 +775,7 @@ function infraBlockKind(thread, infra, text) {
   // Codex-lb stalls never reach the rollout; they only show in the log DB.
   const lbHit = (infra?.lb?.recentErrors ?? []).some((entry) => entry.threadIds?.includes(thread.id));
   if (thread.kind === "codex" && STOPPED.has(thread.agentStatus) && lbHit) return "lb";
-  if (text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text))) return "bb3";
+  if (text && !isWaitingOnPeerAgent(text) && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text))) return "bb3";
   return null;
 }
 
@@ -597,6 +798,9 @@ function waitSignal(thread, text, now) {
     const since = task?.startedAt ?? thread.lastAgentAt ?? thread.lastActivityAt;
     const label = taskKind === "full" ? "bb-verify --full" : taskKind === "quick" ? "bb-quick" : "a background task";
     return { source: "task", taskKind, ageMs: msSince(since, now), reason: `waiting on ${label}` };
+  }
+  if (text && isWaitingOnPeerAgent(text)) {
+    return { source: "peer", taskKind: null, ageMs: msSince(thread.lastAgentAt ?? thread.lastActivityAt, now), reason: "waiting on another agent to report back" };
   }
   if (text && WAITING_PATTERNS.some((pattern) => pattern.test(text))) {
     return { source: "text", taskKind: null, ageMs: msSince(thread.lastAgentAt ?? thread.lastActivityAt, now), reason: "ended turn to wait on CI or verify" };

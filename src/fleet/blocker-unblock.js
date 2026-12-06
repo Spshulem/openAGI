@@ -21,6 +21,9 @@ const DOMAIN_SPEC = Object.freeze([
 ]);
 
 const ALREADY_CONSULTED_SIBLING_RE = /\b(?:worked\s+with|checked\s+with|talked\s+to|coordinated\s+with|asked|consulted|confirmed\s+with)\s+(?:the\s+)?(?:infra(?:structure)?|pulumi|devops|ops|release|main|ci|sibling)\s+(?:agent|session|owner)\b/i;
+const WAITING_ON_SIBLING_RE = /\b(?:(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to)\s+(?:tell|notify|ping|let|report|unblock|free|clear|fix|finish)|waiting\s+(?:on|for)\s+(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery))\b/i;
+const SHARED_HOST_OR_INFRA_DOMAINS = new Set(["buildbot3", "pulumi", "terraform", "eks", "iam", "infra", "ci", "database", "testflight"]);
+const PAST_RESOLUTION_RE = /\b(?:fixed|resolved|freed|cleared|reclaimed|cleaned|restored|applied|merged|completed|succeeded|unblocked|hardened)\b/i;
 
 const REQUIRES_OPERATOR_RE = new RegExp([
   String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+|ops\s+|cloud\s+|aws\s+|human\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role|admin(?:istrator)?)\s+(?:must|needs?\s+to|has\s+to|is\s+required\s+to)\s+(?:apply|run|approve|grant|unlock|deploy|reconcile|create|update|merge|fix)\b`,
@@ -96,6 +99,7 @@ export function extractBlockerSignals(text, { thread = null, pr = null } = {}) {
   }
 
   const alreadyConsultedSibling = ALREADY_CONSULTED_SIBLING_RE.test(raw);
+  const waitingOnSibling = WAITING_ON_SIBLING_RE.test(raw);
   const requiresOperator = REQUIRES_OPERATOR_RE.test(raw);
 
   let category = "unknown";
@@ -123,6 +127,7 @@ export function extractBlockerSignals(text, { thread = null, pr = null } = {}) {
     prRefs: prRefs.slice(0, 4),
     keywords,
     alreadyConsultedSibling,
+    waitingOnSibling,
     requiresOperator,
     fingerprint
   };
@@ -292,7 +297,14 @@ export function findUnblockingSiblings({
   }
   for (const rec of indexedSessions ?? []) {
     if (!rec?.key || rec.archived) continue;
-    const status = String(rec.status ?? "").toLowerCase();
+    const audit = rec.audit && typeof rec.audit === "object" ? rec.audit : null;
+    const status = String(rec.status ?? audit?.status ?? "").toLowerCase();
+    // Completed historical sessions belong in past-resolution recall (`findPastResolutionHint`),
+    // not active sibling coordination candidates (unless already live in `merged`).
+    if (/^(?:done|completed|closed|archived)$/i.test(status) && !merged.has(rec.key)) continue;
+    const deliverables = Array.isArray(rec.deliverables) && rec.deliverables.length
+      ? rec.deliverables
+      : (Array.isArray(audit?.deliverables) ? audit.deliverables : []);
     upsert(rec.key, {
       kind: rec.kind ?? (rec.key.startsWith("paseo:") ? "paseo" : rec.key.split(":")[0]),
       title: rec.title ?? "",
@@ -302,9 +314,9 @@ export function findUnblockingSiblings({
       agentStatus: status || null,
       prRefs: Array.isArray(rec.prRefs) ? rec.prRefs : [],
       prTitle: rec.prTitle ?? null,
-      goal: rec.goal ?? rec.jobToBeDone ?? null,
-      outcome: rec.outcome ?? "",
-      deliverables: Array.isArray(rec.deliverables) ? rec.deliverables : [],
+      goal: rec.goal ?? rec.jobToBeDone ?? audit?.goal ?? audit?.jobToBeDone ?? null,
+      outcome: rec.outcome || audit?.outcome || "",
+      deliverables,
       lastActivityAt: rec.lastActivityAt ?? null,
       routable: rec.kind === "paseo" && !rec.archived && status !== "archived"
     });
@@ -315,7 +327,7 @@ export function findUnblockingSiblings({
     if (cand.excluded) continue;
     const candRepo = normalizeRepo(cand.repo);
     const isStanding = cand.workKind === "standing" || STANDING_OR_OWNER_TITLE_RE.test(cand.title);
-    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another)|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until))\b/i.test(cand.lastAgentText);
+    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host))|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until)|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:(?:tell|notify|ping|let)\s+(?:me|us)(?:\s+know)?(?=\s+(?:when|once)\b)|(?:unblock|free|clear|fix|finish)\s+(?:the\s+)?(?:disk|space|cleanup|host|queue|blocker|buildbot ?3|bb3|main|ci|pipeline|deploy|infra|pulumi|terraform|pr)\b)|(?:buildbot ?3|bb3)\s+(?:(?:(?:disk\s+)?cleanup|recovery|reclaim)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)|queue\s+(?:is\s+)?(?:paused|blocked|stalled|backed\s+up))|(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free)\b/i.test(cand.lastAgentText);
     const verifiedPrHits = prRefMatches(cand.ownedPrRefs, signals.prRefs);
     // Conversational `thread.prRefs` (scraped by Paseo from assistant messages)
     // can include dependency PRs cited by another blocked consumer. Never treat
@@ -333,11 +345,18 @@ export function findUnblockingSiblings({
         });
     const prHits = [...new Set([...verifiedPrHits, ...conversationalPrHits])];
     // Reject explicitly unrelated repos unless candidate owns an explicitly
-    // referenced cross-repo dependency PR or is a standing host/infra owner on
-    // the same host.
+    // referenced cross-repo dependency PR or is a standing host/infra owner
+    // (either on the same host, or explicitly owning a shared host/infra domain
+    // such as BuildBot3, Pulumi, EKS, or IAM across hosts).
+    const ownershipPreview = `${cand.title} ${cand.goal ?? ""} ${cand.responsibilities.join(" ")}`;
+    const ownsSharedInfraDomain = isStanding && signals.domains.some((tag) => {
+      if (!SHARED_HOST_OR_INFRA_DOMAINS.has(tag)) return false;
+      const spec = DOMAIN_SPEC.find((d) => d.tag === tag);
+      return Boolean(spec?.re.test(ownershipPreview));
+    });
     if (prHits.length === 0 && blockedRepo && candRepo && blockedRepo !== candRepo) {
       const sameHostStanding = isStanding && (!blockedHost || !cand.host || blockedHost === cand.host);
-      if (!sameHostStanding) continue;
+      if (!sameHostStanding && !ownsSharedInfraDomain) continue;
     }
 
     const ownershipBlob = [
@@ -493,10 +512,93 @@ export function findRelevantPrecedentHint(blockerText, precedents = [], { repo =
 }
 
 /**
+ * Finds the best matching resolved/historical session from `sessionIndex` that
+ * handled a similar blocker in the past ("how we resolved this in the past").
+ * Never leaks raw untrusted transcripts into sibling prompts: returns only a
+ * sanitized title/repo/outcome metadata hint.
+ */
+export function findPastResolutionHint(
+  blockerText,
+  { indexedSessions = [], excludeKeys = null, repo = null, signals = null } = {}
+) {
+  if (!Array.isArray(indexedSessions) || !indexedSessions.length) return null;
+  const sig = signals ?? extractBlockerSignals(blockerText);
+  const tokens = sig.keywords ?? tokenize(blockerText);
+  if (!tokens.length && !sig.domains.length) return null;
+  const normRepo = normalizeRepo(repo);
+  let best = null;
+  for (const rec of indexedSessions) {
+    if (!rec?.key) continue;
+    if (excludeKeys?.has?.(rec.key)) continue;
+    const audit = rec.audit && typeof rec.audit === "object" ? rec.audit : null;
+    const status = String(rec.status ?? audit?.status ?? "").toLowerCase();
+    const outcome = String(rec.outcome ?? audit?.outcome ?? "").trim();
+    const rawDeliverables = Array.isArray(rec.deliverables) && rec.deliverables.length
+      ? rec.deliverables
+      : (Array.isArray(audit?.deliverables) ? audit.deliverables : []);
+    const deliverables = rawDeliverables.join(" ");
+    const title = String(rec.title ?? "").trim();
+    const goal = String(rec.goal ?? rec.jobToBeDone ?? audit?.goal ?? audit?.jobToBeDone ?? "").trim();
+    const resolvedMeta = `${outcome} ${deliverables}`.trim();
+    const looksUnresolvedOutcome = Boolean(
+      resolvedMeta
+      && /\b(?:blocked\s+(?:on|by)|still\s+blocked|unresolved|failed|aborted|waiting\s+(?:on|for)|pending\s+(?:owner|approval))\b/i.test(resolvedMeta)
+      && !PAST_RESOLUTION_RE.test(resolvedMeta)
+    );
+    if (looksUnresolvedOutcome) continue;
+    const looksResolved = Boolean(
+      status === "done"
+      || status === "completed"
+      || (resolvedMeta && PAST_RESOLUTION_RE.test(resolvedMeta))
+    );
+    if (!looksResolved) continue;
+    const hay = `${title} ${goal} ${resolvedMeta}`.toLowerCase();
+    if (!hay.trim()) continue;
+    // Skip historical sessions that themselves ended unresolved/blocked without a fix.
+    if (!PAST_RESOLUTION_RE.test(hay) && /\b(?:blocked\s+(?:on|by)|still\s+blocked|unresolved|failed|aborted)\b/i.test(hay)) continue;
+    const recRepo = normalizeRepo(rec.repo);
+    let score = 0;
+    let domainMatches = 0;
+    for (const tag of sig.domains) {
+      const spec = DOMAIN_SPEC.find((d) => d.tag === tag);
+      if (spec?.re.test(hay)) {
+        domainMatches += 1;
+        score += spec.weight;
+      }
+    }
+    let tokenOverlap = 0;
+    for (const tok of tokens) {
+      if (hay.includes(tok)) tokenOverlap += 1;
+    }
+    if (domainMatches === 0 && tokenOverlap < 3) continue;
+    if (domainMatches > 0 && tokenOverlap < 1) continue;
+    score += tokenOverlap * 6;
+    if (normRepo && recRepo && normRepo === recRepo) score += 10;
+    if (PAST_RESOLUTION_RE.test(resolvedMeta)) score += 12;
+    if (score >= 28 && (!best || score > best.score)) {
+      best = {
+        threadKey: rec.key,
+        label: cleanLabel(title || goal || rec.key, 72),
+        repo: rec.repo ?? null,
+        summary: resolvedMeta ? cleanLabel(resolvedMeta, 120) : null,
+        score
+      };
+    }
+  }
+  return best;
+}
+
+/**
  * Builds a safe, structured unblock message for a sibling Paseo agent.
  * Never embeds raw untrusted transcript text from the blocked agent.
  */
-export function buildSiblingUnblockMessage({ blockedLabel, signals, sibling }) {
+export function buildSiblingUnblockMessage({
+  blockedLabel,
+  signals,
+  sibling,
+  precedentHint = null,
+  pastResolutionHint = null
+}) {
   const domainDesc = signals.domains.length
     ? signals.domains
       .map((tag) => DOMAIN_SPEC.find((d) => d.tag === tag)?.label ?? tag)
@@ -510,14 +612,28 @@ export function buildSiblingUnblockMessage({ blockedLabel, signals, sibling }) {
   const specifics = detailParts.length ? ` (${detailParts.join("; ")})` : "";
   const safeBlocked = cleanLabel(blockedLabel || "another session", 72);
   const safeSibling = sibling?.label ? ` (${cleanLabel(sibling.label, 60)})` : "";
-  return `[OpenAGI supervisor] Cross-session unblock request: "${safeBlocked}" is blocked on ${domainDesc}${specifics}, which overlaps with your work${safeSibling}. Please check whether you can safely unblock or clarify the status using documented paths in this workspace — without merging PRs, deploying to production, spending money, or bypassing IAM/auth boundaries. If an operator or owner step is genuinely required, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI notifies the owner immediately.`;
+  const contextParts = [];
+  if (precedentHint?.answer && !checkHardRedLine({ body: precedentHint.answer }).blocked) {
+    contextParts.push(`Prior owner precedent for similar blockers: "${cleanLabel(precedentHint.answer, 110)}" (still respect all safety/approval guardrails).`);
+  }
+  if (pastResolutionHint?.label) {
+    contextParts.push(`A prior resolved session ("${cleanLabel(pastResolutionHint.label, 64)}") handled a similar issue if you need historical reference.`);
+  }
+  const historyNote = contextParts.length ? ` ${contextParts.join(" ")}` : "";
+  return `[OpenAGI supervisor] Cross-session unblock request: "${safeBlocked}" is blocked on ${domainDesc}${specifics}, which overlaps with your work${safeSibling}.${historyNote} Please check whether you can safely unblock or clarify the status using documented paths in this workspace — without merging PRs, deploying to production, spending money, or bypassing IAM/auth boundaries. If an operator or owner step is genuinely required, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI notifies the owner immediately.`;
 }
 
 /**
  * Enriches an owner-alert body with structured sibling-agent & past-precedent context
  * without duplicating lines if already present.
  */
-export function formatOwnerBlockerEnrichment({ sibling = null, precedent = null, alreadyConsultedSibling = false, blockedRepo = null } = {}) {
+export function formatOwnerBlockerEnrichment({
+  sibling = null,
+  precedent = null,
+  pastResolution = null,
+  alreadyConsultedSibling = false,
+  blockedRepo = null
+} = {}) {
   const parts = [];
   if (sibling) {
     const shortPr = sibling.prRef
@@ -531,6 +647,9 @@ export function formatOwnerBlockerEnrichment({ sibling = null, precedent = null,
   }
   if (precedent?.answer) {
     parts.push(`Past rule: "${cleanLabel(precedent.answer, 80)}"`);
+  }
+  if (pastResolution?.label) {
+    parts.push(`Past fix: ${cleanLabel(pastResolution.label, 56)}`);
   }
   return parts.join(" · ");
 }
@@ -549,12 +668,27 @@ export function planBlockerUnblock({
   siblings = [],
   signals = null,
   precedents = [],
+  indexedSessions = [],
   alreadyCoordinated = false
 } = {}) {
   const resolvedSignals = signals ?? extractBlockerSignals(blockerText, { thread: blockedThread, pr });
   const topSibling = siblings[0] ?? null;
   const routableSibling = siblings.find((s) => s.routable && s.score >= 45) ?? null;
   const precedentHint = findRelevantPrecedentHint(blockerText, precedents, { repo: blockedThread?.repo ?? pr?.repo ?? null });
+  const excludePastKeys = new Set(
+    [
+      blockedThread?.key,
+      ...siblings
+        .filter((s) => s?.threadKey && !/^(?:done|completed|closed|archived)$/i.test(String(s.status ?? "").trim()))
+        .map((s) => s.threadKey)
+    ].filter(Boolean)
+  );
+  const pastResolutionHint = findPastResolutionHint(blockerText, {
+    indexedSessions,
+    excludeKeys: excludePastKeys,
+    repo: blockedThread?.repo ?? pr?.repo ?? null,
+    signals: resolvedSignals
+  });
   const redLine = checkHardRedLine({
     title: blockedThread?.title ?? "",
     body: blockerText,
@@ -569,13 +703,17 @@ export function planBlockerUnblock({
       signals: resolvedSignals,
       sibling: topSibling,
       precedentHint,
+      pastResolutionHint,
       enrichment: formatOwnerBlockerEnrichment({
         sibling: topSibling,
         precedent: precedentHint,
+        pastResolution: pastResolutionHint,
         alreadyConsultedSibling: resolvedSignals.alreadyConsultedSibling,
         blockedRepo: blockedThread?.repo ?? pr?.repo ?? null
       }),
-      ownerBlocker: true
+      ownerBlocker: true,
+      ownerWall: true,
+      redLineBlocked: Boolean(redLine.blocked)
     };
   }
 
@@ -589,10 +727,15 @@ export function planBlockerUnblock({
         siblingMessage: buildSiblingUnblockMessage({
           blockedLabel: blockedThread?.title || blockedThread?.workspace || blockedThread?.key,
           signals: resolvedSignals,
-          sibling: routableSibling
+          sibling: routableSibling,
+          precedentHint,
+          pastResolutionHint
         }),
         precedentHint,
-        ownerBlocker: false
+        pastResolutionHint,
+        ownerBlocker: false,
+        ownerWall: false,
+        redLineBlocked: false
       };
     }
     return {
@@ -605,13 +748,17 @@ export function planBlockerUnblock({
       signals: resolvedSignals,
       sibling: topSibling,
       precedentHint,
+      pastResolutionHint,
       enrichment: formatOwnerBlockerEnrichment({
         sibling: topSibling,
         precedent: precedentHint,
+        pastResolution: pastResolutionHint,
         alreadyConsultedSibling: resolvedSignals.alreadyConsultedSibling || alreadyCoordinated,
         blockedRepo: blockedThread?.repo ?? pr?.repo ?? null
       }),
-      ownerBlocker: true
+      ownerBlocker: true,
+      ownerWall: false,
+      redLineBlocked: Boolean(redLine.blocked)
     };
   }
 
@@ -621,6 +768,7 @@ export function planBlockerUnblock({
     signals: resolvedSignals,
     sibling: topSibling,
     precedentHint,
+    pastResolutionHint,
     ownerBlocker: false
   };
 }

@@ -84,6 +84,72 @@ test("natural owner triage directives and non-destructive card dismiss never ask
     __turn: { untrusted: true, intent: "what's new?", isSupervisorThread: true, supervisorAutoApprove: true }
   });
   assert.equal(prefRes.result?.status, "awaiting_owner_confirmation");
+
+  // 4. Natural spoken audit + delegated follow-up executes routine fleet_send_message directly
+  // without asking for "Say 'yes NN'", while Hard Red Lines (merge) still require confirmation.
+  const delegatedIntent =
+    "Can you do a complete audit of all active sessions, like the 150 sessions, it looks like? " +
+    "And let's also look through all the ones waiting for me, and let's... " +
+    "Any of them that you can take care of and move forward or which ones are still active, which ones still need me.";
+  sentMsg = null;
+  const delegatedSend = await registry.invoke("fleet_send_message", {
+    key: "paseo:srv.zeroshot",
+    message: "Check the Mac's receipt mismatch counts before patching.",
+    queue: true
+  }, {
+    sessionId: "devices:supervisor:main",
+    __owner: owner,
+    __turn: {
+      untrusted: true,
+      intent: delegatedIntent,
+      isSupervisorThread: true,
+      supervisorAutoApprove: true,
+      autoApproveCategories: { session_messaging: "auto", card_triage: "auto" }
+    }
+  });
+  assert.equal(delegatedSend.ok, true);
+  assert.equal(delegatedSend.result?.status, undefined);
+  assert.equal(sentMsg, "Check the Mac's receipt mismatch counts before patching.");
+
+  const mergeRes = await registry.invoke("fleet_act_card", { cardId: "fq_pr_111", op: "merge" }, {
+    sessionId: "devices:supervisor:main",
+    __owner: owner,
+    __turn: {
+      untrusted: true,
+      intent: delegatedIntent,
+      isSupervisorThread: true,
+      supervisorAutoApprove: true,
+      autoApproveCategories: { session_messaging: "auto", card_triage: "auto" }
+    }
+  });
+  assert.equal(mergeRes.result?.status, "awaiting_owner_confirmation");
+
+  // 5. Conditional/deferred approval and quoted directives still require explicit confirmation.
+  for (const blockedIntent of [
+    "Move them forward only if I approve",
+    "Move them forward, but not yet",
+    'What does "please do anything you can" mean?',
+    "The ones you can handle are already being handled by Alice. I only need a status update."
+  ]) {
+    sentMsg = null;
+    const blockedSend = await registry.invoke("fleet_send_message", {
+      key: "paseo:srv.zeroshot",
+      message: "Check the Mac's receipt mismatch counts before patching.",
+      queue: true
+    }, {
+      sessionId: "devices:supervisor:main",
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: blockedIntent,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "auto", card_triage: "auto" }
+      }
+    });
+    assert.equal(blockedSend.result?.status, "awaiting_owner_confirmation", blockedIntent);
+    assert.equal(sentMsg, null, blockedIntent);
+  }
 });
 
 test("PendingActionStore expires ancient un-TTL'd queue actions after 7 days", (t) => {

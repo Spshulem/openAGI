@@ -242,7 +242,9 @@ export function createDecisionsKeepAliveGate({
             `(such as promised next steps, newly completed or failed CI checks on its PR, incomplete verification, ` +
             `or stopping mid-work after an interrupted/rejected tool call without finishing \`initial_goal\`) ` +
             `such that sending a short continuation prompt will help it finish autonomously without needing human approval? ` +
-            `Answer low if the session already finished its task, was explicitly stopped by the owner, or is waiting on an active background/CI run.`
+            `Answer low if the session already finished its task, was explicitly stopped by the owner, ` +
+            `is waiting on an active background/CI/cleanup run, or is explicitly waiting on another agent, ` +
+            `subagent, remote-dev session, or ongoing host/infrastructure recovery (such as disk cleanup or a sibling agent handoff) to report back.`
         });
         questions.push({
           type: "predicate",
@@ -502,9 +504,12 @@ export async function evaluateOwnerIntentClarityWithDecisions({
         name: "owner_clearly_authorized",
         instructions:
           "Did `authenticated_owner_message` clearly authorize, confirm, select, or ask the assistant to execute " +
-          "`proposed_tool_action` (for example saying 'yes', 'ok', 'continue', 'skip', choosing an option, or giving " +
-          "a clear follow-up instruction directly in response to `previous_assistant_message`), as opposed to " +
-          "asking a passive read-only status/summary question where this action was never requested?"
+          "`proposed_tool_action` (for example saying 'yes', 'ok', 'continue', 'skip', choosing an option, giving " +
+          "a clear follow-up instruction directly in response to `previous_assistant_message`, or explicitly " +
+          "delegating routine non-destructive fleet follow-ups such as 'take care of any you can and move them forward'), " +
+          "as opposed to asking a passive read-only status/summary question where this action was never requested? " +
+          "Never treat broad fleet delegation as authorizing irreversible merges, production deploys/releases, " +
+          "destructive deletes, or spending money unless explicitly requested."
       }
     ],
     apiKey: cleanKey,

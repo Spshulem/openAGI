@@ -10,7 +10,18 @@ import crypto from "node:crypto";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
-import { isFinishedNoticeCard, normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
+import {
+  BATCH_DELIVERY_DEADLINE_MS,
+  BATCH_DELIVERY_PER_CARD_MS,
+  BATCH_METADATA_DEADLINE_MS,
+  BATCH_METADATA_PER_CARD_MS,
+  METADATA_CARD_OPS,
+  isBatchTransportFailure,
+  isFinishedNoticeCard,
+  normalizeBatchCardsInput,
+  runCardActionBounded,
+  selectBatchTargetCards
+} from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
@@ -41,7 +52,7 @@ const TOOL_NAMES = [
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
   "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
-  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_deliver_secret",
+  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -432,7 +443,7 @@ export function registerFleetTools(registry, supervisor) {
       return supervisor.routeIssue({ text, autoSend: false });
     } });
   if (typeof supervisor.actCard === "function") registry.register({ name: "fleet_act_card", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED).",
+    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED). If the owner explicitly asks for Admin Merge while preferences.allowAdminMergeOnOwnerApproval is false, call fleet_admin_merge instead of standard merge.",
     parameters: {
       type: "object",
       properties: {
@@ -463,6 +474,55 @@ export function registerFleetTools(registry, supervisor) {
       if (!outcome) throw new Error("That decision card is no longer open.");
       if (outcome.ok === false) {
         throw new Error(`Card action halted (${outcome.status ?? "blocked"}): ${clip(outcome.detail ?? "check PR or session state", 240)}`);
+      }
+      return outcome;
+    } });
+  if (typeof supervisor.previewAdminMerge === "function" && typeof supervisor.adminMergeCard === "function") registry.register({ name: "fleet_admin_merge", source: SOURCE, needsConfirmation: true, ownerConfirm: () => true,
+    description: "Owner-only Admin Merge for an open Supervisor PR decision card when the authenticated owner explicitly requests Admin Merge (e.g., 'admin merge', 'so admin approval', 'merge with admin'). Runs live safety preflight FIRST (verifies open, non-draft, expected head SHA, conflict-free, up-to-date, all required checks green, 0 unresolved conversations; waives ONLY a missing required approving review) and pins a single-use consent token bound to the exact PR & commit SHA for explicit owner confirmation ('yes NN'). Never silently fall back to standard merge when the owner asked for Admin Merge. If the owner also wants OpenAGI to remember allowing admin merge on future owner-approved merges, update preferences via fleet_preferences({ mergePolicy: 'admin_when_owner_approves', allowAdminMergeOnOwnerApproval: true }).",
+    parameters: {
+      type: "object",
+      properties: {
+        cardId: { type: "string", minLength: 1, maxLength: 120 }
+      },
+      required: ["cardId"],
+      additionalProperties: false
+    },
+    prepareApprovalArgs: async (args, context) => {
+      if (!isOwnerPrincipal(context?.__owner)) {
+        throw new Error("Only the authenticated owner can run Admin Merge.");
+      }
+      const cardId = typeof args?.cardId === "string" ? args.cardId.trim() : "";
+      if (!cardId) throw new Error("Pass a cardId from fleet_status cards.");
+      const state = readState(supervisor);
+      const card = (state.cards ?? []).find((c) => c.id === cardId || c.questionId === cardId) ?? null;
+      const question = (state.questions ?? []).find((q) => q.id === (card?.questionId ?? cardId)) ?? null;
+      const preview = await supervisor.previewAdminMerge(cardId, { initiator: "owner" });
+      if (!preview) throw new Error("No open Supervisor decision card with that id. Call fleet_status for current cards.");
+      if (preview.ok !== true || !preview.consent?.token) {
+        throw new Error(clip(preview.detail ?? `Admin Merge halted (${preview.reason ?? preview.status ?? "blocked"}).`, 280));
+      }
+      return {
+        cardId: card?.id ?? question?.id ?? cardId,
+        prRef: preview.prRef ?? preview.plan?.prRef ?? card?.prRef ?? question?.prRef ?? null,
+        headSha: preview.plan?.headSha ?? preview.consent?.headSha ?? null,
+        baseRef: preview.plan?.baseRef ?? preview.consent?.baseRef ?? null,
+        headline: clip(card?.headline ?? preview.plan?.title ?? question?.title ?? preview.prRef ?? cardId, 120),
+        consent: preview.consent
+      };
+    },
+    approvalTtlMs: 5 * 60_000,
+    approvalDedupeKey: (args, context) => `fleet-admin-merge:${digest([context?.sessionId ?? null, args.cardId, args.headSha ?? null])}`,
+    summarize: (args) => `Admin Merge ${args.prRef || args.cardId}${args.headSha ? ` at ${String(args.headSha).slice(0, 7)}` : ""} on "${args.headline}" (waives required approving review only)`,
+    handler: async (args, context) => {
+      if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      if (!args?.consent?.token) throw new Error("Admin Merge requires a live owner preview consent token.");
+      const outcome = await supervisor.adminMergeCard(args.cardId, {
+        initiator: "owner",
+        consent: args.consent
+      });
+      if (!outcome) throw new Error("That decision card is no longer open.");
+      if (outcome.ok === false || (outcome.status !== "merged" && outcome.status !== "already_merged")) {
+        throw new Error(`Admin Merge halted (${outcome.status ?? "blocked"}): ${clip(outcome.detail ?? "check PR state", 240)}`);
       }
       return outcome;
     } });
@@ -649,27 +709,281 @@ export function registerFleetTools(registry, supervisor) {
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const actorMeta = resolveFleetToolActor(context);
+      const turnSignal = context?.signal ?? null;
+      const actionSignal = context?.actionSignal ?? null;
+      const stopSignal = turnSignal ?? actionSignal ?? null;
+      const inFlightSignal = actionSignal ?? turnSignal ?? null;
+      const callerDeadlineAt = Number.isFinite(context?.deadlineAt) ? context.deadlineAt : null;
+      const callerPerCardTimeoutMs = Number.isFinite(context?.perCardTimeoutMs) && context.perCardTimeoutMs > 0
+        ? context.perCardTimeoutMs
+        : null;
+
       if (Array.isArray(args?.pinnedTargets)) {
-        const results = [];
-        let succeeded = 0;
-        let halted = 0;
+        const pinnedTargets = args.pinnedTargets;
+        if (pinnedTargets.length === 0) {
+          return {
+            ok: true,
+            op: args.op,
+            total: 0,
+            succeeded: 0,
+            halted: 0,
+            detail: "No open decision cards matched that batch filter.",
+            results: []
+          };
+        }
         const stillFinished = args.onlyFinished === true
           ? new Set((Array.isArray(readState(supervisor).cards) ? readState(supervisor).cards : []).filter(isFinishedNoticeCard).map((card) => card.id))
           : null;
-        for (const target of args.pinnedTargets) {
+        const skippedById = new Map();
+        const eligibleTargets = [];
+        for (const target of pinnedTargets) {
           if (stillFinished && !stillFinished.has(target.cardId)) {
-            halted += 1;
-            results.push({ cardId: target.cardId, headline: clip(target.headline ?? target.cardId, 100), prRef: target.prRef ?? null, ok: false, status: "skipped",
-              detail: "It now waits on you (or is gone), so it was not cleared." });
-            continue;
+            skippedById.set(target.cardId, {
+              cardId: target.cardId,
+              headline: clip(target.headline ?? target.cardId, 100),
+              prRef: target.prRef ?? null,
+              ok: false,
+              status: "skipped",
+              detail: "It now waits on you (or is gone), so it was not cleared."
+            });
+          } else {
+            eligibleTargets.push(target);
           }
-          const outcome = await supervisor.actCard(target.cardId, {
-            op: target.op,
-            ...(target.value != null ? { value: target.value } : {}),
+        }
+        if (eligibleTargets.length === 0) {
+          const results = pinnedTargets.map((t) => skippedById.get(t.cardId));
+          return {
+            ok: false,
+            op: args.op,
+            total: results.length,
+            succeeded: 0,
+            halted: results.length,
+            detail: `Processed ${results.length} card${results.length === 1 ? "" : "s"}: 0 succeeded, ${results.length} halted.`,
+            results
+          };
+        }
+
+        // Delegate uniform pinned batches (e.g. dismiss finished notices, defer,
+        // fix_ci, merge green PRs) to one single batchActCards RPC instead of
+        // N serial actCard RPCs across the remote fleet channel.
+        const BATCH_DIRECT_OPS = new Set(["dismiss", "defer", "fix_ci", "merge", "answer", "reply"]);
+        const firstOp = eligibleTargets[0].op;
+        const canDelegateOp = typeof supervisor.batchActCards === "function"
+          && BATCH_DIRECT_OPS.has(firstOp)
+          && eligibleTargets.every((t) => (
+            t.op === firstOp
+            && !String(t.cardId ?? "").startsWith("pref:")
+            && !t.clarification
+            && !t.instructions
+          ));
+        let canDelegateSingleBatch = false;
+        let delegatedValue = null;
+        if (canDelegateOp) {
+          const firstVal = eligibleTargets[0].value ?? null;
+          if (eligibleTargets.every((t) => (t.value ?? null) === firstVal)) {
+            canDelegateSingleBatch = true;
+            delegatedValue = firstVal;
+          } else if (firstOp === "merge" && eligibleTargets.every((t) => (t.value ?? null) === (t.prRef ?? null))) {
+            // Each merge target carries its own card.prRef; omitting value lets
+            // the fleet computer resolve each pinned card's own prRef safely.
+            canDelegateSingleBatch = true;
+            delegatedValue = null;
+          }
+        }
+
+        if (canDelegateSingleBatch) {
+          const batchRes = await supervisor.batchActCards({
+            op: firstOp,
+            ...(args.onlyFinished === true && (firstOp === "dismiss" || firstOp === "defer") ? { filter: "finished" } : {}),
+            cardIds: eligibleTargets.map((t) => t.cardId),
+            ...(delegatedValue != null ? { value: delegatedValue } : {}),
+            ...(callerDeadlineAt != null ? { deadlineAt: callerDeadlineAt } : {}),
+            ...(callerPerCardTimeoutMs != null ? { perCardTimeoutMs: callerPerCardTimeoutMs } : {}),
+            ...(turnSignal ? { signal: turnSignal } : {}),
+            ...(actionSignal ? { actionSignal } : {}),
             actor: actorMeta.by,
             ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
           });
+          const hasBatchResults = Array.isArray(batchRes?.results);
+          const byId = new Map();
+          if (hasBatchResults) {
+            for (const item of batchRes.results) {
+              const rawId = String(item?.cardId ?? "");
+              if (!rawId) continue;
+              byId.set(rawId, item);
+              byId.set(rawId.replace(/^question:/, ""), item);
+            }
+          }
+          const results = [];
+          let succeeded = 0;
+          let halted = 0;
+          const batchFailed = Boolean(batchRes && (batchRes.transportFailed || batchRes.timedOut || batchRes.cancelled || batchRes.ok === false));
+          for (const target of pinnedTargets) {
+            const skipped = skippedById.get(target.cardId);
+            if (skipped) {
+              halted += 1;
+              results.push(skipped);
+              continue;
+            }
+            const rawId = String(target.cardId ?? "");
+            const matched = byId.get(rawId) ?? byId.get(rawId.replace(/^question:/, "")) ?? null;
+            if (matched) {
+              if (matched.ok !== false) succeeded += 1;
+              else halted += 1;
+              results.push(matched);
+            } else if (batchFailed) {
+              halted += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: false,
+                status: batchRes.cancelled ? "cancelled" : (batchRes.timedOut ? "timed_out" : "blocked"),
+                ...(batchRes.timedOut ? { timedOut: true } : {}),
+                ...(batchRes.transportFailed ? { transportFailed: true } : {}),
+                ...(batchRes.cancelled ? { cancelled: true } : {}),
+                detail: clip(batchRes.detail ?? "Batch card action failed.", 180) || null
+              });
+            } else if (args.onlyFinished === true) {
+              halted += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: false,
+                status: "skipped",
+                detail: "It now waits on you (or is gone), so it was not cleared."
+              });
+            } else if (!hasBatchResults && batchRes?.ok === true) {
+              succeeded += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: true,
+                status: "done",
+                detail: null
+              });
+            } else {
+              halted += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: false,
+                status: "closed",
+                detail: null
+              });
+            }
+          }
+          const total = pinnedTargets.length;
+          return {
+            ok: halted === 0 && batchRes?.ok !== false,
+            op: args.op,
+            total,
+            succeeded,
+            halted,
+            ...(batchRes?.status === "unsupported" ? { status: "unsupported" } : {}),
+            ...(batchRes?.stoppedEarly ? { stoppedEarly: true } : {}),
+            ...(batchRes?.timedOut ? { timedOut: true } : {}),
+            ...(batchRes?.transportFailed ? { transportFailed: true } : {}),
+            ...(batchRes?.cancelled ? { cancelled: true } : {}),
+            detail: (batchRes?.status === "unsupported" || batchRes?.stoppedEarly || batchRes?.transportFailed || batchRes?.timedOut || batchRes?.cancelled || (batchRes?.ok === false && (!hasBatchResults || batchRes.results.length === 0))) && batchRes?.detail
+              ? batchRes.detail
+              : `Processed ${total} card${total === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
+            results
+          };
+        }
+
+        // Mixed-op pinned targets (e.g. primary/secondary resolved per card or
+        // preference cards): run serially with bounded overall/per-card
+        // deadlines, abort checks, and transport fail-fast.
+        const allMetadata = eligibleTargets.every((t) => METADATA_CARD_OPS.has(String(t.op ?? "").toLowerCase()));
+        const nowMs = Date.now();
+        const defaultBudgetMs = allMetadata ? BATCH_METADATA_DEADLINE_MS : BATCH_DELIVERY_DEADLINE_MS;
+        const effectiveDeadlineAt = callerDeadlineAt ?? (nowMs + defaultBudgetMs);
+        const totalBudgetMs = Math.max(0, effectiveDeadlineAt - nowMs);
+        const stopMarginMs = Math.min(2_000, Math.floor(totalBudgetMs / 5));
+
+        const results = [];
+        let succeeded = 0;
+        let halted = 0;
+        let attempted = 0;
+        let stoppedEarly = false;
+        let timedOut = false;
+        let transportFailed = false;
+        let cancelled = false;
+        let stopReason = null;
+        let consecutiveTimeouts = 0;
+
+        const pushRemainingPinned = (startIdx, status, detail, flags = {}) => {
+          for (let j = startIdx; j < pinnedTargets.length; j += 1) {
+            const rem = pinnedTargets[j];
+            const skipped = skippedById.get(rem.cardId);
+            if (skipped) {
+              halted += 1;
+              results.push(skipped);
+              continue;
+            }
+            halted += 1;
+            results.push({
+              cardId: rem.cardId,
+              headline: clip(rem.headline ?? rem.cardId, 100),
+              prRef: rem.prRef ?? null,
+              ok: false,
+              status,
+              ...flags,
+              detail
+            });
+          }
+        };
+
+        for (let i = 0; i < pinnedTargets.length; i += 1) {
+          const target = pinnedTargets[i];
+          const skipped = skippedById.get(target.cardId);
+          if (skipped) {
+            halted += 1;
+            results.push(skipped);
+            continue;
+          }
+          if (stopSignal?.aborted) {
+            stoppedEarly = true;
+            cancelled = true;
+            stopReason = "Batch cancelled before completing remaining cards.";
+            pushRemainingPinned(i, "cancelled", "Batch cancelled before acting on this card.", { cancelled: true });
+            break;
+          }
+          const remainingMs = effectiveDeadlineAt - Date.now();
+          if (remainingMs <= 0 || (attempted > 0 && remainingMs <= stopMarginMs)) {
+            stoppedEarly = true;
+            timedOut = true;
+            stopReason = "Batch time budget reached before completing remaining cards; retry remaining cards separately.";
+            pushRemainingPinned(i, "timed_out", "Batch time budget reached before acting on this card.", { timedOut: true });
+            break;
+          }
+
+          const cardIsMetadata = METADATA_CARD_OPS.has(String(target.op ?? "").toLowerCase());
+          const defaultCardCap = cardIsMetadata ? BATCH_METADATA_PER_CARD_MS : BATCH_DELIVERY_PER_CARD_MS;
+          const configuredCap = callerPerCardTimeoutMs ?? defaultCardCap;
+          const cardCapMs = Math.max(1, Math.min(configuredCap, remainingMs));
+          const cardDeadlineAt = Date.now() + cardCapMs;
+
+          attempted += 1;
+          const outcome = await runCardActionBounded(
+            () => supervisor.actCard(target.cardId, {
+              op: target.op,
+              ...(target.value != null ? { value: target.value } : {}),
+              actor: actorMeta.by,
+              ...(actorMeta.via ? { actorVia: actorMeta.via } : {}),
+              ...(inFlightSignal ? { signal: inFlightSignal } : {}),
+              deadlineAt: cardDeadlineAt
+            }),
+            { timeoutMs: cardCapMs, isMetadata: cardIsMetadata, signal: inFlightSignal }
+          );
           const itemOk = Boolean(outcome && outcome.ok !== false);
+          const itemTimedOut = outcome?.timedOut === true || outcome?.status === "timed_out";
+          const itemCancelled = outcome?.cancelled === true || outcome?.status === "cancelled";
+          const itemTransportFailed = isBatchTransportFailure(outcome);
           if (itemOk) succeeded += 1;
           else halted += 1;
           results.push({
@@ -678,18 +992,59 @@ export function registerFleetTools(registry, supervisor) {
             prRef: target.prRef ?? null,
             ok: itemOk,
             status: outcome?.status ?? (outcome ? "done" : "closed"),
+            ...(itemTimedOut ? { timedOut: true } : {}),
+            ...(itemTransportFailed ? { transportFailed: true } : {}),
+            ...(itemCancelled ? { cancelled: true } : {}),
+            ...(outcome?.outcome ? { outcome: outcome.outcome } : {}),
             detail: clip(outcome?.detail ?? "", 180) || null
           });
+
+          const hasMore = i + 1 < pinnedTargets.length;
+          if (itemCancelled || stopSignal?.aborted) {
+            cancelled = true;
+            if (hasMore) {
+              stoppedEarly = true;
+              stopReason = "Batch cancelled before completing remaining cards.";
+              pushRemainingPinned(i + 1, "cancelled", "Batch cancelled before acting on this card.", { cancelled: true });
+            }
+            break;
+          }
+          if (itemTransportFailed) {
+            transportFailed = true;
+            if (itemTimedOut) timedOut = true;
+            if (hasMore) {
+              stoppedEarly = true;
+              stopReason = clip(outcome?.detail || "Fleet computer timed out or could not be reached.", 160);
+              pushRemainingPinned(i + 1, "skipped", "Stopped batch early because the fleet computer timed out or could not be reached.", { transportFailed: true });
+            }
+            break;
+          }
+          if (itemTimedOut) {
+            timedOut = true;
+            consecutiveTimeouts += 1;
+            if (hasMore && (cardIsMetadata || consecutiveTimeouts >= 2)) {
+              stoppedEarly = true;
+              stopReason = "Stopped batch early after card action timeout; retry remaining cards individually.";
+              pushRemainingPinned(i + 1, "skipped", "Stopped batch early after an earlier card timed out.", { timedOut: true });
+              break;
+            }
+          } else {
+            consecutiveTimeouts = 0;
+          }
         }
-        const total = args.pinnedTargets.length;
+        const total = pinnedTargets.length;
         return {
-          ok: halted === 0,
+          ok: halted === 0 && !stoppedEarly,
           op: args.op,
           total,
           succeeded,
           halted,
-          detail: total === 0
-            ? "No open decision cards matched that batch filter."
+          ...(stoppedEarly ? { stoppedEarly: true } : {}),
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(transportFailed ? { transportFailed: true } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
+          detail: stoppedEarly && stopReason
+            ? `Stopped early after ${attempted}/${total} card${total === 1 ? "" : "s"} (${succeeded} succeeded, ${halted} halted): ${stopReason}`
             : `Processed ${total} card${total === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
           results
         };
@@ -699,6 +1054,10 @@ export function registerFleetTools(registry, supervisor) {
         filter: args.filter ?? null,
         cardIds: args.cardIds ?? null,
         value: args.value ?? null,
+        ...(callerDeadlineAt != null ? { deadlineAt: callerDeadlineAt } : {}),
+        ...(callerPerCardTimeoutMs != null ? { perCardTimeoutMs: callerPerCardTimeoutMs } : {}),
+        ...(turnSignal ? { signal: turnSignal } : {}),
+        ...(actionSignal ? { actionSignal } : {}),
         actor: actorMeta.by,
         ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
       });
@@ -1014,8 +1373,11 @@ export function registerFleetTools(registry, supervisor) {
           action: { type: "string", enum: ["audit", "tag"], description: "'audit' (default) or 'tag' to set/clear a session's lifecycle tag." },
           status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
           host: { type: "string", maxLength: 80, description: "Optional Paseo host/serverId filter." },
+          repo: { type: "string", maxLength: 160, description: "Optional repo or workspace substring filter (e.g. 'buildbetter', 'openAGI')." },
+          query: { type: "string", maxLength: 200, description: "Optional keyword search across session title, repo, branch, PR ref, goal, and lifecycle reason." },
           includeArchived: { type: "boolean", description: "Include already-archived sessions in audit output (default false)." },
-          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max session rows returned (default 40)." },
+          offset: { type: "integer", minimum: 0, description: "Pagination offset into matching sessions (default 0). Use `nextOffset` from the previous response to page through all sessions cleanly." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max session rows returned per page (default 40, up to 200)." },
           key: { type: "string", maxLength: KEY_MAX, description: "Target session thread key (required for action='tag')." },
           tag: { type: "string", enum: ["standing_project", "finite", "clear"], description: "Lifecycle tag to apply when action='tag'." },
           note: { type: "string", maxLength: 200, description: "Optional note explaining why the session is a standing project." }
@@ -1039,10 +1401,53 @@ export function registerFleetTools(registry, supervisor) {
         return await supervisor.getSessionLifecycleAudit({
           status: args.status ?? null,
           host: args.host ?? null,
+          repo: args.repo ?? null,
+          query: args.query ?? null,
           includeArchived: args.includeArchived === true,
+          offset: Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0,
           limit: Number.isInteger(args.limit) ? args.limit : 40
         });
       }
+    });
+  }
+  if (typeof supervisor.auditOpenPrs === "function") {
+    registry.register({
+      name: "fleet_pr_audit",
+      source: SOURCE,
+      sideEffects: false,
+      untrustedOutput: true,
+      description:
+        "Audit ALL open GitHub PRs across the owner's repositories (paginated past GitHub's per-repo limits, cached for 5 minutes) and join every open PR against ALL discovered/indexed Paseo sessions (by exact PR ref, non-default head branch, Active Work link, or transcript mention). Classifies every open PR into one actionable bucket (`ready_to_merge`, `needs_agent_fix`, `orphaned_no_agent`, `close_candidate`, `waiting_ci`, `draft_wip`, `needs_review_or_decision`) with exact counts, per-repo breakdowns, agent coverage, and stable `offset`/`limit` pagination. Call this before `fleet_session_lifecycle` when auditing both PRs and sessions so older sessions with open PRs are automatically enriched.",
+      parameters: {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["mine", "repo", "org"], description: "'mine' (default: all open PRs authored by the authenticated GitHub user or in their personal repos), 'repo' (pass `repo`), or 'org' (pass `org`)." },
+          repo: { type: "string", maxLength: 160, description: "Optional exact 'owner/name' repository filter." },
+          org: { type: "string", maxLength: 80, description: "Optional GitHub organization login (when scope='org')." },
+          author: { type: "string", maxLength: 80, description: "Optional GitHub author login filter." },
+          status: { type: "string", enum: ["ready_to_merge", "needs_agent_fix", "orphaned_no_agent", "close_candidate", "waiting_ci", "draft_wip", "needs_review_or_decision"], description: "Filter PRs to one audit status bucket." },
+          onlyOrphaned: { type: "boolean", description: "Return only open PRs with no associated live coding session." },
+          hasAgent: { type: "boolean", description: "Filter by whether an open PR has an associated live session (true/false)." },
+          query: { type: "string", maxLength: 200, description: "Optional substring search across PR ref, title, branch, reason, and associated session titles." },
+          refresh: { type: "boolean", description: "Bypass the 5-minute PR audit cache and re-query GitHub live." },
+          offset: { type: "integer", minimum: 0, description: "Pagination offset into matching PRs (default 0). Use `nextOffset` to page cleanly without re-querying GitHub." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max PR rows returned per page (default 50, up to 200)." }
+        },
+        additionalProperties: false
+      },
+      handler: async (args = {}) => supervisor.auditOpenPrs({
+        scope: args.scope ?? "mine",
+        repo: typeof args.repo === "string" && args.repo.trim() ? args.repo.trim() : null,
+        org: typeof args.org === "string" && args.org.trim() ? args.org.trim() : null,
+        author: typeof args.author === "string" && args.author.trim() ? args.author.trim() : null,
+        status: args.status ?? null,
+        onlyOrphaned: args.onlyOrphaned === true,
+        hasAgent: typeof args.hasAgent === "boolean" ? args.hasAgent : null,
+        query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : null,
+        refresh: args.refresh === true,
+        offset: Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0,
+        limit: Number.isInteger(args.limit) ? args.limit : 50
+      })
     });
   }
   if (typeof supervisor.archiveSessions === "function") {
@@ -1524,6 +1929,20 @@ function sendPreview(message) {
 }
 
 // Pins the exact thread and text the owner approves.
+// The name a send card shows. A Paseo agent's own title is the chat the owner
+// knows; its workspace is named after whatever task first opened it (on
+// 2026-12-03 cards said "Send to Give each Bob user a personal inbox upkeep
+// loop" for the "BoB Native Mobile App" agent). The workspace, when it
+// differs, rides along so a request that names it still matches.
+// titleFirst: Paseo agents always; other sources keep their previous order
+// (the scan row's workspace, a thread detail's title).
+export function sendTargetNames(key, thread = {}, { titleFirst = String(key ?? "").startsWith("paseo:") } = {}) {
+  const title = typeof thread?.title === "string" ? thread.title.trim() : "";
+  const workspace = typeof thread?.workspace === "string" ? thread.workspace.trim() : "";
+  const name = clip((titleFirst ? title || workspace : workspace || title) || key, 80);
+  return { name, ...(titleFirst && workspace && clip(workspace, 80) !== name ? { workspace: clip(workspace, 80) } : {}) };
+}
+
 function fleetTarget(supervisor, args = {}) {
   const key = typeof args?.key === "string" ? args.key.trim() : "";
   // Exact text: only surrounding whitespace is dropped (the fleet computer
@@ -1535,18 +1954,18 @@ function fleetTarget(supervisor, args = {}) {
   const forwardImages = typeof args?.forwardImages === "boolean" ? { forwardImages: args.forwardImages } : {};
   const queueOpt = typeof args?.queue === "boolean" ? { queue: args.queue } : {};
   if (row) {
-    return { key, message, name: clip(row.workspace || row.title || key, 80), ...queueOpt, ...forwardImages };
+    return { key, message, ...sendTargetNames(key, row), ...queueOpt, ...forwardImages };
   }
   if (typeof supervisor.threadDetail === "function") {
     const detail = supervisor.threadDetail(key);
     if (detail && typeof detail.then === "function") {
       return detail.then((resolved) => {
         if (!resolved) throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status or fleet_search for the current keys.`);
-        return { key, message, name: clip(resolved.title || resolved.workspace || key, 80), ...queueOpt, ...forwardImages };
+        return { key, message, ...sendTargetNames(key, resolved, { titleFirst: true }), ...queueOpt, ...forwardImages };
       });
     }
     if (detail) {
-      return { key, message, name: clip(detail.title || detail.workspace || key, 80), ...queueOpt, ...forwardImages };
+      return { key, message, ...sendTargetNames(key, detail, { titleFirst: true }), ...queueOpt, ...forwardImages };
     }
   }
   throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status for the current keys.`);
@@ -1674,6 +2093,9 @@ function fleetCardTarget(supervisor, args = {}) {
     ?? (actionObj?.value != null ? String(actionObj.value).trim() : null)
     ?? (resolvedOp === "merge" || resolvedOp === "ship" || resolvedOp === "merge_and_deploy" ? (card?.prRef ?? question?.prRef ?? null) : null)
     ?? (resolvedOp === "answer" ? (question?.options ?? []).find((opt) => opt !== "dismiss") ?? null : null);
+  const adminWaiverEnabled = state.preferences?.allowAdminMergeOnOwnerApproval === true
+    || state.preferences?.mergePolicy === "admin_when_owner_approves";
+  const adminSuffix = adminWaiverEnabled ? " (admin review-waiver enabled)" : "";
   // Later snoozes the card (it comes back); Dismiss closes it for good.
   const actionLabel = resolvedOp === "defer"
     ? "Later: snooze"
@@ -1682,9 +2104,9 @@ function fleetCardTarget(supervisor, args = {}) {
       : resolvedOp === "fix_ci"
         ? clip(actionObj?.label || "Ask coding session to fix CI", 60)
         : resolvedOp === "merge_and_deploy"
-          ? clip(`Merge & deploy ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
+          ? clip(`Merge & deploy ${card?.prRef ?? resolvedValue ?? "PR"}${adminSuffix}`, 96)
           : resolvedOp === "merge" || resolvedOp === "ship"
-            ? clip(actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
+            ? clip(`${actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`}${adminSuffix}`, 96)
             : clip(resolvedValue || actionObj?.label || resolvedOp, 60);
   return {
     cardId: card?.id ?? question.id,
