@@ -2417,7 +2417,10 @@ export class FleetSupervisor {
       if (!blockedKey || seenCoordKeys.has(blockedKey) || attempted.has(blockedKey)) continue;
       if (isPrSettledForEpisode(item?.pr, blockedThread, item)) continue;
       const isDependencySnag = item?.classified?.snag?.kind === "dependency-blocker";
-      const isManagedInfraBlocked = item?.classified?.state === "infra-blocked"
+      const isPeerInfraWait = item?.classified?.state === "waiting-ci"
+        && item?.classified?.wait?.source === "peer"
+        && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
+      const isManagedInfraBlocked = (item?.classified?.state === "infra-blocked" || isPeerInfraWait)
         && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
       if (!isDependencySnag && !isManagedInfraBlocked) continue;
       if (blockedThread.archived || blockedThread.excluded || blockedThread.watchOnly || blockedThread.meta?.watchOnly) continue;
@@ -2427,7 +2430,7 @@ export class FleetSupervisor {
       const existingDecision = decisionIdx >= 0 ? decisions[decisionIdx] : null;
       const eligibleWithoutNudge = !existingDecision
         || existingDecision.action === "none"
-        || (isManagedInfraBlocked && existingDecision.action === "wait" && !existingDecision.playbook)
+        || ((isManagedInfraBlocked || isDependencySnag) && existingDecision.action === "wait" && !existingDecision.playbook)
         || (isManagedInfraBlocked && existingDecision.action === "ask-user" && existingDecision.question?.kind === "infra")
         || (existingDecision.action === "ask-user" && existingDecision.question?.kind === "open");
       if (!eligibleWithoutNudge) continue;
