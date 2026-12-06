@@ -559,16 +559,19 @@ const TRIVIAL_OPEN_FOLLOWUP_RE = /^(?:ok(?:ay)?|yes|yep|yeah|sure|thanks|thank y
 function normalizeOpenDirectiveKey(text) {
   return String(text ?? "")
     .toLowerCase()
-    .replace(/`[^`]+`/g, " ")
+    // Preserve backtick-enclosed targets/commands (strip only delimiters) so
+    // instructions targeting different files (e.g. `billing.json` vs
+    // `inventory.json`) never collapse into one habit key.
+    .replace(/`/g, " ")
     .replace(/https?:\/\/\S+/g, " ")
     .replace(/#\d+\b/g, "#n")
     .replace(/\b[0-9a-f]{7,40}\b/g, " ")
-    .replace(/[^a-z0-9\s]+/g, " ")
+    .replace(/[^a-z0-9_.-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .split(" ")
-    .filter((w) => w.length >= 3 && !["the", "and", "for", "with", "this", "that", "from", "into", "your", "please", "also", "then", "just", "now"].includes(w))
-    .slice(0, 8)
+    .filter((w) => w.length >= 2 && !["the", "and", "for", "with", "this", "that", "from", "into", "your", "please", "also", "then", "just", "now"].includes(w))
+    .slice(0, 16)
     .join(" ");
 }
 
@@ -943,10 +946,26 @@ export class HistoryPrecedentMiner {
       .slice(0, 4);
     if (!openHabits.length) return null;
 
+    const evalInput = {
+      session: {
+        title: clampText(redactSecrets(thread.title ?? ""), 120),
+        owner_instructions: clampText(redactSecrets(ownerInstructions), 400),
+        last_agent_message: clampText(redactSecrets(latestText), 700)
+      },
+      discovered_habits: openHabits.map((h, idx) => ({
+        idx,
+        id: h.id,
+        sessions_observed: h.sessionCount,
+        pattern: h.patternSummary,
+        directive: h.directive,
+        examples: (h.examples ?? []).slice(0, 2)
+      }))
+    };
+    // Hash the complete evaluated payload (plus updatedAt metadata) so any
+    // change anywhere in the evaluated report or owner instructions invalidates cache.
     const cacheKey = shortHash(JSON.stringify([
       thread.key,
-      clampText(redactSecrets(latestText), 400),
-      clampText(redactSecrets(ownerInstructions), 260),
+      evalInput,
       openHabits.map((h) => `${h.id}:${h.updatedAt}`)
     ]));
     const cached = this.decisionCache.get(cacheKey);
@@ -955,21 +974,7 @@ export class HistoryPrecedentMiner {
     }
 
     const res = await callDecisionsEndpoint({
-      input: {
-        session: {
-          title: clampText(redactSecrets(thread.title ?? ""), 120),
-          owner_instructions: clampText(redactSecrets(ownerInstructions), 400),
-          last_agent_message: clampText(redactSecrets(latestText), 700)
-        },
-        discovered_habits: openHabits.map((h, idx) => ({
-          idx,
-          id: h.id,
-          sessions_observed: h.sessionCount,
-          pattern: h.patternSummary,
-          directive: h.directive,
-          examples: (h.examples ?? []).slice(0, 2)
-        }))
-      },
+      input: evalInput,
       questions: [
         ...openHabits.map((h, idx) => ({
           type: "predicate",

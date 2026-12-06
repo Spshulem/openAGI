@@ -92,6 +92,18 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
   assert.match(pairs[0].directive, /regenerate the GraphQL schema snapshot/);
   assert.equal(pairs[0].redLineBlocked, false);
 
+  // Codex P2 regression: different backtick-enclosed targets (`billing.json` vs
+  // `inventory.json`) MUST NOT collapse into the same grouping key!
+  const targetPairsA = extractOpenEndedCandidatePairs([
+    { role: "assistant", text: "Updated schema." },
+    { role: "user", text: "Regenerate the GraphQL snapshot and update `billing.json`." }
+  ]);
+  const targetPairsB = extractOpenEndedCandidatePairs([
+    { role: "assistant", text: "Updated schema." },
+    { role: "user", text: "Regenerate the GraphQL snapshot and update `inventory.json`." }
+  ]);
+  assert.notEqual(targetPairsA[0].key, targetPairsB[0].key);
+
   // Write 2 distinct Claude transcripts repeating a custom non-built-in habit + 1 red-line habit
   const projDir = path.join(claudeHome, "projects", "acme-web");
   fs.mkdirSync(projDir, { recursive: true });
@@ -154,6 +166,22 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
   });
   assert.equal(match2?.matched, true);
   assert.equal(decisionCalls, 1);
+
+  // Codex P2 regression: updating the tail of a long report past 400 chars
+  // MUST invalidate the semantic-match cache and trigger a fresh evaluation!
+  const longPrefix = "Updated schema.prisma with billing_tier and checked generated models. ".repeat(7);
+  const longThreadA = { ...thread, lastAgentText: `${longPrefix}GraphQL snapshot pending.` };
+  const longThreadB = { ...thread, lastAgentText: `${longPrefix}GraphQL snapshot already regenerated.` };
+  await miner.matchHabitForThreadWithDecisions(longThreadA, {
+    decisionsConfig: { enabled: true, apiKey: "sk-test" },
+    fetchImpl: mockFetch
+  });
+  const callsAfterA = decisionCalls;
+  await miner.matchHabitForThreadWithDecisions(longThreadB, {
+    decisionsConfig: { enabled: true, apiKey: "sk-test" },
+    fetchImpl: mockFetch
+  });
+  assert.equal(decisionCalls, callsAfterA + 1, "tail change past 400 chars must bust cache");
 });
 
 test("R4: policy holds acked unconfirmed-delivery threads in wait until new activity instead of re-hitting decisionsGate", () => {
