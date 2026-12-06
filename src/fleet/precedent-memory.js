@@ -100,24 +100,68 @@ const MODEL_READONLY_MUTATION_DENY_RE = new RegExp(
   "i"
 );
 
+// Strict shell hazard check for model-assisted read-only evaluation.
+// Unconditionally rejects command substitutions, redirections (after stripping
+// only `2>/dev/null` and `2>&1`), control chars, single-`&` backgrounding,
+// parameter side-effects, and backslash-obfuscated command tokens (e.g. `r\m`,
+// `g\it`) while allowing harmless `find \( ... \)` parens and Paseo-escaped
+// quotes/newlines (`\"`, `\'`, `\\`, `\n`, `\t`) so `/v1/decisions` can inspect
+// read-only inspection loops safely.
+function hasModelReadOnlyShellHazard(input) {
+  if (!input || input.includes("\0") || input.includes("\r")) return true;
+  if (input.includes("`") || input.includes("$(")) return true;
+  if (input.includes("<") || input.includes(">")) return true;
+  if (/\$\{[^\s}]*:[-=?+]/.test(input)) return true;
+  let quote = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "&" && input[i + 1] !== "&" && input[i - 1] !== "&") return true;
+    if (ch === "\\") {
+      const next = input[i + 1];
+      if (!next) return true;
+      // Outside quotes, allow ONLY `\\`, `\"`, `\'`, `\(`, `\)`, or `\ ` so
+      // backslash-obfuscated command words like `gi\t push` or `r\m` are
+      // unconditionally rejected. Inside quotes, also allow `\n` and `\t`.
+      const allowed = quote ? /[\\"'\(\)nt ]/ : /[\\"'\(\) ]/;
+      if (!allowed.test(next)) return true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      if (quote === ch) quote = null;
+      else if (!quote) quote = ch;
+    }
+  }
+  return false;
+}
+
 export function isCandidateForModelReadOnlyCheck(rawCommand) {
   const raw = String(rawCommand ?? "").trim();
   if (!raw || raw.length > 3000) return false;
   const unwrapped = stripSafeStderrRedirects(/^Run\s+`([^`]+)`$/i.exec(raw)?.[1]?.trim() ?? raw);
   if (!unwrapped) return false;
-  if (hasUnquotedShellHazard(unwrapped) || /\$\{[^\s}]*:[-=?+]/.test(unwrapped)) return false;
-  if (SENSITIVE_COMMAND_PATHS.test(unwrapped)) return false;
-  if (checkHardRedLine({ kind: "prompt", command: unwrapped }).blocked) return false;
-  // `gh api` with `-X`/`--method` other than GET, or with `-f`/`-F`/`--field`/`--raw-field`/`--input`
-  // without an explicit `-X GET`/`--method GET`, sends a mutating HTTP POST/PATCH/DELETE.
-  if (/\bgh\s+api\b/i.test(unwrapped)) {
-    if (/(?:^|\s)(?:-X\s*|--method(?:\s+|=))(?!GET\b)/i.test(unwrapped)) return false;
-    const hasFieldArg = /(?:^|\s)(?:-[fF]\S*|--(?:raw-)?field(?:$|\s|=)|--input(?:$|\s|=))/i.test(unwrapped);
-    const hasExplicitGet = /(?:^|\s)(?:-X\s*|--method(?:\s+|=))GET\b/i.test(unwrapped);
-    if (hasFieldArg && !hasExplicitGet) return false;
-    if (/\bmutation\b/i.test(unwrapped)) return false;
+  if (hasModelReadOnlyShellHazard(unwrapped)) return false;
+  // Screen both the raw command and backslash-unescaped views so escaped
+  // quotes/parens/chars can never mask sensitive paths or mutating verbs.
+  const variants = [
+    unwrapped,
+    unwrapped.replace(/\\(["'()\\])/g, "$1"),
+    unwrapped.replace(/\\(.)/g, "$1")
+  ];
+  for (const text of variants) {
+    if (SENSITIVE_COMMAND_PATHS.test(text)) return false;
+    if (checkHardRedLine({ kind: "prompt", command: text }).blocked) return false;
+    // `gh api` with `-X`/`--method` other than GET, or with `-f`/`-F`/`--field`/`--raw-field`/`--input`
+    // without an explicit `-X GET`/`--method GET`, sends a mutating HTTP POST/PATCH/DELETE.
+    if (/\bgh\s+api\b/i.test(text)) {
+      if (/(?:^|\s)(?:-X\s*|--method(?:\s+|=))(?!GET\b)/i.test(text)) return false;
+      const hasFieldArg = /(?:^|\s)(?:-[fF]\S*|--(?:raw-)?field(?:$|\s|=)|--input(?:$|\s|=))/i.test(text);
+      const hasExplicitGet = /(?:^|\s)(?:-X\s*|--method(?:\s+|=))GET\b/i.test(text);
+      if (hasFieldArg && !hasExplicitGet) return false;
+      if (/\bmutation\b/i.test(text)) return false;
+    }
+    if (MODEL_READONLY_MUTATION_DENY_RE.test(text)) return false;
   }
-  if (MODEL_READONLY_MUTATION_DENY_RE.test(unwrapped)) return false;
   return true;
 }
 
@@ -679,6 +723,7 @@ function isAllowedReadOnlySegment(cmd, args) {
     const [group, action, ...rest] = args;
     if (group === "pr" && ["view", "checks", "list", "status", "diff"].includes(action)) return true;
     if (group === "run" && ["view", "list"].includes(action)) return true;
+    if (group === "workflow" && ["view", "list"].includes(action)) return true;
     if (group === "issue" && ["view", "list", "status"].includes(action)) return true;
     if (group === "api") {
       if (rest.some((a) => /^(?:-X|--method|-f|-F|--field|--raw-field|--input)$/i.test(a))) return false;

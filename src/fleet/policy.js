@@ -811,6 +811,13 @@ function resolveNudge(ctx, intent, base) {
   if (undelivered) {
     // Asked once per failure streak: after the owner's answer it only retries.
     if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
+    // An unconfirmed Paseo delivery whose single status check also stayed
+    // unconfirmed will keep returning `blocked` until the thread shows new
+    // activity: once the owner has already been notified (`ackedAt`), hold in
+    // wait instead of re-evaluating decisionsGate and re-hitting the block.
+    if (undelivered.ackedAt && /both unconfirmed; held, no automatic resend/i.test(String(undelivered.reason ?? ""))) {
+      return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
+    }
     const retryAt = addMs(undelivered.lastAt, Math.min(UNDELIVERED_BACKOFF_MS * 2 ** (undelivered.count - 1), UNDELIVERED_BACKOFF_MAX_MS));
     if (retryAt && Date.parse(retryAt) > now) {
       return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); retry after backoff`, notBefore: retryAt };
