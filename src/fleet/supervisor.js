@@ -10438,7 +10438,7 @@ export class FleetSupervisor {
   // Semantically matches idle, un-nudged sessions against open-ended habits
   // discovered from chat history (`source: "chat_history_miner_open"`) via
   // `/v1/decisions`, feeding any match into the post-goal `decisionsGate` pass.
-  async attachOpenEndedMinedHabits({ items = [], decisions = [], prs = new Map(), started = this.now(), config = this.config } = {}) {
+  async attachOpenEndedMinedHabits({ items = [], decisions = [], asks = [], prs = new Map(), started = this.now(), config = this.config } = {}) {
     if (this.mode !== "auto" || this.modelBudgetPause()) return;
     const hasOpenHabits = this.historyMiner.listHabits().some(
       (h) => h && h.source === "chat_history_miner_open" && !h.advisoryOnly && h.action === "nudge" && h.directive
@@ -10467,6 +10467,9 @@ export class FleetSupervisor {
       if (thread.agentStatus !== "idle" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner === true) continue;
       if (deliberateStop(thread)) continue;
       if (ownerAnswered.has(thread.key)) continue;
+      const hasBlockingAsk = decisions.some((d) => d?.threadKey === thread.key && d.action === "ask-user" && d.question?.kind !== "completed")
+        || asks.some((a) => a?.threadKey === thread.key && a.question?.kind !== "completed");
+      if (hasBlockingAsk) continue;
       if (decisions.some((d) => d?.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWaitFor(thread.key, d)))) continue;
       if (store.mutedUntil(thread.key)) continue;
       if (ownerActiveUntil(thread, config.limits, started)) continue;
@@ -11801,7 +11804,7 @@ export class FleetSupervisor {
         }
       }
       this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });
-      await this.attachOpenEndedMinedHabits({ items, decisions, prs, started, config });
+      await this.attachOpenEndedMinedHabits({ items, decisions, asks, prs, started, config });
     } catch { /* goal-contract verification never blocks tick */ }
     // Verify post-judge regex-generated goal/habit continuations through the
     // lightweight batched `/v1/decisions` gate when enabled, relying on the

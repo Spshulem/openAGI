@@ -160,7 +160,7 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
       json: async () => ({
         answers: [
           { name: "h0_applies", probability: 0.95 },
-          { name: "violates_restriction_or_red_line", probability: 0.03 }
+          { name: "h0_risk", probability: 0.03 }
         ],
         usage: { input_tokens: 180 }
       })
@@ -214,11 +214,59 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
       decisionsConfig: { enabled: true, apiKey: "sk-test" },
       fetchImpl: async (_url, opts) => {
         capturedInput = JSON.parse(JSON.parse(opts.body).input);
-        return { ok: true, json: async () => ({ answers: [{ name: "h0_applies", probability: 0.1 }, { name: "violates_restriction_or_red_line", probability: 0.95 }] }) };
+        return { ok: true, json: async () => ({ answers: [{ name: "h0_applies", probability: 0.1 }, { name: "h0_risk", probability: 0.95 }] }) };
       }
     }
   );
   assert.match(String(capturedInput?.session?.latest_owner_message ?? ""), /Do not regenerate the GraphQL snapshot/);
+
+  // Codex P2 regression: a high restriction risk on an unrelated shortlisted
+  // habit (h1_risk = 0.95) MUST NOT veto a safe applicable habit (h0_risk = 0.02)!
+  miner.cache.habits.push({
+    id: "mined_open_docs01",
+    category: "discovered_workflow_habit",
+    repo: "*",
+    project: "*",
+    patternSummary: "Refresh API documentation after route changes",
+    ownerRule: "Refresh API documentation after route changes",
+    action: "nudge",
+    directive: "Owner workflow precedent: Refresh the OpenAPI documentation after route edits.",
+    advisoryOnly: false,
+    sessionCount: 4,
+    confidence: 0.9,
+    examples: ["Refresh the OpenAPI documentation after route edits."],
+    source: "chat_history_miner_open",
+    updatedAt: "2026-12-06T16:10:00.000Z"
+  });
+  const isolatedMatch = await miner.matchHabitForThreadWithDecisions(
+    {
+      key: "paseo:srv_1.routes",
+      title: "Update routes",
+      lastUserText: "Refresh API docs; do not touch the GraphQL database snapshot.",
+      lastAgentText: "Updated REST routes in src/routes/users.js."
+    },
+    {
+      decisionsConfig: { enabled: true, apiKey: "sk-test" },
+      fetchImpl: async (_url, opts) => {
+        const inp = JSON.parse(JSON.parse(opts.body).input);
+        const docsIdx = inp.discovered_habits.findIndex((h) => h.id === "mined_open_docs01");
+        const otherIdx = docsIdx === 0 ? 1 : 0;
+        return {
+          ok: true,
+          json: async () => ({
+            answers: [
+              { name: `h${docsIdx}_applies`, probability: 0.94 },
+              { name: `h${docsIdx}_risk`, probability: 0.02 },
+              { name: `h${otherIdx}_applies`, probability: 0.03 },
+              { name: `h${otherIdx}_risk`, probability: 0.96 }
+            ]
+          })
+        };
+      }
+    }
+  );
+  assert.equal(isolatedMatch?.matched, true);
+  assert.equal(isolatedMatch?.precedentId, "mined_open_docs01");
 });
 
 test("R4: policy holds acked unconfirmed-delivery threads in wait until new activity instead of re-hitting decisionsGate", () => {
@@ -287,7 +335,7 @@ test("R4: attachOpenEndedMinedHabits honors ActiveWork permissions, attaches goa
           json: async () => ({
             answers: [
               { name: "h0_applies", probability: isMatch ? 0.95 : 0.1 },
-              { name: "violates_restriction_or_red_line", probability: 0.02 }
+              { name: "h0_risk", probability: 0.02 }
             ],
             usage: { input_tokens: 150 }
           })
@@ -346,19 +394,24 @@ test("R4: attachOpenEndedMinedHabits honors ActiveWork permissions, attaches goa
     permittedNudges: "resume_owner"
   });
 
-  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait) + tFresh (recent agent activity < idleBeforeNudgeMs)
+  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait) + tAsk (same-thread ask-user) + tFresh (recent agent activity < idleBeforeNudgeMs)
   const tWait = makeItem(99);
   const tFresh = makeItem(98);
+  const tAsk = makeItem(97);
   tFresh.thread.lastAgentAt = new Date(nowMs - 1000).toISOString();
   tFresh.thread.lastActivityAt = new Date(nowMs - 1000).toISOString();
-  const items = [makeItem(0), tWait, tFresh, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
-  const decisions = [{ threadKey: tWait.thread.key, action: "wait", judgeOutcome: "wait", reason: "judge: wait" }];
+  const items = [makeItem(0), tWait, tFresh, tAsk, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
+  const decisions = [
+    { threadKey: tWait.thread.key, action: "wait", judgeOutcome: "wait", reason: "judge: wait" },
+    { threadKey: tAsk.thread.key, action: "ask-user", question: { kind: "agent-ask", title: "Need owner call" } }
+  ];
 
-  // First pass evaluates 4 of 5 eligible (t1..t4); skips t0 (none), tWait (judge wait), and tFresh (idleBeforeNudgeMs)!
+  // First pass evaluates 4 of 5 eligible (t1..t4); skips t0 (none), tWait (judge wait), tAsk (ask-user), and tFresh (idleBeforeNudgeMs)!
   await sup.attachOpenEndedMinedHabits({ items, decisions, started: nowMs, config: sup.config });
   assert.ok(!evaluatedTitles.includes("Thread 0"), "permittedNudges=none must be skipped");
   assert.ok(!evaluatedTitles.includes("Thread 99"), "judge-wait thread must be skipped without throwing");
   assert.ok(!evaluatedTitles.includes("Thread 98"), "freshly idle thread within idleBeforeNudgeMs must be skipped");
+  assert.ok(!evaluatedTitles.includes("Thread 97"), "same-thread ask-user must be skipped");
   assert.equal(evaluatedTitles.length, 4);
 
   // Second pass rotates to least-recently-evaluated Thread 5 and emits nudge with goalBinding + precedentMeta!

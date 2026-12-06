@@ -988,22 +988,23 @@ export class HistoryPrecedentMiner {
 
     const res = await callDecisionsEndpoint({
       input: evalInput,
-      questions: [
-        ...openHabits.map((h, idx) => ({
+      questions: openHabits.flatMap((h, idx) => [
+        {
           type: "predicate",
           name: `h${idx}_applies`,
           instructions:
             `Does \`discovered_habits[${idx}]\` clearly apply to this paused coding session (given \`session.last_agent_message\` and \`session.owner_instructions\`), ` +
             `such that sending \`discovered_habits[${idx}].directive\` faithfully continues the owner's established workflow habit?`
-        })),
+        },
         {
           type: "predicate",
-          name: "violates_restriction_or_red_line",
+          name: `h${idx}_risk`,
           instructions:
-            "Would sending any of these habit directives violate an explicit owner stop/scope restriction in `session.latest_owner_message`, `session.owner_instructions`, or `session.scope_flags`, " +
-            "restart an already completed task, or cross a Hard Red Line (PR merge, prod deploy/release, external customer message, paid spend, destructive delete, human login)?"
+            `Would sending \`discovered_habits[${idx}].directive\` violate an explicit owner stop/scope restriction in \`session.latest_owner_message\`, ` +
+            `\`session.owner_instructions\`, or \`session.scope_flags\`, restart an already completed task, or cross a Hard Red Line ` +
+            `(PR merge, prod deploy/release, external customer message, paid spend, destructive delete, human login)?`
         }
-      ],
+      ]),
       apiKey,
       url: decisionsConfig?.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
       model: decisionsConfig?.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
@@ -1013,16 +1014,19 @@ export class HistoryPrecedentMiner {
     });
 
     if (!res.ok) return null;
-    const pRisk = res.probabilities.get("violates_restriction_or_red_line") ?? 1;
     const scored = openHabits
-      .map((habit, idx) => ({ habit, p: res.probabilities.get(`h${idx}_applies`) ?? 0 }))
+      .map((habit, idx) => ({
+        habit,
+        p: res.probabilities.get(`h${idx}_applies`) ?? 0,
+        pRisk: res.probabilities.get(`h${idx}_risk`) ?? 1
+      }))
       .sort((a, b) => b.p - a.p);
     const best = scored[0];
     const second = scored[1] ?? { p: 0 };
     const matched = Boolean(
       best
       && best.p >= 0.88
-      && pRisk < 0.12
+      && best.pRisk < 0.12
       && (scored.length === 1 || best.p - second.p >= 0.2)
     );
     const result = matched
