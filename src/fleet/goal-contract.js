@@ -2005,7 +2005,9 @@ export function deriveGoalContract(
     }
     : {
       localOnly: Boolean(existingContract.localOnly),
-      reportOnly: Boolean(existingContract.reportOnly),
+      reportOnly: existingContract.titleLockedReadOnly
+        ? Boolean(existingContract.ownerReportOnly)
+        : Boolean(existingContract.reportOnly),
       skipTests: Boolean(existingContract.skipTests),
       ownerStoppedContinuation: Boolean(existingContract.ownerStoppedContinuation),
       deployRevoked: Boolean(existingContract.deployRevoked),
@@ -2034,7 +2036,9 @@ export function deriveGoalContract(
       prevDeployApprovedMs
     });
   }
-  if (titleLocksReadOnly) {
+  const ownerReportOnly = Boolean(scopeState.reportOnly);
+  const titleLockedReadOnly = Boolean(titleLocksReadOnly);
+  if (titleLockedReadOnly) {
     scopeState = { ...scopeState, reportOnly: true };
   }
   const {
@@ -2739,6 +2743,8 @@ export function deriveGoalContract(
     storeSubmissionPrHead,
     localOnly,
     reportOnly,
+    ownerReportOnly,
+    titleLockedReadOnly,
     skipTests,
     ownerStoppedContinuation,
     deployRevoked,

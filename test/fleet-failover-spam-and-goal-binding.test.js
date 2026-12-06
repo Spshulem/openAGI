@@ -524,3 +524,58 @@ test("GoalContractStore preserves explicit owner shipping promotion on a diagnos
   assert.equal(second.requiresShipping, true);
   assert.equal(second.ownerExplicitlyRequestedShipping, true);
 });
+
+test("GoalContractStore clears title-imposed reportOnly when owner later promotes a diagnostic-titled thread to shipping, while preserving explicit owner report-only scope", (t) => {
+  const dir = makeTempDir(t);
+  const store = new GoalContractStore({ dir, now: () => Date.parse("2026-12-06T03:00:00Z") });
+
+  // Sync #1: diagnostic title without shipping -> title-locked reportOnly
+  const t1 = {
+    key: "paseo:srv1.comm_promote_later",
+    title: "[Committee] Catalyst composer input diagnosis",
+    repo: "buildbetter-app/buildbetter",
+    meta: {
+      conversation: [
+        { role: "user", text: "Diagnose why Catalyst composer input drops keystrokes.", at: "2026-12-06T02:00:00Z" }
+      ]
+    }
+  };
+  const c1 = store.syncThread(t1, {});
+  assert.equal(c1.workflowKind, "research_report");
+  assert.equal(c1.reportOnly, true);
+  assert.equal(c1.titleLockedReadOnly, true);
+  assert.equal(c1.ownerReportOnly, false);
+
+  // Sync #2: owner promotes thread to shipping -> clears title-imposed reportOnly cleanly
+  const t2 = {
+    ...t1,
+    lastUserAt: "2026-12-06T02:20:00Z",
+    meta: {
+      conversation: [
+        { role: "user", text: "Diagnose why Catalyst composer input drops keystrokes.", at: "2026-12-06T02:00:00Z" },
+        { role: "user", text: "Deploy it to staging and run QA.", at: "2026-12-06T02:20:00Z" }
+      ]
+    }
+  };
+  const c2 = store.syncThread(t2, {});
+  assert.equal(c2.workflowKind, "ship_and_qa");
+  assert.equal(c2.requiresShipping, true);
+  assert.equal(c2.reportOnly, false);
+  assert.equal(c2.deployRevoked, false);
+  assert.equal(c2.titleLockedReadOnly, false);
+
+  // Explicit owner-imposed report-only restriction must STILL survive even if shipping is mentioned
+  const t3 = {
+    key: "paseo:srv1.comm_owner_ro",
+    title: "[Committee] Catalyst composer input diagnosis",
+    repo: "buildbetter-app/buildbetter",
+    meta: {
+      conversation: [
+        { role: "user", text: "Report only — do not edit any files, just diagnose.", at: "2026-12-06T02:00:00Z" }
+      ]
+    }
+  };
+  const c3 = store.syncThread(t3, {});
+  assert.equal(c3.ownerReportOnly, true);
+  assert.equal(c3.reportOnly, true);
+});
