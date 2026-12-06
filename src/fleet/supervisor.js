@@ -4708,6 +4708,7 @@ export class FleetSupervisor {
           this.resolveOutreach(question, answer, "acted");
           this.applyOverride(question, answer);
           this.recordOwnerActivity();
+          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
           this.emitFleet("question-answered");
           return { question: answered ?? this.store.question(id), delivery: sent.delivery };
         }
@@ -4715,6 +4716,7 @@ export class FleetSupervisor {
           this.resolveOutreach(question, answer, "acted");
           this.applyOverride(question, answer);
           this.recordOwnerActivity();
+          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
           return { question: sent.queued, delivery: sent.delivery };
         }
         delivery = sent.delivery;
@@ -5178,6 +5180,7 @@ export class FleetSupervisor {
         const answered = this.store.answerQuestion(id, text);
         this.resolveOutreach(question, "reply", "acted");
         this.recordOwnerActivity();
+        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
         this.emitFleet("question-answered");
         return { question: answered ?? this.store.question(id), delivery: sent.delivery };
       }
@@ -5186,6 +5189,7 @@ export class FleetSupervisor {
       if (sent.queued) {
         this.resolveOutreach(question, "reply", "acted");
         this.recordOwnerActivity();
+        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
         return { question: sent.queued, delivery: sent.delivery };
       }
       if (sent.delivery.status !== "sent") {
@@ -5193,6 +5197,7 @@ export class FleetSupervisor {
       }
       const answered = this.store.answerQuestion(id, text);
       this.recordOwnerActivity();
+      this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
       try {
         this.precedentMemory.recordOwnerDecision({
           question,
@@ -8585,6 +8590,20 @@ export class FleetSupervisor {
   }
 
   updatePreferences(patch = {}, { by = "owner", via = null } = {}) {
+    const choiceStr = typeof patch?.choice === "string" ? patch.choice.trim() : "";
+    const enablesAdminMergePolicy = (
+      patch?.mergePolicy === "auto_admin_when_green"
+      || patch?.mergePolicy === "admin_when_owner_approves"
+      || patch?.allowAdminMergeOnOwnerApproval === true
+      || choiceStr === "mergePolicy:auto_admin_when_green"
+      || choiceStr === "mergePolicy:admin_when_owner_approves"
+    );
+    if (enablesAdminMergePolicy && by !== "owner") {
+      const err = new Error("Only the owner may enable Admin Merge policies.");
+      err.status = 403;
+      err.code = "owner_required";
+      throw err;
+    }
     const prev = this.store.preferences();
     const next = applyPreferencePatch(prev, patch, { now: this.now() });
     this.store.savePreferences(next);
@@ -9025,6 +9044,9 @@ export class FleetSupervisor {
         : (isDefer
             ? `keep:${id}`
             : (actionObj?.value ?? (normOp === "secondary" ? `keep:${id}` : id.replace(/^pref:/, ""))));
+      if ((choice === "mergePolicy:auto_admin_when_green" || choice === "mergePolicy:admin_when_owner_approves") && cardActorBy !== "owner") {
+        return { ok: false, kind: "preference", status: "owner_required", detail: "Only the owner may enable Admin Merge policies." };
+      }
       const preferences = this.updatePreferences({ choice }, prefActorOpts);
       return { ok: true, kind: "preference", status: "updated", detail: choice.startsWith("keep:") ? "Kept current default." : "Updated Supervisor preference.", preferences };
     }
@@ -9374,6 +9396,7 @@ export class FleetSupervisor {
         this.store.answerQuestion(question.id, replyText);
         this.resolveOutreach(question, "reply", "acted");
         this.recordOwnerActivity();
+        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: replyText, now: this.now() }));
         this.emitFleet("card-replied");
       } else if (sent?.delivery) {
         this.noteUndeliveredAnswer(question.id, replyText, sent.delivery, "reply");
@@ -11590,8 +11613,24 @@ export class FleetSupervisor {
       // explicitly opted into `mergePolicy: "auto_admin_when_green"`, and only
       // on green, mergeable, non-draft PRs whose sole GitHub blocker is
       // REVIEW_REQUIRED (never on watch-only threads, snoozed questions,
-      // failing CI, conflicts, or without a pinned polled head SHA).
+      // failing CI, conflicts, compound/multi-decision asks, or without a
+      // pinned polled head SHA).
       const autoExpectedHeadSha = askPr?.headOid ?? askPr?.headSha ?? null;
+      const askCombinedText = `${fields.title ?? ""}\n${fields.body ?? ""}`;
+      const isSoleMergeOrReviewAsk = (() => {
+        if (fields.kind === "ready" || fields.mergeAsk) return true;
+        if (!["agent-ask", "agent-card"].includes(fields.kind)) return false;
+        // Reject multi-question asks or compound questions combining review/merge
+        // with another product/API/architecture/design/flag decision.
+        if (questionItemsFor([fields.title, fields.body, fields.askContext].filter(Boolean)).length >= 2) return false;
+        const questionMarks = (askCombinedText.match(/\?/g) ?? []).length;
+        if (questionMarks >= 2) return false;
+        if (/\b(?:and\s+(?:should|can|do|would)\s+we|also\s+(?:should|need|want|decide)|plus\s+whether)\b/i.test(askCombinedText)) return false;
+        if (/\b(?:api\s+contract|schema|migration|pricing|billing|feature\s+flag|rollout|copy|design|architecture|refactor|delete|drop\s+table)\b/i.test(askCombinedText)) return false;
+        const options = Array.isArray(fields.options) ? fields.options.map((o) => String(o ?? "").toLowerCase()) : [];
+        const optionsAreMergeReview = options.length === 0 || options.every((o) => /\b(?:merge|approv|review|hold|wait|open\s+thread|later|cancel|skip|admin)\b/.test(o));
+        return optionsAreMergeReview && /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review)\b/i.test(askCombinedText);
+      })();
       if (
         this.mode === "auto"
         && store.preferences().mergePolicy === "auto_admin_when_green"
@@ -11605,8 +11644,7 @@ export class FleetSupervisor {
         && askPr.reviewDecision === "REVIEW_REQUIRED"
         && askPr.mergeState === "BLOCKED"
         && ["SUCCESS", "PASS", "NEUTRAL", "NONE"].includes(String(askPr.ci?.state ?? "").toUpperCase())
-        && ["ready", "agent-ask", "agent-card"].includes(fields.kind)
-        && (fields.kind === "ready" || fields.mergeAsk || /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review)\b/i.test(`${fields.title ?? ""} ${fields.body ?? ""}`))
+        && isSoleMergeOrReviewAsk
         && !(fields.threadKey && (byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly))
         && !(fields.threadKey && store.mutedUntil(fields.threadKey))
       ) {

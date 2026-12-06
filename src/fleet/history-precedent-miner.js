@@ -615,8 +615,11 @@ export function mineOwnerDecisionHistory({ dataDir = null, store = null } = {}) 
     }
   };
 
-  // 1. Live store state (actions + answered questions)
-  for (const act of Array.isArray(store?.state?.actions) ? store.state.actions : []) {
+  // 1. Live store state (folded action history when available + answered questions)
+  const foldedActions = typeof store?.actionHistory === "function"
+    ? store.actionHistory()
+    : (Array.isArray(store?.state?.actions) ? store.state.actions : []);
+  for (const act of foldedActions) {
     inspectActionRecord(act);
   }
   const questions = store?.state?.questions;
@@ -641,18 +644,37 @@ export function mineOwnerDecisionHistory({ dataDir = null, store = null } = {}) 
     }
   }
 
-  // 2. Persisted fleet/actions.jsonl & fleet/card-act-idempotency.json
+  // 2. Persisted fleet/actions.jsonl (folded by action ID so `record` + `update`
+  //    journal pairs recover completed `adminMergeCard` actions) &
+  //    fleet/card-act-idempotency.json
   if (fleetDir) {
     const actionsPath = path.join(fleetDir, "actions.jsonl");
     try {
       if (fs.existsSync(actionsPath)) {
         const raw = fs.readFileSync(actionsPath, "utf8");
-        const lines = raw.split(/\r?\n/).slice(-2000);
+        const lines = raw.split(/\r?\n/).slice(-4000);
+        const byId = new Map();
+        const anonymous = [];
         for (const line of lines) {
-          if (!line || (!line.includes("admin-merge") && !line.includes("admin_merge"))) continue;
+          if (!line) continue;
+          let parsed;
           try {
-            inspectActionRecord(JSON.parse(line));
-          } catch { /* ignore malformed line */ }
+            parsed = JSON.parse(line);
+          } catch { continue; }
+          if (!parsed || typeof parsed !== "object") continue;
+          const id = parsed.id;
+          if (parsed.op === "update" && id) {
+            const prev = byId.get(id);
+            if (prev) byId.set(id, { ...prev, ...parsed, op: prev.op ?? "record" });
+          } else if (id) {
+            const prev = byId.get(id);
+            byId.set(id, prev ? { ...prev, ...parsed } : parsed);
+          } else {
+            anonymous.push(parsed);
+          }
+        }
+        for (const rec of [...byId.values(), ...anonymous]) {
+          inspectActionRecord(rec);
         }
       }
     } catch { /* ignore read error */ }

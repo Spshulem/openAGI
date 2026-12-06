@@ -20,6 +20,7 @@ import {
 } from "../src/fleet/history-precedent-miner.js";
 import { buildAutonomySummary, buildSupervisorCard } from "../src/fleet/cards.js";
 import { executeSafePrMerge } from "../src/fleet/intent-resolver.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 function makeTempDir(t, prefix = "openagi-v103-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -273,4 +274,53 @@ test("explicit negative admin-merge phrases veto instead of approving, and auto_
   });
   assert.equal(mined.adminMergeSessions.size, 0);
   assert.equal(mined.adminMergeVetoes, 1);
+});
+
+test("mineOwnerDecisionHistory folds actions.jsonl record + update pairs and updatePreferences blocks non-owner auto_admin_when_green", async (t) => {
+  const dataDir = makeTempDir(t);
+  const fleetDir = path.join(dataDir, "fleet");
+  fs.mkdirSync(fleetDir, { recursive: true });
+
+  // adminMergeCard logs `started` first, then `updateAction` appends `status: "done"` with only the id.
+  fs.writeFileSync(
+    path.join(fleetDir, "actions.jsonl"),
+    [
+      JSON.stringify({ op: "record", id: "fa_1", kind: "pr-admin-merge", playbook: "owner-admin-merge", prRef: "acme/app#201", status: "started" }),
+      JSON.stringify({ op: "update", id: "fa_1", status: "done" }),
+      JSON.stringify({ op: "record", id: "fa_2", kind: "pr-admin-merge", playbook: "owner-admin-merge", prRef: "acme/app#202", status: "started" }),
+      JSON.stringify({ op: "update", id: "fa_2", status: "done" })
+    ].join("\n") + "\n"
+  );
+  const mined = mineOwnerDecisionHistory({ dataDir });
+  assert.equal(mined.adminMergeSessions.size, 2, "folded record+update journal entries must recover completed admin merges");
+
+  // Non-owner cannot enable auto_admin_when_green via updatePreferences or preference card act.
+  const sup = new FleetSupervisor({
+    dataDir,
+    forceMode: "auto",
+    enableWatcher: false,
+    runtime: { events: { emit() {} } },
+    config: { enabled: true, mode: "auto", review: { enabled: false } }
+  });
+  t.after(() => sup.stop?.());
+
+  assert.throws(
+    () => sup.updatePreferences({ mergePolicy: "auto_admin_when_green" }, { by: "client:phone" }),
+    /Only the owner may enable Admin Merge policies/
+  );
+  assert.throws(
+    () => sup.updatePreferences({ choice: "mergePolicy:auto_admin_when_green" }, { by: "agent" }),
+    /Only the owner may enable Admin Merge policies/
+  );
+  const cardRes = await sup.actCard("pref:merge:auto_admin_when_green", {
+    op: "preference",
+    value: "mergePolicy:auto_admin_when_green",
+    actor: "client:phone"
+  });
+  assert.equal(cardRes.ok, false);
+  assert.equal(cardRes.status, "owner_required");
+
+  // Owner CAN enable it.
+  const ownerPrefs = sup.updatePreferences({ mergePolicy: "auto_admin_when_green" }, { by: "owner" });
+  assert.equal(ownerPrefs.mergePolicy, "auto_admin_when_green");
 });
