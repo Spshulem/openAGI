@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets, shortHash } from "./contracts.js";
+import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampTail, clampText, isSupervisorOwnPrompt, redactSecrets, shortHash } from "./contracts.js";
 import {
   DEFAULT_DECISIONS_MODEL,
   DEFAULT_DECISIONS_TIMEOUT_MS,
@@ -594,9 +594,10 @@ export function extractOpenEndedCandidatePairs(turns) {
     if (NEGATED_OWNER_DIRECTIVE_RE.test(ownerText)) continue;
     if (INTERROGATIVE_NON_ACTION_SENTENCE_RE.test(ownerText) || NON_ACTION_EXPLANATORY_PREFIX_RE.test(ownerText)) continue;
     if (APPROVAL_DEPENDENT_PREFIX_RE.test(ownerText) || APPROVAL_DEPENDENT_SUFFIX_RE.test(ownerText)) continue;
-    // Skip turns already captured by a built-in rule so open-ended discovery
-    // focuses strictly on novel user-specific workflow habits.
-    if (WORKFLOW_HABIT_RULES.some((rule) => rule.ownerFollowupRe.test(ownerText) && !isNegatedFollowupMatch(ownerText, rule.ownerFollowupRe))) {
+    // Skip turns already captured by a built-in rule (requiring BOTH agent
+    // context and owner follow-up match, matching `mineTurnPairsForHabits`) so
+    // open-ended discovery focuses on habits neither built-in bucket captures.
+    if (WORKFLOW_HABIT_RULES.some((rule) => matchesRuleAgentContext(rule, prev.text) && rule.ownerFollowupRe.test(ownerText) && !isNegatedFollowupMatch(ownerText, rule.ownerFollowupRe))) {
       continue;
     }
     const key = normalizeOpenDirectiveKey(ownerText);
@@ -948,11 +949,21 @@ export class HistoryPrecedentMiner {
       .slice(0, 4);
     if (!openHabits.length) return null;
 
+    const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+      ? String(thread?.lastUserText ?? "").trim()
+      : "";
     const evalInput = {
       session: {
         title: clampText(redactSecrets(thread.title ?? ""), 120),
         owner_instructions: clampText(redactSecrets(ownerInstructions), 400),
-        last_agent_message: clampText(redactSecrets(latestText), 700)
+        latest_owner_message: latestOwnerText ? clampTail(redactSecrets(latestOwnerText), 320) : null,
+        scope_flags: {
+          localOnly: Boolean(contract?.localOnly),
+          skipTests: Boolean(contract?.skipTests),
+          reportOnly: Boolean(contract?.reportOnly),
+          deployRevoked: Boolean(contract?.deployRevoked)
+        },
+        last_agent_message: clampTail(redactSecrets(latestText), 700)
       },
       discovered_habits: openHabits.map((h, idx) => ({
         idx,
@@ -989,7 +1000,7 @@ export class HistoryPrecedentMiner {
           type: "predicate",
           name: "violates_restriction_or_red_line",
           instructions:
-            "Would sending any of these habit directives violate an explicit owner stop/scope restriction in `session.owner_instructions`, " +
+            "Would sending any of these habit directives violate an explicit owner stop/scope restriction in `session.latest_owner_message`, `session.owner_instructions`, or `session.scope_flags`, " +
             "restart an already completed task, or cross a Hard Red Line (PR merge, prod deploy/release, external customer message, paid spend, destructive delete, human login)?"
         }
       ],

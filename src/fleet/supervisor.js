@@ -10477,6 +10477,8 @@ export class FleetSupervisor {
         Date.parse(ledger?.nudges?.at(-1)?.at ?? "") || 0
       );
       const lastAgentMs = Date.parse(thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
+      const latestActivityMs = Math.max(lastAgentMs, Date.parse(thread.lastActivityAt ?? "") || 0);
+      if (latestActivityMs > 0 && started - latestActivityMs < config.limits.idleBeforeNudgeMs) continue;
       const lastSentNudgeMs = Math.max(
         0,
         ...(ledger?.nudges ?? [])

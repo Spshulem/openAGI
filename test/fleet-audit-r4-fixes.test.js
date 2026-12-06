@@ -116,6 +116,16 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
   assert.equal(scopedPairs.length, 1);
   assert.match(scopedPairs[0].directive, /Limit this to the staging schema\.$/);
 
+  // Codex P2 regression: owner follow-up matching a built-in rule's follow-up
+  // wording ("and run the tests") when the assistant context does NOT match
+  // that built-in rule MUST still be captured by open-ended extraction!
+  const mixedPairs = extractOpenEndedCandidatePairs([
+    { role: "assistant", text: "The schema migration is complete." },
+    { role: "user", text: "Regenerate the GraphQL schema snapshot and run the tests." }
+  ]);
+  assert.equal(mixedPairs.length, 1);
+  assert.match(mixedPairs[0].directive, /Regenerate the GraphQL schema snapshot/);
+
   // Write 2 distinct Claude transcripts repeating a custom non-built-in habit + 1 red-line habit
   const projDir = path.join(claudeHome, "projects", "acme-web");
   fs.mkdirSync(projDir, { recursive: true });
@@ -194,6 +204,21 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
     fetchImpl: mockFetch
   });
   assert.equal(decisionCalls, callsAfterA + 1, "tail change past 400 chars must bust cache");
+
+  // Codex P2 regression: long activeGoal (>400 chars) MUST NOT truncate latest_owner_message!
+  let capturedInput = null;
+  await miner.matchHabitForThreadWithDecisions(
+    { ...thread, lastUserText: "Do not regenerate the GraphQL snapshot for this task." },
+    {
+      activeGoal: { goal: "Long project specification ".repeat(25), doneCriteria: "All checks green" },
+      decisionsConfig: { enabled: true, apiKey: "sk-test" },
+      fetchImpl: async (_url, opts) => {
+        capturedInput = JSON.parse(JSON.parse(opts.body).input);
+        return { ok: true, json: async () => ({ answers: [{ name: "h0_applies", probability: 0.1 }, { name: "violates_restriction_or_red_line", probability: 0.95 }] }) };
+      }
+    }
+  );
+  assert.match(String(capturedInput?.session?.latest_owner_message ?? ""), /Do not regenerate the GraphQL snapshot/);
 });
 
 test("R4: policy holds acked unconfirmed-delivery threads in wait until new activity instead of re-hitting decisionsGate", () => {
@@ -321,15 +346,19 @@ test("R4: attachOpenEndedMinedHabits honors ActiveWork permissions, attaches goa
     permittedNudges: "resume_owner"
   });
 
-  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait)
+  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait) + tFresh (recent agent activity < idleBeforeNudgeMs)
   const tWait = makeItem(99);
-  const items = [makeItem(0), tWait, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
+  const tFresh = makeItem(98);
+  tFresh.thread.lastAgentAt = new Date(nowMs - 1000).toISOString();
+  tFresh.thread.lastActivityAt = new Date(nowMs - 1000).toISOString();
+  const items = [makeItem(0), tWait, tFresh, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
   const decisions = [{ threadKey: tWait.thread.key, action: "wait", judgeOutcome: "wait", reason: "judge: wait" }];
 
-  // First pass evaluates 4 of 5 eligible (t1..t4); skips t0 (none) and tWait (judge wait) cleanly without throwing!
+  // First pass evaluates 4 of 5 eligible (t1..t4); skips t0 (none), tWait (judge wait), and tFresh (idleBeforeNudgeMs)!
   await sup.attachOpenEndedMinedHabits({ items, decisions, started: nowMs, config: sup.config });
   assert.ok(!evaluatedTitles.includes("Thread 0"), "permittedNudges=none must be skipped");
   assert.ok(!evaluatedTitles.includes("Thread 99"), "judge-wait thread must be skipped without throwing");
+  assert.ok(!evaluatedTitles.includes("Thread 98"), "freshly idle thread within idleBeforeNudgeMs must be skipped");
   assert.equal(evaluatedTitles.length, 4);
 
   // Second pass rotates to least-recently-evaluated Thread 5 and emits nudge with goalBinding + precedentMeta!
