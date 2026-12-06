@@ -412,4 +412,115 @@ test("FleetSupervisor auto-failover stops after 2 hops in 6h instead of spawning
 
   assert.equal(createCount, 0, "must not create a 3rd failover continuation within 6h");
   assert.ok(sup.store.unavailableModelsByProvider("srv1").claude.includes("claude-opus-5-5"));
+
+  // Codex P2 #2: once the owner explicitly approves continuing ("keep going"),
+  // the hop cap must honor the owner-approved intent instead of re-holding.
+  sup.store.setFailoverIntent(thread.key, { status: "owner-approved", detail: "owner clicked keep going" });
+  await sup.act([decision], {
+    mode: "auto",
+    byKey: new Map([[thread.key, thread]]),
+    manager: null,
+    started: nowMs + 120_000,
+    config: sup.config,
+    items: [{ thread, classified, pr: null }],
+    prs: new Map()
+  });
+  assert.equal(createCount, 1, "owner-approved failover must bypass the automatic 2-hop cap");
+});
+
+test("historical model errors do not refresh or re-blacklist unavailable model routes after TTL expiry", async (t) => {
+  const dataDir = makeTempDir(t);
+  const fiveDaysAgoIso = "2026-12-01T03:00:00.000Z";
+  const nowMs = Date.parse("2026-12-06T03:00:00.000Z");
+
+  const staleThread = paseoThread(
+    {
+      id: "stale_err",
+      status: "error",
+      cwd: "/repo/bb",
+      title: "Old error session",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      lastError: "API Error: 400 unknown provider for model claude-opus-5-5",
+      updatedAt: fiveDaysAgoIso,
+      requiresAttention: true,
+      attentionReason: "error"
+    },
+    "srv1",
+    [
+      { item: { type: "user_message", text: "Do old work" }, timestamp: fiveDaysAgoIso },
+      { item: { type: "assistant_message", text: "[System Error] API Error: 400 unknown provider for model claude-opus-5-5" }, timestamp: fiveDaysAgoIso }
+    ],
+    true
+  );
+
+  const classified = classifyThread(staleThread, { pr: null, infra: null, now: nowMs });
+  const decision = decideThread(classified, staleThread, {
+    mode: "auto",
+    config: { mode: "auto", selfSessionIds: [], limits: { ...DEFAULTS } },
+    playbooks: loadPlaybooks(),
+    now: nowMs,
+    delivery: { mode: "cli", ready: true }
+  });
+
+  const sup = new FleetSupervisor({
+    dataDir,
+    forceMode: "auto",
+    enableWatcher: false,
+    now: () => nowMs,
+    config: { paseo: { enabled: true, url: "ws://127.0.0.1:1", timeoutMs: 5000 } }
+  });
+  t.after(() => sup.stop?.());
+  sup.lastThreads.set(staleThread.key, staleThread);
+
+  await sup.act([decision], {
+    mode: "auto",
+    byKey: new Map([[staleThread.key, staleThread]]),
+    manager: null,
+    started: nowMs,
+    config: sup.config,
+    items: [{ thread: staleThread, classified, pr: null }],
+    prs: new Map()
+  });
+
+  assert.deepEqual(sup.store.unavailableModelsByProvider("srv1"), {});
+});
+
+test("GoalContractStore preserves explicit owner shipping promotion on a diagnostic-titled thread after the approval scrolls out of history", (t) => {
+  const dir = makeTempDir(t);
+  const store = new GoalContractStore({ dir, now: () => Date.parse("2026-12-06T03:00:00Z") });
+
+  const initialThread = {
+    key: "paseo:srv1.comm_promoted",
+    title: "[Committee] Catalyst composer input diagnosis",
+    repo: "buildbetter-app/buildbetter",
+    meta: {
+      conversation: [
+        { role: "user", text: "Diagnose the composer input issue, then ship and deploy the fix to staging and run QA.", at: "2026-12-06T02:00:00Z" },
+        { role: "assistant", text: "On it.", at: "2026-12-06T02:05:00Z" }
+      ]
+    }
+  };
+  const first = store.syncThread(initialThread, {});
+  assert.equal(first.workflowKind, "ship_and_qa");
+  assert.equal(first.ownerExplicitlyRequestedShipping, true);
+  assert.equal(first.requiresShipping, true);
+
+  // Later conversation tail no longer contains the original shipping prompt
+  const laterThread = {
+    key: "paseo:srv1.comm_promoted",
+    title: "[Committee] Catalyst composer input diagnosis",
+    repo: "buildbetter-app/buildbetter",
+    meta: {
+      conversation: [
+        { role: "user", text: "Looks good, keep going.", at: "2026-12-06T02:45:00Z" },
+        { role: "assistant", text: "Tests passed, PR updated.", at: "2026-12-06T02:50:00Z" }
+      ]
+    }
+  };
+  const second = store.syncThread(laterThread, {});
+  assert.equal(second.workflowKind, "ship_and_qa");
+  assert.equal(second.reportOnly, false);
+  assert.equal(second.requiresShipping, true);
+  assert.equal(second.ownerExplicitlyRequestedShipping, true);
 });

@@ -2719,24 +2719,37 @@ export class FleetStore {
   // Host-scoped cache of catalog models observed failing with permanent route
   // errors (e.g. `400 unknown provider for model claude-opus-5-5`). Skipping
   // them during failover prevents spawning new chats onto broken models.
-  recordUnavailableModelRoute(serverId, provider, model, { ttlMs = 60 * 60_000, reason = null } = {}) {
+  recordUnavailableModelRoute(serverId, provider, model, { ttlMs = 60 * 60_000, observedAt = null, reason = null } = {}) {
     const sid = String(serverId ?? "").trim();
     const prov = String(provider ?? "").trim().toLowerCase();
     const mod = String(model ?? "").trim().toLowerCase();
     if (!sid || !prov || !mod) return null;
     const nowMs = this.now();
+    const effectiveTtl = Math.max(60_000, Number(ttlMs) || 60 * 60_000);
+    const parsedObserved = typeof observedAt === "number" ? observedAt : Date.parse(observedAt ?? "");
+    const anchorMs = Number.isFinite(parsedObserved) && parsedObserved > 0
+      ? Math.min(parsedObserved, nowMs)
+      : nowMs;
+    const untilMs = anchorMs + effectiveTtl;
+    // Never re-blacklist a route from an already-expired historical failure.
+    if (untilMs <= nowMs) return null;
     this.state.unavailableModelRoutes ??= {};
     for (const [k, v] of Object.entries(this.state.unavailableModelRoutes)) {
-      const untilMs = Date.parse(v?.until ?? "");
-      if (!Number.isFinite(untilMs) || untilMs <= nowMs) delete this.state.unavailableModelRoutes[k];
+      const existingUntilMs = Date.parse(v?.until ?? "");
+      if (!Number.isFinite(existingUntilMs) || existingUntilMs <= nowMs) delete this.state.unavailableModelRoutes[k];
     }
     const routeKey = `${sid}:${prov}/${mod}`;
+    const existing = this.state.unavailableModelRoutes[routeKey];
+    const existingUntil = Date.parse(existing?.until ?? "");
+    if (Number.isFinite(existingUntil) && existingUntil >= untilMs) {
+      return { ...existing };
+    }
     const entry = {
       serverId: sid,
       provider: prov,
       model: mod,
-      at: iso(nowMs),
-      until: iso(nowMs + Math.max(60_000, Number(ttlMs) || 60 * 60_000)),
+      at: iso(anchorMs),
+      until: iso(untilMs),
       ...(reason ? { reason: clampText(String(reason), 160) } : {})
     };
     this.state.unavailableModelRoutes[routeKey] = entry;

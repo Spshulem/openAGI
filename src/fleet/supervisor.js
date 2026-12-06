@@ -8235,8 +8235,12 @@ export class FleetSupervisor {
     const isPermanentModelError = /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i.test(
       `${failoverReason} ${String(thread.error?.text ?? "")}`
     );
+    const errorObservedMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "");
     if (isPermanentModelError && parsed?.serverId && srcProvider && srcModel) {
-      this.store.recordUnavailableModelRoute?.(parsed.serverId, srcProvider, srcModel, { reason: failoverReason });
+      this.store.recordUnavailableModelRoute?.(parsed.serverId, srcProvider, srcModel, {
+        observedAt: Number.isFinite(errorObservedMs) ? errorObservedMs : null,
+        reason: failoverReason
+      });
     }
     const chain = this.store.failoverChainInfo?.(cleanKey) ?? {
       ancestors: this.store.failoverAncestors(cleanKey),
@@ -11007,37 +11011,31 @@ export class FleetSupervisor {
           && /\brate[_ -]?limit\b|\btoo many requests\b|\b429\b/i.test(errTextForLimit)
           && !/\b(?:weekly|daily|monthly|5[- ]?hour|session|usage)\s+limit\b|\bquota\b|\bcap\b/i.test(errTextForLimit);
         if (isTransientRateLimit) continue;
-        // Record host-level broken catalog routes immediately so subsequent
-        // failovers in this same scan also skip them.
-        if (infraKind === "model-limit" && /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i.test(errTextForLimit)) {
-          const parsedKey = parsePaseoThreadKey(thread.key);
-          const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
-          const curProv = rawProv.split("/")[0] || null;
-          const curMod = String(thread.meta?.model ?? "").trim().toLowerCase() || rawProv.split("/").slice(1).join("/").trim() || null;
-          if (parsedKey?.serverId && curProv && curMod) {
-            store.recordUnavailableModelRoute?.(parsedKey.serverId, curProv, curMod, { reason: errTextForLimit });
-          }
-        }
         const sig = failoverSignature(thread);
         // Already handed off for this same failure: the replacement owns the
         // work now, even after the old session's mute expires.
         if (store.providerFailoverFor(thread.key)?.failureSig === sig) continue;
-        // Hard chain-hop cap: never allow an infinite failover ping-pong storm
-        // (e.g., two broken models oscillating every minute). After 2 automatic
-        // hops within 6h, stop spawning and let the owner decide once.
-        const chainInfo = store.failoverChainInfo?.(thread.key) ?? { recentHops: 0 };
-        if (chainInfo.recentHops >= 2) {
-          failoverAsks.push(this.failoverBlockedAsk(thread, `automatic failover stopped after ${chainInfo.recentHops} hops in 6h to prevent chat spam`));
-          failedOverKeys.add(thread.key);
-          autoAnsweredThreads.add(thread.key);
-          continue;
-        }
         // Never auto-failover stale historical error sessions (> 24h old)
         // unless they actively own an unfinished, unpaused ActiveWork goal.
         const activeGoal = this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? null);
         if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
         const errorAtMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
+        // Record host-level broken catalog routes only from fresh failures
+        // (anchored to `errorAtMs` so historical sessions never re-blacklist a
+        // recovered model after TTL expiry).
+        if (infraKind === "model-limit" && /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i.test(errTextForLimit)) {
+          const parsedKey = parsePaseoThreadKey(thread.key);
+          const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
+          const curProv = rawProv.split("/")[0] || null;
+          const curMod = String(thread.meta?.model ?? "").trim().toLowerCase() || rawProv.split("/").slice(1).join("/").trim() || null;
+          if (parsedKey?.serverId && curProv && curMod) {
+            store.recordUnavailableModelRoute?.(parsedKey.serverId, curProv, curMod, {
+              observedAt: errorAtMs > 0 ? errorAtMs : null,
+              reason: errTextForLimit
+            });
+          }
+        }
         // The continuation this session already has (the persisted link,
         // read by id) owns its work: reused when busy, sleeping or itself
         // limited; when its state is unknown nothing is created and the
@@ -11047,6 +11045,17 @@ export class FleetSupervisor {
         if (linked.status !== "none") {
           const kept = await this.switchPaseoProvider(thread.key, { reason: failoverReason, linked });
           if (!kept?.ok) failoverAsks.push(this.failoverBlockedAsk(thread, kept?.detail));
+          failedOverKeys.add(thread.key);
+          autoAnsweredThreads.add(thread.key);
+          continue;
+        }
+        // Hard chain-hop cap: never allow an infinite failover ping-pong storm
+        // (e.g., two broken models oscillating every minute). After 2 automatic
+        // hops within 6h, stop spawning unless the owner explicitly approved
+        // continuing via "keep going" (`linked.approved === true`).
+        const chainInfo = store.failoverChainInfo?.(thread.key) ?? { recentHops: 0 };
+        if (chainInfo.recentHops >= 2 && linked.approved !== true) {
+          failoverAsks.push(this.failoverBlockedAsk(thread, `automatic failover stopped after ${chainInfo.recentHops} hops in 6h to prevent chat spam`));
           failedOverKeys.add(thread.key);
           autoAnsweredThreads.add(thread.key);
           continue;

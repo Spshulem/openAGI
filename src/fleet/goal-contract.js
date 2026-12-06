@@ -1957,9 +1957,12 @@ export function deriveGoalContract(
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
   const READ_ONLY_DIAGNOSTIC_TITLE_RE = /\(read[- ]only\)|^\[(?:committee|advisor)\]\s*.*\b(?:diagnos(?:is|e)|review|audit|investigat(?:e|ion))\b|\binventory\b[^.\n]{0,40}\bread[- ]only\b/i;
   const titleImpliesReadOnly = READ_ONLY_DIAGNOSTIC_TITLE_RE.test(String(thread?.title ?? ""));
-  const ownerExplicitlyRequestedShipping = ownerTurns.some(
+  const ownerRequestedShippingInHistory = ownerTurns.some(
     (t) => !NO_DEPLOY_APPROVED_RE.test(t.text) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeActionMatch(t.text, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
   );
+  const ownerExplicitlyRequestedShipping = goalChanged
+    ? ownerRequestedShippingInHistory
+    : Boolean(existingContract?.ownerExplicitlyRequestedShipping || ownerRequestedShippingInHistory);
   const titleLocksReadOnly = titleImpliesReadOnly && !ownerExplicitlyRequestedShipping;
   let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
   if (titleLocksReadOnly && workflowKind === "ship_and_qa") {
@@ -2727,6 +2730,7 @@ export function deriveGoalContract(
     storeSubmittedTargets,
     testflightOnly,
     requiresShipping,
+    ownerExplicitlyRequestedShipping,
     requiresPrOpen,
     requiresPrMerge,
     requiresDeploy,
