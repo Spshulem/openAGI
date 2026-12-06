@@ -11589,12 +11589,16 @@ export class FleetSupervisor {
       // Opt-in learned auto-admin-merge policy: ONLY runs when the owner
       // explicitly opted into `mergePolicy: "auto_admin_when_green"`, and only
       // on green, mergeable, non-draft PRs whose sole GitHub blocker is
-      // REVIEW_REQUIRED (never on watch-only threads, failing CI, or conflicts).
+      // REVIEW_REQUIRED (never on watch-only threads, snoozed questions,
+      // failing CI, conflicts, or without a pinned polled head SHA).
+      const autoExpectedHeadSha = askPr?.headOid ?? askPr?.headSha ?? null;
       if (
         this.mode === "auto"
         && store.preferences().mergePolicy === "auto_admin_when_green"
+        && !isQuestionSnoozed(question, started)
         && askPrRef
         && askPr
+        && autoExpectedHeadSha
         && askPr.state === "OPEN"
         && askPr.isDraft !== true
         && askPr.mergeable === "MERGEABLE"
@@ -11609,7 +11613,7 @@ export class FleetSupervisor {
         const autoMergeOut = await executeSafePrMerge({
           throttle: this.githubThrottle,
           prRef: askPrRef,
-          expectedHeadSha: askPr.headSha ?? null,
+          expectedHeadSha: autoExpectedHeadSha,
           mergePolicy: "auto_admin_when_green",
           allowAdminMerge: true,
           config: this.config,
@@ -11617,12 +11621,12 @@ export class FleetSupervisor {
           run: this.deps.run ?? runCommand
         }).catch(() => null);
         if (autoMergeOut && (autoMergeOut.status === "merged" || autoMergeOut.status === "already_merged")) {
-          this.recordPrOutcome(autoMergeOut.prRef ?? askPrRef, this.mergeOutcomeRecord(autoMergeOut, autoMergeOut.headRefOid ?? askPr.headSha ?? null), { via: "live-action" });
+          this.recordPrOutcome(autoMergeOut.prRef ?? askPrRef, this.mergeOutcomeRecord(autoMergeOut, autoMergeOut.headRefOid ?? autoExpectedHeadSha), { via: "live-action" });
           store.resolveQuestion(question.id, `auto admin merged ${askPrRef}`);
           this.resolveOutreach(question, "merged", "acted");
           this.clearMergedPrCards(autoMergeOut.prRef ?? askPrRef, { exceptId: question.id });
           const { prefs: updatedPrefs } = recordAutonomousSliceAction(store.preferences(), {
-            slice: null,
+            slice: "auto_admin_when_green",
             threadKey: fields.threadKey ?? null,
             summary: clampText(`Auto Admin-merged ${askPrRef} (green, REVIEW_REQUIRED only)`, 160),
             now: started

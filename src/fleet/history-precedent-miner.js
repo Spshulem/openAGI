@@ -628,14 +628,16 @@ export function mineOwnerDecisionHistory({ dataDir = null, store = null } = {}) 
     const answer = String(q.answer ?? "").trim();
     if (!answer) continue;
     const context = `${q.title ?? ""} ${q.body ?? ""}`;
-    if (OWNER_ADMIN_MERGE_ACTION_RE.test(answer)) {
-      const key = q.prRef || q.id || q.threadKey;
-      recordApproval(key, answer);
-    } else if (
-      (q.prRef || /\b(?:merge|review|approve)\b/i.test(context))
-      && OWNER_ADMIN_MERGE_VETO_RE.test(answer)
+    // Check explicit vetoes BEFORE affirmative matches because "Do not admin merge"
+    // contains the substring "admin merge".
+    if (
+      OWNER_ADMIN_MERGE_VETO_RE.test(answer)
+      && (q.prRef || /\b(?:merge|review|approve|admin[- ]?merge)\b/i.test(`${context} ${answer}`))
     ) {
       adminMergeVetoes += 1;
+    } else if (OWNER_ADMIN_MERGE_ACTION_RE.test(answer)) {
+      const key = q.prRef || q.id || q.threadKey;
+      recordApproval(key, answer);
     }
   }
 
@@ -668,9 +670,13 @@ export function mineOwnerDecisionHistory({ dataDir = null, store = null } = {}) 
           if (res.kind === "admin_merge" || res.adminMerged === true || res.delivery?.adminMerged === true) {
             const key = res.prRef || res.question?.prRef || res.question?.id || entry.key;
             recordApproval(key, `Admin merged ${res.prRef ?? res.question?.prRef ?? key}`);
-          } else if (typeof res.question?.answer === "string" && OWNER_ADMIN_MERGE_ACTION_RE.test(res.question.answer)) {
-            const key = res.question?.prRef || res.question?.id || entry.key;
-            recordApproval(key, res.question.answer);
+          } else if (typeof res.question?.answer === "string") {
+            if (OWNER_ADMIN_MERGE_VETO_RE.test(res.question.answer)) {
+              adminMergeVetoes += 1;
+            } else if (OWNER_ADMIN_MERGE_ACTION_RE.test(res.question.answer)) {
+              const key = res.question?.prRef || res.question?.id || entry.key;
+              recordApproval(key, res.question.answer);
+            }
           }
         }
       }

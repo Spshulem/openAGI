@@ -9,14 +9,16 @@ import {
   buildProgressivePreferenceCards,
   defaultPreferences,
   normalizePreferences,
+  recordAutonomousSliceAction,
   recordPreferenceSignal,
-  syncLearnedMergeHabitsToPreferences
+  syncLearnedMergeHabitsToPreferences,
+  vetoAutonomousAction
 } from "../src/fleet/preferences.js";
 import {
   HistoryPrecedentMiner,
   mineOwnerDecisionHistory
 } from "../src/fleet/history-precedent-miner.js";
-import { buildSupervisorCard } from "../src/fleet/cards.js";
+import { buildAutonomySummary, buildSupervisorCard } from "../src/fleet/cards.js";
 import { executeSafePrMerge } from "../src/fleet/intent-resolver.js";
 
 function makeTempDir(t, prefix = "openagi-v103-") {
@@ -225,4 +227,50 @@ test("buildSupervisorCard marks review-wait agent-ask adminMergeEligible under a
   assert.equal(out.status, "merged");
   assert.equal(out.adminMerged, true);
   assert.ok(commands.some((c) => c.includes("pr merge") && c.includes("--admin")));
+});
+
+test("explicit negative admin-merge phrases veto instead of approving, and auto_admin_when_green actions are vetoable", () => {
+  const now = Date.parse("2026-12-06T06:30:00.000Z");
+  let prefs = normalizePreferences({ mergePolicy: "auto_admin_when_green" });
+
+  // "Do not admin merge" contains "admin merge" but must hit the veto branch, never approval.
+  prefs = recordPreferenceSignal(prefs, {
+    type: "answer",
+    question: { id: "q_neg", prRef: "acme/app#55", title: "acme #55: authorize merge after review?" },
+    answer: "Do not admin merge",
+    now
+  });
+  assert.equal(prefs.mergePolicy, "admin_when_owner_approves");
+  assert.equal(prefs.streaks.adminMergeReviewWaiver.approvals, 0);
+  assert.equal(prefs.streaks.adminMergeReviewWaiver.vetoes, 1);
+
+  // Recording an auto_admin_when_green autonomous action marks it canVeto: true and vetoActionId revokes the policy.
+  let autoPrefs = normalizePreferences({ mergePolicy: "auto_admin_when_green" });
+  const { prefs: withAction, record } = recordAutonomousSliceAction(autoPrefs, {
+    slice: "auto_admin_when_green",
+    threadKey: "paseo:srv1.t1",
+    summary: "Auto Admin-merged acme/app#56",
+    now
+  });
+  assert.equal(record.slice, "auto_admin_when_green");
+  const summary = buildAutonomySummary([], withAction, 0, now);
+  assert.equal(summary.recentActions[0].canVeto, true);
+  assert.equal(summary.recentActions[0].sliceLabel, "Auto Admin-merge");
+
+  const vetoed = vetoAutonomousAction(withAction, { actionId: record.id, now });
+  assert.equal(vetoed.mergePolicy, "admin_when_owner_approves");
+  assert.equal(vetoed.streaks.adminMergeReviewWaiver.vetoes, 1);
+  assert.equal(vetoed.autonomousActions.find((a) => a.id === record.id)?.reverted, true);
+
+  // mineOwnerDecisionHistory also treats "Don't admin merge" as a veto, never an approval.
+  const mined = mineOwnerDecisionHistory({
+    store: {
+      state: {
+        actions: [],
+        questions: [{ id: "q1", prRef: "acme/app#99", title: "Merge PR #99?", answer: "Don't admin merge" }]
+      }
+    }
+  });
+  assert.equal(mined.adminMergeSessions.size, 0);
+  assert.equal(mined.adminMergeVetoes, 1);
 });

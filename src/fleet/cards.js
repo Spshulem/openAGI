@@ -1536,7 +1536,7 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
       id: item.id,
       at: item.at,
       slice: item.slice,
-      sliceLabel: item.slice ? (SAFE_SLICES[item.slice]?.label ?? item.slice) : "Routine",
+      sliceLabel: item.slice === "auto_admin_when_green" ? "Auto Admin-merge" : (item.slice ? (SAFE_SLICES[item.slice]?.label ?? item.slice) : "Routine"),
       threadKey: item.threadKey,
       summary: item.summary,
       reverted: item.reverted === true,

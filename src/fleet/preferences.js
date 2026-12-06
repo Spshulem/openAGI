@@ -262,6 +262,9 @@ const ADMIN_MERGE_REMEMBER_STREAK = 2;
 const ADMIN_MERGE_AUTO_STREAK = 3;
 const AUTONOMOUS_LOG_MAX = 50;
 const ADMIN_MERGE_SEEN_MAX = 64;
+const AUTO_ADMIN_MERGE_SLICE = "auto_admin_when_green";
+const isAutonomousSliceKey = (value) => Object.hasOwn(SAFE_SLICES, value) || value === AUTO_ADMIN_MERGE_SLICE;
+
 const ADMIN_MERGE_ANSWER_RE = /\b(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin)\b/i;
 const ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|do\s+not\s+admin[- ]?merge|don['’]?t\s+admin[- ]?merge|keep\s+(?:human\s+)?review)\b/i;
 
@@ -421,7 +424,7 @@ export function normalizePreferences(raw) {
     ? raw.autonomousActions.filter(isObject).slice(-AUTONOMOUS_LOG_MAX).map((item) => ({
         id: clampText(item.id, 60) || `auto_${randomUUID().slice(0, 8)}`,
         at: clampText(item.at, 40) || iso(Date.now()),
-        slice: Object.hasOwn(SAFE_SLICES, item.slice) ? item.slice : null,
+        slice: isAutonomousSliceKey(item.slice) ? item.slice : null,
         threadKey: typeof item.threadKey === "string" ? item.threadKey.slice(0, 160) : null,
         summary: clampText(redactSecrets(item.summary), 200),
         reverted: item.reverted === true
@@ -625,15 +628,9 @@ export function recordPreferenceSignal(rawPrefs, { type, question = null, answer
   if (type === "answer") {
     prefs.streaks.dismissals = 0;
     const contextText = [question?.title, question?.body, question?.prRef].filter(Boolean).join(" ");
-    if (ADMIN_MERGE_ANSWER_RE.test(normalizedAnswer)) {
-      const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
-      const dedupeKey = clampText(String(prRef ?? question?.prRef ?? question?.id ?? "").trim().toLowerCase(), 140);
-      if (!dedupeKey || !waiver.seenKeys.includes(dedupeKey)) {
-        waiver.approvals += 1;
-        if (dedupeKey) waiver.seenKeys = [...waiver.seenKeys, dedupeKey].slice(-ADMIN_MERGE_SEEN_MAX);
-      }
-      prefs.streaks.adminMergeReviewWaiver = waiver;
-    } else if ((question?.prRef || /\b(?:merge|review|approve)\b/i.test(contextText)) && ADMIN_MERGE_VETO_RE.test(normalizedAnswer)) {
+    // Check explicit vetoes BEFORE affirmative admin-merge phrases because
+    // "Do not admin merge" / "Don't admin merge" contains "admin merge".
+    if (ADMIN_MERGE_VETO_RE.test(normalizedAnswer) && (question?.prRef || /\b(?:merge|review|approve|admin[- ]?merge)\b/i.test(`${contextText} ${normalizedAnswer}`))) {
       const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
       waiver.approvals = 0;
       waiver.vetoes += 1;
@@ -641,6 +638,14 @@ export function recordPreferenceSignal(rawPrefs, { type, question = null, answer
       if (prefs.mergePolicy === "auto_admin_when_green") {
         prefs.mergePolicy = "admin_when_owner_approves";
       }
+    } else if (ADMIN_MERGE_ANSWER_RE.test(normalizedAnswer)) {
+      const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+      const dedupeKey = clampText(String(prRef ?? question?.prRef ?? question?.id ?? "").trim().toLowerCase(), 140);
+      if (!dedupeKey || !waiver.seenKeys.includes(dedupeKey)) {
+        waiver.approvals += 1;
+        if (dedupeKey) waiver.seenKeys = [...waiver.seenKeys, dedupeKey].slice(-ADMIN_MERGE_SEEN_MAX);
+      }
+      prefs.streaks.adminMergeReviewWaiver = waiver;
     }
     const slice = classifyQuestionSlice(question);
     if (slice && AFFIRMATIVE_ANSWERS.has(normalizedAnswer)) {
@@ -662,9 +667,9 @@ export function recordAutonomousSliceAction(rawPrefs, { slice, threadKey = null,
   const record = {
     id: `auto_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
     at: iso(now),
-    slice: Object.hasOwn(SAFE_SLICES, slice) ? slice : null,
+    slice: isAutonomousSliceKey(slice) ? slice : null,
     threadKey: threadKey ? String(threadKey).slice(0, 160) : null,
-    summary: clampText(redactSecrets(summary), 200) || (SAFE_SLICES[slice]?.label ?? "Routine decision"),
+    summary: clampText(redactSecrets(summary), 200) || (slice === AUTO_ADMIN_MERGE_SLICE ? "Auto Admin-merge" : (SAFE_SLICES[slice]?.label ?? "Routine decision")),
     reverted: false
   };
   prefs.autonomousActions.push(record);
@@ -856,7 +861,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
 // action reverted.
 export function vetoAutonomousAction(rawPrefs, { actionId = null, slice = null, now = Date.now() } = {}) {
   const prefs = normalizePreferences(rawPrefs);
-  let targetSlice = slice && Object.hasOwn(SAFE_SLICES, slice) ? slice : null;
+  let targetSlice = slice && isAutonomousSliceKey(slice) ? slice : null;
   if (actionId) {
     const match = prefs.autonomousActions.find((item) => item.id === actionId);
     if (match) {
@@ -869,6 +874,17 @@ export function vetoAutonomousAction(rawPrefs, { actionId = null, slice = null, 
       latest.reverted = true;
       targetSlice = latest.slice;
     }
+  }
+  if (targetSlice === AUTO_ADMIN_MERGE_SLICE) {
+    if (prefs.mergePolicy === "auto_admin_when_green") {
+      prefs.mergePolicy = "admin_when_owner_approves";
+    }
+    const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
+    waiver.approvals = 0;
+    waiver.vetoes += 1;
+    prefs.streaks.adminMergeReviewWaiver = waiver;
+    prefs.dismissedPrompts["pref:merge:auto_admin_when_green"] = iso(now);
+    return prefs;
   }
   if (targetSlice && Object.hasOwn(SAFE_SLICES, targetSlice)) {
     prefs.autoSlices[targetSlice] = "ask";
