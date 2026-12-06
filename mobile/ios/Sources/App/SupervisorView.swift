@@ -2122,10 +2122,11 @@ struct SupervisorView: View {
         }
         showToast(optimisticToastText(for: card, action: action))
         statusNote = nil
-        defer {
+        let unlockCard = {
             inFlightCardIDs.remove(card.id)
             if busyCardID == card.id { busyCardID = nil }
         }
+        defer { unlockCard() }
 
         let noteTargetID = card.questionId ?? card.id
         let daemonHasCards = !(state?.cards.isEmpty ?? true)
@@ -2154,6 +2155,9 @@ struct SupervisorView: View {
                 let undoKey = (result.status == "archived_session") ? (card.threadKey ?? card.threadKeys.first) : nil
                 showToast(note.text, isError: false, undoThreadKey: undoKey)
             }
+            // Unlock before any background refresh so a slow daemon refresh
+            // after a failed tap never disables retry buttons on the card.
+            unlockCard()
             if let fresh = result.state {
                 accept(nextSequence(), fresh)
             } else {
@@ -2194,6 +2198,7 @@ struct SupervisorView: View {
             statusNote = note
             questionNote = (noteTargetID, note)
             showToast(note.text, isError: note.isAlert)
+            unlockCard()
             if let fresh = refusal.state {
                 accept(nextSequence(), fresh)
             } else {
@@ -2208,6 +2213,7 @@ struct SupervisorView: View {
             statusNote = note
             questionNote = (noteTargetID, note)
             showToast(note.text, isError: true)
+            unlockCard()
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {

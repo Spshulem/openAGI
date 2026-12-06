@@ -284,6 +284,8 @@ function extractPaseoPendingPermission(agent) {
   };
 }
 
+const TRANSIENT_PASEO_CONNECT_RE = /\b(?:connection timed out|connect_timeout|econnrefused|econnreset|etimedout|socket hang up|closed before connect)\b/i;
+
 export async function withPaseo(config, operation, factory) {
   const settings = config.paseo ?? {};
   const url = new URL(settings.url ?? "ws://127.0.0.1:6767/ws");
@@ -292,17 +294,53 @@ export async function withPaseo(config, operation, factory) {
   // The embedded mobile daemon omits desktop integrations. Load the SDK only
   // when Paseo is actually used, so disabled integrations cannot break boot.
   factory ??= (await import("@getpaseo/client")).createPaseoClient;
-  const client = factory({ url: url.href, password: settings.password, reconnect: { enabled: false }, connectTimeoutMs: 5000 });
   const abort = new AbortController();
   const totalTimeoutMs = settings.timeoutMs ?? 60000;
+  const connectTimeoutMs = Math.max(1000, Math.min(Number(settings.connectTimeoutMs) || 12000, totalTimeoutMs));
   const scanStartedAt = Date.now();
+  let client = null;
   let timer;
+  const connectOnce = async () => {
+    const c = factory({ url: url.href, password: settings.password, reconnect: { enabled: false }, connectTimeoutMs });
+    client = c;
+    try {
+      await c.connect();
+      return c;
+    } catch (err) {
+      try { await c.close(); } catch { /* ignore */ }
+      if (client === c) client = null;
+      throw err;
+    }
+  };
   try {
     return await Promise.race([
-      (async () => { await client.connect(); abort.signal.throwIfAborted(); return operation(client, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs }); })(),
+      (async () => {
+        let connected;
+        try {
+          connected = await connectOnce();
+        } catch (err) {
+          // Pre-dispatch connect retry only: nothing has been sent to Paseo yet,
+          // so one retry on a transient handshake timeout is completely safe.
+          const elapsed = Date.now() - scanStartedAt;
+          if (abort.signal.aborted || elapsed + 1500 >= totalTimeoutMs || !TRANSIENT_PASEO_CONNECT_RE.test(String(err?.message ?? err))) {
+            throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          abort.signal.throwIfAborted();
+          connected = await connectOnce();
+        }
+        abort.signal.throwIfAborted();
+        return operation(connected, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs });
+      })(),
       new Promise((_, reject) => { timer = setTimeout(() => { abort.abort(); reject(new Error("Paseo request timed out")); }, totalTimeoutMs); })
     ]);
-  } finally { clearTimeout(timer); abort.abort(); await client.close(); }
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+    if (client) {
+      try { await client.close(); } catch { /* ignore */ }
+    }
+  }
 }
 
 export async function hostApi(client, serverId, directory = null) {

@@ -11,6 +11,7 @@ import {
   hasOpaqueReferenceWithoutExplanation
 } from "../src/fleet/decision-context.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { withPaseo } from "../src/fleet/sources/paseo.js";
 
 function makeTempDir(t, prefix = "openagi-v102-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -152,4 +153,34 @@ test("gateDecisionContext still requests plain_context non-blockingly for direct
   assert.equal(res.sent, true, "still asks owning agent to supply plain-English context in place");
   assert.equal(sentMessages.length, 1);
   assert.match(sentMessages[0], /plain-English explanation/i);
+});
+
+test("withPaseo retries once on transient pre-dispatch connect timeout without retrying operations", async () => {
+  let connectAttempts = 0;
+  let closeCount = 0;
+  let opCalls = 0;
+  const seenTimeouts = [];
+  const factory = (opts) => {
+    seenTimeouts.push(opts.connectTimeoutMs);
+    return {
+      connect: async () => {
+        connectAttempts += 1;
+        if (connectAttempts === 1) throw new Error("Connection timed out");
+      },
+      close: async () => { closeCount += 1; }
+    };
+  };
+  const out = await withPaseo(
+    { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws", timeoutMs: 20_000 } },
+    async () => {
+      opCalls += 1;
+      return "ok";
+    },
+    factory
+  );
+  assert.equal(out, "ok");
+  assert.equal(connectAttempts, 2, "retries transient connect timeout once before dispatch");
+  assert.equal(opCalls, 1, "runs operation exactly once");
+  assert.equal(closeCount, 2, "closes both failed and succeeded clients cleanly");
+  assert.equal(seenTimeouts[0], 12_000, "uses 12s connect timeout instead of aggressive 5s");
 });

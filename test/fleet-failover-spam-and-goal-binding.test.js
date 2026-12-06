@@ -318,8 +318,9 @@ test("GoalContractStore prevents read-only and committee diagnosis chats from es
 
 test("FleetSupervisor auto-failover stops after 2 hops in 6h instead of spawning infinite chats", async (t) => {
   const dataDir = makeTempDir(t);
-  const nowIso = "2026-12-06T03:00:00.000Z";
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.now() - 60_000;
+  const nowIso = new Date(nowMs).toISOString();
+  const prevIso = new Date(nowMs - 120_000).toISOString();
   let createCount = 0;
 
   const thread = paseoThread(
@@ -337,7 +338,7 @@ test("FleetSupervisor auto-failover stops after 2 hops in 6h instead of spawning
     },
     "srv1",
     [
-      { item: { type: "user_message", text: "Continue ZeroShot work" }, timestamp: "2026-12-06T02:58:00.000Z" },
+      { item: { type: "user_message", text: "Continue ZeroShot work" }, timestamp: prevIso },
       { item: { type: "assistant_message", text: "[System Error] API Error: 400 unknown provider for model claude-opus-5-5" }, timestamp: nowIso }
     ],
     true
