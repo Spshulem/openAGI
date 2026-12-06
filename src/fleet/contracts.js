@@ -574,14 +574,17 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     },
     ownerName: String(overrides.ownerName ?? env.OPENAGI_OWNER_NAME ?? "").trim() || "the owner",
     assistantName: String(overrides.assistantName ?? env.OPENAGI_ASSISTANT_NAME ?? "").trim() || "OpenAGI Supervisor",
-    ...(overrides.requiredChecks || env.OPENAGI_REPO_PROFILES_JSON ? (() => {
+    ...(overrides.requiredChecks || overrides.uiPathPrefixes || overrides.repoProfiles || env.OPENAGI_REPO_PROFILES_JSON ? (() => {
       let parsed = null;
       if (env.OPENAGI_REPO_PROFILES_JSON) {
         try { parsed = JSON.parse(String(env.OPENAGI_REPO_PROFILES_JSON)); } catch { parsed = null; }
       }
-      const reqChecks = overrides.requiredChecks ?? (parsed && typeof parsed.requiredChecks === "object" ? parsed.requiredChecks : undefined);
-      const uiPaths = overrides.uiPathPrefixes ?? (parsed && typeof parsed.uiPathPrefixes === "object" ? parsed.uiPathPrefixes : undefined);
+      const hasTopLevel = Boolean(parsed && typeof parsed === "object" && (parsed.requiredChecks || parsed.uiPathPrefixes));
+      const repoProfiles = overrides.repoProfiles ?? (!hasTopLevel && parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined);
+      const reqChecks = overrides.requiredChecks ?? (hasTopLevel && typeof parsed.requiredChecks === "object" ? parsed.requiredChecks : undefined);
+      const uiPaths = overrides.uiPathPrefixes ?? (hasTopLevel && typeof parsed.uiPathPrefixes === "object" ? parsed.uiPathPrefixes : undefined);
       return {
+        ...(repoProfiles ? { repoProfiles } : {}),
         ...(reqChecks ? { requiredChecks: reqChecks } : {}),
         ...(uiPaths ? { uiPathPrefixes: uiPaths } : {})
       };

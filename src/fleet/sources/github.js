@@ -244,7 +244,10 @@ function checkState(node) {
 }
 
 export function requiredChecksFor(repo, config) {
-  const list = config?.requiredChecks?.[repo] ?? DEFAULT_REQUIRED_CHECKS[repo] ?? [];
+  const list = config?.requiredChecks?.[repo]
+    ?? config?.repoProfiles?.[repo]?.requiredChecks
+    ?? DEFAULT_REQUIRED_CHECKS[repo]
+    ?? [];
   return list.map((check) => typeof check === "string" ? { name: check, label: check } : { name: check?.name, label: check?.label || check?.name, how: check?.how })
     .filter((check) => check.name);
 }
@@ -298,7 +301,10 @@ function qaFor(number, headOid, comments, files, prefixes, filesTruncated = fals
 }
 
 function uiPrefixesFor(repo, config) {
-  return config?.uiPathPrefixes?.[repo] ?? DEFAULT_UI_PATH_PREFIXES[repo] ?? null;
+  return config?.uiPathPrefixes?.[repo]
+    ?? config?.repoProfiles?.[repo]?.uiPathPrefixes
+    ?? DEFAULT_UI_PATH_PREFIXES[repo]
+    ?? null;
 }
 
 export function summarizePrBody(body) {
@@ -695,7 +701,7 @@ export async function readLocalGit(cwd, config, { run = runCommand, cache = null
   };
 }
 
-const WORKFLOW_RUN_URL_RE = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d{5,20})\b/gi;
+const WORKFLOW_RUN_URL_RE = /(?:https?:\/\/)?(?<![A-Za-z0-9_.-])github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d{5,20})\b/gi;
 const WORKFLOW_RUN_WAITING_RE = /\b(?:still\s+(?:in\s+progress|running|queued|pending)|is\s+(?:in\s+progress|running|queued|pending)|running\s+on\b|waiting\s+(?:on|for)\b|queued\s+(?:at|on)\b|in\s+progress\s+at\b|watch(?:ing)?\s+(?:run|workflow))\b/i;
 
 // Extracts GitHub Actions workflow run references from an agent reply ONLY when

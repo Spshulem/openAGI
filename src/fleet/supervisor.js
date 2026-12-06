@@ -7943,6 +7943,14 @@ export class FleetSupervisor {
               config.limits.excerptMax
             ),
             agentAskedAt: thread.lastAgentAt ?? null,
+            reviewBrief: {
+              context: clampText(redactSecrets(contract.goal || label), 220) || null,
+              whatChanged: progressSummary || blockerSummary || null,
+              decision: blockerSummary || null,
+              recommendation: options[0] ? `Review blocker and choose "${options[0]}" or reply directly.` : null,
+              suggestedReplies: options.slice(0, 3),
+              deterministic: true
+            },
             meta: {
               wall: "true",
               ownerBlocker: "true",
@@ -10358,7 +10366,10 @@ export class FleetSupervisor {
         Date.parse(ledger?.nudges?.at(-1)?.at ?? "") || 0
       );
       if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
-      if ((ledger?.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+      // Note: do NOT block `workflow-finished` on `attemptsWithoutProgress`: a
+      // GitHub Actions workflow transitioning to `completed` (success/failure/
+      // cancelled) is a real external state change, and `repeatsLastSend`
+      // below ensures we wake at most once per completed run + conclusion.
       const route = chooseRoute(thread, "auto", this.lastDelivery);
       if (!route) continue;
       const text = stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || "");
@@ -10375,7 +10386,7 @@ export class FleetSupervisor {
     candidates.sort((a, b) => oldestCheckAt(a.runs) - oldestCheckAt(b.runs));
     let lookups = 0;
     for (const { item, route, runs } of candidates) {
-      let completedRun = null;
+      let chosen = null;
       for (const { repo, runId } of runs) {
         const cacheKey = `${repo.toLowerCase()}#${runId}`;
         const cached = this._workflowRunCache.get(cacheKey);
@@ -10392,25 +10403,33 @@ export class FleetSupervisor {
           // window so dead/inaccessible runs never starve later candidates.
           setBounded(this._workflowRunCache, cacheKey, { info: info ?? null, at: started }, 200);
         }
-        if (info?.status === "completed") {
-          completedRun = info;
-          break;
-        }
+        if (info?.status !== "completed") continue;
+        const conclusion = info.conclusion || "completed";
+        const workflowFactsKey = `wf:${info.repo.toLowerCase()}#${info.runId}:${conclusion}`;
+        const message = `GitHub Actions workflow run #${info.runId} on ${info.repo}${info.name ? ` (${info.name})` : ""} has finished with conclusion: ${conclusion} (${info.htmlUrl}). Check the run result and continue the next safe in-scope step, or if genuinely blocked on the owner, state the exact decision needed.`;
+        const messageHash = shortHash(message);
+        // Deduplicate completed-run wakeups per run/conclusion inside the loop
+        // so an already-announced run never hides a second completed run in the same reply.
+        const alreadyWokeForRun = (item.ledger?.nudges ?? []).some(
+          (entry) => entry?.playbook === "workflow-finished"
+            && entry?.status === "sent"
+            && (entry?.factsKey === workflowFactsKey || entry?.messageHash === messageHash)
+        );
+        if (alreadyWokeForRun || repeatsLastSend(item.thread, item.ledger, messageHash)) continue;
+        chosen = { info, conclusion, workflowFactsKey, message, messageHash };
+        break;
       }
-      if (!completedRun) continue;
-      const conclusion = completedRun.conclusion || "completed";
-      const message = `GitHub Actions workflow run #${completedRun.runId} on ${completedRun.repo}${completedRun.name ? ` (${completedRun.name})` : ""} has finished with conclusion: ${conclusion} (${completedRun.htmlUrl}). Check the run result and continue the next safe in-scope step, or if genuinely blocked on the owner, state the exact decision needed.`;
-      const messageHash = shortHash(message);
-      if (repeatsLastSend(item.thread, item.ledger, messageHash)) continue;
+      if (!chosen) continue;
       item.decision = {
         threadKey: item.thread.key,
         state: item.classified.state,
         action: "nudge",
         playbook: "workflow-finished",
         route,
-        reason: `workflow run #${completedRun.runId} on ${completedRun.repo} finished (${conclusion})`,
-        message,
-        messageHash,
+        reason: `workflow run #${chosen.info.runId} on ${chosen.info.repo} finished (${chosen.conclusion})`,
+        message: chosen.message,
+        messageHash: chosen.messageHash,
+        factsKey: chosen.workflowFactsKey,
         progressMark: nudgeProgressMark(item.pr, null)
       };
     }
@@ -11567,6 +11586,16 @@ export class FleetSupervisor {
           title: isErr ? `${label}: session hit an error` : `${label}: finished`,
           body: clampTailLines(redactSecrets(bodySource), 900),
           options: ["Got it"],
+          ...(isErr ? {
+            reviewBrief: {
+              context: clampText(redactSecrets(label), 200) || null,
+              whatChanged: clampText(redactSecrets(bodySource), 360) || null,
+              decision: "Session stopped on an error and needs review or retry.",
+              recommendation: "Inspect the error details or retry in Paseo.",
+              suggestedReplies: ["Got it"],
+              deterministic: true
+            }
+          } : {}),
           ...(thread.meta?.hasPlanArtifact ? { meta: { hasPlanArtifact: "true" } } : {})
         }
       });

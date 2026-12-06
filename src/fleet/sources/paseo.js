@@ -286,10 +286,7 @@ function unwrapPaseoDoubleQuotedShellCommand(detailCmd, inputCmd) {
   return out;
 }
 
-function extractPaseoPendingPermission(agent) {
-  const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
-  const blocking = perms.find((p) => p && typeof p === "object" && p.kind !== "question");
-  if (!blocking) return null;
+function normalizePaseoPermission(blocking) {
   const rawInputCmd = blocking.input?.command ?? blocking.input?.cmd ?? null;
   const command = unwrapPaseoDoubleQuotedShellCommand(blocking.detail?.command ?? null, rawInputCmd);
   const filePath = blocking.detail?.filePath ?? blocking.input?.file_path ?? blocking.input?.path ?? null;
@@ -315,6 +312,18 @@ function extractPaseoPendingPermission(agent) {
           .filter((a) => a.label)
       : []
   };
+}
+
+function extractPaseoPendingPermissions(agent) {
+  const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
+  return perms
+    .filter((p) => p && typeof p === "object" && p.kind !== "question")
+    .slice(0, 5)
+    .map(normalizePaseoPermission);
+}
+
+function extractPaseoPendingPermission(agent) {
+  return extractPaseoPendingPermissions(agent)[0] ?? null;
 }
 
 const TRANSIENT_PASEO_CONNECT_RE = /\b(?:connection timed out|connect_timeout|econnrefused|econnreset|etimedout|socket hang up|closed before connect)\b/i;
@@ -521,7 +530,8 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const text = stripAgentInternalMarkup(redactSecrets(assistant?.item.text ?? "")).slice(-8000);
   const prRefs = extractPaseoPrRefs(messages, agent.title ?? "");
   const pendingCard = extractPaseoPendingCard(agent);
-  const pendingPermission = extractPaseoPendingPermission(agent);
+  const pendingPermissions = extractPaseoPendingPermissions(agent);
+  const pendingPermission = pendingPermissions[0] ?? null;
   const hasBlockingPermission = Boolean(pendingPermission) || (Boolean(agent.pendingPermissions?.length) && !pendingCard);
   const permissionFeature = (Array.isArray(agent.features) ? agent.features : [])
     .find((feature) => feature?.type === "select" && /permission|approval|sandbox|tool.?policy/i.test(`${feature.id} ${feature.label}`));
@@ -603,6 +613,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       ...(planArtifactPath ? { hasPlanArtifact: true, planArtifactPath } : {}),
       ...(pendingCard ? { pendingCard } : {}),
       ...(pendingPermission ? { pendingPermission } : {}),
+      ...(pendingPermissions.length > 1 ? { pendingPermissions } : {}),
       lastSupervisorAt: supervisor?.timestamp ?? null, historyKnown,
       conversation }
   };

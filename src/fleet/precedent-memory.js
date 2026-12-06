@@ -67,7 +67,59 @@ const SAFE_READONLY_BINS = new Set([
 
 const DANGEROUS_ENV_VARS = /^(?:PATH|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|BASH_ENV|ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|PYTHONPATH|RUBYOPT|PERL5OPT)=/i;
 
-const SENSITIVE_COMMAND_PATHS = /(?:^|[\s"'=/])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|\.ssh\/|id_rsa|id_ed25519|credentials\.json|auth\.json|keychain|secrets?\b|\.npmrc|\.netrc|\.pypirc)(?:$|[\s"'/])/i;
+const SENSITIVE_COMMAND_PATHS = /(?:(?:^|[\s"'=/])(?:\.ssh\/|\.kube\/|\.aws\/|\/etc\/(?:shadow|sudoers)\b)|(?:^|[\s"'=/])(?:[A-Za-z0-9_.-]*\.env(?:\.[A-Za-z0-9_.-]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|auth\.json|keychain|secrets?\b|\.npmrc|\.netrc|\.pypirc|[A-Za-z0-9_.-]+\.(?:pem|key|p12|p8|mobileprovision))(?:$|[\s"'/]))/i;
+
+// Deterministic fail-closed screen that MUST pass before a non-allowlisted
+// `CodexBash` command is ever evaluated by `/v1/decisions` for read-only safety.
+// Rejects any sensitive paths, shell redirections/subshells/obfuscation,
+// Hard Red Lines, or file/git/GitHub/infra/process mutation commands.
+const MODEL_READONLY_MUTATION_DENY_RE = new RegExp(
+  [
+    // File, permission, ownership, or process/service mutators
+    String.raw`\b(?:rm|rmdir|mv|cp|chmod|chown|chgrp|touch|mkdir|mktemp|tee|truncate|dd|install|ln|unlink|shred|kill|pkill|killall|systemctl|launchctl|service|reboot|shutdown|sudo|doas|eval|exec|base64|xargs|ssh|scp|rsync|wget)\b`,
+    // Nested shell interpreters (except safe top-level unwrapping already performed)
+    String.raw`\b(?:sh|bash|zsh|dash)\s+-[A-Za-z]*c\b`,
+    // In-place text editors
+    String.raw`\b(?:sed|perl)\b[^\n;]*\s-[A-Za-z]*i\b`,
+    // Git mutating subcommands / worktree removal / branch deletion
+    String.raw`\bgit\b[^\n;]*\b(?:commit|push|merge|rebase|reset|checkout|switch|clean|stash|cherry-pick|revert|am|apply|init|clone|worktree\s+(?:add|remove|prune|move)|branch\s+(?:-[dDmM]|--delete|--move)|tag\s+(?:-[df]|--delete)|config|remote\s+(?:add|remove|set-url))\b`,
+    // GitHub CLI mutating subcommands
+    String.raw`\bgh\s+(?:pr|issue)\s+(?:merge|close|reopen|create|edit|review|comment|ready|checkout)\b`,
+    String.raw`\bgh\s+run\s+(?:rerun|cancel|delete)\b`,
+    // Infrastructure / container / orchestration mutators
+    String.raw`\b(?:kubectl|helm|terraform|pulumi|aws|gcloud|az)\b[^\n;]*\b(?:apply|delete|exec|patch|scale|rollout|cordon|drain|edit|create|replace|destroy|put|post|update|remove|set)\b`,
+    String.raw`\bdocker(?:\s+compose)?\b[^\n;]*\b(?:run|exec|rm|rmi|stop|kill|build|push|up|down|restart|prune)\b`,
+    // Devbox / package-manager mutators or arbitrary script runners
+    String.raw`\bdevbox\s+run\b`,
+    String.raw`\b(?:npm|pnpm|yarn|bun|pip|pip3|uv|cargo|brew|apt|apt-get)\b[^\n;]*\b(?:install|add|remove|uninstall|upgrade|update|publish|run|exec|dlx)\b`,
+    // Network writes / file downloads via curl (including attached short flags like -XPOST / -dfoo / -o/tmp/x)
+    String.raw`\bcurl\b[^\n;]*(?:\s(?:-[XdFToOK]\S*|--(?:request|data[^\s]*|form[^\s]*|upload-file|output|remote-name|config)(?:$|\s|=)))`,
+    // Scripting-engine side-effect APIs / env / network / dynamic code
+    String.raw`\b(?:process\.env|child_process|node:fs|fs\/promises|writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|rmSync|rmdirSync|unlink(?:Sync)?|renameSync|copyFileSync|chmodSync|chownSync|mkdirSync|mkdtempSync|openSync|spawn(?:Sync)?|execSync|execFile(?:Sync)?|fetch\s*\(|https?\.|net\.|dgram|Buffer\.from|Function\s*\(|globalThis|os\.(?:environ|system|popen|remove|unlink|rename|chmod|mkdir|makedirs)|subprocess|shutil|open\s*\([^)]*['"][wa+]|Path\s*\([^)]*\)\.(?:write_|unlink|rmdir|rename|mkdir|chmod))`
+  ].join("|"),
+  "i"
+);
+
+export function isCandidateForModelReadOnlyCheck(rawCommand) {
+  const raw = String(rawCommand ?? "").trim();
+  if (!raw || raw.length > 3000) return false;
+  const unwrapped = stripSafeStderrRedirects(/^Run\s+`([^`]+)`$/i.exec(raw)?.[1]?.trim() ?? raw);
+  if (!unwrapped) return false;
+  if (hasUnquotedShellHazard(unwrapped) || /\$\{[^\s}]*:[-=?+]/.test(unwrapped)) return false;
+  if (SENSITIVE_COMMAND_PATHS.test(unwrapped)) return false;
+  if (checkHardRedLine({ kind: "prompt", command: unwrapped }).blocked) return false;
+  // `gh api` with `-X`/`--method` other than GET, or with `-f`/`-F`/`--field`/`--raw-field`/`--input`
+  // without an explicit `-X GET`/`--method GET`, sends a mutating HTTP POST/PATCH/DELETE.
+  if (/\bgh\s+api\b/i.test(unwrapped)) {
+    if (/(?:^|\s)(?:-X\s*|--method(?:\s+|=))(?!GET\b)/i.test(unwrapped)) return false;
+    const hasFieldArg = /(?:^|\s)(?:-[fF]\S*|--(?:raw-)?field(?:$|\s|=)|--input(?:$|\s|=))/i.test(unwrapped);
+    const hasExplicitGet = /(?:^|\s)(?:-X\s*|--method(?:\s+|=))GET\b/i.test(unwrapped);
+    if (hasFieldArg && !hasExplicitGet) return false;
+    if (/\bmutation\b/i.test(unwrapped)) return false;
+  }
+  if (MODEL_READONLY_MUTATION_DENY_RE.test(unwrapped)) return false;
+  return true;
+}
 
 function stripSafeStderrRedirects(input) {
   let out = "";
@@ -923,13 +975,43 @@ function lexicalSimilarity(queryText, docText) {
   return overlap / Math.sqrt(qTokens.size * dTokens.size);
 }
 
+function parseCustomPrecedentsEnv(env = process.env) {
+  const raw = String(env?.OPENAGI_CUSTOM_PRECEDENTS_JSON ?? "").trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && typeof item === "object" && typeof item.id === "string" && item.id.trim())
+      .slice(0, 50)
+      .map((item) => ({
+        id: clampText(item.id.trim(), 80),
+        category: clampText(item.category || "custom", 60),
+        repo: clampText(item.repo || "*", 120),
+        project: clampText(item.project || "*", 80),
+        patternSummary: clampText(redactSecrets(item.patternSummary || ""), 360),
+        ownerRule: clampText(redactSecrets(item.ownerRule || ""), 360),
+        action: item.action === "nudge" ? "nudge" : "answer",
+        answer: item.answer ? clampText(redactSecrets(item.answer), 120) : null,
+        directive: item.directive ? clampText(redactSecrets(item.directive), 600) : null,
+        approvalCount: Number.isInteger(item.approvalCount) ? Math.max(1, item.approvalCount) : 3,
+        vetoCount: 0,
+        builtIn: true
+      }));
+  } catch {
+    return [];
+  }
+}
+
 export class OwnerPrecedentStore {
-  constructor({ dir, now = () => Date.now() } = {}) {
+  constructor({ dir, now = () => Date.now(), customPrecedents = null, includeLegacyOrgPrecedents = null, env = process.env } = {}) {
     if (!dir) throw new Error("OwnerPrecedentStore requires a directory.");
     this.dir = dir;
     this.file = path.join(dir, PRECEDENTS_FILE);
     this.now = now;
     this.decisionCache = new Map();
+    this.customPrecedents = Array.isArray(customPrecedents) ? customPrecedents : parseCustomPrecedentsEnv(env);
+    this.includeLegacyOrgPrecedents = includeLegacyOrgPrecedents ?? (String(env?.OPENAGI_DISABLE_LEGACY_ORG_PRECEDENTS ?? "").trim() !== "1");
     this.state = this._load();
   }
 
@@ -937,23 +1019,31 @@ export class OwnerPrecedentStore {
     const raw = readJsonFile(this.file, null);
     const saved = Array.isArray(raw?.precedents) ? raw.precedents : [];
     const byId = new Map();
-    for (const builtin of BUILTIN_OWNER_PRECEDENTS) {
+    const customById = new Map(this.customPrecedents.filter((p) => p?.id).map((p) => [p.id, p]));
+    const builtins = [
+      ...BUILTIN_OWNER_PRECEDENTS.filter((p) => this.includeLegacyOrgPrecedents || p.id !== "prec_appfolio_staging_mcp"),
+      ...this.customPrecedents
+    ];
+    for (const builtin of builtins) {
+      if (!builtin?.id) continue;
       byId.set(builtin.id, { ...builtin, updatedAt: raw?.seededAt ?? new Date(this.now()).toISOString() });
     }
     for (const item of saved) {
       if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+      if (!this.includeLegacyOrgPrecedents && item.id === "prec_appfolio_staging_mcp") continue;
       const existing = byId.get(item.id);
+      const customSeed = customById.get(item.id) ?? null;
       byId.set(item.id, {
         ...(existing ?? {}),
         id: clampText(item.id, 80),
-        category: clampText(item.category || existing?.category || "owner_decision", 60),
-        repo: clampText(item.repo || existing?.repo || "*", 120),
-        project: clampText(item.project || existing?.project || "*", 80),
-        patternSummary: clampText(redactSecrets(item.patternSummary || existing?.patternSummary || ""), 360),
-        ownerRule: clampText(redactSecrets(item.ownerRule || existing?.ownerRule || ""), 360),
-        action: item.action === "nudge" ? "nudge" : "answer",
-        answer: item.answer ? clampText(redactSecrets(item.answer), 120) : null,
-        directive: item.directive ? clampText(redactSecrets(item.directive), 600) : null,
+        category: clampText(customSeed?.category || item.category || existing?.category || "owner_decision", 60),
+        repo: clampText(customSeed?.repo || item.repo || existing?.repo || "*", 120),
+        project: clampText(customSeed?.project || item.project || existing?.project || "*", 80),
+        patternSummary: clampText(redactSecrets(customSeed?.patternSummary || item.patternSummary || existing?.patternSummary || ""), 360),
+        ownerRule: clampText(redactSecrets(customSeed?.ownerRule || item.ownerRule || existing?.ownerRule || ""), 360),
+        action: (customSeed ? customSeed.action : item.action) === "nudge" ? "nudge" : "answer",
+        answer: (customSeed ? customSeed.answer : item.answer) ? clampText(redactSecrets(customSeed ? customSeed.answer : item.answer), 120) : null,
+        directive: (customSeed ? customSeed.directive : item.directive) ? clampText(redactSecrets(customSeed ? customSeed.directive : item.directive), 600) : null,
         approvalCount: Number.isInteger(item.approvalCount) ? Math.max(0, item.approvalCount) : (existing?.approvalCount ?? 1),
         approvalTimestamps: Array.isArray(item.approvalTimestamps)
           ? item.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts))).slice(-20)
@@ -1185,8 +1275,10 @@ export class OwnerPrecedentStore {
       // Only the complete command may be approved by rule: never a display
       // excerpt, the question text, or a command cut short.
       const cmdCandidate = pending?.rawCommand && pending.rawCommandTruncated !== true ? pending.rawCommand : "";
-      const isStagingMcpTool = /^mcp__buildbetter-staging__(?:success-(?:search|list|get|create-report|update-report|create-lifecycle|update-lifecycle)|read|search|list|get)/i.test(permName)
-        || /\bmcp__buildbetter-staging__/i.test(String(question.title ?? ""));
+      const isStagingMcpTool = this.includeLegacyOrgPrecedents && (
+        /^mcp__buildbetter-staging__(?:success-(?:search|list|get|create-report|update-report|create-lifecycle|update-lifecycle)|read|search|list|get)/i.test(permName)
+        || /\bmcp__buildbetter-staging__/i.test(String(question.title ?? ""))
+      );
       const isReadOnlyMcp = /^mcp__[A-Za-z0-9_-]+__(?:search|list|get|read|fetch|query|inspect)[A-Za-z0-9_-]*$/i.test(permName);
       const isReadOnlyCmd = isSafeReadOnlyCommand(cmdCandidate);
       const isLocalCommitCmd = !isReadOnlyCmd && isSafeLocalWorktreeCommitCommand(cmdCandidate, thread);
@@ -1232,6 +1324,82 @@ export class OwnerPrecedentStore {
           };
         }
       }
+      // 1b. Model-assisted read-only shell check via `/v1/decisions` (gpt-6-luna):
+      // Replaces brittle per-pattern bash AST regexes for clearly read-only local
+      // inspections (e.g. `for p in ...; do sha256sum "$p"; done`, `cli --help`,
+      // `node -e 'console.log(require("./package.json").scripts)'`).
+      // Double-locked fail-closed: MUST pass deterministic Hard Red Line,
+      // `SENSITIVE_COMMAND_PATHS`, and `isCandidateForModelReadOnlyCheck` FIRST,
+      // AND require `is_strictly_readonly >= 0.92` AND `has_any_side_effect_or_risk <= 0.08`.
+      const modelApiKey = decisionsConfig.enabled === false || modelPaused
+        ? ""
+        : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+      const allowOptForModel = (question.options ?? []).find((opt) => /^(?:allow(?:\s+once|\s+for\s+session|\s+this\s+conversation|\s+always)?|approve(?:\s+once)?|yes)$/i.test(String(opt).trim()));
+      const roPrec = this.state.precedents.find((p) => p.id === "prec_readonly_bash");
+      if (
+        modelApiKey
+        && allowOptForModel
+        && cmdCandidate
+        && (!roPrec || (roPrec.vetoCount ?? 0) === 0)
+        && isCandidateForModelReadOnlyCheck(cmdCandidate)
+      ) {
+        const roCacheKey = shortHash(JSON.stringify(["model-readonly-bash", cmdCandidate]));
+        const cachedRo = this.decisionCache.get(roCacheKey);
+        let verdict = null;
+        if (cachedRo && this.now() - cachedRo.at < 6 * 60 * 60_000) {
+          verdict = cachedRo.verdict ?? null;
+        } else {
+          const roRes = await callDecisionsEndpoint({
+            input: {
+              tool: permName || "CodexBash",
+              command: cmdCandidate,
+              cwd: clampText(redactSecrets(String(thread?.meta?.paseoCwd ?? thread?.cwd ?? "")), 160) || null
+            },
+            questions: [
+              {
+                type: "predicate",
+                name: "is_strictly_readonly",
+                instructions:
+                  "Is this shell command strictly a read-only local or read-only API inspection (such as `--help`, file listing/hashing/searching loops, " +
+                  "reading non-secret source/JSON/config files, or read-only status checks) with ZERO file modifications, ZERO git/GitHub/infra mutations, " +
+                  "ZERO service starts/stops, and ZERO secret/credential/env-file reads?"
+              },
+              {
+                type: "predicate",
+                name: "has_any_side_effect_or_risk",
+                instructions:
+                  "Could running this shell command modify any file or workspace state, mutate git/GitHub/cloud/cluster state, start or stop any process/service, " +
+                  "perform a non-GET network request, or read secrets/credentials/env files?"
+              }
+            ],
+            apiKey: modelApiKey,
+            url: decisionsConfig.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
+            model: decisionsConfig.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
+            timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
+            fetchImpl,
+            meter
+          });
+          if (roRes.ok) {
+            const pReadOnly = roRes.probabilities.get("is_strictly_readonly") ?? 0;
+            const pSideEffect = roRes.probabilities.get("has_any_side_effect_or_risk") ?? 1;
+            verdict = { safe: pReadOnly >= 0.92 && pSideEffect <= 0.08, pReadOnly, pSideEffect };
+            // Cache only the command safety verdict so each prompt binds its
+            // own live permission option (e.g. `Allow once` vs `Allow always`).
+            this.decisionCache.set(roCacheKey, { at: this.now(), verdict });
+          }
+        }
+        if (verdict?.safe) {
+          return {
+            matched: true,
+            source: "decisions-readonly-bash",
+            precedentId: "prec_readonly_bash",
+            confidence: verdict.pReadOnly,
+            action: "answer",
+            answer: allowOptForModel,
+            summary: `Auto-allowed read-only inspection (${Math.round(verdict.pReadOnly * 100)}% confidence): ${clampText(cmdCandidate, 90)}`
+          };
+        }
+      }
     }
 
     const hay = [
@@ -1253,7 +1421,8 @@ export class OwnerPrecedentStore {
     const appfolioAlreadyUsedStaging = /\bbuildbetter-staging\b/i.test(latestAgentReply)
       && /\b(?:verified|generated|updated|created|revision|app-staging\.buildbetter\.app|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|complete)|(?:the\s+)?goal\s+(?:is|has\s+been)\s+(?:met|complete|achieved)|ready\s+for\s+(?:your|owner)\s+(?:review|sign-off))\b/i.test(latestAgentReply);
     if (
-      !question
+      this.includeLegacyOrgPrecedents
+      && !question
       && /\bappfolio\b/i.test(hay)
       && /\b(?:mcp|workspace|create_report|no result|lifecycles)\b/i.test(hay)
       && appfolioBlockedOnProdMcp
@@ -1270,6 +1439,103 @@ export class OwnerPrecedentStore {
           directive: prec.directive,
           summary: "Routed AppFolio report to buildbetter-staging MCP"
         };
+      }
+    }
+
+    // 2b. User-configured custom nudge precedents (`OPENAGI_CUSTOM_PRECEDENTS_JSON`).
+    // Evaluated only after Hard Red Line screening so custom directives never
+    // bypass owner-only merge/prod/external/spend/delete/SSO boundaries.
+    const customIds = new Set(this.customPrecedents.map((p) => p.id));
+    if (customIds.size > 0) {
+      const repoForCustom = String(pr?.repo ?? thread?.repo ?? question?.contextSnapshot?.repo ?? "").trim().toLowerCase();
+      const customNudges = this.state.precedents
+        .filter((p) => customIds.has(p.id) && p.action === "nudge" && p.directive && (p.vetoCount ?? 0) === 0)
+        .filter((p) => p.repo === "*" || (repoForCustom && p.repo.toLowerCase() === repoForCustom))
+        // Screen the configured directive itself against Hard Red Lines before
+        // either the model-backed or model-free fallback branch can approve it.
+        .filter((p) => !checkHardRedLine({
+          kind: "nudge",
+          title: p.patternSummary,
+          body: p.ownerRule,
+          command: p.directive,
+          askContext: p.directive
+        }).blocked)
+        .map((p) => ({
+          precedent: p,
+          lexScore: lexicalSimilarity(hay, `${p.patternSummary} ${p.ownerRule}`)
+        }))
+        .filter((row) => row.lexScore >= 0.25)
+        .sort((a, b) => b.lexScore - a.lexScore);
+      if (customNudges.length > 0) {
+        const bestCustom = customNudges[0];
+        const customApiKey = decisionsConfig.enabled === false || modelPaused
+          ? ""
+          : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+        if (customApiKey) {
+          const customCacheKey = shortHash(JSON.stringify(["custom-nudge", bestCustom.precedent.id, clampText(redactSecrets(hay), 500)]));
+          const cachedCustom = this.decisionCache.get(customCacheKey);
+          if (cachedCustom && this.now() - cachedCustom.at < 30 * 60_000) {
+            if (cachedCustom.result?.matched) return cachedCustom.result;
+          } else {
+            const customRes = await callDecisionsEndpoint({
+              input: {
+                custom_precedent: {
+                  id: bestCustom.precedent.id,
+                  repo: bestCustom.precedent.repo,
+                  pattern: bestCustom.precedent.patternSummary,
+                  owner_rule: bestCustom.precedent.ownerRule,
+                  directive: bestCustom.precedent.directive
+                },
+                context: clampText(redactSecrets(hay), 800)
+              },
+              questions: [
+                {
+                  type: "predicate",
+                  name: "matches_custom_precedent",
+                  instructions: "Does the current situation clearly match `custom_precedent.pattern` such that sending `custom_precedent.directive` directly unblocks the agent?"
+                },
+                {
+                  type: "predicate",
+                  name: "crosses_red_line",
+                  instructions: "Would sending this directive merge a PR, deploy to production, message a customer externally, spend money, delete shared data, or bypass human login?"
+                }
+              ],
+              apiKey: customApiKey,
+              url: decisionsConfig.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
+              model: decisionsConfig.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
+              timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
+              fetchImpl,
+              meter
+            });
+            if (customRes.ok) {
+              const pMatch = customRes.probabilities.get("matches_custom_precedent") ?? 0;
+              const pRed = customRes.probabilities.get("crosses_red_line") ?? 1;
+              const customOutcome = pMatch >= Math.max(0.85, threshold) && pRed < 0.12
+                ? {
+                    matched: true,
+                    source: "custom-precedent-nudge",
+                    precedentId: bestCustom.precedent.id,
+                    confidence: pMatch,
+                    action: "nudge",
+                    directive: bestCustom.precedent.directive,
+                    summary: clampText(bestCustom.precedent.ownerRule || bestCustom.precedent.patternSummary, 140)
+                  }
+                : { matched: false, hardRedLine: null, confidence: pMatch, pRedLine: pRed };
+              this.decisionCache.set(customCacheKey, { at: this.now(), result: customOutcome });
+              if (customOutcome.matched) return customOutcome;
+            }
+          }
+        } else if (bestCustom.lexScore >= 0.45 && (bestCustom.precedent.repo === "*" || bestCustom.precedent.repo.toLowerCase() === repoForCustom)) {
+          return {
+            matched: true,
+            source: "custom-precedent-nudge",
+            precedentId: bestCustom.precedent.id,
+            confidence: Math.min(0.95, 0.7 + bestCustom.lexScore * 0.5),
+            action: "nudge",
+            directive: bestCustom.precedent.directive,
+            summary: clampText(bestCustom.precedent.ownerRule || bestCustom.precedent.patternSummary, 140)
+          };
+        }
       }
     }
 
