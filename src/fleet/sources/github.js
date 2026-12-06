@@ -694,3 +694,57 @@ export async function readLocalGit(cwd, config, { run = runCommand, cache = null
     root: root || null
   };
 }
+
+const WORKFLOW_RUN_URL_RE = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d{5,20})\b/gi;
+const WORKFLOW_RUN_WAITING_RE = /\b(?:still\s+(?:in\s+progress|running|queued|pending)|is\s+(?:in\s+progress|running|queued|pending)|running\s+on\b|waiting\s+(?:on|for)\b|queued\s+(?:at|on)\b|in\s+progress\s+at\b|watch(?:ing)?\s+(?:run|workflow))\b/i;
+
+// Extracts GitHub Actions workflow run references from an agent reply ONLY when
+// the message indicates the agent stopped while waiting on an in-progress run.
+export function extractPendingWorkflowRuns(text) {
+  const raw = String(text ?? "");
+  if (!raw || !WORKFLOW_RUN_WAITING_RE.test(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const match of raw.matchAll(WORKFLOW_RUN_URL_RE)) {
+    const repo = match[1];
+    const runId = match[2];
+    if (!REPO_PATTERN.test(repo) || !/^\d{5,20}$/.test(runId)) continue;
+    const key = `${repo.toLowerCase()}#${runId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ repo, runId });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+// Reads a single GitHub Actions workflow run's current status/conclusion via
+// `gh api` (read-only, throttled). Returns null on error or throttled pause.
+export async function fetchWorkflowRunStatus(repo, runId, config, { run = runCommand, throttle = githubThrottle } = {}) {
+  const cleanRepo = String(repo ?? "").trim();
+  const cleanId = String(runId ?? "").trim();
+  if (!REPO_PATTERN.test(cleanRepo) || !/^\d{5,20}$/.test(cleanId)) return null;
+  const result = await throttledGh(
+    run,
+    config?.bins?.gh ?? "gh",
+    ["api", `repos/${cleanRepo}/actions/runs/${cleanId}`, "--jq", "{status,conclusion,name,updated_at,head_sha,html_url}"],
+    { timeoutMs: 15_000, throttle, priority: "background" }
+  );
+  if (!result || result.code !== 0) return null;
+  try {
+    const parsed = JSON.parse(String(result.stdout ?? "").trim());
+    if (!parsed || typeof parsed !== "object" || !parsed.status) return null;
+    return {
+      repo: cleanRepo,
+      runId: cleanId,
+      status: String(parsed.status).toLowerCase(),
+      conclusion: parsed.conclusion ? String(parsed.conclusion).toLowerCase() : null,
+      name: parsed.name ? String(parsed.name) : null,
+      updatedAt: parsed.updated_at ? String(parsed.updated_at) : null,
+      headSha: parsed.head_sha ? String(parsed.head_sha) : null,
+      htmlUrl: parsed.html_url ? String(parsed.html_url) : `https://github.com/${cleanRepo}/actions/runs/${cleanId}`
+    };
+  } catch {
+    return null;
+  }
+}

@@ -1522,10 +1522,10 @@ function isTrivialFollowup(text) {
 function computeMilestoneApprovalFlags(label, fullDetail) {
   const fullText = `${label ?? ""}\n${fullDetail ?? ""}`;
   const flags = {};
-  if (GLOBAL_ROLLOUT_MILESTONE_RE.test(fullText)) flags.globalRollout = true;
-  if (PROD_DEPLOY_MILESTONE_RE.test(fullText)) flags.prodDeploy = true;
-  if (DEPLOY_MILESTONE_RE.test(fullText)) flags.deploy = true;
-  if (STORE_SUBMIT_MILESTONE_RE.test(fullText)) flags.storeSubmit = true;
+  if (hasAffirmativeSentenceMatch(fullText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.globalRollout = true;
+  if (hasAffirmativeSentenceMatch(fullText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.prodDeploy = true;
+  if (hasAffirmativeSentenceMatch(fullText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.deploy = true;
+  if (hasAffirmativeSentenceMatch(fullText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.storeSubmit = true;
   const strictActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: true });
   const allActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: false });
   if (strictActions.length > 0) {
@@ -2570,6 +2570,7 @@ export function deriveGoalContract(
       if (SUBMISSION_PREP_INCOMPLETE_RE.test(sentence) || SUBMISSION_UNSUBMITTED_RE.test(sentence)) continue;
       if (GLOBAL_ROLLOUT_MILESTONE_RE.test(sentence) && globalRolloutConfirmed) continue;
       if (/^all\s+checks\s+are\s+complete/i.test(sentence)) continue;
+      if (/\b(?:nothing(?:\s+required|\s+else|\s+more)?\s+(?:is\s+)?(?:left|remains?)(?:\s+for\s+me)?(?:\s+to\s+do)?|no\s+remaining\s+(?:in[- ]scope\s+)?(?:work|items?|tasks?|steps?|actions?))\b/i.test(sentence)) continue;
       let strippedLabel = sentence
         .replace(/\b(?:is|are|was|were|has|have|did|remains?|still|currently)\s+(?:not(?:\s+yet)?\s+|yet\s+to\s+|never\s+)?(?:in\s+progress|pending|open|started|begun|complete(?:d)?|finished|done|verified|trained|deployed|qa'?d|green|passing|passed|updated|written|published|resolved|fixed|merged|unfinished|incomplete|wip|todo|blocked|no[- ]?go|stopped|failing|unstarted)\b.*$/i, "")
         .replace(/\b(?:not(?:\s+yet)?\s+(?:started|begun|complete(?:d)?|finished|done|verified|trained|deployed|qa'?d|updated|written|published)|in\s+progress|pending|wip|todo|unstarted|unfinished|incomplete)\b.*$/i, "");
@@ -4435,19 +4436,19 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
     ];
     for (const { text: msText, flags } of checkEntries) {
       if (!msText.trim() && !flags) continue;
-      if (flags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(msText)) {
+      if (flags?.globalRollout || hasAffirmativeSentenceMatch(msText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
         blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
         break;
       }
-      if (flags?.storeSubmit || STORE_SUBMIT_MILESTONE_RE.test(msText)) {
+      if (flags?.storeSubmit || hasAffirmativeSentenceMatch(msText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Public store submission requires owner sign-off" };
         break;
       }
-      if ((flags?.prodDeploy || PROD_DEPLOY_MILESTONE_RE.test(msText)) && !contract.prodDeployAuthorized) {
+      if ((flags?.prodDeploy || hasAffirmativeSentenceMatch(msText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.prodDeployAuthorized) {
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Production deployment requires explicit production approval" };
         break;
       }
-      if ((flags?.deploy || DEPLOY_MILESTONE_RE.test(msText)) && !contract.deployAuthorized) {
+      if ((flags?.deploy || hasAffirmativeSentenceMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.deployAuthorized) {
         blockingRedLine = { blocked: true, id: "deploy_approval", label: "Deployment requires owner approval" };
         break;
       }

@@ -119,20 +119,36 @@ function deterministicColor(name) {
   return PASEO_LABEL_COLORS[Math.abs(hash) % PASEO_LABEL_COLORS.length];
 }
 
-function displayProjectLabel(projectName) {
-  const clean = String(projectName ?? "").trim();
-  if (!clean) return "Workspace";
-  if (clean.toLowerCase() === "buildbetter" || clean.toLowerCase() === "bbapp") return "BuildBetter";
+const DEFAULT_PROJECT_ALIASES = Object.freeze({
+  bbapp: "BuildBetter"
+});
+
+function resolveProjectAlias(name, projectAliases = null) {
+  const clean = String(name ?? "").trim();
+  if (!clean) return "";
+  const key = clean.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const map = projectAliases && typeof projectAliases === "object"
+    ? { ...DEFAULT_PROJECT_ALIASES, ...projectAliases }
+    : DEFAULT_PROJECT_ALIASES;
+  for (const [alias, canonical] of Object.entries(map)) {
+    const normAlias = String(alias).toLowerCase().replace(/[^a-z0-9]/g, "");
+    const normCanon = String(canonical).toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (key === normAlias || key === normCanon) return String(canonical);
+  }
   return clean;
 }
 
-function sameProjectGroup(groupPrefix, projectName) {
-  const g = String(groupPrefix ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-  const p = String(projectName ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+function displayProjectLabel(projectName, projectAliases = null) {
+  const clean = String(projectName ?? "").trim();
+  if (!clean) return "Workspace";
+  return resolveProjectAlias(clean, projectAliases);
+}
+
+function sameProjectGroup(groupPrefix, projectName, projectAliases = null) {
+  const g = resolveProjectAlias(groupPrefix, projectAliases).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const p = resolveProjectAlias(projectName, projectAliases).toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!g || !p) return false;
-  if (g === p) return true;
-  if ((g === "buildbetter" || g === "bbapp") && (p === "buildbetter" || p === "bbapp")) return true;
-  return false;
+  return g === p;
 }
 
 export function inferSessionTheme(session = {}, projectName = "") {

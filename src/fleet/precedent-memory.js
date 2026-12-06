@@ -532,7 +532,25 @@ function isAllowedReadOnlySegment(cmd, args) {
       return false;
     }
     if (sub === "branch") {
-      return args.slice(subIdx + 1).every((a) => ["--show-current", "-a", "-r", "-v", "-vv", "--list"].includes(a));
+      // Strictly read-only listing options only (no branch creation, delete,
+      // rename, copy, force, upstream changes, or description edits).
+      const branchArgs = args.slice(subIdx + 1);
+      for (let i = 0; i < branchArgs.length; i += 1) {
+        const a = branchArgs[i];
+        if (["--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--merged", "--no-merged", "--no-color", "--no-abbrev", "--column", "--no-column", "--ignore-case", "-i"].includes(a)) {
+          continue;
+        }
+        if (/^--(?:format|sort|color|abbrev|column|contains|no-contains|points-at|merged|no-merged)=/.test(a)) {
+          continue;
+        }
+        if (["--format", "--sort", "--color", "--contains", "--no-contains", "--points-at"].includes(a)) {
+          if (i + 1 >= branchArgs.length || branchArgs[i + 1].startsWith("-")) return false;
+          i += 1;
+          continue;
+        }
+        return false;
+      }
+      return true;
     }
     if (sub === "tag") {
       const rest = args.slice(subIdx + 1);

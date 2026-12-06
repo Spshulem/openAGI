@@ -574,6 +574,33 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     },
     ownerName: String(overrides.ownerName ?? env.OPENAGI_OWNER_NAME ?? "").trim() || "the owner",
     assistantName: String(overrides.assistantName ?? env.OPENAGI_ASSISTANT_NAME ?? "").trim() || "OpenAGI Supervisor",
+    ...(overrides.requiredChecks || env.OPENAGI_REPO_PROFILES_JSON ? (() => {
+      let parsed = null;
+      if (env.OPENAGI_REPO_PROFILES_JSON) {
+        try { parsed = JSON.parse(String(env.OPENAGI_REPO_PROFILES_JSON)); } catch { parsed = null; }
+      }
+      const reqChecks = overrides.requiredChecks ?? (parsed && typeof parsed.requiredChecks === "object" ? parsed.requiredChecks : undefined);
+      const uiPaths = overrides.uiPathPrefixes ?? (parsed && typeof parsed.uiPathPrefixes === "object" ? parsed.uiPathPrefixes : undefined);
+      return {
+        ...(reqChecks ? { requiredChecks: reqChecks } : {}),
+        ...(uiPaths ? { uiPathPrefixes: uiPaths } : {})
+      };
+    })() : {}),
+    ...(overrides.projectAliases || env.OPENAGI_PROJECT_ALIASES ? (() => {
+      const aliases = {};
+      if (env.OPENAGI_PROJECT_ALIASES) {
+        for (const pair of String(env.OPENAGI_PROJECT_ALIASES).split(",")) {
+          const [k, v] = pair.split("=").map((s) => s.trim());
+          if (k && v) aliases[k.toLowerCase()] = v;
+        }
+      }
+      if (overrides.projectAliases && typeof overrides.projectAliases === "object") {
+        for (const [k, v] of Object.entries(overrides.projectAliases)) {
+          if (k && v) aliases[String(k).toLowerCase()] = String(v);
+        }
+      }
+      return Object.keys(aliases).length ? { projectAliases: aliases } : {};
+    })() : {}),
     limits: {
       ...DEFAULTS,
       ...(Number.isFinite(Number(env.OPENAGI_MAX_THREADS)) && Number(env.OPENAGI_MAX_THREADS) > 0
