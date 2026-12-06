@@ -506,6 +506,7 @@ const OPTION_CONSEQUENCES = [
   [/^confirm done$/i, () => "The goal is marked verified complete and stops being tracked."],
   [/^assign orphan$/i, () => "A session is assigned to own this open work again."],
   [/^propose archive$/i, () => "The finished session is proposed for archiving (you confirm before anything is archived)."],
+  [/^switch to fast$/i, () => "Switches this Codex session from Ultrafast to Fast (priority) and retries it."],
   [/^(?:fix|retry|rebase)/i, () => "The owning session is sent back to do this before anything merges."],
   [/^(?:added|done|opened)$/i, () => "Tells the Supervisor you handled it, so it retries the stuck sessions."]
 ];

@@ -5278,6 +5278,175 @@ test("Paseo auth_not_found is a provider-auth block: one question, no automatic 
   assert.equal(recovered.questions.filter((q) => q.status === "open" && q.dedupeKey.startsWith("provider-auth:")).length, 0);
 });
 
+test("Paseo Codex Ultrafast auth_not_found offers Switch to Fast, mutates service_tier via Paseo, and retries only after readback confirms", async (t) => {
+  const astraErr = "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-astra)";
+  let failReadback = true;
+  const optionCalls = [];
+  const agentState = {
+    id: "ads",
+    provider: "codex",
+    cwd: "/workspace/content",
+    status: "error",
+    model: "gpt-6.2-astra",
+    thinkingOptionId: "xhigh",
+    effectiveThinkingOptionId: "xhigh",
+    lastError: astraErr,
+    updatedAt: ago(2 * MIN),
+    lastUserMessageAt: ago(30 * MIN),
+    pendingPermissions: [],
+    options: { service_tier: "ultrafast" },
+    controls: [{
+      type: "select", key: "service_tier", label: "Speed", defaultValue: "default",
+      choices: [
+        { value: "default", label: "Normal" },
+        { value: "priority", label: "Fast" },
+        { value: "ultrafast", label: "Ultrafast" }
+      ]
+    }]
+  };
+  const paseoFactory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host" }, hosts: [] }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+    agents: {
+      ref: () => ({
+        current: () => agentState,
+        refresh: async () => ({ agent: agentState }),
+        setOptions: async (patch) => {
+          optionCalls.push(patch);
+          if (!failReadback) {
+            Object.assign(agentState.options, patch);
+            agentState.updatedAt = ago(MIN);
+          }
+        }
+      })
+    },
+    connect: async () => {},
+    close: async () => {}
+  });
+  const threads = [paseoThread(agentState, "host", [{ timestamp: ago(2 * MIN), item: { type: "error", message: astraErr } }])];
+  assert.equal(threads[0].meta.settings.serviceTier, "ultrafast");
+
+  const { supervisor, delivered } = fixture(t, {
+    mode: "auto", review: { enabled: false }, now: () => NOW,
+    env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
+    deps: { listPaseoThreads: async () => threads, paseoFactory }
+  });
+  t.after(() => supervisor.stop());
+
+  await supervisor.tick({ reason: "test" });
+  const open = supervisor.getState().questions;
+  assert.equal(open.length, 1);
+  assert.deepEqual(open[0].options, ["Switch to Fast", "retry", "later"]);
+  assert.match(open[0].title, /Ultrafast unavailable on proxy/);
+  assert.equal(delivered.length, 0);
+
+  // If Paseo does not confirm the tier switch on readback, the card stays open and nothing is sent.
+  const failed = await supervisor.answerQuestion(open[0].id, "Switch to Fast");
+  assert.equal(failed.delivery.status, "blocked");
+  assert.equal(delivered.length, 0, "must not retry while service_tier is still ultrafast");
+  assert.equal(supervisor.getState().questions.length, 1, "card remains open when tier switch fails");
+
+  // Once Paseo applies and confirms priority, Switch to Fast updates service_tier and retries.
+  failReadback = false;
+  const ok = await supervisor.answerQuestion(open[0].id, "Switch to Fast");
+  assert.equal(ok.delivery.status, "sent");
+  assert.equal(agentState.options.service_tier, "priority");
+  assert.deepEqual(optionCalls.at(-1), { service_tier: "priority" });
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].message, /switched Speed from Ultrafast to Fast/i);
+  assert.equal(supervisor.getState().questions.length, 0);
+});
+
+test("Paseo Codex Ultrafast Switch to Fast falls back to default tier when priority is absent and stays idempotent when already switched", async (t) => {
+  const astraErr = "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-astra)";
+  const optionCalls = [];
+  const agentState = {
+    id: "ads2",
+    provider: "codex",
+    cwd: "/workspace/content",
+    status: "error",
+    model: "gpt-6.2-astra",
+    thinkingOptionId: "xhigh",
+    effectiveThinkingOptionId: "xhigh",
+    lastError: astraErr,
+    updatedAt: ago(2 * MIN),
+    lastUserMessageAt: ago(30 * MIN),
+    pendingPermissions: [],
+    options: { service_tier: "ultrafast" },
+    controls: [{
+      type: "select", key: "service_tier", label: "Speed", defaultValue: "default",
+      choices: [
+        { value: "default", label: "Normal" },
+        { value: "ultrafast", label: "Ultrafast" }
+      ]
+    }]
+  };
+  const paseoFactory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host" }, hosts: [] }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+    agents: {
+      ref: () => ({
+        current: () => agentState,
+        refresh: async () => ({ agent: agentState }),
+        setOptions: async (patch) => {
+          optionCalls.push(patch);
+          Object.assign(agentState.options, patch);
+          agentState.updatedAt = ago(MIN);
+        }
+      })
+    },
+    connect: async () => {},
+    close: async () => {}
+  });
+  const threads = [paseoThread(agentState, "host", [{ timestamp: ago(2 * MIN), item: { type: "error", message: astraErr } }])];
+  const { supervisor, delivered } = fixture(t, {
+    mode: "auto", review: { enabled: false }, now: () => NOW,
+    env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
+    deps: { listPaseoThreads: async () => threads, paseoFactory }
+  });
+  t.after(() => supervisor.stop());
+
+  await supervisor.tick({ reason: "test" });
+  const open = supervisor.getState().questions;
+  assert.equal(open.length, 1);
+
+  const ok = await supervisor.answerQuestion(open[0].id, "Switch to Fast");
+  assert.equal(ok.delivery.status, "sent");
+  assert.equal(agentState.options.service_tier, "default");
+  assert.deepEqual(optionCalls, [{ service_tier: "default" }]);
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].message, /switched Speed from Ultrafast to Normal/i);
+
+  // If a session is already on the target tier (e.g. switched earlier before a failed delivery),
+  // Switch to Fast skips re-mutating Paseo and proceeds directly to retry delivery.
+  const secondThreads = [paseoThread({ ...agentState, id: "ads3", options: { service_tier: "ultrafast" } }, "host", [
+    { timestamp: ago(2 * MIN), item: { type: "error", message: astraErr } }
+  ])];
+  const secondState = { ...agentState, id: "ads3", options: { service_tier: "default" } };
+  const secondCalls = [];
+  const { supervisor: sup2, delivered: del2 } = fixture(t, {
+    mode: "auto", review: { enabled: false }, now: () => NOW,
+    env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
+    deps: {
+      listPaseoThreads: async () => secondThreads,
+      paseoFactory: () => ({
+        hosts: { list: async () => ({ self: { serverId: "host" }, hosts: [] }) },
+        providers: { snapshot: async () => ({ entries: [] }) },
+        agents: { ref: () => ({ current: () => secondState, refresh: async () => ({ agent: secondState }), setOptions: async (p) => { secondCalls.push(p); } }) },
+        connect: async () => {},
+        close: async () => {}
+      })
+    }
+  });
+  t.after(() => sup2.stop());
+  await sup2.tick({ reason: "test" });
+  const q2 = sup2.getState().questions[0];
+  const ok2 = await sup2.answerQuestion(q2.id, "Switch to Fast");
+  assert.equal(ok2.delivery.status, "sent");
+  assert.deepEqual(secondCalls, [], "already on target tier: no redundant Paseo mutation");
+  assert.equal(del2.length, 1);
+});
+
 test("Paseo provider-auth question resolves on its own once the error clears", async (t) => {
   let threads = [paseoFailure(PASEO_AUTH_NOT_FOUND)];
   const { supervisor, delivered } = fixture(t, {
