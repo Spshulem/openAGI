@@ -51,7 +51,7 @@ function cacheDigest(parts) {
 
 function maskElapsed(text) {
   return String(text ?? "").replace(
-    /\b((?:waiting|waited|no word in|queued|elapsed|idle|silent|full verify|quick verify)\s+(?:for\s+)?)\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)\b/gi,
+    /\b((?:waiting|waited|no\s+(?:word|update(?:\s+from\s+you)?)\s+in|queued|elapsed|idle|silent|quiet|has\s+been|full\s+verify|quick\s+verify)\s+(?:for\s+)?)(?:\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)(?:\s+\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?))?)\b/gi,
     "$1#"
   );
 }

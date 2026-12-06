@@ -121,7 +121,7 @@ const PR_PLAYBOOKS = new Set(["merge-ready", "ci-finished"]);
 // A stopped or blocked turn's resume goes out whatever its PR says (classify:
 // post-merge work may remain), so a settled PR never cancels one, even when
 // the judge's words name it ("PR: repo#7489 MERGED" is in its prompt).
-const POST_MERGE_PLAYBOOKS = new Set(["resume", "infra-recovered"]);
+const POST_MERGE_PLAYBOOKS = new Set(["resume", "infra-recovered", "workflow-finished"]);
 // Nudges that are about the machine, not the PR: a PR number in their words
 // (the judge's "Stop local verification for #123") never makes them stale.
 const NOT_ABOUT_PR_PLAYBOOKS = new Set(["no-local-verify"]);
@@ -294,7 +294,10 @@ function judgeable(decision, thread) {
 // themselves; masked, so only a change in the facts reads the chat again
 // (the cache still expires after JUDGE_CACHE_MS).
 function withoutElapsed(text) {
-  return String(text ?? "").replace(/\b((?:waiting|waited|no word in|queued|elapsed|idle|silent|full verify|quick verify)\s+(?:for\s+)?)\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)\b/gi, "$1#");
+  return String(text ?? "").replace(
+    /\b((?:waiting|waited|no\s+(?:word|update(?:\s+from\s+you)?)\s+in|queued|elapsed|idle|silent|quiet|has\s+been|full\s+verify|quick\s+verify)\s+(?:for\s+)?)(?:\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)(?:\s+\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?))?)\b/gi,
+    "$1#"
+  );
 }
 
 // Every fact the judge's prompt shows besides the chat (judge.js prLines and
@@ -10157,6 +10160,11 @@ export class FleetSupervisor {
       if (own) { item.decision = decision; replaced.add(item); }
       recoveries.push({ index, item: own ? item : { ...item, decision }, extra: !own });
     }
+    if (mode === "auto") {
+      try {
+        await this.attachCompletedWorkflowRunNudges(items, { config, run, started, mutedKeys });
+      } catch { /* best-effort workflow run completion check never blocks tick */ }
+    }
     await this.judgeNudges([...items, ...recoveries.filter(({ extra }) => extra).map(({ item }) => item)], { started });
     for (const { index, item } of recoveries) infraDecisions[index] = item.decision;
     // How long a nudge has waited on computer use, for telling the owner.
@@ -10320,6 +10328,92 @@ export class FleetSupervisor {
     // Display order stays newest first even when selection rotates.
     const keys = new Set(selected.map((thread) => thread.key));
     return ranked.filter((thread) => keys.has(thread.key));
+  }
+
+  // Detects idle/waiting threads whose latest reply states they are still
+  // waiting on an in-progress GitHub Actions workflow run URL, checks live run
+  // status (bounded & 5m TTL-cached), and attaches a `ci-finished` nudge before
+  // `judgeNudges` when the run has completed/failed/cancelled so balls never drop.
+  async attachCompletedWorkflowRunNudges(items, { config, run, started, mutedKeys }) {
+    const fetcher = this.deps.fetchWorkflowRunStatus ?? (this.skip.github ? null : github.fetchWorkflowRunStatus);
+    if (typeof fetcher !== "function") return;
+    const WORKFLOW_CACHE_TTL_MS = 5 * MIN;
+    const MAX_WORKFLOW_LOOKUPS_PER_TICK = 5;
+    this._workflowRunCache ??= new Map();
+    const candidates = [];
+    for (const item of items) {
+      const { thread, classified, decision, ledger } = item;
+      if (!thread || mutedKeys?.has(thread.key)) continue;
+      if (deliberateStop(thread) || decision?.reason === "owner stopped this turn") continue;
+      if (!allowsAutonomousPaseoAction(thread, config)) continue;
+      if (thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
+      const replaceableNudge = decision?.action === "nudge" && ["status-check", "idle-report"].includes(decision.playbook);
+      if ((SENDING.has(decision?.action) && !replaceableNudge) || decision?.action === "ask-user") continue;
+      if (!["idle-no-pr", "done", "waiting-ci"].includes(classified?.state)) continue;
+      if (thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner === true) continue;
+      if (ownerActiveUntil(thread, config.limits, started)) continue;
+      if (ownerDrivenUntil({ thread, limits: config.limits, now: started, ledger })) continue;
+      const lastNudgeMs = Math.max(
+        Date.parse(ledger?.lastNudgeAt ?? "") || 0,
+        Date.parse(ledger?.nudges?.at(-1)?.at ?? "") || 0
+      );
+      if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+      if ((ledger?.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+      const route = chooseRoute(thread, "auto", this.lastDelivery);
+      if (!route) continue;
+      const text = stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || "");
+      const runs = github.extractPendingWorkflowRuns(text);
+      if (!runs.length) continue;
+      candidates.push({ item, route, runs });
+    }
+    if (!candidates.length) return;
+    // Order candidates least-recently-checked first (never-checked first) so 5+
+    // pending runs never starve later candidates even when ticks are >= 5m apart.
+    const oldestCheckAt = (runs) => Math.min(
+      ...runs.map(({ repo, runId }) => this._workflowRunCache.get(`${repo.toLowerCase()}#${runId}`)?.at ?? 0)
+    );
+    candidates.sort((a, b) => oldestCheckAt(a.runs) - oldestCheckAt(b.runs));
+    let lookups = 0;
+    for (const { item, route, runs } of candidates) {
+      let completedRun = null;
+      for (const { repo, runId } of runs) {
+        const cacheKey = `${repo.toLowerCase()}#${runId}`;
+        const cached = this._workflowRunCache.get(cacheKey);
+        const cacheHit = Boolean(cached && started - cached.at < WORKFLOW_CACHE_TTL_MS);
+        let info = cacheHit ? cached.info : null;
+        if (!cacheHit && lookups < MAX_WORKFLOW_LOOKUPS_PER_TICK) {
+          lookups += 1;
+          try {
+            info = await fetcher(repo, runId, config, { run, throttle: this.githubThrottle });
+          } catch {
+            info = null;
+          }
+          // Cache both successful and failed/unavailable reads for the TTL
+          // window so dead/inaccessible runs never starve later candidates.
+          setBounded(this._workflowRunCache, cacheKey, { info: info ?? null, at: started }, 200);
+        }
+        if (info?.status === "completed") {
+          completedRun = info;
+          break;
+        }
+      }
+      if (!completedRun) continue;
+      const conclusion = completedRun.conclusion || "completed";
+      const message = `GitHub Actions workflow run #${completedRun.runId} on ${completedRun.repo}${completedRun.name ? ` (${completedRun.name})` : ""} has finished with conclusion: ${conclusion} (${completedRun.htmlUrl}). Check the run result and continue the next safe in-scope step, or if genuinely blocked on the owner, state the exact decision needed.`;
+      const messageHash = shortHash(message);
+      if (repeatsLastSend(item.thread, item.ledger, messageHash)) continue;
+      item.decision = {
+        threadKey: item.thread.key,
+        state: item.classified.state,
+        action: "nudge",
+        playbook: "workflow-finished",
+        route,
+        reason: `workflow run #${completedRun.runId} on ${completedRun.repo} finished (${conclusion})`,
+        message,
+        messageHash,
+        progressMark: nudgeProgressMark(item.pr, null)
+      };
+    }
   }
 
   // The judge reads the chat before an automatic nudge goes out: send its
@@ -11449,6 +11543,17 @@ export class FleetSupervisor {
       const reviewedMs = store.reviewedCompletionAt(thread.key);
       if (reviewedMs > 0 && stampMs > 0 && reviewedMs >= stampMs - 500) continue;
       const qKind = isErr ? "session-error" : "completed";
+      // Suppress synthetic canary / smoke-test completion cards and never
+      // mislabel an unresolved disk failure or active blocker as "finished".
+      if (qKind === "completed") {
+        const titleStr = String(thread.title ?? "");
+        const trimmedBody = bodySource.trim();
+        if (/^CANARY_OK\b/i.test(trimmedBody) || /\b(?:routing\s+canary|response\s+smoke\s+test)\b/i.test(titleStr)) continue;
+        const unresolvedDiskFailure = /(?:^|\n)\s*(?:[-*•]\s*)?(?:\*\*)?(?:failure|error|blocked\s+on)\s*:?\*?\*?\s*[^\n]*(?:ENOSPC|no\s+space\s+left\s+on\s+device)/i.test(trimmedBody)
+          || /\b(?:hit|failed\s+with|failing\s+with|blocked\s+(?:on|by))\s+[`'"]?(?:ENOSPC|no\s+space\s+left\s+on\s+device)\b/i.test(trimmedBody);
+        const activeInfraBlocker = /\b(?:remains?\s+blocked\s+(?:only\s+)?on|still\s+blocked\s+on)\b/i.test(trimmedBody);
+        if (unresolvedDiskFailure || activeInfraBlocker) continue;
+      }
       const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 72);
       asks.push({
         threadKey: thread.key,
