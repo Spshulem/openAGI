@@ -165,15 +165,20 @@ enum DecisionContract {
         // type "Admin merge" into chat. Uses `op: "merge"` which runs live
         // admin-merge preflight under the owner's session.
         if card.adminMergeEligible,
-           !out.contains(where: { $0.adminBypass || ["merge", "admin_merge", "merge_and_deploy"].contains($0.action.op.lowercased()) }) {
-            out.append(DecisionChoice(
+           !out.contains(where: { ["merge", "admin_merge", "merge_and_deploy"].contains($0.action.op.lowercased()) }) {
+            let executable = DecisionChoice(
                 action: SupervisorCardAction(op: "merge", label: "Admin merge", value: card.prRef ?? "admin_merge",
                                              destructive: false, recommended: false, adminBypass: true),
                 label: "Admin merge",
                 consequence: "Runs live CI/conflict/head preflight and waives required human review.",
                 recommended: false,
                 adminBypass: true
-            ))
+            )
+            if let answerIdx = out.firstIndex(where: { $0.action.op.lowercased() == "answer" && ($0.adminBypass || normalized($0.label) == "admin merge") }) {
+                out[answerIdx] = executable
+            } else {
+                out.append(executable)
+            }
         }
         // Stable: the recommended option leads, the rest keep the hub's order.
         return out.filter(\.recommended) + out.filter { !$0.recommended }

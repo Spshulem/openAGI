@@ -98,10 +98,13 @@ test("dynamic admin-merge streak progresses from manual_confirm -> admin_when_ow
   const autoCard = cards.find((c) => c.id === "pref:merge:auto_admin_when_green");
   assert.ok(autoCard, "must dynamically offer auto_admin_when_green after 3 consistent approvals");
 
-  // Owner opts into auto_admin_when_green
+  // Owner opts into auto_admin_when_green, then reverting to manual_confirm via choice clears allowAdminMergeOnOwnerApproval
   prefs = applyPreferencePatch(prefs, { choice: "mergePolicy:auto_admin_when_green" }, { now });
   assert.equal(prefs.mergePolicy, "auto_admin_when_green");
   assert.equal(prefs.allowAdminMergeOnOwnerApproval, true);
+  const revertedChoice = applyPreferencePatch(prefs, { choice: "mergePolicy:manual_confirm" }, { now });
+  assert.equal(revertedChoice.mergePolicy, "manual_confirm");
+  assert.equal(revertedChoice.allowAdminMergeOnOwnerApproval, false);
 
   // Explicit veto / Hold merge immediately reverts to admin_when_owner_approves and suppresses re-offering
   prefs = recordPreferenceSignal(prefs, {

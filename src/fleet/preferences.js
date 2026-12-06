@@ -728,9 +728,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
       if (MERGE_POLICIES.includes(next)) {
         prefs.mergePolicy = next;
         prefs.ciMergeWatchPrompt = null;
-        if (next === "admin_when_owner_approves" || next === "auto_admin_when_green") {
-          prefs.allowAdminMergeOnOwnerApproval = true;
-        }
+        prefs.allowAdminMergeOnOwnerApproval = next === "admin_when_owner_approves" || next === "auto_admin_when_green";
       }
       return prefs;
     }
