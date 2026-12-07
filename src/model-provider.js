@@ -1063,12 +1063,25 @@ export function providerFailureStop(error, { provider, model, toolCalls = [], si
     id: null,
     toolCalls,
     stoppedAtProviderFailure: failure.code,
-    text: turnSpendStopMessage(0, 0, { toolCalls, stopReason })
+    text: turnSpendStopMessage(0, 0, { toolCalls, stopReason }),
+    displayText: turnSpendStopSummary(0, 0, { toolCalls, stopReason })
   };
 }
 
 const STOP_PROGRESS_MAX = 12;
 const STOP_MESSAGE_MAX = 3800;
+
+// Clean user-facing summary for chat bubbles (no raw JSON receipt dump).
+// Full bounded receipts stay in `turnSpendStopMessage` and are preserved in
+// message metadata for the model on the next "continue" turn.
+export function turnSpendStopSummary(turnUsd, limit, { toolCalls = [], unrunCalls = [], stopReason = null } = {}) {
+  const lines = [stopReason ?? `I stopped this turn at $${turnUsd.toFixed(2)} of model spend (the per-turn limit is $${limit.toFixed(2)}).`];
+  const done = toolCalls.map((call) => `${String(call.name).slice(0, 80)} (${toolCallStatus(call.result)})`);
+  if (done.length > 0) lines.push(`Done so far: ${collapseRepeats(done).join(", ").slice(0, 600)}.`);
+  if (unrunCalls.length > 0) lines.push(`Not run yet: ${collapseRepeats(unrunCalls.map((name) => String(name).slice(0, 80))).join(", ").slice(0, 600)}.`);
+  lines.push(`Say "continue" and I'll keep going.`);
+  return lines.join(lines.length > 2 ? "\n" : " ");
+}
 
 // The stop text is what agent-host saves as the assistant turn, and history
 // keeps only role and content. Listing the tools already run (and the ones
@@ -1137,9 +1150,10 @@ function fitOrStop(window, input, options, progress) {
   try { window.fit(input, options); }
   catch (error) {
     if (error.code !== "INPUT_CONTEXT_TOO_LARGE" || !progress.toolCalls.length) throw error;
+    const stopReason = 'I stopped before the next model call because its input exceeds OPENAGI_MAX_INPUT_TOKENS. Shorten the context or edit that value in .env and restart before continuing.';
     return { ...progress, stoppedAtInputLimit: true,
-      text: turnSpendStopMessage(0, 0, { toolCalls: progress.toolCalls,
-        stopReason: 'I stopped before the next model call because its input exceeds OPENAGI_MAX_INPUT_TOKENS. Shorten the context or edit that value in .env and restart before continuing.' }) };
+      text: turnSpendStopMessage(0, 0, { toolCalls: progress.toolCalls, stopReason }),
+      displayText: turnSpendStopSummary(0, 0, { toolCalls: progress.toolCalls, stopReason }) };
   }
   return null;
 }
@@ -1164,6 +1178,7 @@ function turnSpendStopResult({ provider, model, id, toolCalls, unrunCalls = [], 
     model,
     id,
     text: turnSpendStopMessage(turnUsd, limit, { toolCalls, unrunCalls }),
+    displayText: turnSpendStopSummary(turnUsd, limit, { toolCalls, unrunCalls }),
     toolCalls,
     turnUsd,
     stoppedAtUsdLimit: true
