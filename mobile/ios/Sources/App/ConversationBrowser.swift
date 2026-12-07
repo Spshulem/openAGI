@@ -7,7 +7,6 @@ struct ConversationBrowser: View {
     var onSelect: (UUID?) -> Void
     @State private var search = ""
     @State private var showLegacyAgentChats = false
-    @State private var showMoreProjects = false
     @State private var showingNewProjectAlert = false
     @State private var newProjectName = ""
     @State private var newProjectTheme = ""
@@ -316,27 +315,14 @@ struct ConversationBrowser: View {
     }
 
     private var projectsSection: some View {
-        let primaryLimit = 8
-        let primaryProjects = Array(projectChannels.prefix(primaryLimit))
-        let overflowProjects = projectChannels.count > primaryLimit
-            ? Array(projectChannels.dropFirst(primaryLimit))
-            : []
-        return Section {
+        Section {
             if projectChannels.isEmpty {
                 Text("No projects yet — tap + to create one.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(primaryProjects) { ch in
+                ForEach(projectChannels) { ch in
                     projectChannelRows(ch)
-                }
-                if !overflowProjects.isEmpty {
-                    DisclosureGroup("More projects (\(overflowProjects.count))", isExpanded: $showMoreProjects) {
-                        ForEach(overflowProjects) { ch in
-                            projectChannelRows(ch)
-                        }
-                    }
-                    .font(.subheadline)
                 }
             }
         } header: {

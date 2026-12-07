@@ -203,7 +203,6 @@ struct SupervisorWorkspaceView: View {
   @State private var composerMode: WorkspaceComposerMode = .chat
   @State private var composerClaimInPaseo: Bool = true
   @State private var claimingTaskIDs: Set<String> = []
-  @State private var showMoreProjects: Bool = false
   @State private var showNewProjectPopover: Bool = false
   @State private var newProjectName: String = ""
   @State private var newProjectTheme: String = ""
@@ -839,21 +838,8 @@ struct SupervisorWorkspaceView: View {
       }
 
       Section {
-        let primaryProjects = Array(projectChannels.prefix(8))
-        let overflowProjects = Array(projectChannels.dropFirst(8))
-        ForEach(primaryProjects) { summary in
+        ForEach(projectChannels) { summary in
           projectSidebarRows(summary)
-        }
-        if !overflowProjects.isEmpty {
-          DisclosureGroup(isExpanded: $showMoreProjects) {
-            ForEach(overflowProjects) { summary in
-              projectSidebarRows(summary)
-            }
-          } label: {
-            Label("More projects (\(overflowProjects.count))", systemImage: "ellipsis.circle")
-              .font(.caption.weight(.medium))
-              .foregroundStyle(WorkspaceTheme.muted)
-          }
         }
         if projectChannels.isEmpty {
           Text("No projects yet — click + to organize.")
