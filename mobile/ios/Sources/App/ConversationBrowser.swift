@@ -99,8 +99,32 @@ struct ConversationBrowser: View {
         return out
     }
 
+    private var pinnedProjectKeys: Set<String> {
+        Set(
+            hierarchyProjects
+                .filter(\.pinned)
+                .map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).lowercased() }
+                .filter { !$0.isEmpty && $0 != "general" }
+        )
+    }
+
+    private var preferredProjectDisplayNames: [String] {
+        hierarchyProjects.map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo) }
+    }
+
     private var projectChannels: [SupervisorChannelSummary] {
-        var base = SupervisorChannelGrouping.projectChannels(from: decisionItems, sessions: sessionBriefs)
+        let pinnedKeys = pinnedProjectKeys
+        let displayMap = SupervisorChannelGrouping.canonicalProjectDisplayNames(
+            preferred: preferredProjectDisplayNames,
+            items: decisionItems,
+            sessions: sessionBriefs
+        )
+        var base = SupervisorChannelGrouping.projectChannels(
+            from: decisionItems,
+            sessions: sessionBriefs,
+            pinnedProjects: pinnedKeys,
+            preferredDisplayNames: preferredProjectDisplayNames
+        )
         var seen = Set(base.map { ch -> String in
             if case let .project(name) = ch.kind { return name.lowercased() }
             return ch.displayName.lowercased()
@@ -109,16 +133,23 @@ struct ConversationBrowser: View {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
             guard key != "general", seen.insert(key).inserted else { continue }
+            let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
                 id: "project:\(key)",
-                kind: .project(norm),
-                displayName: "# \(norm)",
+                kind: .project(canonical),
+                displayName: "# \(canonical)",
                 waitingCount: proj.needsYouCount,
                 runningCount: proj.counts.running,
-                totalCount: proj.counts.total
+                totalCount: proj.counts.total,
+                isPinned: proj.pinned || pinnedKeys.contains(key)
             ))
         }
-        return base
+        return base.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
+            if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
     }
 
     private func mergedSubchannels(forProject projName: String) -> [SupervisorSubchannelSummary] {
@@ -330,7 +361,7 @@ struct ConversationBrowser: View {
         channelButton(
             .project(projName),
             title: "#\(projName)",
-            systemImage: "folder",
+            systemImage: ch.isPinned ? "pin.fill" : "folder",
             badge: ch.waitingCount > 0 ? "\(ch.waitingCount)" : nil,
             badgeTint: Theme.caution
         )
