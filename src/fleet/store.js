@@ -343,6 +343,41 @@ function slugifyOrgName(raw) {
     .slice(0, 64);
 }
 
+const PROJECT_PRIORITIES = new Set(["asap", "high", "normal", "low"]);
+const PROJECT_MATCHERS_MAX = 12;
+
+function normalizeProjectPriority(raw, fallback = "normal") {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === "critical" || s === "urgent" || s === "p0" || s === "asap") return "asap";
+  if (s === "p1" || s === "high") return "high";
+  if (s === "p2" || s === "normal" || s === "medium") return "normal";
+  if (s === "p3" || s === "low") return "low";
+  return PROJECT_PRIORITIES.has(s) ? s : fallback;
+}
+
+function normalizeProjectDeadline(raw) {
+  if (raw === null || raw === "") return null;
+  if (typeof raw !== "string") return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function normalizeProjectMatchers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of raw) {
+    const clean = clampText(String(entry ?? "").trim(), 80);
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= PROJECT_MATCHERS_MAX) break;
+  }
+  return out;
+}
+
 function normalizeOrganization(raw) {
   const out = { projects: [], threadAssignments: {}, projectAliases: {}, reviewedCompletions: {} };
   if (!isObject(raw)) return out;
@@ -370,6 +405,11 @@ function normalizeOrganization(raw) {
         id,
         name,
         themes,
+        pinned: item.pinned === true,
+        priority: normalizeProjectPriority(item.priority, "normal"),
+        deadlineAt: normalizeProjectDeadline(item.deadlineAt ?? item.deadline ?? null),
+        goal: typeof item.goal === "string" && item.goal.trim() ? clampText(item.goal.trim(), 400) : null,
+        matchers: normalizeProjectMatchers(item.matchers),
         createdAt: typeof item.createdAt === "string" ? item.createdAt : null,
         updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : null
       });
@@ -2075,7 +2115,7 @@ export class FleetStore {
   organization() {
     const org = normalizeOrganization(this.state.organization);
     return {
-      projects: org.projects.map((p) => ({ ...p, themes: p.themes.map((t) => ({ ...t })) })),
+      projects: org.projects.map((p) => ({ ...p, matchers: [...(p.matchers ?? [])], themes: p.themes.map((t) => ({ ...t })) })),
       threadAssignments: Object.fromEntries(
         Object.entries(org.threadAssignments).map(([k, v]) => [k, { ...v }])
       ),
@@ -2143,7 +2183,7 @@ export class FleetStore {
     return entry && isObject(entry) ? { ...entry } : null;
   }
 
-  upsertProject({ name, theme = null } = {}) {
+  upsertProject({ name, theme = null, pinned = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
     const cleanName = clampText(String(name ?? "").trim().replace(/^#/, ""), 80);
     const id = slugifyOrgName(cleanName);
     if (!cleanName || !id || id === "general") {
@@ -2156,11 +2196,37 @@ export class FleetStore {
       if (this.state.organization.projects.length >= ORG_PROJECTS_MAX) {
         throw new Error(`Maximum of ${ORG_PROJECTS_MAX} custom projects reached.`);
       }
-      project = { id, name: cleanName, themes: [], createdAt: nowIso, updatedAt: nowIso };
+      project = {
+        id,
+        name: cleanName,
+        themes: [],
+        pinned: false,
+        priority: "normal",
+        deadlineAt: null,
+        goal: null,
+        matchers: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
       this.state.organization.projects.push(project);
     } else {
       project.name = cleanName;
       project.updatedAt = nowIso;
+    }
+    if (typeof pinned === "boolean") project.pinned = pinned;
+    if (priority !== undefined && priority !== null) {
+      project.priority = normalizeProjectPriority(priority, project.priority ?? "normal");
+    }
+    if (deadlineAt !== undefined) {
+      project.deadlineAt = deadlineAt === null || deadlineAt === ""
+        ? null
+        : (normalizeProjectDeadline(deadlineAt) ?? project.deadlineAt ?? null);
+    }
+    if (goal !== undefined) {
+      project.goal = typeof goal === "string" && goal.trim() ? clampText(goal.trim(), 400) : null;
+    }
+    if (Array.isArray(matchers)) {
+      project.matchers = normalizeProjectMatchers(matchers);
     }
     const cleanTheme = clampText(String(theme ?? "").trim().replace(/^[/#]+/, ""), 80);
     if (cleanTheme) {
@@ -2175,7 +2241,7 @@ export class FleetStore {
       }
     }
     this._save();
-    return { ...project, themes: project.themes.map((t) => ({ ...t })) };
+    return { ...project, matchers: [...(project.matchers ?? [])], themes: project.themes.map((t) => ({ ...t })) };
   }
 
   deleteProject(projectIdOrName) {

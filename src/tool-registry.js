@@ -958,6 +958,7 @@ export function registerCoreTools(registry, runtime) {
         days: { type: "string", description: "With dailyAt only: weekdays, weekends, daily, or comma-separated day names like mon,wed,fri. Omit for every day." },
         channel: { type: "string", description: "Channel to deliver to: local, telegram. Defaults to the originating channel." },
         target: { type: "string", description: "Channel target (phone number, chat id, etc). Defaults to the originating sender." },
+        project: { type: "string", maxLength: 80, description: "Optional Project or Initiative name (e.g. 'SEO', 'Videos', 'Brex', 'Loopit') so this recurring routine or reminder shows up directly under that Project's monitoring panel." },
         name: { type: "string", description: "Optional human-readable name." }
       },
       required: ["prompt"],
@@ -1535,7 +1536,8 @@ export function registerCoreTools(registry, runtime) {
         prompt: { type: "string", description: "New prompt text for a scheduled prompt." },
         dailyAt: { type: "string", description: "New HH:MM (24h) fire time." },
         days: { type: "string", description: "weekdays, weekends, daily, or day names like mon,wed. Requires a dailyAt schedule." },
-        intervalSeconds: { type: "integer", minimum: 300, description: "New recurring interval for an interval schedule." }
+        intervalSeconds: { type: "integer", minimum: 300, description: "New recurring interval for an interval schedule." },
+        project: { type: ["string", "null"], maxLength: 80, description: "Optional Project or Initiative name to associate with this schedule (or null to clear)." }
       },
       required: ["id"],
       additionalProperties: false
@@ -1551,6 +1553,16 @@ export function registerCoreTools(registry, runtime) {
         const prompt = String(args.prompt).trim();
         if (!prompt || prompt.length > 4000) throw new Error("Provide a prompt of 1-4000 characters.");
         patch.input = { ...job.input, prompt };
+      }
+      if (args.project !== undefined) {
+        if (job.task !== "prompt") throw new Error("Only scheduled prompts support a project tag.");
+        const cleanProj = typeof args.project === "string" && args.project.trim()
+          ? args.project.trim().replace(/^#/, "").slice(0, 80)
+          : null;
+        const baseInput = patch.input ?? { ...job.input };
+        if (cleanProj) baseInput.project = cleanProj;
+        else delete baseInput.project;
+        patch.input = baseInput;
       }
       if (args.dailyAt !== undefined) {
         if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(args.dailyAt)) throw new Error("dailyAt must be HH:MM in 24-hour time.");

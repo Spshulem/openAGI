@@ -1170,14 +1170,19 @@ export function registerFleetTools(registry, supervisor) {
     source: SOURCE,
     needsConfirmation: true,
     supervisorAutoApprove: true,
-    description: "Create or update an OpenAGI-side Project and/or Theme, or assign any coding session (Codex, Claude Code, Conductor, Antigravity, or Paseo) to an OpenAGI Project & Theme—works even without Paseo workspace labels.",
+    description: "Create or update an OpenAGI-side Project/Initiative (including pinning top initiatives like Brex, Loopit, SEO, or Videos to the top of Projects with priority, deadlineAt, goal, and auto-grouping matchers), assign any coding session to a Project & Theme, or delete a custom project.",
     parameters: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["upsert_project", "assign_thread", "delete_project"], description: "Whether to create/update a project/theme, assign a thread to a project/theme, or delete a custom project" },
-        project: { type: "string", maxLength: 80, description: "Project name (e.g. 'openAGI', 'Marketing', 'WebApp')" },
+        project: { type: "string", maxLength: 80, description: "Project or initiative name (e.g. 'Brex', 'Loopit', 'SEO', 'Videos', 'openAGI')" },
         theme: { type: "string", maxLength: 80, description: "Optional theme/subchannel inside the project (e.g. 'Mobile', 'SEO', 'CI')" },
         alias: { type: "string", maxLength: 80, description: "Optional legacy folder/repo alias to merge into this project (e.g. alias='web-client' into project='WebApp')" },
+        pinned: { type: "boolean", description: "Pin this project/initiative to the top of the Projects view" },
+        priority: { type: "string", enum: ["asap", "high", "normal", "low"], description: "Project priority/urgency (asap/high/normal/low)" },
+        deadlineAt: { type: ["string", "null"], maxLength: 64, description: "Optional ISO deadline timestamp (e.g. '2026-12-08T17:00:00Z'), or null to clear" },
+        goal: { type: ["string", "null"], maxLength: 400, description: "Optional concise finish-line goal for this project/initiative" },
+        matchers: { type: "array", maxItems: 12, items: { type: "string", maxLength: 80 }, description: "Optional case-insensitive keywords, customer names, or PR refs (e.g. ['brex', '#11004']) that automatically roll matching sessions, PRs, Active Work goals, and recurring schedules into this project" },
         threadKey: { type: "string", maxLength: KEY_MAX, description: "Required for action='assign_thread': the session key to organize" }
       },
       required: ["action"],
@@ -1188,14 +1193,41 @@ export function registerFleetTools(registry, supervisor) {
       const project = typeof args?.project === "string" ? args.project.trim().slice(0, 80) : null;
       const theme = typeof args?.theme === "string" ? args.theme.trim().slice(0, 80) : null;
       const alias = typeof args?.alias === "string" ? args.alias.trim().slice(0, 80) : null;
+      const pinned = typeof args?.pinned === "boolean" ? args.pinned : undefined;
+      const priority = typeof args?.priority === "string" ? args.priority.trim().toLowerCase() : undefined;
+      let deadlineAt = undefined;
+      if (args?.deadlineAt === null || args?.deadlineAt === "") {
+        deadlineAt = null;
+      } else if (typeof args?.deadlineAt === "string" && args.deadlineAt.trim()) {
+        const ms = Date.parse(args.deadlineAt.trim());
+        if (!Number.isFinite(ms)) throw new Error("deadlineAt must be a valid ISO timestamp.");
+        deadlineAt = new Date(ms).toISOString();
+      }
+      const goal = args?.goal === null
+        ? null
+        : (typeof args?.goal === "string" ? args.goal.trim().slice(0, 400) : undefined);
+      const matchers = Array.isArray(args?.matchers)
+        ? [...new Set(args.matchers.map((m) => String(m ?? "").trim().slice(0, 80)).filter(Boolean))].slice(0, 12)
+        : undefined;
       const threadKey = typeof args?.threadKey === "string" ? args.threadKey.trim().slice(0, KEY_MAX) : null;
       if (action === "upsert_project" && !project) throw new Error("Pass a project name.");
       if (action === "delete_project" && !project) throw new Error("Pass a project name or id to delete.");
       if (action === "assign_thread" && !threadKey) throw new Error("Pass threadKey to organize.");
-      return { action, ...(project ? { project } : {}), ...(theme ? { theme } : {}), ...(alias ? { alias } : {}), ...(threadKey ? { threadKey } : {}) };
+      return {
+        action,
+        ...(project ? { project } : {}),
+        ...(theme ? { theme } : {}),
+        ...(alias ? { alias } : {}),
+        ...(pinned !== undefined ? { pinned } : {}),
+        ...(priority ? { priority } : {}),
+        ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        ...(goal !== undefined ? { goal } : {}),
+        ...(matchers !== undefined ? { matchers } : {}),
+        ...(threadKey ? { threadKey } : {})
+      };
     },
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
-    approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.threadKey ?? null])}`,
+    approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.threadKey ?? null])}`,
     summarize: (args) => {
       if (args.action === "delete_project") return `Delete OpenAGI project "${args.project}"`;
       if (args.action === "assign_thread") {
@@ -1203,13 +1235,27 @@ export function registerFleetTools(registry, supervisor) {
         return `Assign session ${args.threadKey} to ${dest}`;
       }
       if (args.alias) return `Merge alias "${args.alias}" into OpenAGI project "${args.project}"`;
-      return `Create OpenAGI project "${args.project}"${args.theme ? ` / ${args.theme}` : ""}`;
+      const badges = [
+        args.pinned ? "pinned" : null,
+        args.priority && args.priority !== "normal" ? args.priority.toUpperCase() : null,
+        args.deadlineAt ? `due ${args.deadlineAt.slice(0, 10)}` : null
+      ].filter(Boolean).join(", ");
+      return `Save OpenAGI project "${args.project}"${args.theme ? ` / ${args.theme}` : ""}${badges ? ` (${badges})` : ""}`;
     },
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       if (args.action === "delete_project") return supervisor.deleteProject(args.project);
       if (args.action === "assign_thread") return supervisor.organizeThread(args.threadKey, { project: args.project ?? null, theme: args.theme ?? null });
-      return supervisor.upsertProject({ name: args.project, theme: args.theme ?? null, alias: args.alias ?? null });
+      return supervisor.upsertProject({
+        name: args.project,
+        theme: args.theme ?? null,
+        alias: args.alias ?? null,
+        ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
+        ...(args.priority !== undefined ? { priority: args.priority } : {}),
+        ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt } : {}),
+        ...(args.goal !== undefined ? { goal: args.goal } : {}),
+        ...(args.matchers !== undefined ? { matchers: args.matchers } : {})
+      });
     }
   });
   if (typeof supervisor.paseoSessionSettings === "function") {
