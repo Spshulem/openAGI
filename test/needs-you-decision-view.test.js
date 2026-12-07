@@ -291,3 +291,25 @@ test("review: single-digit PR numbers keep their facts", () => {
   assert.deepEqual(prs["acme/api#1"], ["CI: passed"]);
   assert.deepEqual(prs["acme/web#2"], ["CI: failed"]);
 });
+
+test("decision view extracts paired before/after screenshots into media without breaking text-only cards", () => {
+  const msg = "Visual QA captured: ![Before](https://example.com/shots/nav-before.png) and ![After](https://example.com/shots/nav-after.png) plus https://example.com/shots/extra.webp. Approve deploy?";
+  const card = buildSupervisorCard({
+    id: "fq_media", kind: "agent-ask", status: "open", threadKey: "paseo:s.media",
+    title: "Approve deploy?", options: ["Deploy & QA", "Hold deploy"], askContext: msg,
+    contextSnapshot: { agentSummary: msg, recentMessages: [{ role: "user", text: "Fix nav" }, { role: "assistant", text: msg }] }
+  }, { now: NOW });
+  assert.equal(card.decisionView.media?.length, 3);
+  assert.equal(card.decisionView.media[0].kind, "before");
+  assert.equal(card.decisionView.media[1].kind, "after");
+  assert.equal(card.decisionView.media[0].pairGroupId, "before-after-1");
+  assert.equal(card.decisionView.media[1].pairGroupId, "before-after-1");
+  assert.equal(card.decisionView.media[2].kind, "screenshot");
+  assert.equal(card.decisionView.media[2].pairGroupId, null);
+
+  const plainCard = buildSupervisorCard({
+    id: "fq_nomedia", kind: "agent-ask", status: "open", threadKey: "paseo:s.nomedia",
+    title: "Ship?", options: ["ship", "hold"], askContext: "Ship?"
+  }, { now: NOW });
+  assert.equal(plainCard.decisionView.media, undefined);
+});

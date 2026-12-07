@@ -89,6 +89,20 @@ final class DecisionViewDecodingTests: XCTestCase {
         XCTAssertFalse(view.decision.options.first?.recommended ?? true)
         XCTAssertTrue(view.recommendation.unknown)
         XCTAssertTrue(view.unknowns.isEmpty)
+        XCTAssertTrue(view.media.isEmpty)
+    }
+
+    func testDecisionViewDecodesBeforeAfterMediaGallery() throws {
+        let json = """
+        {"id":"m1","headline":"Approve UI","decisionView":{"version":1,"goal":{"title":"Nav","text":"Fix nav","unknown":false},"status":{"done":["Verified"],"blocked":[],"unverified":[],"prs":[],"unknown":false},"decision":{"question":"Ship?","options":[],"unknown":true},"recommendation":{"option":null,"label":null,"why":null,"unknown":true},"unknowns":[],"evidence":[],"media":[{"id":"media_1","kind":"before","label":"Before","url":"https://example.com/before.png","pairGroupId":"before-after-1"},{"id":"media_2","kind":"after","label":"After","url":"https://example.com/after.png","pairGroupId":"before-after-1"}]}}
+        """
+        let card = try JSONDecoder().decode(SupervisorCard.self, from: Data(json.utf8))
+        let media = try XCTUnwrap(card.decisionView?.media)
+        XCTAssertEqual(media.count, 2)
+        XCTAssertEqual(media[0].kind, "before")
+        XCTAssertEqual(media[1].kind, "after")
+        XCTAssertEqual(media[0].pairGroupId, "before-after-1")
+        XCTAssertEqual(media[1].pairGroupId, "before-after-1")
     }
 
     func testQuickRepliesDropOptionCopiesAndBypassText() {

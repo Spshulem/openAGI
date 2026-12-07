@@ -1234,6 +1234,41 @@ struct FleetDecisionView: Decodable, Equatable {
     }
   }
 
+  struct Media: Decodable, Equatable, Identifiable {
+    let id: String
+    let kind: String
+    let label: String?
+    let url: String
+    let pairGroupId: String?
+
+    enum CodingKeys: String, CodingKey { case id, kind, label, url, pairGroupId }
+    init(id: String = "", kind: String = "screenshot", label: String? = nil, url: String, pairGroupId: String? = nil) {
+      self.id = id.isEmpty ? url : id
+      self.kind = kind
+      self.label = label
+      self.url = url
+      self.pairGroupId = pairGroupId
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      guard let url = FleetDecisionView.text(c, .url) else {
+        throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "media with no url")
+      }
+      self.url = url
+      self.id = FleetDecisionView.text(c, .id) ?? url
+      self.kind = FleetDecisionView.text(c, .kind) ?? "screenshot"
+      self.label = FleetDecisionView.text(c, .label)
+      self.pairGroupId = FleetDecisionView.text(c, .pairGroupId)
+    }
+
+    var link: URL? {
+      guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+        return nil
+      }
+      return parsed
+    }
+  }
+
   var version: Int = 1
   var goal = Goal()
   var status = Status()
@@ -1241,17 +1276,19 @@ struct FleetDecisionView: Decodable, Equatable {
   var recommendation = Recommendation()
   var unknowns: [String] = []
   var evidence: [Evidence] = []
+  var media: [Media] = []
 
-  enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence }
+  enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence, media }
 
   init(goal: Goal = Goal(), status: Status = Status(), decision: Decision = Decision(),
-       recommendation: Recommendation = Recommendation(), unknowns: [String] = [], evidence: [Evidence] = []) {
+       recommendation: Recommendation = Recommendation(), unknowns: [String] = [], evidence: [Evidence] = [], media: [Media] = []) {
     self.goal = goal
     self.status = status
     self.decision = decision
     self.recommendation = recommendation
     self.unknowns = unknowns
     self.evidence = evidence
+    self.media = media
   }
 
   /// A part this build cannot read is an unknown part, never a lost card.
@@ -1264,6 +1301,7 @@ struct FleetDecisionView: Decodable, Equatable {
     recommendation = ((try? c.decodeIfPresent(Recommendation.self, forKey: .recommendation)) ?? nil) ?? Recommendation()
     unknowns = Self.strings(c, .unknowns)
     evidence = ((try? c.decodeIfPresent([Lossy<Evidence>].self, forKey: .evidence)) ?? []).compactMap(\.value)
+    media = ((try? c.decodeIfPresent([Lossy<Media>].self, forKey: .media)) ?? []).compactMap(\.value)
   }
 
   /// A trimmed, non-empty string, else nil.
