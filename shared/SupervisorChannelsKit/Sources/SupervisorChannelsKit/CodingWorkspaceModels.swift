@@ -485,6 +485,42 @@ public struct CodingApprovalsResponse: Codable, Sendable {
     public let approvals: [CodingApprovalCard]
 }
 
+public struct CodingReplyResponse: Codable, Sendable {
+    public let receipt: CodingQueueReceipt?
+    public let deduped: Bool?
+    public let status: String?
+    public let detail: String?
+
+    public init(
+        receipt: CodingQueueReceipt? = nil,
+        deduped: Bool? = nil,
+        status: String? = nil,
+        detail: String? = nil
+    ) {
+        self.receipt = receipt
+        self.deduped = deduped
+        self.status = status
+        self.detail = detail
+    }
+
+    public var statusSummary: String {
+        if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return detail
+        }
+        let raw = (receipt?.status ?? status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "sent", "delivered", "completed", "dispatched":
+            return "Delivered to coding session."
+        case "queued", "pending":
+            return "Queued for coding session."
+        case "running":
+            return "Running in coding session."
+        default:
+            return deduped == true ? "Already queued." : "Sent to coding session."
+        }
+    }
+}
+
 // MARK: - Shared Pure Projection Helpers (Mac + iOS)
 
 public enum CodingWorkspaceProjection {

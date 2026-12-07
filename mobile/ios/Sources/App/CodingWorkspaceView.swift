@@ -7,6 +7,7 @@ struct CodingChatRoute: Hashable {
 }
 
 struct CodingProjectsView: View {
+    var embedded: Bool = false
     @Environment(AppModel.self) private var model
 
     @State private var projects: [CodingProject] = []
@@ -32,7 +33,97 @@ struct CodingProjectsView: View {
     }
 
     var body: some View {
+        Group {
+            if embedded {
+                projectsListContent
+            } else {
+                projectsListContent
+                    .navigationTitle("Coding Projects")
+                    .navigationDestination(for: CodingChatRoute.self) { route in
+                        CodingChatDetailView(initialChat: route.chat, targetEventId: route.targetEventId)
+                    }
+                    .searchable(text: $searchText, prompt: "Search transcripts, PRs, projects")
+                    .onSubmit(of: .search) {
+                        Task { await runSearch() }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button("Import", systemImage: "square.and.arrow.down") {
+                                showImport = true
+                            }
+                            .accessibilityIdentifier("coding-import-button")
+                        }
+                    }
+            }
+        }
+        .refreshable {
+            await loadAll()
+        }
+        .sheet(isPresented: $showImport) {
+            NavigationStack {
+                CodingImportSheet {
+                    showImport = false
+                    Task { await loadAll() }
+                }
+            }
+        }
+        .task {
+            await loadAll()
+        }
+        .onChange(of: selectedProjectId) { _, newProjectId in
+            let targetArchived = includeArchived
+            Task {
+                await loadChatsForSelectedProject()
+                guard selectedProjectId == newProjectId && includeArchived == targetArchived else { return }
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await runSearch()
+                }
+            }
+        }
+        .onChange(of: includeArchived) { _, newIncludeArchived in
+            let targetProjectId = selectedProjectId
+            Task {
+                await loadChatsForSelectedProject()
+                guard includeArchived == newIncludeArchived && selectedProjectId == targetProjectId else { return }
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await runSearch()
+                }
+            }
+        }
+        .onChange(of: searchText) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchRequestGeneration += 1
+                searchHits = []
+            }
+        }
+    }
+
+    private var projectsListContent: some View {
         List {
+            if embedded {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Search transcripts, PRs, projects", text: $searchText)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                Task { await runSearch() }
+                            }
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Clear search")
+                        }
+                    }
+                }
+            }
+
             if let errorText {
                 Text(errorText)
                     .font(.footnote)
@@ -71,7 +162,7 @@ struct CodingProjectsView: View {
                     }
                 }
             } else {
-                Section("Projects") {
+                Section {
                     Button {
                         selectedProjectId = nil
                     } label: {
@@ -108,6 +199,19 @@ struct CodingProjectsView: View {
                             }
                         }
                     }
+                } header: {
+                    HStack {
+                        Text("Projects")
+                        Spacer()
+                        if embedded {
+                            Button("Import", systemImage: "square.and.arrow.down") {
+                                showImport = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
+                            .accessibilityIdentifier("coding-import-button")
+                        }
+                    }
                 }
 
                 Section {
@@ -126,62 +230,6 @@ struct CodingProjectsView: View {
                 } header: {
                     Text("Chats")
                 }
-            }
-        }
-        .navigationTitle("Coding Projects")
-        .navigationDestination(for: CodingChatRoute.self) { route in
-            CodingChatDetailView(initialChat: route.chat, targetEventId: route.targetEventId)
-        }
-        .searchable(text: $searchText, prompt: "Search transcripts, PRs, projects")
-        .onSubmit(of: .search) {
-            Task { await runSearch() }
-        }
-        .refreshable {
-            await loadAll()
-        }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Import", systemImage: "square.and.arrow.down") {
-                    showImport = true
-                }
-                .accessibilityIdentifier("coding-import-button")
-            }
-        }
-        .sheet(isPresented: $showImport) {
-            NavigationStack {
-                CodingImportSheet {
-                    showImport = false
-                    Task { await loadAll() }
-                }
-            }
-        }
-        .task {
-            await loadAll()
-        }
-        .onChange(of: selectedProjectId) { _, newProjectId in
-            let targetArchived = includeArchived
-            Task {
-                await loadChatsForSelectedProject()
-                guard selectedProjectId == newProjectId && includeArchived == targetArchived else { return }
-                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    await runSearch()
-                }
-            }
-        }
-        .onChange(of: includeArchived) { _, newIncludeArchived in
-            let targetProjectId = selectedProjectId
-            Task {
-                await loadChatsForSelectedProject()
-                guard includeArchived == newIncludeArchived && selectedProjectId == targetProjectId else { return }
-                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    await runSearch()
-                }
-            }
-        }
-        .onChange(of: searchText) { _, newValue in
-            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                searchRequestGeneration += 1
-                searchHits = []
             }
         }
     }
@@ -335,6 +383,10 @@ struct CodingChatDetailView: View {
     @State private var busy: Bool = false
     @State private var errorText: String? = nil
     @State private var scrollToTargetCounter: Int = 0
+    @State private var scrollToBottomCounter: Int = 0
+    @State private var replyText: String = ""
+    @State private var sendingReply: Bool = false
+    @State private var replyNote: (text: String, isError: Bool)? = nil
 
     init(initialChat: CodingChat, targetEventId: String? = nil) {
         _chat = State(initialValue: initialChat)
@@ -402,6 +454,9 @@ struct CodingChatDetailView: View {
                         )
                         .id(ev.eventId)
                     }
+                    Color.clear
+                        .frame(height: 1)
+                        .id("coding-chat-bottom")
                 }
                 .padding()
             }
@@ -410,6 +465,16 @@ struct CodingChatDetailView: View {
                     withAnimation {
                         proxy.scrollTo(targetEventId, anchor: .center)
                     }
+                }
+            }
+            .onChange(of: scrollToBottomCounter) { _, _ in
+                withAnimation {
+                    proxy.scrollTo("coding-chat-bottom", anchor: .bottom)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if chat.executionState.canAcceptDirectReply {
+                    codingReplyBar
                 }
             }
         }
@@ -467,6 +532,66 @@ struct CodingChatDetailView: View {
             chat = try await model.client.codingVerifyResumable(chatId: chat.chatId)
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+
+    private var codingReplyBar: some View {
+        let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
+            if let replyNote {
+                Text(replyNote.text)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(replyNote.isError ? Theme.alert : Theme.muted)
+            }
+            Label("To \(chat.title)", systemImage: "arrow.turn.down.right")
+                .font(Theme.Typography.caption.weight(.semibold))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .accessibilityIdentifier("coding-chat-reply-recipient")
+            HStack(alignment: .bottom, spacing: 6) {
+                TextField("Reply to \(chat.title)…", text: $replyText, axis: .vertical)
+                    .lineLimit(1...4)
+                    .disabled(sendingReply)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
+                    .accessibilityLabel("Reply to coding chat")
+                Button {
+                    Task { await sendCodingReply(trimmed) }
+                } label: {
+                    Image(systemName: sendingReply ? "hourglass" : "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(trimmed.isEmpty || sendingReply ? Theme.muted : Theme.live)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
+                }
+                .disabled(trimmed.isEmpty || sendingReply)
+                .accessibilityLabel("Send to coding chat")
+                .accessibilityIdentifier("coding-chat-send-reply")
+            }
+        }
+        .padding(.horizontal, Theme.gutter)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+    }
+
+    private func sendCodingReply(_ trimmed: String) async {
+        guard !trimmed.isEmpty, !sendingReply else { return }
+        sendingReply = true
+        replyNote = nil
+        defer { sendingReply = false }
+        do {
+            let res = try await model.client.codingReply(chatId: chat.chatId, text: trimmed)
+            replyText = ""
+            replyNote = (res.statusSummary, false)
+            await loadEvents(beforeSeq: nil)
+            scrollToBottomCounter += 1
+        } catch let err as DaemonError {
+            replyNote = (SupervisorFormat.failureNote(err).text, true)
+        } catch {
+            replyNote = (error.localizedDescription, true)
         }
     }
 }

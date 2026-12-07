@@ -1,5 +1,6 @@
 import XCTest
 import SupervisorChannelsKit
+@testable import OpenAGI
 
 final class FleetChannelGroupingTests: XCTestCase {
   func testNormalizeProjectPrefersExplicitThenRepoThenFolder() {
@@ -60,5 +61,20 @@ final class FleetChannelGroupingTests: XCTestCase {
     XCTAssertFalse(SupervisorChannelGrouping.shouldShowInOverlay(mode: "queue", raisedAtISO: nil, createdAtISO: zombieQueue, now: now))
     XCTAssertFalse(SupervisorChannelGrouping.shouldShowInOverlay(mode: nil, raisedAtISO: nil, createdAtISO: zombieQueue, now: now))
     XCTAssertTrue(SupervisorChannelGrouping.shouldShowInOverlay(mode: "queue", raisedAtISO: nil, createdAtISO: nil, now: now))
+  }
+
+  func testWorkspaceChannelHidesSupervisorBottomDockOnNonSupervisorStages() {
+    XCTAssertTrue(WorkspaceChannel.general.showsSupervisorBottomDock)
+    XCTAssertTrue(WorkspaceChannel.project("openAGI").showsSupervisorBottomDock)
+    XCTAssertTrue(WorkspaceChannel.subchannel(project: "openAGI", subchannel: "openAGI/Mobile").showsSupervisorBottomDock)
+
+    XCTAssertFalse(WorkspaceChannel.needsYou.showsSupervisorBottomDock)
+    XCTAssertFalse(WorkspaceChannel.tasks.showsSupervisorBottomDock)
+    XCTAssertFalse(WorkspaceChannel.sessions.showsSupervisorBottomDock)
+    XCTAssertFalse(WorkspaceChannel.codingWorkspace.showsSupervisorBottomDock)
+    XCTAssertFalse(WorkspaceChannel.activity.showsSupervisorBottomDock)
+    XCTAssertFalse(WorkspaceChannel.agentChat("paseo:host.agent-1").showsSupervisorBottomDock)
+    XCTAssertEqual(WorkspaceChannel.agentChat("paseo:a"), WorkspaceChannel.agentChat("paseo:a"))
+    XCTAssertNotEqual(WorkspaceChannel.agentChat("paseo:a"), WorkspaceChannel.agentChat("paseo:b"))
   }
 }

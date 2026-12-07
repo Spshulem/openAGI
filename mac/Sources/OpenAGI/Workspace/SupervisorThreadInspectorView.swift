@@ -175,6 +175,7 @@ struct SupervisorThreadInspectorView: View {
   let onOpenQuestionInChat: (FleetQuestion) -> Void
   let onClaimTask: (MacTaskItem) -> Void
   let onPromoteSessionToTask: (FleetThread) -> Void
+  var onOpenFullChat: ((String) -> Void)? = nil
 
   @State private var draftText = ""
   @State private var attachedImages: [WorkspaceImageAttachment] = []
@@ -559,6 +560,15 @@ struct SupervisorThreadInspectorView: View {
         .help("Next item")
       }
 
+      if let key = directThreadKey, let onOpenFullChat {
+        WorkspaceActionButton(small: true) {
+          onOpenFullChat(key)
+        } label: {
+          Label("Full Chat", systemImage: "arrow.up.left.and.arrow.down.right")
+        }
+        .help("Open full-width live agent chat")
+      }
+
       if let chat = openChat, let btnTitle = FleetChatOpener.buttonTitle(chat) {
         WorkspaceActionButton(small: true) {
           fleet.openChat(chat)
@@ -823,7 +833,7 @@ struct SupervisorThreadInspectorView: View {
     return nil
   }
 
-  private static func sanitizeTranscriptText(_ raw: String) -> String {
+  static func sanitizeTranscriptText(_ raw: String) -> String {
     raw
       .replacingOccurrences(
         of: #"<oai-mem-citation\b[\s\S]*?(?:</oai-mem-citation>|$)"#,
@@ -838,7 +848,7 @@ struct SupervisorThreadInspectorView: View {
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private static func dedupedMessages(_ list: [FleetConversationMessage]) -> [FleetConversationMessage] {
+  static func dedupedMessages(_ list: [FleetConversationMessage]) -> [FleetConversationMessage] {
     var out: [FleetConversationMessage] = []
     var prevNorm: String? = nil
     var prevOwner: Bool? = nil

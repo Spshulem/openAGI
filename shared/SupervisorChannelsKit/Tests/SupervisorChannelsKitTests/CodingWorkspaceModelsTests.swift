@@ -143,5 +143,56 @@ final class CodingWorkspaceModelsTests: XCTestCase {
         XCTAssertTrue(diff.ok)
         XCTAssertEqual(diff.fileCount, 1)
         XCTAssertEqual(diff.files.first?.path, "src/app.js")
+
+        let replyJSON = """
+        {
+          "receipt": {
+            "requestId": "req_2",
+            "chatId": "chat_019ad500-1111-7000-8000-000000000001",
+            "text": "Ship it",
+            "senderDevice": "iphone",
+            "status": "queued",
+            "revision": 1,
+            "queuePosition": 1,
+            "heldBy": null,
+            "error": null
+          },
+          "deduped": false
+        }
+        """
+        let reply = try JSONDecoder().decode(CodingReplyResponse.self, from: Data(replyJSON.utf8))
+        XCTAssertEqual(reply.receipt?.requestId, "req_2")
+        XCTAssertEqual(reply.deduped, false)
+        XCTAssertEqual(reply.statusSummary, "Queued for coding session.")
+    }
+
+    func testPaseoSidebarProjectionOrdersPinnedRunningAndWaitingSessions() {
+        let sessions = [
+            SupervisorSessionBrief(id: "idle-old", project: "openAGI", title: "Old idle", state: "idle", lastActivityISO: "2026-12-06T01:00:00Z"),
+            SupervisorSessionBrief(id: "idle-pinned", project: "openAGI", title: "Pinned thread", state: "idle", lastActivityISO: "2026-12-06T02:00:00Z"),
+            SupervisorSessionBrief(id: "running-a", project: "openAGI", title: "Active build", state: "running", lastActivityISO: "2026-12-07T08:00:00Z"),
+            SupervisorSessionBrief(id: "waiting-b", project: "buildbetter", title: "Needs decision", state: "idle", lastActivityISO: "2026-12-07T09:00:00Z"),
+            SupervisorSessionBrief(id: "idle-recent", project: "openAGI", title: "Recent idle", state: "idle", lastActivityISO: "2026-12-07T07:00:00Z")
+        ]
+        let serialized = SupervisorChannelGrouping.serializePinnedKeys(["idle-pinned", "  ", "idle-pinned"])
+        let pinned = SupervisorChannelGrouping.parsePinnedKeys(serialized)
+        XCTAssertEqual(pinned, ["idle-pinned"])
+
+        let active = SupervisorChannelGrouping.pinnedAndActiveSessions(
+            from: sessions,
+            pinnedKeys: pinned,
+            openQuestionThreadKeys: ["waiting-b"],
+            limit: 8
+        )
+        XCTAssertEqual(active.map(\.id), ["idle-pinned", "running-a", "waiting-b"])
+
+        let openAGIChats = SupervisorChannelGrouping.projectAgentSessions(
+            forProject: "openAGI",
+            from: sessions,
+            pinnedKeys: pinned,
+            openQuestionThreadKeys: ["waiting-b"],
+            limit: 3
+        )
+        XCTAssertEqual(openAGIChats.map(\.id), ["idle-pinned", "running-a", "idle-recent"])
     }
 }

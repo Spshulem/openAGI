@@ -28,4 +28,26 @@ final class CodingWorkspaceDecodingTests: XCTestCase {
         XCTAssertEqual(decoded.events.count, 1)
         XCTAssertEqual(decoded.events[0].executedBy, "linked:paseo:claude")
     }
+
+    func testDecodesCodingReplyResponseAndProjectsChannelTitle() throws {
+        let replyJSON = """
+        {
+          "receipt": {
+            "requestId": "req_42",
+            "chatId": "chat_019ad500-1111-7000-8000-000000000001",
+            "text": "Run the test suite",
+            "senderDevice": "iphone",
+            "status": "queued",
+            "revision": 2,
+            "queuePosition": 1
+          },
+          "deduped": false
+        }
+        """
+        let decoded = try JSONDecoder().decode(CodingReplyResponse.self, from: Data(replyJSON.utf8))
+        XCTAssertEqual(decoded.receipt?.requestId, "req_42")
+        XCTAssertEqual(decoded.receipt?.senderDevice, "iphone")
+        XCTAssertEqual(decoded.statusSummary, "Queued for coding session.")
+        XCTAssertEqual(iOSWorkspaceChannel.projects.title, "Projects")
+    }
 }

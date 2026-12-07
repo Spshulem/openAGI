@@ -108,12 +108,25 @@ struct SupervisorView: View {
         }
     }
 
+    private struct DirectThreadRoute: Identifiable, Hashable {
+        let thread: FleetThread
+        var id: String { thread.key }
+        static func == (lhs: DirectThreadRoute, rhs: DirectThreadRoute) -> Bool {
+            lhs.thread.key == rhs.thread.key
+        }
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(thread.key)
+        }
+    }
+
     private enum SupervisorSheet: String, Identifiable {
         case board, sessions, preferences, budget, conversations, codingWorkspace
         var id: String { rawValue }
     }
 
     @State private var openThread: ThreadPresentation?
+    @State private var directConversationRoute: DirectThreadRoute?
+    @State private var projectsSegment: Int = 0
     /// "Review N questions" reached the shared action path: the walkthrough
     /// opens here instead of the action being sent.
     @State private var reviewItemsStart: QuestionWalkthroughStart?
@@ -369,6 +382,17 @@ struct SupervisorView: View {
             }
             .animation(.spring(duration: 0.25), value: toastBanner?.id)
             .toolbar {
+                if !isUITesting {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
+                        } label: {
+                            Label("Projects", systemImage: model.workspaceChannel == .projects ? "folder.fill" : "folder")
+                        }
+                        .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
+                        .accessibilityIdentifier("supervisor-projects-toolbar-button")
+                    }
+                }
                 // One home per destination: Conversations and Sessions here;
                 // Board, Model and Settings in More; channels in the chips;
                 // tasks in the Tasks tab.
@@ -385,6 +409,20 @@ struct SupervisorView: View {
                     .accessibilityIdentifier("chat-conversations")
                     overflowMenu
                 }
+            }
+            .navigationDestination(item: $directConversationRoute) { route in
+                let liveThread = state?.snapshot?.threads.first(where: { $0.key == route.thread.key }) ?? route.thread
+                FleetConversationView(
+                    thread: liveThread,
+                    fallbackSummary: liveThread.lastAgentText,
+                    onShowDetails: {
+                        openThread = ThreadPresentation(thread: liveThread)
+                        actionNote = nil
+                    }
+                )
+            }
+            .navigationDestination(for: CodingChatRoute.self) { route in
+                CodingChatDetailView(initialChat: route.chat, targetEventId: route.targetEventId)
             }
         }
         .task(id: model.fleetGeneration) { await refresh() }
@@ -408,6 +446,18 @@ struct SupervisorView: View {
         }
         .onChange(of: model.workspaceChannel, initial: true) { _, channel in
             applyWorkspaceChannelSelection(channel)
+        }
+        .onChange(of: model.requestedDirectConversationThreadKey, initial: true) { _, threadKey in
+            guard let threadKey, !threadKey.isEmpty else { return }
+            model.requestedDirectConversationThreadKey = nil
+            let resolved = resolveDirectThread(forKey: threadKey)
+            if activeSheet != nil {
+                activeSheet = nil
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(220))
+                openDirectConversation(resolved)
+            }
         }
         .task {
             while !Task.isCancelled {
@@ -506,6 +556,13 @@ struct SupervisorView: View {
                             try? await Task.sleep(for: .milliseconds(200))
                             openThread = ThreadPresentation(thread: thread)
                             actionNote = nil
+                        }
+                    },
+                    onOpenConversation: { thread in
+                        activeSheet = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
+                            openDirectConversation(thread)
                         }
                     }
                 )
@@ -708,11 +765,48 @@ struct SupervisorView: View {
                     onSelectThread: { thread in
                         openThread = ThreadPresentation(thread: thread)
                         actionNote = nil
+                    },
+                    onOpenConversation: { thread in
+                        openDirectConversation(thread)
                     }
                 )
             }
             .background(Theme.canvas)
             .navigationTitle(workspaceNavigationTitle)
+            .navigationBarTitleDisplayMode(.inline)
+        case .projects:
+            VStack(spacing: 0) {
+                Picker("Projects view", selection: $projectsSegment) {
+                    Text("Live Projects").tag(0)
+                    Text("Coding Archive").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Theme.surface)
+                Divider()
+                if projectsSegment == 0 {
+                    ActiveSessionsSheet(
+                        state: state,
+                        initialMode: .themes,
+                        embeddedInWorkspace: true,
+                        scanning: scanning || state?.running == true,
+                        onScan: { Task { await scan() } },
+                        onAcceptState: { fresh in accept(nextSequence(), fresh) },
+                        onSelectThread: { thread in
+                            openThread = ThreadPresentation(thread: thread)
+                            actionNote = nil
+                        },
+                        onOpenConversation: { thread in
+                            openDirectConversation(thread)
+                        }
+                    )
+                } else {
+                    CodingProjectsView(embedded: true)
+                }
+            }
+            .background(Theme.canvas)
+            .navigationTitle("Projects")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
@@ -826,6 +920,7 @@ struct SupervisorView: View {
     }
 
     private func applyWorkspaceChannelSelection(_ channel: iOSWorkspaceChannel) {
+        directConversationRoute = nil
         switch channel {
         case .general:
             selectedProjectChannel = nil
@@ -836,9 +931,38 @@ struct SupervisorView: View {
         case .subchannel(let project, let sub):
             selectedProjectChannel = project
             selectedSubchannel = sub
-        case .needsYou, .tasks, .sessions, .activity:
+        case .needsYou, .projects, .tasks, .sessions, .activity:
             break
         }
+    }
+
+    private func openDirectConversation(_ thread: FleetThread) {
+        directConversationRoute = DirectThreadRoute(thread: thread)
+        actionNote = nil
+    }
+
+    private func resolveDirectThread(forKey key: String) -> FleetThread {
+        if let existing = state?.snapshot?.threads.first(where: { $0.key == key }) {
+            return existing
+        }
+        if let hierarchy = model.latestFleetHierarchy {
+            for proj in hierarchy.projects {
+                for th in proj.themes {
+                    if let item = th.sessions.first(where: { $0.key == key }) {
+                        return FleetThread(
+                            key: item.key,
+                            title: item.title,
+                            workspace: proj.name,
+                            repo: proj.repo,
+                            state: item.state,
+                            pr: item.prRefs.first.map { FleetPR(ref: $0) },
+                            live: item.state == "running"
+                        )
+                    }
+                }
+            }
+        }
+        return FleetThread(key: key)
     }
 
     private var focusedPlaceholder: String {
@@ -901,6 +1025,7 @@ struct SupervisorView: View {
     }
 
     private func focusCard(_ id: String) {
+        directConversationRoute = nil
         model.workspaceChannel = .general
         selectedProjectChannel = nil
         selectedSubchannel = nil
@@ -914,6 +1039,7 @@ struct SupervisorView: View {
     private func askSupervisor(about thread: FleetThread, card: SupervisorCard?) {
         openThread = nil
         activeSheet = nil
+        directConversationRoute = nil
         if let card, activeCards.contains(where: { $0.id == card.id }) {
             focusCard(card.id)
         } else {
@@ -3318,6 +3444,7 @@ private struct ActiveSessionsSheet: View {
     let onScan: () -> Void
     var onAcceptState: ((FleetState) -> Void)? = nil
     let onSelectThread: (FleetThread) -> Void
+    var onOpenConversation: ((FleetThread) -> Void)? = nil
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -3348,7 +3475,8 @@ private struct ActiveSessionsSheet: View {
         scanning: Bool,
         onScan: @escaping () -> Void,
         onAcceptState: ((FleetState) -> Void)? = nil,
-        onSelectThread: @escaping (FleetThread) -> Void
+        onSelectThread: @escaping (FleetThread) -> Void,
+        onOpenConversation: ((FleetThread) -> Void)? = nil
     ) {
         self.state = state
         self.initialMode = initialMode
@@ -3357,6 +3485,7 @@ private struct ActiveSessionsSheet: View {
         self.onScan = onScan
         self.onAcceptState = onAcceptState
         self.onSelectThread = onSelectThread
+        self.onOpenConversation = onOpenConversation
         _browseMode = State(initialValue: initialMode)
     }
 
@@ -3521,6 +3650,8 @@ private struct ActiveSessionsSheet: View {
     private func selectThread(_ thread: FleetThread, isWide: Bool) {
         if isWide {
             inspectedThread = thread
+        } else if let onOpenConversation {
+            onOpenConversation(thread)
         } else {
             onSelectThread(thread)
         }
@@ -3557,40 +3688,57 @@ private struct ActiveSessionsSheet: View {
                         Text("No matching sessions found.").font(.footnote).foregroundStyle(Theme.muted)
                     } else {
                         ForEach(searchHits) { hit in
-                            Button {
-                                let thread = resolveThread(
-                                    key: hit.key,
-                                    title: hit.title,
-                                    workspace: hit.workspace,
-                                    repo: hit.repo,
-                                    branch: hit.branch,
-                                    state: hit.state,
-                                    health: hit.health,
-                                    prRef: hit.prRef,
-                                    live: hit.live
-                                )
-                                selectThread(thread, isWide: isWide)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    let hitTitle = SupervisorFormat.cleanWorkspace(hit.workspace)
-                                        ?? hit.title.flatMap({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 })
-                                        ?? SupervisorFormat.formatOpaqueKey(hit.key)
-                                    Text(hitTitle)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Theme.ink)
-                                    if let meta = [hit.repo, hit.branch, SupervisorFormat.prNumber(hit.prRef)].compactMap({ $0 }).joined(separator: " · ") as String?, !meta.isEmpty {
-                                        Text(meta).font(.caption).foregroundStyle(Theme.muted)
+                            let resolvedHit = resolveThread(
+                                key: hit.key,
+                                title: hit.title,
+                                workspace: hit.workspace,
+                                repo: hit.repo,
+                                branch: hit.branch,
+                                state: hit.state,
+                                health: hit.health,
+                                prRef: hit.prRef,
+                                live: hit.live
+                            )
+                            HStack(spacing: 8) {
+                                Button {
+                                    selectThread(resolvedHit, isWide: isWide)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        let hitTitle = SupervisorFormat.cleanWorkspace(hit.workspace)
+                                            ?? hit.title.flatMap({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 })
+                                            ?? SupervisorFormat.formatOpaqueKey(hit.key)
+                                        Text(hitTitle)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Theme.ink)
+                                        if let meta = [hit.repo, hit.branch, SupervisorFormat.prNumber(hit.prRef)].compactMap({ $0 }).joined(separator: " · ") as String?, !meta.isEmpty {
+                                            Text(meta).font(.caption).foregroundStyle(Theme.muted)
+                                        }
+                                        if let snippet = hit.snippet, !snippet.isEmpty {
+                                            Text(snippet)
+                                                .font(.caption)
+                                                .foregroundStyle(Theme.muted)
+                                                .lineLimit(2)
+                                        }
                                     }
-                                    if let snippet = hit.snippet, !snippet.isEmpty {
-                                        Text(snippet)
-                                            .font(.caption)
-                                            .foregroundStyle(Theme.muted)
-                                            .lineLimit(2)
-                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 2)
+                                    .contentShape(.rect)
                                 }
-                                .padding(.vertical, 2)
+                                .buttonStyle(.borderless)
+
+                                if !isWide && onOpenConversation != nil {
+                                    Button {
+                                        onSelectThread(resolvedHit)
+                                    } label: {
+                                        Image(systemName: "info.circle")
+                                            .foregroundStyle(Theme.muted)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(.rect)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("Session details")
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -3611,15 +3759,32 @@ private struct ActiveSessionsSheet: View {
                         } else {
                             let proposing = state?.mode == FleetMode.propose.rawValue
                             ForEach(threads) { thread in
-                                Button {
-                                    selectThread(thread, isWide: isWide)
-                                } label: {
-                                    ThreadRow(
-                                        thread: thread,
-                                        hasProposal: proposing && !SupervisorFormat.proposed(for: thread, in: state?.actions ?? []).isEmpty
-                                    )
+                                HStack(spacing: 8) {
+                                    Button {
+                                        selectThread(thread, isWide: isWide)
+                                    } label: {
+                                        ThreadRow(
+                                            thread: thread,
+                                            hasProposal: proposing && !SupervisorFormat.proposed(for: thread, in: state?.actions ?? []).isEmpty
+                                        )
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(.rect)
+                                    }
+                                    .buttonStyle(.borderless)
+
+                                    if !isWide && onOpenConversation != nil {
+                                        Button {
+                                            onSelectThread(thread)
+                                        } label: {
+                                            Image(systemName: "info.circle")
+                                                .foregroundStyle(Theme.muted)
+                                                .frame(width: 44, height: 44)
+                                                .contentShape(.rect)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel("Session details")
+                                    }
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -3640,6 +3805,19 @@ private struct ActiveSessionsSheet: View {
                 ProgressView("Loading projects & themes…")
             }
         } else if let project = activeProject {
+            if embeddedInWorkspace {
+                Section {
+                    Button {
+                        selectedProjectId = nil
+                        dispatchOutcomeNote = nil
+                    } label: {
+                        Label("All Projects", systemImage: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                    }
+                    .accessibilityIdentifier("projects-back-all-projects")
+                }
+            }
             Section("Direct \(project.supervisorTitle)") {
                 TextField("e.g. Go work on the citation pipeline…", text: $goalDraft, axis: .vertical)
                     .lineLimit(2...4)
@@ -3726,40 +3904,57 @@ private struct ActiveSessionsSheet: View {
             ForEach(project.themes) { theme in
                 Section("\(theme.name) (\(theme.counts.total))") {
                     ForEach(theme.sessions) { item in
-                        Button {
-                            let mapped = resolveThread(
-                                key: item.key,
-                                title: item.title,
-                                workspace: project.name,
-                                repo: project.repo,
-                                state: item.state,
-                                prRef: item.prRefs.first,
-                                live: item.state == "running"
-                            )
-                            selectThread(mapped, isWide: isWide)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                let nonEmptyTitle = item.title.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-                                HStack {
-                                    Text(nonEmptyTitle ?? SupervisorFormat.formatOpaqueKey(item.key))
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Theme.ink)
-                                    Spacer()
-                                    Text((item.state ?? "idle").capitalized)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(item.state == "running" ? Theme.live : Theme.muted)
+                        let mapped = resolveThread(
+                            key: item.key,
+                            title: item.title,
+                            workspace: project.name,
+                            repo: project.repo,
+                            state: item.state,
+                            prRef: item.prRefs.first,
+                            live: item.state == "running"
+                        )
+                        HStack(spacing: 8) {
+                            Button {
+                                selectThread(mapped, isWide: isWide)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    let nonEmptyTitle = item.title.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+                                    HStack {
+                                        Text(nonEmptyTitle ?? SupervisorFormat.formatOpaqueKey(item.key))
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Theme.ink)
+                                        Spacer()
+                                        Text((item.state ?? "idle").capitalized)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(item.state == "running" ? Theme.live : Theme.muted)
+                                    }
+                                    let sub = [item.host, item.prRefs.first.flatMap(SupervisorFormat.prNumber)].compactMap { $0 }.joined(separator: " · ")
+                                    if !sub.isEmpty {
+                                        Text(sub).font(.caption).foregroundStyle(Theme.muted)
+                                    }
+                                    if let snippet = item.snippet, !snippet.isEmpty {
+                                        Text(snippet).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+                                    }
                                 }
-                                let sub = [item.host, item.prRefs.first.flatMap(SupervisorFormat.prNumber)].compactMap { $0 }.joined(separator: " · ")
-                                if !sub.isEmpty {
-                                    Text(sub).font(.caption).foregroundStyle(Theme.muted)
-                                }
-                                if let snippet = item.snippet, !snippet.isEmpty {
-                                    Text(snippet).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
-                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 2)
+                                .contentShape(.rect)
                             }
-                            .padding(.vertical, 2)
+                            .buttonStyle(.borderless)
+
+                            if !isWide && onOpenConversation != nil {
+                                Button {
+                                    onSelectThread(mapped)
+                                } label: {
+                                    Image(systemName: "info.circle")
+                                        .foregroundStyle(Theme.muted)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(.rect)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Session details")
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -4224,7 +4419,7 @@ private struct BoardThreadInspectorPane: View {
 
                 Divider()
 
-                FleetConversationView(thread: thread, fallbackSummary: thread.lastAgentText)
+                FleetConversationView(thread: thread, fallbackSummary: thread.lastAgentText, showsReplyBar: false)
                     .padding(.horizontal, 16)
                     .id(thread.key)
 
