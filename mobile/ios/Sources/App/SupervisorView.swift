@@ -646,6 +646,7 @@ struct SupervisorView: View {
                 placeholder: focusedPlaceholder,
                 emptyDetail: "One OpenAGI supervisor across your coding agents. Review decisions, route a bug, or ask about any repo.",
                 topAccessory: AnyView(topBannerStack),
+                hostShowsUnreachable: activeBanners.contains(.unreachable),
                 composerAccessory: { focused in AnyView(deckAccessory(composerFocused: focused)) },
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
@@ -1232,13 +1233,20 @@ struct SupervisorView: View {
                         Text(copy.detail).font(.caption).foregroundStyle(Theme.muted)
                     }
                     Spacer(minLength: 4)
-                    Button("Retry") { Task { await refresh() } }
+                    Button("Retry", systemImage: "arrow.clockwise") { Task { await refresh() } }
                         .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.live)
                         .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
                 }
-                .padding(.horizontal, Theme.gutter)
-                .padding(.vertical, 8)
-                .background(Theme.surface)
+                // A card inside the content margins, never a full-width band:
+                // on the Duo cover a band ran under the system status column,
+                // which covered its end ("cut in half").
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, Theme.gutter - 4)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("supervisor-unreachable-banner")
             } else if let state {
                 if showsBanner(.warning), let warning = SupervisorFormat.warning(state) {
                     Text(warning)
@@ -5470,7 +5478,7 @@ private struct SafeAreaChipRow<Content: View>: View {
                 LinearGradient(colors: [.black, .black.opacity(0)],
                                startPoint: layoutDirection == .rightToLeft ? .trailing : .leading,
                                endPoint: layoutDirection == .rightToLeft ? .leading : .trailing)
-                    .frame(width: 20)
+                    .frame(width: 36)
             }
         }
     }

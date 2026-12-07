@@ -175,6 +175,9 @@ struct ChatConversationView: View {
     var placeholder = "Message OpenAGI"
     var emptyDetail = "OpenAGI reads this the same way it reads everything else you tell it."
     var topAccessory: AnyView? = nil
+    // The host (the Supervisor) already says OpenAGI can't be reached in its
+    // own banner: the chat doesn't say it a second time.
+    var hostShowsUnreachable = false
     var composerAccessory: ((Bool) -> AnyView)? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
@@ -324,7 +327,8 @@ struct ChatConversationView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding()
-        } else if conversation.historyStatus == .offline || conversation.historyStatus == .needsPairing {
+        } else if conversation.historyStatus == .needsPairing
+                    || (conversation.historyStatus == .offline && !hostShowsUnreachable) {
             VStack(alignment: .leading, spacing: 8) {
                 Label(conversation.historyStatus == .needsPairing
                       ? "Connect to your main again in Settings to load chat history."
@@ -709,7 +713,11 @@ struct ChatConversationView: View {
             // dropped stream, main out of reach). Same model as the Mac.
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let status = conversation.turnStatus(now: context.date)
-                if status.isActive && !conversation.isStreamingHere {
+                // Out of reach with no turn involved is the host's banner to
+                // say, when it has one; a reply that may still be running
+                // keeps its line.
+                let saidByHost = hostShowsUnreachable && (status.kind == .offline || status.kind == .reconnecting) && status.requestId == nil
+                if status.isActive && !conversation.isStreamingHere && !saidByHost {
                     // Left-aligned with the conversation, not centered.
                     ChatTurnStatusLine(status: status)
                         .padding(.horizontal, 14)

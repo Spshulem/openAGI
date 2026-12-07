@@ -301,6 +301,29 @@ struct NeedsYouDetailView: View {
         .listStyle(.insetGrouped)
     }
 
+    /// Later and Dismiss in one quiet "More" row, so they don't compete with
+    /// the decision's own options for attention.
+    private func moreActions(_ card: SupervisorCard, _ actions: NeedsYouActions) -> some View {
+        Menu {
+            if let later = actions.later {
+                Button(later.label, systemImage: "clock") { onAct(card, later) }
+                    .accessibilityIdentifier("needs-you-later")
+            }
+            Button(actions.dismiss.label, systemImage: "xmark.circle", role: actions.dismiss.destructive ? .destructive : nil) {
+                onAct(card, actions.dismiss)
+            }
+            .accessibilityIdentifier("needs-you-dismiss")
+        } label: {
+            Label("More", systemImage: "ellipsis.circle")
+                .foregroundStyle(Theme.muted)
+                .frame(minHeight: 44)
+        }
+        .disabled(isBusy)
+        .accessibilityLabel("More actions")
+        .accessibilityHint(actions.later.map { "\($0.label) or \(actions.dismiss.label)" } ?? actions.dismiss.label)
+        .accessibilityIdentifier("needs-you-more")
+    }
+
     /// The decision contract: Goal, Status, Decision and Recommendation,
     /// then the options (each once, the recommended one filled and tagged),
     /// Reply and Dismiss, then evidence links on their own.
@@ -311,7 +334,7 @@ struct NeedsYouDetailView: View {
         // while "Answer question" and "Review plan" stay local below.
         let choices = DecisionContract.ownsActions(card)
             ? DecisionContract.choices(for: card)
-            : DecisionContract.passthrough(actions.decisions)
+            : DecisionContract.passthrough(actions.decisions, recommendation: decisionView.recommendation)
         DecisionContractSections(view: decisionView, choices: choices)
 
         Section {
@@ -339,22 +362,7 @@ struct NeedsYouDetailView: View {
                 }
                 .accessibilityIdentifier("needs-you-review-plan")
             }
-            if let later = actions.later {
-                Button {
-                    onAct(card, later)
-                } label: {
-                    Text(later.label)
-                }
-                .disabled(isBusy)
-                .accessibilityIdentifier("needs-you-later")
-            }
-            Button(role: actions.dismiss.destructive ? .destructive : nil) {
-                onAct(card, actions.dismiss)
-            } label: {
-                Text(actions.dismiss.label)
-            }
-            .disabled(isBusy)
-            .accessibilityIdentifier("needs-you-dismiss")
+            moreActions(card, actions)
         } header: {
             Text(choices.isEmpty ? "Actions" : "Decide")
         } footer: {
@@ -395,22 +403,7 @@ struct NeedsYouDetailView: View {
                 }
                 .accessibilityIdentifier("needs-you-reply")
             }
-            if let later = actions.later {
-                Button {
-                    onAct(card, later)
-                } label: {
-                    Text(later.label)
-                }
-                .disabled(isBusy)
-                .accessibilityIdentifier("needs-you-later")
-            }
-            Button(role: actions.dismiss.destructive ? .destructive : nil) {
-                onAct(card, actions.dismiss)
-            } label: {
-                Text(actions.dismiss.label)
-            }
-            .disabled(isBusy)
-            .accessibilityIdentifier("needs-you-dismiss")
+            moreActions(card, actions)
         } header: {
             Text("Actions")
         }
@@ -425,7 +418,10 @@ struct NeedsYouDetailView: View {
     /// Cards from hubs without the decision contract, unchanged.
     @ViewBuilder
     private func legacy(_ card: SupervisorCard, digest: SupervisorNeedsYouDigest, actions: NeedsYouActions) -> some View {
-        ForEach(digest.sections.filter { $0.kind != .evidence }) { section in
+        // Each thing said once: a section that repeats the headline or an
+        // earlier section word for word is left out.
+        ForEach(SupervisorNeedsYouDigest.distinct(digest.sections.filter { $0.kind != .evidence },
+                                                headline: card.decisionHeadline ?? card.headline)) { section in
             Section(section.title) {
                 MarkdownContent(blocks: MarkdownParser.parse(section.text))
                     .font(.subheadline)
@@ -462,22 +458,7 @@ struct NeedsYouDetailView: View {
                 }
                 .accessibilityIdentifier("needs-you-review-plan")
             }
-            if let later = actions.later {
-                Button {
-                    onAct(card, later)
-                } label: {
-                    Text(later.label)
-                }
-                .disabled(isBusy)
-                .accessibilityIdentifier("needs-you-later")
-            }
-            Button(role: actions.dismiss.destructive ? .destructive : nil) {
-                onAct(card, actions.dismiss)
-            } label: {
-                Text(actions.dismiss.label)
-            }
-            .disabled(isBusy)
-            .accessibilityIdentifier("needs-you-dismiss")
+            moreActions(card, actions)
         } header: {
             Text(actions.decisions.isEmpty ? "Actions" : "Decide")
         } footer: {

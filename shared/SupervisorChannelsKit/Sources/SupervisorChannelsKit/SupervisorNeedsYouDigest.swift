@@ -222,3 +222,22 @@ public struct SupervisorNeedsYouDigest: Equatable, Sendable {
         return String(cut) + "…"
     }
 }
+
+extension SupervisorNeedsYouDigest {
+    /// The sections that say something new: one that repeats the headline or
+    /// an earlier section (ignoring case, spacing and closing punctuation) is
+    /// left out, so a decision reads each thing once.
+    public static func distinct(_ sections: [Section], headline: String?) -> [Section] {
+        func key(_ text: String) -> String {
+            text.lowercased()
+                .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".!?…:;, "))
+        }
+        var seen = Set<String>()
+        if let headline { seen.insert(key(headline)) }
+        return sections.filter { section in
+            let k = key(section.text)
+            return !k.isEmpty && seen.insert(k).inserted
+        }
+    }
+}

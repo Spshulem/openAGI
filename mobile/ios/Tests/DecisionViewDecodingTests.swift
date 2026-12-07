@@ -134,6 +134,22 @@ final class DecisionViewDecodingTests: XCTestCase {
         XCTAssertEqual(passed.map(\.action.op), ["merge", "merge_and_deploy"], "Merge & Deploy is not deduplicated away by sharing a PR")
     }
 
+    /// A specialized card's actions carry the decision's recommendation,
+    /// matched exactly (never by similar wording), and it leads.
+    func testPassthroughMarksOnlyTheExactlyNamedRecommendation() {
+        let actions = [SupervisorCardAction(op: "answer", label: "Merge & deploy", value: "Merge & deploy"),
+                       SupervisorCardAction(op: "answer", label: "Merge, hold deploy", value: "Merge, hold deploy"),
+                       SupervisorCardAction(op: "answer", label: "Request changes", value: "Request changes")]
+        let named = DecisionContract.passthrough(actions, recommendation: .init(option: "Merge, hold deploy"))
+        XCTAssertEqual(named.map(\.label), ["Merge, hold deploy", "Merge & deploy", "Request changes"])
+        XCTAssertEqual(named.map(\.recommended), [true, false, false])
+        // Free-text advice that only sounds like an option marks nothing.
+        let prose = DecisionContract.passthrough(actions, recommendation: .init(label: "Merge and hold the deploy until Monday morning"))
+        XCTAssertFalse(prose.contains(where: \.recommended))
+        XCTAssertEqual(prose.map(\.label), actions.map(\.label), "order kept")
+        XCTAssertFalse(DecisionContract.passthrough(actions, recommendation: .init(option: "Merge, hold deploy", unknown: true)).contains(where: \.recommended))
+    }
+
     /// A suggestion's "Answer question" / "Review plan" stay local.
     func testSuggestionCardKeepsLocalHandlers() throws {
         let card = try specializedCard(kind: "approval", actions: """
