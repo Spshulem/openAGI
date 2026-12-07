@@ -430,6 +430,90 @@ public enum SupervisorChannelGrouping {
         }
     }
 
+    /// Parses a newline-separated AppStorage string of pinned agent thread keys.
+    public static func parsePinnedKeys(_ raw: String) -> Set<String> {
+        Set(
+            raw
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+    }
+
+    /// Deterministic serialization for AppStorage persistence of pinned keys.
+    public static func serializePinnedKeys(_ keys: Set<String>) -> String {
+        keys
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted()
+            .joined(separator: "\n")
+    }
+
+    private static func isRunningState(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "running" || lower == "initializing"
+    }
+
+    private static func compareSidebarSessions(
+        _ lhs: SupervisorSessionBrief,
+        _ rhs: SupervisorSessionBrief,
+        pinnedKeys: Set<String>,
+        openQuestionThreadKeys: Set<String>
+    ) -> Bool {
+        let lp = pinnedKeys.contains(lhs.id)
+        let rp = pinnedKeys.contains(rhs.id)
+        if lp != rp { return lp }
+        let lr = isRunningState(lhs.state)
+        let rr = isRunningState(rhs.state)
+        if lr != rr { return lr }
+        let lw = openQuestionThreadKeys.contains(lhs.id)
+        let rw = openQuestionThreadKeys.contains(rhs.id)
+        if lw != rw { return lw }
+        let la = lhs.lastActivityISO ?? ""
+        let ra = rhs.lastActivityISO ?? ""
+        if la != ra { return la > ra }
+        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+    }
+
+    /// Paseo-style Pinned & Active sidebar slice: pinned chats first, then
+    /// running chats, then chats currently waiting on an owner decision.
+    public static func pinnedAndActiveSessions(
+        from sessions: [SupervisorSessionBrief],
+        pinnedKeys: Set<String> = [],
+        openQuestionThreadKeys: Set<String> = [],
+        limit: Int = 8
+    ) -> [SupervisorSessionBrief] {
+        guard limit > 0 else { return [] }
+        let eligible = sessions.filter { s in
+            pinnedKeys.contains(s.id)
+                || isRunningState(s.state)
+                || openQuestionThreadKeys.contains(s.id)
+        }
+        return Array(
+            eligible
+                .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
+                .prefix(limit)
+        )
+    }
+
+    /// Live and recent agent chats nested directly under a project in the
+    /// sidebar, ordered with running and waiting-on-you chats at the top.
+    public static func projectAgentSessions(
+        forProject project: String,
+        from sessions: [SupervisorSessionBrief],
+        pinnedKeys: Set<String> = [],
+        openQuestionThreadKeys: Set<String> = [],
+        limit: Int = 6
+    ) -> [SupervisorSessionBrief] {
+        guard limit > 0 else { return [] }
+        let matching = filterSessions(sessions, project: project)
+        return Array(
+            matching
+                .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
+                .prefix(limit)
+        )
+    }
+
     /// Calm overlap detection: emits only when >= 2 actively RUNNING sessions target
     /// the exact same working directory on the same host. Idle and multi-host work never warn.
     public static func calmOverlaps(for sessions: [SupervisorSessionBrief]) -> [SupervisorOverlapNotice] {

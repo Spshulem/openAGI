@@ -73,7 +73,8 @@ struct ConversationBrowser: View {
                 subchannel: sub,
                 theme: hMeta?.theme ?? "General",
                 title: SupervisorFormat.name(t),
-                state: t.state ?? "idle"
+                state: t.state ?? "idle",
+                lastActivityISO: t.lastActivityAt.map { $0.ISO8601Format() }
             )
         }
 
@@ -261,6 +262,12 @@ struct ConversationBrowser: View {
                 badge: fleetCards.isEmpty ? nil : "\(fleetCards.count)",
                 badgeTint: Theme.caution
             )
+            channelButton(
+                .projects,
+                title: "Projects",
+                systemImage: "folder.badge.gearshape",
+                badge: projectChannels.isEmpty ? nil : "\(projectChannels.count)"
+            )
             channelButton(.tasks, title: "#tasks", systemImage: "checklist", badge: nil)
             channelButton(
                 .sessions,
@@ -327,6 +334,38 @@ struct ConversationBrowser: View {
             badge: ch.waitingCount > 0 ? "\(ch.waitingCount)" : nil,
             badgeTint: Theme.caution
         )
+        let projectAgents = SupervisorChannelGrouping.projectAgentSessions(
+            forProject: projName,
+            from: sessionBriefs,
+            limit: 3
+        )
+        ForEach(projectAgents) { session in
+            let lowerState = session.state.lowercased()
+            let isRunning = lowerState == "running" || lowerState == "initializing"
+            Button {
+                model.requestedDirectConversationThreadKey = session.id
+                thread = .supervisor
+                onSelect(nil)
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(isRunning ? Theme.live : Theme.muted.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 18)
+                    Text(session.title)
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                }
+                .padding(.leading, 14)
+                .padding(.vertical, 2)
+            }
+            .accessibilityIdentifier("workspace-agent-chat-\(session.id)")
+        }
         let subs = mergedSubchannels(forProject: projName)
         ForEach(subs) { sub in
             channelButton(

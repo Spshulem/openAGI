@@ -15,6 +15,7 @@ final class CodingWorkspaceClient: ObservableObject {
   @Published var lastImportJob: CodingImportJob? = nil
   @Published var isLoading = false
   @Published var isImporting = false
+  @Published var sendingReplyChatIds: Set<String> = []
   @Published var errorMessage: String? = nil
 
   private let session: URLSession
@@ -292,6 +293,35 @@ final class CodingWorkspaceClient: ObservableObject {
       fetchedChatsById[chatId] = res.chat
     } catch {
       errorMessage = error.localizedDescription
+    }
+  }
+
+  func sendReply(
+    chatId: String,
+    text: String,
+    requestId: String = "req_\(UUID().uuidString.lowercased())"
+  ) async -> (ok: Bool, message: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return (false, "Reply cannot be empty.") }
+    guard !sendingReplyChatIds.contains(chatId) else { return (false, "Reply already sending.") }
+    sendingReplyChatIds.insert(chatId)
+    defer { sendingReplyChatIds.remove(chatId) }
+    do {
+      let res = try await request(
+        CodingReplyResponse.self,
+        path: "/coding/api/chats/\(chatId)/reply",
+        method: "POST",
+        body: [
+          "text": trimmed,
+          "requestId": requestId,
+          "senderDevice": "mac"
+        ],
+        timeout: 45
+      )
+      await loadEvents(chatId: chatId)
+      return (true, res.statusSummary)
+    } catch {
+      return (false, error.localizedDescription)
     }
   }
 

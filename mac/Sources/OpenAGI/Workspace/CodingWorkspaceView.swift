@@ -17,6 +17,9 @@ struct CodingWorkspaceView: View {
   @State private var showImportSheet: Bool = false
   @State private var importSources: Set<String> = ["paseo", "codex", "claude"]
   @State private var importIncludeArchived: Bool = true
+  @State private var replyDraftByChat: [String: String] = [:]
+  @State private var replyFeedbackByChat: [String: (text: String, isError: Bool)] = [:]
+  @State private var scrollToBottomCounter: Int = 0
 
   private var visibleChats: [CodingChat] {
     CodingWorkspaceProjection.filterChats(
@@ -404,6 +407,9 @@ struct CodingWorkspaceView: View {
                 )
                 .id(ev.eventId)
               }
+              Color.clear
+                .frame(height: 1)
+                .id("coding-chat-bottom-\(chat.chatId)")
             }
             .padding(12)
           }
@@ -414,6 +420,16 @@ struct CodingWorkspaceView: View {
               }
             }
           }
+          .onChange(of: scrollToBottomCounter) { _, _ in
+            withAnimation {
+              proxy.scrollTo("coding-chat-bottom-\(chat.chatId)", anchor: .bottom)
+            }
+          }
+        }
+
+        if chat.executionState.canAcceptDirectReply {
+          Divider()
+          codingReplyComposer(for: chat)
         }
       }
       .task(id: "\(chat.chatId):\(chat.lastSeq):\(highlightedChatId == chat.chatId ? (highlightedEventId ?? "") : "")") {
@@ -444,6 +460,74 @@ struct CodingWorkspaceView: View {
         .buttonStyle(.borderedProminent)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+
+  private func codingReplyComposer(for chat: CodingChat) -> some View {
+    let draft = Binding<String>(
+      get: { replyDraftByChat[chat.chatId] ?? "" },
+      set: { replyDraftByChat[chat.chatId] = $0 }
+    )
+    let isSending = client.sendingReplyChatIds.contains(chat.chatId)
+    let trimmed = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Label("To \(chat.title)", systemImage: "arrow.turn.down.right")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer()
+        Text(chat.runnerDisplayLabel)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+      }
+      if let note = replyFeedbackByChat[chat.chatId] {
+        Text(note.text)
+          .font(.caption)
+          .foregroundStyle(note.isError ? Color.red : Color.secondary)
+      }
+      HStack(alignment: .bottom, spacing: 8) {
+        TextField("Reply to \(chat.title)…", text: draft, axis: .vertical)
+          .textFieldStyle(.roundedBorder)
+          .lineLimit(1...4)
+          .disabled(isSending)
+          .onSubmit {
+            submitCodingReply(for: chat)
+          }
+        Button {
+          submitCodingReply(for: chat)
+        } label: {
+          if isSending {
+            ProgressView().controlSize(.small)
+          } else {
+            Label("Send", systemImage: "arrow.up.circle.fill")
+              .labelStyle(.iconOnly)
+              .font(.title3)
+          }
+        }
+        .buttonStyle(.plain)
+        .disabled(trimmed.isEmpty || isSending)
+        .help("Send reply to \(chat.title)")
+      }
+    }
+    .padding(10)
+    .background(Color.secondary.opacity(0.04))
+  }
+
+  private func submitCodingReply(for chat: CodingChat) {
+    let raw = (replyDraftByChat[chat.chatId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty, !client.sendingReplyChatIds.contains(chat.chatId) else { return }
+    replyFeedbackByChat[chat.chatId] = nil
+    Task {
+      let result = await client.sendReply(chatId: chat.chatId, text: raw)
+      replyFeedbackByChat[chat.chatId] = (result.message, !result.ok)
+      if result.ok {
+        replyDraftByChat[chat.chatId] = ""
+        if selectedChatId == chat.chatId {
+          scrollToBottomCounter += 1
+        }
+      }
     }
   }
 

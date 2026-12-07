@@ -6,6 +6,8 @@ struct FleetConversationView: View {
     let thread: FleetThread
     var fallbackMessages: [SupervisorRecentMessage] = []
     var fallbackSummary: String? = nil
+    var showsReplyBar: Bool = true
+    var onShowDetails: (() -> Void)? = nil
     @State private var detail: FleetThreadDetail?
     @State private var loading = false
     @State private var error: String?
@@ -65,6 +67,19 @@ struct FleetConversationView: View {
         .background(Theme.canvas)
         .navigationTitle(SupervisorFormat.name(thread))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let onShowDetails {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        onShowDetails()
+                    } label: {
+                        Label("Details", systemImage: "info.circle")
+                    }
+                    .accessibilityLabel("Session details")
+                    .accessibilityIdentifier("conversation-show-details")
+                }
+            }
+        }
         .accessibilityIdentifier("supervisor-thread-conversation")
         .refreshable { await load() }
         .task(id: thread.key + model.credentials.server.absoluteString) {
@@ -190,7 +205,7 @@ struct FleetConversationView: View {
 
     @ViewBuilder
     private func bottomReplyBar(proxy: ScrollViewProxy) -> some View {
-        if !thread.key.hasPrefix("fleet:") {
+        if showsReplyBar && !thread.key.hasPrefix("fleet:") {
             let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
             VStack(alignment: .leading, spacing: 6) {
                 if let sendNote {

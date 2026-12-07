@@ -14,6 +14,7 @@ nonisolated enum AppTab: Hashable, Sendable {
 nonisolated enum iOSWorkspaceChannel: Hashable, Sendable {
     case general
     case needsYou
+    case projects
     case tasks
     case sessions
     case activity
@@ -24,6 +25,7 @@ nonisolated enum iOSWorkspaceChannel: Hashable, Sendable {
         switch self {
         case .general: return "#general"
         case .needsYou: return "#needs-you"
+        case .projects: return "Projects"
         case .tasks: return "#tasks"
         case .sessions: return "#sessions"
         case .activity: return "#activity"
@@ -73,6 +75,7 @@ final class AppModel {
     var requestedFocusCardID: String? = nil
     var requestedOpenContextCardID: String? = nil
     var requestedOpenThreadKey: String? = nil
+    var requestedDirectConversationThreadKey: String? = nil
     var workspaceChannel: iOSWorkspaceChannel = .general
     var latestFleetState: FleetState? = nil
     var latestFleetHierarchy: FleetHierarchyResponse? = nil

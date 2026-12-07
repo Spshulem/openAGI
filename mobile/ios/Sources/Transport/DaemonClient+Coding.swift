@@ -61,6 +61,25 @@ extension DaemonClient {
         return try Self.decodeJSON(CodingVerifyResumableResponse.self, from: data).chat
     }
 
+    public func codingReply(
+        chatId: String,
+        text: String,
+        requestId: String = "req_\(UUID().uuidString.lowercased())",
+        senderDevice: String = "iphone"
+    ) async throws -> CodingReplyResponse {
+        var req = try authorizedRequest(path: "/coding/api/chats/\(chatId)/reply", method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 45
+        let payload: [String: Any] = [
+            "text": text,
+            "requestId": requestId,
+            "senderDevice": senderDevice
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await perform(req)
+        return try Self.decodeJSON(CodingReplyResponse.self, from: data)
+    }
+
     public func codingImportPreview(sources: [String], includeArchived: Bool) async throws -> CodingImportPreview {
         var req = try authorizedRequest(path: "/coding/api/import/preview", method: "POST")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
