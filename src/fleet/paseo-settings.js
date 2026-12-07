@@ -439,7 +439,9 @@ export async function enforceCreatedPaseoSessionSettings(
         ...(needsPermControlPatch ? { permissions: desiredPermChoice.id } : {})
       };
       try {
-        await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null);
+        await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null, {
+          permissionWrite: permissionControl?.write ?? null
+        });
         if (needsEffortPatch) applied.push(`reasoningEffort=${desiredEffort}`);
         if (needsPermControlPatch) {
           applied.push(`permissions=${desiredPermChoice.id}`);
@@ -462,7 +464,9 @@ export async function enforceCreatedPaseoSessionSettings(
       }
       if (needsPermControlPatch) {
         try {
-          await invokeMutation(api, ref, agentId, { permissions: desiredPermChoice.id }, permissionControl?.id ?? null);
+          await invokeMutation(api, ref, agentId, { permissions: desiredPermChoice.id }, permissionControl?.id ?? null, {
+            permissionWrite: permissionControl?.write ?? null
+          });
           applied.push(`permissions=${desiredPermChoice.id}`);
           permControlApplied = true;
         } catch (err) {
