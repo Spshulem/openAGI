@@ -13,6 +13,8 @@ import {
 } from "../src/fleet/precedent-memory.js";
 import { reviewContext, reviewQuestions } from "../src/fleet/review.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { cardRevision, staleReason } from "../src/fleet/act-idempotency.js";
+import crypto from "node:crypto";
 
 function tmpDir(t, prefix = "openagi-autopilot-v109-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -332,4 +334,60 @@ test("previously guarded goal-gate cards trigger re-review cleanly", async (t) =
   });
   assert.equal(calls, 1, "previously guarded goal-gate should be re-reviewed immediately");
   assert.equal(supervisor.store.question(q.id)?.status, "resolved");
+});
+
+// ─── 7. Pre-v0.0.108 paired hub legacy cardRevision compatibility for live prompt cards ─
+
+test("staleReason accepts pre-v0.0.108 hub legacy cardRevision for unchanged live prompt cards while rejecting genuine changes", () => {
+  const question = {
+    id: "fq_perm_1",
+    kind: "prompt",
+    status: "open",
+    createdAt: "2026-12-06T17:46:02.212Z",
+    liveSince: "2026-12-06T17:46:02.212Z",
+    askedHead: "abc1234",
+    meta: { paseoPermissionId: "permission-exec-123" }
+  };
+  const card = {
+    id: "fq_perm_1",
+    questionId: "fq_perm_1",
+    kind: "prompt",
+    prRef: "buildbetter-app/buildbetter#11000",
+    headSha: "def5678",
+    options: ["Allow", "Deny", "later"],
+    primaryAction: { op: "answer", value: "Allow" },
+    secondaryAction: { op: "answer", value: "Deny" },
+    paseoPermissionId: "permission-exec-123"
+  };
+  const state = { cards: [card], questions: [question] };
+
+  // Compute exact v0.0.107 legacy revision (what an older paired hub like distiller-a270 sends)
+  const legacyDigest = crypto.createHash("sha256").update(JSON.stringify([
+    "fq_perm_1",
+    "fq_perm_1",
+    "2026-12-06T17:46:02.212Z",
+    "2026-12-06T17:46:02.212Z",
+    "abc1234",
+    "buildbetter-app/buildbetter#11000",
+    "oldhead999",
+    ["Allow", "Deny", "later"],
+    ["answer", "Allow"],
+    ["answer", "Deny"],
+    []
+  ])).digest("hex").slice(0, 16);
+
+  // 1. Current v0.0.108+ revision passes
+  assert.equal(staleReason(state, "fq_perm_1", { revision: cardRevision(card, question) }, { op: "answer", value: "Allow" }), null);
+
+  // 2. Legacy v0.0.107 revision from older paired hub passes (even when peripheral headSha moved)
+  assert.equal(staleReason(state, "fq_perm_1", { revision: legacyDigest, headSha: "oldhead999" }, { op: "answer", value: "Allow" }), null);
+
+  // 3. Different permission id STILL rejected as superseded
+  const badPerm = staleReason(state, "fq_perm_1", { revision: legacyDigest, paseoPermissionId: "permission-exec-OTHER" }, { op: "answer", value: "Allow" });
+  assert.equal(badPerm?.reason, "superseded");
+
+  // 4. Genuine card change (e.g. liveSince moved on a replaced prompt) STILL rejected as superseded
+  const replacedState = { cards: [card], questions: [{ ...question, liveSince: "2026-12-07T02:00:00.000Z" }] };
+  const badRev = staleReason(replacedState, "fq_perm_1", { revision: legacyDigest, headSha: "oldhead999" }, { op: "answer", value: "Allow" });
+  assert.equal(badRev?.reason, "superseded");
 });
