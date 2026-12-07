@@ -75,6 +75,183 @@ export const CADENCE_MODES = Object.freeze({
   quiet: 72
 });
 
+export const URGENCY_LEVELS = Object.freeze(["asap", "high", "normal", "low"]);
+const URGENCY_RANK = Object.freeze({ asap: 3, high: 2, normal: 1, low: 0 });
+const ESCALATION_BACKOFF_HOURS = Object.freeze({
+  asap: [0, 2, 6],
+  high: [0, 4, 12],
+  normal: [0, 12, 24],
+  low: [0, 24, 48]
+});
+
+export function normalizeUrgency(raw, fallback = "normal") {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === "asap" || s === "critical" || s === "urgent" || s === "p0") return "asap";
+  if (s === "high" || s === "p1") return "high";
+  if (s === "normal" || s === "medium" || s === "p2") return "normal";
+  if (s === "low" || s === "p3") return "low";
+  return URGENCY_LEVELS.includes(s) ? s : fallback;
+}
+
+export function normalizeDeadlineAt(raw) {
+  if (raw === null || raw === "") return null;
+  if (typeof raw !== "string") return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export function normalizeEscalationState(raw = null) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const maxPings = Number.isInteger(src.maxPingsBeforeBackoff) && src.maxPingsBeforeBackoff >= 1 && src.maxPingsBeforeBackoff <= 10
+    ? src.maxPingsBeforeBackoff
+    : 3;
+  return {
+    pingsSent: Number.isInteger(src.pingsSent) && src.pingsSent >= 0 ? src.pingsSent : 0,
+    lastPingAt: normalizeDeadlineAt(src.lastPingAt),
+    lastOwnerAckAt: normalizeDeadlineAt(src.lastOwnerAckAt),
+    backedOffAt: normalizeDeadlineAt(src.backedOffAt),
+    finalWarningSentAt: normalizeDeadlineAt(src.finalWarningSentAt),
+    lastReassuranceAt: normalizeDeadlineAt(src.lastReassuranceAt),
+    maxPingsBeforeBackoff: maxPings
+  };
+}
+
+function formatEscalationDeadline(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toLocaleString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "UTC"
+  }) + " UTC";
+}
+
+// Pure, deterministic urgency & deadline escalation policy:
+// - Respects quiet hours and never nags in tight loops.
+// - Exponential backoff when blocked on owner; backs off gracefully after
+//   `maxPingsBeforeBackoff` unacknowledged pings while keeping background watch.
+// - Sends ONE final pre-deadline warning within 6h of `deadlineAt` (even if
+//   backed off) so critical deadlines are never silently missed.
+// - Sends a low-frequency calm reassurance heartbeat when progressing on an
+//   ASAP or near-deadline goal so the owner knows OpenAGI hasn't dropped the ball.
+export function evaluateUrgencyEscalation({ item, projected, nowMs = Date.now(), quietHours = false } = {}) {
+  if (!item || item.state === "done" || item.outcomeVerified === true || item.state === "snoozed" || item.archivedAt) {
+    return { action: "none", reason: "inactive" };
+  }
+  const urgency = normalizeUrgency(item.urgency, "normal");
+  const deadlineMs = parseIsoMs(item.deadlineAt);
+  const pinned = item.pinned === true;
+  if (!pinned && urgency !== "asap" && urgency !== "high" && deadlineMs === null) {
+    return { action: "none", reason: "standard_priority" };
+  }
+  const esc = normalizeEscalationState(item.escalation);
+  const nowIso = new Date(nowMs).toISOString();
+  const label = item.customer
+    ? `${item.customer} (${item.project})`
+    : `${item.project}${item.theme ? ` / ${item.theme}` : ""}`;
+  const goalShort = cleanText(item.goal ?? "", 160);
+  const dueText = deadlineMs !== null ? formatEscalationDeadline(item.deadlineAt) : null;
+  const followState = projected?.followThroughState ?? item.state ?? "active";
+  const isBlocked = ["blocked", "blocked_pr", "owner_followup", "ready_pr", "orphan_pr", "stale_pr", "stale"].includes(followState)
+    || Boolean(item.blocker);
+  const blockerDetail = cleanText(item.blocker || projected?.whySurfaced || item.nextAction || "owner decision required", 180);
+  const progressDetail = cleanText(item.lastMeaningfulProgress?.summary || projected?.currentStep || "active work in progress", 160);
+  const timeToDeadlineMs = deadlineMs !== null ? deadlineMs - nowMs : null;
+
+  // 1. Final pre-deadline warning (at most ONCE, even when previously backed off).
+  if (
+    timeToDeadlineMs !== null
+    && timeToDeadlineMs > 0
+    && !esc.finalWarningSentAt
+    && (timeToDeadlineMs <= 6 * HOUR_MS || (Boolean(esc.backedOffAt) && timeToDeadlineMs <= 12 * HOUR_MS))
+  ) {
+    const emergencyOverride = urgency === "asap" && timeToDeadlineMs <= 2 * HOUR_MS;
+    if (quietHours && !emergencyOverride) {
+      return { action: "none", reason: "quiet_hours" };
+    }
+    const message = isBlocked
+      ? `Final heads-up before ${dueText} for **${label}**: "${goalShort}" won't make the deadline unless unblocked (${blockerDetail}). Still monitoring in the background.`
+      : `Pre-deadline check-in for **${label}** (due ${dueText}): still tracking "${goalShort}" — ${progressDetail}. Looking on track.`;
+    return {
+      action: "final_warning",
+      reason: "pre_deadline_final_warning",
+      dedupeKey: `aw-esc:${item.id}:final:${item.deadlineAt}`,
+      message,
+      nextEscalation: { ...esc, finalWarningSentAt: nowIso, lastPingAt: nowIso }
+    };
+  }
+
+  if (quietHours) {
+    return { action: "none", reason: "quiet_hours" };
+  }
+
+  // 2. Blocked on owner: bounded exponential backoff -> graceful backoff handoff.
+  if (isBlocked) {
+    if (esc.backedOffAt) {
+      return { action: "none", reason: "backed_off" };
+    }
+    const steps = ESCALATION_BACKOFF_HOURS[urgency] ?? ESCALATION_BACKOFF_HOURS.normal;
+    const lastPingMs = parseIsoMs(esc.lastPingAt) ?? 0;
+    const elapsedSinceLastPingMs = lastPingMs > 0 ? Math.max(0, nowMs - lastPingMs) : Number.MAX_SAFE_INTEGER;
+    if (esc.pingsSent >= esc.maxPingsBeforeBackoff) {
+      const cooldownAfterFinalPingMs = (steps[steps.length - 1] ?? 6) * HOUR_MS;
+      if (elapsedSinceLastPingMs < cooldownAfterFinalPingMs) {
+        return { action: "none", reason: "backoff_wait" };
+      }
+      const dueSuffix = dueText
+        ? ` — I'll send one final heads-up before ${dueText}.`
+        : " until you reply or something changes.";
+      return {
+        action: "backoff",
+        reason: "max_pings_reached",
+        dedupeKey: `aw-esc:${item.id}:backoff:${esc.pingsSent}`,
+        message: `Backing off on **${label}**: I've pinged you ${esc.pingsSent} times about "${goalShort}" and know you're busy. I'll stay quiet and keep monitoring in the background${dueSuffix}`,
+        nextEscalation: { ...esc, backedOffAt: nowIso }
+      };
+    }
+    const requiredWaitMs = (steps[Math.min(esc.pingsSent, steps.length - 1)] ?? 0) * HOUR_MS;
+    if (esc.pingsSent > 0 && elapsedSinceLastPingMs < requiredWaitMs) {
+      return { action: "none", reason: "ping_backoff_window" };
+    }
+    const prefix = urgency === "asap" ? "ASAP follow-up" : (urgency === "high" ? "Priority follow-up" : "Deadline follow-up");
+    const nextCount = esc.pingsSent + 1;
+    const message = `${prefix} for **${label}**${dueText ? ` (due ${dueText})` : ""}: "${goalShort}" is blocked (${blockerDetail}). Needs your input to move forward.`;
+    return {
+      action: "ping",
+      reason: `blocked_ping_${nextCount}`,
+      dedupeKey: `aw-esc:${item.id}:ping:${nextCount}:${item.lastEvaluatedMark ?? "init"}`,
+      message,
+      nextEscalation: { ...esc, pingsSent: nextCount, lastPingAt: nowIso }
+    };
+  }
+
+  // 3. Unblocked & progressing: calm periodic reassurance for ASAP or near-deadline goals.
+  const nearDeadline = timeToDeadlineMs !== null && timeToDeadlineMs > 6 * HOUR_MS && timeToDeadlineMs <= 48 * HOUR_MS;
+  if (urgency === "asap" || nearDeadline) {
+    const reassuranceIntervalMs = (urgency === "asap" && nearDeadline ? 12 : 24) * HOUR_MS;
+    const anchorMs = Math.max(
+      parseIsoMs(esc.lastReassuranceAt) ?? 0,
+      parseIsoMs(esc.lastPingAt) ?? 0,
+      parseIsoMs(item.createdAt) ?? 0
+    );
+    if (nowMs - anchorMs >= reassuranceIntervalMs) {
+      return {
+        action: "reassurance",
+        reason: "periodic_reassurance",
+        dedupeKey: `aw-esc:${item.id}:reassure:${Math.floor(nowMs / reassuranceIntervalMs)}`,
+        message: `Still monitoring **${label}**: "${goalShort}" is moving forward (${progressDetail})${dueText ? ` — tracking for ${dueText}` : ""}.`,
+        nextEscalation: { ...esc, lastReassuranceAt: nowIso }
+      };
+    }
+  }
+
+  return { action: "none", reason: "no_escalation_due" };
+}
+
 export const PERSISTENT_WORK_STATES = Object.freeze([
   "active",
   "paused",
@@ -895,6 +1072,25 @@ export class ActiveWorkManager {
     const hostScope = input.hostScope !== undefined
       ? (cleanText(input.hostScope ?? "", 80) || null)
       : (existing?.hostScope ?? null);
+    const urgency = input.urgency !== undefined
+      ? normalizeUrgency(input.urgency, existing?.urgency ?? "normal")
+      : normalizeUrgency(existing?.urgency, "normal");
+    const rawDeadlineInput = input.deadlineAt !== undefined ? input.deadlineAt : input.dueAt;
+    const deadlineAt = rawDeadlineInput !== undefined
+      ? normalizeDeadlineAt(rawDeadlineInput)
+      : normalizeDeadlineAt(existing?.deadlineAt ?? null);
+    const pinned = typeof input.pinned === "boolean"
+      ? input.pinned
+      : Boolean(existing?.pinned === true);
+    const escalationBase = normalizeEscalationState(existing?.escalation ?? null);
+    if (Number.isInteger(input.maxPingsBeforeBackoff) && input.maxPingsBeforeBackoff >= 1 && input.maxPingsBeforeBackoff <= 10) {
+      escalationBase.maxPingsBeforeBackoff = input.maxPingsBeforeBackoff;
+    }
+    if (rawDeadlineInput !== undefined && deadlineAt !== (existing?.deadlineAt ?? null)) {
+      // A newly updated deadline deserves a fresh pre-deadline warning if needed.
+      escalationBase.finalWarningSentAt = null;
+      escalationBase.backedOffAt = null;
+    }
     // An omitted doneCriteria is an update to the existing commitment, not a
     // request to replace its explicit completion contract with the default.
     const doneCriteria = requestedDoneCriteria ?? existing?.doneCriteria ?? (workKind === "standing" ? "Standing responsibility — stays active until retired by owner" : defaultDoneCriteria);
@@ -1004,6 +1200,10 @@ export class ActiveWorkManager {
         kind: workKind,
         responsibilities,
         hostScope,
+        urgency,
+        deadlineAt,
+        pinned,
+        escalation: escalationBase,
         theme: theme ?? existing.theme ?? null,
         customer: customer ?? existing.customer ?? null,
         repo: repo ?? existing.repo ?? null,
@@ -1091,6 +1291,10 @@ export class ActiveWorkManager {
         kind: workKind,
         responsibilities,
         hostScope,
+        urgency,
+        deadlineAt,
+        pinned,
+        escalation: escalationBase,
         goal: rawGoal,
         originalAsk,
         doneCriteria,
@@ -1676,7 +1880,11 @@ export class ActiveWorkManager {
     });
 
     const actionable = !["active", "snoozed", "done"].includes(followThroughState);
-    const priorityRank = FOLLOW_THROUGH_PRIORITY[followThroughState] ?? 10;
+    const urgency = normalizeUrgency(item.urgency, "normal");
+    const urgencyBoost = (item.pinned === true ? 30 : 0) + ((URGENCY_RANK[urgency] ?? 1) - 1) * 15;
+    const deadlineMs = parseIsoMs(item.deadlineAt);
+    const deadlineBoost = deadlineMs !== null && deadlineMs - nowMs <= 24 * HOUR_MS ? 20 : 0;
+    const priorityRank = (FOLLOW_THROUGH_PRIORITY[followThroughState] ?? 10) + urgencyBoost + deadlineBoost;
 
     return {
       id: item.id,
@@ -1685,6 +1893,10 @@ export class ActiveWorkManager {
       kind: item.kind ?? "goal",
       responsibilities: Array.isArray(item.responsibilities) ? item.responsibilities : [],
       hostScope: item.hostScope ?? null,
+      urgency,
+      deadlineAt: item.deadlineAt ?? null,
+      pinned: item.pinned === true,
+      escalation: normalizeEscalationState(item.escalation ?? null),
       theme: item.theme ?? null,
       customer: item.customer ?? null,
       repo: item.repo ?? null,
@@ -3104,6 +3316,66 @@ export class ActiveWorkManager {
     };
   }
 
+  recordOwnerAck({ threadKey = null, prRef = null, project = null, nowMs = this.now() } = {}) {
+    const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    const cleanPr = typeof prRef === "string" ? prRef.trim().toLowerCase() : "";
+    const cleanProj = typeof project === "string" ? slugKey(project) : "";
+    if (!cleanKey && !cleanPr && !cleanProj) return 0;
+    const nowIso = new Date(nowMs).toISOString();
+    let updated = 0;
+    for (const item of this.state.items) {
+      if (!item || item.state === "done" || item.archivedAt) continue;
+      const matches = (cleanKey && item.owner?.threadKey === cleanKey)
+        || (cleanPr && String(item.prRef ?? "").toLowerCase() === cleanPr)
+        || (cleanProj && (slugKey(item.project) === cleanProj || slugKey(item.customer) === cleanProj));
+      if (!matches) continue;
+      const esc = normalizeEscalationState(item.escalation ?? null);
+      if (esc.pingsSent > 0 || esc.backedOffAt || !esc.lastOwnerAckAt) {
+        item.escalation = {
+          ...esc,
+          pingsSent: 0,
+          backedOffAt: null,
+          lastOwnerAckAt: nowIso
+        };
+        updated += 1;
+      }
+    }
+    if (updated > 0) this._save();
+    return updated;
+  }
+
+  evaluateUrgentEscalations({ nowMs = this.now(), quietHours = false, maxPerPass = 2 } = {}) {
+    const { byKey: sessionsByKey } = this._knownSessionsByKey();
+    const prsByRef = this._livePrMap();
+    const results = [];
+    const candidates = this.state.items.filter(
+      (item) => item && item.state !== "done" && !item.outcomeVerified && item.state !== "snoozed" && !item.archivedAt
+    );
+    // Evaluate pinned / ASAP / soonest-deadline items first.
+    candidates.sort((a, b) =>
+      (Number(b.pinned === true) - Number(a.pinned === true))
+      || ((URGENCY_RANK[normalizeUrgency(b.urgency)] ?? 1) - (URGENCY_RANK[normalizeUrgency(a.urgency)] ?? 1))
+      || ((parseIsoMs(a.deadlineAt) ?? Number.MAX_SAFE_INTEGER) - (parseIsoMs(b.deadlineAt) ?? Number.MAX_SAFE_INTEGER))
+    );
+    for (const item of candidates) {
+      if (results.length >= maxPerPass) break;
+      const projected = this._projectItem(item, { nowMs, sessionsByKey, prsByRef });
+      const decision = evaluateUrgencyEscalation({ item, projected, nowMs, quietHours });
+      if (decision.action !== "none") {
+        results.push({ item, projected, decision });
+      }
+    }
+    return results;
+  }
+
+  commitEscalationState(itemId, nextEscalation) {
+    const item = this.state.items.find((it) => it.id === itemId);
+    if (!item || !nextEscalation) return false;
+    item.escalation = normalizeEscalationState(nextEscalation);
+    this._save();
+    return true;
+  }
+
   async actOnWork(id, input = {}, sendOptions = {}) {
     const cleanId = typeof id === "string" ? id.trim() : "";
     if (!cleanId) throw new Error("Provide an Active Work item or proposal id.");
@@ -3154,6 +3426,45 @@ export class ActiveWorkManager {
 
     if (op === "schedule_recheck") {
       return this.scheduleRecheck(cleanId, input);
+    }
+
+    if (op === "ack_owner") {
+      const esc = normalizeEscalationState(item.escalation ?? null);
+      item.escalation = {
+        ...esc,
+        pingsSent: 0,
+        backedOffAt: null,
+        lastOwnerAckAt: nowIso
+      };
+      item.updatedAt = nowIso;
+      this._recordAudit({ op: "ack_owner", itemId: item.id, project: item.project });
+      this._save();
+      return { ok: true, op, status: "owner_acknowledged", item: this._projectItem(item, { nowMs, sessionsByKey, prsByRef }) };
+    }
+
+    if (op === "update_tracking") {
+      if (input.urgency !== undefined) item.urgency = normalizeUrgency(input.urgency, item.urgency ?? "normal");
+      if (input.deadlineAt !== undefined || input.dueAt !== undefined) {
+        const nextDeadline = normalizeDeadlineAt(input.deadlineAt !== undefined ? input.deadlineAt : input.dueAt);
+        if (nextDeadline !== (item.deadlineAt ?? null)) {
+          item.deadlineAt = nextDeadline;
+          const esc = normalizeEscalationState(item.escalation ?? null);
+          item.escalation = { ...esc, finalWarningSentAt: null, backedOffAt: null };
+        }
+      }
+      if (typeof input.pinned === "boolean") item.pinned = input.pinned;
+      if (input.cadence !== undefined) item.cadence = normalizeCadence(input.cadence);
+      if (input.nextAction !== undefined) item.nextAction = cleanText(input.nextAction ?? "", 300) || null;
+      if (input.doneCriteria !== undefined) item.doneCriteria = cleanText(input.doneCriteria ?? "", 500) || item.doneCriteria;
+      if (input.blocker !== undefined) item.blocker = cleanText(input.blocker ?? "", 300) || null;
+      if (Number.isInteger(input.maxPingsBeforeBackoff) && input.maxPingsBeforeBackoff >= 1 && input.maxPingsBeforeBackoff <= 10) {
+        const esc = normalizeEscalationState(item.escalation ?? null);
+        item.escalation = { ...esc, maxPingsBeforeBackoff: input.maxPingsBeforeBackoff };
+      }
+      item.updatedAt = nowIso;
+      this._recordAudit({ op: "update_tracking", itemId: item.id, project: item.project });
+      this._save();
+      return { ok: true, op, status: "tracking_updated", item: this._projectItem(item, { nowMs, sessionsByKey, prsByRef }) };
     }
 
     if (op === "confirm_done") {
@@ -3472,6 +3783,10 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           permittedNudges: { type: "string", enum: ["none", "propose_only", "resume_owner"], description: "Permitted nudge scope (default 'propose_only')" },
           threadKey: { type: "string", maxLength: 200, description: "Optional existing coding session key that owns this work" },
           prRef: { type: "string", maxLength: 160, description: "Optional GitHub PR ref ('owner/repo#123')" },
+          urgency: { type: "string", enum: ["asap", "high", "normal", "low"], description: "Urgency level: 'asap' (critical/deadline-driven with faster bounded escalation & calm progress heartbeats), 'high', 'normal' (default), or 'low'" },
+          deadlineAt: { type: ["string", "null"], maxLength: 64, description: "Optional ISO target deadline (e.g. '2026-12-08T17:00:00Z' for Monday) so OpenAGI tracks countdown, backs off cleanly if owner is busy, and sends one final heads-up before the deadline" },
+          pinned: { type: "boolean", description: "Pin this initiative so it surfaces at the top of Projects & Active Work" },
+          maxPingsBeforeBackoff: { type: "integer", minimum: 1, maximum: 10, description: "Max unacknowledged blocker pings before gracefully backing off (default 3)" },
           state: { type: "string", enum: ["active", "paused", "blocked"], description: "Initial state (default 'active')" }
         },
         required: ["goal"],
@@ -3497,6 +3812,10 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(args.permittedNudges !== undefined ? { permittedNudges: args.permittedNudges } : {}),
           ...(args.threadKey ? { threadKey: String(args.threadKey).trim().slice(0, 200) } : {}),
           ...(args.prRef ? { prRef: String(args.prRef).trim().slice(0, 160) } : {}),
+          ...(args.urgency !== undefined ? { urgency: normalizeUrgency(args.urgency) } : {}),
+          ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt === null ? null : normalizeDeadlineAt(args.deadlineAt) } : {}),
+          ...(typeof args.pinned === "boolean" ? { pinned: args.pinned } : {}),
+          ...(Number.isInteger(args.maxPingsBeforeBackoff) ? { maxPingsBeforeBackoff: args.maxPingsBeforeBackoff } : {}),
           ...(args.state ? { state: args.state } : {})
         };
       },
@@ -3523,7 +3842,7 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
         properties: {
           op: {
             type: "string",
-            enum: ["resume_owner", "assign_orphan", "confirm_done", "snooze", "schedule_recheck", "propose_archive", "enroll_project", "dismiss_proposal", "scan_inventory"],
+            enum: ["resume_owner", "assign_orphan", "confirm_done", "snooze", "schedule_recheck", "propose_archive", "enroll_project", "dismiss_proposal", "scan_inventory", "update_tracking", "ack_owner"],
             description: "Follow-through action to execute"
           },
           id: { type: "string", maxLength: 80, description: "Active Work item id ('tw_...') or proposal id ('prop_...'); omit for op='scan_inventory'" },
@@ -3532,6 +3851,13 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           hours: { type: "number", minimum: 0, maximum: 336, description: "Snooze duration in hours (0 wakes immediately, default 24)" },
           message: { type: "string", maxLength: 1200, description: "Follow-up message to send existing owner for resume_owner" },
           note: { type: "string", maxLength: 180, description: "Verification note for confirm_done" },
+          urgency: { type: "string", enum: ["asap", "high", "normal", "low"], description: "New urgency for op='update_tracking'" },
+          deadlineAt: { type: ["string", "null"], maxLength: 64, description: "New ISO deadline (or null to clear) for op='update_tracking'" },
+          pinned: { type: "boolean", description: "Pin/unpin for op='update_tracking'" },
+          cadence: { type: "string", enum: ["hourly", "twice_daily", "daily", "weekly", "quiet"], description: "New cadence for op='update_tracking'" },
+          nextAction: { type: ["string", "null"], maxLength: 300, description: "Updated nextAction for op='update_tracking'" },
+          blocker: { type: ["string", "null"], maxLength: 300, description: "Updated blocker (or null to clear) for op='update_tracking'" },
+          maxPingsBeforeBackoff: { type: "integer", minimum: 1, maximum: 10, description: "Updated max pings before backoff for op='update_tracking'" },
           pageSize: { type: "integer", minimum: 1, maximum: 50, description: "Bounded page size for op='scan_inventory'" },
           delaySeconds: { type: "integer", minimum: 30, maximum: 31536000, description: "One-shot recheck delay; do not combine with recurring timing" },
           intervalSeconds: { type: "integer", minimum: 300, description: "Rejected for schedule_recheck; recurring timing is not supported" },
@@ -3553,6 +3879,13 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(args.hours !== undefined ? { hours: Number(args.hours) } : {}),
           ...(args.message ? { message: cleanText(args.message, 1200) } : {}),
           ...(args.note ? { note: cleanText(args.note, 180) } : {}),
+          ...(args.urgency !== undefined ? { urgency: normalizeUrgency(args.urgency) } : {}),
+          ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt === null ? null : normalizeDeadlineAt(args.deadlineAt) } : {}),
+          ...(typeof args.pinned === "boolean" ? { pinned: args.pinned } : {}),
+          ...(args.cadence !== undefined ? { cadence: args.cadence } : {}),
+          ...(args.nextAction !== undefined ? { nextAction: args.nextAction === null ? null : cleanText(args.nextAction, 300) } : {}),
+          ...(args.blocker !== undefined ? { blocker: args.blocker === null ? null : cleanText(args.blocker, 300) } : {}),
+          ...(Number.isInteger(args.maxPingsBeforeBackoff) ? { maxPingsBeforeBackoff: args.maxPingsBeforeBackoff } : {}),
           ...(args.pageSize !== undefined ? { pageSize: Number(args.pageSize) } : {}),
           ...(args.delaySeconds !== undefined ? { delaySeconds: Number(args.delaySeconds) } : {}),
           ...(args.intervalSeconds !== undefined ? { intervalSeconds: Number(args.intervalSeconds) } : {}),

@@ -695,11 +695,29 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const name = typeof body?.name === "string" ? body.name.trim() : "";
           const theme = typeof body?.theme === "string" ? body.theme.trim() : null;
           const alias = typeof body?.alias === "string" ? body.alias.trim() : null;
+          const pinned = typeof body?.pinned === "boolean" ? body.pinned : undefined;
+          const priority = typeof body?.priority === "string" ? body.priority.trim() : undefined;
+          const deadlineAt = body?.deadlineAt !== undefined ? body.deadlineAt : (body?.deadline !== undefined ? body.deadline : undefined);
+          const goal = body?.goal !== undefined ? (typeof body.goal === "string" ? body.goal.trim() : null) : undefined;
+          const matchers = Array.isArray(body?.matchers) ? body.matchers : undefined;
           if (!name || name.length > 80) return fail(400, "Project name must be 1-80 characters.");
           if (theme && theme.length > 80) return fail(400, "Theme name must be up to 80 characters.");
           if (alias && alias.length > 80) return fail(400, "Alias must be up to 80 characters.");
+          if (typeof goal === "string" && goal.length > 400) return fail(400, "Goal must be up to 400 characters.");
+          if (typeof deadlineAt === "string" && deadlineAt.trim() && !Number.isFinite(Date.parse(deadlineAt.trim()))) {
+            return fail(400, "deadlineAt must be a valid ISO timestamp.");
+          }
           try {
-            const res = await supervisor.upsertProject({ name, theme: theme || null, alias: alias || null });
+            const res = await supervisor.upsertProject({
+              name,
+              theme: theme || null,
+              alias: alias || null,
+              ...(pinned !== undefined ? { pinned } : {}),
+              ...(priority !== undefined ? { priority } : {}),
+              ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+              ...(goal !== undefined ? { goal } : {}),
+              ...(matchers !== undefined ? { matchers } : {})
+            });
             return ok({ ...res, state: state() });
           } catch (err) {
             return fail(400, String(err?.message ?? "Could not save project.").slice(0, 200));

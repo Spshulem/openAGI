@@ -3802,6 +3802,9 @@ export class FleetSupervisor {
   dismissQuestion(id) {
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
+    try {
+      this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
+    } catch { /* non-fatal */ }
     if (question.kind === "suggestion") {
       this.respondSuggestion(question.meta?.suggestionId, "Not now").catch(() => {});
       this.recordOwnerActivity();
@@ -3844,6 +3847,9 @@ export class FleetSupervisor {
   snoozeQuestion(id, value = null) {
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
+    try {
+      this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
+    } catch { /* non-fatal */ }
     const snoozed = this.store.snoozeQuestion(id, snoozeUntilFor(value, this.now()));
     if (!snoozed) return null;
     // Its outreach copy leaves the Mac and the glasses; wakeSnoozed (or the
@@ -4654,6 +4660,9 @@ export class FleetSupervisor {
     if (this.answering.has(id)) return null;
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
+    try {
+      this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
+    } catch { /* non-fatal */ }
     if (question.kind === "self-fix" && (question.options ?? []).includes(answer)) return this.selfFixHub.answer(id, answer);
     if (answer === "dismiss") return { question: this.dismissQuestion(id), delivery: null };
     // A blanket answer ("Approve recommended choices", "Answer all
@@ -6564,6 +6573,44 @@ export class FleetSupervisor {
     return outcomes;
   }
 
+  async reconcileUrgentDeadlines({ started = this.now() } = {}) {
+    const notifyPrefs = this.store.preferences();
+    if (notifyPrefs.cadence === "off") return [];
+    const quiet = this.proactiveQuietHours ?? this.config?.notify?.quietHours ?? this.config?.limits?.quietHours ?? DEFAULTS.quietHours;
+    const tz = this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config);
+    const inQuietHours = this.proactiveRespectQuietHours !== false
+      && String(process.env.OPENAGI_PROACTIVE_QUIET_HOURS ?? "").trim().toLowerCase() !== "off"
+      && isQuietHour(new Date(started), quiet, tz);
+    const due = this.activeWork?.evaluateUrgentEscalations?.({
+      nowMs: started,
+      quietHours: inQuietHours,
+      maxPerPass: 2
+    }) ?? [];
+    if (!due.length) return [];
+    const emitted = [];
+    for (const { item, decision } of due) {
+      const postRes = await this.postSupervisorChatUpdate(decision.message, {
+        dedupeKey: decision.dedupeKey,
+        minGapMs: 10 * MIN,
+        proactive: true,
+        metadata: {
+          kind: `urgency_${decision.action}`,
+          goalId: item.id,
+          project: item.project,
+          customer: item.customer ?? null,
+          urgency: item.urgency ?? "normal",
+          deadlineAt: item.deadlineAt ?? null
+        }
+      });
+      if (postRes?.deferred === true) continue;
+      if (postRes?.posted === true || postRes?.suppressed === true) {
+        this.activeWork.commitEscalationState(item.id, decision.nextEscalation);
+        emitted.push({ itemId: item.id, action: decision.action, posted: postRes?.posted === true });
+      }
+    }
+    return emitted;
+  }
+
   // Sessions this machine's own scan saw running; null when it has no scan.
   runningSessionCount(snapshot) {
     const raw = snapshot?.counts?.byState?.running ?? snapshot?.counts?.byWatch?.working ?? snapshot?.counts?.running;
@@ -7462,8 +7509,8 @@ export class FleetSupervisor {
     return this.store.organization();
   }
 
-  upsertProject({ name, theme = null, alias = null } = {}) {
-    const project = this.store.upsertProject({ name, theme });
+  upsertProject({ name, theme = null, alias = null, pinned = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
+    const project = this.store.upsertProject({ name, theme, pinned, priority, deadlineAt, goal, matchers });
     if (typeof alias === "string" && alias.trim()) {
       this.store.setProjectAlias(alias, project.name);
     }
@@ -10535,6 +10582,7 @@ export class FleetSupervisor {
     }
     try {
       await this.reconcileFollowThroughWatches({ byKey, items, started });
+      await this.reconcileUrgentDeadlines({ started });
       await this.maybePostProactiveSupervisorDigest({
         snapshot,
         started,

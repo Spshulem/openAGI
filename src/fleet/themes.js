@@ -7,6 +7,72 @@ import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, startPa
 import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
+import { describeSchedule } from "../scheduled-prompt.js";
+
+const PROJECT_PRIORITY_RANK = Object.freeze({ asap: 3, critical: 3, high: 2, normal: 1, low: 0 });
+
+function projectPriorityRank(raw) {
+  return PROJECT_PRIORITY_RANK[String(raw ?? "normal").trim().toLowerCase()] ?? 1;
+}
+
+function textMatchesPattern(haystack, rawMatcher) {
+  const m = String(rawMatcher ?? "").trim();
+  if (!m || !haystack) return false;
+  const hay = String(haystack);
+  if (/^#\d+$/.test(m)) {
+    const escaped = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|[^\\w])${escaped}(?!\\d)`, "i").test(hay);
+  }
+  const escaped = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (/^[a-z0-9]/i.test(m) && /[a-z0-9]$/i.test(m)) {
+    return new RegExp(`\\b${escaped}\\b`, "i").test(hay);
+  }
+  return hay.toLowerCase().includes(m.toLowerCase());
+}
+
+function sessionMatchesProjectMatchers(session, matchers = []) {
+  if (!Array.isArray(matchers) || !matchers.length || !session) return false;
+  const hay = [
+    session.title,
+    session.branch,
+    session.snippet,
+    session.cwd,
+    session.workspace,
+    ...(Array.isArray(session.prRefs) ? session.prRefs : [])
+  ].filter(Boolean).join("\n");
+  return matchers.some((m) => textMatchesPattern(hay, m));
+}
+
+function activeWorkMatchesProject(item, ws) {
+  if (!item || !ws) return false;
+  const itemProjSlug = slugify(item.project || "");
+  const itemCustSlug = slugify(item.customer || "");
+  if (itemProjSlug && itemProjSlug === ws.id) return true;
+  if (itemCustSlug && itemCustSlug === ws.id) return true;
+  if (Array.isArray(ws.matchers) && ws.matchers.length) {
+    const hay = [item.project, item.customer, item.theme, item.goal, item.prRef, item.nextAction].filter(Boolean).join("\n");
+    return ws.matchers.some((m) => textMatchesPattern(hay, m));
+  }
+  return false;
+}
+
+function cronJobMatchesProject(job, ws) {
+  if (!job || job.task !== "prompt" || !ws) return false;
+  const jobProjSlug = slugify(job.input?.project || "");
+  if (jobProjSlug && jobProjSlug === ws.id) return true;
+  const hay = `${job.name ?? ""}\n${job.input?.prompt ?? ""}`;
+  if (Array.isArray(ws.matchers) && ws.matchers.length) {
+    if (ws.matchers.some((m) => textMatchesPattern(hay, m))) return true;
+  }
+  return Boolean(ws.name && ws.name.length >= 3 && textMatchesPattern(hay, ws.name));
+}
+
+function formatDeadlineShort(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+}
 
 // Valid Paseo WorkspaceLabelColor enum values from `@getpaseo/protocol`.
 export const PASEO_LABEL_COLORS = Object.freeze([
@@ -289,6 +355,11 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         latestActivityAt: base.latestActivityAt ?? null,
         recentChats: [],
         customThemes: [],
+        pinned: Boolean(base.pinned),
+        priority: String(base.priority ?? "normal").toLowerCase(),
+        deadlineAt: base.deadlineAt ?? null,
+        goal: base.goal ?? null,
+        matchers: Array.isArray(base.matchers) ? [...base.matchers] : [],
         source: base.source ?? "auto"
       };
       workspacesById.set(id, ws);
@@ -296,20 +367,114 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
       if (!ws.repo && base.repo) ws.repo = base.repo;
       if (!ws.defaultTarget && base.defaultTarget) ws.defaultTarget = base.defaultTarget;
       if (base.source === "openagi") ws.source = "openagi";
+      if (base.pinned === true) ws.pinned = true;
+      if (base.priority && projectPriorityRank(base.priority) > projectPriorityRank(ws.priority)) {
+        ws.priority = String(base.priority).toLowerCase();
+      }
+      if (base.deadlineAt && (!ws.deadlineAt || Date.parse(base.deadlineAt) < Date.parse(ws.deadlineAt))) {
+        ws.deadlineAt = base.deadlineAt;
+      }
+      if (base.goal && !ws.goal) ws.goal = base.goal;
+      if (Array.isArray(base.matchers) && base.matchers.length) {
+        const existing = new Set((ws.matchers ?? []).map((m) => m.toLowerCase()));
+        for (const m of base.matchers) {
+          if (m && !existing.has(String(m).toLowerCase())) {
+            ws.matchers.push(m);
+            existing.add(String(m).toLowerCase());
+          }
+        }
+      }
     }
     return ws;
+  };
+
+  // Register explicit OpenAGI projects first so their matchers, pinning,
+  // priority, and deadlines participate when sessions roll into projects.
+  const customProjectsWithMatchers = [];
+  for (const custom of org.projects ?? []) {
+    if (!custom?.name) continue;
+    if (project && slugify(project) !== slugify(custom.name) && !custom.name.toLowerCase().includes(String(project).trim().toLowerCase())) {
+      continue;
+    }
+    const bucket = ensureWorkspaceBucket(custom.name, {
+      id: custom.id,
+      pinned: custom.pinned === true,
+      priority: custom.priority ?? "normal",
+      deadlineAt: custom.deadlineAt ?? null,
+      goal: custom.goal ?? null,
+      matchers: Array.isArray(custom.matchers) ? custom.matchers : [],
+      source: "openagi"
+    });
+    for (const t of custom.themes ?? []) {
+      if (t?.name && !bucket.customThemes.some((x) => slugify(x.name) === slugify(t.name))) {
+        bucket.customThemes.push({ id: t.id || slugify(t.name), name: t.name });
+      }
+    }
+    if (bucket.matchers.length) {
+      customProjectsWithMatchers.push(bucket);
+    }
+  }
+  customProjectsWithMatchers.sort((a, b) =>
+    (Number(b.pinned) - Number(a.pinned))
+    || (projectPriorityRank(b.priority) - projectPriorityRank(a.priority))
+  );
+
+  // Also promote pinned or ASAP Active Work customer/project initiatives so
+  // urgent work (e.g. Brex, Loopit) surfaces as a first-class project instead
+  // of being buried inside a monorepo bucket.
+  const activeWorkItems = (Array.isArray(supervisor?.activeWork?.state?.items) ? supervisor.activeWork.state.items : [])
+    .filter((item) => item && item.state !== "done" && !item.archivedAt);
+  for (const item of activeWorkItems) {
+    const urgency = String(item.urgency ?? "normal").toLowerCase();
+    const isPromoted = item.pinned === true || urgency === "asap" || urgency === "critical";
+    if (!isPromoted) continue;
+    const initName = String(item.customer || item.project || "").trim();
+    if (!initName || slugify(initName) === "general") continue;
+    if (project && slugify(project) !== slugify(initName) && !initName.toLowerCase().includes(String(project).trim().toLowerCase())) {
+      continue;
+    }
+    const matchers = item.customer ? [item.customer] : [];
+    const bucket = ensureWorkspaceBucket(initName, {
+      pinned: item.pinned === true,
+      priority: urgency === "critical" ? "asap" : urgency,
+      deadlineAt: item.deadlineAt ?? null,
+      goal: item.goal ?? null,
+      matchers,
+      source: "openagi"
+    });
+    if (matchers.length && !customProjectsWithMatchers.includes(bucket)) {
+      customProjectsWithMatchers.push(bucket);
+    }
+  }
+
+  const addReferencedPrs = (bucket, prRefs = []) => {
+    if (!Array.isArray(prRefs) || !prRefs.length) return;
+    const seen = new Set(bucket.referencedPrs ?? []);
+    for (const ref of prRefs) {
+      if (ref && !seen.has(ref)) {
+        bucket.referencedPrs.push(ref);
+        seen.add(ref);
+      }
+    }
   };
 
   for (const ws of wsResult.workspaces ?? []) {
     const bucket = ensureWorkspaceBucket(ws.name, ws);
     for (const session of ws.recentChats ?? []) {
       const override = threadAssignments[session.key] ?? null;
-      const targetWs = override?.project && slugify(override.project) !== bucket.id
-        ? ensureWorkspaceBucket(override.project, { source: "openagi" })
-        : bucket;
+      let targetWs = bucket;
+      if (override?.project && slugify(override.project) !== bucket.id) {
+        targetWs = ensureWorkspaceBucket(override.project, { source: "openagi" });
+      } else if (!override?.project && customProjectsWithMatchers.length) {
+        const matchedCustom = customProjectsWithMatchers.find(
+          (customBucket) => customBucket.id !== bucket.id && sessionMatchesProjectMatchers(session, customBucket.matchers)
+        );
+        if (matchedCustom) targetWs = matchedCustom;
+      }
       targetWs.recentChats.push(
         override ? { ...session, __openagiTheme: override.theme ?? null, __openagiProject: override.project ?? null } : session
       );
+      addReferencedPrs(targetWs, session.prRefs);
       targetWs.counts.total += 1;
       if (session.state === "running" || session.state === "waiting") targetWs.counts.running += 1;
       else if (session.state === "sleeping") targetWs.counts.sleeping += 1;
@@ -317,19 +482,6 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
       else targetWs.counts.idle += 1;
       if (!targetWs.latestActivityAt || String(session.lastActivityAt ?? "") > targetWs.latestActivityAt) {
         targetWs.latestActivityAt = session.lastActivityAt ?? targetWs.latestActivityAt;
-      }
-    }
-  }
-
-  for (const custom of org.projects ?? []) {
-    if (!custom?.name) continue;
-    if (project && slugify(project) !== slugify(custom.name) && !custom.name.toLowerCase().includes(String(project).trim().toLowerCase())) {
-      continue;
-    }
-    const bucket = ensureWorkspaceBucket(custom.name, { id: custom.id, source: "openagi" });
-    for (const t of custom.themes ?? []) {
-      if (t?.name && !bucket.customThemes.some((x) => slugify(x.name) === slugify(t.name))) {
-        bucket.customThemes.push({ id: t.id || slugify(t.name), name: t.name });
       }
     }
   }
@@ -360,6 +512,14 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
   let totalRunning = 0;
   let totalOverlaps = 0;
   const projects = [];
+  const prLookup = supervisor?.lastPrReads instanceof Map ? supervisor.lastPrReads : new Map();
+  const allCronJobs = (() => {
+    try {
+      return supervisor?.runtime?.cron?.listJobs?.() ?? [];
+    } catch {
+      return [];
+    }
+  })();
 
   for (const ws of workspacesById.values()) {
     totalRunning += ws.counts?.running ?? 0;
@@ -490,22 +650,161 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
     totalThemes += themes.length;
     const projectCards = [...projectCardMap.values()];
 
+    // Match Active Work goals, PR progress, and recurring schedules for this project.
+    const matchedWork = activeWorkItems.filter((item) => activeWorkMatchesProject(item, ws));
+    matchedWork.sort((a, b) =>
+      (Number(b.pinned === true) - Number(a.pinned === true))
+      || (projectPriorityRank(b.urgency) - projectPriorityRank(a.urgency))
+      || ((Date.parse(a.deadlineAt ?? "") || Number.MAX_SAFE_INTEGER) - (Date.parse(b.deadlineAt ?? "") || Number.MAX_SAFE_INTEGER))
+      || String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""))
+    );
+    const workActive = matchedWork.filter((i) => i.state === "active").length;
+    const workBlocked = matchedWork.filter((i) => i.state === "blocked").length;
+    const workUrgent = matchedWork.filter((i) => i.pinned === true || projectPriorityRank(i.urgency) >= 2).length;
+    const workDeadlines = matchedWork
+      .map((i) => i.deadlineAt)
+      .filter((d) => Number.isFinite(Date.parse(String(d ?? ""))))
+      .sort((a, b) => Date.parse(a) - Date.parse(b));
+    const effectiveDeadline = [ws.deadlineAt, workDeadlines[0]]
+      .filter((d) => Number.isFinite(Date.parse(String(d ?? ""))))
+      .sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
+    const effectivePriority = matchedWork.reduce(
+      (best, item) => (projectPriorityRank(item.urgency) > projectPriorityRank(best) ? String(item.urgency).toLowerCase() : best),
+      ws.priority ?? "normal"
+    );
+
+    const prRefSet = new Set(ws.referencedPrs ?? []);
+    const prEvidenceByRef = new Map();
+    for (const item of matchedWork) {
+      if (item.prRef) prRefSet.add(item.prRef);
+      for (const link of item.evidenceLinks ?? []) {
+        if (link?.kind === "pr" && link.ref) {
+          prRefSet.add(link.ref);
+          if (!prEvidenceByRef.has(link.ref)) prEvidenceByRef.set(link.ref, link);
+        }
+      }
+    }
+    let prOpen = 0;
+    let prReady = 0;
+    let prCiFailing = 0;
+    let prBlocked = 0;
+    let prMerged = 0;
+    const prEntries = [];
+    for (const ref of prRefSet) {
+      const live = prLookup.get(ref) ?? null;
+      const ev = prEvidenceByRef.get(ref) ?? null;
+      const prState = String(live?.state ?? ev?.state ?? "OPEN").toUpperCase();
+      const ciState = String(live?.ci?.state ?? live?.ciState ?? ev?.ciState ?? "").toUpperCase();
+      const isDraft = Boolean(live?.isDraft ?? ev?.isDraft);
+      const mergeState = String(live?.mergeState ?? ev?.mergeState ?? "").toUpperCase();
+      if (prState === "MERGED") {
+        prMerged += 1;
+      } else if (prState !== "CLOSED") {
+        prOpen += 1;
+        if (["FAILURE", "ERROR"].includes(ciState)) prCiFailing += 1;
+        else if (!isDraft && ["SUCCESS", "PASS", "NEUTRAL", "NONE", ""].includes(ciState) && mergeState !== "DIRTY") prReady += 1;
+        else if (mergeState === "DIRTY" || mergeState === "BLOCKED") prBlocked += 1;
+      }
+      prEntries.push({
+        ref,
+        state: prState,
+        ciState: ciState || null,
+        isDraft,
+        url: live?.url ?? ev?.url ?? null,
+        title: live?.title ?? ev?.label ?? null
+      });
+    }
+
+    const matchedSchedules = allCronJobs
+      .filter((job) => cronJobMatchesProject(job, ws))
+      .slice(0, 8)
+      .map((job) => ({
+        id: job.id,
+        name: job.name ?? "Scheduled routine",
+        enabled: job.enabled !== false,
+        schedule: describeSchedule(job),
+        nextRunAt: job.nextRunAt ?? null,
+        lastRunAt: job.lastRunAt ?? null
+      }));
+
+    const headlineParts = [];
+    if (effectivePriority === "asap") headlineParts.push("ASAP");
+    else if (effectivePriority === "high") headlineParts.push("High priority");
+    const dueLabel = formatDeadlineShort(effectiveDeadline);
+    if (dueLabel) headlineParts.push(`Due ${dueLabel}`);
+    if (ws.counts.running > 0) headlineParts.push(`${ws.counts.running} active`);
+    if (prOpen > 0) {
+      headlineParts.push(prReady > 0 ? `${prOpen} PR${prOpen === 1 ? "" : "s"} (${prReady} ready)` : `${prOpen} open PR${prOpen === 1 ? "" : "s"}`);
+    }
+    if (matchedWork.length > 0) {
+      headlineParts.push(`${matchedWork.length} tracked goal${matchedWork.length === 1 ? "" : "s"}`);
+    }
+    const activeSchedCount = matchedSchedules.filter((s) => s.enabled).length;
+    if (activeSchedCount > 0) {
+      headlineParts.push(`${activeSchedCount} recurring`);
+    }
+
     projects.push({
       id: ws.id,
       name: ws.name,
       supervisorTitle: `${ws.name} Supervisor`,
       repo: ws.repo ?? null,
+      pinned: ws.pinned === true,
+      priority: effectivePriority,
+      deadlineAt: effectiveDeadline,
+      goal: ws.goal ?? matchedWork[0]?.goal ?? null,
+      matchers: ws.matchers ?? [],
+      monitoringHeadline: headlineParts.join(" · ") || null,
       counts: ws.counts,
       needsYouCount: projectCards.length,
       defaultTarget: ws.defaultTarget ?? null,
       hosts: ws.hosts ?? [],
       overlaps: ws.overlaps ?? [],
-      referencedPrs: ws.referencedPrs ?? [],
+      referencedPrs: [...prRefSet].slice(0, 40),
+      prSummary: {
+        total: prEntries.length,
+        open: prOpen,
+        ready: prReady,
+        ciFailing: prCiFailing,
+        blocked: prBlocked,
+        merged: prMerged,
+        prs: prEntries.slice(0, 12)
+      },
+      activeWork: {
+        total: matchedWork.length,
+        active: workActive,
+        blocked: workBlocked,
+        urgent: workUrgent,
+        nextDeadlineAt: effectiveDeadline,
+        items: matchedWork.slice(0, 8).map((item) => ({
+          id: item.id,
+          goal: clampText(item.goal, 140),
+          state: item.state,
+          workflowStage: item.workflowStage ?? null,
+          urgency: item.urgency ?? "normal",
+          deadlineAt: item.deadlineAt ?? null,
+          pinned: item.pinned === true,
+          prRef: item.prRef ?? null,
+          blocker: item.blocker ? clampText(item.blocker, 140) : null,
+          nextAction: item.nextAction ? clampText(item.nextAction, 140) : null,
+          lastMeaningfulProgressAt: item.lastMeaningfulProgress?.at ?? item.lastMeaningfulProgressAt ?? null
+        }))
+      },
+      schedules: matchedSchedules,
       latestActivityAt: ws.latestActivityAt ?? null,
       cards: projectCards,
       themes
     });
   }
+
+  projects.sort((a, b) =>
+    (Number(b.pinned === true) - Number(a.pinned === true))
+    || (projectPriorityRank(b.priority) - projectPriorityRank(a.priority))
+    || ((Date.parse(a.deadlineAt ?? "") || Number.MAX_SAFE_INTEGER) - (Date.parse(b.deadlineAt ?? "") || Number.MAX_SAFE_INTEGER))
+    || (b.needsYouCount - a.needsYouCount)
+    || ((b.counts?.running ?? 0) - (a.counts?.running ?? 0))
+    || (((b.activeWork?.total ?? 0) + (b.prSummary?.open ?? 0) + (b.counts?.total ?? 0)) - ((a.activeWork?.total ?? 0) + (a.prSummary?.open ?? 0) + (a.counts?.total ?? 0)))
+  );
 
   const actionableCards = openCards.filter((c) => c?.kind !== "preference");
 

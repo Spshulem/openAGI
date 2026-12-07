@@ -1620,6 +1620,27 @@ export class AbiRuntime {
     // Whatever could not be sent still reaches the owner's feed (Mac
     // notification, phone), instead of sitting unread in a session.
     if (!result.delivered) this.noticeScheduledRun(job, result.reply);
+    // Also surface Supervisor-originated scheduled runs (e.g. weekly SEO review,
+    // daily blog check, video performance digest) into the Supervisor chat feed
+    // when available so the owner sees them directly in OpenAGI.
+    if (
+      !result.delivered
+      && typeof this.fleet?.postSupervisorChatUpdate === "function"
+      && String(result?.reply ?? "").trim()
+      && (input.sessionId === "devices:supervisor:main" || Boolean(input.project))
+    ) {
+      try {
+        const heading = input.project
+          ? `**Scheduled check — ${input.project} (${job.name ?? "Routine"})**`
+          : `**Scheduled check — ${job.name ?? "Routine"}**`;
+        await this.fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, 1400)}`, {
+          dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
+          minGapMs: 60_000,
+          proactive: false,
+          metadata: { kind: "scheduled_routine", scheduledJobId: job.id, project: input.project ?? null }
+        });
+      } catch { /* best-effort */ }
+    }
   }
 
   noticeScheduledRun(job, text) {

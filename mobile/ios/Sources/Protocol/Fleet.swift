@@ -2216,17 +2216,141 @@ public struct FleetThemeGroup: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct FleetProjectPrSummary: Decodable, Sendable, Equatable {
+    public var total: Int
+    public var open: Int
+    public var ready: Int
+    public var ciFailing: Int
+    public var blocked: Int
+    public var merged: Int
+
+    public init(total: Int = 0, open: Int = 0, ready: Int = 0, ciFailing: Int = 0, blocked: Int = 0, merged: Int = 0) {
+        self.total = total
+        self.open = open
+        self.ready = ready
+        self.ciFailing = ciFailing
+        self.blocked = blocked
+        self.merged = merged
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case total, open, ready, ciFailing, blocked, merged
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        total = c.lenient(Int.self, .total) ?? 0
+        open = c.lenient(Int.self, .open) ?? 0
+        ready = c.lenient(Int.self, .ready) ?? 0
+        ciFailing = c.lenient(Int.self, .ciFailing) ?? 0
+        blocked = c.lenient(Int.self, .blocked) ?? 0
+        merged = c.lenient(Int.self, .merged) ?? 0
+    }
+}
+
+public struct FleetProjectWorkItem: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var goal: String
+    public var state: String?
+    public var workflowStage: String?
+    public var urgency: String?
+    public var deadlineAt: String?
+    public var pinned: Bool
+    public var prRef: String?
+    public var blocker: String?
+    public var nextAction: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, goal, state, workflowStage, urgency, deadlineAt, pinned, prRef, blocker, nextAction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenient(String.self, .id) ?? UUID().uuidString
+        goal = c.lenient(String.self, .goal) ?? ""
+        state = c.lenient(String.self, .state)
+        workflowStage = c.lenient(String.self, .workflowStage)
+        urgency = c.lenient(String.self, .urgency)
+        deadlineAt = c.lenient(String.self, .deadlineAt)
+        pinned = c.lenient(Bool.self, .pinned) ?? false
+        prRef = c.lenient(String.self, .prRef)
+        blocker = c.lenient(String.self, .blocker)
+        nextAction = c.lenient(String.self, .nextAction)
+    }
+}
+
+public struct FleetProjectActiveWorkSummary: Decodable, Sendable, Equatable {
+    public var total: Int
+    public var active: Int
+    public var blocked: Int
+    public var urgent: Int
+    public var nextDeadlineAt: String?
+    public var items: [FleetProjectWorkItem]
+
+    public init(total: Int = 0, active: Int = 0, blocked: Int = 0, urgent: Int = 0, nextDeadlineAt: String? = nil, items: [FleetProjectWorkItem] = []) {
+        self.total = total
+        self.active = active
+        self.blocked = blocked
+        self.urgent = urgent
+        self.nextDeadlineAt = nextDeadlineAt
+        self.items = items
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case total, active, blocked, urgent, nextDeadlineAt, items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        total = c.lenient(Int.self, .total) ?? 0
+        active = c.lenient(Int.self, .active) ?? 0
+        blocked = c.lenient(Int.self, .blocked) ?? 0
+        urgent = c.lenient(Int.self, .urgent) ?? 0
+        nextDeadlineAt = c.lenient(String.self, .nextDeadlineAt)
+        items = c.lenientList(FleetProjectWorkItem.self, .items)
+    }
+}
+
+public struct FleetProjectScheduleItem: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var enabled: Bool
+    public var schedule: String?
+    public var nextRunAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, enabled, schedule, nextRunAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenient(String.self, .id) ?? UUID().uuidString
+        name = c.lenient(String.self, .name) ?? "Scheduled routine"
+        enabled = c.lenient(Bool.self, .enabled) ?? true
+        schedule = c.lenient(String.self, .schedule)
+        nextRunAt = c.lenient(String.self, .nextRunAt)
+    }
+}
+
 public struct FleetProjectGroup: Decodable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
     public var supervisorTitle: String
     public var repo: String?
+    public var pinned: Bool
+    public var priority: String?
+    public var deadlineAt: String?
+    public var goal: String?
+    public var monitoringHeadline: String?
     public var counts: FleetHierarchyCounts
     public var needsYouCount: Int
+    public var prSummary: FleetProjectPrSummary?
+    public var activeWork: FleetProjectActiveWorkSummary?
+    public var schedules: [FleetProjectScheduleItem]
     public var themes: [FleetThemeGroup]
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, supervisorTitle, repo, counts, needsYouCount, themes
+        case id, name, supervisorTitle, repo, pinned, priority, deadlineAt, goal, monitoringHeadline, counts, needsYouCount, prSummary, activeWork, schedules, themes
     }
 
     public init(from decoder: Decoder) throws {
@@ -2236,8 +2360,16 @@ public struct FleetProjectGroup: Decodable, Sendable, Equatable, Identifiable {
         name = resolvedName
         supervisorTitle = c.lenient(String.self, .supervisorTitle) ?? "\(resolvedName) Supervisor"
         repo = c.lenient(String.self, .repo)
+        pinned = c.lenient(Bool.self, .pinned) ?? false
+        priority = c.lenient(String.self, .priority)
+        deadlineAt = c.lenient(String.self, .deadlineAt)
+        goal = c.lenient(String.self, .goal)
+        monitoringHeadline = c.lenient(String.self, .monitoringHeadline)
         counts = c.lenient(FleetHierarchyCounts.self, .counts) ?? FleetHierarchyCounts()
         needsYouCount = c.lenient(Int.self, .needsYouCount) ?? 0
+        prSummary = c.lenient(FleetProjectPrSummary.self, .prSummary)
+        activeWork = c.lenient(FleetProjectActiveWorkSummary.self, .activeWork)
+        schedules = c.lenientList(FleetProjectScheduleItem.self, .schedules)
         themes = c.lenientList(FleetThemeGroup.self, .themes)
     }
 }

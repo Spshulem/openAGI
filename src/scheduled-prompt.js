@@ -52,11 +52,15 @@ export function scheduledPromptSpec(args, context = {}) {
   if (args.days !== undefined && args.days !== null && key !== 'dailyAt') throw new Error('days only applies with dailyAt.');
   const days = key === 'dailyAt' ? parseScheduleDays(args.days) : null;
   const channel = String(args.channel ?? '').trim() || context.channel || 'local';
+  const project = typeof args.project === 'string' && args.project.trim()
+    ? args.project.trim().replace(/^#/, '').slice(0, 80)
+    : null;
   const input = {
     prompt, channel,
     target: args.target || context.from || context.target || null,
     agentId: context.agentId ?? 'main', sessionId: context.sessionId,
     oneShot: key === 'delaySeconds',
+    ...(project ? { project } : {}),
     // Only the authenticated owner's own turn marks a schedule as theirs. The
     // runtime uses it to skip the scrutiny throttle when the job fires; gated
     // tools still wait for approval because nobody is present to approve.

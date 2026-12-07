@@ -3619,6 +3619,66 @@ private struct ActiveSessionsSheet: View {
                 }
             }
 
+            if let work = project.activeWork, !work.items.isEmpty {
+                Section("Tracked Goals (\(work.total))") {
+                    ForEach(work.items) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(item.goal)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(2)
+                                Spacer()
+                                if item.urgency == "asap" {
+                                    Text("ASAP")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(Theme.alert)
+                                } else if item.urgency == "high" {
+                                    Text("HIGH")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Theme.caution)
+                                }
+                            }
+                            if let blocker = item.blocker, !blocker.isEmpty {
+                                Text("Blocked: \(blocker)")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.alert)
+                                    .lineLimit(2)
+                            } else if let nextAction = item.nextAction, !nextAction.isEmpty {
+                                Text("Next: \(nextAction)")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            if !project.schedules.isEmpty {
+                Section("Recurring & Monitoring (\(project.schedules.count))") {
+                    ForEach(project.schedules) { sched in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sched.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.ink)
+                                if let label = sched.schedule, !label.isEmpty {
+                                    Text(label)
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.muted)
+                                }
+                            }
+                            Spacer()
+                            Text(sched.enabled ? "Active" : "Paused")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(sched.enabled ? Theme.live : Theme.muted)
+                        }
+                    }
+                }
+            }
+
             ForEach(project.themes) { theme in
                 Section("\(theme.name) (\(theme.counts.total))") {
                     ForEach(theme.sessions) { item in
@@ -3668,21 +3728,40 @@ private struct ActiveSessionsSheet: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
-                                Text(project.supervisorTitle)
+                                if project.pinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.caution)
+                                }
+                                Text(project.name)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(Theme.ink)
+                                if project.priority == "asap" {
+                                    Text("ASAP")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(Theme.alert)
+                                }
                                 Spacer()
                                 if project.counts.running > 0 {
                                     Text("\(project.counts.running) active")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Theme.live)
+                                } else if let prOpen = project.prSummary?.open, prOpen > 0 {
+                                    Text("\(prOpen) PR\(prOpen == 1 ? "" : "s")")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.ink)
                                 } else {
                                     Text("\(project.counts.total) chats")
                                         .font(.caption)
                                         .foregroundStyle(Theme.muted)
                                 }
                             }
-                            if !project.themes.isEmpty {
+                            if let headline = project.monitoringHeadline, !headline.isEmpty {
+                                Text(headline)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(1)
+                            } else if !project.themes.isEmpty {
                                 Text(project.themes.prefix(3).map(\.name).joined(separator: " · "))
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
