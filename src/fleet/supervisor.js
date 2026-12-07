@@ -8745,8 +8745,10 @@ export class FleetSupervisor {
     const paseoKeys = [...new Set(open.map((q) => q.threadKey).filter((k) => String(k).startsWith("paseo:")))];
     const freshByKey = new Map();
     const resolvedFactory = factory ?? this.deps.paseoFactory;
+    this.reconcileTimelineBackoff ??= new Map();
+    const activeProbeKeys = paseoKeys.filter((k) => now >= (this.reconcileTimelineBackoff.get(k) ?? 0));
 
-    if (paseoKeys.length > 0 && this.config?.paseo?.enabled) {
+    if (activeProbeKeys.length > 0 && this.config?.paseo?.enabled) {
       try {
         const probeCfg = {
           ...this.config,
@@ -8759,7 +8761,7 @@ export class FleetSupervisor {
             if (!apiBySrv.has(sid)) apiBySrv.set(sid, hostApi(client, sid, directory));
             return apiBySrv.get(sid);
           };
-          await Promise.all(paseoKeys.slice(0, 12).map(async (tKey) => {
+          await Promise.all(activeProbeKeys.slice(0, 12).map(async (tKey) => {
             const parsed = parsePaseoThreadKey(tKey);
             if (!parsed) return;
             try {
@@ -8767,12 +8769,26 @@ export class FleetSupervisor {
               const ref = api.agents.ref(parsed.agentId);
               const hist = await ref.timeline.refetch({ direction: "tail", limit: 8 });
               signal.throwIfAborted();
+              if (hist?.error || !Array.isArray(hist?.entries)) {
+                const errMsg = typeof hist?.error === "string" ? hist.error : String(hist?.error?.message ?? "");
+                const permanent = /failed to resume .*thread|codexappserverrpcerror|no rollout found|thread .*not found/i.test(errMsg)
+                  || Number(hist?.error?.code) === -32600;
+                this.reconcileTimelineBackoff.set(tKey, now + (permanent ? 6 * 3600_000 : 2 * 60_000));
+                return;
+              }
+              this.reconcileTimelineBackoff.delete(tKey);
               const agent = hist?.agent ?? ref.current();
               if (!agent) return;
-              const fresh = paseoThread(agent, parsed.serverId, Array.isArray(hist?.entries) ? hist.entries : [], true);
+              const fresh = paseoThread(agent, parsed.serverId, hist.entries, true);
               this.recordDiscoveredThread(fresh);
               freshByKey.set(tKey, { agent, thread: fresh });
-            } catch { /* ignore single unreachable host/thread */ }
+            } catch (err) {
+              if (signal.aborted) return;
+              const errMsg = `${err?.name ?? ""} ${err?.message ?? ""}`;
+              const permanent = /failed to resume .*thread|codexappserverrpcerror|no rollout found|thread .*not found/i.test(errMsg)
+                || Number(err?.code) === -32600;
+              this.reconcileTimelineBackoff.set(tKey, now + (permanent ? 6 * 3600_000 : 2 * 60_000));
+            }
           }));
         }, resolvedFactory);
       } catch { /* Paseo unavailable: fall back to in-memory knownThreads */ }

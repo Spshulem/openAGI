@@ -944,6 +944,15 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
               new Promise((_, reject) => { historyTimer = setTimeout(() => reject(new Error("History timed out")), batchTimeoutMs); })
             ]).finally(() => clearTimeout(historyTimer));
             signal.throwIfAborted();
+            if (history?.error) {
+              const errMsg = typeof history.error === "string"
+                ? history.error
+                : (history.error?.message ?? "Paseo timeline unavailable");
+              const err = new Error(errMsg || "Paseo timeline unavailable");
+              if (history.error && typeof history.error === "object" && "code" in history.error) err.code = history.error.code;
+              throw err;
+            }
+            if (!Array.isArray(history?.entries)) throw new Error("Paseo timeline unavailable");
             row.agent = history.agent ?? a;
             let lastUserIdx = -1;
             for (let i = history.entries.length - 1; i >= 0; i--) {
