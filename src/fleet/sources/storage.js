@@ -58,6 +58,7 @@ export function storagePaths(config) {
     sdTrash: path.join(sd, ".Trashes", String(uid)),
     archiveDir: path.join(sd, "OpenAGI-Archive", "Downloads"),
     rustupTmp: path.join(home, ".rustup", "tmp"),
+    systemTmp: config.storage.tmpDir ?? null,
     derivedData: [path.join(home, "Library", "Developer", "Xcode", "DerivedData"), path.join(sd, "codex-derived-data")],
     repoRoots: [path.join(home, "conductor", "repos")],
     // depth: how far below the root each worktree sits. A dir there with no
@@ -68,6 +69,8 @@ export function storagePaths(config) {
       { dir: path.join(home, "Dev", "bbapp-worktrees"), depth: 1 },
       { dir: path.join(home, "Dev", "worktrees"), depth: 1 },
       { dir: path.join(home, "conductor", "workspaces"), depth: 2 },
+      { dir: path.join(home, "paseo", "worktrees"), depth: 2 },
+      { dir: path.join(home, ".paseo", "worktrees"), depth: 2 },
       { dir: path.join(sd, "codex-worktrees"), depth: 1 }
     ],
     marker: path.join(sd, ".codex-xtra-volume-identity"),
@@ -151,12 +154,46 @@ export async function readVolumes(config, deps = {}, { recordedIdentity = null }
 
 // ─── in-use and process snapshots ────────────────────────────────────────
 
+// Linux native fallback when `lsof` is not installed: reads /proc/<pid>/cwd
+// and /proc/<pid>/fd/* directly without external binaries.
+export async function readProcOpenPaths(procRoot = "/proc") {
+  const pids = await fsp.readdir(procRoot);
+  const names = new Set();
+  const numericPids = pids.filter((name) => /^\d+$/.test(name));
+  for (let i = 0; i < numericPids.length; i += 64) {
+    await Promise.all(numericPids.slice(i, i + 64).map(async (pid) => {
+      const base = path.join(procRoot, pid);
+      const cwd = await fsp.readlink(path.join(base, "cwd")).catch(() => null);
+      if (cwd && cwd.startsWith("/")) names.add(cwd.replace(/ \(deleted\)$/, ""));
+      const fds = await fsp.readdir(path.join(base, "fd")).catch(() => []);
+      for (const fd of fds) {
+        const target = await fsp.readlink(path.join(base, "fd", fd)).catch(() => null);
+        if (target && target.startsWith("/")) names.add(target.replace(/ \(deleted\)$/, ""));
+      }
+    }));
+  }
+  if (!names.size) throw new Error("proc open-path scan returned empty");
+  return [...names].sort();
+}
+
+function isMissingBinaryResult(result) {
+  if (!result) return false;
+  if (result.code === 127) return true;
+  const msg = String(result.error?.code ?? result.error?.message ?? result.error ?? result.stderr ?? "");
+  return /\bENOENT\b|not found|No such file/i.test(msg);
+}
+
 // Every open file and process cwd, sorted for prefix lookups. A failed or
 // empty read throws: unknown is never "nothing open".
 export async function readOpenPaths(config, run = runCommand) {
   const result = await run(config.bins.lsof, ["-n", "-P", "-w", "-Fn"], { timeoutMs: 60_000, maxBytes: 64 * MB });
   const text = String(result?.stdout ?? "");
-  if (!result || result.timedOut || result.error || !text.includes("\nn/")) throw new Error(`lsof failed${result?.timedOut ? " (timed out)" : ""}`);
+  if (!result || result.timedOut || result.error || !text.includes("\nn/")) {
+    if (process.platform === "linux" && !result?.timedOut && isMissingBinaryResult(result) && fs.existsSync("/proc")) {
+      return readProcOpenPaths("/proc");
+    }
+    throw new Error(`lsof failed${result?.timedOut ? " (timed out)" : ""}`);
+  }
   const names = new Set();
   for (const line of text.split("\n")) if (line.startsWith("n/")) names.add(line.slice(1).replace(/ \(.*\)$/, ""));
   return [...names].sort();
@@ -756,6 +793,25 @@ async function scanToolTemp(ctx) {
       if (!idle.complete || ctx.now - Math.max(idle.newest, st.mtimeMs) < AGES.derivedIdleMs) continue;
       const bytes = await sizeOrSkip(p, st, ctx);
       if (bytes !== null) out.push(candidate("tool-temp", p, st, bytes, ctx));
+    }
+  }
+  // Linux /tmp stale user-owned files/dirs older than 7 days (never touches
+  // system sockets, other users' files, or anything open in /proc).
+  if (ctx.paths.systemTmp && !isInside(ctx.paths.home, ctx.paths.systemTmp)) {
+    const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+    const tmpSkip = /^(?:\.X11|\.ICE|\.font|\.XIM|systemd-private-|ssh-|tmux-|pulse-|snap-|dbus-)/;
+    let checked = 0;
+    for (const entry of await entries(ctx.paths.systemTmp)) {
+      if (checked >= 500 || ctx.clock() > ctx.deadline) break;
+      if (entry.isSymbolicLink() || entry.name.startsWith(TOMBSTONE_PREFIX) || tmpSkip.test(entry.name)) continue;
+      const p = path.join(ctx.paths.systemTmp, entry.name);
+      const st = await fsp.lstat(p).catch(() => null);
+      if (!st || (myUid !== null && st.uid !== myUid)) continue;
+      if (ctx.now - st.mtimeMs < AGES.partialMs) continue;
+      if (openUnder(ctx.open, p)) continue;
+      checked += 1;
+      const bytes = await sizeOrSkip(p, st, ctx);
+      if (bytes !== null && bytes >= MB) out.push(candidate("tool-temp", p, st, bytes, ctx));
     }
   }
   return out;

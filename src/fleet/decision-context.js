@@ -493,6 +493,74 @@ export function classifyAsk(question) {
   return "decision";
 }
 
+export function classifyPermissionScope(rawCommand, cwd = null) {
+  const cmd = String(rawCommand ?? "").trim().replace(/^Run\s+`([^`]+)`$/i, "$1").trim();
+  const folder = cwd ? String(cwd).split("/").filter(Boolean).slice(-2).join("/") : null;
+  if (!cmd) {
+    return { isHighRisk: false, scopeLabel: "Workspace tool step", blastRadius: "Runs one tool action in the agent's workspace." };
+  }
+  if (/\bkubectl\b/i.test(cmd) && /\bprod(?:uction)?\b/i.test(cmd)) {
+    const isExec = /\bexec\b/i.test(cmd);
+    const isEnvNamesOnly = isExec && /\benv\b/.test(cmd) && /\bcut\s+-d=\s+-f1\b/.test(cmd);
+    if (isEnvNamesOnly) {
+      return {
+        isHighRisk: true,
+        scopeLabel: "Production cluster (env variable names only)",
+        blastRadius: "Connects to a live production Kubernetes pod to list environment variable names (strips values with `cut -d= -f1`). Verify before allowing."
+      };
+    }
+    return {
+      isHighRisk: true,
+      scopeLabel: "Production Kubernetes cluster",
+      blastRadius: isExec
+        ? "Executes a command inside a live production Kubernetes pod. Verify the exact command before allowing."
+        : "Reads from the live production Kubernetes cluster."
+    };
+  }
+  if (/\bgh\s+workflow\s+run\b/i.test(cmd)) {
+    const ref = /--ref\s+([^\s]+)/i.exec(cmd)?.[1] || "default branch";
+    return {
+      isHighRisk: true,
+      scopeLabel: `GitHub Actions dispatch (${ref})`,
+      blastRadius: `Starts a remote CI workflow run on ${ref}; does not merge code or deploy to production by itself.`
+    };
+  }
+  if (/\b(?:git\s+push\b[^;\n]*(?:--force|-f)|gh\s+pr\s+merge\b|terraform\s+(?:apply|destroy)|pulumi\s+(?:up|destroy)|helm\s+(?:upgrade|install|uninstall))\b/i.test(cmd)) {
+    return {
+      isHighRisk: true,
+      scopeLabel: "Remote write / deploy / merge",
+      blastRadius: "Modifies remote repo or infrastructure state. Review the exact command before allowing."
+    };
+  }
+  if (/\brm\s+-rf\s+\/tmp\//i.test(cmd) && /\bgit\s+worktree\s+add\b/i.test(cmd)) {
+    return {
+      isHighRisk: false,
+      scopeLabel: "Isolated /tmp git worktree",
+      blastRadius: `Resets only a temporary folder under /tmp and checks out a clean branch worktree${folder ? ` from ${folder}` : ""}; does not alter your main checkout or production.`
+    };
+  }
+  if (
+    (/\bplaywright\b/i.test(cmd) && /--list\b/i.test(cmd))
+    || (/\bcurl\b/i.test(cmd) && !/\s(?:-X|--request)\s+(?:POST|PUT|PATCH|DELETE)\b/i.test(cmd) && !/\s(?:-d|--data)\b/i.test(cmd))
+    || (/\bgit\s+(?:fetch|status|log|diff|tag|branch\s+--list)\b/i.test(cmd) && !/\b(?:push|merge|rebase|reset|checkout)\b/i.test(cmd))
+    || (/\bgh\s+(?:release|pr|run|issue)\s+(?:list|view|checks)\b/i.test(cmd) && !/\b(?:merge|close|create|delete|edit|rerun)\b/i.test(cmd))
+    || (/\/proc\/|\bps\s+|\breadlink\b/i.test(cmd) && !/\bkill\b/i.test(cmd))
+    || /\b(?:nx\s+run\s+\S+:typecheck|tsc\s+--noEmit|pnpm\s+typecheck|pnpm\s+check:[a-z0-9_-]+)\b/i.test(cmd)
+    || (/\brg\b|\bgrep\b|\bcat\b|\bhead\b|\btail\b|\bls\b/i.test(cmd) && !/\b(?:rm|mv|cp|chmod|chown|kill|push|merge|deploy|apply)\b/i.test(cmd))
+  ) {
+    return {
+      isHighRisk: false,
+      scopeLabel: "Read-only inspection",
+      blastRadius: `Read-only check${folder ? ` in ${folder}` : ""}; changes no code, commits, or deployments.`
+    };
+  }
+  return {
+    isHighRisk: false,
+    scopeLabel: folder ? `Local workspace (${folder})` : "Local workspace shell",
+    blastRadius: `Runs inside the agent's local workspace${folder ? ` (${folder})` : ""}; does not push or deploy to production.`
+  };
+}
+
 export function describeCommandPlainEnglish(rawCommand) {
   const cmd = String(rawCommand ?? "").trim().replace(/^Run\s+`([^`]+)`$/i, "$1").trim();
   if (!cmd) return "Runs the requested step and continues.";
@@ -502,6 +570,11 @@ export function describeCommandPlainEnglish(rawCommand) {
   if (/\bkubectl\b/i.test(cmd)) {
     const isProd = /\bprod(?:uction)?\b/i.test(cmd);
     if (/\bexec\b/i.test(cmd)) {
+      if (/\benv\b/.test(cmd) && /\bcut\s+-d=\s+-f1\b/.test(cmd)) {
+        return isProd
+          ? "Lists only environment variable names (values stripped) inside a live production Kubernetes pod — review before allowing."
+          : "Lists environment variable names (values stripped) inside a Kubernetes pod.";
+      }
       return isProd
         ? "Runs a command inside a live production Kubernetes pod — review the exact command in Evidence before allowing."
         : "Runs a command inside a Kubernetes pod — check Evidence before allowing.";
@@ -524,10 +597,16 @@ export function describeCommandPlainEnglish(rawCommand) {
   if (/\bplaywright\b/i.test(cmd) && /--list\b/i.test(cmd)) {
     return "Lists available Playwright tests without running or modifying anything (read-only).";
   }
+  if (/\bplaywright\b/i.test(cmd) && /\btest\b/i.test(cmd)) {
+    return "Runs targeted Playwright end-to-end tests against the configured test environment.";
+  }
   if (/\bcurl\b/i.test(cmd) && !/\s(?:-X|--request)\s+(?:POST|PUT|PATCH|DELETE)\b/i.test(cmd) && !/\s(?:-d|--data)\b/i.test(cmd)) {
     return /\bhealth\b/i.test(cmd)
       ? "Checks live health endpoints with a read-only HTTP GET request (changes nothing)."
       : "Fetches a URL with a read-only HTTP GET check (changes nothing).";
+  }
+  if (/\bgit\s+fetch\b/i.test(cmd) && /\bgh\s+release\s+list\b/i.test(cmd)) {
+    return "Fetches latest git refs/tags and inspects existing GitHub releases (read-only; changes nothing).";
   }
   if (/\bgit\s+fetch\b/i.test(cmd) && !/\b(?:push|merge|rebase|reset|checkout)\b/i.test(cmd)) {
     return "Fetches latest git refs from origin without modifying working files (read-only).";
@@ -537,6 +616,14 @@ export function describeCommandPlainEnglish(rawCommand) {
   }
   if (/\brm\s+-rf\s+\/tmp\//i.test(cmd) && /\bgit\s+worktree\s+add\b/i.test(cmd)) {
     return "Resets a temporary folder in /tmp and creates a fresh git worktree there.";
+  }
+  if (/\brg\b|\bgrep\b/i.test(cmd) && !/\b(?:rm|mv|cp|git\s+push|deploy|kubectl)\b/i.test(cmd)) {
+    return "Searches local files or logs to inspect current state (read-only; changes nothing).";
+  }
+  if (/\b(?:npm|pnpm|yarn|pytest|cargo|swift)\s+test\b/i.test(cmd)) {
+    return cmd.length <= 36 && !/[|;&><$`\n]/.test(cmd)
+      ? `The agent runs \`${cmd}\` locally in the workspace.`
+      : "Runs automated tests locally in the workspace.";
   }
   if (cmd.length <= 36 && !/[|;&><$`\n]/.test(cmd)) {
     return `The agent runs \`${cmd}\` and continues.`;
@@ -564,7 +651,19 @@ const OPTION_CONSEQUENCES = [
     const items = summarizeBundledItems(c.contextText);
     return items ? `Approves all bundled actions: ${items}.` : null;
   }],
-  [/^(?:allow|yes, allow|approve)$/i, (c) => (c.command ? describeCommandPlainEnglish(c.command) : "The agent takes the requested step and continues.")],
+  [/^allow\s*&\s*full\s+access$/i, (c) => {
+    const what = c.command ? describeCommandPlainEnglish(c.command) : "Approves this step";
+    return `${what} Also switches this agent to Full Access so it stops asking on routine shell commands.`;
+  }],
+  [/^(?:allow|yes, allow|approve)$/i, (c) => {
+    if (!c.command) return "The agent takes the requested step and continues.";
+    const what = describeCommandPlainEnglish(c.command);
+    const scope = classifyPermissionScope(c.command, c.cwd);
+    if (scope.isHighRisk && !what.toLowerCase().includes("review")) {
+      return `${what} Scope: ${scope.scopeLabel}.`;
+    }
+    return what;
+  }],
   [/^(?:deny|no)$/i, () => "The agent skips that step and stays paused until it hears how else to proceed."],
   [/^(?:later|wait|hold(?: off)?)$/i, () => "Nothing changes now; this stays open and the agent stays paused."],
   [/^snooze$/i, () => "Nothing changes now; this goal is out of view until the snooze ends, then comes back."],
@@ -731,9 +830,22 @@ export function buildDecisionContext({
     const kind = String(question?.kind ?? "");
     if (followUp?.whySurfaced) blocked = prose(followUp.whySurfaced, 260);
     else if (kind === "prompt") {
-      blocked = permission?.command
-        ? `It needs permission to run \`${clampText(permission.command, 100)}\`. Agents cannot grant their own tool permissions.`
-        : "It is waiting for a tool permission. Agents cannot grant their own permissions.";
+      const permDesc = permission?.description ? prose(permission.description, 220) : null;
+      const permScope = permission?.command ? classifyPermissionScope(permission.command, permission?.cwd ?? null) : null;
+      const permPlain = permission?.command ? describeCommandPlainEnglish(permission.command) : null;
+      const parts = [];
+      if (permDesc) parts.push(`Why: ${permDesc}`);
+      if (permPlain) parts.push(`What it does: ${permPlain}`);
+      if (permScope?.blastRadius && (!permPlain || !permPlain.toLowerCase().includes("read-only") || permScope.isHighRisk)) {
+        parts.push(`Scope: ${permScope.blastRadius}`);
+      }
+      if (parts.length) {
+        blocked = parts.join(" ");
+      } else {
+        blocked = permission?.command
+          ? `It needs permission to run \`${clampText(permission.command, 100)}\`. Agents cannot grant their own tool permissions.`
+          : "It is waiting for a tool permission. Agents cannot grant their own permissions.";
+      }
     } else if (kind === "ready" || question?.mergeAsk) {
       blocked = `Merging needs your approval because you review every merge${ci && ci !== "SUCCESS" ? `, and CI is ${String(ci).toLowerCase()}` : ""}.`;
     } else if (reviewBrief?.currentState) blocked = prose(reviewBrief.currentState, 240);
@@ -796,6 +908,7 @@ export function buildDecisionContext({
   const consequenceCtx = {
     prName: prName ?? null,
     command: permission?.command ?? null,
+    cwd: permission?.cwd ?? null,
     ownerName: prose(followUp?.owner?.label, 60),
     isMerge: String(question?.kind ?? "") === "ready" || Boolean(question?.mergeAsk),
     contextText: [question?.body, agentSummary, ...(recentMessages ?? []).map((m) => m?.text ?? "")].filter(Boolean).join("\n")

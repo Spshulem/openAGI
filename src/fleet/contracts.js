@@ -214,6 +214,10 @@ export const DEFAULT_DATA_MOUNT = "/System/Volumes/Data";
 export const DEFAULT_SD_MOUNT = "/Volumes/Xtra";
 export const STORAGE_DEFAULTS = Object.freeze({
   lowGb: 100, targetFreeGb: 150, criticalGb: 15, sdLowGb: 50, sdReserveGb: 30,
+  // Percentage thresholds catch multi-terabyte Linux servers (e.g. 3.6 TB at
+  // 96% full still has >100 GB free). Automatically applied above pctMinTotalGb
+  // or whenever overridden explicitly via env/config.
+  lowUsedPct: 90, criticalUsedPct: 95, pctMinTotalGb: 2500,
   // A plan smaller than this is not worth a question.
   askMinGb: 1,
   scanMs: 60 * MIN, scanLowMs: 15 * MIN, scanBudgetMs: 120_000
@@ -262,7 +266,7 @@ export function defaultBinaries(home = os.homedir(), exists = fs.existsSync) {
     ssh: pick(["/usr/bin/ssh"], "ssh"),
     git: pick(["/usr/bin/git", "/opt/homebrew/bin/git"], "git"),
     ps: pick(["/bin/ps"], "ps"),
-    lsof: pick(["/usr/sbin/lsof"], "lsof"),
+    lsof: pick(["/usr/bin/lsof", "/usr/sbin/lsof"], "lsof"),
     lsappinfo: pick(["/usr/bin/lsappinfo"], "lsappinfo"),
     ioreg: pick(["/usr/sbin/ioreg"], "ioreg"),
     open: pick(["/usr/bin/open"], "open"),
@@ -539,11 +543,24 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       lowGb: envNumber(env.OPENAGI_FLEET_STORAGE_LOW_GB, STORAGE_DEFAULTS.lowGb),
       targetFreeGb: envNumber(env.OPENAGI_FLEET_STORAGE_TARGET_GB, STORAGE_DEFAULTS.targetFreeGb),
       criticalGb: envNumber(env.OPENAGI_FLEET_STORAGE_CRITICAL_GB, STORAGE_DEFAULTS.criticalGb),
+      lowUsedPct: env.OPENAGI_FLEET_STORAGE_LOW_PCT !== undefined
+        ? envNumber(env.OPENAGI_FLEET_STORAGE_LOW_PCT, STORAGE_DEFAULTS.lowUsedPct)
+        : STORAGE_DEFAULTS.lowUsedPct,
+      criticalUsedPct: env.OPENAGI_FLEET_STORAGE_CRITICAL_PCT !== undefined
+        ? envNumber(env.OPENAGI_FLEET_STORAGE_CRITICAL_PCT, STORAGE_DEFAULTS.criticalUsedPct)
+        : STORAGE_DEFAULTS.criticalUsedPct,
+      explicitPctThresholds: env.OPENAGI_FLEET_STORAGE_LOW_PCT !== undefined
+        || env.OPENAGI_FLEET_STORAGE_CRITICAL_PCT !== undefined
+        || overrides.storage?.lowUsedPct !== undefined
+        || overrides.storage?.criticalUsedPct !== undefined,
       sdLowGb: envNumber(env.OPENAGI_FLEET_STORAGE_SD_LOW_GB, STORAGE_DEFAULTS.sdLowGb),
       sdReserveGb: envNumber(env.OPENAGI_FLEET_STORAGE_SD_RESERVE_GB, STORAGE_DEFAULTS.sdReserveGb),
       dataMount: String(env.OPENAGI_FLEET_STORAGE_DATA ?? "").trim()
         || (fs.existsSync(DEFAULT_DATA_MOUNT) ? DEFAULT_DATA_MOUNT : (fs.existsSync(home) ? home : "/")),
       sdMount: String(env.OPENAGI_FLEET_STORAGE_SD ?? "").trim() || DEFAULT_SD_MOUNT,
+      tmpDir: overrides.storage?.tmpDir !== undefined
+        ? overrides.storage.tmpDir
+        : (process.platform === "linux" && !overrides.storage?.dataMount && fs.existsSync("/tmp") ? "/tmp" : null),
       ...(overrides.storage ?? {}),
       enabled: overrides.storage?.enabled ?? (Boolean(enabled) && !envOff(env.OPENAGI_FLEET_STORAGE))
     },

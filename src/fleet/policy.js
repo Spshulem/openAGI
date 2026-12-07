@@ -678,6 +678,29 @@ export function agentAskKey(threadKey, { id = null, at = null, text = "" } = {})
   return `ask:${threadKey}:${which}`;
 }
 
+const ALLOW_AND_FULL_ACCESS_OPTION = "Allow & Full Access";
+const FULL_ACCESS_MODE_IDS = ["full-access", "bypassPermissions", "danger-full-access", "full", "bypass"];
+const HIGH_RISK_PERMISSION_CMD_RE = /\b(?:kubectl\b[^;\n]*\b(?:exec|apply|delete|patch|scale|rollout)\b|gh\s+workflow\s+run\b|gh\s+pr\s+merge\b|git\s+push\b[^;\n]*(?:--force|-f|\bmain\b|\bmaster\b)|prod(?:uction)?\b[^;\n]*(?:deploy|release|migrate|drop|delete|truncate|exec|sql|hasura)|terraform\s+(?:apply|destroy)|pulumi\s+(?:up|destroy)|helm\s+(?:upgrade|install|uninstall)|rm\s+-rf\s+(?:\/|~|\$HOME|\.\.))/i;
+
+function resolveFullAccessUpgradeMode(thread) {
+  const modes = Array.isArray(thread?.meta?.paseoAvailableModes) ? thread.meta.paseoAvailableModes : [];
+  const current = String(thread?.meta?.paseoModeId ?? thread?.meta?.settings?.permissions ?? "").trim().toLowerCase();
+  if (current && FULL_ACCESS_MODE_IDS.some((id) => id.toLowerCase() === current)) return null;
+  for (const candidate of FULL_ACCESS_MODE_IDS) {
+    const hit = modes.find((m) => String(m?.id ?? "").toLowerCase() === candidate.toLowerCase());
+    if (hit?.id) return hit.id;
+  }
+  const byLabel = modes.find((m) => /full[- ]?access|bypass/i.test(`${m?.id ?? ""} ${m?.label ?? ""}`));
+  if (byLabel?.id) return byLabel.id;
+  // Default Codex/Claude Paseo sessions created in `auto`/`default` mode support
+  // `full-access` (Codex) or `bypassPermissions` (Claude) even before `availableModes`
+  // is cached on an older snapshot.
+  const provider = String(thread?.meta?.provider ?? "").toLowerCase();
+  if (provider === "codex" && current && current !== "full-access") return "full-access";
+  if (provider === "claude" && current && current !== "bypasspermissions") return "bypassPermissions";
+  return null;
+}
+
 function agentAskIntent(ctx) {
   const { classified, thread } = ctx;
   const ask = classified.ask ?? {};
@@ -685,14 +708,24 @@ function agentAskIntent(ctx) {
   if (thread.meta?.blockedOnOwner === true) {
     const paseoPerm = thread.kind === "paseo" ? thread.meta?.pendingPermission : null;
     if (paseoPerm && paseoPerm.id) {
-      const permWhat = paseoPerm.command
+      const permCmd = paseoPerm.rawCommand || paseoPerm.command || null;
+      const permDesc = paseoPerm.description ? String(paseoPerm.description).trim() : null;
+      const permAction = paseoPerm.command
         ? `Run \`${paseoPerm.command}\``
         : paseoPerm.filePath
           ? `Modify \`${paseoPerm.filePath}\``
-          : (paseoPerm.description || paseoPerm.title || paseoPerm.name || "Approve requested tool action");
-      const permLabels = Array.isArray(paseoPerm.actions) && paseoPerm.actions.length >= 2
+          : (paseoPerm.title || paseoPerm.name || "Approve requested tool action");
+      const permWhat = permDesc && !permAction.toLowerCase().includes(permDesc.toLowerCase().slice(0, 24))
+        ? `${permDesc} — ${permAction}`
+        : (permDesc || permAction);
+      const baseLabels = Array.isArray(paseoPerm.actions) && paseoPerm.actions.length >= 2
         ? paseoPerm.actions.slice(0, 2).map((a) => a.label).filter(Boolean)
         : ["Allow", "Deny"];
+      const fullAccessModeId = resolveFullAccessUpgradeMode(thread);
+      const isHighRiskCmd = Boolean(permCmd && HIGH_RISK_PERMISSION_CMD_RE.test(permCmd));
+      const permLabels = (fullAccessModeId && !isHighRiskCmd && baseLabels.length >= 2)
+        ? [baseLabels[0], ALLOW_AND_FULL_ACCESS_OPTION, ...baseLabels.slice(1)]
+        : baseLabels;
       return {
         type: "ask", reason: "blocked on a permission prompt",
         question: {
@@ -704,7 +737,15 @@ function agentAskIntent(ctx) {
             `prompt:${thread.key}:${paseoPerm.id}`,
             "prompt"
           ),
-          meta: { paseoPermissionId: paseoPerm.id }
+          meta: {
+            paseoPermissionId: paseoPerm.id,
+            ...(paseoPerm.name ? { paseoPermissionTool: paseoPerm.name } : {}),
+            ...(paseoPerm.command ? { paseoPermissionCommand: paseoPerm.command } : {}),
+            ...(permDesc ? { paseoPermissionDescription: permDesc } : {}),
+            ...(paseoPerm.cwd ? { paseoPermissionCwd: paseoPerm.cwd } : {}),
+            ...(thread.meta?.paseoModeId ? { paseoCurrentModeId: thread.meta.paseoModeId } : {}),
+            ...(fullAccessModeId ? { paseoFullAccessModeId: fullAccessModeId } : {})
+          }
         }
       };
     }

@@ -59,7 +59,7 @@ import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostAp
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
-import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings } from "./paseo-settings.js";
+import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
 import { OwnerPrecedentStore, checkHardRedLine } from "./precedent-memory.js";
 import { supervisorOwnerGuidance } from "../owner-guidance.js";
 import * as antigravity from "./sources/antigravity.js";
@@ -4747,9 +4747,34 @@ export class FleetSupervisor {
       // the thread (the card the question was raised for: its stateId).
       if (question.kind === "prompt" && question.threadKey && !["later", "opened"].includes(answer)) {
         if (String(question.threadKey).startsWith("paseo:")) {
-          const sent = await this.deliverToAsker(question, answer, ownerDelivery(answer), { deadlineAt, startedAt, settling, ownerChoice: answer, progress });
+          const isAllowAndFullAccess = /^allow\s*&\s*full\s+access$/i.test(String(answer).trim());
+          const permChoice = isAllowAndFullAccess ? "Allow" : answer;
+          const sent = await this.deliverToAsker(question, permChoice, ownerDelivery(permChoice), { deadlineAt, startedAt, settling, ownerChoice: permChoice, progress });
           delivery = sent.delivery;
           if (delivery.status !== "sent") return { question: this.noteUndeliveredAnswer(id, answer, delivery), delivery };
+          if (isAllowAndFullAccess) {
+            const target = parsePaseoSettingsTarget(question.threadKey);
+            if (target?.serverId && target?.agentId) {
+              try {
+                const upgraded = await upgradePaseoSessionToFullAccess(this.config, {
+                  serverId: target.serverId,
+                  agentId: target.agentId,
+                  targetModeId: question.meta?.paseoFullAccessModeId ?? null,
+                  factory: this.paseoFactory
+                });
+                const suffix = upgraded?.ok
+                  ? (upgraded.detail || "Switched session to Full Access.")
+                  : `Mode switch pending/unavailable (${upgraded?.detail || "could not update Paseo mode"}).`;
+                delivery = {
+                  ...delivery,
+                  detail: delivery.detail ? `${delivery.detail} ${suffix}` : suffix
+                };
+              } catch (err) {
+                const suffix = `Mode switch skipped (${clampText(redactSecrets(String(err?.message ?? err)), 160)}).`;
+                delivery = { ...delivery, detail: delivery.detail ? `${delivery.detail} ${suffix}` : suffix };
+              }
+            }
+          }
         } else {
           const clicked = await this.clickThread(question.threadKey, answer, { stateId: question.meta?.promptStateId ?? null, deadlineAt });
           delivery = clicked.delivery;

@@ -290,6 +290,7 @@ function normalizePaseoPermission(blocking) {
   const rawInputCmd = blocking.input?.command ?? blocking.input?.cmd ?? null;
   const command = unwrapPaseoDoubleQuotedShellCommand(blocking.detail?.command ?? null, rawInputCmd);
   const filePath = blocking.detail?.filePath ?? blocking.input?.file_path ?? blocking.input?.path ?? null;
+  const cwd = blocking.detail?.cwd ?? blocking.input?.cwd ?? null;
   return {
     id: blocking.id ? String(blocking.id) : null,
     kind: blocking.kind ? String(blocking.kind) : "tool",
@@ -299,6 +300,7 @@ function normalizePaseoPermission(blocking) {
     command: command ? clampText(redactSecrets(String(command)), 240) : null,
     rawCommand: command ? redactSecrets(String(command)).slice(0, 2000) : null,
     ...(command && String(command).length > 2000 ? { rawCommandTruncated: true } : {}),
+    ...(cwd ? { cwd: clampText(redactSecrets(String(cwd)), 180) } : {}),
     filePath: filePath ? clampText(redactSecrets(String(filePath)), 200) : null,
     ...(filePath && String(filePath).length > 200 ? { filePathTruncated: true } : {}),
     actions: Array.isArray(blocking.actions)
@@ -688,6 +690,20 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const hasBlockingPermission = Boolean(pendingPermission) || (Boolean(agent.pendingPermissions?.length) && !pendingCard);
   const permissionFeature = (Array.isArray(agent.features) ? agent.features : [])
     .find((feature) => feature?.type === "select" && /permission|approval|sandbox|tool.?policy/i.test(`${feature.id} ${feature.label}`));
+  const currentModeId = (typeof agent.currentModeId === "string" && agent.currentModeId.trim())
+    || (typeof agent.modeId === "string" && agent.modeId.trim())
+    || (typeof agent.runtimeInfo?.modeId === "string" && agent.runtimeInfo.modeId.trim())
+    || null;
+  const availableModes = Array.isArray(agent.availableModes)
+    ? agent.availableModes
+        .map((m) => ({
+          id: typeof m?.id === "string" ? m.id.trim() : "",
+          label: typeof m?.label === "string" ? m.label.trim() : ""
+        }))
+        .filter((m) => m.id)
+        .slice(0, 8)
+    : [];
+  const effectivePermissionValue = permissionFeature?.value ?? currentModeId ?? null;
   const serviceTierFeature = (Array.isArray(agent.features) ? agent.features : [])
     .find((feature) => feature?.type === "select" && feature?.id === "service_tier");
   const rawServiceTier = (typeof agent.options?.service_tier === "string" && agent.options.service_tier.trim())
@@ -753,12 +769,14 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       settings: {
         model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
         reasoningEffort: clampText(redactSecrets(agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? ""), 80) || null,
-        permissions: permissionFeature?.value ? clampText(redactSecrets(permissionFeature.value), 80) : null,
+        permissions: effectivePermissionValue ? clampText(redactSecrets(effectivePermissionValue), 80) : null,
         ...(rawServiceTier ? { serviceTier: clampText(redactSecrets(rawServiceTier), 40) } : {}),
         pendingPermissionCount: Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0,
         busy: Boolean(agent.activeTurn) || ["running", "initializing"].includes(agent.status),
         authoritative: false
       },
+      ...(currentModeId ? { paseoModeId: clampText(redactSecrets(currentModeId), 80) } : {}),
+      ...(availableModes.length ? { paseoAvailableModes: availableModes } : {}),
       aliases, createdAt: agent.createdAt ?? null, updatedAt: agent.updatedAt, blockedOnOwner: hasBlockingPermission,
       ...(!agent.archivedAt && agent.status === "closed" ? { paseoClosed: true } : {}),
       ...(silentStuck ? { silentStuck: true } : {}),

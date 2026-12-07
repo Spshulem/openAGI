@@ -49,6 +49,24 @@ function findPermissionFeature(agent) {
     options: (feature.options ?? []).map((item) => choice(item?.id, item?.label, item?.description ? { description: clean(item.description, 240) } : {})).filter(Boolean),
     write: "feature"
   };
+  // Codex / Claude Paseo hosts expose per-session permission levels via
+  // `availableModes` + `currentModeId` (e.g. `auto`, `auto-review`, `full-access`
+  // or `default`, `acceptEdits`, `bypassPermissions`, `plan`) rather than as a
+  // feature/control select. Expose those directly so owners can switch modes.
+  const modes = Array.isArray(agent?.availableModes) ? agent.availableModes : [];
+  const modeOptions = modes
+    .map((item) => choice(item?.id, item?.label, item?.description ? { description: clean(item.description, 240) } : {}))
+    .filter(Boolean);
+  if (modeOptions.length >= 2) {
+    const currentMode = clean(agent?.currentModeId ?? agent?.modeId ?? agent?.runtimeInfo?.modeId);
+    return {
+      id: "__modeId__",
+      label: "Permissions",
+      value: currentMode,
+      options: modeOptions,
+      write: "mode"
+    };
+  }
   return null;
 }
 
@@ -82,6 +100,7 @@ function settingsFingerprint(agent) {
     agent?.activeTurn?.turnId ?? null,
     agent?.model ?? null,
     agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? null,
+    agent?.currentModeId ?? agent?.modeId ?? agent?.runtimeInfo?.modeId ?? null,
     agent?.features ?? agent?.controls ?? null,
     agent?.options ?? null
   ].map((value) => JSON.stringify(value)).join("|");
@@ -196,10 +215,14 @@ async function readWithApi(api, serverId, agentId) {
   const atomic = typeof ref?.applyConfig === "function"
     || typeof api?.agents?.applyConfig === "function"
     || typeof api?.applyAgentConfig === "function";
+  const permissionFeature = findPermissionFeature(agent);
+  const canSetMode = typeof ref?.setMode === "function" || typeof api?.agents?.setMode === "function" || typeof api?.setAgentMode === "function";
   const mutation = {
     model: atomic || typeof ref?.setModel === "function" || typeof api?.agents?.setModel === "function" || typeof api?.setAgentModel === "function",
     reasoningEffort: atomic || typeof ref?.setThinkingOption === "function" || typeof api?.agents?.setThinkingOption === "function" || typeof api?.setAgentThinkingOption === "function",
-    permissions: atomic || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function" || typeof ref?.setOptions === "function",
+    permissions: permissionFeature?.write === "mode"
+      ? canSetMode
+      : (atomic || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function" || typeof ref?.setOptions === "function"),
     serviceTier: atomic || typeof ref?.setOptions === "function" || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function"
   };
   return { ok: true, ref, agent, providerSnapshot, settings: summarizePaseoSettings(agent, { serverId, providerSnapshot, mutation }) };
@@ -219,7 +242,8 @@ async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { s
   // prompt, reload, approval-card click, or other compatibility workaround.
   const featureValues = {};
   const optionValues = {};
-  if (patch.permissions !== undefined && permissionFeatureId) {
+  const modePermission = patch.permissions !== undefined && permissionWrite === "mode" ? patch.permissions : null;
+  if (patch.permissions !== undefined && permissionFeatureId && permissionWrite !== "mode") {
     if (permissionWrite === "options") optionValues[permissionFeatureId] = patch.permissions;
     else featureValues[permissionFeatureId] = patch.permissions;
   }
@@ -234,7 +258,7 @@ async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { s
     ...(Object.keys(optionValues).length ? { options: optionValues } : {})
   };
   const atomic = ref?.applyConfig ?? api?.agents?.applyConfig ?? api?.applyAgentConfig;
-  if (typeof atomic === "function") {
+  if (typeof atomic === "function" && Object.keys(config).length > 0 && !modePermission) {
     if (ref?.applyConfig === atomic) await atomic.call(ref, config);
     else await atomic.call(api?.agents?.applyConfig === atomic ? api.agents : api, agentId, config);
     return;
@@ -246,14 +270,22 @@ async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { s
     else if (typeof rootFn === "function") operations.push([api, rootFn, rootArgs]);
     else operations.push([null, null, []]);
   };
-  if (patch.model !== undefined) add(ref?.setModel, api?.agents?.setModel, api?.setAgentModel,
-    [patch.model], [agentId, patch.model], [agentId, patch.model]);
-  if (patch.reasoningEffort !== undefined) add(ref?.setThinkingOption, api?.agents?.setThinkingOption, api?.setAgentThinkingOption,
-    [patch.reasoningEffort], [agentId, patch.reasoningEffort], [agentId, patch.reasoningEffort]);
+  if (typeof atomic === "function" && Object.keys(config).length > 0) {
+    if (ref?.applyConfig === atomic) operations.push([ref, atomic, [config]]);
+    else operations.push([api?.agents?.applyConfig === atomic ? api.agents : api, atomic, [agentId, config]]);
+  } else {
+    if (patch.model !== undefined) add(ref?.setModel, api?.agents?.setModel, api?.setAgentModel,
+      [patch.model], [agentId, patch.model], [agentId, patch.model]);
+    if (patch.reasoningEffort !== undefined) add(ref?.setThinkingOption, api?.agents?.setThinkingOption, api?.setAgentThinkingOption,
+      [patch.reasoningEffort], [agentId, patch.reasoningEffort], [agentId, patch.reasoningEffort]);
+  }
   // Paseo 0.16+ exposes provider controls (permissions, speed tier) through the
-  // handle's options API; model and reasoning still need their own mutators.
+  // handle's options API; mode-backed permissions use `setMode`.
   const optionsPatch = {};
-  if (patch.permissions !== undefined) {
+  if (modePermission !== null) {
+    add(ref?.setMode, api?.agents?.setMode, api?.setAgentMode,
+      [modePermission], [agentId, modePermission], [agentId, modePermission]);
+  } else if (patch.permissions !== undefined && typeof atomic !== "function") {
     if (permissionFeatureId && typeof ref?.setOptions === "function") {
       optionsPatch[permissionFeatureId] = patch.permissions;
     } else {
@@ -261,7 +293,7 @@ async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { s
         [permissionFeatureId, patch.permissions], [agentId, permissionFeatureId, patch.permissions], [agentId, permissionFeatureId, patch.permissions]);
     }
   }
-  if (patch.serviceTier !== undefined) {
+  if (patch.serviceTier !== undefined && typeof atomic !== "function") {
     if (serviceTierFeatureId && typeof ref?.setOptions === "function") {
       optionsPatch[serviceTierFeatureId] = patch.serviceTier;
     } else {
@@ -323,6 +355,40 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
 
 export function parsePaseoSettingsTarget(threadKey) {
   return parsePaseoThreadKey(threadKey);
+}
+
+// Explicit owner-triggered permission upgrade after approving a non-red-line
+// permission prompt ("Allow & Full Access"). Unlike `applyPaseoSessionSettings`,
+// this intentionally runs right after a permission approval while the session
+// resumes its active turn, using Paseo's `setMode` / permission control API.
+export async function upgradePaseoSessionToFullAccess(config, { serverId, agentId, targetModeId = null, factory } = {}) {
+  if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
+  if (!serverId || !agentId) return { ok: false, status: "wrong-target", detail: "Missing Paseo target." };
+  return withPaseo(config, async (client) => {
+    const api = await hostApi(client, serverId);
+    const { ref, agent } = await refreshedTarget(api, agentId);
+    if (!agent || String(agent.id) !== String(agentId)) {
+      return { ok: false, status: "wrong-target", detail: "Paseo returned a different session than requested." };
+    }
+    const perm = findPermissionFeature(agent);
+    const chosen = perm
+      ? pickPermissionChoice(perm.options, "bypass", targetModeId)
+      : (targetModeId ? { id: targetModeId, label: targetModeId } : null);
+    if (!chosen?.id) {
+      return { ok: false, status: "unsupported", detail: "This session does not expose a Full Access / bypass permission mode." };
+    }
+    if (perm?.value && perm.value.toLowerCase() === chosen.id.toLowerCase()) {
+      return { ok: true, status: "already-set", modeId: chosen.id, label: chosen.label, detail: `Session is already in ${chosen.label}.` };
+    }
+    try {
+      await invokeMutation(api, ref, agentId, { permissions: chosen.id }, perm?.id ?? "__modeId__", {
+        permissionWrite: perm?.write ?? "mode"
+      });
+    } catch (error) {
+      return { ok: false, status: "failed", detail: clampText(String(error?.message ?? "Paseo rejected the mode switch."), 240) };
+    }
+    return { ok: true, status: "applied", modeId: chosen.id, label: chosen.label, detail: `Switched session to ${chosen.label}.` };
+  }, factory);
 }
 
 const BYPASS_PERMISSION_IDS = ["bypassPermissions", "full-access", "full", "bypass", "danger-full-access"];
