@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyPaseoSessionSettings, readPaseoSessionSettings, summarizePaseoSettings } from "../src/fleet/paseo-settings.js";
+import { applyPaseoSessionSettings, enforceCreatedPaseoSessionSettings, readPaseoSessionSettings, summarizePaseoSettings } from "../src/fleet/paseo-settings.js";
+import { createRichPaseoClientFactory, loadDefaultPaseoClientFactory } from "../src/fleet/sources/paseo.js";
 import { isHardRedLineAction } from "../src/fleet/preferences.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
@@ -574,4 +575,220 @@ test("remote settings adapter maps 409/422/502/503/404 cleanly without throwing 
   );
   assert.equal(uncertainRoute.status, 502);
   assert.equal(uncertainRoute.body.code, "unconfirmed");
+});
+
+test("createRichPaseoClientFactory exposes DaemonClient mutators on local and remote hosts with agentConfigApply gating", async () => {
+  const { createPaseoApi } = await import("@getpaseo/client");
+  const makeAgentState = (id = "agent-1") => ({
+    id,
+    provider: "codex",
+    cwd: "/workspace/project",
+    model: "gpt-6.2-sol",
+    thinkingOptionId: "xhigh",
+    effectiveThinkingOptionId: "xhigh",
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [],
+    updatedAt: "2026-12-06T23:50:00Z",
+    options: { service_tier: "priority", approval_mode: "ask" },
+    controls: [
+      {
+        type: "select",
+        key: "service_tier",
+        label: "Speed",
+        defaultValue: "default",
+        choices: [
+          { value: "default", label: "Normal" },
+          { value: "priority", label: "Fast" },
+          { value: "ultrafast", label: "Ultrafast" }
+        ]
+      },
+      {
+        type: "select",
+        key: "approval_mode",
+        label: "Permission mode",
+        choices: [
+          { value: "ask", label: "Ask" },
+          { value: "full", label: "Full access" }
+        ]
+      }
+    ]
+  });
+
+  function makeFakeDaemon(serverId, { agentConfigApply = true, state = makeAgentState() } = {}) {
+    let connected = false;
+    const calls = [];
+    const client = {
+      calls,
+      state,
+      closed: false,
+      connect: async () => { connected = true; },
+      close: async () => { client.closed = true; },
+      ensureConnected: () => {},
+      getConnectionState: () => ({ status: connected ? "connected" : "disconnected" }),
+      getLastServerInfoMessage: () => (connected ? { serverId, features: { agentConfigApply } } : null),
+      listHosts: async () => ({
+        self: { serverId: "host-local" },
+        hosts: [{ serverId: "host-remote", enabled: true, status: "online" }]
+      }),
+      fetchAgent: async ({ agentId }) => ({ agent: agentId === state.id ? state : null }),
+      getProvidersSnapshot: async () => ({
+        entries: [{
+          provider: "codex",
+          status: "ready",
+          models: [
+            { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] },
+            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] }
+          ]
+        }]
+      }),
+      applyAgentConfig: async (agentId, config) => {
+        calls.push(["applyAgentConfig", agentId, config]);
+        if (config.modelId) state.model = config.modelId;
+        if (config.thinkingOptionId) state.effectiveThinkingOptionId = state.thinkingOptionId = config.thinkingOptionId;
+        if (config.options) Object.assign(state.options, config.options);
+        state.updatedAt = "2026-12-06T23:55:00Z";
+        return null;
+      },
+      setAgentModel: async (agentId, modelId) => {
+        calls.push(["setAgentModel", agentId, modelId]);
+        state.model = modelId;
+        state.updatedAt = "2026-12-06T23:55:00Z";
+      },
+      setAgentThinkingOption: async (agentId, thinkingOptionId) => {
+        calls.push(["setAgentThinkingOption", agentId, thinkingOptionId]);
+        state.effectiveThinkingOptionId = state.thinkingOptionId = thinkingOptionId;
+        return null;
+      },
+      setAgentMode: async (agentId, modeId) => {
+        calls.push(["setAgentMode", agentId, modeId]);
+        state.modeId = modeId;
+        return null;
+      },
+      setAgentFeature: async (agentId, featureId, value) => {
+        calls.push(["setAgentFeature", agentId, featureId, value]);
+        state.options[featureId] = value;
+      },
+      setAgentOptions: async (agentId, patch) => {
+        calls.push(["setAgentOptions", agentId, patch]);
+        Object.assign(state.options, patch);
+        return null;
+      }
+    };
+    return client;
+  }
+
+  // Case 1: Local host WITH `agentConfigApply: true` uses atomic `applyAgentConfig`
+  // even though `createRichPaseoClient` returns before `connect()` populates `server_info`.
+  const localDaemon = makeFakeDaemon("host-local", { agentConfigApply: true });
+  const remoteDaemon = makeFakeDaemon("host-remote", { agentConfigApply: false });
+  const createHostActionsStub = (origin, owner) => ({
+    list: () => origin.listHosts(),
+    async client(serverId) {
+      const target = serverId === "host-remote" ? remoteDaemon : origin;
+      await target.connect();
+      const api = owner.api(target, { signal: owner.signal });
+      const scope = owner.own(() => ({
+        release: async () => {
+          try { await api.dispose(); } finally { if (target !== origin) await target.close(); }
+        }
+      }));
+      return { ...api, dispose: () => scope.release() };
+    }
+  });
+  const factory = createRichPaseoClientFactory({
+    DaemonClient: function FakeDaemonCtor() { return localDaemon; },
+    createPaseoApi,
+    createHostActions: createHostActionsStub
+  });
+
+  const localRead = await readPaseoSessionSettings(CONFIG, { serverId: "host-local", agentId: "agent-1", factory });
+  assert.equal(localRead.ok, true);
+  assert.equal(localRead.settings.unavailable.model, undefined);
+  assert.equal(localRead.settings.unavailable.reasoningEffort, undefined);
+
+  const localApply = await applyPaseoSessionSettings(CONFIG, {
+    serverId: "host-local",
+    agentId: "agent-1",
+    body: { confirmed: true, targetFingerprint: localRead.settings.targetFingerprint, model: "gpt-6.2-astra" },
+    factory
+  });
+  assert.equal(localApply.ok, true, localApply.detail);
+  assert.equal(localApply.settings.current.model, "gpt-6.2-astra");
+  assert.equal(localApply.settings.current.serviceTier, "priority");
+  assert.equal(localApply.settings.current.reasoningEffort, "xhigh");
+  assert.deepEqual(localDaemon.calls, [["applyAgentConfig", "agent-1", { modelId: "gpt-6.2-astra" }]]);
+
+  // Case 2: Remote host WITHOUT `agentConfigApply` falls back to individual setters
+  // (`setAgentModel`, `setAgentThinkingOption`, `ref.setOptions`) and closes cleanly on dispose.
+  const remoteRead = await readPaseoSessionSettings(CONFIG, { serverId: "host-remote", agentId: "agent-1", factory });
+  assert.equal(remoteRead.ok, true);
+  assert.equal(remoteRead.settings.unavailable.model, undefined);
+  assert.equal(remoteRead.settings.unavailable.reasoningEffort, undefined);
+
+  const remoteApply = await applyPaseoSessionSettings(CONFIG, {
+    serverId: "host-remote",
+    agentId: "agent-1",
+    body: {
+      confirmed: true,
+      targetFingerprint: remoteRead.settings.targetFingerprint,
+      model: "gpt-6.2-astra",
+      reasoningEffort: "high",
+      serviceTier: "default"
+    },
+    factory
+  });
+  assert.equal(remoteApply.ok, true, remoteApply.detail);
+  assert.equal(remoteApply.settings.current.model, "gpt-6.2-astra");
+  assert.equal(remoteApply.settings.current.reasoningEffort, "high");
+  assert.equal(remoteApply.settings.current.serviceTier, "default");
+  assert.deepEqual(remoteDaemon.calls, [
+    ["setAgentModel", "agent-1", "gpt-6.2-astra"],
+    ["setAgentThinkingOption", "agent-1", "high"],
+    ["setAgentOptions", "agent-1", { service_tier: "default" }]
+  ]);
+  assert.equal(remoteDaemon.closed, true, "remote routed daemon client must close on parent dispose");
+
+  // Case 3: enforceCreatedPaseoSessionSettings sends `options` (not deprecated `featureValues`)
+  // when `permissionControl.write === "options"` and `applyConfig` is available.
+  const createdDaemon = makeFakeDaemon("host-local", { agentConfigApply: true });
+  const createdFactory = createRichPaseoClientFactory({
+    DaemonClient: function FakeDaemonCtor() { return createdDaemon; },
+    createPaseoApi,
+    createHostActions: createHostActionsStub
+  });
+  const createdClient = createdFactory({ url: "ws://127.0.0.1:6767/ws" });
+  await createdClient.connect();
+  try {
+    const verification = await enforceCreatedPaseoSessionSettings(
+      createdClient,
+      createdClient.agents.ref("agent-1"),
+      "agent-1",
+      { thinkingOptionId: "high" },
+      { permissionMode: "bypass" }
+    );
+    assert.equal(verification.verified, true);
+    assert.deepEqual(createdDaemon.calls, [
+      ["applyAgentConfig", "agent-1", { thinkingOptionId: "high", options: { approval_mode: "full" } }]
+    ]);
+  } finally {
+    await createdClient.close();
+  }
+});
+
+test("loadDefaultPaseoClientFactory wires real @getpaseo/client internal mutators without silent fallback", async () => {
+  const factory = await loadDefaultPaseoClientFactory();
+  const client = factory({ url: "ws://127.0.0.1:6767/ws", reconnect: { enabled: false } });
+  try {
+    const desc = Object.getOwnPropertyDescriptor(client.agents, "applyConfig");
+    assert.equal(typeof desc?.get, "function", "applyConfig getter must be installed on real SDK client");
+    assert.equal(client.agents.applyConfig, undefined, "applyConfig stays disabled before server_info confirms feature");
+    assert.equal(typeof client.agents.setModel, "function");
+    assert.equal(typeof client.agents.setThinkingOption, "function");
+    assert.equal(typeof client.agents.setMode, "function");
+    assert.equal(typeof client.agents.setFeature, "function");
+    assert.equal(typeof client.agents.setOptions, "function");
+  } finally {
+    await client.close();
+  }
 });
