@@ -499,3 +499,68 @@ test("a stuck running session with a transient system error reads as failed", ()
   assert.equal(working.error, null);
   assert.equal(working.agentStatus, "running");
 });
+
+test("Paseo timeline fetch backs off unresumable Codex threads and transient failures until updatedAt changes", async () => {
+  let fakeNow = Date.parse("2026-01-01T00:10:00Z");
+  const broken = agent("broken-codex", { status: "closed", updatedAt: "2026-01-01T00:00:00Z" });
+  const flaky = agent("flaky-idle", { status: "idle", updatedAt: "2026-01-01T00:00:00Z" });
+  const rowsRef = [broken, flaky];
+  const reads = [];
+  let flakyShouldFail = true;
+  const client = {
+    agents: {
+      list: async () => ({ entries: rowsRef.map((a) => ({ agent: a })), pageInfo: { hasMore: false } }),
+      ref: (id) => ({
+        timeline: {
+          refetch: async () => {
+            reads.push(id);
+            if (id === "broken-codex") {
+              const err = new Error("Failed to resume Codex thread 01a1a588-d0d9-7222-b81c-f0af2da41e19");
+              err.code = -32600;
+              throw err;
+            }
+            if (flakyShouldFail) throw new Error("History timed out");
+            return {
+              agent: rowsRef.find((a) => a.id === id),
+              entries: [{ item: { type: "assistant_message", text: "Recovered." }, timestamp: "2026-01-01T00:05:00Z" }]
+            };
+          }
+        }
+      })
+    },
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "local" }, hosts: [] }) }
+  };
+  const source = createPaseoSource({ factory: () => client, now: () => fakeNow });
+  const cfg = { paseo: { enabled: true, historyPerScan: 10 }, lookbackHours: 168 };
+
+  // Initial scan tries both; both fail and remain excluded
+  let out = await source(cfg);
+  assert.deepEqual(reads, ["broken-codex", "flaky-idle"]);
+  assert.equal(out.find((r) => r.key.endsWith("broken-codex")).excluded, "history-unavailable");
+  assert.equal(out.find((r) => r.key.endsWith("flaky-idle")).excluded, "history-unavailable");
+
+  // 30s later: BOTH are cooling down (neither is retried!)
+  fakeNow += 30_000;
+  await source(cfg);
+  assert.equal(reads.length, 2, "neither broken nor flaky agent should be hammered 30s later");
+
+  // 65s after initial failure: transient flaky-idle retries and recovers; permanent broken-codex stays backed off for 6h
+  fakeNow += 35_000;
+  flakyShouldFail = false;
+  out = await source(cfg);
+  assert.deepEqual(reads, ["broken-codex", "flaky-idle", "flaky-idle"]);
+  assert.equal(out.find((r) => r.key.endsWith("flaky-idle")).excluded, null);
+
+  // 2h later: broken-codex is STILL backed off
+  fakeNow += 2 * 3600_000;
+  await source(cfg);
+  assert.equal(reads.length, 3, "unresumable Codex thread stays backed off for 6h while updatedAt is unchanged");
+
+  // If broken-codex gets a newer updatedAt, it retries immediately
+  broken.updatedAt = "2026-01-01T02:15:00Z";
+  fakeNow += 300_000;
+  await source(cfg);
+  assert.deepEqual(reads, ["broken-codex", "flaky-idle", "flaky-idle", "broken-codex"]);
+});

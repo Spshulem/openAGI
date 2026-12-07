@@ -781,7 +781,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
 
 // One source per supervisor: bounded memory and history work, with oldest
 // attempted reads first so a slow chat cannot starve the rest of a migration.
-export function createPaseoSource({ factory } = {}) {
+export function createPaseoSource({ factory, now: clock = null } = {}) {
   const cache = new Map();
   // key -> { latestEventMs, fetchedAt }: the newest timeline event a
   // successful history read saw. Kept apart from the cache, which each fetch
@@ -843,7 +843,8 @@ export function createPaseoSource({ factory } = {}) {
         const retainedUnknown = [...unknownHostIds].some((hid) => key.startsWith(`${urlPrefix}${hid}:`));
         if (!retainedUnknown) cache.delete(key);
       }
-      const scanStartedAt = meta.startedAt ?? Date.now();
+      const realStartedAt = meta.startedAt ?? Date.now();
+      const scanStartedAt = typeof clock === "function" ? clock() : realStartedAt;
       const lookbackMs = Math.max(1, Number(config.lookbackHours ?? 168)) * 3600_000;
       const liveStallMs = config.limits?.liveServerStallMs ?? 2 * 3600_000;
       const runningRefreshMs = 3 * 60_000;
@@ -899,16 +900,31 @@ export function createPaseoSource({ factory } = {}) {
         && !a.requiresAttention
         && (scanStartedAt - (Date.parse(a.updatedAt ?? "") || 0)) > recentSleepWindowMs
       );
+      const isPermanentTimelineResumeError = (err) => {
+        const msg = `${err?.name ?? ""} ${err?.message ?? ""} ${err?.cause?.name ?? ""} ${err?.cause?.message ?? ""}`;
+        return /failed to resume .*thread|codexappserverrpcerror|no rollout found|thread .*not found|session .*not found/i.test(msg)
+          || Number(err?.code) === -32600
+          || Number(err?.cause?.code) === -32600;
+      };
+      const isHistoryFailureCoolingDown = (a, key) => {
+        const prev = cache.get(key);
+        return Boolean(
+          prev
+          && prev.failedStamp === a.updatedAt
+          && scanStartedAt < (prev.nextRetryAt ?? 0)
+        );
+      };
       const candidates = inventory.filter(({ agent: a, key }) => !a.archivedAt
         && (["idle", "error"].includes(a.status) || isRecentSleeping(a) || isSilentRunning(a) || isRunningNeedsErrorProbe(a, key))
-        && cache.get(key)?.stamp !== a.updatedAt).sort((a, b) =>
+        && cache.get(key)?.stamp !== a.updatedAt
+        && !isHistoryFailureCoolingDown(a, key)).sort((a, b) =>
           (Number(isDeprioritizedClosed(a.agent)) - Number(isDeprioritizedClosed(b.agent)))
           || ((cache.get(a.key)?.attempted ?? 0) - (cache.get(b.key)?.attempted ?? 0))
           || (Number(Boolean(b.agent.requiresAttention)) - Number(Boolean(a.agent.requiresAttention)))
           || ((Date.parse(b.agent.updatedAt ?? "") || 0) - (Date.parse(a.agent.updatedAt ?? "") || 0)));
       const totalTimeoutMs = meta.timeoutMs ?? config.paseo.timeoutMs ?? 60000;
       const perHistoryMs = config.paseo.historyTimeoutMs ?? 3000;
-      const historyDeadline = scanStartedAt + Math.max(0, totalTimeoutMs - Math.min(3500, Math.floor(totalTimeoutMs * 0.2)));
+      const historyDeadline = realStartedAt + Math.max(0, totalTimeoutMs - Math.min(3500, Math.floor(totalTimeoutMs * 0.2)));
       const budget = Math.min(80, Math.max(1, config.paseo.historyPerScan ?? 48));
       for (let offset = 0; offset < Math.min(budget, candidates.length); offset += 4) {
         signal.throwIfAborted();
@@ -918,7 +934,8 @@ export function createPaseoSource({ factory } = {}) {
           : Math.min(perHistoryMs, Math.max(20, historyDeadline - Date.now()));
         await Promise.all(candidates.slice(offset, Math.min(offset + 4, budget)).map(async row => {
           const { api, agent: a, key } = row;
-          cache.set(key, { attempted: Date.now() });
+          const prevCache = cache.get(key);
+          cache.set(key, { ...(prevCache ?? {}), attempted: scanStartedAt });
           try {
             // A single slow imported history must not discard the entire fleet.
             let historyTimer;
@@ -958,7 +975,26 @@ export function createPaseoSource({ factory } = {}) {
             const latestEventMs = Math.max(0, ...history.entries.map(e => Date.parse(e?.timestamp ?? "") || 0));
             cache.set(key, { attempted: Date.now(), stamp: row.agent.updatedAt, entries, planArtifactPath, latestEventMs, interruptedTurn });
             if (latestEventMs > 0) progress.set(key, { latestEventMs, fetchedAt: Date.now() });
-          } catch { /* uncertain history stays excluded and is tried later */ }
+          } catch (err) {
+            if (signal.aborted) return;
+            // Back off repeated timeline failures for the same agent stamp so
+            // unresumable migrated threads (e.g. Codex -32600) do not hammer
+            // the Paseo daemon every scan; a newer updatedAt retries immediately.
+            const sameStamp = prevCache?.failedStamp === a.updatedAt;
+            const failCount = sameStamp ? (prevCache?.failCount ?? 0) + 1 : 1;
+            const permanent = isPermanentTimelineResumeError(err);
+            const backoffMs = permanent
+              ? 6 * 3600_000
+              : Math.min(30 * 60_000, 60_000 * (2 ** Math.min(5, failCount - 1)));
+            cache.set(key, {
+              ...(prevCache ?? {}),
+              attempted: scanStartedAt,
+              failedStamp: a.updatedAt,
+              failCount,
+              nextRetryAt: scanStartedAt + backoffMs,
+              lastError: String(err?.message ?? err ?? "History fetch failed").slice(0, 200)
+            });
+          }
         }));
       }
       signal.throwIfAborted();
