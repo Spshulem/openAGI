@@ -1480,3 +1480,27 @@ test("a planned line is retired once the disk recovers or nothing is left", asyn
     assert.equal(env.store.actions(10).filter((row) => row.status === "planned").length, 1, variant);
   }
 });
+
+
+test("large volumes trigger low and critical alerts by used percentage even when freeGb exceeds 100 GB", async (t) => {
+  const env = setup(t, { dataGb: 140 });
+  env.total.data = 3600 * GB; // 3.6 TB disk with 140 GB free (~96.1% full)
+  const manager = env.manager();
+  await manager.refreshVolumes();
+  assert.equal(manager.isLow("data"), true, "96.1% used on a 3.6 TB volume must be low");
+  assert.equal(manager.isCritical(), true, "96.1% used on a 3.6 TB volume must be critical");
+  const summary = manager.summary().volumes.find((v) => v.id === "data");
+  assert.equal(summary.usedPct, 96.1);
+  assert.equal(summary.critical, true);
+  const ask = manager.decisions().find((d) => d.question?.dedupeKey === "infra:storage:critical");
+  assert.ok(ask, "critical disk ask must be emitted");
+  assert.match(ask.question.body, /96%/);
+});
+
+test("Linux /proc fallback succeeds when lsof binary is missing (ENOENT)", async (t) => {
+  if (process.platform !== "linux" || !fs.existsSync("/proc")) return;
+  const { readOpenPaths } = await import("../src/fleet/sources/storage.js");
+  const env = setup(t);
+  const paths = await readOpenPaths(env.config, async () => ({ code: 127, stdout: "", stderr: "lsof: not found", error: Object.assign(new Error("spawn lsof ENOENT"), { code: "ENOENT" }) }));
+  assert.ok(Array.isArray(paths) && paths.length > 0, "should read open paths from /proc when lsof is absent");
+});

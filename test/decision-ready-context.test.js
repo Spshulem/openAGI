@@ -702,3 +702,91 @@ test("plain-English command, deploy/hold, bundled options, and visual-proof link
   assert.match(holdOpt?.consequence ?? "", /without deploying/i);
   assert.ok(ctx.sources.some((s) => s.url === "https://app-staging.buildbetter.app/reports/1234"), "surfaces staging/visual proof URL in sources");
 });
+
+
+test("CodexBash permission context surfaces Why, What it does, Scope, and Allow & Full Access gating", async () => {
+  const { classifyPermissionScope } = await import("../src/fleet/decision-context.js");
+  const { decideThread } = await import("../src/fleet/policy.js");
+
+  const routineCtx = buildDecisionContext({
+    question: {
+      kind: "prompt",
+      title: "AI-SEO #18: allow CodexBash?",
+      options: ["Allow", "Allow & Full Access", "Deny", "later"]
+    },
+    activeGoal: { goal: "Address PR #18 review feedback on competitive SEO boards" },
+    permission: {
+      toolName: "CodexBash",
+      command: "rm -rf /tmp/ai-seo-pr18-fix && git worktree add /tmp/ai-seo-pr18-fix feedback-boards-competitive-seo",
+      description: "May I create a temporary branch worktree to apply the review fix without disturbing your main checkout?",
+      cwd: "/home/dev/conductor/repos/AI-SEO"
+    }
+  });
+  assert.match(routineCtx.blocked, /Why: May I create a temporary branch worktree/i);
+  assert.match(routineCtx.blocked, /What it does: Resets a temporary folder in \/tmp/i);
+  assert.match(routineCtx.blocked, /Scope: .*does not alter your main checkout/i);
+  const fullAccessOpt = routineCtx.options.find((o) => o.label === "Allow & Full Access");
+  assert.ok(fullAccessOpt, "Allow & Full Access option should be present");
+  assert.match(fullAccessOpt.consequence, /switches this agent to Full Access/i);
+
+  const prodScope = classifyPermissionScope(
+    "kubectl --context arn:aws:eks:us-east-1:123:cluster/production -n buildbetter exec hasura-123 -- env | cut -d= -f1 | sort",
+    "/home/dev/buildbetter"
+  );
+  assert.equal(prodScope.isHighRisk, true);
+  assert.match(prodScope.blastRadius, /strips values/i);
+
+  // Verify policy.js offers "Allow & Full Access" for routine commands on auto-mode Codex
+  // and withholds it for high-risk production kubectl / gh workflow commands.
+  const baseThread = {
+    key: "paseo:srv_1.agent-1",
+    kind: "paseo",
+    title: "AI-SEO PR #18",
+    repo: "Spshulem/AI-SEO",
+    agentStatus: "waiting",
+    meta: {
+      provider: "codex",
+      paseoModeId: "auto",
+      paseoAvailableModes: [{ id: "auto", label: "Default" }, { id: "full-access", label: "Full Access" }],
+      blockedOnOwner: true
+    }
+  };
+  const routineIntent = decideThread(
+    { state: "needs-human", ask: {} },
+    {
+      ...baseThread,
+      meta: {
+        ...baseThread.meta,
+        pendingPermission: {
+          id: "perm-1",
+          name: "CodexBash",
+          description: "List matching Playwright tests.",
+          command: "pnpm exec playwright test --list --grep stage",
+          cwd: "/home/dev/buildbetter"
+        }
+      }
+    },
+    { mode: "auto", limits: { bodyMax: 280 } }
+  );
+  assert.ok(routineIntent.question.options.includes("Allow & Full Access"), "routine CodexBash should offer Allow & Full Access");
+  assert.equal(routineIntent.question.meta.paseoFullAccessModeId, "full-access");
+
+  const prodIntent = decideThread(
+    { state: "needs-human", ask: {} },
+    {
+      ...baseThread,
+      meta: {
+        ...baseThread.meta,
+        pendingPermission: {
+          id: "perm-2",
+          name: "CodexBash",
+          description: "Inspect production Hasura env keys.",
+          command: "kubectl --context prod -n buildbetter exec hasura-1 -- env | cut -d= -f1",
+          cwd: "/home/dev/buildbetter"
+        }
+      }
+    },
+    { mode: "auto", limits: { bodyMax: 280 } }
+  );
+  assert.equal(prodIntent.question.options.includes("Allow & Full Access"), false, "production kubectl exec must NOT offer Allow & Full Access");
+});

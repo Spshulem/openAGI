@@ -62,7 +62,7 @@ function ruleRoots(rule, paths) {
     case "partial": return [paths.downloads, paths.sdDownloads];
     case "installers": case "archive": return [paths.downloads];
     case "trash": return [paths.trash, paths.sdTrash];
-    case "tool-temp": return [paths.rustupTmp, ...paths.derivedData];
+    case "tool-temp": return [paths.rustupTmp, ...paths.derivedData, ...(paths.systemTmp ? [paths.systemTmp] : [])];
     case "build": case "worktrees": return paths.worktreeRoots.map((root) => root.dir);
     default: return [];
   }
@@ -267,16 +267,35 @@ export class StorageManager {
     return Boolean(sd?.mounted && sd.identityOk && !sd.error);
   }
 
+  usedPct(row) {
+    if (!row || !Number.isFinite(row.freeBytes) || !Number.isFinite(row.totalBytes) || row.totalBytes <= 0) return null;
+    return Math.max(0, Math.min(100, Math.round(((row.totalBytes - row.freeBytes) / row.totalBytes) * 1000) / 10));
+  }
+
+  pctThresholdsActive(row) {
+    if (!row || !Number.isFinite(row.totalBytes) || row.totalBytes <= 0) return false;
+    if (this.settings.explicitPctThresholds) return true;
+    const minTotalGb = Number.isFinite(this.settings.pctMinTotalGb) ? this.settings.pctMinTotalGb : 2500;
+    return row.totalBytes >= minTotalGb * GB;
+  }
+
   isLow(id) {
     const row = this.volume(id);
     if (!row || !Number.isFinite(row.freeBytes)) return false;
     if (id === "sd") return this.sdSeenOk() && row.freeBytes < this.settings.sdLowGb * GB;
-    return row.freeBytes < this.settings.lowGb * GB;
+    if (row.freeBytes < this.settings.lowGb * GB) return true;
+    const pct = this.usedPct(row);
+    const lowPct = Number(this.settings.lowUsedPct);
+    return this.pctThresholdsActive(row) && pct !== null && Number.isFinite(lowPct) && lowPct > 0 && pct >= lowPct;
   }
 
   isCritical() {
     const row = this.volume("data");
-    return Number.isFinite(row?.freeBytes) && row.freeBytes < this.settings.criticalGb * GB;
+    if (!Number.isFinite(row?.freeBytes)) return false;
+    if (row.freeBytes < this.settings.criticalGb * GB) return true;
+    const pct = this.usedPct(row);
+    const critPct = Number(this.settings.criticalUsedPct);
+    return this.pctThresholdsActive(row) && pct !== null && Number.isFinite(critPct) && critPct > 0 && pct >= critPct;
   }
 
   async freeBytes(id) {
@@ -295,10 +314,12 @@ export class StorageManager {
     const out = [];
     const data = this.volume("data");
     if (this.isCritical()) {
+      const pct = this.usedPct(data);
+      const pctNote = pct !== null ? ` (${Math.round(pct)}% full)` : "";
       out.push(askDecision("critical", {
         title: `Disk almost full: ${formatBytes(data.freeBytes)} left`,
-        body: "Clean safe stuff now? Temp files, build output in idle worktrees, old partial downloads. Nothing you made.",
-        options: ["Clean safe now", "Later"], meta: { rule: "critical" }, reason: `data volume ${formatBytes(data.freeBytes)} free`
+        body: `Disk is at ${pct !== null ? `${Math.round(pct)}%` : "critical"} capacity (${formatBytes(data.freeBytes)} left). Clean safe stuff now? Temp files, build output in idle worktrees, old partial downloads. Nothing you made.`,
+        options: ["Clean safe now", "Later"], meta: { rule: "critical" }, reason: `data volume ${formatBytes(data.freeBytes)} free${pctNote}`
       }));
     }
     for (const rule of ASK_RULES) {
@@ -323,7 +344,7 @@ export class StorageManager {
     return {
       // low and critical use the live thresholds (env overrides), for the page.
       volumes: (this.state.volumes ?? []).map((row) => ({
-        id: row.id, freeGb: round(row.freeBytes), totalGb: round(row.totalBytes), mounted: row.mounted, identityOk: row.identityOk,
+        id: row.id, freeGb: round(row.freeBytes), totalGb: round(row.totalBytes), usedPct: this.usedPct(row), mounted: row.mounted, identityOk: row.identityOk,
         low: this.isLow(row.id), critical: row.id === "data" && this.isCritical()
       })),
       unknown: this.unknown,
@@ -547,8 +568,16 @@ export class StorageManager {
   // volume: a 128 GB disk can never reach a 150 GB target, and a pass would
   // delete everything trying.
   targetBytes(volumeId) {
-    const want = (volumeId === "data" ? this.settings.targetFreeGb : this.settings.sdLowGb) * GB;
-    const total = this.volume(volumeId)?.totalBytes;
+    const row = this.volume(volumeId);
+    const total = row?.totalBytes;
+    let want = (volumeId === "data" ? this.settings.targetFreeGb : this.settings.sdLowGb) * GB;
+    if (volumeId === "data" && this.pctThresholdsActive(row) && Number.isFinite(total) && total > 0) {
+      const lowPct = Number(this.settings.lowUsedPct);
+      if (Number.isFinite(lowPct) && lowPct > 5 && lowPct < 100) {
+        const pctTargetFree = total * (1 - (lowPct - 4) / 100);
+        want = Math.max(want, pctTargetFree);
+      }
+    }
     return Number.isFinite(total) && total > 0 ? Math.min(want, total * TARGET_MAX_SHARE) : want;
   }
 

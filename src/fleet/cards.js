@@ -518,12 +518,29 @@ function extractSubstantiveGoalMessage(messages = []) {
 
 function extractPermissionDetail(question, thread = null) {
   const perm = thread?.meta?.pendingPermission;
-  const cmd = perm?.input?.command ?? perm?.command ?? question?.meta?.command ?? null;
-  const toolName = perm?.toolName ?? perm?.name ?? null;
+  const cmd = perm?.input?.command ?? perm?.command ?? question?.meta?.paseoPermissionCommand ?? question?.meta?.command ?? null;
+  const toolName = perm?.toolName ?? perm?.name ?? question?.meta?.paseoPermissionTool ?? null;
+  const rawDescription = perm?.description ?? question?.meta?.paseoPermissionDescription ?? null;
+  const description = typeof rawDescription === "string" && rawDescription.trim()
+    ? clampText(redactSecrets(rawDescription.trim().replace(/\s+/g, " ")), 260)
+    : null;
+  const rawCwd = perm?.cwd ?? perm?.input?.cwd ?? question?.meta?.paseoPermissionCwd ?? null;
+  const cwd = typeof rawCwd === "string" && rawCwd.trim()
+    ? clampText(redactSecrets(rawCwd.trim()), 160)
+    : null;
+  const currentModeId = thread?.meta?.paseoModeId ?? question?.meta?.paseoCurrentModeId ?? null;
+  const fullAccessModeId = question?.meta?.paseoFullAccessModeId ?? null;
+  const extra = {
+    ...(description ? { description } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(currentModeId ? { currentModeId: String(currentModeId) } : {}),
+    ...(fullAccessModeId ? { fullAccessModeId: String(fullAccessModeId) } : {})
+  };
   if (typeof cmd === "string" && cmd.trim()) {
     return {
       toolName: toolName ? String(toolName) : "Bash",
-      command: clampText(redactSecrets(cmd.trim().replace(/\s+/g, " ")), 220)
+      command: clampText(redactSecrets(cmd.trim().replace(/\s+/g, " ")), 220),
+      ...extra
     };
   }
   const rawSource = String(question?.card || question?.body || "");
@@ -531,10 +548,11 @@ function extractPermissionDetail(question, thread = null) {
   if (backtickCmd) {
     return {
       toolName: toolName ? String(toolName) : null,
-      command: clampText(redactSecrets(backtickCmd.trim()), 220)
+      command: clampText(redactSecrets(backtickCmd.trim()), 220),
+      ...extra
     };
   }
-  return toolName ? { toolName: String(toolName), command: null } : null;
+  return (toolName || description) ? { toolName: toolName ? String(toolName) : null, command: null, ...extra } : null;
 }
 
 function buildCurrentStateSummary(question, row, { kind, prMeta = null, thread = null } = {}) {
@@ -614,11 +632,15 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
   if (question.kind === "prompt") {
     const perm = extractPermissionDetail(question, thread);
     const cmd = perm?.command ?? "";
-    if (cmd && /\b(?:merge|push\s+--force|reset\s+--hard|rm\s+-rf|deploy|prod)/i.test(cmd)) {
-      return `Recommend: Inspect carefully before allowing — command touches merge/deploy/destructive state (\`${clampText(cmd, 90)}\`).`;
+    if (cmd && /\b(?:kubectl\b[^;\n]*\bexec\b|gh\s+workflow\s+run\b|merge|push\s+--force|reset\s+--hard|deploy|prod(?:uction)?)/i.test(cmd)) {
+      return `Recommend: Review carefully before allowing — this command touches production, CI dispatch, or destructive state. Check what it does below before tapping Allow.`;
+    }
+    const hasFullAccessOpt = Array.isArray(question?.options) && question.options.some((o) => /^allow\s*&\s*full\s+access$/i.test(String(o ?? "").trim()));
+    if (hasFullAccessOpt) {
+      return `Recommend: Tap "Allow & Full Access" if this routine workspace step fits the task (approves now and stops future CodexBash nags on this agent), or "Allow" for one-time approval.`;
     }
     if (cmd) {
-      return `Recommend: Allow if \`${clampText(cmd, 90)}\` matches this task's scope, or Deny to steer another way.`;
+      return `Recommend: Allow if this step matches the goal above, or Deny to steer another way.`;
     }
     return "Recommend: Allow if this local step matches the workspace goal above, or Deny with instructions.";
   }

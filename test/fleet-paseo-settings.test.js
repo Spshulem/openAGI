@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyPaseoSessionSettings, enforceCreatedPaseoSessionSettings, readPaseoSessionSettings, summarizePaseoSettings } from "../src/fleet/paseo-settings.js";
+import { applyPaseoSessionSettings, enforceCreatedPaseoSessionSettings, readPaseoSessionSettings, summarizePaseoSettings, upgradePaseoSessionToFullAccess } from "../src/fleet/paseo-settings.js";
 import { createRichPaseoClientFactory, loadDefaultPaseoClientFactory } from "../src/fleet/sources/paseo.js";
 import { isHardRedLineAction } from "../src/fleet/preferences.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
@@ -791,4 +791,97 @@ test("loadDefaultPaseoClientFactory wires real @getpaseo/client internal mutator
   } finally {
     await client.close();
   }
+});
+
+
+test("mode-backed Codex/Claude availableModes expose editable permissions and dispatch via setMode", async () => {
+  const state = {
+    id: "agent-codex-1",
+    provider: "codex",
+    cwd: "/workspace/project",
+    model: "gpt-6.2-sol",
+    thinkingOptionId: "high",
+    effectiveThinkingOptionId: "high",
+    status: "idle",
+    currentModeId: "auto",
+    availableModes: [
+      { id: "auto", label: "Default Permissions", description: "Default approval flow." },
+      { id: "auto-review", label: "Auto-review", description: "Auto-reviewer subagent." },
+      { id: "full-access", label: "Full Access", description: "No additional prompts." }
+    ],
+    features: [{ type: "select", id: "service_tier", label: "Speed", value: "default", options: [{ id: "default", label: "Normal" }] }],
+    controls: [{ type: "select", key: "service_tier", label: "Speed", choices: [{ value: "default", label: "Normal" }] }],
+    pendingPermissions: [],
+    updatedAt: "2026-12-07T15:00:00Z"
+  };
+  const calls = [];
+  const ref = {
+    current: () => state,
+    refresh: async () => ({ agent: state }),
+    setMode: async (modeId) => {
+      calls.push(["setMode", modeId]);
+      state.currentModeId = modeId;
+      state.updatedAt = "2026-12-07T15:01:00Z";
+    }
+  };
+  const factory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [] }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+    agents: { ref: () => ref },
+    connect: async () => {},
+    close: async () => {}
+  });
+
+  const read = await readPaseoSessionSettings(CONFIG, { serverId: "host-1", agentId: "agent-codex-1", factory });
+  assert.equal(read.ok, true);
+  assert.equal(read.settings.current.permissions, "auto");
+  assert.deepEqual(read.settings.supported.permissions.map((o) => o.id), ["auto", "auto-review", "full-access"]);
+  assert.equal(read.settings.unavailable.permissions, undefined);
+
+  const applied = await applyPaseoSessionSettings(CONFIG, {
+    serverId: "host-1",
+    agentId: "agent-codex-1",
+    body: { confirmed: true, targetFingerprint: read.settings.targetFingerprint, permissions: "full-access" },
+    factory
+  });
+  assert.equal(applied.ok, true, applied.detail);
+  assert.equal(applied.settings.current.permissions, "full-access");
+  assert.deepEqual(calls, [["setMode", "full-access"]]);
+});
+
+test("upgradePaseoSessionToFullAccess upgrades a Codex agent mode from auto to full-access", async () => {
+  const state = {
+    id: "agent-codex-2",
+    provider: "codex",
+    cwd: "/workspace/project",
+    status: "running",
+    activeTurn: { turnId: "turn-1", startedAt: "2026-12-07T15:00:00Z" },
+    currentModeId: "auto",
+    availableModes: [
+      { id: "auto", label: "Default Permissions" },
+      { id: "full-access", label: "Full Access" }
+    ],
+    pendingPermissions: [],
+    updatedAt: "2026-12-07T15:00:00Z"
+  };
+  const calls = [];
+  const ref = {
+    current: () => state,
+    refresh: async () => ({ agent: state }),
+    setMode: async (modeId) => {
+      calls.push(modeId);
+      state.currentModeId = modeId;
+    }
+  };
+  const factory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [] }) },
+    agents: { ref: () => ref },
+    connect: async () => {},
+    close: async () => {}
+  });
+
+  const upgraded = await upgradePaseoSessionToFullAccess(CONFIG, { serverId: "host-1", agentId: "agent-codex-2", factory });
+  assert.equal(upgraded.ok, true, upgraded.detail);
+  assert.equal(upgraded.modeId, "full-access");
+  assert.deepEqual(calls, ["full-access"]);
 });
