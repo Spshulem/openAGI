@@ -13064,6 +13064,7 @@ export class FleetSupervisor {
     // capped scan or had judgePending, so month-old ghosts cannot linger.
     for (const question of store.openQuestions()) {
       if (question.kind !== "agent-ask" || question.pinned === true || !question.agentAskedAt || isQuestionSnoozed(question, started)) continue;
+      if (fromFailedSource(question.threadKeys ?? [question.threadKey])) continue;
       const known = question.threadKey ? (byKey.get(question.threadKey) ?? this.lastThreads?.get?.(question.threadKey) ?? null) : null;
       const askedMs = Date.parse(String(question.agentAskedAt));
       const threadAgentMs = Date.parse(String(known?.lastAgentAt ?? ""));
