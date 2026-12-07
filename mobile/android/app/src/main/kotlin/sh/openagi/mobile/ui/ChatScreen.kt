@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -931,15 +932,16 @@ fun ChatScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .nestedScroll(userScroll)
-                            // Touching the conversation, to scroll or to tap, puts the
-                            // keyboard away so there is room to read. Observed on the
-                            // initial pass and never consumed, so scrolling, links,
-                            // long-press copy and "Try again" all still work.
+                            // Only dismiss the keyboard on a deliberate short tap in the
+                            // transcript (never on an incidental graze or fold touch).
                             .pointerInput(Unit) {
                                 awaitEachGesture {
-                                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
+                                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                    if (up != null && !up.isConsumed && (up.position - down.position).getDistance() < viewConfiguration.touchSlop) {
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                    }
                                 }
                             },
                     ) {

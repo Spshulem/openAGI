@@ -76,6 +76,8 @@ struct SupervisorView: View {
     @State private var catchUp: SupervisorCatchUp?
     @State private var catchUpFetchedAt: Date?
     @State private var showingCatchUp = false
+    @AppStorage("supervisor.dismissedCatchUpAt") private var dismissedCatchUpAt = ""
+    @AppStorage("supervisor.dismissedCatchUpSummary") private var dismissedCatchUpSummary = ""
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
     @State private var creatingQuickTask = false
@@ -645,7 +647,7 @@ struct SupervisorView: View {
                 scrollToMessageID: selectedMessage ?? externalScrollToMessageID,
                 placeholder: focusedPlaceholder,
                 emptyDetail: "One OpenAGI supervisor across your coding agents. Review decisions, route a bug, or ask about any repo.",
-                topAccessory: AnyView(topBannerStack),
+                topAccessory: { focused in AnyView(topBannerStack(composerFocused: focused)) },
                 hostShowsUnreachable: activeBanners.contains(.unreachable),
                 composerAccessory: { focused in AnyView(deckAccessory(composerFocused: focused)) },
                 onHistorySelectionConsumed: {
@@ -656,7 +658,7 @@ struct SupervisorView: View {
             .id(conversation.identity)
         case .needsYou:
             VStack(spacing: 0) {
-                topBannerStack
+                topBannerStack(composerFocused: false, compactForNeedsYou: true)
                 Divider()
                 BoardNeedsYouStage(
                     cards: activeCards,
@@ -694,7 +696,7 @@ struct SupervisorView: View {
                 }
             }()
             VStack(spacing: 0) {
-                topBannerStack
+                topBannerStack(composerFocused: false)
                 Divider()
                 ActiveSessionsSheet(
                     state: state,
@@ -1106,10 +1108,13 @@ struct SupervisorView: View {
             if SupervisorFormat.warning(state) != nil { list.append(.warning) }
             if SupervisorFormat.autonomyLine(state.autonomy) != nil { list.append(.autonomy) }
             if let summary = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !summary.isEmpty, cards.count > 1 { list.append(.catchUpSummary) }
+               !summary.isEmpty,
+               summary != dismissedCatchUpSummary,
+               catchUp == nil || catchUp?.isEmpty == true,
+               cards.count > 1 { list.append(.catchUpSummary) }
         }
         if let walkthrough, walkthrough.active, walkthrough.current != nil { list.append(.walkthrough) }
-        if let catchUp, !catchUp.isEmpty { list.append(.catchUp) }
+        if let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt { list.append(.catchUp) }
         return list.sorted()
     }
 
@@ -1117,37 +1122,54 @@ struct SupervisorView: View {
         showsAllBanners || activeBanners.first == banner
     }
 
+    private func dismissCatchUp(_ item: SupervisorCatchUp) {
+        let token = item.seenToken
+        dismissedCatchUpAt = token.at
+        showingCatchUp = false
+        self.catchUp = nil
+        Task {
+            try? await model.client.fleetCatchUpSeen(token)
+            catchUpFetchedAt = nil
+        }
+    }
+
     @ViewBuilder
-    private var topBannerStack: some View {
+    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if showsBanner(.catchUp), let catchUp, !catchUp.isEmpty {
-                Button { showingCatchUp = true } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles.rectangle.stack").foregroundStyle(Theme.live)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Since you last looked").font(.caption.weight(.semibold)).foregroundStyle(Theme.ink)
-                            Text(catchUp.summary).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+            if !composerFocused, !compactForNeedsYou, showsBanner(.catchUp), let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt {
+                HStack(spacing: 4) {
+                    Button { showingCatchUp = true } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles.rectangle.stack").foregroundStyle(Theme.live)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Since you last looked").font(.caption.weight(.semibold)).foregroundStyle(Theme.ink)
+                                Text(catchUp.summary).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
                         }
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                        .frame(minHeight: 40)
+                        .contentShape(.rect)
                     }
-                    .frame(minHeight: 44)
-                    .contentShape(.rect)
+                    .buttonStyle(.plain)
+                    Button { dismissCatchUp(catchUp) } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 36, height: 40)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss catch-up")
+                    .accessibilityIdentifier("supervisor-catch-up-dismiss")
                 }
-                .buttonStyle(.plain)
                 .padding(.horizontal, Theme.gutter)
                 .accessibilityIdentifier("supervisor-catch-up-banner")
-                .sheet(isPresented: $showingCatchUp) {
+                .sheet(isPresented: $showingCatchUp, onDismiss: {
+                    if let active = self.catchUp { dismissCatchUp(active) }
+                }) {
                     SupervisorCatchUpView(catchUp: catchUp) {
-                        showingCatchUp = false
-                        // Seen on every device; the banner clears.
-                        let token = catchUp.seenToken
-                        self.catchUp = nil
-                        Task {
-                            try? await model.client.fleetCatchUpSeen(token)
-                            catchUpFetchedAt = nil
-                            await refreshCatchUp()
-                        }
+                        dismissCatchUp(catchUp)
                     }
                 }
             }
@@ -1257,11 +1279,11 @@ struct SupervisorView: View {
                         .padding(.horizontal, Theme.gutter)
                         .padding(.top, 6)
                 }
-                if showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
+                if !composerFocused, !compactForNeedsYou, showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
                     autonomyBanner(line: autonomyLine, autonomy: state.autonomy)
                 }
-                if showsBanner(.catchUpSummary), let catchUp = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !catchUp.isEmpty, cards.count > 1 {
+                if !composerFocused, !compactForNeedsYou, showsBanner(.catchUpSummary), let catchUp = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !catchUp.isEmpty, catchUp != dismissedCatchUpSummary, cards.count > 1 {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles")
                             .font(.caption)
@@ -1270,12 +1292,24 @@ struct SupervisorView: View {
                             .font(Theme.Typography.caption)
                             .foregroundStyle(Theme.muted)
                             .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            dismissedCatchUpSummary = catchUp
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 32, height: 32)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss summary")
                     }
                     .padding(.horizontal, Theme.gutter)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
                 }
             }
-            if let statusNote, showsBanner(statusNote.isAlert ? .statusAlert : .statusNote) {
+            if !composerFocused, let statusNote, showsBanner(statusNote.isAlert ? .statusAlert : .statusNote) {
                 HStack {
                     NoteLine(note: statusNote)
                     Spacer(minLength: 8)
@@ -1294,7 +1328,7 @@ struct SupervisorView: View {
                 .padding(.horizontal, Theme.gutter)
                 .padding(.vertical, 4)
             }
-            if activeBanners.count > 1 {
+            if !composerFocused, !compactForNeedsYou, activeBanners.count > 1 {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
                 } label: {
@@ -1304,14 +1338,14 @@ struct SupervisorView: View {
                     }
                     .font(Theme.Typography.caption.weight(.semibold))
                     .foregroundStyle(Theme.muted)
-                    .frame(minHeight: 44)
+                    .frame(minHeight: 28)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, Theme.gutter)
                 .accessibilityIdentifier("supervisor-banner-details")
             }
-            if state != nil || modelSettings != nil {
+            if !composerFocused, (state != nil || modelSettings != nil) {
                 VStack(alignment: .leading, spacing: 4) {
                     SafeAreaChipRow {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1637,7 +1671,7 @@ struct SupervisorView: View {
             SupervisorRecipientLine(
                 recipient: recipient,
                 droppedTitle: droppedCardTitle,
-                showsGeneral: currentCard != nil,
+                showsGeneral: !composerFocused && currentCard != nil,
                 onClear: {
                     deckFocus.clearFocus()
                     applyFocus()
@@ -1953,7 +1987,9 @@ struct SupervisorView: View {
     private func refreshCatchUp() async {
         if let at = catchUpFetchedAt, Date().timeIntervalSince(at) < 120 { return }
         catchUpFetchedAt = Date()
-        if let fresh = try? await model.client.fleetCatchUp() { catchUp = fresh }
+        if let fresh = try? await model.client.fleetCatchUp() {
+            catchUp = fresh.seenToken.at == dismissedCatchUpAt ? nil : fresh
+        }
     }
 
     private func quickTopUpBudget(amount: Double) async {

@@ -369,7 +369,7 @@ struct NeedsYouDecisionSections: View {
       if let question = d.question { line(question) }
       let anyOptionHasConsequence = d.options.contains { $0.consequence != nil || $0.adminBypass }
       ForEach(Array(d.options.enumerated()), id: \.offset) { _, option in
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 3) {
           HStack(alignment: .firstTextBaseline, spacing: 5) {
             Text("•").font(bodyFont).foregroundStyle(WorkspaceTheme.muted)
             line(option.label, weight: .medium)
@@ -392,6 +392,7 @@ struct NeedsYouDecisionSections: View {
           }
           .padding(.leading, 12)
         }
+        .padding(.vertical, 3)
       }
       if presentation.questionItemCount >= 2 {
         Text("\(presentation.questionItemCount) separate questions, each answered on its own.")
@@ -462,12 +463,14 @@ struct NeedsYouDecisionButtons: View {
 
   @ViewBuilder private var cells: some View {
     ForEach(buttons) { button in
-      VStack(alignment: .leading, spacing: 2) {
+      VStack(alignment: .leading, spacing: 4) {
         let hint: String = button.adminBypass ? "Admin bypass: skips required review" : ""
         WorkspaceActionButton(prominent: button.recommended, small: true) {
           onAnswer(button)
         } label: {
-          Text(button.label).fixedSize()
+          Text(button.label)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityHint(hint)
         if button.recommended { NeedsYouRecommendedTag() }

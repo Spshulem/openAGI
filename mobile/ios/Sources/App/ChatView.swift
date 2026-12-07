@@ -174,7 +174,7 @@ struct ChatConversationView: View {
     var starters: [String] = []
     var placeholder = "Message OpenAGI"
     var emptyDetail = "OpenAGI reads this the same way it reads everything else you tell it."
-    var topAccessory: AnyView? = nil
+    var topAccessory: ((Bool) -> AnyView)? = nil
     // The host (the Supervisor) already says OpenAGI can't be reached in its
     // own banner: the chat doesn't say it a second time.
     var hostShowsUnreachable = false
@@ -301,13 +301,16 @@ struct ChatConversationView: View {
             // The fixed part above the messages keeps its full height, and
             // the composer area never covers it (ConversationLayout).
             VStack(spacing: 0) {
-                if let topAccessory { topAccessory }
+                if let topAccessory { topAccessory(composerFocused) }
                 header
             }
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { historyHeaderHeight = $0 }
             GeometryReader { geometry in
                 messageScroll(width: geometry.size.width)
+                    // Short histories may not scroll far enough to dismiss the keyboard.
+                    // Attach to the transcript only so tapping top chrome never blurs focus.
+                    .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             }
         }
         // Lines meet the edges of the pane (a reply on the left, your
@@ -315,9 +318,7 @@ struct ChatConversationView: View {
         // window keeps a centered reading column.
         .frame(maxWidth: ChatColumn.maxWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Short histories may not scroll far enough to dismiss the keyboard.
-        // A normal tap keeps the draft and restores the system navigation.
-        .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+        .clipped()
     }
 
     @ViewBuilder
