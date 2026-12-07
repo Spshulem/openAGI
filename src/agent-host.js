@@ -548,11 +548,15 @@ export class AgentHost {
     // before passing context to the model so the confirming turn never echoes
     // or re-persists the scrubbed credential.
     let modelInputText = text;
-    let modelMessages = sessionBefore.messages;
+    let modelMessages = (sessionBefore.messages ?? []).map((msg) => (
+      msg && typeof msg === "object" && typeof msg.metadata?.modelHistoryContent === "string"
+        ? { ...msg, content: msg.metadata.modelHistoryContent }
+        : msg
+    ));
     let modelMemoryHits = memoryHitsForModel;
     if (Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0) {
       modelInputText = scrubSecretsFromText(text, turnState.scrubSecrets);
-      modelMessages = (sessionBefore.messages ?? []).map((msg) => {
+      modelMessages = modelMessages.map((msg) => {
         if (!msg || typeof msg !== "object") return msg;
         const nextContent = typeof msg.content === "string"
           ? scrubSecretsFromText(msg.content, turnState.scrubSecrets)
@@ -714,7 +718,16 @@ export class AgentHost {
     const turnScrubSecrets = Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0
       ? turnState.scrubSecrets
       : null;
-    const finalReplyText = turnScrubSecrets ? scrubSecretsFromText(modelResult.text, turnScrubSecrets) : modelResult.text;
+    const rawReplyText = typeof modelResult.displayText === "string" && modelResult.displayText.trim()
+      ? modelResult.displayText
+      : modelResult.text;
+    const rawModelHistoryContent = typeof modelResult.displayText === "string" && modelResult.displayText.trim() && modelResult.text !== modelResult.displayText
+      ? modelResult.text
+      : null;
+    const finalReplyText = turnScrubSecrets ? scrubSecretsFromText(rawReplyText, turnScrubSecrets) : rawReplyText;
+    const finalModelHistoryContent = rawModelHistoryContent
+      ? (turnScrubSecrets ? scrubSecretsFromText(rawModelHistoryContent, turnScrubSecrets) : rawModelHistoryContent)
+      : null;
     const finalUserText = turnScrubSecrets ? scrubSecretsFromText(text, turnScrubSecrets) : text;
     const finalSignalSummary = turnScrubSecrets ? scrubSecretsFromText(signal.summary, turnScrubSecrets) : signal.summary;
 
@@ -760,6 +773,7 @@ export class AgentHost {
             outputId: output.id,
             outcomeId: outcomeRecord?.id ?? null,
             ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
+            ...(finalModelHistoryContent ? { modelHistoryContent: finalModelHistoryContent } : {}),
             ...(requestId ? { requestId } : {}),
             // An owner turn that read nothing untrusted: the next owner turn
             // may count this reply as clean history.

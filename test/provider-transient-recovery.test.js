@@ -287,3 +287,48 @@ test("AgentHost and runScheduledPrompt propagate stoppedAtProviderFailure and re
   assert.equal(removed.length, 0, "unfinished one-shot job is retained paused for inspection instead of deleted");
   assert.equal(notices.length, 1);
 });
+
+test("AgentHost shows concise partial-stop summary to user while preserving full JSON receipts for model continuation", async () => {
+  const { AgentHost } = await import("../src/agent-host.js");
+  const seenMessages = [];
+  let turnNum = 0;
+  const sideEffects = [];
+  const rawProvider = openaiProvider((n) => {
+    if (n === 1) return { id: "r1", output: [{ type: "function_call", call_id: "c1", name: "fleet_handoff", arguments: '{"pr":"#10523"}' }] };
+    throw new Error("OpenAI response stream ended before a terminal response.");
+  });
+  const provider = {
+    name: "openai",
+    model: "gpt-6.2-sol",
+    isConfigured: () => true,
+    generate: async (opts) => {
+      turnNum += 1;
+      seenMessages.push(opts.messages);
+      if (turnNum === 1) {
+        return rawProvider.generate({
+          input: opts.input,
+          messages: opts.messages,
+          toolRegistry: handoffRegistry(sideEffects),
+          agent: { id: "main", name: "main" }
+        });
+      }
+      return { provider: "openai", model: "gpt-6.2-sol", id: "r2", toolCalls: [], text: "Continued cleanly without repeating handoff." };
+    }
+  };
+  const runtime = {
+    processSignal: () => ({ id: "out_1", scrutiny: { action: "act", score: 0.7, dimensions: { novelty: 0.5, risk: 0.2, repetition: 0.1 }, reasons: [] }, customContext: [] })
+  };
+  const host = new AgentHost({ runtime, modelProvider: provider });
+  const first = await host.handleMessage({ text: "route #10523", channel: "desktop", sessionId: "sess_partial_clean" });
+  assert.equal(first.stoppedAtProviderFailure, "provider-transient");
+  assert.match(first.reply, /Done so far: fleet_handoff \(ok\)/);
+  assert.match(first.reply, /Say "continue"/);
+  assert.doesNotMatch(first.reply, /Completed tool progress/, "raw JSON receipt dump must not clutter user-facing chat bubble");
+  assert.doesNotMatch(first.reply, /"tool":"fleet_handoff"/, "raw JSON must stay out of user-facing reply");
+
+  const second = await host.handleMessage({ text: "continue", channel: "desktop", sessionId: "sess_partial_clean" });
+  assert.equal(second.reply, "Continued cleanly without repeating handoff.");
+  const priorAssistant = seenMessages[1].find((m) => m.role === "assistant");
+  assert.match(priorAssistant.content, /Completed tool progress/, "model continuation history still receives full bounded receipts");
+  assert.match(priorAssistant.content, /fa_29c1/, "model continuation history retains exact receipt ID");
+});
