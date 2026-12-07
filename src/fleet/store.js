@@ -19,6 +19,14 @@ import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTer
 // A question lives this long from when it was first put to the owner, asked
 // again or not; then it expires, and the same ask stays quiet as long again.
 const QUESTION_TTL_MS = 24 * 60 * 60 * 1000;
+const COMPLETED_NOTICE_TTL_MS = 2 * 60 * 60 * 1000;
+
+function questionTtlMs(question) {
+  if (question?.kind === "completed" && question?.pinned !== true) {
+    return COMPLETED_NOTICE_TTL_MS;
+  }
+  return QUESTION_TTL_MS;
+}
 // Pending undelivered-reply recoveries kept: far above the owner-message
 // queue's 100, so none is dropped before its card is put back.
 const UNDELIVERED_REPLIES_MAX = 1000;
@@ -530,7 +538,7 @@ function liveSinceMs(question) {
 }
 
 function questionHasExpired(question, now) {
-  return now - liveSinceMs(question) >= QUESTION_TTL_MS;
+  return now - liveSinceMs(question) >= questionTtlMs(question);
 }
 
 // An open question the owner snoozed (Later) and whose snooze has not ended:
@@ -893,7 +901,7 @@ export class FleetStore {
       Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
-        lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + QUESTION_TTL_MS)
+        lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + questionTtlMs(resolved))
       });
       this._save();
       return { ...resolved, reopened: true };
@@ -913,7 +921,7 @@ export class FleetStore {
       answeredAt: null,
       lastAskedAt: iso(now),
       scanAskedAt: iso(now),
-      expiresAt: iso(now + QUESTION_TTL_MS),
+      expiresAt: iso(now + questionTtlMs(fields)),
       outreachId: null,
       pushedAt: null
     };
@@ -960,7 +968,7 @@ export class FleetStore {
         domain: clampText(stewardDelegation.domain ?? "", 48) || null
       };
     }
-    question.expiresAt = iso(liveSinceMs(question) + QUESTION_TTL_MS);
+    question.expiresAt = iso(liveSinceMs(question) + questionTtlMs(question));
     this._save();
     return { ...question };
   }
