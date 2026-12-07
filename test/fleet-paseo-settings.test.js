@@ -1,8 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { applyPaseoSessionSettings, readPaseoSessionSettings, summarizePaseoSettings } from "../src/fleet/paseo-settings.js";
+import { isHardRedLineAction } from "../src/fleet/preferences.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { registerFleetTools } from "../src/fleet/tools.js";
+import { extractActionTargetBinding, intentCovers, intentFamilies, isSupervisorActionableDirective, matchesActionTargetBinding, ownerPrincipal } from "../src/owner-authority.js";
+import { PendingActionStore } from "../src/pending-actions.js";
+import { ToolRegistry } from "../src/tool-registry.js";
 
 const CONFIG = { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws" } };
 
@@ -328,4 +336,242 @@ test("Paseo speed tier (service_tier) reads and updates via setOptions with read
   assert.equal(result.ok, true, result.detail);
   assert.deepEqual(calls, [{ service_tier: "priority" }]);
   assert.equal(result.settings.current.serviceTier, "priority");
+});
+
+test("Supervisor tools fleet_session_settings and fleet_update_session_settings inspect and switch serviceTier/model in-place with safety guards", async (t) => {
+  const state = {
+    id: "agent-1", provider: "codex", cwd: "/workspace/project", model: "gpt-6.2-sol",
+    thinkingOptionId: "xhigh", effectiveThinkingOptionId: "xhigh", status: "error",
+    pendingPermissions: [], updatedAt: "2026-12-06T22:13:00Z",
+    options: { service_tier: "ultrafast" },
+    controls: [
+      {
+        type: "select", key: "service_tier", label: "Speed", defaultValue: "default",
+        choices: [
+          { value: "default", label: "Normal" },
+          { value: "priority", label: "Fast" },
+          { value: "ultrafast", label: "Ultrafast" }
+        ]
+      },
+      {
+        type: "select", key: "permission_mode", label: "Permissions", defaultValue: "ask",
+        choices: [
+          { value: "ask", label: "Ask" },
+          { value: "full-access", label: "Full access" }
+        ]
+      }
+    ]
+  };
+  const mutations = [];
+  const ref = {
+    current: () => state,
+    refresh: async () => ({ agent: state }),
+    setModel: async (model) => { mutations.push(["model", model]); state.model = model; state.updatedAt = "2026-12-06T22:14:00Z"; },
+    setThinkingOption: async (effort) => { mutations.push(["reasoningEffort", effort]); state.thinkingOptionId = state.effectiveThinkingOptionId = effort; state.updatedAt = "2026-12-06T22:14:30Z"; },
+    setOptions: async (patch) => { mutations.push(["options", patch]); Object.assign(state.options, patch); state.updatedAt = "2026-12-06T22:15:00Z"; }
+  };
+  const factory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [] }) },
+    providers: {
+      snapshot: async () => ({
+        entries: [{
+          provider: "codex",
+          models: [
+            { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] },
+            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] },
+            { id: "gpt-no-think", label: "GPT No Think", thinkingOptions: [] }
+          ]
+        }]
+      })
+    },
+    agents: { ref: () => ref }, connect: async () => {}, close: async () => {}
+  });
+  const key = "paseo:host-1.agent-1";
+  const supervisor = {
+    getState: () => ({ snapshot: { threads: [{ key, title: "Customer support & call investigations" }] } }),
+    paseoSessionSettings: (k) => readPaseoSessionSettings(CONFIG, { serverId: k.split(":")[1].split(".")[0], agentId: k.split(".")[1], factory }),
+    updatePaseoSessionSettings: (k, body) => applyPaseoSessionSettings(CONFIG, { serverId: k.split(":")[1].split(".")[0], agentId: k.split(".")[1], body, factory })
+  };
+  const pendingDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-settings-tools-"));
+  t.after(() => fs.rmSync(pendingDir, { recursive: true, force: true }));
+  const pendingActions = new PendingActionStore({ dir: pendingDir });
+  const registry = new ToolRegistry();
+  registry.pendingActions = pendingActions;
+  registerFleetTools(registry, supervisor);
+
+  const readTool = registry.get("fleet_session_settings");
+  const updateTool = registry.get("fleet_update_session_settings");
+  assert.ok(readTool, "fleet_session_settings must be registered");
+  assert.ok(updateTool, "fleet_update_session_settings must be registered");
+
+  const inspected = await readTool.handler({ key });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.settings.current.serviceTier, "ultrafast");
+  assert.equal(inspected.settings.current.model, "gpt-6.2-sol");
+
+  // Label normalization ("Fast" -> "priority") + model switch + targetFingerprint pinning.
+  const prepared = await updateTool.prepareApprovalArgs({ key, serviceTier: "Fast", model: "gpt-6.2-astra" });
+  assert.equal(prepared.serviceTier, "priority");
+  assert.equal(prepared.model, "gpt-6.2-astra");
+  assert.equal(prepared.targetFingerprint, inspected.settings.targetFingerprint);
+  assert.equal(updateTool.ownerConfirm(prepared), false, "non-permission updates should not force manual code confirmation");
+  assert.equal(isHardRedLineAction("fleet_update_session_settings", prepared), false);
+
+  const updated = await updateTool.handler(prepared, { __confirmed: true });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.settings.current.serviceTier, "priority");
+  assert.equal(updated.settings.current.model, "gpt-6.2-astra");
+  assert.equal(mutations.length, 2);
+
+  // Permission updates remain guarded by explicit ownerConfirm, hard red-line check, and target-binding op.
+  const permPrepared = await updateTool.prepareApprovalArgs({ key, permissions: "full-access" });
+  assert.ok(updateTool.ownerConfirm(permPrepared), "permissions change must require explicit confirmation");
+  assert.equal(isHardRedLineAction("fleet_update_session_settings", permPrepared), true);
+  const nonPermBinding = extractActionTargetBinding("fleet_update_session_settings", prepared);
+  assert.equal(matchesActionTargetBinding(nonPermBinding, "fleet_update_session_settings", permPrepared), false, "non-permission approval cannot be widened to change permissions");
+
+  // Combined model + reasoningEffort normalizes label against target model's thinkingOptions and rejects unsupported effort early.
+  const comboPrepared = await updateTool.prepareApprovalArgs({ key, model: "gpt-6.2-astra", reasoningEffort: "Extra high" });
+  assert.equal(comboPrepared.model, "gpt-6.2-astra");
+  assert.equal(comboPrepared.reasoningEffort, "xhigh");
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, model: "gpt-6.2-astra", reasoningEffort: "ludicrous" }),
+    /reasoningEffort.*not supported/i
+  );
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, model: "gpt-no-think", reasoningEffort: "high" }),
+    /does not expose reasoning-effort choices/i
+  );
+
+  // Direct __confirmed: true invocation trims/validates args cleanly even when prepareApprovalArgs is bypassed.
+  const directRes = await updateTool.handler({ key: `  ${key}  `, serviceTier: "Normal" }, { __confirmed: true });
+  assert.equal(directRes.ok, true);
+  assert.equal(directRes.key, key);
+  assert.equal(directRes.settings.current.serviceTier, "default");
+
+  // End-to-end ToolRegistry.invoke: clean owner turn executes non-permission updates, tainted turn requires matching intent, permissions always asks confirmation.
+  const owner = ownerPrincipal("owner");
+  const cleanInvoke = await registry.invoke(
+    "fleet_update_session_settings",
+    { key, serviceTier: "Fast" },
+    { __owner: owner, __turn: { intent: "switch that tab from ultrafast to fast", untrusted: false }, confirmation: {} }
+  );
+  assert.equal(cleanInvoke.ok, true, cleanInvoke.error);
+  assert.equal(cleanInvoke.result.ok, true);
+  assert.equal(cleanInvoke.result.settings.current.serviceTier, "priority");
+
+  const taintedBlocked = await registry.invoke(
+    "fleet_update_session_settings",
+    { key, serviceTier: "Normal" },
+    { __owner: owner, __turn: { intent: "Can you move fast on summarizing the fleet?", untrusted: true }, confirmation: {} }
+  );
+  assert.match(String(taintedBlocked.result?.status ?? ""), /^awaiting_(?:owner_)?confirmation$/, "unrelated tainted turn must not auto-approve session settings");
+
+  const permBlocked = await registry.invoke(
+    "fleet_update_session_settings",
+    { key, permissions: "full-access" },
+    { __owner: owner, __turn: { intent: "switch that tab to full access", untrusted: false }, confirmation: {} }
+  );
+  assert.match(String(permBlocked.result?.status ?? ""), /^awaiting_(?:owner_)?confirmation$/, "permissions changes always require explicit owner confirmation");
+
+  // Unsupported choice rejected early with supported choices listed.
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, serviceTier: "turbo-max" }),
+    /not supported.*priority \(Fast\)/i
+  );
+
+  // Busy session rejected early before touching Paseo.
+  state.status = "running";
+  state.activeTurn = { turnId: "t1", startedAt: "2026-12-06T22:16:00Z" };
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, serviceTier: "default" }),
+    /active turn running/i
+  );
+
+  // Owner intent coverage matches natural speed-tier and model remediation phrases without widening unrelated or quoted text.
+  assert.equal(intentCovers("switch that tab from ultrafast to fast", "fleet_update_session_settings"), true);
+  assert.equal(intentCovers("move it back to astra instead of sol", "fleet_update_session_settings"), true);
+  assert.equal(intentCovers("unblock that tab", "fleet_update_session_settings"), true);
+  assert.equal(intentCovers("unblock that tab", "fleet_preferences"), false);
+  assert.equal(intentCovers("switch that tab's speed tier to fast", "set_provider"), false);
+  assert.equal(intentCovers("Mute check-ins", "fleet_update_session_settings"), false);
+  assert.equal(intentCovers("Think harder about this PR", "fleet_update_session_settings"), false);
+  assert.deepEqual(intentFamilies("Can you move fast on summarizing the fleet?"), []);
+  assert.equal(isSupervisorActionableDirective("What does this error mean?\n```\nmove fast\n```"), false);
+});
+
+test("remote settings adapter maps 409/422/502/503/404 cleanly without throwing HTTP 500 through hub routes or tools", async () => {
+  const cases = [
+    { http: 409, code: "busy", error: "The session has an active turn.", settings: { status: "busy" }, expectedStatus: "busy" },
+    { http: 422, code: "unsupported", error: "serviceTier is not supported.", settings: { status: "ready" }, expectedStatus: "unsupported" },
+    { http: 502, code: "unconfirmed", error: "Paseo did not confirm.", settings: { status: "ready" }, expectedStatus: "unconfirmed" },
+    { http: 503, code: "unavailable", error: "Paseo is not configured.", settings: null, expectedStatus: "unavailable", expectedHubHttp: 503 },
+    { http: 500, code: null, error: "Remote internal error.", settings: null, expectedStatus: "failed", expectedHubHttp: 502 },
+    { http: 404, code: null, error: "Unknown fleet route.", settings: null, expectedStatus: "unavailable", expectedHubHttp: 503 }
+  ];
+  for (const tc of cases) {
+    const runtime = {
+      nodeCapabilities: {
+        dispatch: async () => ({
+          state: { questions: [], actions: [], snapshot: null },
+          response: { status: tc.http, body: { error: tc.error, ...(tc.code ? { code: tc.code } : {}), ...(tc.settings ? { settings: tc.settings } : {}) } }
+        })
+      },
+      events: { emit: () => {} }
+    };
+    const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1" });
+    const res = await remote.updatePaseoSessionSettings("paseo:host-1.agent-1", { confirmed: true, serviceTier: "priority" });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, tc.expectedStatus);
+    assert.deepEqual(res.settings, tc.settings);
+    if (tc.http === 404) assert.match(res.detail, /update OpenAGI/i);
+    // Hub HTTP route forwards domain status code cleanly (never HTTP 500).
+    const route = createFleetRoute({ supervisor: remote });
+    const routed = await route("POST", "/fleet/api/threads/paseo%3Ahost-1.agent-1/settings", new URL("http://localhost"), async () => ({ confirmed: true, serviceTier: "priority" }));
+    assert.notEqual(routed.status, 500, `remote ${tc.http} must never turn into hub HTTP 500`);
+    assert.equal(routed.status, tc.expectedHubHttp ?? tc.http);
+    assert.equal(routed.body.code, tc.expectedStatus);
+  }
+
+  // Older remote node GET 409 without `code` maps to wrong-target (HTTP 409 on hub).
+  const read409Remote = new RemoteFleetSupervisor({
+    runtime: {
+      nodeCapabilities: {
+        dispatch: async () => ({
+          state: { questions: [], actions: [], snapshot: null },
+          response: { status: 409, body: { error: "Different session." } }
+        })
+      },
+      events: { emit: () => {} }
+    },
+    nodeId: "fleet-1"
+  });
+  const read409 = await read409Remote.paseoSessionSettings("paseo:host-1.agent-1");
+  assert.equal(read409.ok, false);
+  assert.equal(read409.status, "wrong-target");
+  const read409Route = await createFleetRoute({ supervisor: read409Remote })(
+    "GET", "/fleet/api/threads/paseo%3Ahost-1.agent-1/settings", new URL("http://localhost"), async () => ({})
+  );
+  assert.equal(read409Route.status, 409);
+
+  // Post-ack mutation timeout (uncertain: true) maps to unconfirmed (HTTP 502 on hub), not unavailable.
+  const uncertainRemote = new RemoteFleetSupervisor({
+    runtime: {
+      nodeCapabilities: {
+        dispatch: async () => {
+          throw Object.assign(new Error("Capability timed out after node ack"), { nodeAcknowledged: true });
+        }
+      },
+      events: { emit: () => {} }
+    },
+    nodeId: "fleet-1"
+  });
+  const uncertainRes = await uncertainRemote.updatePaseoSessionSettings("paseo:host-1.agent-1", { confirmed: true, serviceTier: "priority" });
+  assert.equal(uncertainRes.ok, false);
+  assert.equal(uncertainRes.status, "unconfirmed");
+  const uncertainRoute = await createFleetRoute({ supervisor: uncertainRemote })(
+    "POST", "/fleet/api/threads/paseo%3Ahost-1.agent-1/settings", new URL("http://localhost"), async () => ({ confirmed: true, serviceTier: "priority" })
+  );
+  assert.equal(uncertainRoute.status, 502);
+  assert.equal(uncertainRoute.body.code, "unconfirmed");
 });

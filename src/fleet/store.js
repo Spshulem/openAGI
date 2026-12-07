@@ -68,6 +68,7 @@ const COOLDOWN_STATUSES = new Set(["sent", "failed", "owner-answer"]);
 // route failing: those wait for the next tick and leave the streak alone.
 const UNDELIVERED_STATUSES = new Set(["blocked", "failed"]);
 const REACHED_STATUSES = new Set(["sent", "owner-answer", "escalated"]);
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
 // The owner being active is no failure. A presence probe that keeps failing
 // ("front app unknown", "presence check too slow") is: it builds the streak
 // so the owner hears why nothing lands.
@@ -694,11 +695,15 @@ export class FleetStore {
       // acknowledgment does not cover it: only the owner resumes it, so
       // the owner is asked again. An owner's acknowledgment stands.
       const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && !nothingSent);
+      const unconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(detail)
+        || UNCONFIRMED_DELIVERY_HOLD_RE.test(fullDetail)
+        || prev?.unconfirmedHold === true;
       ledger.undelivered = {
         count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
         ackedAt: keepAck ? prev.ackedAt : null,
         ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
         ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
+        ...(unconfirmedHold ? { unconfirmedHold: true } : {}),
         // Every failure of the streak delivered nothing: the Supervisor may
         // resume it itself. One that may have landed ends that for the streak.
         ...(nothingSent && (!prev || prev.safe === true) ? { safe: true } : {})

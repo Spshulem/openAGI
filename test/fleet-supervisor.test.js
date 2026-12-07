@@ -5469,6 +5469,103 @@ test("Paseo provider-auth question resolves on its own once the error clears", a
   assert.equal(delivered.length, 0);
 });
 
+test("Paseo provider-auth and model-limit errors with requiresAttention never emit duplicate generic session-error cards even when owner is recently active", async (t) => {
+  const astraErr = "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-astra)";
+  const modelErr = "API Error: 400 unknown provider for model claude-opus-5-5";
+  // lastUserMessageAt inside ownerRecentMs (2m ago) makes decideThread return `wait`,
+  // so askedThreadKeys is empty and SUPERVISOR_RECOVERED_INFRA must suppress session-error.
+  const authThread = paseoThread({
+    id: "loopit",
+    provider: "codex",
+    cwd: "/workspace/docs",
+    status: "error",
+    model: "gpt-6.2-astra",
+    lastError: astraErr,
+    requiresAttention: true,
+    attentionReason: "error",
+    updatedAt: ago(2 * MIN),
+    lastUserMessageAt: ago(2 * MIN),
+    pendingPermissions: [],
+    options: { service_tier: "ultrafast" }
+  }, "host", [{ timestamp: ago(2 * MIN), item: { type: "error", message: astraErr } }]);
+  const modelThread = paseoThread({
+    id: "opus",
+    provider: "claude",
+    cwd: "/workspace/docs",
+    status: "error",
+    model: "claude-opus-5-5",
+    lastError: modelErr,
+    requiresAttention: true,
+    attentionReason: "error",
+    updatedAt: ago(2 * MIN),
+    lastUserMessageAt: ago(2 * MIN),
+    pendingPermissions: []
+  }, "host", [{ timestamp: ago(2 * MIN), item: { type: "error", message: modelErr } }]);
+  const { supervisor } = fixture(t, {
+    mode: "observe", review: { enabled: false }, now: () => NOW,
+    env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
+    deps: { listPaseoThreads: async () => [authThread, modelThread] }
+  });
+  t.after(() => supervisor.stop());
+
+  await supervisor.tick({ reason: "test" });
+  const open = supervisor.getState().questions;
+  assert.equal(open.filter((q) => q.kind === "session-error").length, 0, "must never layer generic session-error card over provider-auth or model-limit");
+});
+
+test("recordSend preserves an existing Paseo unconfirmed-delivery hold across metadata updatedAt bumps and goal-continuation skips held threads", async (t) => {
+  const holdReason = "Previous delivery and its one status check are both unconfirmed; held, no automatic resend";
+  const key = "paseo:host.held507";
+  const thread = paseoThread({
+    id: "held507",
+    provider: "claude",
+    cwd: "/workspace/bb",
+    status: "idle",
+    model: "claude-opus-5-5",
+    updatedAt: ago(1 * MIN), // Paseo metadata bump AFTER the hold
+    lastUserMessageAt: ago(180 * MIN),
+    pendingPermissions: []
+  }, "host", [{ timestamp: ago(120 * MIN), item: { type: "assistant_message", text: "Halfway done." } }]);
+  thread.meta.isLocalHost = true;
+  const { supervisor, delivered } = fixture(t, {
+    mode: "auto", review: { enabled: false }, now: () => NOW,
+    env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
+    deps: { listPaseoThreads: async () => [thread] }
+  });
+  t.after(() => supervisor.stop());
+
+  supervisor.store.recordNudge(key, {
+    at: ago(20 * MIN),
+    playbook: "resume",
+    route: "paseo-send",
+    status: "blocked",
+    detail: holdReason
+  });
+  supervisor.store.ackUndelivered(key);
+  supervisor.lastThreads.set(key, thread);
+
+  // Another blocked send with a DIFFERENT detail must NOT let metadata updatedAt wipe ackedAt or clear the unconfirmed hold.
+  supervisor.recordSend(
+    { threadKey: key, kind: "nudge", playbook: "resume", route: "paseo-send" },
+    { status: "blocked", route: "paseo-send", detail: "Paseo chat changed; scan again before sending" }
+  );
+  const afterLedger = supervisor.store.ledgerFor(key);
+  assert.ok(afterLedger.undelivered?.ackedAt, "ackedAt must survive metadata-only updatedAt churn even when a later block has a different detail");
+  assert.equal(afterLedger.undelivered?.unconfirmedHold, true, "unconfirmedHold flag must persist even when a later block overwrites reason");
+  assert.equal(afterLedger.undelivered?.count, 2);
+
+  // Without manually restoring reason, ActiveWork goal-continuation must still skip the held thread on the next tick.
+  supervisor.trackWork({
+    project: "bb",
+    goal: "Finish staging QA",
+    doneCriteria: "Staging verified",
+    threadKey: key,
+    permittedNudges: "resume_owner"
+  });
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 0, "goal-continuation must skip threads under an active unconfirmed-delivery hold");
+});
+
 test("Paseo genuine 503 overload still backs off, then resumes", async (t) => {
   let clock = NOW;
   const thread = paseoFailure("unexpected status 503 Service Unavailable");
