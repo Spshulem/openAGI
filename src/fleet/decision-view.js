@@ -14,8 +14,8 @@ const SECTION_PREFIX_RE = /^\s*(?:recommend(?:ation|ed)?|decision|goal|status)\s
 // Instructions about which agent or session should do the work, and the
 // internal identifiers that come with them, are routing, not the goal.
 const ROUTING_RE = /\b(?:route|routed|routing|re-?route|hand(?:ed|ing)?\s+(?:it\s+)?off|delegate[ds]?)\b[^.;]*\b(?:owner|agent|session|workspace|thread|chat)\b|\bif\s+viable\b|\bpaseo\b|\b(?:srv|wks|fq|msg)_[\w-]{4,}|\b(?:session|thread)\s+[0-9a-f]{8}(?:-[0-9a-f]{4}){0,4}\b|\bimported-history\b/i;
-const UNVERIFIED_RE = /\b(?:not\s+(?:yet\s+)?(?:verified|checked|tested|confirmed|run)|unverified|untested|still\s+(?:running|queued|pending|in\s+progress)|(?:verification|ci|checks?|tests?|run)\s+(?:is\s+|are\s+)?(?:still\s+)?(?:running|queued|pending|in\s+progress)|hasn'?t\s+(?:picked|run|been\s+(?:verified|checked))|no\s+(?:ci|checks?|status)\s+(?:runs?\s+)?(?:has\s+|have\s+)?(?:shown|reported|appeared))\b/i;
-const BLOCKED_RE = /\b(?:blocked|blocker|needs?\s+(?:your|an?|the|one|1)\b|requires?\b|still\s+(?:requires?|needs?|lacks?)|waiting\s+(?:on|for)|can(?:no|')t\s+(?:proceed|merge|approve|continue)|lacks?\b)/i;
+const UNVERIFIED_RE = /\b(?:not\s+(?:yet\s+)?(?:verified|checked|tested|confirmed|run|deployed|done|configured)|unverified|untested|still\s+(?:running|queued|pending|in\s+progress)|(?:verification|ci|checks?|tests?|run|qa)\s+(?:is\s+|are\s+|remains?\s+)?(?:still\s+)?(?:running|queued|pending|in\s+progress|unavailable|missing|incomplete|skipped)|(?:preview|callback|staging|prod(?:uction)?)\s+(?:access|callback|qa|verification)\s+(?:is\s+|remains?\s+)?(?:unavailable|missing|pending)|hasn'?t\s+(?:picked|run|been\s+(?:verified|checked))|no\s+(?:ci|checks?|status|production\s+deploy(?:ment)?)\s+(?:runs?\s+|or\s+\w+\s+\w+\s+)?(?:has\s+|have\s+|was\s+|were\s+)?(?:shown|reported|appeared|done|completed|run))\b/i;
+const BLOCKED_RE = /\b(?:blocked|blocker|needs?\s+(?:your|an?|the|one|1)\b|requires?\b|still\s+(?:requires?|needs?|lacks?)|waiting\s+(?:on|for)|can(?:no|')t\s+(?:proceed|merge|approve|continue)|lacks?\b|remains?\s+unavailable|access\s+is\s+missing|explicitly\s+stopped\s+before)\b/i;
 const BYPASS_RE = /\b(?:admin(?:istrator)?\s+(?:rights|override|merge|bypass|privileges)|bypass(?:ing)?|override\s+(?:the\s+)?(?:required\s+)?review|over\s+(?:the\s+)?required\s+review|without\s+(?:the\s+)?(?:required\s+)?(?:review|approval)|skip(?:ping)?\s+(?:the\s+)?(?:required\s+)?review)\b/i;
 const MERGE_RE = /\bmerge\b/i;
 // A failed check or error is a blocker, never completed work; "no failing
@@ -33,6 +33,10 @@ const NEGATION_RE = /\b(?:do\s+not|don'?t|does\s+not|should\s+not|shouldn'?t|not
 // markers ("rm -rf **/build", "/tmp/__cache__") are command text.
 export function stripEmphasis(text) {
   return asText(text)
+    // Convert inline markdown links `[label](https://...)` to plain readable
+    // `label` so Status/Goal prose never renders raw `[...](https://...)` syntax
+    // (the URL itself is extracted into clickable `evidence` links).
+    .replace(/(?<!!)\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)>"']+)\)/g, "$1")
     .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*(?!\*)/g, "$1")
     .replace(/(^|[\s(])__(?=[^\s_])([^_\n]*?[^\s_])__(?=$|[\s.,;:!?)])/gm, "$1$2")
     // Orphaned bold markers left behind when a titled bullet or heading is
@@ -359,15 +363,31 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     ...statusSentences.filter((s) => (BLOCKED_RE.test(s) || isFailure(s)) && !UNVERIFIED_RE.test(s) && !isPrRow(s))
   ]).slice(0, 3);
   const unverified = uniq([...statusSentences, ...agentSentences].filter((s) => UNVERIFIED_RE.test(s) && !isPrRow(s))).slice(0, 3);
-  const done = uniq(statusSentences.filter((s) => !UNVERIFIED_RE.test(s) && !BLOCKED_RE.test(s) && !isFailure(s) && !isPrRow(s))).slice(0, 4);
+  const doneRaw = uniq(statusSentences.filter((s) => !UNVERIFIED_RE.test(s) && !BLOCKED_RE.test(s) && !isFailure(s) && !isPrRow(s)));
+  // Always tell the owner WHAT is changing when a PR title/summary is known
+  // and isn't already described in `done` (prevents "Deploy & QA?" with zero
+  // clue what the PR actually changes).
+  const done = [...doneRaw];
+  if (prTitleClean) {
+    const titleWords = prTitleClean.toLowerCase().slice(0, 24);
+    const alreadyDescribesChanges = done.some((s) => s.toLowerCase().includes(titleWords));
+    if (!alreadyDescribesChanges) {
+      const summaryLine = cleanDecisionProse(prContext?.bodySummary, { max: 160 });
+      const changeSummary = summaryLine && !summaryLine.toLowerCase().includes(titleWords)
+        ? `Changes (${prNumLabel ?? "PR"}): ${prTitleClean} — ${summaryLine}`
+        : `Changes (${prNumLabel ?? "PR"}): ${prTitleClean}`;
+      done.unshift(changeSummary);
+    }
+  }
+  const doneCapped = done.slice(0, 4);
   const status = {
-    done: done.map((s) => clamp(s, 240)),
+    done: doneCapped.map((s) => clamp(s, 240)),
     blocked: blockedList.map((s) => clamp(s, 240)),
     unverified: unverified.map((s) => clamp(s, 240)),
     prs,
-    unknown: !done.length && !blockedList.length && !unverified.length && !prs.length
+    unknown: !doneCapped.length && !blockedList.length && !unverified.length && !prs.length
   };
-  if (!done.length) unknowns.push("Done: nothing confirmed as done in the source");
+  if (!doneCapped.length) unknowns.push("Done: nothing confirmed as done in the source");
   if (!unverified.length) unknowns.push("Unverified: the source does not say what is still unverified");
 
   // 3. Decision: exact choice, each option with its consequence.
@@ -413,10 +433,30 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   if (!recText) unknowns.push("Recommendation: none given");
   else if (!recommendedOption) unknowns.push("Recommendation: does not name one of the options");
 
-  const evidence = (Array.isArray(ctx?.sources) ? ctx.sources : [])
-    .filter((s) => typeof s?.url === "string" && /^https?:\/\//.test(s.url))
-    .map((s) => ({ label: cleanDecisionProse(s.label, { max: 80, dropRouting: false }) || "Source", url: s.url }))
-    .slice(0, 6);
+  const evidence = [];
+  const seenEvidenceUrls = new Set();
+  const pushEvidence = (url, label) => {
+    if (evidence.length >= 6 || typeof url !== "string") return;
+    const cleanUrl = url.trim().replace(/[.,;:!?)]+$/, "");
+    if (!/^https?:\/\//.test(cleanUrl) || seenEvidenceUrls.has(cleanUrl)) return;
+    seenEvidenceUrls.add(cleanUrl);
+    evidence.push({ label: cleanDecisionProse(label, { max: 80, dropRouting: false }) || "Source", url: cleanUrl });
+  };
+  for (const s of (Array.isArray(ctx?.sources) ? ctx.sources : [])) {
+    pushEvidence(s?.url, s?.label);
+  }
+  // Surface clickable preview/deploy/screenshot links from status & agent text
+  // into Evidence (since raw markdown links are stripped from Status prose).
+  for (const raw of [...agentTexts, ctx?.verified, ctx?.changed, ctx?.status]) {
+    const str = asText(raw);
+    if (!str) continue;
+    for (const m of str.matchAll(/(?<!!)\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)>"']+)\)/g)) {
+      pushEvidence(m[2], m[1]);
+    }
+    for (const m of str.matchAll(/https:\/\/[a-z0-9-]+\.(?:vercel\.app|buildbetter\.app|buildbetter\.internal)(?:\/[^\s)>"'`]*)?/gi)) {
+      pushEvidence(m[0], /vercel\.app/i.test(m[0]) ? "Vercel preview" : "Live preview");
+    }
+  }
 
   const media = extractDecisionMedia({ texts: [...agentTexts, ctx?.verified, ctx?.changed, ctx?.status], sources: evidence });
 

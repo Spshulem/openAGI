@@ -17,6 +17,13 @@ const CONTRACTS_FILE = "goal-contracts.json";
 const MAX_CONTRACTS = 300;
 export const DEFAULT_MAX_GOAL_CONTINUATIONS = 2;
 
+export const NO_SEPARATE_DEPLOY_RE = /\b(?:no\s+separate\s+deploy(?:ment)?|without\s+(?:a\s+)?separate\s+deploy(?:ment)?|do\s+not\s+deploy\s+separately|skip\s+(?:separate\s+)?deploy(?:ment)?|merge\s+(?:(?:this|the)\s+pr\s+|(?:[\w.-]+\/[\w.-]+)?#\d+\s+|it\s+)?only\b(?!\s+(?:after|if|when|once))|auto[- ]?deploys?\s+(?:on\s+merge|via\s+vercel))\b/i;
+
+export function goalExcludesSeparateDeploy(text) {
+  const s = String(text ?? "").trim();
+  return Boolean(s && NO_SEPARATE_DEPLOY_RE.test(s));
+}
+
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
 const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
 const FLAG_ROLLOUT_ACTION_FRAGMENT = String.raw`(?:(?:enabl(?:e|ing)|turn(?:ing)?\s+on|roll(?:ing)?\s*out|launch(?:ing)?|ship(?:ping)?|toggl(?:e|ing)|flipp?(?:ing)?|gat(?:e|ing)\s+behind)\s+(?:(?:the|a|this|our|it)\s+)?(?:feature\s+)?flag|(?:feature\s+)?flag\s+(?:rollout|enablement|launch|change|flip|toggle)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))`;
@@ -3691,9 +3698,9 @@ export function evaluateGoalCompletion(
       && qaCoversAllRequired
       && !hasUnresolvedQaBugs;
 
-    const requiresDeployForEval = contract.requiresDeploy !== false;
-    const hasLinkedPr = Boolean(pr?.state || contract.prRef || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
     const shipGoalScopeText = String(contract.rawGoal || contract.goal || "");
+    const requiresDeployForEval = contract.requiresDeploy !== false && !goalExcludesSeparateDeploy(shipGoalScopeText);
+    const hasLinkedPr = Boolean(pr?.state || contract.prRef || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
     const shipRequiresOpen = Boolean(
       !localOnlyScope
       && (contract.requiresPrOpen ?? hasAffirmativeSentenceMatch(shipGoalScopeText, PR_OPEN_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE))

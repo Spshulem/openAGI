@@ -77,6 +77,7 @@ import {
   GoalContractStore,
   evaluateGoalCompletion,
   goalDigestForText,
+  goalExcludesSeparateDeploy,
   hasAffirmativeDeployAuthorization,
   inspectPrVerificationStatus,
   isReportOnlyOrStoppedInstruction
@@ -4534,6 +4535,9 @@ export class FleetSupervisor {
     for (const tk of targetKeys) {
       const currentContract = this.goalContracts?.get?.(tk) ?? null;
       if (currentContract) {
+        if (question.meta?.ownerGate === "deploy_approval" && goalExcludesSeparateDeploy(currentContract.rawGoal || currentContract.goal)) {
+          return true;
+        }
         const contractGoalUpdatedMs = Date.parse(currentContract.goalUpdatedAt ?? "") || 0;
         if (
           (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
