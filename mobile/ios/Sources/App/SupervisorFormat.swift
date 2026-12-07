@@ -447,7 +447,7 @@ enum SupervisorFormat {
     /// read. Its HTTP status and reason; "nothing was merged" for a merge
     /// only when the hub refused before acting.
     static func refusalNote(_ refusal: FleetCardActRefusal, op: String) -> Note {
-        Note(text: refusal.message(merging: mergeOps.contains(op.lowercased())), isAlert: true)
+        Note(text: refusal.message(merging: mergeOps.contains(op.lowercased())), isAlert: !refusal.isAlreadyHandled)
     }
 
     static func cardActNote(_ result: FleetCardActResult) -> Note {

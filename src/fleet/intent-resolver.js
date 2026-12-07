@@ -103,6 +103,7 @@ export async function executeSafePrMerge({
   ghBin = "gh",
   run: rawRun = runCommand,
   throttle = githubThrottle,
+  background = false,
   sleep = defaultSleep,
   rereadDelaysMs = MERGEABILITY_REREAD_DELAYS_MS
 } = {}) {
@@ -114,14 +115,14 @@ export async function executeSafePrMerge({
   // merged with another caller's (each preflight is its own fresh read), and
   // is never repeated after a throttle: the owner taps Merge again, which
   // re-runs this whole preflight first.
-  const run = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false, caller: "merge:preflight" });
-  const held = throttle.blocking({ background: false });
+  const run = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background, coalesce: false, caller: "merge:preflight" });
+  const held = throttle.blocking({ background });
   if (held) return rateLimitedHalt(prRef, held, { step: "before" });
 
   // One live read of the PR: { view } or { halt }.
   const readPr = async () => {
     const viewRes = await run(ghBin, ["pr", "view", String(parsed.number), "--repo", parsed.repo, "--json", PR_VIEW_FIELDS], { timeoutMs: 25_000 });
-    if (viewRes.throttled) return { halt: rateLimitedHalt(prRef, viewRes.cooldown ?? throttle.blocking({ background: false }), { step: "preflight" }) };
+    if (viewRes.throttled) return { halt: rateLimitedHalt(prRef, viewRes.cooldown ?? throttle.blocking({ background }), { step: "preflight" }) };
     if (viewRes.code !== 0 || !viewRes.stdout) {
       return { halt: {
         status: "halted",
@@ -268,7 +269,7 @@ export async function executeSafePrMerge({
   if (mergeState === "BLOCKED" && mergeable === "MERGEABLE" && reviewDecision === "REVIEW_REQUIRED") {
     const canAutoAdminWaiveReview = typeof allowAdminMerge === "boolean"
       ? allowAdminMerge
-      : mergePolicy === "admin_when_owner_approves";
+      : (mergePolicy === "admin_when_owner_approves" || mergePolicy === "auto_admin_when_green");
     if (!canAutoAdminWaiveReview) {
       return {
         status: "halted",
@@ -287,7 +288,8 @@ export async function executeSafePrMerge({
       config,
       ghBin,
       run: rawRun,
-      throttle
+      throttle,
+      background
     });
     if (!preflight.ok) {
       if (preflight.status === "already_merged") {
@@ -320,7 +322,7 @@ export async function executeSafePrMerge({
       ["pr", "merge", String(parsed.number), "--repo", parsed.repo, "--squash", "--admin", ...adminHeadArgs],
       { timeoutMs: 30_000 }
     );
-    if (adminRes.throttled) return rateLimitedHalt(prRef, adminRes.cooldown ?? throttle.blocking({ background: false }), { step: "admin_merge" });
+    if (adminRes.throttled) return rateLimitedHalt(prRef, adminRes.cooldown ?? throttle.blocking({ background }), { step: "admin_merge" });
     if (adminRes.code === 0) {
       return {
         status: "merged",
@@ -761,10 +763,10 @@ class GithubThrottled extends Error {
   }
 }
 
-function adminMergeRun(rawRun, throttle) {
+function adminMergeRun(rawRun, throttle, { background = false } = {}) {
   return async (bin, args, options) => {
-    const res = await throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false, caller: "merge:admin-preflight" });
-    if (res.throttled) throw new GithubThrottled(res.cooldown ?? throttle.blocking({ background: false }));
+    const res = await throttledGh(rawRun, bin, args, options, { throttle, background, coalesce: false, caller: "merge:admin-preflight" });
+    if (res.throttled) throw new GithubThrottled(res.cooldown ?? throttle.blocking({ background }));
     return res;
   };
 }
@@ -778,12 +780,13 @@ export async function preflightAdminMerge({
   config = null,
   ghBin = "gh",
   run: rawRun = runCommand,
-  throttle = githubThrottle
+  throttle = githubThrottle,
+  background = false
 } = {}) {
-  const held = throttle.blocking({ background: false });
+  const held = throttle.blocking({ background });
   if (held) return { ok: false, ...rateLimitedHalt(prRef, held, { step: "before", action: "Admin Merge" }) };
   try {
-    return await adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run: adminMergeRun(rawRun, throttle) });
+    return await adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run: adminMergeRun(rawRun, throttle, { background }) });
   } catch (error) {
     if (error instanceof GithubThrottled) return { ok: false, ...rateLimitedHalt(prRef, error.cooldown, { step: "preflight", action: "Admin Merge" }) };
     throw error;

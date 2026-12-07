@@ -153,6 +153,64 @@ test("row: provider-auth asks the owner and never resumes, however long or often
   assert.notEqual(run(other).decision.question.dedupeKey, decision.question.dedupeKey);
 });
 
+test("row: Codex Ultrafast provider-auth identifies promax tier issue and offers Switch to Fast on Paseo", () => {
+  const astraAuthErr = "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-astra)";
+  const paseoUltrafast = makeThread({
+    key: "paseo:host.ads",
+    kind: "paseo",
+    agentStatus: "error",
+    lastAgentAt: ago(2 * MIN),
+    lastActivityAt: ago(2 * MIN),
+    error: { kind: "provider-auth", text: astraAuthErr, resetAt: null },
+    meta: { provider: "codex", model: "gpt-6.2-astra", settings: { model: "gpt-6.2-astra", serviceTier: "ultrafast" } }
+  });
+  const { classified, decision } = run(paseoUltrafast);
+  assert.equal(classified.infraKind, "provider-auth");
+  assert.equal(decision.action, "ask-user");
+  assert.equal(decision.message, null);
+  assert.equal(decision.question.kind, "infra");
+  assert.deepEqual(decision.question.options, ["Switch to Fast", "retry", "later"]);
+  assert.match(decision.question.title, /Ultrafast unavailable on proxy\. Switch to Fast\?/);
+  assert.ok(decision.question.title.length <= 100);
+  assert.match(decision.question.body, /Ultrafast \(gpt-6\.2-astra\).*promax codex/i);
+  assert.match(decision.question.body, /Normal\/Fast tiers work/);
+  assert.doesNotMatch(`${decision.question.title} ${decision.question.body}`, /no signed-in codex account|System Error|503/);
+  assert.deepEqual(decision.question.meta, { providerAuthKind: "codex-ultrafast", targetServiceTier: "priority" });
+
+  // Normal/Fast tier Codex auth_not_found keeps the standard missing-auth card and distinct dedupeKey.
+  const paseoFast = makeThread({
+    ...paseoUltrafast,
+    meta: { provider: "codex", model: "gpt-6.2-astra", settings: { model: "gpt-6.2-astra", serviceTier: "priority" } }
+  });
+  const fastDecision = run(paseoFast).decision;
+  assert.deepEqual(fastDecision.question.options, ["retry", "later"]);
+  assert.match(fastDecision.question.title, /no codex auth on the proxy/);
+  assert.notEqual(fastDecision.question.dedupeKey, decision.question.dedupeKey);
+
+  // Non-Paseo Codex Ultrafast chat gets Ultrafast guidance without the Paseo-only switch button.
+  const nonPaseoUltrafast = makeThread({
+    key: "codex:local-1",
+    kind: "codex",
+    agentStatus: "error",
+    lastAgentAt: ago(2 * MIN),
+    lastActivityAt: ago(2 * MIN),
+    error: { kind: "provider-auth", text: astraAuthErr, resetAt: null },
+    meta: { provider: "codex", model: "gpt-6.2-astra", settings: { model: "gpt-6.2-astra", serviceTier: "ultrafast" } }
+  });
+  const nonPaseoDecision = run(nonPaseoUltrafast).decision;
+  assert.deepEqual(nonPaseoDecision.question.options, ["retry", "later"]);
+  assert.match(nonPaseoDecision.question.body, /Switch speed from Ultrafast to Fast\/Normal/);
+  assert.equal(nonPaseoDecision.question.meta, undefined);
+
+  // Non-Codex auth_not_found does not trigger Codex Ultrafast handling.
+  const claudeErr = makeThread({
+    ...paseoUltrafast,
+    error: { kind: "provider-auth", text: "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=claude, model=claude-opus-5-5)", resetAt: null }
+  });
+  assert.deepEqual(run(claudeErr).decision.question.options, ["retry", "later"]);
+  assert.match(run(claudeErr).decision.question.title, /no claude auth on the proxy/);
+});
+
 test("row: a genuine 503 overload still backs off and resumes", () => {
   const thread = makeThread({ agentStatus: "error", lastAgentAt: ago(2 * MIN), lastActivityAt: ago(2 * MIN), error: { kind: "overloaded", text: "unexpected status 503 Service Unavailable", resetAt: null } });
   assert.equal(run(thread).decision.action, "wait");
@@ -2332,4 +2390,71 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   const intransClassified = classifyThread(intransitiveReportBack, { now: NOW });
   assert.equal(intransClassified.state, "waiting-ci", "intransitive 'will report back' must stay waiting-ci");
   assert.equal(intransClassified.wait?.source, "peer");
+});
+
+test("unconfirmed-delivery hold asks owner on first block and ignores Paseo metadata updatedAt bumps", () => {
+  const holdReason = "Previous delivery and its one status check are both unconfirmed; held, no automatic resend";
+  const thread = makeThread({
+    key: "paseo:srv_1.loop507",
+    kind: "paseo",
+    agentStatus: "aborted",
+    prRefs: [],
+    lastAgentAt: ago(120 * MIN),
+    lastUserAt: ago(180 * MIN),
+    // Paseo metadata updatedAt bumped AFTER the hold was recorded, with no new turn:
+    lastActivityAt: ago(2 * MIN)
+  });
+  const unackedLedger = {
+    nudges: [],
+    attemptsWithoutProgress: 0,
+    lastNudgeAt: null,
+    undelivered: { count: 1, since: ago(10 * MIN), lastAt: ago(10 * MIN), reason: holdReason, ackedAt: null, uncertain: true }
+  };
+  const askDecision = run(thread, { pr: null, ledger: unackedLedger }).decision;
+  assert.equal(askDecision.action, "ask-user", "hard unconfirmed-delivery hold must ask owner immediately instead of retrying");
+  assert.equal(askDecision.question.kind, "deliver");
+
+  // Once acknowledged, metadata-only updatedAt churn still holds in wait (no retry loop).
+  const ackedLedger = {
+    ...unackedLedger,
+    undelivered: { ...unackedLedger.undelivered, ackedAt: ago(5 * MIN) }
+  };
+  const heldDecision = run(thread, { pr: null, ledger: ackedLedger }).decision;
+  assert.equal(heldDecision.action, "wait");
+  assert.match(heldDecision.reason, /waiting for new thread activity/i);
+
+  // A Paseo thread with NO recorded turn timestamps (null lastAgentAt/lastUserAt)
+  // still stays held under Paseo metadata updatedAt churn.
+  const noTurnsThread = { ...thread, lastAgentAt: null, lastAgentFullAt: null, lastUserAt: null, lastActivityAt: ago(1 * MIN) };
+  const heldNoTurns = run(noTurnsThread, { pr: null, ledger: ackedLedger }).decision;
+  assert.equal(heldNoTurns.action, "wait");
+  assert.match(heldNoTurns.reason, /waiting for new thread activity/i);
+
+  // A genuine new owner or agent turn after streak.lastAt clears the hold.
+  const resumedThread = { ...thread, lastUserAt: ago(1 * MIN) };
+  const clearedDecision = run(resumedThread, { pr: null, ledger: ackedLedger }).decision;
+  assert.notEqual(clearedDecision.action, "ask-user");
+  assert.doesNotMatch(clearedDecision.reason, /waiting for new thread activity/i);
+});
+
+test("backoffIntent escalates immediately once retry budget is exhausted even inside cooldown", () => {
+  const thread = makeThread({
+    key: "paseo:srv_1.overloaded",
+    kind: "paseo",
+    agentStatus: "error",
+    prRefs: [],
+    lastAgentAt: ago(1 * MIN),
+    lastActivityAt: ago(1 * MIN),
+    error: { kind: "overloaded", text: "503 Service Unavailable", resetAt: null }
+  });
+  // Fresh lastNudgeAt inside resume.cooldown_min (12m) must still escalate immediately once exhausted.
+  const exhaustedLedger = {
+    nudges: [],
+    attemptsWithoutProgress: 3,
+    lastNudgeAt: ago(2 * MIN),
+    lastProgressMark: { head: HEAD, unresolved: null }
+  };
+  const decision = run(thread, { pr: null, ledger: exhaustedLedger }).decision;
+  assert.equal(decision.action, "ask-user", "exhausted overload retries should escalate immediately without waiting for cooldown or another backoff");
+  assert.equal(decision.question.kind, "stuck");
 });

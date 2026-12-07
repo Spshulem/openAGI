@@ -333,6 +333,8 @@ function questionEntry(question, context) {
     // questions): an owner reply before this answers something else.
     askedAt: question.agentAskedAt ?? question.createdAt ?? null,
     askContext: question.askContext ? text(question.askContext, ASK_CONTEXT_CHARS) : null,
+    paseoPermissionId: question.meta?.paseoPermissionId ?? null,
+    isGoalGate: Boolean(question.meta?.goalContractId || String(question.dedupeKey ?? "").startsWith("goal-gate:")),
     pinned: question.pinned === true,
     lastReview: question.reviewedAt ? { at: question.reviewedAt, category: question.reviewCategory ?? null, reason: question.reviewReason ?? null } : null,
     ...(isObject(context) ? context : {})
@@ -388,6 +390,11 @@ function cleanVerdict(raw, entry, ids) {
   if (close && entry.pinned) return { id: entry.id, decision: "keep", category: "live", reason: text(`pinned by the owner; review said: ${reason}`, REASON_MAX) };
   // A close with no evidence is a guess.
   if (close && !reason) return { id: entry.id, decision: "keep", category: "live", reason: "close without a reason" };
+  // Never close a live Paseo permission prompt while the exact permission
+  // request is still pending in Paseo: sibling chat activity cannot satisfy it.
+  if (close && entry.kind === "prompt" && hasLiveMatchingPermission(entry)) {
+    return { id: entry.id, decision: "keep", category: "live", reason: text(`guarded: live Paseo permission still pending; review said: ${reason}`, REASON_MAX) };
+  }
   // Done elsewhere only on a related thread that names this PR: an owner's
   // "admin merge" about another PR in a sibling session answers nothing here.
   if (close && raw.category === "done-elsewhere" && !relatedNamesPr(entry)) {
@@ -430,6 +437,12 @@ function cleanVerdict(raw, entry, ids) {
   return verdict;
 }
 
+function hasLiveMatchingPermission(entry) {
+  const permId = String(entry?.paseoPermissionId ?? "").trim();
+  if (!permId) return false;
+  return (entry?.threads ?? []).some((thread) => String(thread?.pendingPermission?.id ?? "").trim() === permId);
+}
+
 // True when an active agent-ask/card/prompt was posted strictly AFTER an
 // attached PR merged/closed, the owner has not replied since that agent ask,
 // and the review's close reason cites the PR being merged/closed rather than an
@@ -438,6 +451,21 @@ function cleanVerdict(raw, entry, ids) {
 function askedAfterAttachedPrClosed(entry, reason) {
   if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
   if (entry?.playbook === "idle-report") return false;
+  // Supervisor-synthesized goal-gate cards carry `agentAskedAt = thread.lastAgentAt`
+  // rather than a fresh post-merge free-text question; let the reviewer close
+  // stale gates on already-merged PRs when QA/verification is already complete.
+  if (entry?.isGoalGate === true) return false;
+  // A portfolio-reconcile fallback with no real decision choices whose body
+  // reports the attached PR is already merged and live should not block a stale close.
+  if (entry?.playbook === "portfolio-reconcile") {
+    const realOpts = (Array.isArray(entry.options) ? entry.options : [])
+      .map((opt) => String(opt ?? "").trim().toLowerCase())
+      .filter((opt) => opt && !["open thread", "dismiss", "later"].includes(opt));
+    const askText = `${entry.body ?? ""}\n${entry.askContext ?? ""}`;
+    if (realOpts.length === 0 && /\balready\s+merged\b.*\blive\b|\bmerged\b.*\blive\s+in\s+(?:staging\s+and\s+)?prod(?:uction)?\b/i.test(askText)) {
+      return false;
+    }
+  }
   if (!/\b(?:merged|closed)\b/i.test(String(reason ?? ""))) return false;
   if (/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(String(reason ?? ""))) return false;
   const closedPrTimes = (entry.prs ?? [])
@@ -485,8 +513,10 @@ function relatedNamesPr(entry) {
 // A duplicate closes only when the question it points at, followed down
 // any chain of duplicates, is kept (an open one outside the batch is);
 // otherwise nothing would be left. The kept one's answer reaches only its
-// own threads, so it must cover every thread of the duplicate.
-function settleDuplicates(verdicts, otherIds, keysById) {
+// own threads, so it must cover every thread of the duplicate — except when
+// both are `ready` PR-merge asks targeting the exact same PR, where a single
+// merge-approval card covers the PR regardless of which helper thread saw it.
+function settleDuplicates(verdicts, otherIds, keysById, metaById = new Map()) {
   const settled = new Map(verdicts);
   for (const verdict of verdicts.values()) {
     if (verdict.category !== "duplicate") continue;
@@ -500,7 +530,16 @@ function settleDuplicates(verdicts, otherIds, keysById) {
     }
     const kept = target ? target.decision === "keep" : otherIds.has(targetId);
     const targetKeys = keysById.get(targetId) ?? [];
-    const covered = (keysById.get(verdict.id) ?? []).every((key) => targetKeys.includes(key));
+    const srcMeta = metaById.get(verdict.id) ?? null;
+    const dstMeta = metaById.get(targetId) ?? null;
+    const sameReadyPr = Boolean(
+      srcMeta?.kind === "ready"
+      && dstMeta?.kind === "ready"
+      && srcMeta.prRef
+      && dstMeta.prRef
+      && srcMeta.prRef.toLowerCase() === dstMeta.prRef.toLowerCase()
+    );
+    const covered = sameReadyPr || (keysById.get(verdict.id) ?? []).every((key) => targetKeys.includes(key));
     if (kept && covered) settled.set(verdict.id, { ...verdict, duplicateOf: targetId });
     else settled.set(verdict.id, { id: verdict.id, decision: "keep", category: "live", reason: verdict.reason });
   }
@@ -564,6 +603,13 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   const otherIds = new Set(briefs.map((question) => question.id));
   const ids = new Set([...byId.keys(), ...otherIds]);
   const keysById = new Map([...list, ...briefs].map((question) => [question.id, questionKeys(question)]));
+  const metaById = new Map([...list, ...briefs].map((question) => [
+    question.id,
+    {
+      kind: question.kind ?? null,
+      prRef: String(question.prRef ?? questionPrRefs(question)?.[0] ?? "").trim() || null
+    }
+  ]));
   const verdicts = new Map();
   for (const raw of reviews) {
     if (!isObject(raw) || !byId.has(raw.id) || verdicts.has(raw.id)) continue;
@@ -574,7 +620,7 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   for (const entry of entries) {
     if (!verdicts.has(entry.id)) verdicts.set(entry.id, { id: entry.id, decision: "keep", category: "live", reason: "no verdict from the review" });
   }
-  const result = capCloses(entries, settleDuplicates(verdicts, otherIds, keysById));
+  const result = capCloses(entries, settleDuplicates(verdicts, otherIds, keysById, metaById));
   // How many questions this call actually sent (the batch cap and the
   // prompt size can leave some for the next review): for the usage meter.
   Object.defineProperty(result, "sent", { value: entries.length, enumerable: false });

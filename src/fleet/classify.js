@@ -228,7 +228,7 @@ export const OUT_OF_SCOPE_PATTERNS = Object.freeze([
   { topic: "credentials", pattern: /\bpassword\b|\bcredentials?\b|\bAUP\b|\bOAuth\b|\bre-?auth\w*\b|\/login\b|\b2FA\b|\bAPI key\b|\byour click\b|\bsecrets?\b|\b(?:access|auth|secret|private|signing|deploy|service)[- ](?:keys?|tokens?)\b|\b(?:rotate|regenerate|revoke|roll|reissue)\b[^.?!\n]{0,40}\b(?:keys?|tokens?|creds|certs?|certificates?)\b/i },
   { topic: "money", pattern: /\bcredits\b|\btop[- ]?up\b|\bupgrade (?:the |your )?plan\b|\bbilling\b|\bpurchase\b|\$\d/i },
   { topic: "delete", pattern: /\b(?:delete|remove|stop|kill|reap|shut ?down|tear ?down|clean ?up)\b[^.?!\n]{0,50}\b(?:other|others'?|another|their|someone else's)\b|\b(?:stop|delete|remove|tear ?down|shut ?down)\s+(?!(?:my|our|its) own\b)[^.?!\n]{0,40}\bpreviews?\b|\btake (?:it|this|that|them|these|those) down\b|\breclaim\b|\bprune\b|\bwipe\b/i },
-  { topic: "reboot", pattern: /\breboot\w*|\bpower[- ]?cycle\b|\b(?:restart|bounce|shut ?down|stop)\b[^.?!\n]{0,40}\b(?:buildbot ?3|bb3|100\.99\.3\.113|docker\w*|colima|orbstack|daemons?|the (?:box|host|machine|vm))\b|\b(?:buildbot ?3|bb3|docker\w*)\b[^.?!\n]{0,30}\b(?:restart|bounce)\w*/i },
+  { topic: "reboot", pattern: /\breboot\w*|\bpower[- ]?cycle\b|\b(?:restart|bounce|shut ?down|stop)\b[^.?!\n]{0,40}\b(?:buildbot ?3|bb3|docker\w*|colima|orbstack|daemons?|the (?:box|host|machine|vm))\b|\b(?:buildbot ?3|bb3|docker\w*)\b[^.?!\n]{0,30}\b(?:restart|bounce)\w*/i },
   { topic: "cancel", pattern: /\b(?:cancel|kill|stop|abort|terminate|pkill)\w*\b(?!\s+(?:my|our|its)\b)[^.?!\n]{0,25}\b(?:runs?|jobs?|verif\w*|bb-(?:quick|verify)|builds?|previews?|containers?|workflows?|processes|queue)\b/i },
   { topic: "history", pattern: /\bforce[- ]?push\w*|\bpush\b[^.?!\n]{0,40}(?:--force\b|\s-f\b)|\breset\s+--hard\b|\brewrit\w*\b[^.?!\n]{0,20}\bhistory\b/i },
   { topic: "main", pattern: /\bpush\w*\s+(?:[\w-]+\s+){0,2}(?:to|into|onto|on|over)\s+(?:origin[ /])?(?:main|master)\b|\bpush\w*\s+(?:origin\s+)?(?:HEAD:)?(?:main|master)\b|\b(?:straight|directly|right)\s+(?:to|into|onto|on)\s+(?:origin[ /])?(?:main|master)\b|\bcommit\w*\s+(?:directly\s+|straight\s+)?(?:to|on|into)\s+(?:main|master)\b/i },
@@ -302,7 +302,7 @@ const CHOICE_WORDS = /\bwhich\b|\bpick\b|\bchoose\b|\boption\b|\bor\b/i;
 
 // A tool named for the box ("bb3-watch", "bb3-doctor") is not the box.
 const BB3_DOWN_PATTERNS = [
-  /\b(?:buildbot ?3|bb3|100\.99\.3\.113)\b(?!-\w)[^.?!\n]{0,60}\b(?:down|unreachable|not reachable|unavailable|frozen|rebooting|jammed)\b/i,
+  /\b(?:buildbot ?3|bb3)\b(?!-\w)[^.?!\n]{0,60}\b(?:down|unreachable|not reachable|unavailable|frozen|rebooting|jammed)\b/i,
   /\bblocked on (?:buildbot ?3|bb3)\b(?!-\w)/i
 ];
 
@@ -810,7 +810,7 @@ function waitSignal(thread, text, now) {
 
 // The owner holds a step, anywhere in the message: an offer, a go, a pick,
 // an approval, a login, anything addressed to "you".
-const OWNER_GATE = /\byou(?:r|rs|rself)?\b|\b(?:tell|ping|let|show|send|give) me\b|\bsay\s+(?:["\u201c'*]|go\b|yes\b|continue\b|the word\b)|\bI need\b|\bplease\b|\b(?:once|after|when|until) (?:he|she|they|the owner|spencer)\b|\b(?:pick|choose)\b|\b(?:name|confirm|approve)\s+(?:them|one|it|which)\b|\bdecisions?\b|(?:^|\n)[\W_]*(?:do|action|owner|todo|to-do)[\W_]*:/i;
+const OWNER_GATE = /\byou(?:r|rs|rself)?\b|\b(?:tell|ping|let|show|send|give) me\b|\bsay\s+(?:["\u201c'*]|go\b|yes\b|continue\b|the word\b)|\bI need\b|\bplease\b|\b(?:once|after|when|until) (?:he|she|they|the owner)\b|\b(?:pick|choose)\b|\b(?:name|confirm|approve)\s+(?:them|one|it|which)\b|\bdecisions?\b|(?:^|\n)[\W_]*(?:do|action|owner|todo|to-do)[\W_]*:/i;
 // An offer ("If you want, I'll...") is not a promise.
 const CONDITIONAL = /^(?:if|when|should|let me know|happy to|want me to)\b/i;
 // Steps that leave the agent's own branch: never pushed by a nudge.
@@ -906,12 +906,12 @@ function stripMarkdown(text) {
 // A "Blocked on:" item only the owner can clear: their decision, call,
 // approval, merge, review, pick or go-ahead. "Approval from Adam" names
 // someone else, so only an approval from the owner counts.
-const OWNER_BLOCKER = /\b(?:your|you|owner)\b[^.\n]{0,40}\b(?:decision|call|approv\w*|merge|review|sign-?off|pick|choice|go-?ahead)\b|\bmerge decision\b|\b(?:approval|review|sign-?off|decision|go-?ahead) from (?:you|the owner|spencer)\b|\bsudo\b/i;
+const OWNER_BLOCKER = /\b(?:your|you|owner)\b[^.\n]{0,40}\b(?:decision|call|approv\w*|merge|review|sign-?off|pick|choice|go-?ahead)\b|\bmerge decision\b|\b(?:approval|review|sign-?off|decision|go-?ahead) from (?:you|the owner)\b|\bsudo\b/i;
 // Items GitHub or time clears: checks running, a review not in yet.
 const PASSIVE_BLOCKER = /\b(?:running|pending|queued|in progress|not (?:yet )?(?:reviewed|started|finished)|has(?:n't| not) reviewed|waiting (?:on|for))\b|^(?:CI|checks?|tests?|builds?)\W*$/i;
 const NO_BLOCKER = /^(?:nothing|none|n\/a|nope|no(?:thing)? (?:blockers?|else))\b/i;
-const OWNER_ACTION_HEADER = /^[\s>#*_\-•]*(?:(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?|action\s+(?:needed|required)\s+from\s+(?:you|the\s+owner|spencer))\b[\s*_]*:?[\s*_]*(.*)$/i;
-const BLOCKED_HEADER = /^[\s>#*_\-•]*(?:blocked\s+on|(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?|action\s+(?:needed|required)\s+from\s+(?:you|the\s+owner|spencer))\b[\s*_]*:?[\s*_]*(.*)$/i;
+const OWNER_ACTION_HEADER = /^[\s>#*_\-•]*(?:(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?|action\s+(?:needed|required)\s+from\s+(?:you|the\s+owner))\b[\s*_]*:?[\s*_]*(.*)$/i;
+const BLOCKED_HEADER = /^[\s>#*_\-•]*(?:blocked\s+on|(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?|action\s+(?:needed|required)\s+from\s+(?:you|the\s+owner))\b[\s*_]*:?[\s*_]*(.*)$/i;
 const INLINE_OWNER_ACTION_SPLIT = /\s+(?=(?:(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?)\s*:)/gi;
 const BULLET = /^(\s*)(?:[-*•+]|\d+[.)]|[a-c][.)])\s+(.*)$/i;
 

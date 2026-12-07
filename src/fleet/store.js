@@ -68,6 +68,7 @@ const COOLDOWN_STATUSES = new Set(["sent", "failed", "owner-answer"]);
 // route failing: those wait for the next tick and leave the streak alone.
 const UNDELIVERED_STATUSES = new Set(["blocked", "failed"]);
 const REACHED_STATUSES = new Set(["sent", "owner-answer", "escalated"]);
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
 // The owner being active is no failure. A presence probe that keeps failing
 // ("front app unknown", "presence check too slow") is: it builds the streak
 // so the owner hears why nothing lands.
@@ -113,6 +114,7 @@ function emptyState() {
     providerFailovers: {},
     failoverIntents: {},
     failoverHoldRounds: {},
+    unavailableModelRoutes: {},
     noticeHolds: {},
     continuationBudgets: {},
     contextRequestLog: {},
@@ -693,11 +695,15 @@ export class FleetStore {
       // acknowledgment does not cover it: only the owner resumes it, so
       // the owner is asked again. An owner's acknowledgment stands.
       const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && !nothingSent);
+      const unconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(detail)
+        || UNCONFIRMED_DELIVERY_HOLD_RE.test(fullDetail)
+        || prev?.unconfirmedHold === true;
       ledger.undelivered = {
         count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
         ackedAt: keepAck ? prev.ackedAt : null,
         ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
         ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
+        ...(unconfirmedHold ? { unconfirmedHold: true } : {}),
         // Every failure of the streak delivered nothing: the Supervisor may
         // resume it itself. One that may have landed ends that for the streak.
         ...(nothingSent && (!prev || prev.safe === true) ? { safe: true } : {})
@@ -720,12 +726,24 @@ export class FleetStore {
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
     const now = this.now();
     this._expireQuestions(now);
     // Where an agent's ask came from, as first seen: the thread may move on
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
+    const cleanReviewBrief = isObject(reviewBrief)
+      ? {
+          context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
+          whatChanged: reviewBrief.whatChanged ? clampText(redactSecrets(reviewBrief.whatChanged), 500) : null,
+          decision: reviewBrief.decision ? clampText(redactSecrets(reviewBrief.decision), 260) : null,
+          recommendation: reviewBrief.recommendation ? clampText(redactSecrets(reviewBrief.recommendation), 200) : null,
+          suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
+            ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
+            : [],
+          ...(reviewBrief.deterministic === true ? { deterministic: true } : {})
+        }
+      : null;
     const cleanContext = isObject(contextSnapshot) ? structuredClone(contextSnapshot) : null;
     const mergeContext = (prev, next, expectedPrRef = null) => {
       if (!next && !isObject(prev)) return undefined;
@@ -793,8 +811,9 @@ export class FleetStore {
         };
       }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
-      if (changed) {
-        Object.assign(existing, fields, { updatedAt: iso(now) });
+      const needsBriefFill = Boolean(cleanReviewBrief && !existing.reviewBrief);
+      if (changed || needsBriefFill) {
+        Object.assign(existing, fields, ...(needsBriefFill ? [{ reviewBrief: cleanReviewBrief }] : []), { updatedAt: iso(now) });
         this._save();
       }
       return { ...existing };
@@ -831,7 +850,7 @@ export class FleetStore {
     if (resolved) {
       keepReviewWording(resolved, fields);
       const mergedSnap = mergeContext(resolved.contextSnapshot, cleanContext, fields.prRef);
-      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, {
+      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
         lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + QUESTION_TTL_MS)
@@ -845,6 +864,7 @@ export class FleetStore {
       ...fields,
       ...((origin.askContext || origin.agentAskedAt) ? origin : {}),
       ...(cleanContext ? { contextSnapshot: cleanContext } : {}),
+      ...(cleanReviewBrief ? { reviewBrief: cleanReviewBrief } : {}),
       ...(head ? { askedHead: head } : {}),
       status: "open",
       answer: null,
@@ -1939,6 +1959,7 @@ export class FleetStore {
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
+      unavailableModelRoutes: isObject(raw.unavailableModelRoutes) ? raw.unavailableModelRoutes : {},
       noticeHolds: normalizeNoticeHolds(raw.noticeHolds),
       continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {},
@@ -2541,11 +2562,32 @@ export class FleetStore {
   // Which replacement session took over a failed one, for which failure. A
   // later scan seeing the same failure on the old session must not fail it
   // over again; a different failure (or a resumed session) may.
-  recordProviderFailover(oldKey, { newKey, failureSig } = {}) {
+  recordProviderFailover(oldKey, {
+    newKey,
+    failureSig,
+    fromProvider = null,
+    fromModel = null,
+    toProvider = null,
+    toModel = null,
+    errorKind = null
+  } = {}) {
     const key = String(oldKey ?? "").trim();
     if (!key || !newKey) return null;
     this.state.providerFailovers ??= {};
-    const entry = { newKey: String(newKey), failureSig: String(failureSig ?? ""), at: iso(this.now()) };
+    const normStr = (v) => {
+      const s = String(v ?? "").trim().toLowerCase();
+      return s || null;
+    };
+    const entry = {
+      newKey: String(newKey),
+      failureSig: String(failureSig ?? ""),
+      at: iso(this.now()),
+      ...(normStr(fromProvider) ? { fromProvider: normStr(fromProvider) } : {}),
+      ...(normStr(fromModel) ? { fromModel: normStr(fromModel) } : {}),
+      ...(normStr(toProvider) ? { toProvider: normStr(toProvider) } : {}),
+      ...(normStr(toModel) ? { toModel: normStr(toModel) } : {}),
+      ...(normStr(errorKind) ? { errorKind: normStr(errorKind) } : {})
+    };
     this.state.providerFailovers[key] = entry;
     const keys = Object.keys(this.state.providerFailovers);
     if (keys.length > 300) delete this.state.providerFailovers[keys[0]];
@@ -2639,6 +2681,118 @@ export class FleetStore {
       }
     }
     return found;
+  }
+
+  // Walks the ancestor failover chain leading into `key` so repeated failovers
+  // remember every model/provider already tried and enforce a hop cap instead
+  // of ping-ponging between two broken models on the same provider.
+  failoverChainInfo(key, { windowMs = 6 * 3600_000 } = {}) {
+    const target = String(key ?? "");
+    const links = Object.entries(this.state.providerFailovers ?? {});
+    const nowMs = this.now();
+    const ancestors = new Set();
+    const triedProviders = new Set();
+    const triedModelsByProvider = {};
+    const addModel = (prov, model) => {
+      const p = String(prov ?? "").trim().toLowerCase();
+      const m = String(model ?? "").trim().toLowerCase();
+      if (!p || !m) return;
+      triedModelsByProvider[p] ??= [];
+      if (!triedModelsByProvider[p].includes(m)) triedModelsByProvider[p].push(m);
+    };
+    let recentHops = 0;
+    let sameProviderHops = 0;
+    const queue = [target];
+    while (queue.length) {
+      const next = queue.shift();
+      for (const [oldKey, entry] of links) {
+        if (entry?.newKey !== next || ancestors.has(oldKey) || oldKey === target) continue;
+        ancestors.add(oldKey);
+        queue.push(oldKey);
+        const atMs = Date.parse(entry.at ?? "");
+        const isRecent = !Number.isFinite(windowMs) || windowMs <= 0
+          || !Number.isFinite(atMs)
+          || (nowMs - atMs) <= windowMs;
+        if (isRecent) {
+          recentHops += 1;
+          const fp = String(entry.fromProvider ?? "").trim().toLowerCase();
+          const tp = String(entry.toProvider ?? "").trim().toLowerCase();
+          if (fp) triedProviders.add(fp);
+          if (tp) triedProviders.add(tp);
+          if (fp && tp && fp === tp) sameProviderHops += 1;
+          addModel(fp, entry.fromModel);
+          addModel(tp, entry.toModel);
+        }
+      }
+    }
+    return {
+      ancestors,
+      totalHops: ancestors.size,
+      recentHops,
+      sameProviderHops,
+      triedProviders,
+      triedModelsByProvider
+    };
+  }
+
+  // Host-scoped cache of catalog models observed failing with permanent route
+  // errors (e.g. `400 unknown provider for model claude-opus-5-5`). Skipping
+  // them during failover prevents spawning new chats onto broken models.
+  recordUnavailableModelRoute(serverId, provider, model, { ttlMs = 60 * 60_000, observedAt = null, reason = null } = {}) {
+    const sid = String(serverId ?? "").trim();
+    const prov = String(provider ?? "").trim().toLowerCase();
+    const mod = String(model ?? "").trim().toLowerCase();
+    if (!sid || !prov || !mod) return null;
+    const nowMs = this.now();
+    const effectiveTtl = Math.max(60_000, Number(ttlMs) || 60 * 60_000);
+    const parsedObserved = typeof observedAt === "number" ? observedAt : Date.parse(observedAt ?? "");
+    const anchorMs = Number.isFinite(parsedObserved) && parsedObserved > 0
+      ? Math.min(parsedObserved, nowMs)
+      : nowMs;
+    const untilMs = anchorMs + effectiveTtl;
+    // Never re-blacklist a route from an already-expired historical failure.
+    if (untilMs <= nowMs) return null;
+    this.state.unavailableModelRoutes ??= {};
+    for (const [k, v] of Object.entries(this.state.unavailableModelRoutes)) {
+      const existingUntilMs = Date.parse(v?.until ?? "");
+      if (!Number.isFinite(existingUntilMs) || existingUntilMs <= nowMs) delete this.state.unavailableModelRoutes[k];
+    }
+    const routeKey = `${sid}:${prov}/${mod}`;
+    const existing = this.state.unavailableModelRoutes[routeKey];
+    const existingUntil = Date.parse(existing?.until ?? "");
+    if (Number.isFinite(existingUntil) && existingUntil >= untilMs) {
+      return { ...existing };
+    }
+    const entry = {
+      serverId: sid,
+      provider: prov,
+      model: mod,
+      at: iso(anchorMs),
+      until: iso(untilMs),
+      ...(reason ? { reason: clampText(String(reason), 160) } : {})
+    };
+    this.state.unavailableModelRoutes[routeKey] = entry;
+    const keys = Object.keys(this.state.unavailableModelRoutes);
+    if (keys.length > 64) delete this.state.unavailableModelRoutes[keys[0]];
+    this._save();
+    return { ...entry };
+  }
+
+  unavailableModelsByProvider(serverId, nowMs = this.now()) {
+    const sid = String(serverId ?? "").trim();
+    const out = {};
+    if (!sid) return out;
+    for (const entry of Object.values(this.state.unavailableModelRoutes ?? {})) {
+      if (!isObject(entry) || entry.serverId !== sid) continue;
+      const untilMs = Date.parse(entry.until ?? "");
+      if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
+      const prov = String(entry.provider ?? "").trim().toLowerCase();
+      const mod = String(entry.model ?? "").trim().toLowerCase();
+      if (!prov || !mod) continue;
+      out[prov] ??= [];
+      if (!out[prov].includes(mod)) out[prov].push(mod);
+    }
+    return out;
   }
 
   // A continuation create that was started for a failed session. Written

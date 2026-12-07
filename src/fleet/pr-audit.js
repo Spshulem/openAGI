@@ -114,7 +114,10 @@ function auditCheckState(node) {
 }
 
 function uiPrefixesForRepo(repo, config) {
-  const prefixes = config?.uiPathPrefixes?.[repo] ?? DEFAULT_UI_PATH_PREFIXES[repo] ?? null;
+  const prefixes = config?.uiPathPrefixes?.[repo]
+    ?? config?.repoProfiles?.[repo]?.uiPathPrefixes
+    ?? DEFAULT_UI_PATH_PREFIXES[repo]
+    ?? null;
   return Array.isArray(prefixes) && prefixes.length > 0 ? prefixes : null;
 }
 

@@ -624,7 +624,8 @@ export class RemoteFleetSupervisor {
         // reaches the device as given.
         responseCode: reached && typeof responseBody?.code === 'string' ? responseBody.code : null,
         responseReason: reached && typeof responseBody?.reason === 'string' ? responseBody.reason : null,
-        responseError: reached && typeof responseBody?.error === 'string' ? responseBody.error : null
+        responseError: reached && typeof responseBody?.error === 'string' ? responseBody.error : null,
+        responseSettings: reached && responseBody && typeof responseBody.settings === 'object' ? responseBody.settings : null
       });
     }
   }
@@ -1060,12 +1061,20 @@ export class RemoteFleetSupervisor {
   async deleteProject(projectId) { return this.request('DELETE', `/fleet/api/projects/${encodeURIComponent(projectId)}`); }
   async organizeThread(threadKey, input = {}) { return this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/organize`, input); }
   async paseoSessionSettings(threadKey) {
-    const body = await this.request('GET', `/fleet/api/threads/${encodeURIComponent(threadKey)}/settings`);
-    return { ok: true, settings: body?.settings ?? null, detail: body?.detail ?? null };
+    try {
+      const body = await this.request('GET', `/fleet/api/threads/${encodeURIComponent(threadKey)}/settings`);
+      return { ok: true, settings: body?.settings ?? null, detail: body?.detail ?? null };
+    } catch (error) {
+      return remoteSettingsFailure(error, 'read');
+    }
   }
   async updatePaseoSessionSettings(threadKey, input = {}) {
-    const body = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/settings`, input);
-    return { ok: true, settings: body?.settings ?? null, detail: body?.detail ?? null };
+    try {
+      const body = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/settings`, input);
+      return { ok: true, status: 'applied', settings: body?.settings ?? null, detail: body?.detail ?? null };
+    } catch (error) {
+      return remoteSettingsFailure(error, 'update');
+    }
   }
   async switchPaseoProvider(threadKey, input = {}) {
     const body = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/failover`, input);
@@ -2054,4 +2063,51 @@ export class SelfFixHub {
     if (answer === "Close PR") await this.dispatch("close", { id: fixId });
     return { question: this.store.answerQuestion(id, answer), delivery: { status: "sent", detail: answer === "Review PR" ? question.prRef : "PR closed" } };
   }
+}
+
+function remoteSettingsFailure(error, action) {
+  if (error?.unsupportedRoute) {
+    return {
+      ok: false,
+      status: "unavailable",
+      settings: null,
+      detail: "This paired fleet computer does not support Paseo session settings yet. Update OpenAGI on that host."
+    };
+  }
+  const fallback = action === "read"
+    ? "Paseo session settings could not be read."
+    : "Paseo session settings were not applied.";
+  if (action === "update" && error?.uncertain === true) {
+    return {
+      ok: false,
+      status: "unconfirmed",
+      settings: error?.responseSettings ?? null,
+      detail: clampText(String(error?.responseError || error?.message || fallback), 240)
+    };
+  }
+  const byHttp = {
+    403: "unauthorized",
+    409: action === "read" ? "wrong-target" : "busy",
+    422: "unsupported",
+    502: "failed",
+    503: "unavailable"
+  };
+  let status = "unavailable";
+  if (error?.reached) {
+    if (typeof error?.responseCode === "string" && error.responseCode) {
+      status = error.responseCode;
+    } else if (byHttp[error?.status]) {
+      status = byHttp[error.status];
+    } else if (Number.isInteger(error?.status) && error.status >= 500) {
+      status = "failed";
+    } else {
+      status = "invalid";
+    }
+  }
+  return {
+    ok: false,
+    status,
+    settings: error?.responseSettings ?? null,
+    detail: clampText(String(error?.responseError || error?.message || fallback), 240)
+  };
 }

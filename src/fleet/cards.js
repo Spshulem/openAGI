@@ -498,9 +498,9 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
 }
 
 function activeReviewBrief(question) {
-  return question?.reviewedAt && question?.reviewBrief && typeof question.reviewBrief === "object"
-    ? question.reviewBrief
-    : null;
+  const rb = question?.reviewBrief;
+  if (!rb || typeof rb !== "object") return null;
+  return (question?.reviewedAt || rb.deterministic === true) ? rb : null;
 }
 
 const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|resume(?:\s+working)?\.?$|yes\.?$|no\.?$|ok(?:ay)?\.?$|go ahead\.?$|proceed\.?$|status\??$|what(?:'s| is) the status\??$|done\.?$|got it\.?$|allow\.?$)/i;
@@ -797,6 +797,13 @@ function buildSuggestedReplies(question, { kind, canReply = false, recommendatio
       "Skip that command and use a read-only / non-destructive path"
     ];
   }
+  // When the ask already carries explicit decision options (e.g. "Deploy & QA"
+  // / "Hold deploy"), do not tack generic approval/hold boilerplate pills on
+  // top of the real option buttons.
+  const explicitOptions = (Array.isArray(question.options) ? question.options : [])
+    .map((o) => String(o ?? "").trim().toLowerCase())
+    .filter((o) => o && !["later", "dismiss", "open thread", "got it", "wait", "skip", "opened", "view chat"].includes(o));
+  if (explicitOptions.length > 0) return [];
   return [
     ...(hasConcreteRec ? ["Proceed with the recommended option above"] : []),
     "Approved — finish all remaining in-scope items",
@@ -1162,6 +1169,13 @@ export function buildSupervisorCard(
   if ((kind === "merge_ready" || kind === "ci_failed") && parsedPr && prTitle && /#\d+\s+ready(?:\.\s*(?:needs\s+approve\.?|merge\??)|\s+to\s+merge\??)?$/i.test(cleanTitle.trim())) {
     cleanTitle = `#${parsedPr.number} · ${prTitle}`;
   }
+  if (question.kind === "prompt" && /\ballow\s+[A-Za-z0-9_.-]+\?$/i.test(cleanTitle.trim())) {
+    const perm = extractPermissionDetail(question, thread);
+    const cmdSnippet = perm?.command ? clampText(perm.command, 56) : null;
+    if (cmdSnippet && !cleanTitle.includes(cmdSnippet)) {
+      cleanTitle = cleanTitle.trim().replace(/\?$/, ` (${cmdSnippet})?`);
+    }
+  }
   const headline = clampText(redactSecrets(cleanTitle), 140);
 
   const rawAgentSummary = stripAttachmentMarkdown(thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");
@@ -1362,7 +1376,9 @@ export function buildSupervisorCard(
   // as the recommendation.
   if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;
 
-  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves";
+  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true
+    || prefs.mergePolicy === "admin_when_owner_approves"
+    || prefs.mergePolicy === "auto_admin_when_green";
   const mergeOrReviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
   const asksMergeOrReviewer = isMergeReadyQuestion(question, row, prRef, prMeta)
     || Boolean(
@@ -1527,7 +1543,7 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
       id: item.id,
       at: item.at,
       slice: item.slice,
-      sliceLabel: item.slice ? (SAFE_SLICES[item.slice]?.label ?? item.slice) : "Routine",
+      sliceLabel: item.slice === "auto_admin_when_green" ? "Auto Admin-merge" : (item.slice ? (SAFE_SLICES[item.slice]?.label ?? item.slice) : "Routine"),
       threadKey: item.threadKey,
       summary: item.summary,
       reverted: item.reverted === true,

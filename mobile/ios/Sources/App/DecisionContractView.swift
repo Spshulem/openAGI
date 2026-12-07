@@ -170,7 +170,77 @@ enum DecisionContract {
                 adminBypass: option.adminBypass
             ))
         }
+        // When the hub marks a green, mergeable PR card (including a coding
+        // agent's review-wait ask like "authorize merge after review?") as
+        // adminMergeEligible under the owner's preference, expose a 1-tap
+        // Admin merge button with the bypass caption so the owner never has to
+        // type "Admin merge" into chat. Uses `op: "merge"` which runs live
+        // admin-merge preflight under the owner's session.
+        if card.adminMergeEligible,
+           !out.contains(where: { ["merge", "admin_merge", "merge_and_deploy"].contains($0.action.op.lowercased()) }) {
+            let executable = DecisionChoice(
+                action: SupervisorCardAction(op: "merge", label: "Admin merge", value: card.prRef ?? "admin_merge",
+                                             destructive: false, recommended: false, adminBypass: true),
+                label: "Admin merge",
+                consequence: "Runs live CI/conflict/head preflight and waives required human review.",
+                recommended: false,
+                adminBypass: true
+            )
+            if let answerIdx = out.firstIndex(where: { $0.action.op.lowercased() == "answer" && ($0.adminBypass || normalized($0.label) == "admin merge") }) {
+                out[answerIdx] = executable
+            } else {
+                out.append(executable)
+            }
+        }
         // Stable: the recommended option leads, the rest keep the hub's order.
+        return out.filter(\.recommended) + out.filter { !$0.recommended }
+    }
+
+    /// Choices for display inside `DecisionContractView` (Goal / Status /
+    /// Decision / Recommendation). Uses `choices(for:)` when the contract owns
+    /// the card's buttons, and falls back to the card's own real options on
+    /// specialized cards (e.g. a `ci_failed` card that still asks an owner
+    /// question with concrete options) so the UI never prints "No options were
+    /// offered" right above the option buttons.
+    static func displayChoices(for card: SupervisorCard) -> [DecisionChoice] {
+        let owned = choices(for: card)
+        if !owned.isEmpty { return owned }
+        guard let view = card.decisionView else { return [] }
+        let ignored: Set<String> = ["dismiss", "later", "open thread", "got it", "view chat"]
+        var out: [DecisionChoice] = []
+        var seen = Set<String>()
+        let recommendedKey = view.recommendation.unknown ? "" : identity(view.recommendation.option ?? view.recommendation.label)
+        for option in view.decision.options {
+            let norm = normalized(option.value)
+            let normLabel = normalized(option.label)
+            guard !ignored.contains(norm), !ignored.contains(normLabel) else { continue }
+            let key = identity(option.value.isEmpty ? option.label : option.value)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            let recommended = option.recommended || (!recommendedKey.isEmpty && (recommendedKey == key || recommendedKey == identity(option.label)))
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
+                                             recommended: recommended, adminBypass: option.adminBypass),
+                label: option.label,
+                consequence: clean(option.consequence),
+                recommended: recommended,
+                adminBypass: option.adminBypass
+            ))
+        }
+        for raw in card.options {
+            let trimmed = cleanLabel(raw)
+            let norm = normalized(trimmed)
+            guard !trimmed.isEmpty, !ignored.contains(norm) else { continue }
+            let key = identity(trimmed)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            let recommended = !recommendedKey.isEmpty && recommendedKey == key
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: trimmed, value: trimmed, recommended: recommended),
+                label: trimmed,
+                consequence: nil,
+                recommended: recommended,
+                adminBypass: false
+            ))
+        }
         return out.filter(\.recommended) + out.filter { !$0.recommended }
     }
 
@@ -361,6 +431,7 @@ struct DecisionContractView: View {
     let view: SupervisorDecisionView
     let choices: [DecisionChoice]
     var style: Style = .full
+    var suppressNoOptionsHint: Bool = false
 
     private var isCompact: Bool { style == .compact }
 
@@ -368,7 +439,7 @@ struct DecisionContractView: View {
         VStack(alignment: .leading, spacing: isCompact ? 8 : 14) {
             section(.goal) { DecisionGoalBody(view: view, compact: isCompact) }
             section(.status) { DecisionStatusBody(view: view, compact: isCompact) }
-            section(.decision) { DecisionOptionsBody(view: view, choices: choices, compact: isCompact) }
+            section(.decision) { DecisionOptionsBody(view: view, choices: choices, compact: isCompact, suppressNoOptionsHint: suppressNoOptionsHint) }
             section(.recommendation) { DecisionRecommendationBody(view: view, choices: choices, compact: isCompact) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -541,6 +612,7 @@ private struct DecisionOptionsBody: View {
     let view: SupervisorDecisionView
     let choices: [DecisionChoice]
     let compact: Bool
+    var suppressNoOptionsHint: Bool = false
 
     var body: some View {
         let question = DecisionContract.clean(view.decision.question)
@@ -574,7 +646,7 @@ private struct DecisionOptionsBody: View {
                     .accessibilityRemoveTraits(.isButton)
                     .accessibilityAddTraits(.isStaticText)
                 }
-                if !compact && choices.isEmpty {
+                if !compact && !suppressNoOptionsHint && choices.isEmpty {
                     Text("No options were offered. Reply below with your call.")
                         .font(.footnote)
                         .foregroundStyle(Theme.muted)

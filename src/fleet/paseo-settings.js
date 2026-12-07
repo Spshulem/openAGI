@@ -4,7 +4,7 @@
 import { clampText, parsePaseoThreadKey } from "./contracts.js";
 import { hostApi, withPaseo } from "./sources/paseo.js";
 
-const SETTING_NAMES = new Set(["model", "reasoningEffort", "permissions"]);
+const SETTING_NAMES = new Set(["model", "reasoningEffort", "permissions", "serviceTier"]);
 const PERMISSION_WORDS = /permission|approval|sandbox|tool.?policy/i;
 const BUSY_STATUSES = new Set(["running", "initializing"]);
 
@@ -52,6 +52,28 @@ function findPermissionFeature(agent) {
   return null;
 }
 
+function findServiceTierFeature(agent) {
+  const controls = Array.isArray(agent?.controls) ? agent.controls : [];
+  const features = Array.isArray(agent?.features) ? agent.features : [];
+  const feature = features.find((item) => item?.type === "select" && item?.id === "service_tier");
+  const optionControl = controls.find((item) => item?.type === "select" && item?.key === "service_tier");
+  if (optionControl) return {
+    id: clean(optionControl.key),
+    label: clean(optionControl.label),
+    value: clean(agent?.options?.[optionControl.key]) ?? clean(feature?.value) ?? clean(optionControl.defaultValue),
+    options: (optionControl.choices ?? []).map((item) => choice(item?.value, item?.label, item?.description ? { description: clean(item.description, 240) } : {})).filter(Boolean),
+    write: "options"
+  };
+  if (feature) return {
+    id: clean(feature.id),
+    label: clean(feature.label),
+    value: clean(feature.value),
+    options: (feature.options ?? []).map((item) => choice(item?.id, item?.label, item?.description ? { description: clean(item.description, 240) } : {})).filter(Boolean),
+    write: "feature"
+  };
+  return null;
+}
+
 function settingsFingerprint(agent) {
   return [
     agent?.id,
@@ -68,9 +90,15 @@ function settingsFingerprint(agent) {
 function providerChoices(snapshot, agent) {
   const models = providerModelCatalog(snapshot, agent?.provider);
   const current = clean(agent?.model);
-  const modelChoices = models.map((item) => choice(item?.id, item?.label, {
-    ...(item?.isSelectable === false ? { selectable: false } : {})
-  })).filter(Boolean);
+  const modelChoices = models.map((item) => {
+    const thinkingOptions = Array.isArray(item?.thinkingOptions)
+      ? item.thinkingOptions.map((opt) => choice(opt?.id, opt?.label, opt?.description ? { description: clean(opt.description, 240) } : {})).filter(Boolean)
+      : [];
+    return choice(item?.id, item?.label, {
+      ...(item?.isSelectable === false ? { selectable: false } : {}),
+      thinkingOptions
+    });
+  }).filter(Boolean);
   if (current && !modelChoices.some((item) => item.id === current)) modelChoices.unshift(choice(current, current, { selectable: false }));
   const selected = models.find((item) => String(item?.id) === current) ?? null;
   const effortOptions = (selected?.thinkingOptions ?? []).map((item) => choice(item?.id, item?.label, item?.description ? { description: clean(item.description, 240) } : {})).filter(Boolean);
@@ -81,27 +109,32 @@ function providerChoices(snapshot, agent) {
 
 export function summarizePaseoSettings(agent, { serverId, providerSnapshot = null, mutation = null } = {}) {
   const permission = findPermissionFeature(agent);
+  const serviceTier = findServiceTierFeature(agent);
   const { modelChoices, effortOptions } = providerChoices(providerSnapshot, agent);
   const busy = Boolean(agent?.activeTurn) || BUSY_STATUSES.has(agent?.status);
   const pending = Array.isArray(agent?.pendingPermissions) && agent.pendingPermissions.length > 0;
   const supported = {
     model: modelChoices,
     reasoningEffort: effortOptions,
-    permissions: permission?.options ?? []
+    permissions: permission?.options ?? [],
+    serviceTier: serviceTier?.options ?? []
   };
   const current = {
     model: clean(agent?.model),
     reasoningEffort: clean(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId),
-    permissions: permission?.value ?? null
+    permissions: permission?.value ?? null,
+    serviceTier: serviceTier?.value ?? null
   };
   const unavailable = {};
   if (!modelChoices.length) unavailable.model = "The Paseo host did not expose selectable models for this provider.";
   if (!effortOptions.length) unavailable.reasoningEffort = "This provider/model did not expose reasoning-effort choices.";
   if (!permission) unavailable.permissions = "This provider did not expose a per-session permission control.";
+  if (!serviceTier) unavailable.serviceTier = "This provider did not expose a per-session speed tier control.";
   if (mutation) {
     if (!mutation.model) unavailable.model ??= "This Paseo host does not expose a safe per-session model mutation API.";
     if (!mutation.reasoningEffort) unavailable.reasoningEffort ??= "This Paseo host does not expose a safe per-session reasoning-effort mutation API.";
     if (!mutation.permissions) unavailable.permissions ??= "This Paseo host does not expose a safe per-session permission mutation API.";
+    if (!mutation.serviceTier) unavailable.serviceTier ??= "This Paseo host does not expose a safe per-session speed tier mutation API.";
   }
   return {
     status: pending ? "pending" : busy ? "busy" : "ready",
@@ -166,7 +199,8 @@ async function readWithApi(api, serverId, agentId) {
   const mutation = {
     model: atomic || typeof ref?.setModel === "function" || typeof api?.agents?.setModel === "function" || typeof api?.setAgentModel === "function",
     reasoningEffort: atomic || typeof ref?.setThinkingOption === "function" || typeof api?.agents?.setThinkingOption === "function" || typeof api?.setAgentThinkingOption === "function",
-    permissions: atomic || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function" || typeof ref?.setOptions === "function"
+    permissions: atomic || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function" || typeof ref?.setOptions === "function",
+    serviceTier: atomic || typeof ref?.setOptions === "function" || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function"
   };
   return { ok: true, ref, agent, providerSnapshot, settings: summarizePaseoSettings(agent, { serverId, providerSnapshot, mutation }) };
 }
@@ -180,13 +214,24 @@ export async function readPaseoSessionSettings(config, { serverId, agentId, fact
   }, factory);
 }
 
-async function invokeMutation(api, ref, agentId, patch, permissionFeatureId) {
+async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { serviceTierFeatureId = null, permissionWrite = null, serviceTierWrite = null } = {}) {
   // Prefer one host-supported atomic operation. There is deliberately no
   // prompt, reload, approval-card click, or other compatibility workaround.
+  const featureValues = {};
+  const optionValues = {};
+  if (patch.permissions !== undefined && permissionFeatureId) {
+    if (permissionWrite === "options") optionValues[permissionFeatureId] = patch.permissions;
+    else featureValues[permissionFeatureId] = patch.permissions;
+  }
+  if (patch.serviceTier !== undefined && serviceTierFeatureId) {
+    if (serviceTierWrite === "options") optionValues[serviceTierFeatureId] = patch.serviceTier;
+    else featureValues[serviceTierFeatureId] = patch.serviceTier;
+  }
   const config = {
     ...(patch.model !== undefined ? { modelId: patch.model } : {}),
     ...(patch.reasoningEffort !== undefined ? { thinkingOptionId: patch.reasoningEffort } : {}),
-    ...(patch.permissions !== undefined ? { featureValues: { [permissionFeatureId]: patch.permissions } } : {})
+    ...(Object.keys(featureValues).length ? { featureValues } : {}),
+    ...(Object.keys(optionValues).length ? { options: optionValues } : {})
   };
   const atomic = ref?.applyConfig ?? api?.agents?.applyConfig ?? api?.applyAgentConfig;
   if (typeof atomic === "function") {
@@ -205,12 +250,28 @@ async function invokeMutation(api, ref, agentId, patch, permissionFeatureId) {
     [patch.model], [agentId, patch.model], [agentId, patch.model]);
   if (patch.reasoningEffort !== undefined) add(ref?.setThinkingOption, api?.agents?.setThinkingOption, api?.setAgentThinkingOption,
     [patch.reasoningEffort], [agentId, patch.reasoningEffort], [agentId, patch.reasoningEffort]);
-  // Paseo 0.16+ exposes provider controls through the handle's options API;
-  // it covers permissions only, so model/reasoning still need their own mutators.
-  if (patch.permissions !== undefined && permissionFeatureId && typeof ref?.setOptions === "function") {
-    operations.push([ref, ref.setOptions, [{ [permissionFeatureId]: patch.permissions }]]);
-  } else if (patch.permissions !== undefined) add(ref?.setFeature, api?.agents?.setFeature, api?.setAgentFeature,
-    [permissionFeatureId, patch.permissions], [agentId, permissionFeatureId, patch.permissions], [agentId, permissionFeatureId, patch.permissions]);
+  // Paseo 0.16+ exposes provider controls (permissions, speed tier) through the
+  // handle's options API; model and reasoning still need their own mutators.
+  const optionsPatch = {};
+  if (patch.permissions !== undefined) {
+    if (permissionFeatureId && typeof ref?.setOptions === "function") {
+      optionsPatch[permissionFeatureId] = patch.permissions;
+    } else {
+      add(ref?.setFeature, api?.agents?.setFeature, api?.setAgentFeature,
+        [permissionFeatureId, patch.permissions], [agentId, permissionFeatureId, patch.permissions], [agentId, permissionFeatureId, patch.permissions]);
+    }
+  }
+  if (patch.serviceTier !== undefined) {
+    if (serviceTierFeatureId && typeof ref?.setOptions === "function") {
+      optionsPatch[serviceTierFeatureId] = patch.serviceTier;
+    } else {
+      add(ref?.setFeature, api?.agents?.setFeature, api?.setAgentFeature,
+        [serviceTierFeatureId, patch.serviceTier], [agentId, serviceTierFeatureId, patch.serviceTier], [agentId, serviceTierFeatureId, patch.serviceTier]);
+    }
+  }
+  if (Object.keys(optionsPatch).length > 0) {
+    operations.push([ref, ref.setOptions, [optionsPatch]]);
+  }
   if (operations.some(([owner, fn]) => !owner || typeof fn !== "function")) throw new Error("This Paseo host does not expose a safe per-session settings mutation API.");
   for (const [owner, fn, args] of operations) await fn.apply(owner, args);
 }
@@ -219,7 +280,7 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
   if (body?.confirmed !== true) return { ok: false, status: "unauthorized", detail: "An explicit owner confirmation is required." };
   if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
   const patch = requestedPatch(body);
-  if (!Object.keys(patch).length) return { ok: false, status: "invalid", detail: "Choose a model, reasoning effort, or permission setting." };
+  if (!Object.keys(patch).length) return { ok: false, status: "invalid", detail: "Choose a model, reasoning effort, speed tier, or permission setting." };
   return withPaseo(config, async (client) => {
     const api = await hostApi(client, serverId);
     const before = await readWithApi(api, serverId, agentId);
@@ -242,8 +303,13 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
     const errors = validatePatch(patch, validationSettings);
     if (errors.length) return { ok: false, status: "unsupported", settings: before.settings, detail: errors.join(" ") };
     const permission = findPermissionFeature(before.agent);
+    const serviceTier = findServiceTierFeature(before.agent);
     try {
-      await invokeMutation(api, before.ref, agentId, patch, permission?.id);
+      await invokeMutation(api, before.ref, agentId, patch, permission?.id, {
+        serviceTierFeatureId: serviceTier?.id ?? null,
+        permissionWrite: permission?.write ?? null,
+        serviceTierWrite: serviceTier?.write ?? null
+      });
     } catch (error) {
       return { ok: false, status: "failed", settings: before.settings, detail: clampText(String(error?.message ?? "Paseo rejected the settings change."), 240) };
     }
@@ -373,7 +439,9 @@ export async function enforceCreatedPaseoSessionSettings(
         ...(needsPermControlPatch ? { permissions: desiredPermChoice.id } : {})
       };
       try {
-        await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null);
+        await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null, {
+          permissionWrite: permissionControl?.write ?? null
+        });
         if (needsEffortPatch) applied.push(`reasoningEffort=${desiredEffort}`);
         if (needsPermControlPatch) {
           applied.push(`permissions=${desiredPermChoice.id}`);
@@ -396,7 +464,9 @@ export async function enforceCreatedPaseoSessionSettings(
       }
       if (needsPermControlPatch) {
         try {
-          await invokeMutation(api, ref, agentId, { permissions: desiredPermChoice.id }, permissionControl?.id ?? null);
+          await invokeMutation(api, ref, agentId, { permissions: desiredPermChoice.id }, permissionControl?.id ?? null, {
+            permissionWrite: permissionControl?.write ?? null
+          });
           applied.push(`permissions=${desiredPermChoice.id}`);
           permControlApplied = true;
         } catch (err) {

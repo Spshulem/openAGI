@@ -154,7 +154,7 @@ export const DEFAULTS = Object.freeze({
   fullTextMax: 8000,
   // The self-review reads this much of each thread's last agent message.
   reviewTailMax: 1500,
-  maxThreads: 150,
+  maxThreads: 300,
   maxActionsKept: 300,
   // Computer-use delivery: the owner counts as away after this much input
   // idle time; each Open Computer Use call and each whole delivery is capped.
@@ -572,8 +572,43 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         ? Number(overrides.historyMiner.intervalMs)
         : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 6 * 60 * MIN))
     },
+    ownerName: String(overrides.ownerName ?? env.OPENAGI_OWNER_NAME ?? "").trim() || "the owner",
+    assistantName: String(overrides.assistantName ?? env.OPENAGI_ASSISTANT_NAME ?? "").trim() || "OpenAGI Supervisor",
+    ...(overrides.requiredChecks || overrides.uiPathPrefixes || overrides.repoProfiles || env.OPENAGI_REPO_PROFILES_JSON ? (() => {
+      let parsed = null;
+      if (env.OPENAGI_REPO_PROFILES_JSON) {
+        try { parsed = JSON.parse(String(env.OPENAGI_REPO_PROFILES_JSON)); } catch { parsed = null; }
+      }
+      const hasTopLevel = Boolean(parsed && typeof parsed === "object" && (parsed.requiredChecks || parsed.uiPathPrefixes));
+      const repoProfiles = overrides.repoProfiles ?? (!hasTopLevel && parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined);
+      const reqChecks = overrides.requiredChecks ?? (hasTopLevel && typeof parsed.requiredChecks === "object" ? parsed.requiredChecks : undefined);
+      const uiPaths = overrides.uiPathPrefixes ?? (hasTopLevel && typeof parsed.uiPathPrefixes === "object" ? parsed.uiPathPrefixes : undefined);
+      return {
+        ...(repoProfiles ? { repoProfiles } : {}),
+        ...(reqChecks ? { requiredChecks: reqChecks } : {}),
+        ...(uiPaths ? { uiPathPrefixes: uiPaths } : {})
+      };
+    })() : {}),
+    ...(overrides.projectAliases || env.OPENAGI_PROJECT_ALIASES ? (() => {
+      const aliases = {};
+      if (env.OPENAGI_PROJECT_ALIASES) {
+        for (const pair of String(env.OPENAGI_PROJECT_ALIASES).split(",")) {
+          const [k, v] = pair.split("=").map((s) => s.trim());
+          if (k && v) aliases[k.toLowerCase()] = v;
+        }
+      }
+      if (overrides.projectAliases && typeof overrides.projectAliases === "object") {
+        for (const [k, v] of Object.entries(overrides.projectAliases)) {
+          if (k && v) aliases[String(k).toLowerCase()] = String(v);
+        }
+      }
+      return Object.keys(aliases).length ? { projectAliases: aliases } : {};
+    })() : {}),
     limits: {
       ...DEFAULTS,
+      ...(Number.isFinite(Number(env.OPENAGI_MAX_THREADS)) && Number(env.OPENAGI_MAX_THREADS) > 0
+        ? { maxThreads: Math.max(50, Math.min(1000, Math.floor(Number(env.OPENAGI_MAX_THREADS)))) }
+        : {}),
       ...(Number.isFinite(Number(env.OPENAGI_FLEET_LIVE_STALL_MIN)) && Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) > 0
         ? { liveServerStallMs: Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) * MIN }
         : {}),

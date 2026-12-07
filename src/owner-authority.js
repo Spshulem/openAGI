@@ -235,6 +235,18 @@ export const INTENT_FAMILIES = Object.freeze({
     ].join("|"),
     tools: ["upsert_goal", "verify_goal_progress", "fleet_track_work", "fleet_act_active_work", "fleet_switch_provider", "fleet_preferences", "set_provider"]
   },
+  // Per-session Paseo settings adjustments & unblocking (evaluated on unquoted
+  // owner text only): "switch that tab from ultrafast to fast", "move it back
+  // to astra instead of sol", "unblock that tab".
+  session_settings: {
+    pattern: [
+      String.raw`(?:switch|move|change|set|update|downgrade)\b[^.!?\n]{0,80}?\b(?:service[- ]?tier|speed(?:\s+tier)?|ultrafast)\b`,
+      String.raw`(?:switch|move|change|set|update|downgrade)\b[^.!?\n]{0,60}?\b(?:to|back\s+to|off)\s+(?:fast|normal|priority|default|ultrafast|astra|sol|gpt[-\s]?\d[\w.-]*|claude[-\s]?[\w.-]+)\b`,
+      String.raw`(?:switch|move|change|set|update)\b[^.!?\n]{0,60}?\b(?:the|that|this)\s+(?:tab|session|chat)(?:['’]s)?\s+(?:model|speed(?:\s+tier)?|service[- ]?tier|reasoning(?:\s+effort)?|thinking(?:\s+effort)?|effort)\b`,
+      String.raw`(?:unblock|fix)\b[^.!?\n]{0,60}?\b(?:the|that|this)\s+(?:tab|session|chat)\b`
+    ].join("|"),
+    tools: ["fleet_update_session_settings"]
+  },
   // This chat's own thinking depth or model: "set your reasoning effort to extra high",
   // "think harder", "reset your effort", "switch your model to gpt-6.2-sol".
   effort: {
@@ -268,7 +280,7 @@ export function intentFamilies(text) {
   const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
     .filter(([name, family]) => {
-      const target = (name === "skills" || name === "preferences" || name === "secret_handoff") ? unquoted : value;
+      const target = (name === "skills" || name === "preferences" || name === "secret_handoff" || name === "session_settings") ? unquoted : value;
       return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
     })
     .map(([name]) => name);
@@ -637,6 +649,7 @@ const TARGET_BOUND_TOOLS = new Set([
   "fleet_organize_project",
   "fleet_request_closeout",
   "fleet_archive_session",
+  "fleet_update_session_settings",
   "fleet_deliver_secret"
 ]);
 
@@ -723,6 +736,8 @@ export function extractActionTargetBinding(toolName, args) {
   const rawOp = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
   const op = tool === "fleet_archive_session"
     ? `${rawOp || "archive"}:${args?.force === true ? "force" : "safe"}:${args?.requireCloseout === false ? "skip_closeout" : "closeout"}`
+    : tool === "fleet_update_session_settings"
+    ? `permissions:${args?.permissions ? "change" : "unchanged"}`
     : tool === "fleet_deliver_secret"
     ? `${args?.allowPlaintextFallback === true ? "plaintext" : "out_of_band"}:${(Array.isArray(args?.envNames) ? args.envNames : (args?.envName ? [args.envName] : [])).map((v) => String(v ?? "").trim()).filter(Boolean).sort().join(",")}`
     : rawOp;

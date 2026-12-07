@@ -310,18 +310,22 @@ function infraIntent(ctx) {
   if (kind === "model-limit") {
     const model = modelName(thread);
     const unavailable = /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(String(thread.error?.text ?? ""));
+    const canSwitchModel = unavailable && thread.kind === "paseo" && String(thread.key ?? "").startsWith("paseo:");
     return {
       type: "ask", reason: unavailable ? "model unavailable on provider; continue on the same model fails" : "model limit; continue on the same model fails",
-      question: question(
-        ctx,
-        unavailable ? `${ctx.facts.label}: ${model} unavailable. Switch model?` : `${ctx.facts.label}: ${model} capped. Switch model?`,
-        unavailable
-          ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
-          : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
-        ["switched", "wait"],
-        `limit:${thread.key}:model`,
-        "limit"
-      )
+      question: {
+        ...question(
+          ctx,
+          unavailable ? `${ctx.facts.label}: ${model} unavailable. Switch model?` : `${ctx.facts.label}: ${model} capped. Switch model?`,
+          unavailable
+            ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
+            : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
+          canSwitchModel ? ["Switch model", "wait"] : ["switched", "wait"],
+          `limit:${thread.key}:model`,
+          "limit"
+        ),
+        ...(canSwitchModel ? { meta: { modelUnavailable: "true", failedModel: model } } : {})
+      }
     };
   }
   if (BACKOFF_KINDS.has(kind)) return backoffIntent(ctx, errorAt, kind);
@@ -364,6 +368,33 @@ function providerAuthIntent(ctx) {
   const model = detail.model ? fact(detail.model, 40) : "";
   const who = providers.length ? providers.join("/") : "provider";
   const scope = [providers.length ? `providers=${providers.join(",")}` : "", model ? `model=${model}` : ""].filter(Boolean).join(", ");
+  const serviceTier = String(thread.meta?.settings?.serviceTier ?? "").trim().toLowerCase();
+  const isCodexAuth = providers.length
+    ? providers.some((name) => name.toLowerCase() === "codex")
+    : String(thread.meta?.provider ?? "").trim().toLowerCase() === "codex";
+  if (serviceTier === "ultrafast" && isCodexAuth) {
+    const fingerprint = shortHash(`${providers.join(",")}|${model}|ultrafast`).slice(0, 8);
+    const canSwitchTier = thread.kind === "paseo" && String(thread.key ?? "").startsWith("paseo:");
+    const options = canSwitchTier ? ["Switch to Fast", "retry", "later"] : ["retry", "later"];
+    const guidance = canSwitchTier
+      ? "Normal/Fast tiers work. Choose Switch to Fast to change speed and retry."
+      : "Normal/Fast tiers work. Switch speed from Ultrafast to Fast/Normal, then answer retry.";
+    return {
+      type: "ask",
+      reason: `codex Ultrafast tier unavailable${scope ? ` (${scope}, service_tier=ultrafast)` : " (service_tier=ultrafast)"}; auto-resume held until switched to Fast/Normal or promax auth returns`,
+      question: {
+        ...question(
+          ctx,
+          `${ctx.facts.label}: Ultrafast unavailable on proxy. Switch to Fast?`,
+          `${ctx.facts.label} stopped: Ultrafast${model ? ` (${model})` : ""} has no available promax ${who} auth on the proxy. ${guidance}`,
+          options,
+          `provider-auth:${thread.key}:${fingerprint}`,
+          "infra"
+        ),
+        ...(canSwitchTier ? { meta: { providerAuthKind: "codex-ultrafast", targetServiceTier: "priority" } } : {})
+      }
+    };
+  }
   const fingerprint = shortHash(`${providers.join(",")}|${model}`).slice(0, 8);
   return {
     type: "ask", reason: `provider auth missing${scope ? ` (${scope})` : ""}; auto-resume held until it is fixed`,
@@ -377,6 +408,13 @@ function providerAuthIntent(ctx) {
 function backoffIntent(ctx, errorAt, kind) {
   const steps = ctx.limits.overloadBackoffMs;
   const attempts = attemptsWithoutProgress(ctx.ledger, ctx.progressMark);
+  const maxAttempts = ctx.playbooks.get("resume")?.maxAttempts ?? ctx.limits.maxNudgesWithoutProgress;
+  // Once the retry budget is already exhausted, stop backing off and hand
+  // immediately to resolveNudge -> stuckDecision (owner escalation / failover)
+  // rather than sitting through another dead delay window.
+  if (attempts >= maxAttempts) {
+    return nudge("resume", `${kind}; retry budget exhausted (${attempts})`, { immediate: true, exhausted: true });
+  }
   const delay = steps[Math.min(attempts, steps.length - 1)];
   const backoffAt = addMs(errorAt, delay);
   // The provider's own "retry after" (errors.js retryHintAt, capped at an
@@ -801,13 +839,19 @@ function resolveNudge(ctx, intent, base) {
     if (heldOut(prior)) return stuckDecision(ctx, playbook, vars, attempts, decision, why);
     return { ...decision, action: "wait", reason: why };
   }
+  const undelivered = undeliveredStreak(ledger, thread, ctx.classified);
+  const isUnconfirmedHold = Boolean(undelivered && isUnconfirmedDeliveryHold(undelivered));
+  if (isUnconfirmedHold) {
+    if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
+    return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
+  }
+  if (intent.exhausted && attempts >= maxAttempts) return stuckDecision(ctx, playbook, vars, attempts, decision);
   if (!intent.immediate) {
     const idleUntil = addMs(latest(thread.lastAgentAt, thread.lastActivityAt), limits.idleBeforeNudgeMs);
     if (idleUntil && Date.parse(idleUntil) > now) return { ...decision, action: "wait", reason: "recently active", notBefore: idleUntil };
   }
   const cooledAt = addMs(ledger.lastNudgeAt, cooldownMs);
   if (cooledAt && Date.parse(cooledAt) > now) return { ...decision, action: "wait", reason: "cooldown", notBefore: cooledAt };
-  const undelivered = undeliveredStreak(ledger, thread, ctx.classified);
   if (undelivered) {
     // Asked once per failure streak: after the owner's answer it only retries.
     if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
@@ -1063,8 +1107,17 @@ const UNDELIVERED_ASK_MS = 30 * MIN;
 // owner hears it on the second failure.
 const CODEX_IDENTITY_BLOCK = /^(?:could not verify thread|ambiguous: two threads share this title)/;
 const IDENTITY_ASK_COUNT = 2;
+// A Paseo delivery whose single status check also stayed unconfirmed is a
+// hard hold in paseo-delivery.js: every automatic retry is guaranteed to
+// return `blocked` until the owner intervenes or a real new turn lands.
+// Escalate immediately instead of burning 3+ retries and judge calls.
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
+function isUnconfirmedDeliveryHold(streak) {
+  return Boolean(streak?.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak?.reason ?? "")));
+}
 function undeliveredAskDue(ctx, streak) {
   if (streak.ackedAt) return false;
+  if (isUnconfirmedDeliveryHold(streak)) return streak.count >= 1;
   if (ctx.thread.kind === "codex" && CODEX_IDENTITY_BLOCK.test(String(streak.reason ?? ""))) return streak.count >= IDENTITY_ASK_COUNT;
   return streak.count >= UNDELIVERED_ASK_COUNT && ctx.now - Date.parse(streak.since) >= UNDELIVERED_ASK_MS;
 }
@@ -1072,7 +1125,15 @@ function undeliveredAskDue(ctx, streak) {
 function undeliveredStreak(ledger, thread, classified = null) {
   const streak = ledger?.undelivered;
   if (!streak?.count || !Number.isFinite(Date.parse(streak.lastAt ?? "")) || !Number.isFinite(Date.parse(streak.since ?? ""))) return null;
-  const activity = Date.parse(latest(thread.lastAgentAt, thread.lastActivityAt) ?? "");
+  const isUnconfirmedHold = isUnconfirmedDeliveryHold(streak);
+  const realTurnActivity = latest(thread.lastAgentAt, thread.lastAgentFullAt, thread.lastUserAt);
+  // Paseo metadata-only updatedAt bumps must not clear a hard unconfirmed
+  // delivery hold and restart the retry loop; always require an actual
+  // agent/owner turn timestamp on Paseo threads (never fall back to updatedAt).
+  const activitySource = isUnconfirmedHold && thread.kind === "paseo"
+    ? realTurnActivity
+    : latest(thread.lastAgentAt, thread.lastActivityAt);
+  const activity = Date.parse(activitySource ?? "");
   if (Number.isFinite(activity) && activity > Date.parse(streak.lastAt)) return null;
   // Sends refused between a provider limit and its reset met the quota, not
   // a broken route: the resume after the reset is the first real attempt,

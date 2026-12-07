@@ -51,6 +51,7 @@ const TOOL_NAMES = [
   "fleet_search", "fleet_act_card", "fleet_route_issue", "fleet_preferences",
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
   "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
+  "fleet_session_settings", "fleet_update_session_settings",
   "fleet_switch_provider", "fleet_precedents",
   "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
   ...ACTIVE_WORK_TOOL_NAMES
@@ -353,7 +354,7 @@ export function registerFleetTools(registry, supervisor) {
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX } }, required: ["key"], additionalProperties: false },
     handler: (args) => fleetThread(supervisor, args) });
   if (typeof supervisor.sendOwnerMessage === "function") registry.register({ name: "fleet_send_message", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search). For Paseo sessions (`paseo:<serverId>.<agentId>`): if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue` defaults to true for busy Paseo sessions; pass `queue: false` only if you want to steer/interrupt immediately) and deliver automatically once the turn finishes—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
+    description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search). For Paseo sessions (`paseo:<serverId>.<agentId>`): if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue` defaults to true for busy Paseo sessions; pass `queue: false` only if you want to steer/interrupt immediately) and deliver automatically once the turn finishes—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. Never blindly keep resending the same prompt to a session repeating a provider/model/auth error (e.g. `503 auth_not_found`, `400 unknown provider for model`): inspect live settings with `fleet_session_settings` first and adjust `serviceTier` (e.g. `ultrafast` -> `priority`) or `model` via `fleet_update_session_settings`, or escalate once to the owner. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: SEND_MESSAGE_MAX, description: "Your own words to the chat. To pass on text the owner wrote, use verbatim instead of retyping it." }, verbatim: { type: "object", description: "Forward the owner's own text from their current message exactly, instead of retyping it: { whole: true } for their whole message, or { from, to } with the exact opening and closing words of the span (each must appear once). Long text is delivered whole as a file with a pointer; never split it into several sends.", properties: { whole: { type: "boolean" }, from: { type: "string", minLength: 8, maxLength: 300 }, to: { type: "string", minLength: 8, maxLength: 300 } }, additionalProperties: false }, note: { type: "string", maxLength: MESSAGE_MAX, description: "With verbatim: a short line of your own put before the owner's text." }, queue: { type: "boolean", description: "Paseo: queues behind an active turn by default when the session is busy (pass false to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key"], additionalProperties: false },
     prepareApprovalArgs: (args, context) => fleetTarget(supervisor, withVerbatim(args, context)),
     // Valid while its chat is and the owner has not written to it since;
@@ -1211,6 +1212,104 @@ export function registerFleetTools(registry, supervisor) {
       return supervisor.upsertProject({ name: args.project, theme: args.theme ?? null, alias: args.alias ?? null });
     }
   });
+  if (typeof supervisor.paseoSessionSettings === "function") {
+    registry.register({
+      name: "fleet_session_settings",
+      source: SOURCE,
+      sideEffects: false,
+      description:
+        "Inspect live per-session settings on one exact Paseo coding session (`paseo:<serverId>.<agentId>`): current `model`, `reasoningEffort`, `serviceTier` (e.g. `default` / `priority` / `ultrafast`), and `permissions`, every selectable choice supported by that Paseo host/provider, `status` (`ready` / `busy` / `pending`), `activeTurn`, `pendingPermissionCount`, and `targetFingerprint`. Use this before retrying a failing Paseo session (`503 auth_not_found`, `400 unknown provider for model`, `model_not_found`) so you can diagnose and fix `serviceTier` or `model` in-place via `fleet_update_session_settings` instead of blindly resending.",
+      parameters: {
+        type: "object",
+        properties: {
+          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Paseo session key (`paseo:<serverId>.<agentId>`)." }
+        },
+        required: ["key"],
+        additionalProperties: false
+      },
+      handler: async (args = {}) => {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
+        const res = await supervisor.paseoSessionSettings(key);
+        if (!res?.ok) {
+          throw new Error(`Could not read Paseo session settings (${res?.status ?? "unavailable"}): ${clip(res?.detail ?? "unavailable", 240)}`);
+        }
+        return { ok: true, key, settings: res.settings ?? null, ...(res.detail ? { detail: clip(res.detail, 240) } : {}) };
+      }
+    });
+  }
+  if (typeof supervisor.updatePaseoSessionSettings === "function") {
+    registry.register({
+      name: "fleet_update_session_settings",
+      source: SOURCE,
+      needsConfirmation: true,
+      supervisorAutoApprove: true,
+      ownerConfirm: (args) => (
+        args?.permissions
+          ? `Changing permission mode on ${args.name || args.key} to "${args.permissions}" requires explicit owner confirmation.`
+          : false
+      ),
+      description:
+        "Update per-session settings (`serviceTier`, `model`, `reasoningEffort`, or `permissions`) in-place on one idle Paseo coding session (`paseo:<serverId>.<agentId>`) with readback verification—preserving its conversation history and background tasks without restarting or creating a new session. Use this to unblock Codex sessions failing with `503 auth_not_found` on `serviceTier: 'ultrafast'` (switch `serviceTier` to `'priority'` [Fast], or `'default'` [Normal]), or to switch an unavailable/capped model to a supported model from `fleet_session_settings`. Never clears or approves pending permission requests, and refuses while a turn is actively running.",
+      parameters: {
+        type: "object",
+        properties: {
+          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Paseo session key (`paseo:<serverId>.<agentId>`)." },
+          serviceTier: { type: "string", minLength: 1, maxLength: 80, description: "Speed tier ID supported by the host/provider (for Codex: `'default'` [Normal], `'priority'` [Fast], `'ultrafast'` [Ultrafast])." },
+          model: { type: "string", minLength: 1, maxLength: 160, description: "Selectable model ID from `fleet_session_settings` (e.g. `'gpt-6.2-astra'`, `'gpt-6.2-sol'`)." },
+          reasoningEffort: { type: "string", minLength: 1, maxLength: 80, description: "Selectable reasoning/thinking effort ID from `fleet_session_settings` (e.g. `'medium'`, `'high'`, `'xhigh'`)." },
+          permissions: { type: "string", minLength: 1, maxLength: 80, description: "Selectable per-session permission control ID from `fleet_session_settings` (always requires explicit owner confirmation)." },
+          targetFingerprint: { type: "string", maxLength: 2000, description: "Optional fingerprint from `fleet_session_settings` to ensure the session has not changed." }
+        },
+        required: ["key"],
+        additionalProperties: false
+      },
+      prepareApprovalArgs: (args) => fleetSessionSettingsTarget(supervisor, args),
+      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalDedupeKey: (args, context) => `fleet-session-settings:${digest([
+        context?.sessionId ?? null,
+        args.key,
+        args.serviceTier ?? null,
+        args.model ?? null,
+        args.reasoningEffort ?? null,
+        args.permissions ?? null
+      ])}`,
+      summarize: (args) => {
+        const changes = [
+          args.serviceTier ? `serviceTier=${args.serviceTier}` : null,
+          args.model ? `model=${args.model}` : null,
+          args.reasoningEffort ? `reasoningEffort=${args.reasoningEffort}` : null,
+          args.permissions ? `permissions=${args.permissions}` : null
+        ].filter(Boolean).join(", ");
+        return `Update Paseo session settings on ${args.name || args.key} (${args.key}): ${changes}`;
+      },
+      handler: async (args = {}, context) => {
+        if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+        const normalized = args?.targetFingerprint
+          ? normalizeSessionSettingsArgs(args)
+          : await fleetSessionSettingsTarget(supervisor, args);
+        const body = {
+          confirmed: true,
+          ...(normalized.targetFingerprint ? { targetFingerprint: normalized.targetFingerprint } : {}),
+          ...(normalized.serviceTier ? { serviceTier: normalized.serviceTier } : {}),
+          ...(normalized.model ? { model: normalized.model } : {}),
+          ...(normalized.reasoningEffort ? { reasoningEffort: normalized.reasoningEffort } : {}),
+          ...(normalized.permissions ? { permissions: normalized.permissions } : {})
+        };
+        const res = await supervisor.updatePaseoSessionSettings(normalized.key, body);
+        if (!res?.ok) {
+          throw new Error(`Could not update Paseo session settings (${res?.status ?? "blocked"}): ${clip(res?.detail ?? "unavailable", 240)}`);
+        }
+        return {
+          ok: true,
+          status: res.status ?? "applied",
+          key: normalized.key,
+          settings: res.settings ?? null,
+          detail: res.detail ? clip(res.detail, 240) : null
+        };
+      }
+    });
+  }
   if (typeof supervisor.switchPaseoProvider === "function") {
     registry.register({
       name: "fleet_switch_provider",
@@ -1691,6 +1790,100 @@ export function registerFleetTools(registry, supervisor) {
     });
   }
   registerActiveWorkTools(registry, supervisor, { source: SOURCE });
+}
+
+function resolveSessionSettingChoice(settingName, rawValue, choices) {
+  const value = typeof rawValue === "string" ? rawValue.trim() : "";
+  if (!value) return null;
+  if (!Array.isArray(choices) || choices.length === 0) return value;
+  const selectable = choices.filter((item) => item && item.selectable !== false && typeof item.id === "string" && item.id);
+  const exact = selectable.find((item) => item.id === value);
+  if (exact) return exact.id;
+  const lower = value.toLowerCase();
+  const byId = selectable.filter((item) => item.id.toLowerCase() === lower);
+  if (byId.length === 1) return byId[0].id;
+  const byLabel = selectable.filter((item) => String(item.label ?? "").trim().toLowerCase() === lower);
+  if (byLabel.length === 1) return byLabel[0].id;
+  const available = selectable.slice(0, 12).map((item) => (item.label && item.label !== item.id ? `${item.id} (${item.label})` : item.id)).join(", ");
+  throw new Error(`${settingName} "${clip(value, 80)}" is not supported by this Paseo session.${available ? ` Supported choices: ${available}.` : ""}`);
+}
+
+function normalizeSessionSettingsArgs(args = {}) {
+  const key = typeof args?.key === "string" ? args.key.trim() : "";
+  if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
+  const patch = {
+    ...(typeof args.serviceTier === "string" && args.serviceTier.trim() ? { serviceTier: args.serviceTier.trim() } : {}),
+    ...(typeof args.model === "string" && args.model.trim() ? { model: args.model.trim() } : {}),
+    ...(typeof args.reasoningEffort === "string" && args.reasoningEffort.trim() ? { reasoningEffort: args.reasoningEffort.trim() } : {}),
+    ...(typeof args.permissions === "string" && args.permissions.trim() ? { permissions: args.permissions.trim() } : {})
+  };
+  if (Object.keys(patch).length === 0) {
+    throw new Error("Pass at least one setting to update: serviceTier, model, reasoningEffort, or permissions.");
+  }
+  const targetFingerprint = typeof args.targetFingerprint === "string" && args.targetFingerprint.trim() ? args.targetFingerprint.trim() : null;
+  return {
+    key,
+    ...patch,
+    ...(targetFingerprint ? { targetFingerprint } : {})
+  };
+}
+
+async function fleetSessionSettingsTarget(supervisor, args = {}) {
+  const { key, targetFingerprint: callerFingerprint, ...rawPatch } = normalizeSessionSettingsArgs(args);
+  const state = (() => {
+    try { return readState(supervisor); } catch { return null; }
+  })();
+  const row = (state?.snapshot?.threads ?? []).find((item) => item?.key === key) ?? null;
+  const name = clip(row?.title || row?.workspace || key, 80);
+  let targetFingerprint = callerFingerprint ?? null;
+  const resolved = { ...rawPatch };
+  if (typeof supervisor.paseoSessionSettings === "function") {
+    const read = await supervisor.paseoSessionSettings(key);
+    if (!read?.ok || !read.settings) {
+      throw new Error(`Could not read Paseo session settings (${read?.status ?? "unavailable"}): ${clip(read?.detail ?? "unavailable", 240)}`);
+    }
+    const settings = read.settings;
+    if (settings.status === "pending") {
+      throw new Error("This Paseo session has a pending permission request; answer the permission card before changing settings.");
+    }
+    if (settings.status === "busy") {
+      throw new Error("This Paseo session has an active turn running; wait for the turn to finish before changing settings.");
+    }
+    for (const settingName of ["serviceTier", "model", "permissions"]) {
+      if (!rawPatch[settingName]) continue;
+      if (settings.unavailable?.[settingName]) {
+        throw new Error(`${settingName} cannot be changed on this Paseo session: ${clip(settings.unavailable[settingName], 200)}`);
+      }
+      resolved[settingName] = resolveSessionSettingChoice(settingName, rawPatch[settingName], settings.supported?.[settingName]);
+    }
+    if (rawPatch.reasoningEffort) {
+      const targetModelChoice = resolved.model
+        ? (settings.supported?.model ?? []).find((item) => item?.id === resolved.model) ?? null
+        : null;
+      const effortChoices = resolved.model && Array.isArray(targetModelChoice?.thinkingOptions)
+        ? targetModelChoice.thinkingOptions
+        : settings.supported?.reasoningEffort;
+      const hostLacksEffortMutator = /mutation api/i.test(String(settings.unavailable?.reasoningEffort ?? ""));
+      if (hostLacksEffortMutator || (!resolved.model && settings.unavailable?.reasoningEffort)) {
+        throw new Error(`reasoningEffort cannot be changed on this Paseo session: ${clip(settings.unavailable.reasoningEffort, 200)}`);
+      }
+      if (!resolved.model || Array.isArray(targetModelChoice?.thinkingOptions)) {
+        if (!Array.isArray(effortChoices) || effortChoices.length === 0) {
+          throw new Error("reasoningEffort cannot be changed on this Paseo session: target model does not expose reasoning-effort choices.");
+        }
+        resolved.reasoningEffort = resolveSessionSettingChoice("reasoningEffort", rawPatch.reasoningEffort, effortChoices);
+      }
+    }
+    if (!targetFingerprint && settings.targetFingerprint) {
+      targetFingerprint = settings.targetFingerprint;
+    }
+  }
+  return {
+    key,
+    name,
+    ...resolved,
+    ...(targetFingerprint ? { targetFingerprint } : {})
+  };
 }
 
 async function fleetDispatchGoalTarget(supervisor, args = {}) {

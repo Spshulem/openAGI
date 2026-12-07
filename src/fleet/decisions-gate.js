@@ -51,7 +51,7 @@ function cacheDigest(parts) {
 
 function maskElapsed(text) {
   return String(text ?? "").replace(
-    /\b((?:waiting|waited|no word in|queued|elapsed|idle|silent|full verify|quick verify)\s+(?:for\s+)?)\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)\b/gi,
+    /\b((?:waiting|waited|no\s+(?:word|update(?:\s+from\s+you)?)\s+in|queued|elapsed|idle|silent|quiet|has\s+been|full\s+verify|quick\s+verify)\s+(?:for\s+)?)(?:\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)(?:\s+\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?))?)\b/gi,
     "$1#"
   );
 }
@@ -223,6 +223,7 @@ export function createDecisionsKeepAliveGate({
             }
           : null,
         planned_nudge: clampText(redactSecrets(decision?.message ?? ""), 280),
+        newly_completed_workflow: decision?.playbook === "workflow-finished",
         initial_goal: thread?.meta?.firstUserText ? clampText(redactSecrets(thread.meta.firstUserText), 300) : null,
         interrupted_mid_work: Boolean(thread?.meta?.interruptedTool || thread?.agentStatus === "aborted"),
         last_owner_message: clampTail(redactSecrets(thread?.lastUserText ?? ""), 360),
@@ -242,7 +243,11 @@ export function createDecisionsKeepAliveGate({
             `(such as promised next steps, newly completed or failed CI checks on its PR, incomplete verification, ` +
             `or stopping mid-work after an interrupted/rejected tool call without finishing \`initial_goal\`) ` +
             `such that sending a short continuation prompt will help it finish autonomously without needing human approval? ` +
-            `Answer low if the session already finished its task, was explicitly stopped by the owner, ` +
+            `If \`playbook\` is \`workflow-finished\` (\`newly_completed_workflow: true\`), \`planned_nudge\` reports a verified ` +
+            `GitHub Actions workflow run that has now completed/cancelled/failed after the agent previously stopped waiting on it — ` +
+            `answer HIGH so the agent wakes up to handle the finished run result, unless the session already finished its overall goal, ` +
+            `was explicitly stopped by the owner, or is blocked on an unrelated human decision. ` +
+            `Otherwise answer low if the session already finished its task, was explicitly stopped by the owner, ` +
             `is waiting on an active background/CI/cleanup run, or is explicitly waiting on another agent, ` +
             `subagent, remote-dev session, or ongoing host/infrastructure recovery (such as disk cleanup or a sibling agent handoff) to report back.`
         });

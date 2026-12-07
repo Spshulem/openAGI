@@ -506,6 +506,7 @@ const OPTION_CONSEQUENCES = [
   [/^confirm done$/i, () => "The goal is marked verified complete and stops being tracked."],
   [/^assign orphan$/i, () => "A session is assigned to own this open work again."],
   [/^propose archive$/i, () => "The finished session is proposed for archiving (you confirm before anything is archived)."],
+  [/^switch to fast$/i, () => "Switches this Codex session from Ultrafast to Fast (priority) and retries it."],
   [/^(?:fix|retry|rebase)/i, () => "The owning session is sent back to do this before anything merges."],
   [/^(?:added|done|opened)$/i, () => "Tells the Supervisor you handled it, so it retries the stuck sessions."]
 ];
@@ -684,7 +685,7 @@ export function buildDecisionContext({
   const decision = supplied?.decision
     || (activeItem?.question ? prose(activeItem.question, 280) : null)
     || (followUp?.verificationQuestion ? prose(followUp.verificationQuestion, 280) : null)
-    || (question?.reviewedAt && reviewBrief?.decision ? prose(reviewBrief.decision, 280) : null)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.decision ? prose(reviewBrief.decision, 280) : null)
     || (askedLine && !GENERIC_ASK_RE.test(askedLine) ? askedLine : null)
     || agentQuestionSentence(agentSummary, recentMessages)
     // A clear, non-generic question title outranks a recovered phrase.
@@ -756,7 +757,7 @@ export function buildDecisionContext({
   }
   const rec = supplied?.recommendation
     || prose(recommendation, 240)
-    || (question?.reviewedAt && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 240) : null)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 240) : null)
     || null;
 
   const sources = [];
@@ -779,6 +780,9 @@ export function buildDecisionContext({
   if (!progress) missing.push("progress");
   if (!blocked) missing.push("blocked");
   if (!decision || !options.length) missing.push("decision");
+  if (askType === "decision" && !supplied && hasOpaqueReferenceWithoutExplanation({ decision, blocked, goal, assignment, options })) {
+    missing.push("plain_context");
+  }
 
   return {
     askType,
@@ -802,12 +806,31 @@ export function buildDecisionContext({
   };
 }
 
+// Detects asks that reference an opaque form/workspace/account/ID (e.g.,
+// "grant access to Default form 998171" or "grant Default workspace access")
+// without explaining in plain English what that resource is, who needs access,
+// and how it connects to the goal.
+const OPAQUE_RESOURCE_ASK_RE = /\b(?:(?:give|grant|provide|share|enable|open|sign\s+in\s+to|log\s+in\s+to|authenticate(?:\s+to|\s+with)?|connect)\s+(?:access\s+to\s+)?)?(?:(?:default|internal|admin|prod(?:uction)?|staging)\s+(?:form|workspace|account|org|portal|dashboard|tenant|env(?:ironment)?)(?:\s+#?\d{3,})?|(?:form|ticket|account|workspace|org|project|workflow|board|table|funnel)\s+#?\d{3,}|workspace\s+access)\b/i;
+const EXPLAINED_RESOURCE_RE = /\b(?:is\s+(?:a|an|the|our|[a-z0-9_-]+'s)\s+[a-z][a-z0-9 -]{4,}|inbound\s+(?:booking|demo|lead|signup|routing)|lead[- ]routing|demo[- ]booking|booking[- ]to[- ]crm\s+form|crm\s+form|marketing\s+form|billing\s+portal|which\s+(?:handles|tracks|owns|routes|stores|captures|connects))\b|\([^)]{12,120}\)/i;
+
+export function hasOpaqueReferenceWithoutExplanation({ decision = "", blocked = "", goal = "", assignment = "", options = [] } = {}) {
+  const askText = [
+    String(decision ?? ""),
+    String(blocked ?? ""),
+    ...(Array.isArray(options) ? options.map((o) => `${o?.label ?? ""} ${o?.consequence ?? ""}`) : [])
+  ].join(" ");
+  if (!OPAQUE_RESOURCE_ASK_RE.test(askText)) return false;
+  const fullText = [askText, String(goal ?? ""), String(assignment ?? "")].join(" ");
+  return !EXPLAINED_RESOURCE_RE.test(fullText);
+}
+
 const PART_LABELS = {
   goal: "your original goal",
   assignment: "what you assigned the agent",
   progress: "what was verified or changed",
   blocked: "why the agent can't proceed alone",
-  decision: "the options for this decision"
+  decision: "the options for this decision",
+  plain_context: "plain-English explanation of any referenced tool, form, workspace, or ID (what it is, who/what needs access or action, why it serves the goal, and which agent is asking)"
 };
 
 // Plain-English rendering. `markdown` adds bold labels and links; the plain
@@ -871,24 +894,26 @@ export function decisionSummary(ctx, fallbackText, { maxChars = 1400 } = {}) {
 // The message sent to the owning agent when an ask is missing context. It asks
 // for facts the agent already has, in a block the Supervisor can parse, and
 // says plainly that nothing is approved by this message.
-export function buildContextRequestMessage(ctx) {
+export function buildContextRequestMessage(ctx, { ownerName = null } = {}) {
+  const owner = String(ownerName ?? "").trim() || "the owner";
+  const ownerPossessive = owner === "the owner" ? "the owner's" : `${owner}'s`;
   const needed = ctx.missing.map((part) => `- ${PART_LABELS[part]}`).join("\n");
   return [
-    "[OpenAGI Supervisor] Before your question goes to Spencer, it needs context he can decide from without opening this chat.",
+    `[OpenAGI Supervisor] Before your question goes to ${owner}, it needs context so ${owner} can decide without opening this chat.`,
     `Missing:\n${needed}`,
     "Reply with only facts from this chat and your own verification, in this exact block (no new work, no new question):",
     `${AGENT_CONTEXT_MARKER}`,
-    "Goal: <Spencer's original goal, and what this project/item is>",
-    "Assigned: <what Spencer asked you to do>",
+    `Goal: <${ownerPossessive} original goal, and what this project/item is>`,
+    `Assigned: <what ${owner} asked you to do>`,
     "Verified: <what you verified or tried>",
     "Changed: <what changed>",
-    "Blocked: <what is blocked and why you cannot proceed alone>",
-    "Decision: <the exact decision Spencer needs to make>",
+    "Blocked: <what is blocked and why you cannot proceed alone — explain any tool, form number, workspace, or account ID in plain English: '<X> is <what it is>; we need <access/action> for <who/what> because <goal> on <this agent/project>'>",
+    `Decision: <the exact decision ${owner} needs to make, self-contained in plain English with zero unexplained IDs or jargon>`,
     "Options:",
     "- <option> — <consequence>",
     "Recommendation: <your recommendation and why>",
-    "Then end your reply by restating your original question and its options unchanged, so it stays open for Spencer.",
-    "This is not an approval of anything pending. Keep waiting for Spencer's answer."
+    `Then end your reply by restating your original question and its options unchanged, so it stays open for ${owner}.`,
+    `This is not an approval of anything pending. Keep waiting for ${ownerPossessive} answer.`
   ].join("\n");
 }
 
@@ -898,6 +923,13 @@ export function buildContextRequestMessage(ctx) {
 export function shouldHoldForContext(question, ctx, nowMs = Date.now()) {
   if (!ctx || ctx.askType !== "decision" || ctx.complete) return false;
   if (question?.outreachId || question?.pushedAt) return false;
+  // Direct owner walls (access/blocker/deploy walls) may trigger non-blocking
+  // plain-English context enrichment, but must never be hidden from Needs You.
+  const isDirectWall = question?.meta?.wall === "true"
+    || question?.meta?.wall === true
+    || question?.meta?.ownerBlocker === true
+    || question?.meta?.ownerBlocker === "true";
+  if (isDirectWall && String(question?.body ?? "").trim()) return false;
   const req = question?.contextRequest;
   if (!req?.at || req.sent !== true) return false;
   const at = Date.parse(req.at);
@@ -939,7 +971,7 @@ export function decisionContextFromQuestion(question, { activeGoal = null, threa
     activeGoal,
     openChat,
     recommendation,
-    reviewBrief: question?.reviewedAt ? question.reviewBrief : null,
+    reviewBrief: (question?.reviewedAt || question?.reviewBrief?.deterministic === true) ? question.reviewBrief : null,
     permission: permCmd ? { command: String(permCmd) } : null,
     contextRequest: question?.contextRequest ?? null,
     now

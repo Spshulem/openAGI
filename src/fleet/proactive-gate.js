@@ -188,24 +188,24 @@ function isRealConfiguredProvider(provider) {
   return true;
 }
 
-function formatRecentConversationForReview(messages = [], maxMessages = 10, maxChars = 4800) {
+function formatRecentConversationForReview(messages = [], maxMessages = 10, maxChars = 4800, { ownerName = "Owner", assistantName = "Supervisor" } = {}) {
   const visible = (Array.isArray(messages) ? messages : [])
     .filter((m) => m && ["user", "assistant"].includes(m.role) && typeof (m.content ?? m.text) === "string")
     .slice(-maxMessages);
   if (!visible.length) return "(no prior messages in this chat)";
   const lines = visible.map((m) => {
     const tag = m.role === "user"
-      ? "Spencer"
-      : (isProactiveSupervisorMessage(m) ? "Peri (prior proactive update)" : "Peri");
+      ? ownerName
+      : (isProactiveSupervisorMessage(m) ? `${assistantName} (prior proactive update)` : assistantName);
     const stamp = typeof (m.createdAt ?? m.at) === "string" ? ` [${String(m.createdAt ?? m.at).slice(11, 16)}Z]` : "";
     return `${tag}${stamp}: ${clampText(redactSecrets(String(m.content ?? m.text)), 520)}`;
   });
   return lines.join("\n").slice(-maxChars);
 }
 
-// Runs a lightweight, zero-tool judgment pass through Peri so proactive
-// follow-ups are actually thought through against recent conversation context
-// instead of blindly blasting mechanical templates.
+// Runs a lightweight, zero-tool judgment pass through the Supervisor assistant
+// so proactive follow-ups are actually thought through against recent
+// conversation context instead of blindly blasting mechanical templates.
 export async function reviewProactiveUpdateWithAgent({
   candidateText,
   kind = "proactive_supervisor_delta",
@@ -214,7 +214,9 @@ export async function reviewProactiveUpdateWithAgent({
   preferences = {},
   modelProvider = null,
   judgeFn = null,
-  failClosed = false
+  failClosed = false,
+  ownerName = null,
+  assistantName = null
 } = {}) {
   const cleanCandidate = String(candidateText ?? "").trim();
   if (!cleanCandidate) return { send: false, reason: "empty", agentReviewed: false };
@@ -271,22 +273,28 @@ export async function reviewProactiveUpdateWithAgent({
   const formatPref = typeof preferences?.checkinFormat === "string" && preferences.checkinFormat.trim()
     ? preferences.checkinFormat.trim()
     : null;
-  const recentHistory = formatRecentConversationForReview(recentMessages);
+  const owner = String(ownerName ?? "").trim() || "the owner";
+  const ownerPossessive = owner === "the owner" ? "the owner's" : `${owner}'s`;
+  const assistant = String(assistantName ?? "").trim() || "OpenAGI Supervisor";
+  const recentHistory = formatRecentConversationForReview(recentMessages, 10, 4800, {
+    ownerName: owner === "the owner" ? "Owner" : owner,
+    assistantName: assistant
+  });
 
   const instructions = [
-    "You are Peri, Spencer's OpenAGI Supervisor agent, deciding whether to proactively interrupt Spencer in his Supervisor chat with a candidate update.",
+    `You are ${assistant}, ${ownerPossessive} OpenAGI Supervisor agent, deciding whether to proactively interrupt ${owner} in Supervisor chat with a candidate update.`,
     "You have ZERO tools on this turn. Think carefully about usefulness and context awareness before sending anything.",
     "Suppress the update (`\"send\": false`) if ANY of these are true:",
-    "1. You already sent Spencer essentially the same update, decision, or project/PR blocker recently in the conversation history.",
-    "2. Spencer recently told you to stop, mute, pause, or ignore updates on this project/topic or in general.",
+    `1. You already sent ${owner} essentially the same update, decision, or project/PR blocker recently in the conversation history.`,
+    `2. ${owner === "the owner" ? "The owner" : owner} recently told you to stop, mute, pause, or ignore updates on this project/topic or in general.`,
     "3. The candidate contradicts itself (e.g. says the goal is already closed/done/merged while asking for a decision, or reports a normal finished turn as an owner blocker).",
-    "4. It adds no actionable new information that warrants interrupting Spencer right now.",
-    "Approve (`\"send\": true`) ONLY if there is a genuinely new, concrete, actionable decision or real failure Spencer needs to know about right now.",
+    `4. It adds no actionable new information that warrants interrupting ${owner} right now.`,
+    `Approve (\`"send": true\`) ONLY if there is a genuinely new, concrete, actionable decision or real failure ${owner} needs to know about right now.`,
     cadence === "quiet_until_ready"
       ? "Cadence is quiet_until_ready: include ONLY merge-ready PRs, tool permission prompts, or hard infra/storage blockers — drop routine check-ins, and suppress if nothing critical remains."
       : null,
     formatPref
-      ? `When sending, strictly follow Spencer's saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
+      ? `When sending, strictly follow ${ownerPossessive} saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
       : "When sending, write a crisp, context-aware Markdown update using real line breaks and blank lines between headings, sections, and numbered items (remove any duplicate items, keep every real option and recommendation intact, include Goal, Where it stands, and exact Decision needed; never collapse multiple items onto one line or dump raw mechanical boilerplate).",
     "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message with real \\n newlines when send is true\"}."
   ].filter(Boolean).join("\n");
@@ -311,7 +319,7 @@ export async function reviewProactiveUpdateWithAgent({
       messages: [],
       tools: [],
       task: "plan",
-      agent: { id: "supervisor-proactive-gate", name: "Peri" }
+      agent: { id: "supervisor-proactive-gate", name: assistant }
     });
     const parsed = extractJsonObject(result?.text ?? "");
     if (!parsed || typeof parsed.send !== "boolean") {

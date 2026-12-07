@@ -46,7 +46,7 @@ enum SupervisorAnswerOutcome: Equatable {
 // whose tap opens Supervisor, like Android's.
 @MainActor
 enum SupervisorAnswerSender {
-    static let notSentBody = "Open Supervisor to answer it there."
+    nonisolated static let notSentBody = "Open Supervisor to answer it there."
 
     static func send(_ action: SupervisorAnswerAction, notificationID: String) async {
         let center = UNUserNotificationCenter.current()
@@ -111,9 +111,10 @@ enum SupervisorAnswerSender {
     }
 
     // Same identifier as the alert, so it replaces it (and its buttons)
-    // instead of stacking a second notification for one question.
-    private static func postNotSent(title: String, questionID: String, replacing notificationID: String,
-                                    body: String = notSentBody) async {
+    // instead of stacking a second notification for one question. Nonisolated
+    // because UserNotifications invokes completion handlers on a background XPC queue.
+    nonisolated private static func postNotSent(title: String, questionID: String, replacing notificationID: String,
+                                                body: String = notSentBody) async {
         let content = UNMutableNotificationContent()
         content.title = SupervisorPushContent.cap(title, 100)
         content.body = body
@@ -122,9 +123,7 @@ enum SupervisorAnswerSender {
         content.categoryIdentifier = SupervisorPushContent.baseCategory
         content.userInfo = [SupervisorPushContent.questionIdKey: questionID]
         let request = UNNotificationRequest(identifier: notificationID, content: content, trigger: nil)
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            UNUserNotificationCenter.current().add(request) { _ in continuation.resume() }
-        }
+        await ApprovalActionSender.addNotification(request)
     }
 
     // The daemon cannot take back an alert it already pushed when the
@@ -132,17 +131,25 @@ enum SupervisorAnswerSender {
     static func clearClosedAlerts(client: DaemonClient) async {
         guard let state = try? await client.fleetState() else { return }
         let center = UNUserNotificationCenter.current()
-        // Only Sendable strings leave the callback.
-        let delivered = await withCheckedContinuation { (continuation: CheckedContinuation<[(id: String, questionID: String?)], Never>) in
-            center.getDeliveredNotifications { notifications in
+        let delivered = await deliveredNotificationEntries()
+        let stale = staleNotificationIDs(delivered: delivered, open: Set(state.questions.map(\.id)))
+        if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
+    }
+
+    // Only Sendable strings leave the UserNotifications background XPC callback.
+    nonisolated static func deliveredNotificationEntries(
+        fetch: @Sendable (@escaping @Sendable ([UNNotification]) -> Void) -> Void = { completion in
+            UNUserNotificationCenter.current().getDeliveredNotifications(completionHandler: completion)
+        }
+    ) async -> [(id: String, questionID: String?)] {
+        await withCheckedContinuation { (continuation: CheckedContinuation<[(id: String, questionID: String?)], Never>) in
+            fetch { @Sendable notifications in
                 continuation.resume(returning: notifications.map { notification in
                     (id: notification.request.identifier,
                      questionID: notification.request.content.userInfo[SupervisorPushContent.questionIdKey] as? String)
                 })
             }
         }
-        let stale = staleNotificationIDs(delivered: delivered, open: Set(state.questions.map(\.id)))
-        if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
     }
 
     // Only notifications that carry a question id are ours to judge. An

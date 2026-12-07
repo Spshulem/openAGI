@@ -254,11 +254,41 @@ function extractPaseoPendingCard(agent) {
   };
 }
 
-function extractPaseoPendingPermission(agent) {
-  const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
-  const blocking = perms.find((p) => p && typeof p === "object" && p.kind !== "question");
-  if (!blocking) return null;
-  const command = blocking.detail?.command ?? blocking.input?.command ?? blocking.input?.cmd ?? null;
+function unwrapPaseoDoubleQuotedShellCommand(detailCmd, inputCmd) {
+  const detail = typeof detailCmd === "string" ? detailCmd : null;
+  if (!detail) return detailCmd ?? inputCmd ?? null;
+  if (typeof inputCmd !== "string" || !detail.includes("\\")) return detail;
+  // Paseo strips `/bin/bash -lc "..."` (or `bash -lc "..."` / `sh -lc "..."`)
+  // into `detail.command` without unescaping the outer double-quoted bash
+  // escapes (`\"`, `\\`). Recover the exact command bash executes ONLY when
+  // `detail` matches the literal inner substring verbatim AND stays strictly
+  // inside a single outer double-quoted bash string with zero unescaped quotes,
+  // zero expansion/history/newline characters (`$`, `` ` ``, `!`, `\n`, `\r`),
+  // and only `\"` / `\\` escapes.
+  const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[a-z]*c\s+"([\s\S]*)"$/i.exec(inputCmd.trim());
+  if (!m || m[1] !== detail) return detail;
+  let out = "";
+  for (let i = 0; i < detail.length; i += 1) {
+    const ch = detail[i];
+    if (ch === "\\") {
+      if (i + 1 >= detail.length) return detail;
+      const next = detail[i + 1];
+      if (next !== "\"" && next !== "\\") return detail;
+      out += next;
+      i += 1;
+      continue;
+    }
+    if (ch === "\"" || ch === "$" || ch === "`" || ch === "!" || ch === "\n" || ch === "\r") {
+      return detail;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function normalizePaseoPermission(blocking) {
+  const rawInputCmd = blocking.input?.command ?? blocking.input?.cmd ?? null;
+  const command = unwrapPaseoDoubleQuotedShellCommand(blocking.detail?.command ?? null, rawInputCmd);
   const filePath = blocking.detail?.filePath ?? blocking.input?.file_path ?? blocking.input?.path ?? null;
   return {
     id: blocking.id ? String(blocking.id) : null,
@@ -284,6 +314,173 @@ function extractPaseoPendingPermission(agent) {
   };
 }
 
+function extractPaseoPendingPermissions(agent) {
+  const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
+  return perms
+    .filter((p) => p && typeof p === "object" && p.kind !== "question")
+    .slice(0, 5)
+    .map(normalizePaseoPermission);
+}
+
+function extractPaseoPendingPermission(agent) {
+  return extractPaseoPendingPermissions(agent)[0] ?? null;
+}
+
+const TRANSIENT_PASEO_CONNECT_RE = /\b(?:connection timed out|connect_timeout|econnrefused|econnreset|etimedout|socket hang up|closed before connect)\b/i;
+
+function createGeneratedPaseoClientId() {
+  const randomId = typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : Math.random().toString(36).slice(2);
+  return `paseo-sdk-${randomId}`;
+}
+
+function hasOwnMethodOrGetter(obj, key) {
+  const desc = obj ? Object.getOwnPropertyDescriptor(obj, key) : null;
+  return Boolean(desc && (typeof desc.get === "function" || typeof desc.value === "function"));
+}
+
+// `@getpaseo/client`'s high-level `createPaseoApi()` exposes `ref.setOptions`
+// but omits `DaemonClient`'s per-session model/thinking/mode/feature/config
+// mutators. Attach those daemon RPCs on `api.agents` (both local and routed
+// remote hosts) so session settings updates work without bypassing the SDK.
+export function attachPaseoDaemonMutators(api, daemonClient) {
+  if (!api || typeof api !== "object" || !daemonClient) return api;
+  const baseAgents = api.agents ?? {};
+  const agents = Object.create(
+    Object.getPrototypeOf(baseAgents),
+    Object.getOwnPropertyDescriptors(baseAgents)
+  );
+  if (!hasOwnMethodOrGetter(agents, "applyConfig") && typeof daemonClient.applyAgentConfig === "function") {
+    const applyConfig = (agentId, config) => daemonClient.applyAgentConfig(agentId, config);
+    Object.defineProperty(agents, "applyConfig", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return daemonClient.getLastServerInfoMessage?.()?.features?.agentConfigApply === true
+          ? applyConfig
+          : undefined;
+      }
+    });
+  }
+  if (!hasOwnMethodOrGetter(agents, "setModel") && typeof daemonClient.setAgentModel === "function") {
+    agents.setModel = (agentId, modelId) => daemonClient.setAgentModel(agentId, modelId);
+  }
+  if (!hasOwnMethodOrGetter(agents, "setThinkingOption") && typeof daemonClient.setAgentThinkingOption === "function") {
+    agents.setThinkingOption = (agentId, thinkingOptionId) => daemonClient.setAgentThinkingOption(agentId, thinkingOptionId);
+  }
+  if (!hasOwnMethodOrGetter(agents, "setMode") && typeof daemonClient.setAgentMode === "function") {
+    agents.setMode = (agentId, modeId) => daemonClient.setAgentMode(agentId, modeId);
+  }
+  if (!hasOwnMethodOrGetter(agents, "setFeature") && typeof daemonClient.setAgentFeature === "function") {
+    agents.setFeature = (agentId, featureId, value) => daemonClient.setAgentFeature(agentId, featureId, value);
+  }
+  if (!hasOwnMethodOrGetter(agents, "setOptions") && typeof daemonClient.setAgentOptions === "function") {
+    agents.setOptions = (agentId, patch) => daemonClient.setAgentOptions(agentId, patch);
+  }
+  return { ...api, agents };
+}
+
+export function createRichPaseoClientFactory({ DaemonClient, createPaseoApi, createHostActions }) {
+  const createRichPaseoApi = (daemonClient, scopeOptions) => {
+    const base = createPaseoApi(daemonClient, scopeOptions);
+    const handles = new Set();
+    const lifetime = new AbortController();
+    const own = (create) => {
+      if (lifetime.signal.aborted) throw new Error("Paseo API is disposed");
+      const handle = create();
+      handles.add(handle);
+      const release = handle.release.bind(handle);
+      let releasing = null;
+      handle.release = () => (releasing ??= (async () => {
+        try {
+          await release();
+        } finally {
+          handles.delete(handle);
+        }
+      })());
+      return handle;
+    };
+    let disposal = null;
+    const dispose = () => {
+      if (disposal) return disposal;
+      lifetime.abort();
+      scopeOptions?.signal?.removeEventListener("abort", abort);
+      disposal = Promise.allSettled([
+        ...[...handles].map((handle) => handle.release()),
+        base.dispose()
+      ]).then((results) => {
+        handles.clear();
+        const baseResult = results.at(-1);
+        const failures = results.slice(0, -1).flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+        if (baseResult?.status === "rejected") {
+          if (baseResult.reason instanceof AggregateError) failures.push(...baseResult.reason.errors);
+          else failures.push(baseResult.reason);
+        }
+        if (failures.length) throw new AggregateError(failures, "Failed to release API subscriptions");
+        return undefined;
+      });
+      return disposal;
+    };
+    const abort = () => {
+      void dispose().catch(() => {});
+    };
+    if (scopeOptions?.signal?.aborted) abort();
+    else scopeOptions?.signal?.addEventListener("abort", abort, { once: true });
+
+    const hosts = createHostActions(daemonClient, {
+      own,
+      signal: lifetime.signal,
+      api: createRichPaseoApi
+    });
+    return attachPaseoDaemonMutators({ ...base, dispose, hosts }, daemonClient);
+  };
+
+  return (config) => {
+    const daemonClient = new DaemonClient({
+      ...config,
+      clientId: config.clientId ?? createGeneratedPaseoClientId(),
+      clientType: "cli"
+    });
+    const api = createRichPaseoApi(daemonClient);
+    return {
+      ...api,
+      connect: () => daemonClient.connect(),
+      close: async () => {
+        try {
+          await api.dispose();
+        } finally {
+          await daemonClient.close();
+        }
+      },
+      ensureConnected: () => daemonClient.ensureConnected(),
+      getConnectionState: () => daemonClient.getConnectionState()
+    };
+  };
+}
+
+export async function loadDefaultPaseoClientFactory() {
+  const sdk = await import("@getpaseo/client");
+  if (typeof sdk?.createPaseoApi === "function") {
+    try {
+      const [{ DaemonClient }, { createHostActions }] = await Promise.all([
+        import("@getpaseo/client/internal/daemon-client"),
+        import("@getpaseo/client/internal/hosts")
+      ]);
+      if (typeof DaemonClient === "function" && typeof createHostActions === "function") {
+        return createRichPaseoClientFactory({
+          DaemonClient,
+          createPaseoApi: sdk.createPaseoApi,
+          createHostActions
+        });
+      }
+    } catch {
+      // Fall back to the top-level SDK client if internal entrypoints change.
+    }
+  }
+  return sdk.createPaseoClient;
+}
+
 export async function withPaseo(config, operation, factory) {
   const settings = config.paseo ?? {};
   const url = new URL(settings.url ?? "ws://127.0.0.1:6767/ws");
@@ -291,18 +488,54 @@ export async function withPaseo(config, operation, factory) {
   if (url.protocol === "ws:" && !isLocalPaseoHost(url.hostname)) throw new Error("Remote Paseo endpoints require wss");
   // The embedded mobile daemon omits desktop integrations. Load the SDK only
   // when Paseo is actually used, so disabled integrations cannot break boot.
-  factory ??= (await import("@getpaseo/client")).createPaseoClient;
-  const client = factory({ url: url.href, password: settings.password, reconnect: { enabled: false }, connectTimeoutMs: 5000 });
+  factory ??= await loadDefaultPaseoClientFactory();
   const abort = new AbortController();
   const totalTimeoutMs = settings.timeoutMs ?? 60000;
+  const connectTimeoutMs = Math.max(1000, Math.min(Number(settings.connectTimeoutMs) || 12000, totalTimeoutMs));
   const scanStartedAt = Date.now();
+  let client = null;
   let timer;
+  const connectOnce = async () => {
+    const c = factory({ url: url.href, password: settings.password, reconnect: { enabled: false }, connectTimeoutMs });
+    client = c;
+    try {
+      await c.connect();
+      return c;
+    } catch (err) {
+      try { await c.close(); } catch { /* ignore */ }
+      if (client === c) client = null;
+      throw err;
+    }
+  };
   try {
     return await Promise.race([
-      (async () => { await client.connect(); abort.signal.throwIfAborted(); return operation(client, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs }); })(),
+      (async () => {
+        let connected;
+        try {
+          connected = await connectOnce();
+        } catch (err) {
+          // Pre-dispatch connect retry only: nothing has been sent to Paseo yet,
+          // so one retry on a transient handshake timeout is completely safe.
+          const elapsed = Date.now() - scanStartedAt;
+          if (abort.signal.aborted || elapsed + 1500 >= totalTimeoutMs || !TRANSIENT_PASEO_CONNECT_RE.test(String(err?.message ?? err))) {
+            throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          abort.signal.throwIfAborted();
+          connected = await connectOnce();
+        }
+        abort.signal.throwIfAborted();
+        return operation(connected, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs });
+      })(),
       new Promise((_, reject) => { timer = setTimeout(() => { abort.abort(); reject(new Error("Paseo request timed out")); }, totalTimeoutMs); })
     ]);
-  } finally { clearTimeout(timer); abort.abort(); await client.close(); }
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+    if (client) {
+      try { await client.close(); } catch { /* ignore */ }
+    }
+  }
 }
 
 export async function hostApi(client, serverId, directory = null) {
@@ -450,10 +683,17 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const text = stripAgentInternalMarkup(redactSecrets(assistant?.item.text ?? "")).slice(-8000);
   const prRefs = extractPaseoPrRefs(messages, agent.title ?? "");
   const pendingCard = extractPaseoPendingCard(agent);
-  const pendingPermission = extractPaseoPendingPermission(agent);
+  const pendingPermissions = extractPaseoPendingPermissions(agent);
+  const pendingPermission = pendingPermissions[0] ?? null;
   const hasBlockingPermission = Boolean(pendingPermission) || (Boolean(agent.pendingPermissions?.length) && !pendingCard);
   const permissionFeature = (Array.isArray(agent.features) ? agent.features : [])
     .find((feature) => feature?.type === "select" && /permission|approval|sandbox|tool.?policy/i.test(`${feature.id} ${feature.label}`));
+  const serviceTierFeature = (Array.isArray(agent.features) ? agent.features : [])
+    .find((feature) => feature?.type === "select" && feature?.id === "service_tier");
+  const rawServiceTier = (typeof agent.options?.service_tier === "string" && agent.options.service_tier.trim())
+    || (typeof serviceTierFeature?.value === "string" && serviceTierFeature.value.trim())
+    || (typeof agent.config?.providerOptions?.service_tier === "string" && agent.config.providerOptions.service_tier.trim())
+    || null;
   const rawWorkspace = String(agent.workspaceId ?? "").trim();
   const conductorWorkspace = String(agent.labels?.["migration.conductorWorkspaceName"] ?? "").trim()
     || (/\/\.conductor\/([^/]+)/.exec(String(agent.cwd ?? ""))?.[1] ?? "");
@@ -482,7 +722,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   // (currentError): that turn failed, whatever the kind, so a transient one
   // (capacity, network) reaches the backoff instead of reading as running.
   const hardTerminalError = Boolean(
-    detectedError && (["usage-limit", "session-limit", "model-limit", "logged-out", "disk-full"].includes(detectedError.kind)
+    detectedError && (["usage-limit", "session-limit", "model-limit", "logged-out", "provider-auth", "disk-full"].includes(detectedError.kind)
       || agent.status === "running")
   );
   return {
@@ -514,6 +754,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
         model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
         reasoningEffort: clampText(redactSecrets(agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? ""), 80) || null,
         permissions: permissionFeature?.value ? clampText(redactSecrets(permissionFeature.value), 80) : null,
+        ...(rawServiceTier ? { serviceTier: clampText(redactSecrets(rawServiceTier), 40) } : {}),
         pendingPermissionCount: Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0,
         busy: Boolean(agent.activeTurn) || ["running", "initializing"].includes(agent.status),
         authoritative: false
@@ -532,6 +773,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       ...(planArtifactPath ? { hasPlanArtifact: true, planArtifactPath } : {}),
       ...(pendingCard ? { pendingCard } : {}),
       ...(pendingPermission ? { pendingPermission } : {}),
+      ...(pendingPermissions.length > 1 ? { pendingPermissions } : {}),
       lastSupervisorAt: supervisor?.timestamp ?? null, historyKnown,
       conversation }
   };
