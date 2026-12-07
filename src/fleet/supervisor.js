@@ -12253,6 +12253,20 @@ export class FleetSupervisor {
         asked.add(fields.dedupeKey);
         continue;
       }
+      // Do not open or keep alive ancient (>7d) un-pinned agent-asks when the
+      // thread has had no new agent activity in >7 days; let any existing open
+      // copy fall through to the stale expiration pass instead of re-adding it.
+      if (fields.kind === "agent-ask" && fields.agentAskedAt) {
+        const existingOpen = store.openQuestions().find((q) => q.dedupeKey === fields.dedupeKey) ?? null;
+        if (existingOpen?.pinned !== true) {
+          const askedMs = Date.parse(String(fields.agentAskedAt));
+          const threadAgentMs = Date.parse(String(askThread?.lastAgentAt ?? ""));
+          const latestAgentAskMs = Number.isFinite(threadAgentMs) ? Math.max(askedMs, threadAgentMs) : askedMs;
+          if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > STALE_AGENT_ASK_MAX_AGE_MS) {
+            continue;
+          }
+        }
+      }
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
       const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null), contextSnapshot });
       asked.add(question.dedupeKey);
@@ -13063,16 +13077,6 @@ export class FleetSupervisor {
         if (reason) {
           store.resolveQuestion(question.id, reason);
           this.resolveOutreach(question, "resolved", "dismissed");
-        } else if (question.kind === "agent-ask" && question.pinned !== true && question.agentAskedAt && !isQuestionSnoozed(question, started)) {
-          // Age out truly ancient un-pinned agent-asks (>7 days since the agent asked
-          // with no agent activity in the last 7 days) so month-old ghosts don't linger.
-          const askedMs = Date.parse(String(question.agentAskedAt));
-          const threadAgentMs = Date.parse(String(known?.lastAgentAt ?? ""));
-          const latestAgentAskMs = Number.isFinite(threadAgentMs) ? Math.max(askedMs, threadAgentMs) : askedMs;
-          if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > STALE_AGENT_ASK_MAX_AGE_MS) {
-            store.resolveQuestion(question.id, "stale: agent asked >7d ago with no new activity");
-            this.resolveOutreach(question, "expired", "dismissed");
-          }
         }
         continue;
       }
@@ -13080,6 +13084,21 @@ export class FleetSupervisor {
         const reason = decided ? `${decided.state}: ${decided.reason}` : threadGone ? `thread ${known?.excluded ?? "left the scan"}` : "no longer asked";
         store.resolveQuestion(question.id, reason);
         this.resolveOutreach(question, "resolved", "dismissed");
+      }
+    }
+    // Age out truly ancient un-pinned agent-asks (>7 days since the agent asked
+    // with no agent activity in the last 7 days) even when the thread left a
+    // capped scan or had judgePending, so month-old ghosts cannot linger.
+    for (const question of store.openQuestions()) {
+      if (question.kind !== "agent-ask" || question.pinned === true || !question.agentAskedAt || isQuestionSnoozed(question, started)) continue;
+      if (fromFailedSource(question.threadKeys ?? [question.threadKey])) continue;
+      const known = question.threadKey ? (byKey.get(question.threadKey) ?? this.lastThreads?.get?.(question.threadKey) ?? null) : null;
+      const askedMs = Date.parse(String(question.agentAskedAt));
+      const threadAgentMs = Date.parse(String(known?.lastAgentAt ?? ""));
+      const latestAgentAskMs = Number.isFinite(threadAgentMs) ? Math.max(askedMs, threadAgentMs) : askedMs;
+      if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > STALE_AGENT_ASK_MAX_AGE_MS) {
+        store.resolveQuestion(question.id, "stale: agent asked >7d ago with no new activity");
+        this.resolveOutreach(question, "expired", "dismissed");
       }
     }
     this.closeExpired();
@@ -13139,8 +13158,11 @@ export class FleetSupervisor {
     // A verdict made without its PR evidence (GitHub paused at the time) is
     // reconsidered once that PR reads live again, though the fingerprint
     // (which holds the last good read) did not change.
-    // A close held back by the mass-close cap is still owed a review.
-    const changed = (question) => Boolean(question.reviewedAt) && (Boolean(question.reviewDeferredAt) || question.reviewFingerprint !== fingerprints.get(question.id)
+    // A close held back by the mass-close cap or previously guarded on a
+    // goal-gate card (before goal-gate exemption) is still owed a review.
+    const guardedGoalGate = (question) => (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+      && String(question.reviewReason ?? "").startsWith("guarded:");
+    const changed = (question) => Boolean(question.reviewedAt) && (Boolean(question.reviewDeferredAt) || guardedGoalGate(question) || question.reviewFingerprint !== fingerprints.get(question.id)
       || (question.reviewPrEvidenceMissing === true && !evidenceMissing(question)));
     const backoff = (question) => 2 ** Math.min(question.reviewStreak ?? 0, REVIEW_BACKOFF_MAX);
     // Timed rechecks of an unchanged question only when configured

@@ -334,6 +334,7 @@ function questionEntry(question, context) {
     askedAt: question.agentAskedAt ?? question.createdAt ?? null,
     askContext: question.askContext ? text(question.askContext, ASK_CONTEXT_CHARS) : null,
     paseoPermissionId: question.meta?.paseoPermissionId ?? null,
+    isGoalGate: Boolean(question.meta?.goalContractId || String(question.dedupeKey ?? "").startsWith("goal-gate:")),
     pinned: question.pinned === true,
     lastReview: question.reviewedAt ? { at: question.reviewedAt, category: question.reviewCategory ?? null, reason: question.reviewReason ?? null } : null,
     ...(isObject(context) ? context : {})
@@ -450,6 +451,10 @@ function hasLiveMatchingPermission(entry) {
 function askedAfterAttachedPrClosed(entry, reason) {
   if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
   if (entry?.playbook === "idle-report") return false;
+  // Supervisor-synthesized goal-gate cards carry `agentAskedAt = thread.lastAgentAt`
+  // rather than a fresh post-merge free-text question; let the reviewer close
+  // stale gates on already-merged PRs when QA/verification is already complete.
+  if (entry?.isGoalGate === true) return false;
   // A portfolio-reconcile fallback with no real decision choices whose body
   // reports the attached PR is already merged and live should not block a stale close.
   if (entry?.playbook === "portfolio-reconcile") {
