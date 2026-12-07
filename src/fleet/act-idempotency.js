@@ -38,6 +38,27 @@ export function actFingerprint(cardId, body = {}) {
     body.confirmed === true, body.clarification ?? null, body.instructions ?? null]);
 }
 
+function legacyCardRevision(card, question = null, { headSha = card?.headSha ?? null } = {}) {
+  if (!card || typeof card !== "object") return null;
+  const action = (a) => (a && typeof a === "object" ? [String(a.op ?? ""), a.value ?? null] : null);
+  return digest([
+    String(card.id ?? ""),
+    card.questionId ?? null,
+    question?.createdAt ?? null,
+    question?.liveSince ?? null,
+    question?.askedHead ?? null,
+    card.prRef ?? null,
+    headSha ?? null,
+    Array.isArray(card.options) ? card.options.map(String) : [],
+    action(card.primaryAction),
+    action(card.secondaryAction),
+    Array.isArray(card.questionItems)
+      ? card.questionItems.map((it) => [String(it?.itemId ?? it?.id ?? ""), String(it?.question ?? ""),
+        Array.isArray(it?.choices) ? it.choices.map(String) : []])
+      : []
+  ]).slice(0, 16);
+}
+
 /// A stable name for the decision a card asks for. It changes when the
 /// decision does (a new ask, other options, another PR head), not when the
 /// card's wording is refreshed or its delivery state moves.
@@ -125,8 +146,21 @@ export function staleReason(state, cardId, expected = null, { op = null, value =
     if (typeof expected.paseoPermissionId === "string" && expected.paseoPermissionId && expected.paseoPermissionId !== String(permId)) {
       return { reason: "superseded", detail: "This permission prompt was replaced by a newer request. Nothing was sent; review the current one." };
     }
-    if (typeof expected.revision === "string" && expected.revision && expected.revision !== cardRevision(card, question)) {
-      return { reason: "superseded", detail: "This decision changed since it was shown. Nothing was sent; review the current one." };
+    if (typeof expected.revision === "string" && expected.revision) {
+      // Accept both the v0.0.108+ permission-bound revision AND the pre-v0.0.108
+      // legacy revision (when an older paired hub recomputes withCardRevisions
+      // over a newer worker's state). Any genuine change to id/createdAt/liveSince/
+      // options/actions still fails both hashes and returns superseded.
+      const validRevisions = new Set([
+        cardRevision(card, question),
+        legacyCardRevision(card, question),
+        ...(typeof expected.headSha === "string" && expected.headSha
+          ? [legacyCardRevision(card, question, { headSha: expected.headSha })]
+          : [])
+      ]);
+      if (!validRevisions.has(expected.revision)) {
+        return { reason: "superseded", detail: "This decision changed since it was shown. Nothing was sent; review the current one." };
+      }
     }
     // Live tool permission prompts are bound to their Paseo permission id
     // (hashed into cardRevision), never peripheral PR head changes on the same workspace.
