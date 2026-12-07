@@ -260,4 +260,76 @@ test("goal-gate:* questions are reviewed by reviewOpenQuestions and completed po
     })
   });
   assert.equal(verdicts[0].decision, "close");
+
+  // Supervisor-synthesized goal-gate:* cards on already-merged PRs must NOT be
+  // vetoed by askedAfterAttachedPrClosed even when agentAskedAt > mergedAt.
+  const qGoalMerged = {
+    id: "fq_goal_merged",
+    kind: "agent-ask",
+    dedupeKey: "goal-gate:paseo:srv.vid1:deploy_approval:abc",
+    status: "open",
+    threadKey: "paseo:srv.vid1",
+    prRef: "buildbetter-app/buildbetter#377",
+    title: "Ready to deploy & QA? AI QA Video Benchmarks",
+    body: "Blocked on: PR merged for AI QA Video Benchmarks. Ready to deploy and run QA?",
+    options: ["Deploy & QA", "Hold deploy", "open thread"],
+    agentAskedAt: "2026-12-06T23:38:07.852Z",
+    meta: { wall: "true", ownerBlocker: "true", goalContractId: "paseo:srv.vid1" }
+  };
+  const goalThreads = new Map([["paseo:srv.vid1", { key: "paseo:srv.vid1", title: "AI QA Video Benchmarks", prRefs: ["buildbetter-app/buildbetter#377"], lastAgentAt: "2026-12-06T23:38:07.852Z" }]]);
+  const goalPrs = new Map([["buildbetter-app/buildbetter#377", { ref: "buildbetter-app/buildbetter#377", state: "MERGED", mergedAt: "2024-06-01T00:00:00.000Z" }]]);
+  const goalVerdicts = await reviewQuestions({
+    questions: [qGoalMerged],
+    contextFor: (q) => reviewContext(q, { threads: goalThreads, prs: goalPrs, states: new Map() }),
+    runModel: async () => ({
+      reviews: [{ id: "fq_goal_merged", decision: "close", category: "stale", reason: "PR #377 merged in 2024 and private QA of all five films already completed" }]
+    })
+  });
+  assert.equal(goalVerdicts[0].decision, "close", "goal-gate close must not be vetoed by askedAfterAttachedPrClosed");
+});
+
+// ─── 6. Previously guarded goal-gate cards are re-reviewed and >7d asks are not re-emitted ─
+
+test("previously guarded goal-gate cards trigger re-review cleanly", async (t) => {
+  const dir = tmpDir(t);
+  const now = Date.parse("2026-12-06T23:55:00.000Z");
+  let calls = 0;
+  const supervisor = new FleetSupervisor({
+    dataDir: dir,
+    config: { enabled: true, review: { enabled: true } },
+    deps: {
+      runModel: async () => {
+        calls += 1;
+        return { reviews: [{ id: q.id, decision: "close", category: "stale", reason: "PR #367 already merged and thread is idle" }] };
+      }
+    },
+    now: () => now
+  });
+  const q = supervisor.store.upsertQuestion({
+    kind: "agent-ask",
+    dedupeKey: "goal-gate:paseo:srv.bbweb:implement_and_verify:xyz",
+    threadKey: "paseo:srv.bbweb",
+    prRef: "buildbetter-app/bb-website#367",
+    title: "Owner unblock needed: BuildBetter website switching motion",
+    body: "Blocked on: PR merge requires explicit owner review.",
+    options: ["Unblocked — resume", "open thread"],
+    agentAskedAt: "2026-12-06T17:52:53.700Z",
+    meta: { wall: "true", ownerBlocker: "true", goalContractId: "paseo:srv.bbweb" }
+  });
+  // Simulate pre-fix guarded review verdict with matching fingerprint
+  const threads = new Map([["paseo:srv.bbweb", { key: "paseo:srv.bbweb", title: "switching motion", prRefs: ["buildbetter-app/bb-website#367"], lastAgentAt: "2026-12-06T17:52:53.700Z" }]]);
+  const prs = new Map([["buildbetter-app/bb-website#367", { ref: "buildbetter-app/bb-website#367", state: "MERGED", mergedAt: "2026-12-06T17:38:00.000Z" }]]);
+  supervisor.store.recordReview(q.id, {
+    reviewedAt: new Date(now - 60_000).toISOString(),
+    reviewCategory: "live",
+    reviewReason: "guarded: agent asked after attached PR merged/closed; review said: PR #367 merged at 17:38Z"
+  });
+  await supervisor.reviewOpenQuestions({
+    asked: new Set([q.dedupeKey]),
+    byKey: threads,
+    items: [],
+    fetchedPrs: prs
+  });
+  assert.equal(calls, 1, "previously guarded goal-gate should be re-reviewed immediately");
+  assert.equal(supervisor.store.question(q.id)?.status, "resolved");
 });
