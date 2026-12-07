@@ -90,7 +90,19 @@ function ownerActionHeadline(question, { kind = null } = {}) {
     ? "Sign in to the publisher portals"
     : "Sign in to the requested portals";
   const release = /\b(?:release|deploy|cut)\b/i.test(source) && /\b(?:authori[sz]\w*|approv\w*|sign[ -]?off|owner)\b/i.test(source);
-  if (release) return "Authorize the production release";
+  if (release) {
+    const explicitNonProd = question?.meta?.requiresProdDeploy === "false" || question?.meta?.requiresProdDeploy === false;
+    const targetsProd = !explicitNonProd && (
+      question?.meta?.requiresProdDeploy === "true"
+      || question?.meta?.requiresProdDeploy === true
+      || /\bprod(?:uction)?\b/i.test(source)
+      || (/\brelease\b/i.test(source) && !/\b(?:staging|preview|qa|deploy\w*)\b/i.test(source))
+    );
+    const targetsStaging = !targetsProd && /\bstaging\b/i.test(source);
+    if (targetsProd) return "Authorize the production release";
+    if (targetsStaging) return "Approve staging deployment";
+    return "Approve deployment & QA";
+  }
   const stripped = (title || firstUsefulSentence(body) || "Review this decision")
     .replace(/^(?:please|can you|could you|would you)\s+/i, "")
     .replace(/\s*\(\d+\s+open\)\s*$/i, "")

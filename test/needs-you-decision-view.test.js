@@ -313,3 +313,72 @@ test("decision view extracts paired before/after screenshots into media without 
   }, { now: NOW });
   assert.equal(plainCard.decisionView.media, undefined);
 });
+
+
+test("deploy clarity: strips raw markdown links, moves unavailable QA out of green Done, surfaces PR changes & Vercel links, and blocks bogus deploy_approval when goal says no separate deployment", async () => {
+  const { goalExcludesSeparateDeploy, evaluateGoalCompletion } = await import("../src/fleet/goal-contract.js");
+
+  // 1. Raw markdown links stripped from Status, unavailable/not-done statements go to Unverified (never green Done),
+  //    PR title + summary surfaced as Changes, and Vercel preview URLs extracted into Evidence.
+  const view = buildDecisionView({
+    ctx: {
+      itemName: "bb-website · ChatGPT Ads",
+      goal: "Complete self-QA and conditionally merge buildbetter-app/bb-website#349 only; no separate deployment.",
+      status: "PR #349 merged with Vercel checks passing. No production deployment or ad configuration was done; protected preview callback QA remains unavailable because Vercel CLI/SSO access is missing. Last known (Dec 4): PR #349 is merged: [buildbetter-app/bb-website#349](https://github.com/buildbetter-app/bb-website/pull/349) Live at https://bb-website-5ya98jcno-buildbetter.vercel.app.",
+      decision: "Choose whether to deploy PR #349 now or hold.",
+      options: [{ label: "Deploy & QA", consequence: "Deploys PR #349." }, { label: "Hold deploy", consequence: "Holds deploy." }]
+    },
+    options: ["Deploy & QA", "Hold deploy"],
+    recommendation: "Deploy & QA",
+    prContext: {
+      ref: "buildbetter-app/bb-website#349",
+      title: "feat: forward signup attribution through auth",
+      bodySummary: "Keep the existing consent gate and forward utm_*, gclid, and use_case as bb_* through Keycloak redirect_uri."
+    },
+    prRef: "buildbetter-app/bb-website#349"
+  });
+
+  // Never render literal markdown links `[label](https://...)` in Status bullets
+  for (const s of [...view.status.done, ...view.status.blocked, ...view.status.unverified]) {
+    assert.equal(/\]\(https?:\/\//.test(s), false, `raw markdown link leaked into Status: ${s}`);
+  }
+  // Never put "No production deployment ... remains unavailable" in green Done
+  assert.equal(view.status.done.some((s) => /no production deployment|remains unavailable/i.test(s)), false);
+  assert.ok(view.status.unverified.some((s) => /remains unavailable|no production deployment/i.test(s)), "unavailable QA/deploy must land in unverified");
+  assert.equal(view.unknowns.some((u) => /Unverified:/i.test(u)), false, "must not contradict itself with 'Unverified: not stated'");
+  // Must clearly tell the owner WHAT PR #349 actually changes
+  assert.ok(view.status.done.some((s) => /Changes \(PR #349\): feat: forward signup attribution through auth/i.test(s)));
+  // Must surface clickable links in Evidence (including Vercel preview)
+  assert.ok(view.evidence.some((e) => e.url.includes("github.com/buildbetter-app/bb-website/pull/349")));
+  assert.ok(view.evidence.some((e) => e.url.includes("bb-website-5ya98jcno-buildbetter.vercel.app")));
+
+  // 2. Goal saying "no separate deployment" or "merge #349 only" must NOT emit a deploy_approval gate.
+  assert.equal(goalExcludesSeparateDeploy("Complete self-QA and conditionally merge buildbetter-app/bb-website#349 only; no separate deployment."), true);
+  assert.equal(goalExcludesSeparateDeploy("Merge PR #100 and deploy to production with full QA."), false);
+
+  const verdict = evaluateGoalCompletion(
+    {
+      threadKey: "paseo:srv_1.bb349",
+      title: "ChatGPT Ads",
+      repo: "buildbetter-app/bb-website",
+      prRef: "buildbetter-app/bb-website#349",
+      goal: "Complete self-QA and conditionally merge buildbetter-app/bb-website#349 only, as explicitly approved by Spencer when ready; no separate deployment.",
+      workflowKind: "ship_and_qa",
+      requiresShipping: true,
+      requiresDeploy: true,
+      requiresProdDeploy: false,
+      deployAuthorized: false,
+      milestones: []
+    },
+    {
+      thread: {
+        key: "paseo:srv_1.bb349",
+        kind: "paseo",
+        agentStatus: "idle",
+        lastAgentFull: "PR #349 merged with merge commit e56d9662 and 13/13 attribution tests passing."
+      },
+      pr: { ref: "buildbetter-app/bb-website#349", state: "MERGED", mergedAt: "2026-12-04T00:21:02Z" }
+    }
+  );
+  assert.notEqual(verdict.ownerGate, "deploy_approval", "goal with 'no separate deployment' must never trigger deploy_approval");
+});
