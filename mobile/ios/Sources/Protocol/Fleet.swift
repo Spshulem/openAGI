@@ -1105,6 +1105,34 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
+    public struct Media: Decodable, Sendable, Equatable, Identifiable {
+        public var id: String
+        public var kind: String
+        public var label: String?
+        public var url: String
+        public var pairGroupId: String?
+
+        public init(id: String = "", kind: String = "screenshot", label: String? = nil, url: String, pairGroupId: String? = nil) {
+            self.id = id.isEmpty ? url : id
+            self.kind = kind
+            self.label = label
+            self.url = url
+            self.pairGroupId = pairGroupId
+        }
+
+        private enum CodingKeys: String, CodingKey { case id, kind, label, url, pairGroupId }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let decodedUrl = c.lenient(String.self, .url) ?? ""
+            url = decodedUrl
+            id = c.lenient(String.self, .id) ?? decodedUrl
+            kind = c.lenient(String.self, .kind) ?? "screenshot"
+            label = c.lenient(String.self, .label)
+            pairGroupId = c.lenient(String.self, .pairGroupId)
+        }
+    }
+
     public var version: Int
     public var goal: Goal
     public var status: Status
@@ -1112,10 +1140,11 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
     public var recommendation: Recommendation
     public var unknowns: [String]
     public var evidence: [Evidence]
+    public var media: [Media]
 
     public init(version: Int = 1, goal: Goal = Goal(unknown: true), status: Status = Status(unknown: true),
                 decision: Decision = Decision(unknown: true), recommendation: Recommendation = Recommendation(unknown: true),
-                unknowns: [String] = [], evidence: [Evidence] = []) {
+                unknowns: [String] = [], evidence: [Evidence] = [], media: [Media] = []) {
         self.version = version
         self.goal = goal
         self.status = status
@@ -1123,9 +1152,10 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         self.recommendation = recommendation
         self.unknowns = unknowns
         self.evidence = evidence
+        self.media = media
     }
 
-    private enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence }
+    private enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence, media }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1137,6 +1167,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         recommendation = c.lenient(Recommendation.self, .recommendation) ?? Recommendation(unknown: true)
         unknowns = c.lenientList(String.self, .unknowns)
         evidence = c.lenientList(Evidence.self, .evidence).filter { !$0.url.isEmpty }
+        media = c.lenientList(Media.self, .media).filter { !$0.url.isEmpty }
     }
 }
 

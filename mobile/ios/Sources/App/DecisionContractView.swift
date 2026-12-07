@@ -439,6 +439,9 @@ struct DecisionContractView: View {
         VStack(alignment: .leading, spacing: isCompact ? 8 : 14) {
             section(.goal) { DecisionGoalBody(view: view, compact: isCompact) }
             section(.status) { DecisionStatusBody(view: view, compact: isCompact) }
+            if !view.media.isEmpty {
+                DecisionMediaGallery(media: view.media, compact: isCompact)
+            }
             section(.decision) { DecisionOptionsBody(view: view, choices: choices, compact: isCompact, suppressNoOptionsHint: suppressNoOptionsHint) }
             section(.recommendation) { DecisionRecommendationBody(view: view, choices: choices, compact: isCompact) }
         }
@@ -474,6 +477,15 @@ struct DecisionContractSections: View {
             DecisionStatusBody(view: view, compact: false)
         } header: {
             header(.status)
+        }
+        if !view.media.isEmpty {
+            Section {
+                DecisionMediaGallery(media: view.media, compact: false)
+            } header: {
+                Text("Screenshots")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-screenshots")
+            }
         }
         Section {
             DecisionOptionsBody(view: view, choices: choices, compact: false)
@@ -716,6 +728,152 @@ struct DecisionEvidenceLinks: View {
                 Label(DecisionContract.clean(item.label) ?? "Evidence", systemImage: "doc.text")
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
+            }
+        }
+    }
+}
+
+/// Inline Before/After screenshot gallery for Needs You cards.
+struct DecisionMediaGallery: View {
+    let media: [SupervisorDecisionView.Media]
+    var compact: Bool = false
+
+    @State private var selectedItem: SupervisorDecisionView.Media? = nil
+
+    private var pairedGroups: [(before: SupervisorDecisionView.Media, after: SupervisorDecisionView.Media)] {
+        let grouped = Dictionary(grouping: media.filter { $0.pairGroupId != nil }, by: { $0.pairGroupId! })
+        return grouped.keys.sorted().compactMap { key in
+            guard let items = grouped[key],
+                  let before = items.first(where: { $0.kind == "before" }),
+                  let after = items.first(where: { $0.kind == "after" }) else { return nil }
+            return (before: before, after: after)
+        }
+    }
+
+    private var unpairedItems: [SupervisorDecisionView.Media] {
+        let pairedIDs = Set(pairedGroups.flatMap { [$0.before.id, $0.after.id] })
+        return media.filter { !pairedIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            if compact {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(media) { item in
+                            mediaTile(item, height: 74, width: 112)
+                        }
+                    }
+                }
+            } else {
+                ForEach(Array(pairedGroups.enumerated()), id: \.offset) { _, pair in
+                    HStack(spacing: 8) {
+                        mediaTile(pair.before, height: 140, width: nil)
+                        mediaTile(pair.after, height: 140, width: nil)
+                    }
+                }
+                if !unpairedItems.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(unpairedItems) { item in
+                                mediaTile(item, height: 132, width: 180)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("decision-media-gallery")
+        .sheet(item: $selectedItem) { item in
+            DecisionMediaLightbox(item: item)
+        }
+    }
+
+    private func badgeTitle(for item: SupervisorDecisionView.Media) -> String {
+        switch item.kind.lowercased() {
+        case "before": return "Before"
+        case "after": return "After"
+        case "diff": return "Diff"
+        default: return DecisionContract.clean(item.label) ?? "Screenshot"
+        }
+    }
+
+    private func mediaTile(_ item: SupervisorDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+        Button {
+            selectedItem = item
+        } label: {
+            ZStack(alignment: .topLeading) {
+                if let url = URL(string: item.url), url.scheme == "https" || url.scheme == "http" {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().scaledToFill()
+                        case .failure:
+                            Color.secondary.opacity(0.15)
+                                .overlay(Image(systemName: "photo").foregroundStyle(Theme.muted))
+                        default:
+                            Color.secondary.opacity(0.12)
+                                .overlay(ProgressView().controlSize(.small))
+                        }
+                    }
+                } else {
+                    Color.secondary.opacity(0.15)
+                        .overlay(Image(systemName: "photo").foregroundStyle(Theme.muted))
+                }
+                Text(badgeTitle(for: item))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(item.kind.lowercased() == "after" ? Theme.live : Color.black.opacity(0.7), in: Capsule())
+                    .padding(6)
+            }
+            .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(badgeTitle(for: item))
+    }
+}
+
+private struct DecisionMediaLightbox: View {
+    let item: SupervisorDecisionView.Media
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    if let url = URL(string: item.url), url.scheme == "https" || url.scheme == "http" {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image.resizable().scaledToFit()
+                            case .failure:
+                                ContentUnavailableView("Could not load image", systemImage: "photo")
+                            default:
+                                ProgressView().padding(40)
+                            }
+                        }
+                    }
+                    if let label = DecisionContract.clean(item.label), !label.isEmpty {
+                        Text(label).font(.footnote).foregroundStyle(Theme.muted)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(item.kind.capitalized)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let url = URL(string: item.url), url.scheme == "https" || url.scheme == "http" {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Link("Open", destination: url)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
     }

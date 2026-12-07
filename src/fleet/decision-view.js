@@ -418,7 +418,70 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     .map((s) => ({ label: cleanDecisionProse(s.label, { max: 80, dropRouting: false }) || "Source", url: s.url }))
     .slice(0, 6);
 
-  return { version: 1, goal, status, decision, recommendation: rec, unknowns, evidence };
+  const media = extractDecisionMedia({ texts: [...agentTexts, ctx?.verified, ctx?.changed, ctx?.status], sources: evidence });
+
+  return { version: 1, goal, status, decision, recommendation: rec, unknowns, evidence, ...(media.length ? { media } : {}) };
+}
+
+const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i;
+
+function classifyMediaKind(label, url) {
+  const hay = `${label ?? ""} ${url ?? ""}`;
+  if (/\bbefore\b|before[-_]|[-_]before\./i.test(hay)) return "before";
+  if (/\bafter\b|after[-_]|[-_]after\./i.test(hay)) return "after";
+  if (/\bdiff\b/i.test(hay)) return "diff";
+  return "screenshot";
+}
+
+function extractDecisionMedia({ texts = [], sources = [] } = {}) {
+  const found = [];
+  const seen = new Set();
+  const push = (rawUrl, rawLabel = null) => {
+    if (found.length >= 6) return;
+    const url = String(rawUrl ?? "").trim().replace(/[.,;:!?]+$/, "");
+    if (!/^https?:\/\//i.test(url) || !IMAGE_URL_EXT_RE.test(url) || seen.has(url)) return;
+    seen.add(url);
+    const cleanedLabel = cleanDecisionProse(rawLabel, { max: 60, dropRouting: false });
+    const kind = classifyMediaKind(cleanedLabel, url);
+    const defaultLabel = kind === "before" ? "Before" : kind === "after" ? "After" : kind === "diff" ? "Diff" : "Screenshot";
+    found.push({
+      id: `media_${found.length + 1}`,
+      kind,
+      label: cleanedLabel || defaultLabel,
+      url,
+      pairGroupId: null
+    });
+  };
+
+  for (const raw of texts) {
+    const str = asText(raw);
+    if (!str) continue;
+    for (const m of str.matchAll(/!?\[([^\]]{1,80})\]\((https?:\/\/[^\s)>"']+)\)/g)) {
+      push(m[2], m[1]);
+    }
+    for (const m of str.matchAll(/https?:\/\/[^\s)>"'`]+/g)) {
+      push(m[0], null);
+    }
+  }
+  for (const src of sources) {
+    push(src?.url, src?.label);
+  }
+
+  // Pair Before + After items in order and surface paired items first so UI renders them side-by-side.
+  const befores = found.filter((item) => item.kind === "before");
+  const afters = found.filter((item) => item.kind === "after");
+  const pairCount = Math.min(befores.length, afters.length);
+  const paired = [];
+  const pairedSet = new Set();
+  for (let i = 0; i < pairCount; i += 1) {
+    const groupId = `before-after-${i + 1}`;
+    befores[i].pairGroupId = groupId;
+    afters[i].pairGroupId = groupId;
+    paired.push(befores[i], afters[i]);
+    pairedSet.add(befores[i]);
+    pairedSet.add(afters[i]);
+  }
+  return [...paired, ...found.filter((item) => !pairedSet.has(item))];
 }
 
 // The card's action buttons follow the decision view: the recommended option

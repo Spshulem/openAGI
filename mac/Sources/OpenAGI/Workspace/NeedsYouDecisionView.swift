@@ -255,6 +255,11 @@ struct NeedsYouDecisionSections: View {
     VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
       section("Goal") { goal }
       section("Status") { status }
+      if !view.media.isEmpty {
+        section("Screenshots") {
+          NeedsYouMediaGallery(media: view.media, compact: isCompact)
+        }
+      }
       section("Decision") { decision }
       section("Recommendation") { recommendation }
       if !isCompact && !view.unknowns.isEmpty {
@@ -533,5 +538,132 @@ struct NeedsYouQuickReplies: View {
         .foregroundStyle(WorkspaceTheme.live)
         .help("Send this reply to the agent")
     }
+  }
+}
+
+/// Inline Before/After screenshot gallery for macOS Needs You inspector & cards.
+struct NeedsYouMediaGallery: View {
+  let media: [FleetDecisionView.Media]
+  var compact = false
+
+  @State private var selectedItem: FleetDecisionView.Media? = nil
+
+  private var pairedGroups: [(before: FleetDecisionView.Media, after: FleetDecisionView.Media)] {
+    let grouped = Dictionary(grouping: media.filter { $0.pairGroupId != nil }, by: { $0.pairGroupId! })
+    return grouped.keys.sorted().compactMap { key in
+      guard let items = grouped[key],
+            let before = items.first(where: { $0.kind == "before" }),
+            let after = items.first(where: { $0.kind == "after" }) else { return nil }
+      return (before: before, after: after)
+    }
+  }
+
+  private var unpairedItems: [FleetDecisionView.Media] {
+    let pairedIDs = Set(pairedGroups.flatMap { [$0.before.id, $0.after.id] })
+    return media.filter { !pairedIDs.contains($0.id) }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+      if compact {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            ForEach(media) { item in
+              tile(item, height: 56, width: 92)
+            }
+          }
+        }
+      } else {
+        ForEach(Array(pairedGroups.enumerated()), id: \.offset) { _, pair in
+          HStack(spacing: 8) {
+            tile(pair.before, height: 112, width: nil)
+            tile(pair.after, height: 112, width: nil)
+          }
+        }
+        if !unpairedItems.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+              ForEach(unpairedItems) { item in
+                tile(item, height: 108, width: 150)
+              }
+            }
+          }
+        }
+      }
+    }
+    .sheet(item: $selectedItem) { item in
+      VStack(spacing: 12) {
+        HStack {
+          Text(item.label ?? item.kind.capitalized)
+            .font(.headline)
+          Spacer()
+          if let link = item.link {
+            Link("Open in Browser", destination: link)
+              .font(.caption)
+          }
+          Button("Close") { selectedItem = nil }
+        }
+        if let link = item.link {
+          AsyncImage(url: link) { phase in
+            switch phase {
+            case .success(let img):
+              img.resizable().scaledToFit()
+            case .failure:
+              Text("Unable to load screenshot").foregroundStyle(WorkspaceTheme.muted)
+            default:
+              ProgressView().padding(32)
+            }
+          }
+          .frame(maxWidth: 760, maxHeight: 540)
+        }
+      }
+      .padding(16)
+      .frame(minWidth: 420, minHeight: 300)
+    }
+  }
+
+  private func badge(_ item: FleetDecisionView.Media) -> String {
+    switch item.kind.lowercased() {
+    case "before": return "Before"
+    case "after": return "After"
+    case "diff": return "Diff"
+    default: return item.label ?? "Screenshot"
+    }
+  }
+
+  private func tile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+    Button { selectedItem = item } label: {
+      ZStack(alignment: .topLeading) {
+        if let link = item.link {
+          AsyncImage(url: link) { phase in
+            switch phase {
+            case .success(let img):
+              img.resizable().scaledToFill()
+            case .failure:
+              Color.secondary.opacity(0.15)
+                .overlay(Image(systemName: "photo").foregroundStyle(WorkspaceTheme.muted))
+            default:
+              Color.secondary.opacity(0.12)
+                .overlay(ProgressView().controlSize(.small))
+            }
+          }
+        } else {
+          Color.secondary.opacity(0.15)
+            .overlay(Image(systemName: "photo").foregroundStyle(WorkspaceTheme.muted))
+        }
+        Text(badge(item))
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(item.kind.lowercased() == "after" ? WorkspaceTheme.live : Color.black.opacity(0.7), in: Capsule())
+          .padding(5)
+      }
+      .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+      .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+    }
+    .buttonStyle(.plain)
+    .help(item.label ?? badge(item))
   }
 }
