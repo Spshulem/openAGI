@@ -670,3 +670,35 @@ test("context requests: at most one per session per cooldown, whatever new quest
   await sup.gateDecisionContext(sup.store.question(later.id), { byKey, budgetLeft: 5, started: nowMs });
   assert.equal(sent.filter((p) => p === "context-request").length, 2, "allowed again after the cooldown");
 });
+
+test("plain-English command, deploy/hold, bundled options, and visual-proof links surface clearly in decision context", async () => {
+  const { describeCommandPlainEnglish } = await import("../src/fleet/decision-context.js");
+  assert.match(
+    describeCommandPlainEnglish("sed -n '1,120p' /home/dev/.openagi/.env | sed -E 's/(.*)=.*/\\1=<redacted>/' ; tr '\\0' '\\n' </proc/27862/cmdline"),
+    /Reads variable names from \.env.*redacted/i
+  );
+  assert.match(
+    describeCommandPlainEnglish("kubectl --context arn:aws:eks:us-east-1:123:cluster/production -n buildbetter exec hasura-123 -- echo hi"),
+    /production Kubernetes pod/i
+  );
+  assert.match(
+    describeCommandPlainEnglish("gh workflow run testing.yml --ref main -f force_full_build=true"),
+    /GitHub Actions workflow "testing\.yml" on main/i
+  );
+  const ctx = buildDecisionContext({
+    question: {
+      id: "fq_bundle",
+      kind: "agent-ask",
+      title: "bilbao workspace: approve host remediation?",
+      body: "Recommendation: Approve all three with 0a828c59 (stop bb-pr11087 to free a preview slot, run safe verification-cache cleanup on BuildBot2, and recover missing git objects). Preview: https://app-staging.buildbetter.app/reports/1234",
+      options: ["approve all three", "Deploy & QA", "Hold for QA"]
+    }
+  });
+  const allThree = ctx.options.find((o) => /approve all three/i.test(o.label));
+  const deployOpt = ctx.options.find((o) => /deploy & qa/i.test(o.label));
+  const holdOpt = ctx.options.find((o) => /hold for qa/i.test(o.label));
+  assert.match(allThree?.consequence ?? "", /stop bb-pr11087/i);
+  assert.match(deployOpt?.consequence ?? "", /Deploys/i);
+  assert.match(holdOpt?.consequence ?? "", /without deploying/i);
+  assert.ok(ctx.sources.some((s) => s.url === "https://app-staging.buildbetter.app/reports/1234"), "surfaces staging/visual proof URL in sources");
+});

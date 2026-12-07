@@ -493,11 +493,78 @@ export function classifyAsk(question) {
   return "decision";
 }
 
+export function describeCommandPlainEnglish(rawCommand) {
+  const cmd = String(rawCommand ?? "").trim().replace(/^Run\s+`([^`]+)`$/i, "$1").trim();
+  if (!cmd) return "Runs the requested step and continues.";
+  if (/\.env\b/i.test(cmd) && /redacted/i.test(cmd)) {
+    return "Reads variable names from .env with secret values redacted (read-only; changes nothing and deploys nothing).";
+  }
+  if (/\bkubectl\b/i.test(cmd)) {
+    const isProd = /\bprod(?:uction)?\b/i.test(cmd);
+    if (/\bexec\b/i.test(cmd)) {
+      return isProd
+        ? "Runs a command inside a live production Kubernetes pod — review the exact command in Evidence before allowing."
+        : "Runs a command inside a Kubernetes pod — check Evidence before allowing.";
+    }
+    if (/\b(?:get|describe|logs)\b/i.test(cmd)) {
+      return `Reads ${isProd ? "production " : ""}Kubernetes status/logs (read-only; changes nothing).`;
+    }
+  }
+  const wf = /\bgh\s+workflow\s+run\s+([^\s]+)/i.exec(cmd);
+  if (wf) {
+    const ref = /--ref\s+([^\s]+)/i.exec(cmd)?.[1];
+    return `Triggers the GitHub Actions workflow "${wf[1]}"${ref ? ` on ${ref}` : ""} remotely.`;
+  }
+  if (/\b(?:nx\s+run\s+\S+:typecheck|tsc\s+--noEmit|pnpm\s+typecheck)\b/i.test(cmd)) {
+    return "Runs TypeScript typechecking locally (read-only; changes nothing).";
+  }
+  if (/\bpnpm\s+check:[a-z0-9_-]+/i.test(cmd)) {
+    return "Runs a local validation check in the repo (read-only; changes nothing).";
+  }
+  if (/\bplaywright\b/i.test(cmd) && /--list\b/i.test(cmd)) {
+    return "Lists available Playwright tests without running or modifying anything (read-only).";
+  }
+  if (/\bcurl\b/i.test(cmd) && !/\s(?:-X|--request)\s+(?:POST|PUT|PATCH|DELETE)\b/i.test(cmd) && !/\s(?:-d|--data)\b/i.test(cmd)) {
+    return /\bhealth\b/i.test(cmd)
+      ? "Checks live health endpoints with a read-only HTTP GET request (changes nothing)."
+      : "Fetches a URL with a read-only HTTP GET check (changes nothing).";
+  }
+  if (/\bgit\s+fetch\b/i.test(cmd) && !/\b(?:push|merge|rebase|reset|checkout)\b/i.test(cmd)) {
+    return "Fetches latest git refs from origin without modifying working files (read-only).";
+  }
+  if (/\/proc\/|\bps\s+|\breadlink\b/i.test(cmd) && !/\bkill\b/i.test(cmd)) {
+    return "Inspects running local processes (read-only; changes nothing).";
+  }
+  if (/\brm\s+-rf\s+\/tmp\//i.test(cmd) && /\bgit\s+worktree\s+add\b/i.test(cmd)) {
+    return "Resets a temporary folder in /tmp and creates a fresh git worktree there.";
+  }
+  if (cmd.length <= 36 && !/[|;&><$`\n]/.test(cmd)) {
+    return `The agent runs \`${cmd}\` and continues.`;
+  }
+  return "Runs the workspace shell command shown in Evidence and continues.";
+}
+
+function summarizeBundledItems(contextText) {
+  const raw = String(contextText ?? "");
+  if (!raw) return null;
+  const paren = /approve all(?: three| \w+)?[^(\n]{0,40}\(([^)]{15,260})\)/i.exec(raw);
+  if (paren?.[1]) return clampText(paren[1].replace(/\s+/g, " ").trim(), 200);
+  const numbered = [...raw.matchAll(/\(\d\)\s+([^.;\n]{8,90})/g)].map((m) => m[1].trim()).slice(0, 3);
+  if (numbered.length >= 2) return clampText(numbered.join("; "), 200);
+  return null;
+}
+
 const OPTION_CONSEQUENCES = [
   [/^(?:merge(?: pr)?|approve (?:&|and) merge)$/i, (c) => `${c.prName ?? "The PR"} merges into the base branch. Deploying is a separate step.`],
   [/^approve$/i, (c) => (c.isMerge ? `${c.prName ?? "The PR"} merges into the base branch. Deploying is a separate step.` : null)],
   [/^merge (?:&|and) deploy$/i, (c) => `${c.prName ?? "The PR"} merges and then deploys.`],
-  [/^(?:allow|yes, allow|approve)$/i, (c) => (c.command ? `The agent runs \`${clampText(c.command, 80)}\` and continues.` : "The agent takes the requested step and continues.")],
+  [/^(?:approve deployment|deploy(?: &| and)? qa|authorize(?: the)?(?: production)? release)$/i, (c) => `Deploys ${c.prName ?? "this merged change"} and runs post-deploy verification checks.`],
+  [/^(?:hold (?:for qa|deploy(?:ment)?)|wait for verification)$/i, () => "Keeps the change merged without deploying anything yet; this stays open and the agent stays paused."],
+  [/^(?:approve all(?: three| \w+)?|authorize both)$/i, (c) => {
+    const items = summarizeBundledItems(c.contextText);
+    return items ? `Approves all bundled actions: ${items}.` : null;
+  }],
+  [/^(?:allow|yes, allow|approve)$/i, (c) => (c.command ? describeCommandPlainEnglish(c.command) : "The agent takes the requested step and continues.")],
   [/^(?:deny|no)$/i, () => "The agent skips that step and stays paused until it hears how else to proceed."],
   [/^(?:later|wait|hold(?: off)?)$/i, () => "Nothing changes now; this stays open and the agent stays paused."],
   [/^snooze$/i, () => "Nothing changes now; this goal is out of view until the snooze ends, then comes back."],
@@ -730,7 +797,8 @@ export function buildDecisionContext({
     prName: prName ?? null,
     command: permission?.command ?? null,
     ownerName: prose(followUp?.owner?.label, 60),
-    isMerge: String(question?.kind ?? "") === "ready" || Boolean(question?.mergeAsk)
+    isMerge: String(question?.kind ?? "") === "ready" || Boolean(question?.mergeAsk),
+    contextText: [question?.body, agentSummary, ...(recentMessages ?? []).map((m) => m?.text ?? "")].filter(Boolean).join("\n")
   };
   let options;
   if (supplied?.options?.length) {
@@ -771,6 +839,15 @@ export function buildDecisionContext({
     if (typeof link?.url === "string" && /^https?:\/\//.test(link.url) && !sources.some((s) => s.url === link.url)) {
       sources.push({ label: prose(link.label ?? link.kind, 60) || "Evidence", url: link.url });
     }
+  }
+  const visualProofText = [question?.body, agentSummary, ...(recentMessages ?? []).slice(-3).map((m) => m?.text ?? "")].filter(Boolean).join("\n");
+  for (const m of visualProofText.matchAll(/https?:\/\/[^\s)>"'`]+/g)) {
+    if (sources.length >= 5) break;
+    const url = m[0].replace(/[.,;:!?]+$/, "");
+    if (!/(?:\.(?:png|jpe?g|webp|gif)\b|\/reports\/|app-staging\.|preview|staging-qa)/i.test(url)) continue;
+    if (sources.some((s) => s.url === url)) continue;
+    const label = /\.(?:png|jpe?g|webp|gif)\b/i.test(url) ? "Screenshot" : "Preview / visual proof";
+    sources.push({ label, url });
   }
 
   const progress = verified.length || changed ? true : false;

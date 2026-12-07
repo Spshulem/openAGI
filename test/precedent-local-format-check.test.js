@@ -74,3 +74,10 @@ test("merge and deploy stay separate: a formatter step never carries a merge thr
   assert.notEqual(match.precedentId, "prec_local_format_check");
   assert.notEqual(match.matched === true && match.action === "answer" && match.answer === "Allow", true);
 });
+
+test("nx typecheck and pnpm check:* local validation scripts auto-allow in feature worktrees", () => {
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:typecheck", WORKTREE), true);
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations", WORKTREE), true);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:deploy", WORKTREE), false);
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm publish", WORKTREE), false);
+});
