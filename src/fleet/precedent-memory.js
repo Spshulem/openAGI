@@ -370,14 +370,6 @@ function isLocalFormatOrCheckSegment(tokens) {
     }
     return hasNoEmit;
   }
-  if (cmd === "nx") {
-    return args[0] === "run"
-      && args.length === 2
-      && /^[A-Za-z0-9_.-]+:(?:typecheck|lint|check|check-types)$/i.test(args[1]);
-  }
-  if (cmd === "pnpm") {
-    return args.length === 1 && /^(?:typecheck|lint|check:[a-z0-9_-]+)$/i.test(args[0]);
-  }
   return false;
 }
 
