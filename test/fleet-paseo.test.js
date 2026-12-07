@@ -563,4 +563,32 @@ test("Paseo timeline fetch backs off unresumable Codex threads and transient fai
   fakeNow += 300_000;
   await source(cfg);
   assert.deepEqual(reads, ["broken-codex", "flaky-idle", "flaky-idle", "broken-codex"]);
+
+  // Resolved { error: "Failed to resume Codex thread ..." } SDK responses also trigger the 6h backoff
+  let fakeNow2 = Date.parse("2026-01-02T00:10:00Z");
+  const resolvedErrAgent = agent("resolved-broken", { status: "closed", updatedAt: "2026-01-02T00:00:00Z" });
+  const reads2 = [];
+  const client2 = {
+    agents: {
+      list: async () => ({ entries: [{ agent: resolvedErrAgent }], pageInfo: { hasMore: false } }),
+      ref: (id) => ({
+        timeline: {
+          refetch: async () => {
+            reads2.push(id);
+            return { error: "Failed to resume Codex thread 01a1a567-a3c4-71c1-b295-4999ad808823", entries: [] };
+          }
+        }
+      })
+    },
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "local" }, hosts: [] }) }
+  };
+  const source2 = createPaseoSource({ factory: () => client2, now: () => fakeNow2 });
+  const firstOut = await source2(cfg);
+  assert.equal(firstOut[0].excluded, "history-unavailable");
+  assert.deepEqual(reads2, ["resolved-broken"]);
+  fakeNow2 += 2 * 3600_000;
+  await source2(cfg);
+  assert.deepEqual(reads2, ["resolved-broken"], "resolved SDK error must trigger 6h backoff instead of falling through");
 });
