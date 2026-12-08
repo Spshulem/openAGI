@@ -37,11 +37,16 @@ export function sharedConversationForSession(sessionId) { return DEVICE_SESSION.
 export function sharedHistoryThread(pathname) { return HISTORY_PATH.exec(String(pathname ?? ""))?.[1] ?? null; }
 export function sharedInterruptThread(pathname) { return INTERRUPT_PATH.exec(String(pathname ?? ""))?.[1] ?? null; }
 export function sharedTurnsThread(pathname) { return TURNS_PATH.exec(String(pathname ?? ""))?.[1] ?? null; }
-// /conversations/:thread/queue[/:requestId[/send-now]] (conversation-queue.js).
-const QUEUE_PATH = /^\/conversations\/(agent|supervisor)\/queue(?:\/([A-Za-z0-9_-]{8,128})(\/send-now)?)?$/;
+// /conversations/:thread/queue[/:requestId[/send-now|/run-parallel]] (conversation-queue.js).
+const QUEUE_PATH = /^\/conversations\/(agent|supervisor)\/queue(?:\/([A-Za-z0-9_-]{8,128})(\/send-now|\/run-parallel)?)?$/;
 export function sharedQueueRoute(pathname) {
   const match = QUEUE_PATH.exec(String(pathname ?? ""));
-  return match ? { thread: match[1], requestId: match[2] ?? null, sendNow: Boolean(match[3]) } : null;
+  return match ? {
+    thread: match[1],
+    requestId: match[2] ?? null,
+    sendNow: match[3] === "/send-now",
+    runParallel: match[3] === "/run-parallel"
+  } : null;
 }
 
 // Paired owner phones can read human-visible web chat, but never address its
@@ -226,6 +231,9 @@ function projectMessage(m) {
     // The turn this line belongs to: a client matches its own send and the
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),
+    ...(m.metadata?.parallelLane === true ? { parallelLane: true } : {}),
+    ...(!user && typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
+      ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
     ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
     ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {})
   };

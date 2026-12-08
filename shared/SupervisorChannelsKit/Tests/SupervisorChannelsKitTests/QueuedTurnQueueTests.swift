@@ -229,6 +229,22 @@ final class HubQueueMirrorTests: XCTestCase {
         XCTAssertTrue(q.saveEdit(first, text: "first, fixed"))
         XCTAssertEqual(q.nextUpload?.text, "first, fixed")
     }
+
+    func testParallelLanesAndWaitReasonMirrorCleanly() {
+        var q = QueuedTurnQueue<String>()
+        let snap = HubQueueSnapshot(revision: 3, items: [
+            HubQueueItem(requestId: "primary-1", text: "Audit all 48 things", state: "running", lane: "primary", revision: 1),
+            HubQueueItem(requestId: "parallel-2", text: "Update OpenAGI website screenshot", state: "running", lane: "parallel", revision: 1),
+            HubQueueItem(requestId: "queued-3", text: "Rank top 3 of those 48 things", state: "queued", waitReason: "Waiting on active turn (related topic)", revision: 1)
+        ])
+        XCTAssertEqual(snap.running?.requestId, "primary-1")
+        XCTAssertEqual(snap.runningItems.map(\.requestId), ["primary-1", "parallel-2"])
+        XCTAssertEqual(snap.parallelRunning.map(\.requestId), ["parallel-2"])
+
+        q.mirror(snap, payload: { _ in "" })
+        XCTAssertEqual(q.items.map(\.requestID), ["queued-3"])
+        XCTAssertEqual(q.items.first?.origin?.waitReason, "Waiting on active turn (related topic)")
+    }
 }
 
 final class BusySendTests: XCTestCase {

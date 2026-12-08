@@ -63,7 +63,9 @@ export class ChannelManager {
       ...(typeof options.authorize === "function" ? { authorize: options.authorize } : {}),
       // The approval continuation's action id (hosted-interface), never a
       // body field: it lets that one turn drive the lease it was approved for.
-      ...(typeof options.continuationOf === "string" ? { continuationOf: options.continuationOf } : {})
+      ...(typeof options.continuationOf === "string" ? { continuationOf: options.continuationOf } : {}),
+      // Parallel Supervisor lane flag (set only by ConversationQueue on the hub).
+      ...(options.parallel === true ? { parallel: true } : {})
     });
   }
 

@@ -3269,6 +3269,19 @@ struct SupervisorWorkspaceView: View {
 
   private func assistantDocumentRow(_ msg: SyncedSupervisorMessage, showsActions: Bool) -> some View {
     VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+      if msg.parallelLane == true, let quoted = msg.replyToText, !quoted.isEmpty {
+        HStack(spacing: 5) {
+          Image(systemName: "arrow.triangle.branch")
+            .font(.system(size: 10, weight: .semibold))
+          Text("Parallel reply to \"\(quoted)\"")
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .foregroundStyle(WorkspaceTheme.live)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.live.opacity(0.10), in: Capsule())
+      }
       WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
       if showsActions {
         if let code = Self.extractApprovalCode(from: msg.text) {
@@ -3399,7 +3412,7 @@ struct SupervisorWorkspaceView: View {
         .padding(.horizontal, 10)
       }
 
-      if !supervisor.queuedMessages.isEmpty {
+      if !supervisor.queuedMessages.isEmpty || !supervisor.hubParallelRunning.isEmpty {
         SupervisorQueueTray(supervisor: supervisor)
       }
 

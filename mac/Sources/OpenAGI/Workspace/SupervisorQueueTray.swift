@@ -11,41 +11,122 @@ import SwiftUI
 struct SupervisorQueueTray: View {
   @ObservedObject var supervisor: SharedSupervisorClient
   @FocusState private var editorFocused: Bool
+  @State private var expandedParallelIds: Set<String> = []
 
   var body: some View {
     let items = supervisor.queuedMessages
+    let parallelItems = supervisor.hubParallelRunning
     VStack(alignment: .leading, spacing: 6) {
-      Text(supervisor.queue.isWaitingOnEdit ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(WorkspaceTheme.muted)
-        .accessibilityAddTraits(.isHeader)
-      // What these wait behind, and how long it has been running (main's
-      // own record, so it holds whichever device sent it).
-      TimelineView(.periodic(from: .now, by: 1)) { context in
-        if let behind = supervisor.waitingBehindLine(now: context.date) {
-          Text(behind)
-            .font(WorkspaceTheme.Typography.caption)
+      if !parallelItems.isEmpty {
+        parallelSection(parallelItems)
+      }
+      if !items.isEmpty {
+        Text(supervisor.queue.isWaitingOnEdit ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.muted)
+          .accessibilityAddTraits(.isHeader)
+        // What these wait behind, and how long it has been running (main's
+        // own record, so it holds whichever device sent it).
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          if let behind = supervisor.waitingBehindLine(now: context.date) {
+            Text(behind)
+              .font(WorkspaceTheme.Typography.caption)
+              .foregroundStyle(WorkspaceTheme.muted)
+              .lineLimit(2)
+              .accessibilityIdentifier("supervisor-queue-waiting-behind")
+          }
+        }
+        if let running = supervisor.hubRunning, running.mine != true {
+          Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
+            .font(.caption2)
             .foregroundStyle(WorkspaceTheme.muted)
             .lineLimit(2)
-            .accessibilityIdentifier("supervisor-queue-waiting-behind")
         }
-      }
-      if let running = supervisor.hubRunning, running.mine != true {
-        Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
-          .font(.caption2)
-          .foregroundStyle(WorkspaceTheme.muted)
-          .lineLimit(2)
-      }
-      ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-        if supervisor.queue.editingID == item.id {
-          editor(item)
-        } else {
-          row(item, position: index + 1, of: items.count, isFirst: index == 0)
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          if supervisor.queue.editingID == item.id {
+            editor(item)
+          } else {
+            row(item, position: index + 1, of: items.count, isFirst: index == 0)
+          }
         }
       }
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Queued messages")
+  }
+
+  @ViewBuilder
+  private func parallelSection(_ parallelItems: [HubQueueItem]) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 6) {
+        Circle()
+          .fill(WorkspaceTheme.live)
+          .frame(width: 6, height: 6)
+        Text("Running in parallel (\(parallelItems.count))")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.live)
+      }
+      .accessibilityAddTraits(.isHeader)
+
+      TimelineView(.periodic(from: .now, by: 1)) { context in
+        VStack(alignment: .leading, spacing: 4) {
+          ForEach(parallelItems) { item in
+            let expanded = expandedParallelIds.contains(item.requestId)
+            VStack(alignment: .leading, spacing: 4) {
+              HStack(spacing: 8) {
+                ProgressView()
+                  .controlSize(.mini)
+                  .tint(WorkspaceTheme.live)
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(item.text)
+                    .font(WorkspaceTheme.Typography.caption)
+                    .foregroundStyle(WorkspaceTheme.ink)
+                    .lineLimit(expanded ? 8 : 1)
+                  Text(supervisor.progressLine(for: item.requestId, now: context.date))
+                    .font(.caption2)
+                    .foregroundStyle(WorkspaceTheme.live)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let count = item.attachmentCount, count > 0 {
+                  Text("\(count) img")
+                    .font(.caption2)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                }
+                Button(expanded ? "Less" : "Details") {
+                  if expanded {
+                    expandedParallelIds.remove(item.requestId)
+                  } else {
+                    expandedParallelIds.insert(item.requestId)
+                  }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(WorkspaceTheme.muted)
+                Button("Stop") {
+                  Task { await supervisor.stopParallelTurn(requestId: item.requestId) }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(WorkspaceTheme.caution)
+                .help("Stop only this parallel worker without interrupting the primary turn.")
+              }
+              if expanded {
+                Text("Merges back into General automatically once finished.")
+                  .font(.caption2)
+                  .foregroundStyle(WorkspaceTheme.muted)
+              }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(WorkspaceTheme.live.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(WorkspaceTheme.live.opacity(0.28), lineWidth: 1)
+            )
+          }
+        }
+      }
+    }
   }
 
   private var sendNowTitle: String { supervisor.isSending ? "Interrupt & send" : "Send now" }
@@ -82,6 +163,19 @@ struct SupervisorQueueTray: View {
           .foregroundStyle(WorkspaceTheme.live)
           .disabled(supervisor.queue.editingID != nil || item.origin?.heldBy != nil)
           .help("Edit this queued message. Saving doesn't send it.")
+        if supervisor.hubQueueAvailable {
+          Button {
+            Task { await supervisor.runQueuedInParallel(id: item.id) }
+          } label: {
+            Label("Parallel", systemImage: "arrow.triangle.branch")
+              .labelStyle(.titleAndIcon)
+              .font(.caption2.weight(.medium))
+          }
+          .buttonStyle(.borderless)
+          .foregroundStyle(supervisor.canRunQueuedInParallel(id: item.id) ? WorkspaceTheme.live : WorkspaceTheme.muted)
+          .disabled(!supervisor.canRunQueuedInParallel(id: item.id))
+          .help("Start this message in a parallel background lane without interrupting the current reply.")
+        }
         sendNowButton(item, enabled: canSendNow, isFirst: isFirst)
         Button { supervisor.removeQueued(id: item.id) } label: {
           Image(systemName: "xmark")
@@ -97,6 +191,7 @@ struct SupervisorQueueTray: View {
         let notes = [
           origin.mine ? nil : "From \(origin.sourceName ?? "another device")",
           origin.heldBy.map { "Being edited on \($0)" },
+          origin.waitReason,
           origin.pendingUpload && origin.error == nil
             ? (origin.uploadAttempted ? "Checking whether main got this; Edit opens once it answers" : "Not on main yet; sends when connected") : nil
         ].compactMap { $0 }
