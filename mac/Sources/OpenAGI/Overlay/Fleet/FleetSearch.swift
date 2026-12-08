@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // The Command-K palette's pure parts: the hub's search hits, query
 // normalisation, ranking, the result model and the keyboard state machine.
@@ -129,15 +130,17 @@ enum FleetSearchMode: String, Equatable, CaseIterable {
   }
 }
 
-/// Built-in Command-K quick actions for 1-click navigation and migration.
+/// Built-in Command-K quick actions for 1-click navigation, onboarding, and migration.
 enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
+  case runOnboarding
   case importHistory
   case openHosts
   case openSchedules
 
   var title: String {
     switch self {
-    case .importHistory: return "Import from Paseo / Codex / Claude / Conductor"
+    case .runOnboarding: return "Run Onboarding & Import…"
+    case .importHistory: return "Import from Paseo / Codex / Claude / Conductor / Antigravity / OpenCode"
     case .openHosts: return "Open Hosts & Load Balancer"
     case .openSchedules: return "Open Schedules"
     }
@@ -145,7 +148,8 @@ enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
 
   var context: String {
     switch self {
-    case .importHistory: return "1-click read-only migration wizard"
+    case .runOnboarding: return "4-step setup: theme, harnesses, model, 1-click import & permissions"
+    case .importHistory: return "1-click read-only migration wizard across all 6 harnesses"
     case .openHosts: return "Host topology, active agent load & latency"
     case .openSchedules: return "Cron jobs, fleet cadence, pause/resume & run now"
     }
@@ -153,6 +157,7 @@ enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
 
   var symbolName: String {
     switch self {
+    case .runOnboarding: return "wand.and.stars"
     case .importHistory: return "square.and.arrow.down"
     case .openHosts: return "server.rack"
     case .openSchedules: return "calendar.badge.clock"
@@ -161,7 +166,8 @@ enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
 
   var keywords: [String] {
     switch self {
-    case .importHistory: return ["import", "migrate", "migration", "paseo", "codex", "claude", "conductor", "history"]
+    case .runOnboarding: return ["onboarding", "setup", "welcome", "wizard", "model", "provider", "theme", "import"]
+    case .importHistory: return ["import", "migrate", "migration", "paseo", "codex", "claude", "conductor", "antigravity", "opencode", "history"]
     case .openHosts: return ["hosts", "nodes", "load", "balancer", "machines", "servers", "cluster"]
     case .openSchedules: return ["schedules", "cron", "jobs", "timers", "automations", "cadence"]
     }
@@ -333,6 +339,7 @@ enum FleetSearchRanking {
     case "claude": return "Claude Code"
     case "conductor": return "Conductor"
     case "antigravity": return "Antigravity"
+    case "opencode": return "OpenCode"
     case "cursor": return "Cursor"
     default: return raw.prefix(1).uppercased() + raw.dropFirst()
     }
@@ -347,6 +354,52 @@ enum FleetSearchRanking {
     if let h = host?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty { parts.append(h) }
     if let s = source, !s.isEmpty { parts.append(s) }
     return parts.joined(separator: " · ")
+  }
+
+  /// Merges canonical imported `/coding/api/search` hits into live `/fleet/api/search`
+  /// hits, deduplicating by chat/thread key and stripping `<mark>` highlight tags.
+  static func mergeCodingHits(
+    _ codingHits: [CodingSearchHit],
+    into fleetHits: [FleetSearchHit],
+    chatsById: [String: CodingChat] = [:],
+    projectsById: [String: CodingProject] = [:]
+  ) -> [FleetSearchHit] {
+    guard !codingHits.isEmpty else { return fleetHits }
+    var out = fleetHits
+    var seenKeys = Set(fleetHits.map { $0.key.lowercased() })
+    var seenChatIds = Set<String>()
+
+    for hit in codingHits {
+      guard seenChatIds.insert(hit.chatId).inserted else { continue }
+      let syntheticKey = "coding:\(hit.chatId)"
+      if seenKeys.contains(syntheticKey.lowercased()) || seenKeys.contains(hit.chatId.lowercased()) {
+        continue
+      }
+      // Skip if a live fleet hit already references this exact chatId suffix.
+      if seenKeys.contains(where: { $0.hasSuffix(":" + hit.chatId.lowercased()) }) {
+        continue
+      }
+      seenKeys.insert(syntheticKey.lowercased())
+      let chat = chatsById[hit.chatId]
+      let projectName = projectsById[hit.projectId]?.name
+      let cleanedSnippet = hit.snippet
+        .replacingOccurrences(of: "<mark>", with: "")
+        .replacingOccurrences(of: "</mark>", with: "")
+      let sourceDisplay = sourceLabel(kind: hit.sourceKind, key: hit.sourceKind) ?? hit.sourceKind.capitalized
+      out.append(FleetSearchHit(
+        key: syntheticKey,
+        kind: hit.sourceKind,
+        title: chat?.title ?? "Imported \(sourceDisplay) chat",
+        workspace: projectName,
+        project: projectName,
+        host: hit.hostNodeId,
+        live: false,
+        state: hit.archived ? "archived" : "idle",
+        lastActivityAt: hit.ts,
+        snippet: cleanedSnippet
+      ))
+    }
+    return out
   }
 
   /// Projects, then threads, best first. Local threads and the hub's hits

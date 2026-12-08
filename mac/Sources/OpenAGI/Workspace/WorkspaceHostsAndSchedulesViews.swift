@@ -752,40 +752,56 @@ struct WorkspaceSchedulesView: View {
 
 struct WorkspaceImportMigrationSheet: View {
   @ObservedObject var client: CodingWorkspaceClient
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
   let onClose: () -> Void
 
-  @State private var selectedSources: Set<String> = ["paseo", "codex", "claude", "conductor"]
+  @State private var selectedSources: Set<String> = Set(CodingHarnessCatalog.allSourceIDs)
   @State private var includeArchived: Bool = true
   @State private var statusBanner: String? = nil
 
-  private static let allSources: [(id: String, label: String, icon: String)] = [
-    ("paseo", "Paseo", "terminal"),
-    ("codex", "Codex", "cpu"),
-    ("claude", "Claude Code", "sparkles"),
-    ("conductor", "Conductor", "bolt.fill")
-  ]
+  static var allSources: [CodingHarnessSource] {
+    CodingHarnessCatalog.allSources
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-      HStack {
+      HStack(alignment: .top) {
         VStack(alignment: .leading, spacing: 2) {
           Text("1-Click Import & Migration")
             .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(WorkspaceTheme.ink)
-          Text("Import projects, transcripts, and agent history into OpenAGI's canonical store. Secrets and .env files are automatically stripped.")
+            .foregroundStyle(appearance.ink)
+          Text("Import projects, transcripts, and agent history across all 6 coding harnesses. Read-only · secrets stripped.")
             .font(WorkspaceTheme.Typography.caption)
-            .foregroundStyle(WorkspaceTheme.muted)
+            .foregroundStyle(appearance.muted)
         }
         Spacer()
+        HStack(spacing: 4) {
+          Image(systemName: "lock.shield.fill")
+            .font(.system(size: 10))
+          Text("Read-only")
+            .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(appearance.accent)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(appearance.accentSoft, in: Capsule())
       }
 
       VStack(alignment: .leading, spacing: 8) {
-        Text("Sources")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(WorkspaceTheme.muted)
-        HStack(spacing: 8) {
-          ForEach(Self.allSources, id: \.id) { src in
+        HStack {
+          Text("Sources")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(appearance.muted)
+          Spacer()
+          if client.isDiscovering {
+            ProgressView().controlSize(.mini)
+          }
+        }
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+          ForEach(Self.allSources) { src in
             let active = selectedSources.contains(src.id)
+            let discovered = client.discoveredHarnesses[src.id]
+            let detected = discovered?.detected == true
             Button {
               if active {
                 selectedSources.remove(src.id)
@@ -796,17 +812,32 @@ struct WorkspaceImportMigrationSheet: View {
               HStack(spacing: 5) {
                 Image(systemName: src.icon)
                   .font(.system(size: 11, weight: .semibold))
-                Text(src.label)
-                  .font(.caption.weight(.semibold))
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(src.label)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                  if detected {
+                    Text(discovered?.sessionCount.map { "\($0) found" } ?? "Detected")
+                      .font(.system(size: 9.5, weight: .medium))
+                      .foregroundStyle(appearance.accent)
+                      .lineLimit(1)
+                  }
+                }
+                Spacer(minLength: 0)
+                if detected {
+                  Circle()
+                    .fill(appearance.accent)
+                    .frame(width: 6, height: 6)
+                }
               }
-              .padding(.horizontal, 10)
-              .padding(.vertical, 6)
-              .background(active ? WorkspaceTheme.live.opacity(0.16) : WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .padding(.horizontal, 9)
+              .padding(.vertical, 7)
+              .background(active ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
               .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                  .strokeBorder(active ? WorkspaceTheme.live.opacity(0.6) : WorkspaceTheme.edge, lineWidth: 0.75)
+                  .strokeBorder(active ? appearance.accent.opacity(0.6) : appearance.edge, lineWidth: active ? 1 : 0.5)
               )
-              .foregroundStyle(active ? WorkspaceTheme.live : WorkspaceTheme.muted)
+              .foregroundStyle(active ? appearance.ink : appearance.muted)
             }
             .buttonStyle(.plain)
           }
@@ -820,34 +851,35 @@ struct WorkspaceImportMigrationSheet: View {
         VStack(alignment: .leading, spacing: 6) {
           Text("Preview Summary")
             .font(WorkspaceTheme.Typography.caption.weight(.semibold))
-            .foregroundStyle(WorkspaceTheme.ink)
+            .foregroundStyle(appearance.ink)
           Text(CodingWorkspaceProjection.previewSummaryLine(preview))
             .font(WorkspaceTheme.Typography.caption)
-            .foregroundStyle(WorkspaceTheme.muted)
+            .foregroundStyle(appearance.muted)
           if !preview.privacy.skippedSecretFiles.isEmpty {
             Text("Skipped secret files: \(preview.privacy.skippedSecretFiles.joined(separator: ", "))")
               .font(.caption2)
-              .foregroundStyle(WorkspaceTheme.muted)
+              .foregroundStyle(appearance.muted)
           }
         }
         .padding(WorkspaceTheme.Spacing.x3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
       }
 
       if let banner = statusBanner {
         Text(banner)
           .font(WorkspaceTheme.Typography.caption)
-          .foregroundStyle(WorkspaceTheme.live)
+          .foregroundStyle(appearance.accent)
       }
 
       if let err = client.errorMessage, !err.isEmpty {
         Text(err)
           .font(WorkspaceTheme.Typography.caption)
-          .foregroundStyle(WorkspaceTheme.alert)
+          .foregroundStyle(appearance.alert)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(8)
-          .background(WorkspaceTheme.alert.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .background(appearance.alert.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
       }
 
       HStack {
@@ -882,7 +914,11 @@ struct WorkspaceImportMigrationSheet: View {
       }
     }
     .padding(20)
-    .frame(width: 490)
-    .background(WorkspaceTheme.surface)
+    .frame(width: 530)
+    .background(appearance.canvas)
+    .preferredColorScheme(appearance.resolvedColorScheme)
+    .task {
+      await client.discoverHarnesses()
+    }
   }
 }

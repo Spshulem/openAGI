@@ -970,6 +970,47 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
+  /// Deep Search for Command-K: queries BOTH `/fleet/api/search` AND
+  /// `/coding/api/search` in parallel, merging canonical imported transcript hits
+  /// across Paseo/Codex/Claude/Conductor/Antigravity/OpenCode with live fleet sessions.
+  func deepSearch(
+    query: String,
+    limit: Int = 25,
+    codingClient: CodingWorkspaceClient? = nil
+  ) async -> FleetSearchOutcome {
+    guard let words = FleetSearchQuery.serverQuery(query) else { return .hits([], partial: false) }
+    let resolvedCoding = codingClient ?? CodingWorkspaceClient.shared
+    async let fleetOutcome = search(query: words, limit: limit)
+    async let codingHits = resolvedCoding.searchRaw(query: words, includeArchived: true, limit: limit)
+    let (fleetResult, canonicalHits) = await (fleetOutcome, codingHits)
+
+    let chatsById = Dictionary(resolvedCoding.chats.map { ($0.chatId, $0) }, uniquingKeysWith: { first, _ in first })
+      .merging(resolvedCoding.fetchedChatsById, uniquingKeysWith: { first, _ in first })
+    let projectsById = Dictionary(resolvedCoding.projects.map { ($0.projectId, $0) }, uniquingKeysWith: { first, _ in first })
+
+    switch fleetResult {
+    case let .hits(fleetHits, partial):
+      let merged = FleetSearchRanking.mergeCodingHits(
+        canonicalHits,
+        into: fleetHits,
+        chatsById: chatsById,
+        projectsById: projectsById
+      )
+      return .hits(merged, partial: partial)
+    case let .unavailable(reason):
+      if !canonicalHits.isEmpty {
+        let merged = FleetSearchRanking.mergeCodingHits(
+          canonicalHits,
+          into: [],
+          chatsById: chatsById,
+          projectsById: projectsById
+        )
+        return .hits(merged, partial: true)
+      }
+      return .unavailable(reason)
+    }
+  }
+
   /// A failed read keeps what the row already shows from the scan while
   /// recording a retryable error in `detailErrors[key]`.
   func loadDetail(_ key: String) async {

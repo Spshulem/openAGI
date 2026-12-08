@@ -16,7 +16,7 @@ struct CodingWorkspaceView: View {
   @State private var searchRequestId: Int = 0
   @State private var showImportSheet: Bool = false
   @State private var showBrowserTakeover: Bool = false
-  @State private var importSources: Set<String> = ["paseo", "codex", "claude", "conductor"]
+  @State private var importSources: Set<String> = Set(CodingHarnessCatalog.allSourceIDs)
   @State private var importIncludeArchived: Bool = true
   @State private var replyDraftByChat: [String: String] = [:]
   @State private var replyFeedbackByChat: [String: (text: String, isError: Bool)] = [:]
@@ -52,7 +52,22 @@ struct CodingWorkspaceView: View {
     }
     .task {
       await client.refresh(projectId: selectedProjectId, includeArchived: includeArchived)
+      if let targetChatId = client.requestedChatId {
+        selectedChatId = targetChatId
+        client.requestedChatId = nil
+        _ = await client.fetchChat(chatId: targetChatId)
+        await client.loadEvents(chatId: targetChatId)
+      }
       reconcileSelection()
+    }
+    .onChange(of: client.requestedChatId) { _, targetChatId in
+      guard let targetChatId else { return }
+      selectedChatId = targetChatId
+      client.requestedChatId = nil
+      Task {
+        _ = await client.fetchChat(chatId: targetChatId)
+        await client.loadEvents(chatId: targetChatId)
+      }
     }
     .onChange(of: selectedProjectId) { _, newProjectId in
       let activeSearch = isSearching
@@ -179,7 +194,7 @@ struct CodingWorkspaceView: View {
         } label: {
           Label("Import", systemImage: "square.and.arrow.down")
         }
-        .help("1-click import from Paseo, Codex, Claude Code, and Conductor")
+        .help("1-click import from Paseo, Codex, Claude Code, Conductor, Antigravity, and OpenCode")
       }
       .padding(10)
 
@@ -342,7 +357,7 @@ struct CodingWorkspaceView: View {
           } label: {
             Label("Import / Migrate", systemImage: "square.and.arrow.down")
           }
-          .help("Import chats from Paseo, Codex, Claude Code, or Conductor")
+          .help("Import chats from Paseo, Codex, Claude Code, Conductor, Antigravity, or OpenCode")
           Button {
             showBrowserTakeover = true
           } label: {
@@ -470,7 +485,7 @@ struct CodingWorkspaceView: View {
           .foregroundStyle(.secondary)
         Text("No Coding Chats Yet")
           .font(.headline)
-        Text("Import history from Paseo, Codex, Claude Code, or Conductor to browse projects and search transcripts here.")
+        Text("Import history from Paseo, Codex, Claude Code, Conductor, Antigravity, or OpenCode to browse projects and search transcripts here.")
           .font(.subheadline)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)

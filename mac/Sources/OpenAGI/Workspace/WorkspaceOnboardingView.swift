@@ -1,0 +1,1184 @@
+import AVFoundation
+import AppKit
+import SupervisorChannelsKit
+import SwiftUI
+
+/// Model provider options supported natively in the Mac onboarding sheet
+/// (maps 1:1 to `POST /setup/test` & `POST /setup/save`).
+enum OnboardingModelProvider: String, CaseIterable, Identifiable, Equatable {
+  case claudeCli = "claude-cli"
+  case codexCli = "codex-cli"
+  case chatgpt = "chatgpt"
+  case anthropic = "anthropic"
+  case openai = "openai"
+  case local = "local"
+  case onDevice = "on-device"
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .claudeCli: return "Claude Code CLI"
+    case .codexCli: return "Codex CLI"
+    case .chatgpt: return "ChatGPT"
+    case .anthropic: return "Anthropic"
+    case .openai: return "OpenAI"
+    case .local: return "Ollama / Local"
+    case .onDevice: return "Apple Intelligence"
+    }
+  }
+
+  var subtitle: String {
+    switch self {
+    case .claudeCli: return "Uses your signed-in Claude account"
+    case .codexCli: return "Uses your signed-in Codex CLI session"
+    case .chatgpt: return "Uses your ChatGPT subscription"
+    case .anthropic: return "Direct Anthropic API key"
+    case .openai: return "Direct OpenAI API key"
+    case .local: return "OpenAI-compatible Ollama / LM Studio server"
+    case .onDevice: return "Private on-device macOS Foundation Models"
+    }
+  }
+
+  var icon: String {
+    switch self {
+    case .claudeCli: return "sparkles"
+    case .codexCli: return "terminal"
+    case .chatgpt: return "bubble.left.and.bubble.right"
+    case .anthropic: return "key"
+    case .openai: return "cpu"
+    case .local: return "desktopcomputer"
+    case .onDevice: return "apple.intelligence"
+    }
+  }
+
+  var requiresAPIKey: Bool {
+    self == .anthropic || self == .openai
+  }
+
+  var apiKeyFieldName: String? {
+    switch self {
+    case .anthropic: return "ANTHROPIC_API_KEY"
+    case .openai: return "OPENAI_API_KEY"
+    default: return nil
+    }
+  }
+}
+
+/// Decoded response from `GET /setup/status`.
+struct SetupStatusSnapshot: Decodable, Equatable {
+  let onDevice: Bool
+  let availability: String?
+
+  enum CodingKeys: String, CodingKey { case onDevice, availability }
+
+  init(onDevice: Bool = false, availability: String? = nil) {
+    self.onDevice = onDevice
+    self.availability = availability
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    onDevice = (try? c.decodeIfPresent(Bool.self, forKey: .onDevice)) ?? false
+    availability = try? c.decodeIfPresent(String.self, forKey: .availability)
+  }
+}
+
+@MainActor
+final class WorkspaceOnboardingViewModel: ObservableObject {
+  enum Step: Int, CaseIterable, Identifiable {
+    case lookAndFeel = 0
+    case harnessesAndModel = 1
+    case importSessions = 2
+    case companionAndPermissions = 3
+
+    var id: Int { rawValue }
+
+    var title: String {
+      switch self {
+      case .lookAndFeel: return "Look & Feel"
+      case .harnessesAndModel: return "Harnesses & Model"
+      case .importSessions: return "Import Sessions"
+      case .companionAndPermissions: return "Companion"
+      }
+    }
+  }
+
+  static let completedDefaultsKey = "openagi.mac.onboardingCompleted"
+
+  @Published var step: Step = .lookAndFeel
+  @Published var selectedProvider: OnboardingModelProvider = .claudeCli
+  @Published var apiKeyDraft: String = ""
+  @Published var localBaseURLDraft: String = "http://127.0.0.1:11434/v1"
+  @Published var localModelDraft: String = "llama3.2"
+  @Published var setupStatus: SetupStatusSnapshot? = nil
+  @Published var isTestingModel = false
+  @Published var isSavingModel = false
+  @Published var modelFeedback: (text: String, isError: Bool)? = nil
+  @Published var modelSaved = false
+
+  @Published var selectedImportSources: Set<String> = Set(CodingHarnessCatalog.allSourceIDs)
+  @Published var includeArchived: Bool = true
+  @Published var didAutoPreviewImport = false
+  @Published var importCompletedBanner: String? = nil
+  @Published var showPairRemoteInstructions = false
+
+  @Published var microphoneGranted: Bool = false
+
+  private let session: URLSession
+  private let baseURL: URL
+  private let tokenProvider: @MainActor () -> String?
+
+  init(
+    session: URLSession = .shared,
+    baseURL: URL? = nil,
+    tokenProvider: (@MainActor () -> String?)? = nil
+  ) {
+    self.session = session
+    self.baseURL = baseURL ?? AppState.shared.baseURL
+    self.tokenProvider = tokenProvider ?? { AppState.shared.authToken() }
+    refreshMicrophoneStatus()
+  }
+
+  func refreshSetupStatus(supervisor: SharedSupervisorClient) async {
+    await supervisor.refreshModelSettings()
+    if let active = supervisor.activeProvider,
+       let mapped = OnboardingModelProvider(rawValue: active) {
+      selectedProvider = mapped
+    } else if supervisor.claudeCliAvailable {
+      selectedProvider = .claudeCli
+    } else if supervisor.codexCliAvailable {
+      selectedProvider = .codexCli
+    } else if supervisor.chatgptSignedIn {
+      selectedProvider = .chatgpt
+    }
+
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/setup/status"))
+    req.httpMethod = "GET"
+    req.timeoutInterval = 8
+    applyAuth(&req)
+    if let (data, resp) = try? await session.data(for: req),
+       (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+       let decoded = try? JSONDecoder().decode(SetupStatusSnapshot.self, from: data) {
+      setupStatus = decoded
+    }
+  }
+
+  func buildSetupPayload() -> [String: Any] {
+    var body: [String: Any] = [
+      "setupModel": true,
+      "OPENAGI_PROVIDER": selectedProvider.rawValue
+    ]
+    let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let keyField = selectedProvider.apiKeyFieldName, !trimmedKey.isEmpty {
+      body[keyField] = trimmedKey
+    }
+    if selectedProvider == .local {
+      let url = localBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+      let model = localModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !url.isEmpty { body["OPENAGI_LOCAL_BASE_URL"] = url }
+      if !model.isEmpty { body["OPENAGI_LOCAL_MODEL"] = model }
+    }
+    return body
+  }
+
+  func testSelectedModel() async {
+    guard !isTestingModel else { return }
+    isTestingModel = true
+    modelFeedback = nil
+    defer { isTestingModel = false }
+
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/setup/test"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 35
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    applyAuth(&req)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: buildSetupPayload())
+
+    do {
+      let (data, resp) = try await session.data(for: req)
+      let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      if (200..<300).contains(code), (obj?["ok"] as? Bool) == true {
+        let model = (obj?["model"] as? String) ?? selectedProvider.title
+        modelFeedback = ("Connected to \(model).", false)
+      } else {
+        let msg = (obj?["message"] as? String) ?? (obj?["error"] as? String) ?? "Connection test failed (HTTP \(code))."
+        modelFeedback = (msg, true)
+      }
+    } catch {
+      modelFeedback = ("Couldn't reach local OpenAGI daemon: \(error.localizedDescription)", true)
+    }
+  }
+
+  @discardableResult
+  func saveSelectedModel(supervisor: SharedSupervisorClient) async -> Bool {
+    guard !isSavingModel else { return false }
+    isSavingModel = true
+    modelFeedback = nil
+    defer { isSavingModel = false }
+
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/setup/save"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 15
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    applyAuth(&req)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: buildSetupPayload())
+
+    do {
+      let (data, resp) = try await session.data(for: req)
+      let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+      if (200..<300).contains(code) {
+        modelSaved = true
+        modelFeedback = ("Saved \(selectedProvider.title) as active model provider.", false)
+        await supervisor.refreshModelSettings()
+        return true
+      }
+      let msg = AppState.extractErrorMessage(data)
+      modelFeedback = (msg.isEmpty ? "Save failed (HTTP \(code))." : msg, true)
+      return false
+    } catch {
+      modelFeedback = ("Couldn't save provider: \(error.localizedDescription)", true)
+      return false
+    }
+  }
+
+  func refreshMicrophoneStatus() {
+    microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+  }
+
+  func requestMicrophoneAccess() {
+    let status = AVCaptureDevice.authorizationStatus(for: .audio)
+    if status == .notDetermined {
+      AVCaptureDevice.requestAccess(for: .audio) { granted in
+        Task { @MainActor in
+          self.microphoneGranted = granted
+        }
+      }
+    } else if status != .authorized {
+      if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+        NSWorkspace.shared.open(url)
+      }
+    } else {
+      microphoneGranted = true
+    }
+  }
+
+  private func applyAuth(_ req: inout URLRequest) {
+    if let token = tokenProvider(), !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+  }
+}
+
+/// Native 4-step Mac Onboarding & Auto-Import Wizard styled in Pure OLED Focus + Pure White.
+struct WorkspaceOnboardingView: View {
+  @ObservedObject var appearance: WorkspaceAppearanceStore = .shared
+  @ObservedObject var codingClient: CodingWorkspaceClient = .shared
+  @ObservedObject var supervisor: SharedSupervisorClient = .shared
+  @ObservedObject var infraStore: WorkspaceInfraStore = .shared
+  @ObservedObject var permissions: CapturePermissions = .shared
+  @ObservedObject var app: AppState = .shared
+  let onComplete: () -> Void
+
+  @StateObject private var vm = WorkspaceOnboardingViewModel()
+
+  var body: some View {
+    VStack(spacing: 0) {
+      topBar
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          switch vm.step {
+          case .lookAndFeel:
+            lookAndFeelStep
+          case .harnessesAndModel:
+            harnessesAndModelStep
+          case .importSessions:
+            importSessionsStep
+          case .companionAndPermissions:
+            companionAndPermissionsStep
+          }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+      footerBar
+    }
+    .frame(width: 660, height: 590)
+    .background(appearance.canvas)
+    .preferredColorScheme(appearance.resolvedColorScheme)
+    .task {
+      async let discover: Void = codingClient.discoverHarnesses()
+      async let status: Void = vm.refreshSetupStatus(supervisor: supervisor)
+      async let nodes: Void = infraStore.refreshNodes()
+      _ = await (discover, status, nodes)
+      permissions.refresh()
+      vm.refreshMicrophoneStatus()
+    }
+    .onChange(of: vm.step) { _, next in
+      if next == .importSessions && !vm.didAutoPreviewImport {
+        vm.didAutoPreviewImport = true
+        let sources = Array(vm.selectedImportSources).sorted()
+        if !sources.isEmpty {
+          Task {
+            await codingClient.previewImport(sources: sources, includeArchived: vm.includeArchived)
+          }
+        }
+      } else if next == .companionAndPermissions {
+        permissions.refresh()
+        vm.refreshMicrophoneStatus()
+      }
+    }
+  }
+
+  // MARK: - Top Bar
+
+  private var topBar: some View {
+    HStack(spacing: 10) {
+      HStack(spacing: 6) {
+        ForEach(WorkspaceOnboardingViewModel.Step.allCases) { step in
+          let active = vm.step == step
+          let completed = step.rawValue < vm.step.rawValue
+          Button {
+            withAnimation(.easeInOut(duration: 0.15)) { vm.step = step }
+          } label: {
+            HStack(spacing: 5) {
+              ZStack {
+                Circle()
+                  .fill(active ? appearance.accent : (completed ? appearance.accent.opacity(0.22) : appearance.surfaceActive))
+                  .frame(width: 18, height: 18)
+                if completed {
+                  Image(systemName: "checkmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(appearance.accent)
+                } else {
+                  Text("\(step.rawValue + 1)")
+                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    .foregroundStyle(active ? appearance.accentForeground : appearance.muted)
+                }
+              }
+              Text(step.title)
+                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? appearance.ink : appearance.muted)
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(active ? appearance.surface : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(active ? appearance.edgeStrong : Color.clear, lineWidth: 0.5)
+            )
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      Spacer(minLength: 8)
+      Button {
+        finishOnboarding()
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+          .frame(width: 24, height: 24)
+          .background(appearance.surface, in: Circle())
+      }
+      .buttonStyle(.plain)
+      .help("Close onboarding")
+    }
+    .padding(.horizontal, 18)
+    .padding(.vertical, 12)
+    .background(appearance.sidebarBg)
+  }
+
+  // MARK: - Step 1: Look & Feel
+
+  private var lookAndFeelStep: some View {
+    VStack(alignment: .leading, spacing: 18) {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Welcome to OpenAGI")
+          .font(.system(size: 22, weight: .bold))
+          .foregroundStyle(appearance.ink)
+        Text("Pick your surface and signal accent. Changes apply live across the Mac workspace.")
+          .font(.system(size: 13))
+          .foregroundStyle(appearance.inkSecondary)
+      }
+
+      HStack(spacing: 12) {
+        heroSurfaceCard(
+          scheme: .oled,
+          title: "Pure OLED",
+          subtitle: "True #000000 canvas · zero glare · crisp hairlines",
+          previewBg: Color(nsColor: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)),
+          previewCard: Color(nsColor: NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1)),
+          previewText: Color(nsColor: NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1))
+        )
+        heroSurfaceCard(
+          scheme: .pureWhite,
+          title: "Pure White",
+          subtitle: "True #FFFFFF daylight canvas · razor-sharp ink",
+          previewBg: Color(nsColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)),
+          previewCard: Color(nsColor: NSColor(srgbRed: 0.95, green: 0.96, blue: 0.97, alpha: 1)),
+          previewText: Color(nsColor: NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1))
+        )
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("All Surfaces")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+        HStack(spacing: 8) {
+          ForEach(WorkspaceSurfaceScheme.allCases) { scheme in
+            let selected = appearance.surfaceScheme == scheme
+            Button {
+              appearance.surfaceScheme = scheme
+            } label: {
+              HStack(spacing: 6) {
+                Circle()
+                  .fill(scheme.swatchColor)
+                  .frame(width: 11, height: 11)
+                  .overlay(Circle().strokeBorder(scheme.isLightSurface ? Color.black.opacity(0.24) : Color.white.opacity(0.28), lineWidth: 0.75))
+                Text(scheme.displayName)
+                  .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                  .foregroundStyle(selected ? appearance.ink : appearance.inkSecondary)
+                  .lineLimit(1)
+              }
+              .padding(.horizontal, 10)
+              .padding(.vertical, 7)
+              .frame(maxWidth: .infinity)
+              .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                  .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.2 : 0.5)
+              )
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Text("Signal Accent")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(appearance.muted)
+          Spacer()
+          Text(appearance.accentTheme.displayName)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.inkSecondary)
+        }
+        HStack(spacing: 10) {
+          ForEach(WorkspaceAccentTheme.allCases) { theme in
+            let selected = appearance.accentTheme == theme
+            Button {
+              appearance.accentTheme = theme
+            } label: {
+              HStack(spacing: 7) {
+                Circle()
+                  .fill(WorkspaceTheme.accent(for: theme))
+                  .frame(width: 12, height: 12)
+                Text(theme.displayName)
+                  .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                  .foregroundStyle(selected ? appearance.ink : appearance.inkSecondary)
+              }
+              .padding(.horizontal, 10)
+              .padding(.vertical, 7)
+              .frame(maxWidth: .infinity)
+              .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                  .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.2 : 0.5)
+              )
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+    }
+  }
+
+  private func heroSurfaceCard(
+    scheme: WorkspaceSurfaceScheme,
+    title: String,
+    subtitle: String,
+    previewBg: Color,
+    previewCard: Color,
+    previewText: Color
+  ) -> some View {
+    let selected = appearance.surfaceScheme == scheme
+    return Button {
+      appearance.surfaceScheme = scheme
+    } label: {
+      VStack(alignment: .leading, spacing: 10) {
+        ZStack(alignment: .topLeading) {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(previewBg)
+            .frame(height: 82)
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(scheme.isLightSurface ? Color.black.opacity(0.1) : Color.white.opacity(0.12), lineWidth: 0.5)
+            )
+          HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+              RoundedRectangle(cornerRadius: 2).fill(previewText.opacity(0.25)).frame(width: 34, height: 5)
+              RoundedRectangle(cornerRadius: 2).fill(appearance.accent).frame(width: 44, height: 6)
+              RoundedRectangle(cornerRadius: 2).fill(previewText.opacity(0.18)).frame(width: 38, height: 5)
+            }
+            .frame(width: 56, alignment: .leading)
+            VStack(alignment: .leading, spacing: 6) {
+              RoundedRectangle(cornerRadius: 5).fill(previewCard).frame(height: 22)
+              HStack(spacing: 5) {
+                Circle().fill(appearance.accent).frame(width: 7, height: 7)
+                RoundedRectangle(cornerRadius: 2).fill(previewText.opacity(0.55)).frame(width: 84, height: 5)
+              }
+              RoundedRectangle(cornerRadius: 5).fill(previewCard).frame(height: 18)
+            }
+          }
+          .padding(10)
+        }
+
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+              .font(.system(size: 13.5, weight: .semibold))
+              .foregroundStyle(appearance.ink)
+            Text(subtitle)
+              .font(.system(size: 11))
+              .foregroundStyle(appearance.muted)
+              .lineLimit(2)
+          }
+          Spacer(minLength: 6)
+          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 16))
+            .foregroundStyle(selected ? appearance.accent : appearance.dim)
+        }
+      }
+      .padding(12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.5 : 0.5)
+      )
+    }
+    .buttonStyle(.plain)
+  }
+
+  // MARK: - Step 2: Harnesses & Model
+
+  private var harnessesAndModelStep: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      VStack(alignment: .leading, spacing: 4) {
+        HStack {
+          Text("Auto-Detected Harnesses & Model")
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(appearance.ink)
+          Spacer()
+          Button {
+            Task {
+              await codingClient.discoverHarnesses()
+              await vm.refreshSetupStatus(supervisor: supervisor)
+            }
+          } label: {
+            if codingClient.isDiscovering {
+              ProgressView().controlSize(.mini)
+            } else {
+              Label("Re-scan", systemImage: "arrow.clockwise")
+                .font(.system(size: 11.5, weight: .medium))
+            }
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+        Text("OpenAGI detects installed local coding agents automatically and configures your Supervisor model right here.")
+          .font(.system(size: 12.5))
+          .foregroundStyle(appearance.inkSecondary)
+      }
+
+      LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+        ForEach(CodingHarnessCatalog.allSources) { source in
+          let info = codingClient.discoveredHarnesses[source.id]
+          let detected = info?.detected == true
+          HStack(spacing: 8) {
+            Image(systemName: detected ? "checkmark.circle.fill" : source.icon)
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(detected ? appearance.accent : appearance.muted)
+              .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+              Text(source.label)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+                .lineLimit(1)
+              Text(detected
+                   ? (info?.sessionCount.map { "\($0) sessions" } ?? "Detected")
+                   : "Not found")
+                .font(.system(size: 10.5))
+                .foregroundStyle(detected ? appearance.accent : appearance.muted)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 8)
+          .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+              .strokeBorder(detected ? appearance.accent.opacity(0.4) : appearance.edge, lineWidth: detected ? 0.8 : 0.5)
+          )
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Text("Supervisor Model Provider")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(appearance.muted)
+          Spacer()
+          if let active = supervisor.activeProvider, !active.isEmpty {
+            Text("Active: \(supervisor.activeModelLabel)")
+              .font(.system(size: 11, design: .monospaced))
+              .foregroundStyle(appearance.accent)
+          }
+        }
+
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
+          ForEach(OnboardingModelProvider.allCases) { provider in
+            let selected = vm.selectedProvider == provider
+            Button {
+              vm.selectedProvider = provider
+              vm.modelFeedback = nil
+            } label: {
+              HStack(spacing: 8) {
+                Image(systemName: provider.icon)
+                  .font(.system(size: 12, weight: .medium))
+                  .foregroundStyle(selected ? appearance.accent : appearance.muted)
+                  .frame(width: 16)
+                VStack(alignment: .leading, spacing: 1) {
+                  HStack(spacing: 5) {
+                    Text(provider.title)
+                      .font(.system(size: 12, weight: .semibold))
+                      .foregroundStyle(appearance.ink)
+                      .lineLimit(1)
+                    if let badge = providerAvailabilityBadge(provider) {
+                      Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(appearance.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(appearance.accentSoft, in: Capsule())
+                    }
+                  }
+                  Text(provider.subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(appearance.muted)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+              }
+              .padding(.horizontal, 10)
+              .padding(.vertical, 8)
+              .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                  .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.2 : 0.5)
+              )
+            }
+            .buttonStyle(.plain)
+          }
+        }
+
+        if vm.selectedProvider.requiresAPIKey {
+          SecureField(
+            vm.selectedProvider == .anthropic ? "sk-ant-… (Anthropic API Key)" : "sk-… (OpenAI API Key)",
+            text: $vm.apiKeyDraft
+          )
+          .textFieldStyle(.roundedBorder)
+          .font(.system(size: 12.5))
+        } else if vm.selectedProvider == .local {
+          HStack(spacing: 8) {
+            TextField("Base URL (e.g. http://127.0.0.1:11434/v1)", text: $vm.localBaseURLDraft)
+              .textFieldStyle(.roundedBorder)
+              .font(.system(size: 12))
+            TextField("Model (e.g. llama3.2)", text: $vm.localModelDraft)
+              .textFieldStyle(.roundedBorder)
+              .font(.system(size: 12))
+              .frame(width: 170)
+          }
+        }
+
+        HStack(spacing: 8) {
+          WorkspaceActionButton(prominent: false, small: true) {
+            Task { await vm.testSelectedModel() }
+          } label: {
+            if vm.isTestingModel {
+              HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Testing…")
+              }
+            } else {
+              Label("Test Connection", systemImage: "bolt.horizontal")
+            }
+          }
+          .disabled(vm.isTestingModel || vm.isSavingModel)
+
+          WorkspaceActionButton(prominent: true, small: true) {
+            Task { _ = await vm.saveSelectedModel(supervisor: supervisor) }
+          } label: {
+            if vm.isSavingModel {
+              HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Saving…")
+              }
+            } else {
+              Label(vm.modelSaved ? "Saved" : "Save Provider", systemImage: vm.modelSaved ? "checkmark.circle.fill" : "checkmark")
+            }
+          }
+          .disabled(vm.isTestingModel || vm.isSavingModel)
+
+          if let fb = vm.modelFeedback {
+            Text(fb.text)
+              .font(.system(size: 11.5))
+              .foregroundStyle(fb.isError ? appearance.alert : appearance.accent)
+              .lineLimit(2)
+          }
+        }
+      }
+    }
+  }
+
+  private func providerAvailabilityBadge(_ provider: OnboardingModelProvider) -> String? {
+    switch provider {
+    case .claudeCli: return supervisor.claudeCliAvailable ? "Ready" : nil
+    case .codexCli: return supervisor.codexCliAvailable ? "Ready" : nil
+    case .chatgpt: return supervisor.chatgptSignedIn ? "Signed in" : nil
+    case .anthropic: return supervisor.anthropicConfigured ? "Saved" : nil
+    case .onDevice:
+      if vm.setupStatus?.onDevice == true { return "Ready" }
+      return nil
+    default:
+      return nil
+    }
+  }
+
+  // MARK: - Step 3: 1-Click Import & Remote Daemons
+
+  private var importSessionsStep: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      HStack(alignment: .top) {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("1-Click Import All Sessions")
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(appearance.ink)
+          Text("Pull existing workspaces and transcripts across all 6 coding harnesses into OpenAGI's unified search index.")
+            .font(.system(size: 12.5))
+            .foregroundStyle(appearance.inkSecondary)
+        }
+        Spacer(minLength: 8)
+        HStack(spacing: 5) {
+          Image(systemName: "lock.shield.fill")
+            .font(.system(size: 10.5))
+          Text("Read-only · secrets stripped")
+            .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(appearance.accent)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(appearance.accentSoft, in: Capsule())
+        .overlay(Capsule().strokeBorder(appearance.accentBorder, lineWidth: 0.5))
+      }
+
+      LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+        ForEach(CodingHarnessCatalog.allSources) { src in
+          let active = vm.selectedImportSources.contains(src.id)
+          let detected = codingClient.discoveredHarnesses[src.id]?.detected == true
+          Button {
+            if active {
+              vm.selectedImportSources.remove(src.id)
+            } else {
+              vm.selectedImportSources.insert(src.id)
+            }
+          } label: {
+            HStack(spacing: 6) {
+              Image(systemName: src.icon)
+                .font(.system(size: 11.5, weight: .semibold))
+              Text(src.label)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+              Spacer(minLength: 0)
+              if detected {
+                Circle()
+                  .fill(appearance.accent)
+                  .frame(width: 6, height: 6)
+              }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(active ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(active ? appearance.accent.opacity(0.6) : appearance.edge, lineWidth: active ? 1 : 0.5)
+            )
+            .foregroundStyle(active ? appearance.ink : appearance.muted)
+          }
+          .buttonStyle(.plain)
+        }
+      }
+
+      HStack {
+        Toggle("Include archived sessions", isOn: $vm.includeArchived)
+          .font(.system(size: 12))
+          .foregroundStyle(appearance.inkSecondary)
+        Spacer()
+        Button("Refresh Preview") {
+          Task {
+            await codingClient.previewImport(
+              sources: Array(vm.selectedImportSources).sorted(),
+              includeArchived: vm.includeArchived
+            )
+          }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(codingClient.isImporting || vm.selectedImportSources.isEmpty)
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        if codingClient.isImporting && codingClient.importPreview == nil {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Scanning workspaces and sessions across selected harnesses…")
+              .font(.system(size: 12))
+              .foregroundStyle(appearance.muted)
+          }
+        } else if let preview = codingClient.importPreview {
+          HStack(spacing: 12) {
+            previewStat(title: "New Sessions", value: "\(preview.counts.newChats)")
+            previewStat(title: "Updates", value: "\(preview.counts.updatedChats)")
+            previewStat(title: "Deduped", value: "\(preview.counts.dedupedAliases)")
+            previewStat(title: "Secrets Stripped", value: "\(preview.privacy.skippedSecretFiles.count + preview.privacy.redactedTokens)")
+          }
+          Text(CodingWorkspaceProjection.previewSummaryLine(preview))
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.muted)
+        } else if let banner = vm.importCompletedBanner {
+          HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+              .foregroundStyle(appearance.accent)
+            Text(banner)
+              .font(.system(size: 12.5, weight: .medium))
+              .foregroundStyle(appearance.ink)
+          }
+        } else {
+          Text("Click Refresh Preview or Import Everything to scan your local harnesses.")
+            .font(.system(size: 12))
+            .foregroundStyle(appearance.muted)
+        }
+
+        if let err = codingClient.errorMessage, !err.isEmpty {
+          Text(err)
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.alert)
+        }
+
+        HStack(spacing: 10) {
+          WorkspaceActionButton(prominent: true, small: false) {
+            vm.importCompletedBanner = nil
+            Task {
+              let ok = await codingClient.runImport(
+                sources: Array(vm.selectedImportSources).sorted(),
+                includeArchived: vm.includeArchived
+              )
+              if ok {
+                let count = (codingClient.lastImportJob?.counts?.newChats ?? 0) + (codingClient.lastImportJob?.counts?.updatedChats ?? 0)
+                vm.importCompletedBanner = count > 0
+                  ? "Imported \(count) session\(count == 1 ? "" : "s") into OpenAGI (read-only · secrets stripped)."
+                  : "All selected harness sessions are up to date."
+              }
+            }
+          } label: {
+            if codingClient.isImporting {
+              HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Importing…")
+              }
+            } else {
+              Label("Import Everything (1-Click)", systemImage: "square.and.arrow.down.fill")
+            }
+          }
+          .disabled(codingClient.isImporting || vm.selectedImportSources.isEmpty)
+        }
+      }
+      .padding(14)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+
+      remoteDaemonsSection
+    }
+  }
+
+  private func previewStat(title: String, value: String) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Text(value)
+        .font(.system(size: 16, weight: .bold).monospacedDigit())
+        .foregroundStyle(appearance.ink)
+      Text(title)
+        .font(.system(size: 10.5))
+        .foregroundStyle(appearance.muted)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var remoteDaemonsSection: some View {
+    let remoteNodes = infraStore.nodes.filter { !$0.isSelf }
+    let discovered = codingClient.discoveredRemoteDaemons
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Label("Remote Daemons & Hosts", systemImage: "server.rack")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+        Spacer()
+        Button(vm.showPairRemoteInstructions ? "Hide Pair Instructions" : "Pair Remote Host") {
+          withAnimation(.easeInOut(duration: 0.15)) {
+            vm.showPairRemoteInstructions.toggle()
+          }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+      }
+
+      if remoteNodes.isEmpty && discovered.isEmpty {
+        Text("No paired remote daemons yet. Pair another Mac or Linux box to supervise agents across machines.")
+          .font(.system(size: 11.5))
+          .foregroundStyle(appearance.muted)
+      } else {
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(remoteNodes) { node in
+            HStack(spacing: 8) {
+              Circle()
+                .fill(node.isOnline ? appearance.accent : appearance.alert)
+                .frame(width: 7, height: 7)
+              Text(node.displayName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(appearance.ink)
+              if let platform = node.platform {
+                Text(platform)
+                  .font(.system(size: 10.5))
+                  .foregroundStyle(appearance.muted)
+              }
+              Spacer()
+              Text(node.isOnline ? "Online" : "Offline")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(node.isOnline ? appearance.accent : appearance.muted)
+            }
+          }
+          ForEach(discovered) { daemon in
+            HStack(spacing: 8) {
+              Circle()
+                .fill(daemon.isOnline ? appearance.accent : appearance.muted)
+                .frame(width: 7, height: 7)
+              Text(daemon.name)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(appearance.ink)
+              if let url = daemon.url {
+                Text(url)
+                  .font(.system(size: 10.5, design: .monospaced))
+                  .foregroundStyle(appearance.muted)
+                  .lineLimit(1)
+              }
+              Spacer()
+            }
+          }
+        }
+      }
+
+      if vm.showPairRemoteInstructions {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("On your remote Mac or Linux machine, run:")
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.inkSecondary)
+          HStack {
+            Text("openagi join http://<this-mac-tailscale-ip>:43210")
+              .font(.system(size: 11.5, design: .monospaced))
+              .foregroundStyle(appearance.ink)
+              .textSelection(.enabled)
+            Spacer()
+            Button("Copy") {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString("openagi join http://<this-mac-tailscale-ip>:43210", forType: .string)
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 7)
+          .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+  }
+
+  // MARK: - Step 4: Companion & Permissions
+
+  private var companionAndPermissionsStep: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Companion & macOS Permissions")
+          .font(.system(size: 18, weight: .bold))
+          .foregroundStyle(appearance.ink)
+        Text("Optionally pair your iPhone or smart glasses and verify voice & accessibility permissions.")
+          .font(.system(size: 12.5))
+          .foregroundStyle(appearance.inkSecondary)
+      }
+
+      HStack(spacing: 12) {
+        Image(systemName: "iphone.and.arrow.forward")
+          .font(.system(size: 20, weight: .medium))
+          .foregroundStyle(appearance.accent)
+          .frame(width: 38, height: 38)
+          .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Connect iPhone / Duo")
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(appearance.ink)
+          Text("Approve agent actions, reply by voice, and sync Supervisor chat on iOS.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.muted)
+        }
+        Spacer(minLength: 8)
+        WorkspaceActionButton(prominent: false, small: true) {
+          PhonePairingWindowController.shared.show(state: app)
+        } label: {
+          Label("Pair iPhone…", systemImage: "qrcode")
+        }
+      }
+      .padding(14)
+      .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+
+      VStack(spacing: 0) {
+        permissionRow(
+          title: "Microphone",
+          subtitle: "Used for Push-to-Talk dictation and Supervisor voice calls.",
+          icon: "mic",
+          granted: vm.microphoneGranted,
+          actionTitle: "Allow Mic"
+        ) {
+          vm.requestMicrophoneAccess()
+        }
+        Rectangle().fill(appearance.edge).frame(height: 0.5)
+        permissionRow(
+          title: "Accessibility",
+          subtitle: "Lets OpenAGI read focused window context and route replies cleanly.",
+          icon: "accessibility",
+          granted: permissions.accessibilityGranted,
+          actionTitle: "Allow Access"
+        ) {
+          permissions.requestAccessibilityFromPermissionButton()
+          if !permissions.accessibilityGranted {
+            permissions.openAccessibilitySettings()
+          }
+        }
+      }
+      .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+    }
+  }
+
+  private func permissionRow(
+    title: String,
+    subtitle: String,
+    icon: String,
+    granted: Bool,
+    actionTitle: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    HStack(spacing: 12) {
+      Image(systemName: granted ? "checkmark.circle.fill" : icon)
+        .font(.system(size: 16, weight: .semibold))
+        .foregroundStyle(granted ? appearance.accent : appearance.muted)
+        .frame(width: 24)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+        Text(subtitle)
+          .font(.system(size: 11.5))
+          .foregroundStyle(appearance.muted)
+      }
+      Spacer(minLength: 8)
+      if granted {
+        Text("Granted")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.accent)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4)
+          .background(appearance.accentSoft, in: Capsule())
+      } else {
+        WorkspaceActionButton(prominent: false, small: true, action: action) {
+          Text(actionTitle)
+        }
+      }
+    }
+    .padding(14)
+  }
+
+  // MARK: - Footer
+
+  private var footerBar: some View {
+    HStack {
+      if vm.step != .lookAndFeel {
+        Button("Back") {
+          if let prev = WorkspaceOnboardingViewModel.Step(rawValue: vm.step.rawValue - 1) {
+            withAnimation(.easeInOut(duration: 0.15)) { vm.step = prev }
+          }
+        }
+        .buttonStyle(.bordered)
+      } else {
+        Button("Skip for now") {
+          finishOnboarding()
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 12))
+        .foregroundStyle(appearance.muted)
+      }
+
+      Spacer()
+
+      if vm.step == .companionAndPermissions {
+        WorkspaceActionButton(prominent: true, small: false) {
+          finishOnboarding()
+        } label: {
+          Label("Enter OpenAGI", systemImage: "arrow.right")
+        }
+      } else {
+        WorkspaceActionButton(prominent: true, small: false) {
+          if let next = WorkspaceOnboardingViewModel.Step(rawValue: vm.step.rawValue + 1) {
+            withAnimation(.easeInOut(duration: 0.15)) { vm.step = next }
+          }
+        } label: {
+          Label("Continue", systemImage: "arrow.right")
+        }
+      }
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 12)
+    .background(appearance.sidebarBg)
+  }
+
+  private func finishOnboarding() {
+    UserDefaults.standard.set(true, forKey: WorkspaceOnboardingViewModel.completedDefaultsKey)
+    onComplete()
+  }
+}

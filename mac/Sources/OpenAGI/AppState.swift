@@ -258,8 +258,8 @@ final class AppState: ObservableObject {
       }
       if h.firstRun == true && !offeredSetupThisLaunch {
         offeredSetupThisLaunch = true
-        notify(title: "Welcome to OpenAGI", body: "Two minutes of setup and your agent is live.", path: "/setup")
-        openDashboard(path: "/setup")
+        notify(title: "Welcome to OpenAGI", body: "Set up your look, harnesses, and model right inside OpenAGI.", path: "/")
+        SupervisorWindowController.shared.showOnboarding()
       } else if h.firstRun != true && providerSetupStatus == .needsSetup && !offeredSetupThisLaunch {
         // Partially-configured install (auth token saved, model key missing —
         // isFirstRun() is false but the agent can't think). Nudge once per

@@ -697,8 +697,34 @@ enum WorkspaceMarkdownBlock: Equatable {
   case codeBlock(language: String?, code: String)
 }
 
+private final class ParsedMarkdownBox: NSObject {
+  let blocks: [WorkspaceMarkdownBlock]
+  init(_ blocks: [WorkspaceMarkdownBlock]) { self.blocks = blocks }
+}
+
 enum WorkspaceMarkdownParser {
+  private static let cache: NSCache<NSString, ParsedMarkdownBox> = {
+    let c = NSCache<NSString, ParsedMarkdownBox>()
+    c.countLimit = 400
+    c.totalCostLimit = 4 * 1024 * 1024
+    return c
+  }()
+
   static func parse(_ text: String) -> [WorkspaceMarkdownBlock] {
+    if text.isEmpty { return [] }
+    let cacheable = text.utf8.count <= 65_536
+    let key = cacheable ? (text as NSString) : nil
+    if let key, let cached = cache.object(forKey: key) {
+      return cached.blocks
+    }
+    let blocks = parseUncached(text)
+    if let key {
+      cache.setObject(ParsedMarkdownBox(blocks), forKey: key, cost: max(1, text.utf8.count))
+    }
+    return blocks
+  }
+
+  private static func parseUncached(_ text: String) -> [WorkspaceMarkdownBlock] {
     var blocks: [WorkspaceMarkdownBlock] = []
     let lines = text.components(separatedBy: "\n")
     var paragraphLines: [String] = []
