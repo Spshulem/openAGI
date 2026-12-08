@@ -1262,6 +1262,7 @@ export class FleetSupervisor {
       const executor = this.deps.executor ?? createExecutor({
         config: this.config, run: this.deps.run, store: this.store, handoffBlobs: this.handoffBlobs, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
         workbenchDelivery: this.deps.workbenchDelivery ?? ((opts) => deliverWorkbench({ ...opts, client: this.runtime?.workbench ?? null })),
+        codingDelivery: this.deps.codingDelivery ?? ((opts) => this._deliverCodingThread(opts)),
         refreshThread: (thread) => this.refreshThread(thread),
         ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()],
         // A relay delivery's own model request is metered (never paused: it
@@ -5555,6 +5556,59 @@ export class FleetSupervisor {
       return await promise;
     }
     return await this._deliverOwnerMessage(threadKey, text, { ...opts, key });
+  }
+
+  async _deliverCodingThread({ thread, text, queue = false } = {}) {
+    const rawKey = String(thread?.key ?? "").trim();
+    const chatId = String(thread?.id ?? (rawKey.startsWith("coding:") ? rawKey.slice("coding:".length) : "")).trim();
+    if (!chatId) {
+      return { status: "blocked", detail: "Missing OpenAGI coding chat id." };
+    }
+    const chatQueue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.() ?? null;
+    const writeRouter = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.() ?? null;
+    const requestId = `fleet_${Date.now()}_${randomBytes(4).toString("hex")}`;
+    if (chatQueue && typeof chatQueue.enqueue === "function") {
+      try {
+        const enq = chatQueue.enqueue(chatId, {
+          requestId,
+          text,
+          senderDevice: "fleet",
+          sendNow: queue === false
+        });
+        if (typeof chatQueue.drain === "function") {
+          chatQueue.drain(chatId).catch(() => {});
+        }
+        return {
+          status: "sent",
+          chatId,
+          requestId: enq?.receipt?.requestId ?? requestId,
+          detail: "queued via OpenAGI native coding queue"
+        };
+      } catch (err) {
+        return {
+          status: "blocked",
+          detail: clampText(redactSecrets(String(err?.message ?? err ?? "coding queue error")), 180)
+        };
+      }
+    }
+    if (writeRouter && typeof writeRouter.sendTurn === "function") {
+      try {
+        const res = await writeRouter.sendTurn({ chatId, requestId, text, senderDevice: "fleet" });
+        return {
+          status: "sent",
+          chatId,
+          requestId,
+          result: res,
+          detail: "sent via OpenAGI native coding write router"
+        };
+      } catch (err) {
+        return {
+          status: "blocked",
+          detail: clampText(redactSecrets(String(err?.message ?? err ?? "coding write router error")), 180)
+        };
+      }
+    }
+    return { status: "blocked", detail: "OpenAGI native coding runner is unavailable for this chat." };
   }
 
   async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false } = {}) {

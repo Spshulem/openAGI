@@ -342,7 +342,7 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
 // Antigravity server ({ address } and its csrf token) agentapi talks to.
 // onModelCall({ stage, ok, model }): told of each model request a delivery
 // makes itself (the SendMessage relay's claude -p), for the usage meter.
-export function createExecutor({ config, run, paseoDelivery = deliverPaseo, workbenchDelivery = deliverWorkbench, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
+export function createExecutor({ config, run, paseoDelivery = deliverPaseo, workbenchDelivery = deliverWorkbench, codingDelivery = null, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
   const runner = run ?? runCommand;
   // An injected run (tests, dry harnesses) also serves the background routes.
   const background = spawnBackground ?? (run ? run : spawnWithTail);
@@ -799,6 +799,22 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
         const result = await workbenchDelivery({ config, thread, text, ownerChoice });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
+      }
+      finally { active.delete(thread.key); }
+    }
+    if (step.coding) {
+      if (typeof codingDelivery !== "function") return blocked("OpenAGI native coding runner is unavailable for this chat.");
+      active.add(thread.key);
+      try {
+        const result = await codingDelivery({ config, thread, text, queue, ownerChoice });
+        const status = ["sent", "failed", "blocked", "queued"].includes(result?.status) ? result.status : "failed";
+        const detail = detailText(result?.detail || status);
+        const id = journal(actionId, { ...base, status, detail, finishedAt: new Date().toISOString() });
+        return { ...result, status, route: base.route, detail, actionId: id };
+      } catch (error) {
+        const detail = detailText(`coding delivery failed: ${error?.message ?? error}`);
+        const id = journal(actionId, { ...base, status: "failed", detail, finishedAt: new Date().toISOString() });
+        return { status: "failed", route: base.route, detail, actionId: id };
       }
       finally { active.delete(thread.key); }
     }
