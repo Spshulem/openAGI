@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo", "workbench"]);
+export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "coding"]);
 // The one list every thread-key matcher is built from (server routes, the
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
@@ -39,7 +39,7 @@ export function isSelfThread(thread, config) {
 }
 
 // What the owner calls each kind's app in questions and labels.
-export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo", workbench: "Workbench" });
+export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo", workbench: "Workbench", coding: "OpenAGI" });
 
 export function kindName(kind) {
   return KIND_NAMES[kind] ?? "Agent";
@@ -62,7 +62,7 @@ export const STATES = Object.freeze([
 export const ACTIONS = Object.freeze(["none", "wait", "nudge", "escalate-manager", "ask-user"]);
 export const MODES = Object.freeze(["observe", "propose", "auto"]);
 // antigravity-send: agentapi send-message, the Antigravity app's own API.
-export const ROUTES = Object.freeze(["codex-exec", "peer-relay", "claude-resume", "computer-use", "antigravity-send", "paseo-send", "workbench-send"]);
+export const ROUTES = Object.freeze(["codex-exec", "peer-relay", "claude-resume", "computer-use", "antigravity-send", "paseo-send", "workbench-send", "coding-send"]);
 // How supervisor text reaches a thread. "cli" is the original set of routes;
 // "computer-use" types into the app that shows the thread and never runs a
 // CLI; "computer-use-first" types when computer use is ready, else falls back.
@@ -796,6 +796,16 @@ export function openChatFor(thread) {
       serverId: thread.meta?.serverId ?? parsed?.serverId,
       agentId: thread.id ?? parsed?.agentId,
       note: "Open this existing chat on its Paseo host."
+    };
+  }
+  if (thread.kind === "coding") {
+    return {
+      app: "openagi",
+      url: null,
+      label: `${title || "OpenAGI chat"} (OpenAGI)`,
+      chatId: thread.meta?.chatId ?? thread.id ?? null,
+      provider: thread.meta?.provider ?? null,
+      note: "Native OpenAGI coding session."
     };
   }
   if (thread.kind === "workbench") {

@@ -288,9 +288,10 @@ function antigravityBusy(thread) {
 
 function checkPreconditions(thread, route, message, config, fallback = false, playbook = null) {
   if (!thread?.key) return "no thread";
-  if (["paseo-migrated", "paseo-discovery-unavailable"].includes(thread.excluded) || (config?.paseo?.enabled && config.paseo.only && thread.kind !== "paseo" && thread.kind !== "workbench")) return "chat is supervised through Paseo only";
+  if (["paseo-migrated", "paseo-discovery-unavailable"].includes(thread.excluded) || (config?.paseo?.enabled && config.paseo.only && thread.kind !== "paseo" && thread.kind !== "workbench" && thread.kind !== "coding")) return "chat is supervised through Paseo only";
   if (thread.kind === "paseo" && route !== "paseo-send") return "Paseo chats must use their native host and agent";
   if (thread.kind === "workbench" && route !== "workbench-send") return "Workbench sessions must use their native Workbench route";
+  if (thread.kind === "coding" && route !== "coding-send") return "OpenAGI native coding chats must use their native coding route";
   if (!ROUTES.includes(route)) return "no delivery route";
   if (!String(message ?? "").trim()) return "empty message";
   const self = selfBlock(thread, config, playbook);
@@ -299,7 +300,7 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
   // On a computer-use-only Mac no send ever runs a CLI, whatever an older
   // proposal or caller asked for.
   // agentapi is the Antigravity app's own API: it neither forks nor types.
-  if (config?.delivery === "computer-use" && route !== "computer-use" && route !== "antigravity-send" && route !== "paseo-send" && route !== "workbench-send" && !(fallback && config.backgroundRoutes?.includes(route))) return "computer-use delivery only: CLI routes are off";
+  if (config?.delivery === "computer-use" && route !== "computer-use" && route !== "antigravity-send" && route !== "paseo-send" && route !== "workbench-send" && route !== "coding-send" && !(fallback && config.backgroundRoutes?.includes(route))) return "computer-use delivery only: CLI routes are off";
   if (route === "computer-use") {
     // A Codex writer lock held by the desktop app is expected here; a running
     // turn is not. The UI re-checks for a Stop button before typing.
@@ -393,6 +394,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
 
   const plan = (thread, route, text) => {
     if (route === "paseo-send") return { paseo: true, describe: "send to the existing Paseo chat" };
+    if (route === "coding-send") return { coding: true, describe: "send to the native OpenAGI coding chat" };
     if (route === "workbench-send") return { workbench: true, describe: "send to the Workbench session" };
     if (route === "computer-use") {
       const target = uiTargetFor(thread);

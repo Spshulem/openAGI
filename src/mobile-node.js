@@ -160,6 +160,8 @@ const EXACT = new Set([
   "GET /coding/api/chats",
   "POST /coding/api/chats/start",
   "GET /coding/api/direct/status",
+  "GET /coding/api/migration-audit",
+  "POST /coding/api/paseo/takeover",
   "GET /coding/api/leases",
   "GET /coding/api/approvals",
   "GET /coding/api/search",
@@ -206,7 +208,7 @@ const PATTERNS = [
   { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) },
   // Canonical coding chat detail, paginated history, diff, queue receipts, approvals, verify-resumable, failover, and reply.
   { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/(?:events|diff|queue))?$/i },
-  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply|queue|failover)$/i },
+  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply|queue|failover|takeover)$/i },
   { method: "PATCH", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
   { method: "DELETE", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
   { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}\/send-now$/i },

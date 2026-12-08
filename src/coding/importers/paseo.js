@@ -9,6 +9,7 @@ import path from "node:path";
 import { repoFromRemote } from "../../fleet/contracts.js";
 import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
 import { provenanceKey } from "../store.js";
+import { findAntigravityTranscriptPathSync, parseAntigravityTranscriptChunk } from "./antigravity.js";
 import { findClaudeTranscriptPathSync, parseClaudeTranscriptChunk } from "./claude.js";
 import { findCodexRolloutPathSync, parseCodexRolloutChunk } from "./codex.js";
 
@@ -115,10 +116,80 @@ export function paseoTimelineEventIdToken(row, item = row?.item ?? row) {
   return null;
 }
 
+const MAX_SWITCHED_TIMELINE_ROWS = 2000;
+
+function redactObjectStrings(value) {
+  if (typeof value === "string") return redactCodingText(value).text;
+  if (Array.isArray(value)) return value.map((item) => redactObjectStrings(item));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactObjectStrings(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseSwitchedTimelineRows(paseoHome, agentId, { serverId, provider, updatedAt, startRowOffset = 0 } = {}) {
+  if (!paseoHome || !agentId) return { events: [], redactedTokens: 0, totalRows: 0 };
+  const safeId = String(agentId).trim();
+  if (!safeId || safeId.includes("..") || safeId.includes("/") || safeId.includes("\\")) {
+    return { events: [], redactedTokens: 0, totalRows: 0 };
+  }
+  const switchedPath = path.join(paseoHome, "switched-timelines", `${safeId}.json`);
+  if (!fs.existsSync(switchedPath)) return { events: [], redactedTokens: 0, totalRows: 0 };
+  const data = readJsonSafe(switchedPath);
+  if (!data || !Array.isArray(data.rows)) return { events: [], redactedTokens: 0, totalRows: 0 };
+
+  const start = Math.max(0, Number(startRowOffset) || 0);
+  const rows = data.rows.slice(start, start + MAX_SWITCHED_TIMELINE_ROWS);
+  const events = [];
+  let localRedacted = 0;
+  const fallbackCounts = new Map();
+
+  for (const row of rows) {
+    const item = row?.item ?? row;
+    if (!item || typeof item !== "object") continue;
+    const type = item.type;
+    if (type !== "user_message" && type !== "assistant_message" && type !== "error") continue;
+    const role = type === "user_message" ? "user" : type === "assistant_message" ? "assistant" : "system";
+    const rawText = String(item.text ?? item.message ?? "");
+    const red = redactCodingText(rawText);
+    localRedacted += red.redactedCount;
+    const ts = row.timestamp ?? item.timestamp ?? updatedAt;
+    let eventIdToken = paseoTimelineEventIdToken(row, item);
+    if (eventIdToken === undefined || eventIdToken === null || String(eventIdToken).trim() === "") {
+      const digest = crypto.createHash("sha256")
+        .update(`${type}\0${ts ?? ""}\0${red.text}`)
+        .digest("hex")
+        .slice(0, 16);
+      const dupIndex = (fallbackCounts.get(digest) ?? 0) + 1;
+      fallbackCounts.set(digest, dupIndex);
+      eventIdToken = dupIndex > 1 ? `h:${digest}:${dupIndex}` : `h:${digest}`;
+    }
+    events.push({
+      type: type === "error" ? "error" : "message",
+      role,
+      text: red.text,
+      executedBy: `linked:paseo:${provider ?? "agent"}`,
+      sourceEventKey: `paseo:${serverId}.${safeId}:switched:${eventIdToken}`,
+      ts
+    });
+  }
+
+  return {
+    events,
+    redactedTokens: localRedacted,
+    totalRows: data.rows.length
+  };
+}
+
 export async function scanPaseoSource({
   paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"),
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
   claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+  antigravityDir = process.env.ANTIGRAVITY_DIR || process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), ".gemini", "antigravity-cli"),
   hostNodeId = "local",
   serverId = "local",
   timelineFetcher = null,
@@ -217,6 +288,21 @@ export async function scanPaseoSource({
 
       const archivedAt = sanitized.archivedAt ?? null;
       const executionState = archivedAt ? "history_only" : "linked_live";
+      const pendingProviderHandoff = sanitized.pendingProviderHandoff != null
+        ? redactObjectStrings(stripSecretFields(sanitized.pendingProviderHandoff).value)
+        : null;
+      const runtimeMetadata = {
+        nativeHandle: sanitized.persistence?.nativeHandle ?? sanitized.persistence?.sessionId ?? null,
+        provider: sanitized.provider ?? sanitized.persistence?.provider ?? sanitized.runtimeInfo?.provider ?? null,
+        modeId: sanitized.persistence?.metadata?.modeId ?? sanitized.lastModeId ?? null,
+        thinkingOptionId: sanitized.persistence?.metadata?.thinkingOptionId ?? null,
+        lastStatus: sanitized.lastStatus ?? null,
+        requiresAttention: Boolean(sanitized.requiresAttention),
+        ...(pendingProviderHandoff != null ? { pendingProviderHandoff } : {}),
+        paseoAgentId: sanitized.id,
+        paseoServerId: serverId,
+        cwd: sanitized.cwd ?? ws?.cwd ?? null
+      };
 
       candidates.push({
         sourceKind: "paseo",
@@ -253,6 +339,7 @@ export async function scanPaseoSource({
           hostNodeId,
           externalRef: `${serverId}.${sanitized.id}`
         },
+        metadata: runtimeMetadata,
         prRefs,
         createdAt: sanitized.createdAt ?? updatedAt,
         updatedAt,
@@ -260,10 +347,11 @@ export async function scanPaseoSource({
         loadEvents: async ({ startByteOffset = 0, expectedInode = null } = {}) => {
           // Paseo v0.18.1 treats agent-timelines/ as obsolete: hydrate from
           // live Paseo RPC when available; otherwise fall back directly to the
-          // aliased local Codex/Claude transcript so Paseo-only imports still
-          // populate canonical history (Tier-1 sourceEventKey dedup prevents
-          // duplicates when Codex/Claude are also selected).
+          // aliased local Codex/Claude/Antigravity transcript and/or Paseo's
+          // switched-timelines/<agentId>.json so Paseo-only imports populate
+          // canonical history (Tier-1 sourceEventKey dedup prevents duplicates).
           if (typeof timelineFetcher !== "function") {
+            let providerResult = null;
             for (const alias of aliases) {
               if (alias.sourceKind === "codex" && alias.externalId) {
                 const rolloutPath = findCodexRolloutPathSync(codexHome, alias.externalId);
@@ -274,13 +362,14 @@ export async function scanPaseoSource({
                     sessionId: alias.externalId
                   });
                   const codexProvId = provenanceKey("codex", hostNodeId, alias.externalId);
-                  return {
+                  providerResult = {
                     events: parsed.events.map((ev) => ({ ...ev, provenanceId: ev.provenanceId ?? codexProvId })),
                     redactedTokens: parsed.redactedTokens,
                     nextByteOffset: parsed.nextByteOffset,
                     inode: parsed.inode,
                     providerFallback: "codex"
                   };
+                  break;
                 }
               }
               if (alias.sourceKind === "claude" && alias.externalId) {
@@ -293,17 +382,72 @@ export async function scanPaseoSource({
                     includeThinking
                   });
                   const claudeProvId = provenanceKey("claude", hostNodeId, alias.externalId);
-                  return {
+                  providerResult = {
                     events: parsed.events.map((ev) => ({ ...ev, provenanceId: ev.provenanceId ?? claudeProvId })),
                     redactedTokens: parsed.redactedTokens,
                     nextByteOffset: parsed.nextByteOffset,
                     inode: parsed.inode,
                     providerFallback: "claude"
                   };
+                  break;
+                }
+              }
+              if (alias.sourceKind === "antigravity" && alias.externalId) {
+                const agyPath = findAntigravityTranscriptPathSync(antigravityDir, alias.externalId);
+                if (agyPath) {
+                  const parsed = parseAntigravityTranscriptChunk(agyPath, {
+                    startByteOffset,
+                    expectedInode,
+                    sessionId: alias.externalId,
+                    includeThinking
+                  });
+                  const agyProvId = provenanceKey("antigravity", hostNodeId, alias.externalId);
+                  providerResult = {
+                    events: parsed.events.map((ev) => ({ ...ev, provenanceId: ev.provenanceId ?? agyProvId })),
+                    redactedTokens: parsed.redactedTokens,
+                    nextByteOffset: parsed.nextByteOffset,
+                    inode: parsed.inode,
+                    providerFallback: "antigravity"
+                  };
+                  break;
                 }
               }
             }
-            return { events: [], redactedTokens: 0 };
+
+            if (providerResult && providerResult.events.length > 0) {
+              if (startByteOffset === 0) {
+                const switched = parseSwitchedTimelineRows(paseoHome, sanitized.id, {
+                  serverId,
+                  provider: sanitized.provider ?? "agent",
+                  updatedAt
+                });
+                if (switched.events.length > 0) {
+                  const seenKeys = new Set(providerResult.events.map((e) => e.sourceEventKey).filter(Boolean));
+                  const merged = [...switched.events.filter((e) => !e.sourceEventKey || !seenKeys.has(e.sourceEventKey)), ...providerResult.events];
+                  return {
+                    ...providerResult,
+                    events: merged,
+                    redactedTokens: (providerResult.redactedTokens ?? 0) + switched.redactedTokens
+                  };
+                }
+              }
+              return providerResult;
+            }
+
+            const switched = parseSwitchedTimelineRows(paseoHome, sanitized.id, {
+              serverId,
+              provider: sanitized.provider ?? "agent",
+              updatedAt,
+              startRowOffset: providerResult ? 0 : startByteOffset
+            });
+            if (switched.events.length > 0) {
+              return {
+                events: switched.events,
+                redactedTokens: (providerResult?.redactedTokens ?? 0) + switched.redactedTokens,
+                ...(providerResult ? { nextByteOffset: providerResult.nextByteOffset, inode: providerResult.inode, providerFallback: providerResult.providerFallback } : {})
+              };
+            }
+            return providerResult ?? { events: [], redactedTokens: 0 };
           }
           const rows = await timelineFetcher({ serverId, agentId: sanitized.id, record: sanitized });
           const events = [];

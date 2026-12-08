@@ -3,6 +3,7 @@
 // single-writer leases, idempotent approvals, read-only diff, and failover).
 
 import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
 import { CodingAuthBrokerError } from "./auth-broker.js";
@@ -22,6 +23,7 @@ import { CodingQueueError } from "./queue.js";
 import { redactCodingText } from "./redact.js";
 import { CODING_IMPORT_CAPABILITY_ID, pullRemoteImport } from "./remote-import.js";
 import { isValidChatId } from "./store.js";
+import { batchPaseoTakeover, buildMigrationAudit, takeoverChat } from "./takeover.js";
 import { WriteRouteRefusedError } from "./write-router.js";
 
 const PREFIX = "/coding/api/";
@@ -146,6 +148,7 @@ export function createCodingRoute({
   browserBroker = null,
   authBroker = null,
   dataDir = null,
+  cronJobsPath = null,
   nodeDispatch = null,
   nodeRegistry = null,
   supervisorStore = null,
@@ -154,6 +157,11 @@ export function createCodingRoute({
   importerOptions = () => ({}),
   failoverCallbacks = () => ({})
 } = {}) {
+  const resolveCronJobsPath = () => cronJobsPath ?? path.join(dataDir ?? resolveDataDir(), "cron", "jobs.json");
+  const resolvePaseoHome = (opts = {}) => opts?.roots?.paseoHome
+    ?? opts?.env?.PASEO_HOME
+    ?? process.env.PASEO_HOME
+    ?? path.join(opts?.homeDir ?? os.homedir(), ".paseo");
   return async function codingRoute(method, pathname, url, readBody, { actor = "owner", principal = null, headers = {} } = {}) {
     if (!pathname.startsWith(PREFIX)) return null;
     if (!store) return fail(503, "Coding workspace store is unavailable.");
@@ -242,6 +250,44 @@ export function createCodingRoute({
       if (parts.length === 2 && parts[0] === "direct" && parts[1] === "status") {
         if (method !== "GET") return fail(405, "Use GET.");
         return ok({ direct: directRunner?.status?.() ?? { enabled: false, allowlistedNodes: [], activeTurnChatIds: [] } });
+      }
+
+      // GET /coding/api/migration-audit
+      if (parts.length === 1 && parts[0] === "migration-audit") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const opts = importerOptions();
+        const fleet = typeof fleetSupervisor === "function" ? fleetSupervisor() : fleetSupervisor;
+        const audit = buildMigrationAudit({
+          store,
+          directRunner,
+          fleetSupervisor: fleet,
+          paseoHome: resolvePaseoHome(opts),
+          cronJobsPath: resolveCronJobsPath()
+        });
+        return ok(audit);
+      }
+
+      // POST /coding/api/paseo/takeover
+      if (parts.length === 2 && parts[0] === "paseo" && parts[1] === "takeover") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const body = (await readBody?.()) ?? {};
+        const opts = importerOptions();
+        const localId = typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId);
+        const fleet = typeof fleetSupervisor === "function" ? fleetSupervisor() : fleetSupervisor;
+        const res = batchPaseoTakeover({
+          store,
+          directRunner,
+          chatQueue,
+          fleetSupervisor: fleet,
+          paseoHome: typeof body.paseoHome === "string" && body.paseoHome.trim() ? body.paseoHome.trim() : resolvePaseoHome(opts),
+          cronJobsPath: resolveCronJobsPath(),
+          hostNodeId: body.hostNodeId ?? localId,
+          localHostNodeId: localId,
+          includeSchedules: body.includeSchedules !== false,
+          enableDirectRunner: body.enableDirectRunner !== false,
+          ...(opts.isDirectory ? { isDirectory: opts.isDirectory } : {})
+        });
+        return ok(res);
       }
 
       // POST /coding/api/chats/start (Direct-run pilot chat in isolated worktree)
@@ -386,6 +432,32 @@ export function createCodingRoute({
           }
           const diff = await readWorktreeDiff({ cwd: workspace.cwd });
           return ok({ chatId, hostNodeId, ...diff });
+        }
+
+        // POST /coding/api/chats/:chatId/takeover
+        if (parts.length === 3 && parts[2] === "takeover") {
+          if (method !== "POST") return fail(405, "Use POST.");
+          const body = (await readBody?.()) ?? {};
+          const opts = importerOptions();
+          const res = directRunner && typeof directRunner.takeoverChat === "function"
+            ? directRunner.takeoverChat(chatId, {
+                enableNode: body.enableNode !== false,
+                ...(opts.isDirectory ? { isDirectory: opts.isDirectory } : {})
+              })
+            : takeoverChat({
+                store,
+                directRunner,
+                chatId,
+                enableNode: body.enableNode !== false,
+                ...(opts.isDirectory ? { isDirectory: opts.isDirectory } : {})
+              });
+          return ok({
+            ok: true,
+            chat: res.chat,
+            nativeSessionId: res.nativeSessionId,
+            resumeCommand: res.resumeCommand,
+            ...(res.alreadyDirect ? { alreadyDirect: true } : {})
+          });
         }
 
         // POST /coding/api/chats/:chatId/failover

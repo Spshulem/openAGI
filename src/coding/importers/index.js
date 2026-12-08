@@ -94,6 +94,7 @@ async function scanSelectedSources({
       paseoHome: roots.paseoHome ?? (process.env.PASEO_HOME || path.join(home, ".paseo")),
       codexHome: roots.codexHome ?? (process.env.CODEX_HOME || path.join(home, ".codex")),
       claudeHome: roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")),
+      antigravityDir: roots.antigravityDir ?? (process.env.ANTIGRAVITY_DIR || process.env.ANTIGRAVITY_HOME || path.join(home, ".gemini", "antigravity-cli")),
       hostNodeId,
       serverId: roots.paseoServerId ?? hostNodeId,
       timelineFetcher,
@@ -599,10 +600,12 @@ export async function runImport({
         ?? (chat.provenance ?? []).find((p) => p.role === "primary_writer")?.sourceKind
         ?? null;
       const isSecondaryBackfill = isRetiredPredecessor
+        || (chat.executionState === "direct_owned" && c.sourceKind !== "direct")
         || (chat.executionBinding?.runner === "paseo"
           && chat.executionState === "linked_live"
           && c.sourceKind !== "paseo");
       const isPrimarySource = !isRetiredPredecessor
+        && !(chat.executionState === "direct_owned" && c.sourceKind !== "direct")
         && (c.sourceKind === "paseo" || !existingPrimaryRunner || c.sourceKind === existingPrimaryRunner);
       const role = isSecondaryBackfill ? "transcript_backfill" : "primary_writer";
 

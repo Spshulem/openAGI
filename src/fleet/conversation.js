@@ -580,6 +580,67 @@ export async function readThreadConversation(thread, config, options = {}) {
   };
   const timeoutMs = options?.timeoutMs ?? LIVE_READ_TIMEOUT_MS;
 
+  if (thread.kind === "coding") {
+    const codingStore = options?.codingStore ?? null;
+    const chatId = thread.meta?.chatId
+      ?? thread.id
+      ?? (String(thread.key ?? "").startsWith("coding:") ? String(thread.key).slice("coding:".length).trim() : null);
+    if (codingStore && chatId && typeof codingStore.readEvents === "function") {
+      const rawLimit = options?.limit;
+      const effectiveLimit = rawLimit !== undefined && rawLimit !== null && Number.isFinite(Number(rawLimit))
+        ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(Number(rawLimit))))
+        : MAX_MESSAGES;
+      let beforeSeq = null;
+      const beforeRaw = typeof options?.before === "string" ? options.before.trim() : "";
+      if (beforeRaw) {
+        const seqMatch = /^(?:seq:)?(\d+)$/.exec(beforeRaw);
+        if (seqMatch) beforeSeq = Number(seqMatch[1]);
+      }
+
+      const fetchLimit = Math.min(500, Math.max(effectiveLimit, effectiveLimit * 2));
+      const page = codingStore.readEvents(chatId, {
+        limit: fetchLimit,
+        ...(Number.isInteger(beforeSeq) ? { beforeSeq } : {})
+      });
+      const rawEvents = Array.isArray(page?.events) ? page.events : [];
+      const mapped = [];
+      let anyTextTruncated = false;
+      for (const ev of rawEvents) {
+        if (!ev || (ev.type !== "message" && ev.type !== "error")) continue;
+        if (ev.role !== "user" && ev.role !== "assistant" && ev.type !== "error") continue;
+        const rawText = typeof ev.text === "string" ? ev.text : "";
+        if (!rawText.trim()) continue;
+        const clean = redactSecrets(rawText).trim();
+        const text = clean.slice(0, MAX_TEXT);
+        if (text.length < clean.length) anyTextTruncated = true;
+        mapped.push({
+          id: Number.isInteger(ev.seq) ? `seq:${ev.seq}` : String(ev.eventId ?? `idx:${mapped.length}`),
+          role: ev.role === "user" ? "user" : "assistant",
+          text,
+          at: toIso(ev.ts ?? ev.at)
+        });
+      }
+
+      const selected = mapped.length > effectiveLimit ? mapped.slice(-effectiveLimit) : mapped;
+      const slicedExtra = mapped.length > effectiveLimit;
+      const hasOlder = Boolean(page?.hasMore || slicedExtra);
+      const chatMeta = typeof codingStore.getChat === "function" ? codingStore.getChat(chatId) : null;
+      const totalCount = Math.max(Number(chatMeta?.eventCount ?? 0) || 0, selected.length);
+
+      return {
+        messages: selected,
+        truncated: Boolean(hasOlder || anyTextTruncated),
+        hasOlder,
+        oldestMessageId: selected[0]?.id ?? null,
+        totalCount,
+        unavailableReason: null
+      };
+    }
+    if (thread.lastUserText || thread.lastAgentFull || thread.lastAgentText) {
+      return lastExchange(thread, null, pageOpts);
+    }
+    return boundConversation([], false, null, pageOpts);
+  }
   if (thread.kind === "workbench") {
     const conv = thread.meta?.conversation ?? [];
     if (conv.length) return boundConversation(conv, false, null, pageOpts);
