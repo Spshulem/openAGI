@@ -34,9 +34,67 @@ function sanitizeToolPayloadText(rawPayload) {
   return { text: JSON.stringify(rawPayload ?? {}), strippedCount: 0 };
 }
 
+function scanLinuxProcLocksByInode(files, { isPidAlive = defaultIsPidAlive } = {}) {
+  const locked = new Set();
+  let raw;
+  try { raw = fs.readFileSync("/proc/locks", "utf8"); } catch { return locked; }
+  const inoToId = new Map();
+  for (const file of files) {
+    try {
+      const st = fs.statSync(file);
+      if (st?.ino) inoToId.set(String(st.ino), path.basename(file, ".lock"));
+    } catch { /* ignore vanished lock file */ }
+  }
+  if (inoToId.size === 0) return locked;
+  for (const line of raw.split("\n")) {
+    // Format: "992: FLOCK  ADVISORY  WRITE 427443 fc:01:201296915 0 EOF"
+    const m = /^\s*\d+:\s+\S+\s+\S+\s+\S+\s+(\d+)\s+[^:\s]+:[^:\s]+:(\d+)\b/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ino = m[2];
+    const id = inoToId.get(ino);
+    if (id && Number.isFinite(pid) && isPidAlive(pid)) {
+      locked.add(id);
+    }
+  }
+  return locked;
+}
+
+function scanLinuxProcWriterLocks(dir, files, wantedSet, { isPidAlive = defaultIsPidAlive } = {}) {
+  // 1. World-readable /proc/locks detects live flock()/fcntl() holders (e.g.
+  //    Paseo's codex app-server) even inside systemd PrivateTmp / NoNewPrivileges.
+  const locked = scanLinuxProcLocksByInode(files, { isPidAlive });
+  // 2. Also inspect accessible /proc/<pid>/fd symlinks so open-fd-only holders
+  //    (same-process tests or non-flock holders) are caught too.
+  const dirPrefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  let entries;
+  try { entries = fs.readdirSync("/proc"); } catch { return locked; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isFinite(pid)) continue;
+    if (myUid !== null) {
+      try { if (fs.statSync(`/proc/${name}`).uid !== myUid) continue; } catch { continue; }
+    }
+    let fds;
+    try { fds = fs.readdirSync(`/proc/${name}/fd`); } catch { continue; }
+    for (const fd of fds) {
+      let target;
+      try { target = fs.readlinkSync(`/proc/${name}/fd/${fd}`); } catch { continue; }
+      if (!target.startsWith(dirPrefix) || !target.endsWith(".lock")) continue;
+      const id = path.basename(target, ".lock");
+      if (wantedSet && !wantedSet.has(id)) continue;
+      if (isPidAlive(pid)) locked.add(id);
+    }
+  }
+  return locked;
+}
+
 // Synchronously inspect `<codexHome>/thread-writer-locks/<id>.lock` matching
-// `src/fleet/sources/codex.js:readWriterLocks`: if a lock file is present and
-// `lsof` confirms an alive holder (or `lsof` cannot answer), treat it as locked.
+// `src/fleet/sources/codex.js:readWriterLocks`: on Linux uses `/proc/locks`
+// (world-readable inside systemd sandboxes) + `/proc/<pid>/fd` (zero `lsof`
+// dependency); on macOS/other platforms uses `lsof`.
 export function discoverCodexWriterLocksSync(
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
   ids = null,
@@ -52,6 +110,11 @@ export function discoverCodexWriterLocksSync(
     .filter((name) => name.endsWith(".lock") && (!wanted || wanted.has(name.slice(0, -5))))
     .map((name) => path.join(dir, name));
   if (files.length === 0) return locked;
+
+  if (process.platform === "linux") {
+    const procLocks = scanLinuxProcWriterLocks(dir, files, wanted, { isPidAlive });
+    if (procLocks) return procLocks;
+  }
 
   let stdout = null;
   let lsofOk = false;

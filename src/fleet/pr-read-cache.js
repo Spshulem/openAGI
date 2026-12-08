@@ -45,10 +45,13 @@ export function prIsWaiting(pr, { explicit = false } = {}) {
   return false;
 }
 
+const ACTIVE_QUESTION_POLL_MS = 90_000;
+
 export class PrReadCache {
-  constructor({ now = () => Date.now(), pollMs = 5 * 60_000, idleProbeMs = 15 * 60_000, sparseMs = 2 * 60 * 60_000, sparseMax = 5, maxEntries = MAX_ENTRIES } = {}) {
+  constructor({ now = () => Date.now(), pollMs = ACTIVE_QUESTION_POLL_MS, idleProbeMs = 15 * 60_000, activeQuestionPollMs = ACTIVE_QUESTION_POLL_MS, sparseMs = 2 * 60 * 60_000, sparseMax = 5, maxEntries = MAX_ENTRIES } = {}) {
     this.now = now;
     this.pollMs = pollMs;
+    this.activeQuestionPollMs = Math.min(pollMs, activeQuestionPollMs);
     this.idleProbeMs = Math.max(pollMs, idleProbeMs);
     this.sparseMs = sparseMs;
     this.sparseMax = sparseMax;
@@ -101,12 +104,15 @@ export class PrReadCache {
     for (const ref of refs) {
       const entry = this.entries.get(ref);
       if (!entry?.pr) { full.push(ref); continue; }
-      entry.waiting = prIsWaiting(entry.pr, { explicit: waiting.has(ref) });
+      const explicitWait = waiting.has(ref);
+      entry.waiting = prIsWaiting(entry.pr, { explicit: explicitWait });
       if (entry.waiting) waitingCount += 1;
       if (FINAL_STATES.has(entry.pr.state)) { serve.set(ref, entry.pr); continue; }
       // A full read taken without a fingerprint cannot be compared: read again.
       if (!entry.fingerprint) { full.push(ref); continue; }
-      const every = entry.waiting ? this.pollMs : this.idleProbeMs;
+      const every = explicitWait
+        ? this.activeQuestionPollMs
+        : (entry.waiting ? this.pollMs : this.idleProbeMs);
       if (force || at - entry.checkedAt >= every) probe.push(ref);
       else serve.set(ref, entry.pr);
     }

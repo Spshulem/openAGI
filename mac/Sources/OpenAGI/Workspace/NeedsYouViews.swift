@@ -15,6 +15,9 @@ extension FleetQuestion {
       ? (nextAction ?? card?.decision ?? body)
       : (card?.decision ?? body)
     let prRef = card?.prRef ?? self.prRef
+    let prEvidence = prRef.map {
+      GitHubPRLink.markdown(ref: $0, explicitURL: card?.prUrl)
+    }
     return SupervisorNeedsYouDigest(
       headline: decisionHeadline ?? title,
       // Where it stands: the hub's short current state, else what changed.
@@ -24,7 +27,7 @@ extension FleetQuestion {
       blocker: decisionFact,
       decision: decision,
       recommendation: card?.recommendation ?? (isClarificationQuestion ? nil : nextAction),
-      evidence: [card?.currentState == nil ? nil : card?.whatChanged, displayAskContext, reviewNote, prRef.map { "Pull request \($0)" }]
+      evidence: [card?.currentState == nil ? nil : card?.whatChanged, displayAskContext, reviewNote, prEvidence]
     )
   }
 

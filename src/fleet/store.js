@@ -824,7 +824,9 @@ export class FleetStore {
       prRef: prRef ?? null,
       title: clampText(redactSecrets(title), this.limits.titleMax) || "(untitled)",
       // A card item's body is its whole question and its choices.
-      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : this.limits.bodyMax),
+      // Grouped delivery-failure summaries stay compact (220 chars max) so
+      // long per-member error lists never bloat the stored summary prose.
+      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : (kind === "deliver" ? Math.min(this.limits.bodyMax, 220) : this.limits.bodyMax)),
       options: normalizeOptions(options),
       playbook: playbook ?? null,
       kind: kind ?? null,
@@ -1750,10 +1752,18 @@ export class FleetStore {
   // ask would expire an hour later, never pushed, then stay quiet a day).
   _supersedeAgentAsk(key, fields, origin, head, now, contextSnapshot = null, mergeContext = null) {
     if (fields.kind !== "agent-ask" || !fields.threadKey) return null;
+    // Renewed goal gates (e.g. after editing doneCriteria) must get a fresh
+    // question ID instead of reusing an older/stale gate's ID in place.
+    if (String(key).startsWith("goal-gate:") || fields.meta?.goalContractId) return null;
     const askedAt = toMs(origin.agentAskedAt, null);
     if (askedAt === null) return null;
-    const older = this.state.questions.find((q) => q.status === "open" && q.kind === "agent-ask" && q.threadKey === fields.threadKey
-      && toMs(q.agentAskedAt, null) !== null && toMs(q.agentAskedAt, 0) < askedAt);
+    const older = this.state.questions.find((q) => {
+      if (q.status !== "open" || q.kind !== "agent-ask" || q.threadKey !== fields.threadKey) return false;
+      if (q.dedupeKey === key) return false;
+      if (String(q.dedupeKey ?? "").startsWith("goal-gate:") || q.meta?.goalContractId) return false;
+      const olderAt = toMs(q.agentAskedAt ?? q.createdAt, null);
+      return olderAt !== null && olderAt <= askedAt;
+    });
     if (!older) return null;
     const norm = (text) => String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
     // A merge ask about another PR is a new question, whatever its words.

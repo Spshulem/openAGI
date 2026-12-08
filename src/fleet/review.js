@@ -510,12 +510,26 @@ function relatedNamesPr(entry) {
   });
 }
 
+// PR merge/approval/review asks targeting the same canonical PR can close as
+// duplicates across threads: one decision card covers the PR.
+const PR_DECISION_ASK_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|ci\s+(?:green|red|pass(?:ed|ing)?|fail(?:ed|ing)?)|--admin)\b/i;
+const CONTRADICTORY_DUP_REASON_RE = /\b(?:duplicate\s+of|asks?\s+the\s+same\b|same\b[^.]{0,80}\bas\s+(?:open\s+)?question|open\s+question\s+fq_|fq_[a-z0-9_]+)/i;
+
+function isPrDecisionMeta(meta) {
+  if (!meta?.prRef) return false;
+  if (meta.kind === "ready" || meta.mergeAsk) return true;
+  if (meta.kind === "agent-ask") {
+    return PR_DECISION_ASK_RE.test(`${meta.title ?? ""} ${meta.body ?? ""}`);
+  }
+  return false;
+}
+
 // A duplicate closes only when the question it points at, followed down
 // any chain of duplicates, is kept (an open one outside the batch is);
 // otherwise nothing would be left. The kept one's answer reaches only its
 // own threads, so it must cover every thread of the duplicate — except when
-// both are `ready` PR-merge asks targeting the exact same PR, where a single
-// merge-approval card covers the PR regardless of which helper thread saw it.
+// both are PR merge/approval/review decisions targeting the exact same PR,
+// where a single decision card covers the PR regardless of which thread saw it.
 function settleDuplicates(verdicts, otherIds, keysById, metaById = new Map()) {
   const settled = new Map(verdicts);
   for (const verdict of verdicts.values()) {
@@ -532,16 +546,19 @@ function settleDuplicates(verdicts, otherIds, keysById, metaById = new Map()) {
     const targetKeys = keysById.get(targetId) ?? [];
     const srcMeta = metaById.get(verdict.id) ?? null;
     const dstMeta = metaById.get(targetId) ?? null;
-    const sameReadyPr = Boolean(
-      srcMeta?.kind === "ready"
-      && dstMeta?.kind === "ready"
-      && srcMeta.prRef
-      && dstMeta.prRef
+    const samePrDecision = Boolean(
+      isPrDecisionMeta(srcMeta)
+      && isPrDecisionMeta(dstMeta)
       && srcMeta.prRef.toLowerCase() === dstMeta.prRef.toLowerCase()
     );
-    const covered = sameReadyPr || (keysById.get(verdict.id) ?? []).every((key) => targetKeys.includes(key));
+    const covered = samePrDecision || (keysById.get(verdict.id) ?? []).every((key) => targetKeys.includes(key));
     if (kept && covered) settled.set(verdict.id, { ...verdict, duplicateOf: targetId });
-    else settled.set(verdict.id, { id: verdict.id, decision: "keep", category: "live", reason: verdict.reason });
+    else {
+      const reason = CONTRADICTORY_DUP_REASON_RE.test(String(verdict.reason ?? ""))
+        ? "kept: separate thread needs its own answer"
+        : verdict.reason;
+      settled.set(verdict.id, { id: verdict.id, decision: "keep", category: "live", reason });
+    }
   }
   return settled;
 }
@@ -607,6 +624,9 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
     question.id,
     {
       kind: question.kind ?? null,
+      mergeAsk: Boolean(question.mergeAsk),
+      title: question.title ?? "",
+      body: question.body ?? "",
       prRef: String(question.prRef ?? questionPrRefs(question)?.[0] ?? "").trim() || null
     }
   ]));

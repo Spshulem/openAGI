@@ -68,7 +68,7 @@ final class FleetNeedsYouMacTests: XCTestCase {
     XCTAssertEqual(digest.title, "Merge PR #412 and deploy the checkout redesign to production?")
     XCTAssertEqual(Array(digest.sections.map(\.kind).prefix(5)), [.goal, .state, .blocker, .decision, .recommendation])
     XCTAssertEqual(digest.reason, "Merging deploys to production. Only you can approve a production deploy.")
-    XCTAssertTrue(digest.sections(.evidence).contains { $0.text == "Pull request acme/atlas#412" })
+    XCTAssertTrue(digest.sections(.evidence).contains { $0.text == "Pull request [acme/atlas#412](https://github.com/acme/atlas/pull/412)" })
     XCTAssertEqual(q.needsYouBadge(card: card), SupervisorNeedsYouBadge(text: "Risky", tone: .caution))
   }
 

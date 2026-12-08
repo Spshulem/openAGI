@@ -107,19 +107,19 @@ test("review fixes: prefixed catalog ids, Anthropic default + base URL, outreach
 
   // An Anthropic key with ANTHROPIC_MODEL unset checks the model that runs.
   const anth = configuredModels({ ANTHROPIC_API_KEY: "ak" });
-  assert.deepEqual(anth.map((c) => [c.key, c.model, c.explicit]), [["ANTHROPIC_MODEL", "claude-sonnet-4-6", false]]);
+  assert.deepEqual(anth.map((c) => [c.key, c.model, c.explicit]), [["ANTHROPIC_MODEL", "claude-sonnet-5-5", false]]);
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-model-upg2-"));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const urls = [];
-  const fetchImpl = async (url) => { urls.push(url); return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-4-6" }, { id: "claude-sonnet-4-7" }] })); };
+  const fetchImpl = async (url) => { urls.push(url); return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-5-5" }, { id: "claude-sonnet-5-6" }] })); };
   const env = { ANTHROPIC_API_KEY: "proxy-key", ANTHROPIC_BASE_URL: "https://proxy.example/v1/" };
 
   // Outreach off: the check and cache still run, nothing is announced or
   // marked announced.
   const silent = await checkModelUpgrades({ env, dataDir, fetchImpl, outreach: null });
   assert.equal(urls[0], "https://proxy.example/v1/models?limit=1000", "the configured base URL, not api.anthropic.com");
-  assert.equal(silent.suggestions[0].suggested, "claude-sonnet-4-7");
+  assert.equal(silent.suggestions[0].suggested, "claude-sonnet-5-6");
   assert.deepEqual(silent.announced, []);
   assert.equal(readModelUpgradeCache(dataDir).suggestions.length, 1);
 

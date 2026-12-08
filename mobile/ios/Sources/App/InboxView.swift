@@ -162,11 +162,12 @@ struct InboxView: View {
                     }
                 }
             }
-            .navigationTitle(totalNeedsYouCount > 0 && !isUITesting ? "Inbox (\(totalNeedsYouCount))" : "Inbox")
+            .navigationTitle(totalNeedsYouCount > 0 && !isUITesting ? "Needs You (\(totalNeedsYouCount))" : (isUITesting ? "Inbox" : "Needs You"))
             .toolbar {
                 WorkspaceChatToolbar()
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Search", systemImage: "magnifyingglass") { showingSearch = true }
+                        .keyboardShortcut("k", modifiers: .command)
                         .accessibilityIdentifier("open-mobile-search")
                 }
             }
@@ -356,6 +357,23 @@ struct InboxView: View {
                     .disabled(busy)
                 }
 
+                if let threadKey = card.threadKey ?? card.threadKeys.first, !threadKey.isEmpty {
+                    Button {
+                        openAgentChat(for: threadKey)
+                    } label: {
+                        Label("Open Chat", systemImage: "bubble.left.and.text.bubble.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Theme.surfaceFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(busy)
+                    .accessibilityIdentifier("inbox-open-chat-\(card.id)")
+                }
+
                 Button {
                     Task { await dismissFleetCard(card) }
                 } label: {
@@ -415,6 +433,12 @@ struct InboxView: View {
         model.requestedOpenContextCardID = card.id
         model.requestedOpenThreadKey = card.threadKey ?? card.threadKeys.first
         model.requestedChatThread = .supervisor
+        model.selectedTab = .chat
+    }
+
+    private func openAgentChat(for threadKey: String) {
+        model.requestedChatThread = .supervisor
+        model.requestedDirectConversationThreadKey = threadKey
         model.selectedTab = .chat
     }
 

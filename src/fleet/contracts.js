@@ -146,7 +146,7 @@ export const DEFAULTS = Object.freeze({
   quietHours: Object.freeze({ start: 22, end: 8 }),
   pushPerHour: 3,
   titleMax: 100,
-  bodyMax: 220,
+  bodyMax: 900,
   // A question card item's full question and its numbered choices.
   cardBodyMax: 900,
   excerptMax: 600,
@@ -1062,6 +1062,11 @@ export function prRefKey(repo, number) {
 export function parsePrRef(ref) {
   const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(String(ref ?? "").trim());
   return match ? { repo: match[1], number: Number(match[2]) } : null;
+}
+
+export function prUrlForRef(ref) {
+  const parsed = parsePrRef(ref);
+  return parsed ? `https://github.com/${parsed.repo}/pull/${parsed.number}` : null;
 }
 
 // Normalizes a GitHub remote URL ("git@github.com:o/r.git", "https://github.com/o/r") to "o/r".

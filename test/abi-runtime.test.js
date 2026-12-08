@@ -1060,15 +1060,15 @@ test("createModelProvider respects OPENAGI_PROVIDER preference", async () => {
 
   process.env.OPENAGI_PROVIDER = "auto";
   let p = createModelProvider();
-  assert.equal(p.constructor.name, "AnthropicProvider");
+  assert.equal((p.primary ?? p).constructor.name, "AnthropicProvider");
 
   process.env.OPENAGI_PROVIDER = "openai";
   p = createModelProvider();
-  assert.equal(p.constructor.name, "OpenAIResponsesProvider");
+  assert.equal((p.primary ?? p).constructor.name, "OpenAIResponsesProvider");
 
   process.env.OPENAGI_PROVIDER = "anthropic";
   p = createModelProvider();
-  assert.equal(p.constructor.name, "AnthropicProvider");
+  assert.equal((p.primary ?? p).constructor.name, "AnthropicProvider");
 
   // Restore
   if (original) process.env.OPENAGI_PROVIDER = original;

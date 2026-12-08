@@ -10,6 +10,9 @@ import SwiftUI
 extension SupervisorCard {
     var needsYouDigest: SupervisorNeedsYouDigest {
         let pr = prContext?.ref ?? prRef
+        let prEvidence = pr.map {
+            GitHubPRLink.markdown(ref: $0, fallbackRepo: repo, explicitURL: prContext?.url ?? prUrl)
+        }
         // Where it stands: the hub's short current state, else what changed.
         // When both are there, what changed leads the evidence.
         let current = brief?.currentState
@@ -21,7 +24,7 @@ extension SupervisorCard {
             blocker: decisionFact,
             decision: brief?.decision,
             recommendation: recommendation ?? plan?.nextAction,
-            evidence: [current == nil ? nil : changed, agentSummary, pr.map { "Pull request \($0)" }]
+            evidence: [current == nil ? nil : changed, agentSummary, prEvidence]
         )
     }
 
@@ -41,7 +44,11 @@ extension SupervisorCard {
     }
 
     var needsYouPullRequestURL: URL? {
-        (prContext?.url ?? prUrl).flatMap { URL(string: $0) }
+        GitHubPRLink.url(
+            fromRef: prContext?.ref ?? prRef,
+            fallbackRepo: repo,
+            explicitURL: prContext?.url ?? prUrl
+        )
     }
 }
 
@@ -223,6 +230,7 @@ struct NeedsYouDetailView: View {
     let onAct: (SupervisorCard, SupervisorCardAction) -> Void
     let onReplyInChat: (SupervisorCard) -> Void
     let onOpenContext: (SupervisorCard) -> Void
+    var onOpenAgentChat: ((SupervisorCard) -> Void)? = nil
 
     @State private var showsPlan = false
 
@@ -345,6 +353,16 @@ struct NeedsYouDetailView: View {
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("needs-you-action-\(index)")
             }
+            if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
+                Button {
+                    onOpenAgentChat(card)
+                } label: {
+                    Label("Open Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+                        .fontWeight(.semibold)
+                }
+                .tint(Theme.live)
+                .accessibilityIdentifier("needs-you-open-agent-chat")
+            }
             if actions.canReply {
                 Button {
                     onReplyInChat(card)
@@ -395,6 +413,16 @@ struct NeedsYouDetailView: View {
         }
 
         Section {
+            if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
+                Button {
+                    onOpenAgentChat(card)
+                } label: {
+                    Label("Open Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+                        .fontWeight(.semibold)
+                }
+                .tint(Theme.live)
+                .accessibilityIdentifier("needs-you-open-agent-chat")
+            }
             if actions.canReply {
                 Button {
                     onReplyInChat(card)
@@ -439,6 +467,16 @@ struct NeedsYouDetailView: View {
                 }
                 .disabled(isBusy)
                 .accessibilityIdentifier("needs-you-action-\(index)")
+            }
+            if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
+                Button {
+                    onOpenAgentChat(card)
+                } label: {
+                    Label("Open Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+                        .fontWeight(.semibold)
+                }
+                .tint(Theme.live)
+                .accessibilityIdentifier("needs-you-open-agent-chat")
             }
             if actions.canReply {
                 Button {

@@ -2069,9 +2069,9 @@ struct SupervisorWorkspaceView: View {
       HStack(spacing: 10) {
         Picker("Model", selection: $newSessionModel) {
           Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
-          Text("GPT-5.4").tag("gpt-5.4")
-          Text("Claude Sonnet 4.6").tag("claude-sonnet-4-6")
-          Text("Claude Opus 4.7").tag("claude-opus-4-7")
+          Text("GPT-6.1 Sol").tag("gpt-6.1-sol")
+          Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
+          Text("Claude Opus 5.5").tag("claude-opus-5-5")
         }
         .pickerStyle(.menu)
 
@@ -2434,9 +2434,9 @@ struct SupervisorWorkspaceView: View {
               }
             }
             // Follow new messages while at the end. Keyed on the newest
-            // message, not the count: history is a 50-message window, so
-            // once it is full a new reply keeps the count and the view
-            // stopped following.
+            // message, not the count: history is a short window, so once it
+            // is full a new reply keeps the count and the view stopped
+            // following.
             .onChange(of: supervisor.messages.last?.id) { _, _ in
               if activeChannel == .general && isSupervisorScrollAtBottom {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
@@ -2524,20 +2524,19 @@ struct SupervisorWorkspaceView: View {
 
       Spacer(minLength: 8)
 
-      // Watching status pill
+      // Active & waiting status pill (unified count — excludes historical idle sessions)
       Button {
         showBackgroundWatchesPopover.toggle()
       } label: {
         HStack(spacing: 6) {
           Circle()
-            .fill(runningCount > 0 ? appearance.accent : (waitingTotal > 0 ? appearance.caution : appearance.muted))
+            .fill(activeWatchCount > 0 ? appearance.accent : (waitingTotal > 0 ? appearance.caution : appearance.muted))
             .frame(width: 6, height: 6)
-          let watchCount = max(backgroundWatches.count, sessionBriefs.count)
           let parallelCount = supervisor.hubParallelRunning.count
           Text(
             parallelCount > 0
-              ? "\(watchCount) watching · \(parallelCount) parallel"
-              : (waitingTotal > 0 ? "\(watchCount) watching · \(waitingTotal) waiting" : "\(watchCount) watching")
+              ? "\(activeWatchCount) active · \(parallelCount) parallel"
+              : (waitingTotal > 0 ? "\(activeWatchCount) active · \(waitingTotal) waiting" : "\(activeWatchCount) active")
           )
           .font(.system(size: 11.5, weight: .medium))
           .lineLimit(1)
@@ -2545,19 +2544,19 @@ struct SupervisorWorkspaceView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(
-          (runningCount > 0 ? appearance.accentSoft : appearance.surface),
+          (activeWatchCount > 0 ? appearance.accentSoft : appearance.surface),
           in: Capsule()
         )
         .overlay(
           Capsule().strokeBorder(
-            runningCount > 0 ? appearance.accentBorder : appearance.edge,
+            activeWatchCount > 0 ? appearance.accentBorder : appearance.edge,
             lineWidth: 0.5
           )
         )
-        .foregroundStyle(runningCount > 0 ? appearance.accent : appearance.inkSecondary)
+        .foregroundStyle(activeWatchCount > 0 ? appearance.accent : appearance.inkSecondary)
       }
       .buttonStyle(.plain)
-      .help("Active agent sessions, CI checks, and open decisions")
+      .help("\(activeWatchCount) active threads · \(waitingTotal) waiting · \(sessionBriefs.count) total tracked sessions")
       .popover(isPresented: $showBackgroundWatchesPopover, arrowEdge: .bottom) {
         backgroundWatchesPopoverView
       }
@@ -3171,6 +3170,34 @@ struct SupervisorWorkspaceView: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.vertical, WorkspaceTheme.Spacing.x8)
     } else {
+      if supervisor.hasMoreMessages {
+        HStack {
+          Spacer(minLength: 0)
+          Button {
+            Task { await supervisor.loadEarlierMessages() }
+          } label: {
+            HStack(spacing: 6) {
+              if supervisor.loadingEarlierMessages {
+                ProgressView().controlSize(.mini)
+                Text("Loading earlier messages…")
+              } else {
+                Image(systemName: "clock.arrow.circlepath")
+                  .font(.system(size: 11, weight: .medium))
+                Text("Load earlier messages")
+              }
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.inkSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(appearance.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+          }
+          .buttonStyle(.plain)
+          .disabled(supervisor.loadingEarlierMessages)
+          Spacer(minLength: 0)
+        }
+      }
       supervisorMessagesView(visibleMessages)
     }
   }
@@ -3333,9 +3360,9 @@ struct SupervisorWorkspaceView: View {
     }
 
     if !layout.groups.isEmpty || !layout.updates.isEmpty {
-      VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+      LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
         ForEach(layout.groups) { group in
-          VStack(alignment: .leading, spacing: 2) {
+          LazyVStack(alignment: .leading, spacing: 2) {
             NeedsYouGroupHeader(
               title: group.project.lowercased() == "general" ? "#general" : "#\(group.project)",
               count: group.questions.count,
@@ -3349,7 +3376,7 @@ struct SupervisorWorkspaceView: View {
 
         if !layout.updates.isEmpty {
           DisclosureGroup(isExpanded: $showNeedsYouUpdates) {
-            VStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: 2) {
               ForEach(layout.updates) { q in
                 needsYouRow(q, reason: nil, isUpdate: true)
               }
@@ -3414,9 +3441,9 @@ struct SupervisorWorkspaceView: View {
     Set(fleet.questions.compactMap(\.threadKey))
   }
 
-  private func boardState(for task: MacTaskItem) -> SupervisorBoardTaskState {
+  private func boardState(for task: MacTaskItem, openQuestionKeys: Set<String>) -> SupervisorBoardTaskState {
     let linkedKey = task.sourceMeta?.threadKey
-    let hasOpenQ = linkedKey.map { taskOpenQuestionKeys.contains($0) } ?? false
+    let hasOpenQ = linkedKey.map { openQuestionKeys.contains($0) } ?? false
     return SupervisorBoardTaskClassifier.classify(
       status: task.status,
       queue: task.queue,
@@ -3426,12 +3453,17 @@ struct SupervisorWorkspaceView: View {
     )
   }
 
+  private func boardState(for task: MacTaskItem) -> SupervisorBoardTaskState {
+    boardState(for: task, openQuestionKeys: taskOpenQuestionKeys)
+  }
+
   private var filteredBoardTasks: [MacTaskItem] {
-    supervisor.allTasks.filter { task in
+    let openKeys = taskOpenQuestionKeys
+    return supervisor.allTasks.filter { task in
       guard matchesQuery([task.title, task.notes, task.description, task.sourceMeta?.project, task.sourceMeta?.actor]) else {
         return false
       }
-      if selectedTaskStateFilter != .all && boardState(for: task) != selectedTaskStateFilter {
+      if selectedTaskStateFilter != .all && boardState(for: task, openQuestionKeys: openKeys) != selectedTaskStateFilter {
         return false
       }
       return SupervisorBoardLabel.matches(tags: task.tags ?? [], activeFilters: activeLabelFilters)
@@ -3482,12 +3514,23 @@ struct SupervisorWorkspaceView: View {
     .padding(.vertical, 10)
     .workspaceGlassCapsule(cornerRadius: 16, focused: false)
 
+    let openQuestionKeys = taskOpenQuestionKeys
+    let (taskStatesById, taskStateCounts): ([String: SupervisorBoardTaskState], [SupervisorBoardTaskState: Int]) = {
+      var byId: [String: SupervisorBoardTaskState] = [:]
+      byId.reserveCapacity(supervisor.allTasks.count)
+      var counts: [SupervisorBoardTaskState: Int] = [.all: supervisor.allTasks.count]
+      for task in supervisor.allTasks {
+        let st = boardState(for: task, openQuestionKeys: openQuestionKeys)
+        byId[task.id] = st
+        counts[st, default: 0] += 1
+      }
+      return (byId, counts)
+    }()
+
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 6) {
         ForEach(SupervisorBoardTaskState.allCases) { state in
-          let count = state == .all
-            ? supervisor.allTasks.count
-            : supervisor.allTasks.filter { boardState(for: $0) == state }.count
+          let count = taskStateCounts[state] ?? 0
           let active = selectedTaskStateFilter == state
           Button {
             selectedTaskStateFilter = state
@@ -3515,7 +3558,15 @@ struct SupervisorWorkspaceView: View {
     let taskLabels = SupervisorBoardLabel.extract(from: supervisor.allTasks.flatMap { $0.tags ?? [] })
     WorkspaceLabelChipsRow(labels: taskLabels, activeFilters: $activeLabelFilters)
 
-    let visibleTasks = filteredBoardTasks
+    let visibleTasks = supervisor.allTasks.filter { task in
+      guard matchesQuery([task.title, task.notes, task.description, task.sourceMeta?.project, task.sourceMeta?.actor]) else {
+        return false
+      }
+      if selectedTaskStateFilter != .all && (taskStatesById[task.id] ?? .ready) != selectedTaskStateFilter {
+        return false
+      }
+      return SupervisorBoardLabel.matches(tags: task.tags ?? [], activeFilters: activeLabelFilters)
+    }
     if visibleTasks.isEmpty {
       VStack(spacing: WorkspaceTheme.Spacing.x2) {
         Text(trimmedQuery.isEmpty ? "No tasks in \(selectedTaskStateFilter.label)." : "No tasks matching \"\(trimmedQuery)\".")
@@ -3528,10 +3579,10 @@ struct SupervisorWorkspaceView: View {
       .frame(maxWidth: .infinity)
       .padding(.vertical, WorkspaceTheme.Spacing.x8)
     } else {
-      WorkspaceRowGroup {
+      LazyVStack(spacing: 0) {
         ForEach(Array(visibleTasks.enumerated()), id: \.element.id) { idx, task in
           if idx > 0 { WorkspaceHairline() }
-          let st = boardState(for: task)
+          let st = taskStatesById[task.id] ?? .ready
           let leaseText = SupervisorBoardTaskClassifier.leaseBadgeText(expiresAtISO: task.sourceMeta?.agentLease?.expiresAt)
           let isDone = st == .done
           let isSelected = inspectorSelection == .task(task.id) || (task.sourceMeta?.threadKey != nil && inspectorSelection == .session(task.sourceMeta!.threadKey!))
@@ -3628,6 +3679,7 @@ struct SupervisorWorkspaceView: View {
             .background(isSelected ? WorkspaceTheme.live.opacity(0.08) : Color.clear)
         }
       }
+      .workspaceCardSurface(cornerRadius: WorkspaceTheme.groupRadius)
     }
   }
 
@@ -3832,9 +3884,9 @@ struct SupervisorWorkspaceView: View {
           HStack(spacing: WorkspaceTheme.Spacing.x3) {
             Picker("Model", selection: $newSessionModel) {
               Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
-              Text("GPT-5.4").tag("gpt-5.4")
-              Text("Claude Sonnet 4.6").tag("claude-sonnet-4-6")
-              Text("Claude Opus 4.7").tag("claude-opus-4-7")
+              Text("GPT-6.1 Sol").tag("gpt-6.1-sol")
+              Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
+              Text("Claude Opus 5.5").tag("claude-opus-5-5")
             }
             .pickerStyle(.menu)
             .frame(maxWidth: 220)
@@ -4167,7 +4219,7 @@ struct SupervisorWorkspaceView: View {
     })
     let slotKey = "agent:\(threadKey)"
     let siblings = siblingWorkspaceSessions(for: threadKey)
-    let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [])
+    let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [], cap: nil)
     let visibleOptimistic = AgentChatOptimisticReconciler.reconcile(
       optimisticAgentMessages[slotKey] ?? [],
       against: messages
@@ -4337,7 +4389,14 @@ struct SupervisorWorkspaceView: View {
                   HStack {
                     Spacer(minLength: 0)
                     Button {
-                      Task { await fleet.loadOlderMessages(threadKey) }
+                      let anchorId = messages.first?.id
+                      Task {
+                        await fleet.loadOlderMessages(threadKey)
+                        if let anchorId,
+                           fleet.details[threadKey]?.conversation?.messages.first?.id != anchorId {
+                          proxy.scrollTo(anchorId, anchor: .top)
+                        }
+                      }
                     } label: {
                       HStack(spacing: 6) {
                         if isLoadingOlder {
@@ -4373,6 +4432,7 @@ struct SupervisorWorkspaceView: View {
                     atISO: msg.at,
                     text: SupervisorThreadInspectorView.sanitizeTranscriptText(msg.text)
                   )
+                  .id(msg.id)
                 }
                 ForEach(visibleOptimistic) { opt in
                   optimisticAgentMessageRow(opt, slotKey: slotKey)
@@ -4589,7 +4649,7 @@ struct SupervisorWorkspaceView: View {
         )
         try? await Task.sleep(for: .seconds(interval))
         guard !Task.isCancelled else { break }
-        await fleet.loadDetail(threadKey)
+        await fleet.loadDetail(threadKey, silent: true)
         tickCount += 1
         if (curRunning || hasOpt) && tickCount % 5 == 0 {
           await fleet.refresh()
@@ -4858,69 +4918,66 @@ struct SupervisorWorkspaceView: View {
     .opacity(opt.status == .sending ? 0.88 : 1.0)
   }
 
+  @ViewBuilder
   private func agentChatMessageRow(speaker: String, isOwner: Bool, atISO: String?, text: String) -> some View {
     let milestones = SupervisorMilestoneParser.parse(from: text)
     if isOwner {
-      return AnyView(
-        VStack(alignment: .leading, spacing: 5) {
-          HStack(spacing: 6) {
-            WorkspaceActorPill(actor: speaker, isOwner: true)
-            Spacer()
-            if let at = atISO.flatMap(FleetWatching.parseDate) {
-              Text(FleetThreadSummary.ago(at, now: Date()))
-                .font(WorkspaceTheme.Typography.dataMono)
-                .foregroundStyle(WorkspaceTheme.muted)
-            }
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 6) {
+          WorkspaceActorPill(actor: speaker, isOwner: true)
+          Spacer()
+          if let at = atISO.flatMap(FleetWatching.parseDate) {
+            Text(FleetThreadSummary.ago(at, now: Date()))
+              .font(WorkspaceTheme.Typography.dataMono)
+              .foregroundStyle(WorkspaceTheme.muted)
           }
-          WorkspaceMarkdownContent(
-            blocks: WorkspaceMarkdownParser.parse(text),
-            bodyFont: WorkspaceTheme.Typography.chatBody,
-            textColor: WorkspaceTheme.ink
-          )
-          .textSelection(.enabled)
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-          appearance.surface,
-          in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        WorkspaceMarkdownContent(
+          blocks: WorkspaceMarkdownParser.parse(text),
+          bodyFont: WorkspaceTheme.Typography.chatBody,
+          textColor: WorkspaceTheme.ink
         )
-        .overlay(
-          RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(appearance.edge, lineWidth: 0.5)
-        )
-        .contextMenu {
-          Button("Copy") { copyText(text) }
-        }
+        .textSelection(.enabled)
+      }
+      .padding(.horizontal, 15)
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        appearance.surface,
+        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
       )
+      .overlay(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .strokeBorder(appearance.edge, lineWidth: 0.5)
+      )
+      .contextMenu {
+        Button("Copy") { copyText(text) }
+      }
     } else {
       // Full-bleed readable document transcript for agent turns
-      return AnyView(
-        VStack(alignment: .leading, spacing: 6) {
-          HStack(spacing: 6) {
-            WorkspaceActorPill(actor: speaker, isOwner: false)
-            Spacer()
-            if let at = atISO.flatMap(FleetWatching.parseDate) {
-              Text(FleetThreadSummary.ago(at, now: Date()))
-                .font(WorkspaceTheme.Typography.dataMono)
-                .foregroundStyle(WorkspaceTheme.muted)
-            }
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 6) {
+          WorkspaceActorPill(actor: speaker, isOwner: false)
+          Spacer()
+          if let at = atISO.flatMap(FleetWatching.parseDate) {
+            Text(FleetThreadSummary.ago(at, now: Date()))
+              .font(WorkspaceTheme.Typography.dataMono)
+              .foregroundStyle(WorkspaceTheme.muted)
           }
-          WorkspaceMilestoneStrip(milestones: milestones)
-          WorkspaceMarkdownContent(
-            blocks: WorkspaceMarkdownParser.parse(text),
-            bodyFont: WorkspaceTheme.Typography.chatBody,
-            textColor: WorkspaceTheme.ink
-          )
-          .textSelection(.enabled)
         }
-        .padding(.vertical, 2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contextMenu {
-          Button("Copy") { copyText(text) }
-        }
-      )
+        WorkspaceMilestoneStrip(milestones: milestones)
+        WorkspaceMarkdownContent(
+          blocks: WorkspaceMarkdownParser.parse(text),
+          bodyFont: WorkspaceTheme.Typography.chatBody,
+          textColor: WorkspaceTheme.ink
+        )
+        .textSelection(.enabled)
+      }
+      .padding(.vertical, 2)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contextMenu {
+        Button("Copy") { copyText(text) }
+      }
     }
   }
 
@@ -4980,7 +5037,12 @@ struct SupervisorWorkspaceView: View {
                 .foregroundStyle(WorkspaceTheme.muted)
                 .lineLimit(1)
               if let tLabels = thread?.labels, !tLabels.isEmpty {
-                WorkspaceLabelChipsRow(labels: SupervisorBoardLabel.extract(from: tLabels), activeFilters: $activeLabelFilters)
+                WorkspaceLabelChipsRow(
+                  labels: SupervisorBoardLabel.extract(from: tLabels),
+                  activeFilters: $activeLabelFilters,
+                  fallbackRepo: thread?.repo ?? GitHubPRLink.repo(fromRef: thread?.prRef),
+                  fallbackPRURL: thread?.prURL ?? detail?.pr?.url
+                )
               }
             }
             Spacer()
@@ -5425,24 +5487,29 @@ struct SupervisorWorkspaceView: View {
 
   // MARK: - Shared Supervisor Messages (DESIGN.md Alignment + Markdown)
 
-  @ViewBuilder
   /// The conversation as one block of exact height. Not lazy: the history
-  /// is a 50-message window, and a lazy stack nested in the stage's lazy
-  /// stack estimated row heights, so scrolling to the end (on returning,
-  /// on a new reply) could land where no row was laid out, a blank pane
-  /// with Latest showing (reproduced on CI). As one child of the stage's
-  /// lazy stack, this block is laid out whenever any of it is on screen,
-  /// and the end-of-chat anchor after it still reports when it is visible.
+  /// is a short window (20 messages, more on "load earlier"), and lazy rows
+  /// in the stage's lazy stack worked from estimated heights, so scrolling
+  /// to the end (on returning, on a new reply, after a replaced
+  /// conversation) could land where no row was laid out: a blank pane with
+  /// Latest showing (reproduced on CI). As one child of the stage's lazy
+  /// stack, this block is laid out whenever any of it is on screen, and the
+  /// end-of-chat anchor after it still reports when it is visible.
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
     VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
       ForEach(messages) { msg in
         let isHighlighted = highlightedMessageID == msg.id
+        let retryPrompt = msg.isFailedTurn ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages) : nil
         Group {
           if msg.role == "user" {
             userBubbleRow(msg)
           } else {
-            assistantDocumentRow(msg, showsActions: msg.id == lastAssistantId && !supervisor.isSending)
+            assistantDocumentRow(
+              msg,
+              showsActions: msg.id == lastAssistantId && !supervisor.isSending,
+              retryPrompt: retryPrompt
+            )
           }
         }
         .padding(isHighlighted ? 6 : 0)
@@ -5547,7 +5614,11 @@ struct SupervisorWorkspaceView: View {
     ApprovalCodeParser.extractFirstCode(from: text)
   }
 
-  private func assistantDocumentRow(_ msg: SyncedSupervisorMessage, showsActions: Bool) -> some View {
+  private func assistantDocumentRow(
+    _ msg: SyncedSupervisorMessage,
+    showsActions: Bool,
+    retryPrompt: String? = nil
+  ) -> some View {
     let dispatchedAgents = SupervisorDispatchedAgentResolver.resolve(
       for: msg,
       threads: fleet.threads,
@@ -5622,6 +5693,19 @@ struct SupervisorWorkspaceView: View {
       }
 
       HStack(spacing: 12) {
+        if msg.isFailedTurn, let retryPrompt {
+          Button {
+            Task { _ = await supervisor.sendMessage(retryPrompt) }
+          } label: {
+            Label("Retry", systemImage: "arrow.clockwise")
+              .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+              .foregroundStyle(appearance.accent)
+          }
+          .buttonStyle(.plain)
+          .disabled(supervisor.isSending)
+          .help("Retry this request")
+        }
+
         Button {
           composerReplyTarget = .message(id: msg.id, preview: messagePreview)
           composerMode = .chat
@@ -5649,6 +5733,11 @@ struct SupervisorWorkspaceView: View {
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .contextMenu {
+      if msg.isFailedTurn, let retryPrompt {
+        Button("Retry") {
+          Task { _ = await supervisor.sendMessage(retryPrompt) }
+        }
+      }
       Button("Reply to this message") {
         composerReplyTarget = .message(id: msg.id, preview: messagePreview)
         composerMode = .chat
@@ -5796,6 +5885,11 @@ struct SupervisorWorkspaceView: View {
     cachedBackgroundWatches
   }
 
+  /// Active running/initializing + CI-waiting threads (never historical idle sessions).
+  private var activeWatchCount: Int {
+    backgroundWatches.filter { $0.kind == .runningAgent || $0.kind == .monitoringCI }.count
+  }
+
   private func computeBackgroundWatches() -> [SupervisorBackgroundWatch] {
     var out: [SupervisorBackgroundWatch] = []
     var seenThreads = Set<String>()
@@ -5833,8 +5927,8 @@ struct SupervisorWorkspaceView: View {
       ))
     }
 
-    // 3. Actionable Needs You items waiting on your call (top 8 so the popover stays crisp).
-    for q in fleet.questions.filter({ SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }).prefix(8) {
+    // 3. All actionable Needs You items waiting on your call (no arbitrary prefix cap distorting counts).
+    for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou) {
       out.append(SupervisorBackgroundWatch(
         id: "q:\(q.id)",
         title: q.decisionHeadline ?? q.title,
@@ -5874,7 +5968,7 @@ struct SupervisorWorkspaceView: View {
         Text("Watching for You")
           .font(.callout.weight(.semibold))
         Spacer()
-        Text("\(backgroundWatches.count) active")
+        Text("\(activeWatchCount) active · \(waitingTotal) waiting")
           .font(.caption2)
           .foregroundStyle(WorkspaceTheme.muted)
       }
@@ -5883,7 +5977,7 @@ struct SupervisorWorkspaceView: View {
         .foregroundStyle(WorkspaceTheme.muted)
       Divider()
       ScrollView {
-        VStack(alignment: .leading, spacing: 6) {
+        LazyVStack(alignment: .leading, spacing: 6) {
           ForEach(backgroundWatches) { watch in
             Button {
               openWatchTarget(watch)
@@ -5970,7 +6064,7 @@ struct SupervisorWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         ScrollView {
-          VStack(alignment: .leading, spacing: 8) {
+          LazyVStack(alignment: .leading, spacing: 8) {
             ForEach(backgroundWatches) { watch in
               Button {
                 openWatchTarget(watch)
@@ -6342,28 +6436,6 @@ struct SupervisorWorkspaceView: View {
       floatingPillBar
 
       HStack(spacing: 10) {
-        if !backgroundWatches.isEmpty {
-          Button {
-            showBackgroundWatchesPopover.toggle()
-          } label: {
-            HStack(spacing: 5) {
-              Circle()
-                .fill(WorkspaceTheme.live)
-                .frame(width: 6, height: 6)
-              Text("\(backgroundWatches.count) watching")
-                .font(.caption2.weight(.medium))
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(WorkspaceTheme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
-          }
-          .buttonStyle(.plain)
-          .help("Active agent sessions, CI monitors, and follow-ups OpenAGI is watching for you")
-          .popover(isPresented: $showBackgroundWatchesPopover, arrowEdge: .top) {
-            backgroundWatchesPopoverView
-          }
-        }
         Text(activeTargetLabel)
           .font(.caption2)
           .foregroundStyle(WorkspaceTheme.muted)

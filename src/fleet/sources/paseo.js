@@ -552,7 +552,7 @@ export async function withPaseo(config, operation, factory) {
 
 export async function hostApi(client, serverId, directory = null) {
   directory ??= await client.hosts.list();
-  if (directory.self.serverId === serverId) return client;
+  if (serverId === "local" || directory.self.serverId === serverId) return client;
   if (!directory.hosts.some(h => h.serverId === serverId && h.enabled && h.status === "online")) throw new Error("Paseo host unavailable");
   return client.hosts.client(serverId);
 }

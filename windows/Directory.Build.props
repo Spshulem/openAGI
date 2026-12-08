@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <Version Condition="'$(Version)' == ''">0.0.129</Version>
+    <Company>OpenAGI</Company>
+    <Product>OpenAGI for Windows</Product>
+  </PropertyGroup>
+</Project>

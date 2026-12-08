@@ -17,6 +17,7 @@
 
 import WebSocket from "ws";
 import { validateOpenAIKey } from "../provider-credentials.js";
+import { redactFailureDiagnostic } from "../agent-failure.js";
 import { randomUUID } from "node:crypto";
 import { authorityRecord, matchConfirmation } from "../owner-authority.js";
 import { normalizeTarget } from "../fleet/feedback.js";
@@ -290,13 +291,30 @@ export class VoiceSession {
         headers: { Authorization: `Bearer ${this.apiKey}` },
         handshakeTimeout: 10_000, maxPayload: 4 * 1024 * 1024, perMessageDeflate: false, followRedirects: false
       });
-    } catch {
-      this.end("Could not reach the voice model. Check the hub's OpenAI key.", "upstream");
+    } catch (error) {
+      const detail = this.sanitizeUpstreamDetail(error?.message);
+      this.logUpstreamError("connect-failed", { detail });
+      this.end(detail
+        ? `Could not reach the voice model (${detail}). Check the hub's OpenAI key.`
+        : "Could not reach the voice model. Check the hub's OpenAI key.", "upstream");
       return this;
     }
     this.upstream.on("message", (data) => this.onUpstream(data));
-    this.upstream.on("error", () => this.end("The voice model connection failed. Check the hub's OpenAI key and network.", "upstream"));
-    this.upstream.on("close", () => this.end("The voice model hung up. Start again.", "upstream"));
+    this.upstream.on("error", (error) => {
+      const code = this.sanitizeUpstreamDetail(error?.code, 60);
+      const detail = this.sanitizeUpstreamDetail(error?.message ?? code);
+      this.logUpstreamError("socket-error", { ...(code ? { code } : {}), detail });
+      this.end(detail
+        ? `The voice model connection failed (${detail}). Check the hub's OpenAI key and network.`
+        : "The voice model connection failed. Check the hub's OpenAI key and network.", "upstream");
+    });
+    this.upstream.on("close", (code, reason) => {
+      const detail = this.sanitizeUpstreamDetail(reason?.toString?.());
+      if (!this.closed) this.logUpstreamError("socket-close", { closeCode: Number.isInteger(code) ? code : null, detail });
+      this.end(detail
+        ? `The voice model hung up (${detail}). Start again.`
+        : "The voice model hung up. Start again.", "upstream");
+    });
     return this;
   }
 
@@ -506,9 +524,10 @@ export class VoiceSession {
         this.onResponseDone(event.response ?? {}).catch(() => this.end("The voice session failed. Start again.", "internal"));
         return;
       case "error": {
-        const code = clip(event.error?.code ?? "error", 80);
+        const rawCode = clip(event.error?.code ?? "error", 80);
+        const code = this.sanitizeUpstreamDetail(rawCode, 80) || "error";
         // Our response.create was refused: nothing is responding after all.
-        if (this.createId && event.error?.event_id === this.createId && code !== "conversation_already_has_active_response") {
+        if (this.createId && event.error?.event_id === this.createId && rawCode !== "conversation_already_has_active_response") {
           this.createId = null;
           this.responding = false;
           this.spend.release(this.responseReservation);
@@ -516,8 +535,19 @@ export class VoiceSession {
           this.responseReadbacks = [];
           if (this.wantResponse) this.respond();
         }
-        if (QUIET_ERRORS.has(code)) return;
-        this.io.send({ type: "error", code: "model", message: "The voice model reported an error. Check the hub configuration and try again." });
+        if (QUIET_ERRORS.has(rawCode)) return;
+        const upstreamMessage = this.sanitizeUpstreamDetail(event.error?.message, 220);
+        this.logUpstreamError("realtime-error", { upstreamCode: code, detail: upstreamMessage });
+        const detailParts = [code && code !== "error" ? code : "", upstreamMessage].filter(Boolean);
+        const message = detailParts.length > 0
+          ? `Voice model error (${detailParts.join(": ")})`
+          : "The voice model reported an error. Check the hub configuration and try again.";
+        this.io.send({
+          type: "error",
+          code: "model",
+          ...(code && code !== "error" ? { upstreamCode: code } : {}),
+          message
+        });
         return;
       }
       default:
@@ -714,7 +744,7 @@ export class VoiceSession {
     if (this.confirming || this.responding || this.processingResponse) { this.wantResponse = true; return; }
     // The full context and output have a known upper bound, even on cache misses.
     const config = this.sessionConfig();
-    const instructionTokens = Buffer.byteLength(config.instructions + JSON.stringify(config.tools));
+    const instructionTokens = Math.ceil(Buffer.byteLength(config.instructions + JSON.stringify(config.tools)) / 4);
     const reserveUsd = ((CONTEXT_TOKENS + instructionTokens + 1024) * 32 + MAX_OUTPUT_TOKENS * 64) / 1e6;
     const reservationId = `${this.reservationPrefix}:response:${this.creates + 1}`;
     if (!this.reserve(reservationId, reserveUsd)) return;
@@ -823,6 +853,27 @@ export class VoiceSession {
   scrub(value) {
     const json = JSON.stringify(value);
     return this.apiKey ? JSON.parse(json.replaceAll(this.apiKey, "[redacted]")) : value;
+  }
+
+  sanitizeUpstreamDetail(value, maxLen = 200) {
+    if (value == null) return "";
+    let text = String(value);
+    if (this.apiKey) text = text.replaceAll(this.apiKey, "[redacted]");
+    return redactFailureDiagnostic(text).replace(/\s+/g, " ").trim().slice(0, maxLen);
+  }
+
+  logUpstreamError(kind, details = {}) {
+    const record = {
+      at: new Date().toISOString(),
+      event: "voice-upstream-error",
+      level: "error",
+      component: "voice",
+      kind,
+      model: this.model,
+      sessionId: this.sessionId,
+      ...details
+    };
+    try { process.stderr.write(`[openagi] ${JSON.stringify(record)}\n`); } catch { /* diagnostics are best-effort */ }
   }
 
   appendThread(message) {

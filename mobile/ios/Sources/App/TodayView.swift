@@ -219,6 +219,7 @@ struct TodayView: View {
                     } label: {
                         Label("Search", systemImage: "magnifyingglass")
                     }
+                    .keyboardShortcut("k", modifiers: .command)
                     .accessibilityIdentifier("open-mobile-search")
                 }
                 ToolbarItem(placement: .topBarTrailing) {

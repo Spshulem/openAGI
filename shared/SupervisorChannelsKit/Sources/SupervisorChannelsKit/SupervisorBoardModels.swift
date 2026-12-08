@@ -83,12 +83,7 @@ public enum SupervisorBoardTaskClassifier {
     }
 
     public static func parseISO8601(_ string: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFractional.date(from: string) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: string)
+        CachedISO8601Parser.parse(string)
     }
 }
 

@@ -67,6 +67,8 @@ script execution policy. Keep the terminal open. State lives under
 If setup asks for a restart, stop the process with Ctrl+C, run
 `npm.cmd run serve` again, then open **Get started**.
 
+A native WinUI 3 Windows client (Supervisor chat, #needs-you, Workspaces) now lives in [`windows/`](../windows/README.md); CI builds its installer as a workflow artifact. It is not yet attached to releases.
+
 Windows runs the web/CLI agent. The Swift menu bar app and its native capture
 and input adapters are macOS features. A Windows node does not gain those
 capabilities merely by pairing with a Mac.

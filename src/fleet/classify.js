@@ -312,6 +312,19 @@ const STOPPED = new Set(["aborted", "stalled", "error"]);
 const PR_DONE = new Set(["MERGED", "CLOSED"]);
 const CI_RED = new Set(["FAILURE", "ERROR"]);
 const CI_RUNNING = new Set(["PENDING", "EXPECTED"]);
+const AGENT_FIXABLE_PR_BLOCKER_RE = /^(?:CI red: |merge conflicts$|branch behind base$)|\S (?:failed|cancelled|timed_out)$/;
+const NON_PR_OWNER_TOPICS = new Set(["credentials", "production", "money", "delete", "reboot", "cancel", "history", "main", "database", "admin"]);
+const PR_MERGE_OR_REVIEW_ASK_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|checks?\s+(?:are\s+)?green|both\s+checks|go[- ]?ahead\s+to\s+merge)\b/i;
+
+function isPrMergeOrApprovalAsk(ask, blocked, askText = "") {
+  const text = [ask?.text, askText, ...(blocked?.owner ?? []).map((item) => item.text)].filter(Boolean).join(" ");
+  if (NON_PR_OWNER_TOPICS.has(ask?.topic)) return false;
+  if (OUT_OF_SCOPE_PATTERNS.some(({ topic, pattern }) => NON_PR_OWNER_TOPICS.has(topic) && pattern.test(text))) {
+    return false;
+  }
+  if (ask?.topic === "merge" || ask?.topic === "approval") return true;
+  return PR_MERGE_OR_REVIEW_ASK_RE.test(text);
+}
 
 // One colour per thread for the phone and chat tools. Red: the owner or an
 // outage has it stuck. Yellow: it will stall without a push. Green: moving,
@@ -642,6 +655,18 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   if (ask && proceedCall && !(ask.options ?? []).some((opt) => /^proceed$/i.test(String(opt)))) {
     const tailOpts = (ask.options ?? []).length ? ask.options : ["later"];
     ask = { ...ask, options: ["Proceed", ...tailOpts].slice(0, 4) };
+  }
+  // When the PR itself has an agent-fixable blocker (CI red, merge conflicts,
+  // branch behind base, failed/cancelled/timed_out required gate), a PR merge or
+  // reviewer-approval ask must not sit in Needs You: auto-nudge the owning agent
+  // to fix CI / conflicts first. Unrelated owner asks (credentials, prod, etc.)
+  // still surface as needs-human.
+  const hasAgentFixablePrBlocker = Boolean(
+    pr?.state === "OPEN"
+    && readiness.blockers.some((blocker) => AGENT_FIXABLE_PR_BLOCKER_RE.test(blocker))
+  );
+  if (hasAgentFixablePrBlocker && (blocked?.owner.length || ask?.kind === "needs-human") && isPrMergeOrApprovalAsk(ask, blocked, askText)) {
+    return result("pr-not-ready", readiness.blockers.join("; "), { blockers: readiness.blockers });
   }
   // "Blocked on: your decision": the owner's, whatever else the list holds.
   // Its own answers beat a plain "your call" read from the same words; a

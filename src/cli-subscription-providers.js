@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clipToolOutput } from "./context-trim.js";
-import { DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
 // What the CLI's config accepts AND the target model takes.
@@ -76,15 +76,18 @@ export function findCliBinary(name, { env = process.env, homeDir = os.homedir() 
 
 export function claudeCliStatus({ env = process.env, homeDir = os.homedir() } = {}) {
   const bin = findCliBinary("claude", { env, homeDir });
+  const configDir = typeof env?.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()
+    ? env.CLAUDE_CONFIG_DIR.trim()
+    : path.join(homeDir, ".claude");
   let hasAuthDir = false;
   try {
-    hasAuthDir = fs.statSync(path.join(homeDir, ".claude")).isDirectory();
+    hasAuthDir = fs.statSync(configDir).isDirectory();
   } catch {
     hasAuthDir = false;
   }
   return {
     available: Boolean(bin && hasAuthDir),
-    model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || "claude-sonnet-4-6"
+    model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL
   };
 }
 
@@ -167,7 +170,7 @@ export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIM
   });
 }
 
-function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
+export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
   const allowed = {};
   for (const key of ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE"]) {
     if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
@@ -176,8 +179,13 @@ function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
   if (!allowed.PATH) {
     allowed.PATH = `${path.join(homeDir, ".local", "bin")}:${path.join(homeDir, ".ccodex", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
   }
+  if (kind === "claude") {
+    for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
+      if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
+    }
+  }
   if (kind === "codex") {
-    for (const key of ["CODEX_HOME", "CCODEX_HOME", "CODEX_LB_API_KEY"]) {
+    for (const key of ["CODEX_HOME", "CCODEX_HOME", "CODEX_LB_API_KEY", "OPENAI_BASE_URL"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
     }
   }
@@ -414,7 +422,7 @@ export class ClaudeCliProvider {
     this.name = "claude-cli";
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
-    this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || "claude-sonnet-4-6");
+    this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
     this.run = options.run ?? defaultRunCli;

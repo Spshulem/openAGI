@@ -1,0 +1,102 @@
+name: Windows native app
+
+on:
+  pull_request:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-native.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-native.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-native-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  # The Hub client, models, status buckets and view-model logic are
+  # platform-neutral; run them on Linux too so a regression there shows up
+  # without waiting for a Windows runner.
+  core-tests-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: windows/global.json
+      - run: dotnet test windows/tests/OpenAGI.Core.Tests/OpenAGI.Core.Tests.csproj -c Release --logger "trx;LogFileName=core-linux.trx"
+
+  build-test-package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: windows/global.json
+
+      - name: Core unit tests
+        run: dotnet test windows/tests/OpenAGI.Core.Tests/OpenAGI.Core.Tests.csproj -c Release --logger "trx;LogFileName=core-windows.trx"
+
+      - name: Build and publish WinUI 3 app (self-contained x64)
+        shell: pwsh
+        run: |
+          dotnet publish windows/src/OpenAGI.Windows/OpenAGI.Windows.csproj `
+            -c Release -r win-x64 -p:Platform=x64 `
+            -o windows/artifacts/publish/win-x64
+          if (-not (Test-Path windows/artifacts/publish/win-x64/OpenAGI.exe)) { throw 'OpenAGI.exe missing from publish output' }
+
+      - name: Smoke-launch the app (self-test mode)
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path windows/artifacts/publish/win-x64/OpenAGI.exe
+          $out = Join-Path $env:RUNNER_TEMP 'selftest.json'
+          $p = Start-Process $exe -ArgumentList '--self-test', "--self-test-output=$out" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'Self-test timed out after 180s' }
+          if (Test-Path $out) { Get-Content $out }
+          if ($p.ExitCode -ne 0) { throw "Self-test exited with $($p.ExitCode)" }
+          $r = Get-Content $out | ConvertFrom-Json
+          if (-not $r.ok) { throw 'Self-test reported failure' }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $version = (Select-Xml -Path windows/Directory.Build.props -XPath '//Version').Node.InnerText
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=$version" `
+            "/DSourceDir=$((Resolve-Path windows/artifacts/publish/win-x64).Path)" `
+            "/O$((New-Item -ItemType Directory -Force windows/artifacts/installer).FullName)" `
+            windows/installer/OpenAGI.iss
+          Get-ChildItem windows/artifacts/installer
+
+      - name: Zip portable build
+        shell: pwsh
+        run: Compress-Archive -Path windows/artifacts/publish/win-x64/* -DestinationPath windows/artifacts/OpenAGI-Windows-Native-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openagi-windows-native-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            windows/artifacts/installer/*.exe
+            windows/artifacts/OpenAGI-Windows-Native-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-native-test-results
+          path: '**/TestResults/*.trx'
+          if-no-files-found: ignore
+          retention-days: 14

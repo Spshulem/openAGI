@@ -390,19 +390,25 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
 
   // Register explicit OpenAGI projects first so their matchers, pinning,
   // priority, and deadlines participate when sessions roll into projects.
+  const GENERIC_CUSTOM_PROJECTS = new Set(["general", "default", "misc", "other", "standalone", "inbox", "home"]);
   const customProjectsWithMatchers = [];
   for (const custom of org.projects ?? []) {
     if (!custom?.name) continue;
     if (project && slugify(project) !== slugify(custom.name) && !custom.name.toLowerCase().includes(String(project).trim().toLowerCase())) {
       continue;
     }
+    const rawMatchers = Array.isArray(custom.matchers) ? custom.matchers.filter((m) => typeof m === "string" && m.trim()) : [];
+    const customSlug = slugify(custom.name);
+    const effectiveMatchers = rawMatchers.length
+      ? rawMatchers
+      : (custom.name.trim().length >= 3 && !GENERIC_CUSTOM_PROJECTS.has(customSlug) ? [custom.name.trim()] : []);
     const bucket = ensureWorkspaceBucket(custom.name, {
       id: custom.id,
       pinned: custom.pinned === true,
       priority: custom.priority ?? "normal",
       deadlineAt: custom.deadlineAt ?? null,
       goal: custom.goal ?? null,
-      matchers: Array.isArray(custom.matchers) ? custom.matchers : [],
+      matchers: effectiveMatchers,
       source: "openagi"
     });
     for (const t of custom.themes ?? []) {

@@ -1,0 +1,340 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="OpenAGI.Windows.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:OpenAGI.Windows"
+    xmlns:vm="using:OpenAGI.Core.ViewModels"
+    xmlns:models="using:OpenAGI.Core.Models">
+
+    <Page.Resources>
+        <!-- Chat bubble shared by #general and agent chat -->
+        <DataTemplate x:Key="ChatLineTemplate" x:DataType="vm:ChatLine">
+            <StackPanel HorizontalAlignment="{x:Bind local:Ui.Align(IsMine)}" MaxWidth="720" Margin="0,4"
+                        Opacity="{x:Bind local:Ui.Opacity(IsPending)}">
+                <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           HorizontalAlignment="{x:Bind local:Ui.Align(IsMine)}">
+                    <Run Text="{x:Bind Author}" FontWeight="SemiBold" /><Run Text="  " /><Run Text="{x:Bind TimeLabel}" />
+                </TextBlock>
+                <Border Background="{x:Bind local:Ui.BubbleBrush(IsMine)}" CornerRadius="10" Padding="12,8" Margin="0,2,0,0">
+                    <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                               Foreground="{x:Bind local:Ui.BubbleForeground(IsMine)}" />
+                </Border>
+            </StackPanel>
+        </DataTemplate>
+
+        <local:SidebarTemplateSelector x:Key="SidebarSelector">
+            <local:SidebarTemplateSelector.Bucket>
+                <DataTemplate x:DataType="vm:SidebarRow">
+                    <Grid Margin="4,10,8,2" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Ellipse Width="8" Height="8" Fill="{x:Bind local:Ui.BucketBrush(Id)}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="{x:Bind Title}" FontWeight="SemiBold" />
+                        <TextBlock Grid.Column="2" Text="{x:Bind CountLabel}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Grid>
+                </DataTemplate>
+            </local:SidebarTemplateSelector.Bucket>
+            <local:SidebarTemplateSelector.Project>
+                <DataTemplate x:DataType="vm:SidebarRow">
+                    <Grid Margin="{x:Bind local:Ui.Indent(Depth)}">
+                        <TextBlock Text="{x:Bind Title}" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock Text="{x:Bind CountLabel}" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                    </Grid>
+                </DataTemplate>
+            </local:SidebarTemplateSelector.Project>
+            <local:SidebarTemplateSelector.Theme>
+                <DataTemplate x:DataType="vm:SidebarRow">
+                    <TextBlock Margin="{x:Bind local:Ui.Indent(Depth)}" Text="{x:Bind Title}" FontSize="12" FontStyle="Italic"
+                               Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                </DataTemplate>
+            </local:SidebarTemplateSelector.Theme>
+            <local:SidebarTemplateSelector.Session>
+                <DataTemplate x:DataType="vm:SidebarRow">
+                    <TextBlock Margin="{x:Bind local:Ui.Indent(Depth)}" Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" />
+                </DataTemplate>
+            </local:SidebarTemplateSelector.Session>
+            <local:SidebarTemplateSelector.Empty>
+                <DataTemplate x:DataType="vm:SidebarRow">
+                    <TextBlock Margin="{x:Bind local:Ui.Indent(Depth)}" Text="{x:Bind Title}" FontSize="12"
+                               Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                </DataTemplate>
+            </local:SidebarTemplateSelector.Empty>
+        </local:SidebarTemplateSelector>
+    </Page.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Top bar: connection, Supervisor model + effort picker, refresh -->
+        <Grid Padding="16,10" ColumnSpacing="12" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="OpenAGI" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Ellipse x:Name="StatusDot" Width="9" Height="9" />
+                <TextBlock x:Name="StatusLabel" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+            <ComboBox x:Name="ModelPicker" Grid.Column="2" Header="Supervisor model" MinWidth="190"
+                      SelectionChanged="OnModelChanged" ToolTipService.ToolTip="POST /settings/models" />
+            <ComboBox x:Name="EffortPicker" Grid.Column="3" Header="Reasoning effort" MinWidth="130"
+                      SelectionChanged="OnEffortChanged"
+                      ToolTipService.ToolTip="Effort for new agent sessions (the Supervisor runs at the Hub default, medium)" />
+            <Button Grid.Column="4" VerticalAlignment="Bottom" Click="OnRefresh" ToolTipService.ToolTip="Refresh">
+                <SymbolIcon Symbol="Refresh" />
+            </Button>
+            <Button Grid.Column="5" VerticalAlignment="Bottom" ToolTipService.ToolTip="Hub connection">
+                <SymbolIcon Symbol="Setting" />
+                <Button.Flyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="Pair with another Hub…" Click="OnShowPairing" />
+                        <MenuFlyoutItem Text="Use OpenAGI on this PC" Click="OnConnectLocal" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="Forget this Hub" Click="OnForget" />
+                    </MenuFlyout>
+                </Button.Flyout>
+            </Button>
+        </Grid>
+
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="300" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="380" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Sidebar: channels + Paseo-style status-first Workspaces -->
+            <Grid BorderThickness="0,0,1,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <StackPanel Padding="8,8,8,0" Spacing="2">
+                    <Button x:Name="GeneralButton" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Click="OnShowGeneral"
+                            Style="{ThemeResource SubtleButtonStyle}" Content="#general — Supervisor" />
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnFocusNeedsYou"
+                            Style="{ThemeResource SubtleButtonStyle}">
+                        <Grid>
+                            <TextBlock Text="#needs-you" />
+                            <Border x:Name="NeedsYouBadge" HorizontalAlignment="Right" Background="{StaticResource NeedsYouBrush}"
+                                    CornerRadius="9" Padding="7,0" MinWidth="18">
+                                <TextBlock x:Name="NeedsYouCount" FontSize="12" FontWeight="SemiBold" Foreground="Black" HorizontalAlignment="Center" />
+                            </Border>
+                        </Grid>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Style="{ThemeResource SubtleButtonStyle}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <SymbolIcon Symbol="Add" />
+                            <TextBlock Text="New agent session" />
+                        </StackPanel>
+                        <Button.Flyout>
+                            <Flyout x:Name="NewSessionFlyout">
+                                <StackPanel Width="340" Spacing="10">
+                                    <TextBlock Text="Start a coding agent" FontWeight="SemiBold" />
+                                    <TextBox x:Name="NewSessionPrompt" PlaceholderText="What should the agent do?" AcceptsReturn="True"
+                                             TextWrapping="Wrap" MinHeight="80" MaxLength="4000" />
+                                    <TextBlock x:Name="NewSessionModelLabel" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Button Content="Start" Style="{ThemeResource AccentButtonStyle}" Click="OnStartSession" />
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+                </StackPanel>
+                <AutoSuggestBox x:Name="SidebarSearch" Grid.Row="1" Margin="8,8" PlaceholderText="Filter workspaces"
+                                QueryIcon="Find" TextChanged="OnSidebarFilter" />
+                <ListView x:Name="SidebarList" Grid.Row="2" SelectionMode="None" IsItemClickEnabled="True"
+                          ItemClick="OnSidebarClick" ItemTemplateSelector="{StaticResource SidebarSelector}" Padding="0,0,0,12">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="MinHeight" Value="28" />
+                            <Setter Property="Padding" Value="0" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+            </Grid>
+
+            <!-- Centre: #general Supervisor chat -->
+            <Grid x:Name="GeneralPane" Grid.Column="1" Padding="20,12,20,16" RowSpacing="8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <StackPanel>
+                    <TextBlock Text="#general" FontSize="20" FontWeight="SemiBold" />
+                    <TextBlock Text="The Supervisor — shared with your Mac, iPhone and the web dashboard." FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <ListView x:Name="GeneralList" Grid.Row="1" SelectionMode="None" ItemTemplate="{StaticResource ChatLineTemplate}">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.Footer>
+                        <StackPanel x:Name="StreamingPanel" Margin="12,4" Visibility="Collapsed" Spacing="4">
+                            <TextBlock Text="Supervisor" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="10" Padding="12,8" HorizontalAlignment="Left" MaxWidth="720">
+                                <TextBlock x:Name="StreamingText" TextWrapping="Wrap" />
+                            </Border>
+                        </StackPanel>
+                    </ListView.Footer>
+                </ListView>
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
+                    <ProgressRing x:Name="TurnRing" Width="16" Height="16" IsActive="False" />
+                    <TextBlock x:Name="TurnStatus" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="GeneralError" Foreground="{ThemeResource SystemFillColorCriticalBrush}" TextWrapping="Wrap" />
+                </StackPanel>
+                <Grid Grid.Row="3" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="GeneralComposer" PlaceholderText="Message the Supervisor (Enter to send, Shift+Enter for a new line)"
+                             AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="160"
+                             TextChanged="OnGeneralDraftChanged" PreviewKeyDown="OnGeneralComposerKey" />
+                    <Button x:Name="GeneralStop" Grid.Column="1" Content="Stop" Click="OnGeneralStop" Visibility="Collapsed" />
+                    <Button x:Name="GeneralSend" Grid.Column="2" Content="Send" Style="{ThemeResource AccentButtonStyle}" Click="OnGeneralSend" />
+                </Grid>
+            </Grid>
+
+            <!-- Centre (alternate): agent chat viewer + composer -->
+            <Grid x:Name="AgentPane" Grid.Column="1" Padding="20,12,20,16" RowSpacing="8" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button Click="OnShowGeneral" ToolTipService.ToolTip="Back to #general">
+                        <SymbolIcon Symbol="Back" />
+                    </Button>
+                    <StackPanel Grid.Column="1">
+                        <TextBlock x:Name="AgentTitle" FontSize="20" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="AgentSubtitle" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Grid>
+                <StackPanel x:Name="AgentSettingsPanel" Grid.Row="1" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
+                    <ComboBox x:Name="AgentModel" Header="Model" MinWidth="200" SelectionChanged="OnAgentModelChanged" />
+                    <ComboBox x:Name="AgentEffort" Header="Reasoning effort" MinWidth="130" SelectionChanged="OnAgentEffortChanged" />
+                    <Button x:Name="AgentApply" Content="Apply" VerticalAlignment="Bottom" Click="OnAgentApply" />
+                </StackPanel>
+                <ListView x:Name="AgentList" Grid.Row="2" SelectionMode="None" ItemTemplate="{StaticResource ChatLineTemplate}">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+                <TextBlock x:Name="AgentNotice" Grid.Row="3" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Grid Grid.Row="4" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="AgentComposer" PlaceholderText="Message this agent (Enter to send)" AcceptsReturn="True"
+                             TextWrapping="Wrap" MaxHeight="160" TextChanged="OnAgentDraftChanged" PreviewKeyDown="OnAgentComposerKey" />
+                    <Button x:Name="AgentSend" Grid.Column="1" Content="Send" Style="{ThemeResource AccentButtonStyle}" Click="OnAgentSend" />
+                </Grid>
+            </Grid>
+
+            <!-- Right: #needs-you decision cards -->
+            <Grid Grid.Column="2" BorderThickness="1,0,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" Padding="12">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <TextBlock x:Name="NeedsYouHeader" Text="#needs-you" FontSize="20" FontWeight="SemiBold" />
+                <TextBlock x:Name="NeedsYouError" Grid.Row="1" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                <ListView x:Name="NeedsYouList" Grid.Row="2" SelectionMode="None" Margin="0,8,0,0">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="0,0,0,10" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="vm:DecisionItem">
+                            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" CornerRadius="8" Padding="12">
+                                <StackPanel Spacing="8">
+                                    <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                                        <Run Text="{x:Bind KindLabel}" /><Run Text="  ·  " /><Run Text="{x:Bind ProjectLabel}" />
+                                    </TextBlock>
+                                    <TextBlock Text="{x:Bind Headline}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                    <TextBlock Text="{x:Bind Detail}" TextWrapping="Wrap" FontSize="13"
+                                               Visibility="{x:Bind local:Ui.ShowText(Detail)}" />
+                                    <ItemsControl ItemsSource="{x:Bind Choices}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <StackPanel Orientation="Vertical" Spacing="6" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:DecisionChoice">
+                                                <Button Content="{x:Bind Label}" HorizontalAlignment="Stretch" Click="OnChoiceClick" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <HyperlinkButton Content="Ask the Supervisor" Click="OnAskAboutCard" />
+                                        <HyperlinkButton Content="Reply…" Click="OnReplyToCard" Visibility="{x:Bind local:Ui.Show(CanReply)}" />
+                                        <HyperlinkButton Content="Dismiss" Click="OnDismissCard" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+                <TextBlock x:Name="NeedsYouEmpty" Grid.Row="2" Text="Nothing needs you right now." Margin="0,12"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Grid>
+        </Grid>
+
+        <!-- First-run / re-pair overlay -->
+        <Grid x:Name="SetupOverlay" Grid.RowSpan="2" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" Visibility="Collapsed">
+            <StackPanel MaxWidth="520" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="14" Padding="24">
+                <TextBlock Text="Connect OpenAGI for Windows" FontSize="26" FontWeight="SemiBold" />
+                <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           Text="Use the OpenAGI runtime on this PC, or pair with your Hub (Mac, Linux box or server). On the Hub, open Connect a phone and copy the pairing link or 6-digit code." />
+                <Button x:Name="UseLocalButton" Content="Use OpenAGI on this PC" HorizontalAlignment="Stretch" Click="OnConnectLocal" />
+                <TextBlock Text="— or pair with a Hub —" HorizontalAlignment="Center" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                <TextBox x:Name="PairLink" Header="Pairing link" PlaceholderText="openagi://pair?url=…&amp;code=123456" />
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="140" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="PairServer" Header="Hub address" PlaceholderText="192.168.1.20 or https://hub.ts.net" />
+                    <TextBox x:Name="PairCode" Grid.Column="1" Header="6-digit code" MaxLength="6" InputScope="Number" />
+                </Grid>
+                <Button x:Name="PairButton" Content="Pair this PC" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnPair" />
+                <TextBlock x:Name="PairError" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                <HyperlinkButton x:Name="CloseSetup" Content="Cancel" HorizontalAlignment="Center" Click="OnCloseSetup" Visibility="Collapsed" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Page>
