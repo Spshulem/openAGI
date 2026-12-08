@@ -106,6 +106,8 @@ final class AppModel {
         didSet {
             guard !isUpdatingFleetCache, latestFleetState != oldValue else { return }
             persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
+            // Widgets and complications show the same counts the app does.
+            if let latestFleetState { SupervisorGlanceBuilder.publish(latestFleetState) }
         }
     }
     var latestFleetHierarchy: FleetHierarchyResponse? = nil {
@@ -928,5 +930,9 @@ final class AppModel {
 enum WidgetReload {
     static func reloadToday() {
         WidgetCenter.shared.reloadTimelines(ofKind: TodayWidgetKind.value)
+    }
+
+    static func reloadGlance() {
+        WidgetCenter.shared.reloadTimelines(ofKind: SupervisorGlanceKind.value)
     }
 }
