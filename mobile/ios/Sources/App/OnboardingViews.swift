@@ -8,59 +8,175 @@ import UIKit
 // needs nothing else; a server can be added now or later from Settings.
 struct StepByStepWelcomeView: View {
     @Environment(AppSession.self) private var session
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
     var showChat: (() -> Void)? = nil
 
     var body: some View {
+        let _ = surfaceSchema
+        let _ = accentPalette
         NavigationStack {
-            Form {
-                Section {
-                    Text("Your personal agent for chat, tasks and memory.")
-                    Text("Choose where it runs, connect a model or server, then start chatting. No OpenAGI account is required.")
-                        .foregroundStyle(.secondary)
-                }
-                if let error = session.setupError {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
-                Section {
-                    Button("On this iPhone", systemImage: "apple.intelligence") { session.choosePhone() }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Your personal AI agent & Coding Supervisor.")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                        Text("Start privately on this iPhone with zero server setup, or pair with your Mac / Linux hub. No OpenAGI account required.")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.muted)
+                    }
+
+                    if let error = session.setupError {
+                        Text(error)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Theme.alert)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.alert.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    }
+
+                    // Mode 1: Personal Chat Agent (Hermes-style)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "apple.intelligence")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(accentPalette.color)
+                            Text("Personal Chat Agent")
+                                .font(.headline)
+                                .foregroundStyle(Theme.ink)
+                            Spacer()
+                            Text("Zero server")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(accentPalette.color)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(accentPalette.color.opacity(0.14), in: Capsule())
+                        }
+
+                        Text(session.canRunOnPhone
+                             ? "Run directly on iPhone (Apple Intelligence) or with Claude, OpenAI, or ChatGPT — personal assistant for chat, tasks, voice notes, and memory with zero server setup."
+                             : "This build doesn't include the on-phone runtime.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button {
+                            session.choosePhone()
+                        } label: {
+                            Label("Start on this iPhone", systemImage: "apple.intelligence")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                        }
+                        .buttonStyle(.borderedProminent)
                         .disabled(!session.canRunOnPhone)
                         .accessibilityIdentifier("setup-on-phone")
-                } header: {
-                    Text("Start right now on this iPhone")
-                } footer: {
-                    Text(session.canRunOnPhone
-                         ? "Chat privately with Apple Intelligence on supported iPhones — manage tasks, voice notes, and memory with zero API keys or server setup. You can add Claude, OpenAI, or a Mac anytime."
-                         : "This build doesn't include the on-phone runtime.")
-                }
-                Section {
-                    Button("Connect to your Mac or server", systemImage: "macbook.and.iphone") { session.chooseServer() }
+                    }
+                    .padding(16)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+
+                    // Mode 2: Mac / Server Coding Supervisor
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "macbook.and.iphone")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            Text("Mac / Server Coding Supervisor")
+                                .font(.headline)
+                                .foregroundStyle(Theme.ink)
+                            Spacer()
+                            Text("All agents")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Theme.surfaceFill, in: Capsule())
+                        }
+
+                        Text("Pair with your Mac or Linux hub to supervise all coding agents (Paseo, Claude Code, Codex, Conductor, Antigravity, OpenCode), approve PRs, and run Computer Use.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button {
+                            session.chooseServer()
+                        } label: {
+                            Label("Connect to your Mac or server", systemImage: "macbook.and.iphone")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                        }
+                        .buttonStyle(.bordered)
                         .accessibilityIdentifier("setup-server")
-                    ShareLink(
-                        item: URL(string: "https://github.com/Spshulem/openAGI/releases/latest")!,
-                        subject: Text("Download OpenAGI for Mac"),
-                        message: Text("Install OpenAGI on your Mac to unlock the Coding Supervisor (Claude Code, Codex, Cursor, Paseo) and Open Computer Use:")
-                    ) {
-                        Label("Don't have the Mac app yet? Send download link to yourself", systemImage: "paperplane")
+
+                        ShareLink(
+                            item: URL(string: "https://github.com/Spshulem/openAGI/releases/latest")!,
+                            subject: Text("Download OpenAGI for Mac"),
+                            message: Text("Install OpenAGI on your Mac to unlock the Coding Supervisor (Paseo, Claude Code, Codex, Conductor, Antigravity, OpenCode) and Open Computer Use:")
+                        ) {
+                            Label("Don't have the Mac app yet? Send download link", systemImage: "paperplane")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .accessibilityIdentifier("setup-share-mac-link")
                     }
-                    .accessibilityIdentifier("setup-share-mac-link")
-                } header: {
-                    Text("Unlock Mac Supervisor & Computer Use")
-                } footer: {
-                    Text("OpenAGI on your Mac supervises all your coding sessions, reviews PRs, and runs Open Computer Use — synced live with your iPhone.")
-                }
-                Section("Connecting your devices") {
-                    Label("On the same Wi-Fi, Find servers looks for an announcement from the updated desktop app or daemon. Update and restart it first.", systemImage: "wifi")
-                    Label("Over Tailscale, enter your main server's DNS name from the Tailscale device list. Wi-Fi announcements don't cross Tailscale.", systemImage: "network")
-                    Label("A public HTTPS server address works over the internet without Tailscale.", systemImage: "globe")
-                    Label("Get a one-time code from OpenAGI on your Mac: Connect a phone… Or use Nodes → Connect a phone on your main server's dashboard.", systemImage: "key")
-                }
-                if session.mode != nil {
-                    Section {
+                    .padding(16)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+
+                    // How Connecting Works
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("HOW CONNECTING WORKS")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+
+                        connectionMethodCard(
+                            icon: "wifi",
+                            title: "1. Same Wi-Fi",
+                            badge: nil,
+                            detail: "Auto-discovers your Mac or hub locally on your network — just tap Find servers and enter your one-time code."
+                        )
+
+                        connectionMethodCard(
+                            icon: "network",
+                            title: "2. Tailscale",
+                            badge: "Recommended for anywhere",
+                            detail: "Paste your Tailscale MagicDNS name or 100.x.y.z address + one-time code to supervise from anywhere."
+                        )
+
+                        connectionMethodCard(
+                            icon: "globe",
+                            title: "3. No Tailscale / Direct HTTPS",
+                            badge: nil,
+                            detail: "Connect via your own HTTPS URL + one-time pairing code."
+                        )
+
+                        Text("Get a one-time code from OpenAGI on Mac (Connect a phone…) or Nodes → Connect a phone on your hub dashboard.")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .padding(.top, 2)
+                    }
+
+                    if session.mode != nil {
                         Text("Your existing pairing, models and conversations stay saved while you run setup again.")
-                            .foregroundStyle(.secondary)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
                     }
                 }
+                .padding(Theme.gutter)
+                .frame(maxWidth: 620)
+                .frame(maxWidth: .infinity)
             }
+            .background(Theme.canvas)
             .accessibilityIdentifier("setup-welcome")
             .navigationTitle("OpenAGI")
             .toolbar {
@@ -75,6 +191,42 @@ struct StepByStepWelcomeView: View {
                 }
             }
         }
+    }
+
+    private func connectionMethodCard(icon: String, title: String, badge: String?, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: icon)
+                .font(.system(size: Theme.iconSize, weight: .semibold))
+                .foregroundStyle(badge != nil ? accentPalette.color : Theme.muted)
+                .frame(width: 24, height: 24)
+                .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    if let badge {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(accentPalette.color.opacity(0.12), in: Capsule())
+                    }
+                }
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
     }
 }
 

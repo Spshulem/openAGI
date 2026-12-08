@@ -58,15 +58,19 @@ final class AppModel {
     private(set) var snapshot: Snapshot?
     private(set) var lastOutcome: RefreshOutcome?
     private(set) var isRefreshingToday = false
+    private(set) var completingTaskIDs: Set<String> = []
     private(set) var workspace: WorkspaceSnapshot
     private(set) var tasksErrors: [String: String] = [:]
     private(set) var loadingQueues: Set<String> = []
     private(set) var pendingActionsError: String?
     private(set) var clarificationsError: String?
     private(set) var isRefreshingInbox = false
+    private(set) var isRefreshingFleet = false
     private let workspaceCache: WorkspaceCache
     @ObservationIgnored private var taskRefreshes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inboxRefresh: Task<Void, Never>?
+    @ObservationIgnored private var fleetRefresh: Task<Void, Never>?
+    @ObservationIgnored private var completionDrainTask: Task<Void, Never>?
 
     // Plain UI state, not persisted -- which tab RootTabView's `TabView` is
     // showing. Any view behind the tab bar can set this directly.
@@ -99,7 +103,12 @@ final class AppModel {
     @ObservationIgnored private var todayRefresh: Task<Void, Never>?
     private var isActive = true
 
-    var inboxBadgeCount: Int { pendingActionsCount + clarificationsCount }
+    var fleetNeedsYouCount: Int {
+        guard !isOnPhone, let fleet = latestFleetState else { return 0 }
+        return SupervisorFormat.allActionableCards(fleet).count
+    }
+
+    var inboxBadgeCount: Int { pendingActionsCount + clarificationsCount + fleetNeedsYouCount }
 
     init(credentials: Credentials, client: DaemonClient? = nil,
          store: SnapshotStore = SnapshotStore(), queue: OutboundQueue = OutboundQueue(),
@@ -182,8 +191,9 @@ final class AppModel {
         async let inboxRefresh: Void = refreshInbox(force: true)
         async let tasksRefresh: Void = refreshTasks(queue: .user, force: true)
         async let agentTasksRefresh: Void = refreshTasks(queue: .agent, force: true)
+        async let fleetSync: Void = refreshFleet(force: true)
         await refreshToday()
-        _ = await (inboxRefresh, tasksRefresh, agentTasksRefresh)
+        _ = await (inboxRefresh, tasksRefresh, agentTasksRefresh, fleetSync)
     }
 
     func refreshToday() async {
@@ -209,20 +219,73 @@ final class AppModel {
         await refresh.value
     }
 
-    // Optimistic: hide the row immediately, queue the completion, then try
-    // to send it right away. Repaints the widget itself -- whole-branch
-    // review finding: this used to only happen from RefreshCoordinator's own
-    // `refresh()`, so ticking a task off from inside the app left the home
-    // screen widget showing it as still open.
+    // Optimistic: hide the row immediately, queue the completion, then drain
+    // in a coalesced background task so rapid multi-checks never block one
+    // another and never overwrite `snapshot` with `nil`.
     func completeToday(taskID: String) async {
-        guard isActive else { return }
-        snapshot = try? store.applyOptimisticCompletion(taskID: taskID)
+        guard isActive, !completingTaskIDs.contains(taskID) else { return }
+        completingTaskIDs.insert(taskID)
+        if let updated = try? store.applyOptimisticCompletion(taskID: taskID) {
+            snapshot = updated
+        }
         try? queue.enqueue(PendingOp(kind: .completeTask(taskID)))
-        await coordinator.drainQueue()
-        guard isActive, !Task.isCancelled else { return }
-        snapshot = store.load()
         bumpTasksGeneration()
         WidgetReload.reloadToday()
+        completingTaskIDs.remove(taskID)
+        await drainQueuedCompletions()
+    }
+
+    private func drainQueuedCompletions() async {
+        if let existing = completionDrainTask {
+            await existing.value
+            guard isActive, !Task.isCancelled else { return }
+            if !queue.all().isEmpty {
+                await drainQueuedCompletions()
+            }
+            return
+        }
+        let task = Task {
+            defer { completionDrainTask = nil }
+            await coordinator.drainQueue()
+            guard isActive, !Task.isCancelled else { return }
+            if let latest = store.load() {
+                snapshot = latest
+            }
+            bumpTasksGeneration()
+            WidgetReload.reloadToday()
+        }
+        completionDrainTask = task
+        await task.value
+    }
+
+    func refreshFleet(force: Bool = false) async {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        if let running = fleetRefresh {
+            await running.value
+            return
+        }
+        if !force && latestFleetState != nil && latestFleetHierarchy != nil {
+            return
+        }
+        let running = Task {
+            isRefreshingFleet = true
+            defer {
+                isRefreshingFleet = false
+                fleetRefresh = nil
+            }
+            async let stateResult = try? client.fleetState()
+            async let hierarchyResult = try? client.fleetHierarchy(limit: 40)
+            let (freshState, freshHierarchy) = await (stateResult, hierarchyResult)
+            guard isActive, !Task.isCancelled else { return }
+            if let freshState {
+                latestFleetState = freshState
+            }
+            if let freshHierarchy {
+                latestFleetHierarchy = freshHierarchy
+            }
+        }
+        fleetRefresh = running
+        await running.value
     }
 
     // MARK: - Inbox badge
@@ -435,6 +498,8 @@ final class AppModel {
         todayRefresh?.cancel()
         taskRefreshes.values.forEach { $0.cancel() }
         inboxRefresh?.cancel()
+        fleetRefresh?.cancel()
+        completionDrainTask?.cancel()
         stopEventStream()
     }
 }

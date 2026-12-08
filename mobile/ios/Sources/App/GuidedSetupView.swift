@@ -17,10 +17,18 @@ final class SetupGuide {
 
     init(availability: OnDeviceModelStatus = .current()) {
         self.availability = availability
-        messages = [.init(isUser: false, text: "Hi, I'm OpenAGI. I can help you think things through, remember important details, manage tasks and plan your day."),
-                    .init(isUser: false, text: availability == .available
-                          ? "Apple Intelligence is ready on this iPhone. Start here with no account, API key or server. Already use OpenAGI on your computer? Connect that server to use its workspace instead."
-                          : "You can connect OpenAGI on your computer or server, or run the agent here with a cloud model. Apple Intelligence isn't ready on this iPhone right now.")]
+        messages = [
+            .init(
+                isUser: false,
+                text: "Hi, I'm OpenAGI — your personal AI agent for chat, tasks, voice notes, and memory, plus a live Coding Supervisor for Paseo, Claude Code, Codex, Conductor, Antigravity, and OpenCode."
+            ),
+            .init(
+                isUser: false,
+                text: availability == .available
+                    ? "Start right on this iPhone with Apple Intelligence (or Claude / OpenAI / ChatGPT) with zero server setup — or pair with your Mac or Linux hub over Same Wi-Fi, Tailscale, or Direct HTTPS."
+                    : "Run directly on this iPhone with Claude, OpenAI, or ChatGPT (zero server setup), or pair with your Mac or Linux hub over Same Wi-Fi, Tailscale, or Direct HTTPS."
+            )
+        ]
     }
 
     func send() async {
@@ -37,8 +45,8 @@ final class SetupGuide {
         messages.append(.init(isUser: true, text: text))
         let lower = text.lowercased()
         let reply: String
-        if lower.contains("pair") || lower.contains("server") || lower.contains("computer") {
-            reply = "Choose Connect my computer or server below. On your Mac, use OpenAGI → Connect a phone… Or open Nodes → Connect a phone on your main server's dashboard. Use that one-time code in the secure connection screen. On Wi-Fi you can search for an updated server; Tailscale also works with its server address."
+        if lower.contains("pair") || lower.contains("server") || lower.contains("computer") || lower.contains("tailscale") || lower.contains("wifi") || lower.contains("code") {
+            reply = "Choose Connect my computer or server below. You can connect over Same Wi-Fi (auto-discovery), Tailscale (MagicDNS or 100.x.y.z — recommended from anywhere), or Direct HTTPS. On your Mac, use OpenAGI → Connect a phone… Or open Nodes → Connect a phone on your main server's dashboard for a one-time code."
         } else if lower.contains("account") || lower.contains("sign up") {
             reply = "You don't need an OpenAGI account to start. Apple Intelligence runs here without signing in. A cloud provider or integration may need its own account; you'll connect those through Settings."
         } else if lower.contains("integrat") || lower.contains("connect") {
@@ -131,13 +139,57 @@ struct WelcomeView: View {
 
     private var setupChoices: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button(guide.availability == .available ? "Start with Apple Intelligence" : "Run on this iPhone", systemImage: "iphone") { session.choosePhone() }
-                .buttonStyle(.borderedProminent).disabled(!session.canRunOnPhone)
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    session.choosePhone()
+                } label: {
+                    Label(
+                        guide.availability == .available ? "Start with Apple Intelligence" : "Run Personal Agent on iPhone",
+                        systemImage: "apple.intelligence"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!session.canRunOnPhone)
                 .accessibilityIdentifier("setup-on-phone")
-            Button("Connect my computer or server", systemImage: "server.rack") { session.chooseServer() }
-                .buttonStyle(.bordered).accessibilityIdentifier("setup-server")
+
+                Text("Personal assistant for chat, tasks, voice notes, and memory — Apple Intelligence, Claude, OpenAI, or ChatGPT with zero server setup.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    session.chooseServer()
+                } label: {
+                    Label("Connect Mac or Server Hub", systemImage: "macbook.and.iphone")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("setup-server")
+
+                Text("Supervise Paseo, Claude Code, Codex, Conductor, Antigravity & OpenCode, approve PRs, and run Computer Use via Same Wi-Fi, Tailscale, or Direct HTTPS.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+
             Text("You stay in control. Setup chat explains the choices; only your selections connect a model, server or service.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }

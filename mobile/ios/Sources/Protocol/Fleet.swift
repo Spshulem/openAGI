@@ -293,13 +293,48 @@ public struct FleetLastAgentMessage: Decodable, Sendable {
     public var text: String
 }
 
-public struct FleetConversation: Decodable, Sendable {
+public struct FleetConversation: Decodable, Sendable, Equatable {
     public var messages: [FleetConversationMessage]
     public var truncated: Bool
     public var unavailableReason: String?
+    public var hasOlder: Bool?
+    public var oldestMessageId: String?
+    public var totalCount: Int?
+
+    public init(
+        messages: [FleetConversationMessage] = [],
+        truncated: Bool = false,
+        unavailableReason: String? = nil,
+        hasOlder: Bool? = nil,
+        oldestMessageId: String? = nil,
+        totalCount: Int? = nil
+    ) {
+        self.messages = messages
+        self.truncated = truncated
+        self.unavailableReason = unavailableReason
+        self.hasOlder = hasOlder
+        self.oldestMessageId = oldestMessageId
+        self.totalCount = totalCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case messages, truncated, unavailableReason, hasOlder, oldestMessageId, totalCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messages = c.lenientList(FleetConversationMessage.self, .messages)
+        truncated = c.lenient(Bool.self, .truncated) ?? false
+        unavailableReason = c.lenient(String.self, .unavailableReason)
+        hasOlder = c.lenient(Bool.self, .hasOlder)
+        oldestMessageId = c.lenient(String.self, .oldestMessageId)
+        totalCount = c.lenient(Int.self, .totalCount)
+    }
 }
 
-public struct FleetConversationMessage: Decodable, Sendable, Identifiable {
+public typealias FleetThreadConversation = FleetConversation
+
+public struct FleetConversationMessage: Decodable, Sendable, Equatable, Identifiable {
     public var id: String
     public var role: String
     public var text: String
@@ -884,7 +919,7 @@ public struct FleetThreadDetail: Decodable, Sendable {
         public let at: Date?
     }
     public let key: String
-    public let conversation: FleetConversation?
+    public var conversation: FleetConversation?
     public let lastAgentMessage: Message?
     public let lastOwnerMessage: Message?
     public let lastOwnerAt: Date?

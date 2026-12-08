@@ -37,6 +37,7 @@ struct TasksView: View {
     private var errorHeadline: String? { actionError ?? model.tasksErrors[queue.rawValue] }
     @State private var actionError: String?
     @State private var showingNewTask = false
+    @State private var showingSearch = false
 
     var body: some View {
         NavigationStack {
@@ -133,6 +134,7 @@ struct TasksView: View {
                                         }
                                     }
                                 }
+                                .id(task.id)
                                 .accessibilityIdentifier("tasks-task-\(task.id)")
                                 .swipeActions(edge: .leading, allowsFullSwipe: false) {
                                     if !["completed", "cancelled"].contains(task.status) {
@@ -154,8 +156,16 @@ struct TasksView: View {
             .toolbar {
                 WorkspaceChatToolbar()
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button("Search", systemImage: "magnifyingglass") { showingSearch = true }
+                        .accessibilityIdentifier("open-mobile-search")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("New task", systemImage: "plus") { showingNewTask = true }
                 }
+            }
+            .sheet(isPresented: $showingSearch) {
+                MobileSearchSheet()
+                    .environment(model)
             }
             .sheet(isPresented: $showingNewTask) {
                 NewTaskSheet { input in

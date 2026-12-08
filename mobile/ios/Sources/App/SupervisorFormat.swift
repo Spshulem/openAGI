@@ -160,12 +160,22 @@ enum SupervisorFormat {
     // not be read, since it means nothing on screen is current. Next, the
     // hub's freshness banner: which sources are paused, offline or failing,
     // why, their last good check and next try (at most three lines).
+    // Optional "workbench" scan noise is filtered out so unpaired desktop
+    // workbench probes don't alarm mobile users.
     static func warning(_ state: FleetState) -> String? {
         if let error = state.lastErrorText { return "Last scan failed: \(error)" }
         if let banner = state.freshness?.banner {
-            return ([banner.headline] + banner.lines.prefix(3)).joined(separator: "\n")
+            let nonWorkbenchLines = banner.lines.filter { !$0.lowercased().contains("workbench") }
+            if !banner.lines.isEmpty && nonWorkbenchLines.isEmpty {
+                // Banner was solely about optional workbench — stay silent.
+            } else if banner.lines.isEmpty && banner.headline.lowercased().contains("workbench") {
+                // Headline-only workbench banner — stay silent.
+            } else {
+                return ([banner.headline] + nonWorkbenchLines.prefix(3)).joined(separator: "\n")
+            }
         }
-        let failed = (state.snapshot?.sourceErrorTexts.keys).map(Array.init) ?? []
+        let failed = ((state.snapshot?.sourceErrorTexts.keys).map(Array.init) ?? [])
+            .filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "workbench" }
         guard !failed.isEmpty else { return nil }
         return "Couldn't read " + failed.sorted().joined(separator: ", ") + " on the last scan."
     }
@@ -347,70 +357,132 @@ enum SupervisorFormat {
         let cards = state.cards.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
         if !cards.isEmpty { return cards }
         let threads = state.snapshot?.threads ?? []
-        return state.questions.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }.map { question in
-            let keys = threadKeys(question)
-            let primaryKey = question.threadKey ?? keys.first
-            let thread = primaryKey.flatMap { key in threads.first(where: { $0.key == key }) }
-            let options = answerOptions(question)
-            let isReady = question.kind == "ready"
-            let primary: SupervisorCardAction? = if isReady {
-                SupervisorCardAction(op: "merge", label: "Merge PR")
-            } else if let first = options.first {
-                SupervisorCardAction(op: "answer", label: capitalizedFirst(first), value: first)
-            } else {
-                nil
+        return state.questions
+            .filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+            .map { synthesizeCard(from: $0, threads: threads) }
+    }
+
+    // Unified Inbox / Needs You feed: merges all actionable `state.cards` PLUS
+    // every remaining actionable `state.questions` entry (deduplicated by
+    // `questionId` / `id`), sorted highest-priority and newest first so Inbox
+    // never truncates the full Needs You count.
+    static func allActionableCards(_ state: FleetState) -> [SupervisorCard] {
+        let actionableCards = state.cards.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+        var seenCardIDs = Set<String>()
+        var seenQuestionIDs = Set<String>()
+        var merged: [SupervisorCard] = []
+        merged.reserveCapacity(actionableCards.count + state.questions.count)
+
+        for card in actionableCards {
+            guard seenCardIDs.insert(card.id).inserted else { continue }
+            if let qid = nonBlank(card.questionId) {
+                seenQuestionIDs.insert(qid)
             }
-            let cardID = "question:\(question.id)"
-            let cardKind = isReady ? "merge_ready" : "agent_decision"
-            let cardKindLabel = isReady ? "PR ready" : "Needs your decision"
-            let cardHeadline = nonBlank(question.decisionHeadline)
-                ?? nonBlank(question.title)
-                ?? thread.map(name)
-                ?? "Needs review"
-            let cardPRContext = thread?.pr.map { pr in
-                SupervisorPRContext(
-                    ref: pr.ref,
-                    url: pr.url,
-                    title: pr.title,
-                    bodySummary: pr.bodySummary,
-                    additions: pr.additions,
-                    deletions: pr.deletions,
-                    changedFiles: pr.changedFiles,
-                    files: pr.files,
-                    ciState: pr.ci?.state
-                )
+            if card.id.hasPrefix("question:") {
+                let stripped = String(card.id.dropFirst("question:".count))
+                if !stripped.isEmpty { seenQuestionIDs.insert(stripped) }
             }
-            return SupervisorCard(
-                id: cardID,
-                questionId: question.id,
-                kind: cardKind,
-                kindLabel: cardKindLabel,
-                headline: cardHeadline,
-                needsYou: question.needsYou,
-                decisionHeadline: question.decisionHeadline,
-                decisionFact: question.decisionFact,
-                decisionSource: question.decisionSource,
-                decisionAction: question.decisionAction,
-                remainingItemIds: question.remainingItemIds,
-                decisionItems: question.decisionItems,
-                sessionTitle: nonBlank(thread?.title),
-                summary: nonBlank(question.body),
-                agentSummary: nonBlank(thread?.lastAgentText),
-                threadKey: primaryKey,
-                threadKeys: keys,
-                repo: thread?.repo,
-                branch: thread?.branch,
-                workspace: cleanWorkspace(thread?.workspace),
-                prRef: question.prRef ?? thread?.pr?.ref,
-                prUrl: thread?.pr?.url,
-                ciState: thread?.pr?.ci?.state,
-                noticedAt: question.createdAt,
-                options: options,
-                primaryAction: primary,
-                secondaryAction: SupervisorCardAction(op: "defer", label: "Later"),
-                prContext: cardPRContext
+            merged.append(card)
+        }
+
+        let threads = state.snapshot?.threads ?? []
+        for question in state.questions {
+            guard !question.id.isEmpty,
+                  SupervisorAttentionCounting.isActionable(needsYou: question.needsYou) else {
+                continue
+            }
+            let syntheticID = "question:\(question.id)"
+            if seenQuestionIDs.contains(question.id)
+                || seenCardIDs.contains(question.id)
+                || seenCardIDs.contains(syntheticID) {
+                continue
+            }
+            seenQuestionIDs.insert(question.id)
+            seenCardIDs.insert(syntheticID)
+            merged.append(synthesizeCard(from: question, threads: threads))
+        }
+
+        return merged.sorted { lhs, rhs in
+            let lhsPriority = actionablePriority(lhs)
+            let rhsPriority = actionablePriority(rhs)
+            if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
+            let lhsDate = lhs.noticedAt ?? .distantPast
+            let rhsDate = rhs.noticedAt ?? .distantPast
+            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func actionablePriority(_ card: SupervisorCard) -> Int {
+        if card.risky || card.kind == "ci_failed" || card.blockingCount > 0 { return 0 }
+        if card.kind == "merge_ready" || card.kind == "pr_ready" { return 1 }
+        return 2
+    }
+
+    private static func synthesizeCard(from question: FleetQuestion, threads: [FleetThread]) -> SupervisorCard {
+        let keys = threadKeys(question)
+        let primaryKey = question.threadKey ?? keys.first
+        let thread = primaryKey.flatMap { key in threads.first(where: { $0.key == key }) }
+        let options = answerOptions(question)
+        let isReady = question.kind == "ready"
+        let primary: SupervisorCardAction? = if isReady {
+            SupervisorCardAction(op: "merge", label: "Merge PR")
+        } else if let first = options.first {
+            SupervisorCardAction(op: "answer", label: capitalizedFirst(first), value: first)
+        } else {
+            nil
+        }
+        let cardID = "question:\(question.id)"
+        let cardKind = isReady ? "merge_ready" : "agent_decision"
+        let cardKindLabel = isReady ? "PR ready" : "Needs your decision"
+        let cardHeadline = nonBlank(question.decisionHeadline)
+            ?? nonBlank(question.title)
+            ?? thread.map(name)
+            ?? "Needs review"
+        let cardPRContext = thread?.pr.map { pr in
+            SupervisorPRContext(
+                ref: pr.ref,
+                url: pr.url,
+                title: pr.title,
+                bodySummary: pr.bodySummary,
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changedFiles: pr.changedFiles,
+                files: pr.files,
+                ciState: pr.ci?.state
             )
         }
+        return SupervisorCard(
+            id: cardID,
+            questionId: question.id,
+            kind: cardKind,
+            kindLabel: cardKindLabel,
+            headline: cardHeadline,
+            needsYou: question.needsYou,
+            decisionHeadline: question.decisionHeadline,
+            decisionFact: question.decisionFact,
+            decisionSource: question.decisionSource,
+            decisionAction: question.decisionAction,
+            remainingItemIds: question.remainingItemIds,
+            decisionItems: question.decisionItems,
+            sessionTitle: nonBlank(thread?.title),
+            summary: nonBlank(question.body),
+            agentSummary: nonBlank(thread?.lastAgentText),
+            threadKey: primaryKey,
+            threadKeys: keys,
+            repo: thread?.repo,
+            branch: thread?.branch,
+            workspace: cleanWorkspace(thread?.workspace),
+            prRef: question.prRef ?? thread?.pr?.ref,
+            prUrl: thread?.pr?.url,
+            ciState: thread?.pr?.ci?.state,
+            noticedAt: question.createdAt,
+            options: options,
+            primaryAction: primary,
+            secondaryAction: SupervisorCardAction(op: "defer", label: "Later"),
+            prContext: cardPRContext,
+            project: nonBlank(thread?.project)
+        )
     }
 
     // Compact toolbar pill: "2 running · 1 CI", "3 watched", or "0 active".
