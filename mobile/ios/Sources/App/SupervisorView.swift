@@ -253,7 +253,9 @@ struct SupervisorView: View {
         for proj in hierarchyProjects {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
-            guard key != "general", seen.insert(key).inserted else { continue }
+            let totalSessions = proj.counts.total
+            let hasActivity = totalSessions > 0 || proj.counts.running > 0 || proj.needsYouCount > 0 || !proj.themes.isEmpty
+            guard key != "general", hasActivity, seen.insert(key).inserted else { continue }
             let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
                 id: "project:\(key)",
@@ -261,7 +263,7 @@ struct SupervisorView: View {
                 displayName: "# \(canonical)",
                 waitingCount: proj.needsYouCount,
                 runningCount: proj.counts.running,
-                totalCount: proj.counts.total,
+                totalCount: totalSessions,
                 isPinned: proj.pinned || pinnedKeys.contains(key)
             ))
         }

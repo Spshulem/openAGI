@@ -235,6 +235,8 @@ struct SupervisorWorkspaceView: View {
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
   @AppStorage(SharedSupervisorClient.parallelDefaultKey) private var parallelDefault = true
   @AppStorage("workspace.pinnedAgentKeys") private var pinnedAgentKeysRaw = ""
+  @AppStorage("workspace.sidebarGroupMode") private var sidebarGroupModeRaw = "status"
+  @AppStorage("workspace.showEmptyProjects") private var showEmptyProjects = false
   @ObservedObject private var fleet = FleetConsumer.shared
   @ObservedObject private var approvals = PendingApprovalConsumer.shared
   @ObservedObject private var codingClient = CodingWorkspaceClient.shared
@@ -262,6 +264,10 @@ struct SupervisorWorkspaceView: View {
   /// the default (open when something waits on you or it is selected).
   @State private var expandedProjects: Set<String> = []
   @State private var collapsedProjects: Set<String> = []
+  @State private var showWorkspacesFilterPopover: Bool = false
+  @State private var expandedStatusBuckets: Set<SupervisorWorkspaceStatusBucket> = []
+  @State private var collapsedStatusProjects: Set<String> = []
+  @State private var expandedStatusProjectCaps: Set<String> = []
   @FocusState private var needsYouListFocused: Bool
   @State private var expandedThreadKeys: Set<String> = []
   @State private var threadReplyText: [String: String] = [:]
@@ -359,6 +365,34 @@ struct SupervisorWorkspaceView: View {
   private var openQuestionThreadKeys: Set<String> {
     var keys = Set<String>()
     for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou) {
+      if let k = q.threadKey, !k.isEmpty { keys.insert(k) }
+      for k in q.threadKeys where !k.isEmpty { keys.insert(k) }
+    }
+    return keys
+  }
+
+  private var failedThreadKeys: Set<String> {
+    var keys = Set<String>()
+    for t in fleet.threads {
+      if t.health?.lowercased() == "red" {
+        keys.insert(t.key)
+      }
+    }
+    for q in fleet.questions where (q.kind ?? "").lowercased() == "session-error" {
+      if let k = q.threadKey, !k.isEmpty { keys.insert(k) }
+      for k in q.threadKeys where !k.isEmpty { keys.insert(k) }
+    }
+    return keys
+  }
+
+  private var readyReviewThreadKeys: Set<String> {
+    var keys = Set<String>()
+    for t in fleet.threads {
+      if let pr = t.pr, (pr.state ?? "OPEN").uppercased() == "OPEN" {
+        keys.insert(t.key)
+      }
+    }
+    for q in fleet.questions where ["completed", "ready"].contains((q.kind ?? "").lowercased()) {
       if let k = q.threadKey, !k.isEmpty { keys.insert(k) }
       for k in q.threadKeys where !k.isEmpty { keys.insert(k) }
     }
@@ -560,7 +594,10 @@ struct SupervisorWorkspaceView: View {
     for proj in fleet.hierarchyProjects {
       let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
       let key = norm.lowercased()
-      guard key != "general", seen.insert(key).inserted else { continue }
+      let total = proj.counts?.total ?? 0
+      let running = proj.counts?.running ?? 0
+      let hasSessions = total > 0 || running > 0 || proj.themes.contains(where: { !$0.sessions.isEmpty })
+      guard key != "general", (showEmptyProjects || hasSessions), seen.insert(key).inserted else { continue }
       let canonical = displayMap[key] ?? norm
       base.append(SupervisorChannelSummary(
         id: "project:\(key)",
@@ -570,12 +607,15 @@ struct SupervisorWorkspaceView: View {
         // ones Needs You lists; a project known only from the hierarchy has
         // none of them (its own needsYouCount can include FYIs).
         waitingCount: 0,
-        runningCount: proj.counts?.running ?? 0,
-        totalCount: proj.counts?.total ?? 0,
+        runningCount: running,
+        totalCount: total,
         isPinned: proj.pinned || pinnedKeys.contains(key)
       ))
     }
-    return base.sorted { lhs, rhs in
+    let filtered = showEmptyProjects
+      ? base
+      : base.filter { $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
+    return filtered.sorted { lhs, rhs in
       if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
       if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
       if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
@@ -1265,7 +1305,8 @@ struct SupervisorWorkspaceView: View {
             }
           }
 
-          // Projects Section
+          // Workspaces Section (Paseo-style Status -> Project grouping by default,
+          // with instant toggle to Project-first tree and Show Empty Projects)
           Rectangle()
             .fill(appearance.edge)
             .frame(height: 0.5)
@@ -1273,11 +1314,40 @@ struct SupervisorWorkspaceView: View {
             .padding(.top, 10)
             .padding(.bottom, 6)
 
-          HStack {
-            Text("Projects")
+          HStack(spacing: 4) {
+            Text(sidebarGroupModeRaw == "status" ? "Workspaces" : "Projects")
               .font(.system(size: 11, weight: .medium))
               .foregroundStyle(appearance.muted)
             Spacer()
+            Button {
+              showWorkspacesFilterPopover.toggle()
+            } label: {
+              Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(showWorkspacesFilterPopover ? appearance.ink : appearance.muted)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Workspace grouping & filters")
+            .popover(isPresented: $showWorkspacesFilterPopover) {
+              VStack(alignment: .leading, spacing: 10) {
+                Text("Organize Workspaces")
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(appearance.ink)
+                Picker("Group by", selection: $sidebarGroupModeRaw) {
+                  Text("By status (Paseo)").tag("status")
+                  Text("By project").tag("project")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Toggle("Show empty projects", isOn: $showEmptyProjects)
+                  .font(.system(size: 12))
+              }
+              .padding(12)
+              .frame(width: 230)
+            }
+
             Button {
               showNewProjectPopover.toggle()
             } label: {
@@ -1333,16 +1403,32 @@ struct SupervisorWorkspaceView: View {
           .padding(.horizontal, 8)
           .padding(.bottom, 5)
 
-          LazyVStack(alignment: .leading, spacing: 3) {
-            ForEach(cachedProjects) { summary in
-              projectSidebarRows(summary, briefs: cachedBriefs, openKeys: cachedOpenKeys)
+          if sidebarGroupModeRaw == "status" {
+            let statusBuckets = SupervisorChannelGrouping.statusBucketGroups(
+              from: cachedBriefs,
+              openQuestionThreadKeys: cachedOpenKeys,
+              readyReviewThreadKeys: readyReviewThreadKeys,
+              failedThreadKeys: failedThreadKeys,
+              displayMap: projectDisplayNameMap,
+              pinnedProjects: pinnedProjectKeys
+            )
+            LazyVStack(alignment: .leading, spacing: 4) {
+              ForEach(statusBuckets) { group in
+                statusBucketSidebarSection(group)
+              }
             }
-            if cachedProjects.isEmpty {
-              Text("No projects yet — click + to organize.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(appearance.muted)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+          } else {
+            LazyVStack(alignment: .leading, spacing: 3) {
+              ForEach(cachedProjects) { summary in
+                projectSidebarRows(summary, briefs: cachedBriefs, openKeys: cachedOpenKeys)
+              }
+              if cachedProjects.isEmpty {
+                Text("No active projects yet — click + to organize.")
+                  .font(.system(size: 11.5))
+                  .foregroundStyle(appearance.muted)
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 4)
+              }
             }
           }
         }
@@ -1393,6 +1479,308 @@ struct SupervisorWorkspaceView: View {
       .padding(18)
       .frame(width: 340)
     }
+  }
+
+  private func statusBucketColor(_ bucket: SupervisorWorkspaceStatusBucket) -> Color {
+    switch bucket {
+    case .needsInput: return appearance.caution
+    case .failed: return appearance.alert
+    case .readyToReview: return appearance.accent
+    case .working: return Color(red: 0.34, green: 0.65, blue: 1.0)
+    case .done: return appearance.muted
+    }
+  }
+
+  private func statusBucketSymbol(_ bucket: SupervisorWorkspaceStatusBucket) -> String {
+    switch bucket {
+    case .needsInput: return "exclamationmark.circle"
+    case .failed: return "xmark.circle"
+    case .readyToReview: return "checkmark.circle"
+    case .working: return "record.circle"
+    case .done: return "checkmark.circle"
+    }
+  }
+
+  private func statusAvatarTint(for seed: String) -> Color {
+    let palette: [Color] = [
+      Color(red: 0.68, green: 0.42, blue: 0.25),
+      Color(red: 0.34, green: 0.46, blue: 0.78),
+      Color(red: 0.26, green: 0.58, blue: 0.46),
+      Color(red: 0.56, green: 0.36, blue: 0.68),
+      Color(red: 0.64, green: 0.50, blue: 0.24),
+      Color(red: 0.28, green: 0.54, blue: 0.66)
+    ]
+    let hash = seed.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+    return palette[abs(hash) % palette.count]
+  }
+
+  @ViewBuilder
+  private func statusBucketSidebarSection(_ group: SupervisorStatusBucketGroup) -> some View {
+    let isExpanded = expandedStatusBuckets.contains(group.bucket)
+    let color = statusBucketColor(group.bucket)
+    let symbol = statusBucketSymbol(group.bucket)
+
+    VStack(alignment: .leading, spacing: 4) {
+      Button {
+        withAnimation(.easeOut(duration: 0.14)) {
+          if isExpanded {
+            expandedStatusBuckets.remove(group.bucket)
+          } else {
+            expandedStatusBuckets.insert(group.bucket)
+          }
+        }
+      } label: {
+        HStack(spacing: 9) {
+          if isExpanded {
+            Image(systemName: "chevron.down")
+              .font(.system(size: 9.5, weight: .semibold))
+              .foregroundStyle(appearance.muted)
+              .frame(width: 16, alignment: .center)
+          } else {
+            Image(systemName: symbol)
+              .font(.system(size: 13.5, weight: .regular))
+              .foregroundStyle(color)
+              .frame(width: 16, alignment: .center)
+          }
+          Text(group.bucket.title)
+            .font(.system(size: 13, weight: isExpanded ? .medium : .regular))
+            .foregroundStyle(isExpanded || group.sessionCount > 0 ? appearance.ink : appearance.inkSecondary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          if group.sessionCount > 0 {
+            Text("\(group.sessionCount)")
+              .font(.system(size: 10.5, weight: group.bucket == .needsInput || group.bucket == .failed ? .semibold : .regular).monospacedDigit())
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1.5)
+              .background(
+                (group.bucket == .needsInput || group.bucket == .failed ? color.opacity(0.14) : appearance.surface),
+                in: Capsule()
+              )
+              .foregroundStyle(group.bucket == .needsInput || group.bucket == .failed ? color : appearance.muted)
+          }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+          isExpanded ? appearance.surface : Color.clear,
+          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(isExpanded ? appearance.edge : Color.clear, lineWidth: 0.5)
+        )
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if isExpanded {
+        if group.projects.isEmpty {
+          Text("None right now")
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.muted)
+            .padding(.leading, 28)
+            .padding(.vertical, 3)
+        } else {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(group.projects) { projGroup in
+              statusProjectGroupRows(projGroup, bucket: group.bucket)
+            }
+          }
+          .padding(.top, 2)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func statusProjectGroupRows(
+    _ projGroup: SupervisorStatusProjectGroup,
+    bucket: SupervisorWorkspaceStatusBucket
+  ) -> some View {
+    let projCollapsed = collapsedStatusProjects.contains(projGroup.id)
+    let perProjectCap = bucket == .done ? 6 : 12
+    let showAllForProject = expandedStatusProjectCaps.contains(projGroup.id)
+    let dotColor = statusBucketColor(bucket)
+
+    VStack(alignment: .leading, spacing: 3) {
+      HStack(spacing: 6) {
+        Button {
+          withAnimation(.easeOut(duration: 0.12)) {
+            if projCollapsed {
+              collapsedStatusProjects.remove(projGroup.id)
+            } else {
+              collapsedStatusProjects.insert(projGroup.id)
+            }
+          }
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "tag")
+              .font(.system(size: 10.5))
+              .foregroundStyle(appearance.muted)
+              .frame(width: 13, alignment: .center)
+            Text(projGroup.project)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(appearance.inkSecondary)
+              .lineLimit(1)
+            Text("\(projGroup.sessionCount)")
+              .font(.system(size: 10).monospacedDigit())
+              .foregroundStyle(appearance.muted.opacity(0.8))
+            Spacer(minLength: 4)
+            Image(systemName: projCollapsed ? "chevron.right" : "chevron.down")
+              .font(.system(size: 8.5, weight: .medium))
+              .foregroundStyle(appearance.muted.opacity(0.75))
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      .padding(.leading, 14)
+      .padding(.trailing, 8)
+      .padding(.vertical, 3)
+      .contextMenu {
+        if projGroup.project.caseInsensitiveCompare("General") != .orderedSame {
+          Button("Open #\(projGroup.project) channel", systemImage: "number") {
+            nav.selectedChannel = .project(projGroup.project)
+          }
+        }
+      }
+
+      if !projCollapsed {
+        let visibleThemes: [SupervisorStatusThemeGroup] = {
+          if showAllForProject { return projGroup.themes }
+          var remaining = perProjectCap
+          var out: [SupervisorStatusThemeGroup] = []
+          for themeGroup in projGroup.themes {
+            guard remaining > 0 else { break }
+            let slice = Array(themeGroup.sessions.prefix(remaining))
+            remaining -= slice.count
+            if !slice.isEmpty {
+              out.append(SupervisorStatusThemeGroup(id: themeGroup.id, name: themeGroup.name, sessions: slice))
+            }
+          }
+          return out
+        }()
+        VStack(alignment: .leading, spacing: 3) {
+          ForEach(visibleThemes) { themeGroup in
+            if let themeName = themeGroup.name {
+              HStack(spacing: 5) {
+                Image(systemName: "tag")
+                  .font(.system(size: 9.5))
+                  .foregroundStyle(appearance.muted.opacity(0.8))
+                Text(themeName)
+                  .font(.system(size: 11, weight: .regular))
+                  .foregroundStyle(appearance.muted)
+                  .lineLimit(1)
+              }
+              .padding(.leading, 26)
+              .padding(.trailing, 8)
+              .padding(.top, 2)
+            }
+            ForEach(themeGroup.sessions) { session in
+              let isSelected = activeSidebarRowID == "session:\(session.id)" || nav.selectedChannel == .agentChat(session.id)
+              WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 5) {
+                nav.selectedChannel = .agentChat(session.id)
+              } content: {
+                paseoStatusSessionRow(
+                  session,
+                  projectName: projGroup.project,
+                  themeName: themeGroup.name,
+                  statusColor: dotColor,
+                  isActive: isSelected
+                )
+              }
+              .padding(.leading, themeGroup.name != nil ? 18 : 10)
+              .contextMenu {
+                agentRowContextMenu(session)
+              }
+            }
+          }
+          if !showAllForProject && projGroup.sessionCount > perProjectCap {
+            Button {
+              expandedStatusProjectCaps.insert(projGroup.id)
+            } label: {
+              Text("Show all \(projGroup.sessionCount) in \(projGroup.project)")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(appearance.muted)
+                .padding(.leading, 26)
+                .padding(.vertical, 3)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+    }
+  }
+
+  private func paseoStatusSessionRow(
+    _ session: SupervisorSessionBrief,
+    projectName: String,
+    themeName: String?,
+    statusColor: Color,
+    isActive: Bool
+  ) -> some View {
+    let initial = String(projectName.prefix(1)).uppercased()
+    let avatarColor = statusAvatarTint(for: projectName)
+    let hostLabel = displayHostLabel(session.host) ?? nativeSidebarTag(for: session.id)
+    let tagText = themeName.map { "\(projectName)/\($0)" } ?? projectName
+
+    return HStack(alignment: .top, spacing: 8) {
+      ZStack(alignment: .bottomTrailing) {
+        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+          .fill(avatarColor.opacity(0.82))
+          .frame(width: 19, height: 19)
+          .overlay(
+            Text(initial.isEmpty ? "•" : initial)
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(Color.white.opacity(0.92))
+          )
+        Circle()
+          .fill(statusColor)
+          .frame(width: 7, height: 7)
+          .overlay(
+            Circle().strokeBorder(appearance.sidebarBg, lineWidth: 1.2)
+          )
+          .offset(x: 2.5, y: 2.5)
+      }
+      .padding(.top, 1.5)
+
+      VStack(alignment: .leading, spacing: 2.5) {
+        HStack(spacing: 4) {
+          Text(session.title)
+            .font(.system(size: 12.5, weight: isActive ? .medium : .regular))
+            .foregroundStyle(isActive ? appearance.ink : appearance.ink.opacity(0.92))
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          if let age = FleetConsumer.age(session.lastActivityISO) {
+            Text(age)
+              .font(.system(size: 10.5).monospacedDigit())
+              .foregroundStyle(appearance.muted)
+          }
+        }
+        HStack(spacing: 5) {
+          if let hostLabel, !hostLabel.isEmpty {
+            Image(systemName: "server.rack")
+              .font(.system(size: 8.5))
+              .foregroundStyle(appearance.muted.opacity(0.85))
+            Text(hostLabel)
+              .font(.system(size: 10.5))
+              .foregroundStyle(appearance.muted)
+              .lineLimit(1)
+          }
+          if !tagText.isEmpty && tagText.caseInsensitiveCompare("General") != .orderedSame {
+            Text(tagText)
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(avatarColor.opacity(0.95))
+              .lineLimit(1)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(avatarColor.opacity(0.14), in: Capsule())
+          }
+        }
+      }
+    }
+    .help("\(session.title) · \(projectName)")
   }
 
   @ViewBuilder
