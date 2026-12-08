@@ -24,10 +24,10 @@ struct WorkspaceActorPill: View {
     .padding(.horizontal, 7)
     .padding(.vertical, 2)
     .background(
-      (isOwner ? WorkspaceTheme.live : Color.accentColor).opacity(0.12),
+      isOwner ? WorkspaceTheme.accentSoft : WorkspaceTheme.surfaceActive,
       in: Capsule()
     )
-    .foregroundStyle(isOwner ? WorkspaceTheme.live : Color.accentColor)
+    .foregroundStyle(isOwner ? WorkspaceTheme.accent : WorkspaceTheme.inkSecondary)
   }
 }
 

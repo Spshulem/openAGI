@@ -1,18 +1,325 @@
 import AppKit
 import SwiftUI
 
-/// Native macOS Workbench / Paseo design tokens with a crisp matte obsidian
-/// dark surface hierarchy, tight radii, and high-density typography.
+/// Surface palette presets for the Pure OLED Focus macOS workspace.
+/// Defaults to Pure OLED Black (`#000000`) in dark mode while degrading
+/// gracefully when system appearance is light.
+enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
+  case oled
+  case obsidian
+  case graphite
+  case midnight
+
+  var id: String { rawValue }
+
+  var displayName: String {
+    switch self {
+    case .oled: return "Pure OLED"
+    case .obsidian: return "Obsidian"
+    case .graphite: return "Graphite"
+    case .midnight: return "Midnight"
+    }
+  }
+
+  var darkCanvasHex: UInt32 {
+    switch self {
+    case .oled: return 0x000000
+    case .obsidian: return 0x0A0B0E
+    case .graphite: return 0x111214
+    case .midnight: return 0x070A12
+    }
+  }
+
+  var darkSidebarHex: UInt32 {
+    switch self {
+    case .oled: return 0x000000
+    case .obsidian: return 0x0D0E12
+    case .graphite: return 0x151619
+    case .midnight: return 0x0B101C
+    }
+  }
+
+  var darkSurfaceHex: UInt32 {
+    switch self {
+    case .oled: return 0x080809
+    case .obsidian: return 0x12141A
+    case .graphite: return 0x1B1C20
+    case .midnight: return 0x111727
+    }
+  }
+
+  var darkSurfaceHoverHex: UInt32 {
+    switch self {
+    case .oled: return 0x101012
+    case .obsidian: return 0x181B23
+    case .graphite: return 0x22242A
+    case .midnight: return 0x161E32
+    }
+  }
+
+  var darkSurfaceActiveHex: UInt32 {
+    switch self {
+    case .oled: return 0x161619
+    case .obsidian: return 0x1F222D
+    case .graphite: return 0x292B32
+    case .midnight: return 0x1C263E
+    }
+  }
+
+  var darkElevatedHex: UInt32 {
+    switch self {
+    case .oled: return 0x0A0A0C
+    case .obsidian: return 0x15171F
+    case .graphite: return 0x1E2025
+    case .midnight: return 0x141B2D
+    }
+  }
+
+  var darkEdgeAlpha: CGFloat {
+    switch self {
+    case .oled: return 0.055
+    case .obsidian, .graphite, .midnight: return 0.08
+    }
+  }
+
+  var darkEdgeStrongAlpha: CGFloat {
+    switch self {
+    case .oled: return 0.11
+    case .obsidian, .graphite: return 0.14
+    case .midnight: return 0.15
+    }
+  }
+
+  var swatchColor: Color {
+    Color(nsColor: NSColor(
+      srgbRed: CGFloat((darkCanvasHex >> 16) & 0xFF) / 255.0,
+      green: CGFloat((darkCanvasHex >> 8) & 0xFF) / 255.0,
+      blue: CGFloat(darkCanvasHex & 0xFF) / 255.0,
+      alpha: 1.0
+    ))
+  }
+}
+
+/// Signal accent presets for active indicators, send controls, and focus rings.
+enum WorkspaceAccentTheme: String, CaseIterable, Identifiable, Equatable {
+  case emerald
+  case mono
+  case violet
+  case ice
+  case amber
+
+  var id: String { rawValue }
+
+  var displayName: String {
+    switch self {
+    case .emerald: return "Emerald"
+    case .mono: return "Mono"
+    case .violet: return "Violet"
+    case .ice: return "Ice"
+    case .amber: return "Amber"
+    }
+  }
+
+  var darkHex: UInt32 {
+    switch self {
+    case .emerald: return 0x3ECF8E
+    case .mono: return 0xEDEDEF
+    case .violet: return 0x8B7CF6
+    case .ice: return 0x60A5FA
+    case .amber: return 0xF59E0B
+    }
+  }
+
+  var lightHex: UInt32 {
+    switch self {
+    case .emerald: return 0x0E6F4E
+    case .mono: return 0x18181B
+    case .violet: return 0x6D5CE7
+    case .ice: return 0x2563EB
+    case .amber: return 0xB45309
+    }
+  }
+
+  var swatchColor: Color {
+    Color(nsColor: NSColor(
+      srgbRed: CGFloat((darkHex >> 16) & 0xFF) / 255.0,
+      green: CGFloat((darkHex >> 8) & 0xFF) / 255.0,
+      blue: CGFloat(darkHex & 0xFF) / 255.0,
+      alpha: 1.0
+    ))
+  }
+}
+
+/// Thread-safe snapshot of the shared appearance selection so static
+/// `WorkspaceTheme.*` lookups stay consistent from any isolation domain.
+private final class WorkspaceAppearanceSnapshot: @unchecked Sendable {
+  static let shared = WorkspaceAppearanceSnapshot()
+  private let lock = NSLock()
+  private var surface: WorkspaceSurfaceScheme = .oled
+  private var accent: WorkspaceAccentTheme = .emerald
+
+  func update(surface: WorkspaceSurfaceScheme, accent: WorkspaceAccentTheme) {
+    lock.lock()
+    self.surface = surface
+    self.accent = accent
+    lock.unlock()
+  }
+
+  func current() -> (surface: WorkspaceSurfaceScheme, accent: WorkspaceAccentTheme) {
+    lock.lock()
+    let pair = (surface, accent)
+    lock.unlock()
+    return pair
+  }
+}
+
+/// Persisted appearance store driving live surface & accent updates across the
+/// macOS workspace window.
+@MainActor
+final class WorkspaceAppearanceStore: ObservableObject {
+  static let surfaceDefaultsKey = "workspace.appearance.surfaceScheme"
+  static let accentDefaultsKey = "workspace.appearance.accentTheme"
+
+  static let shared = WorkspaceAppearanceStore(defaults: .standard, syncGlobal: true)
+
+  private let defaults: UserDefaults
+  private let syncGlobal: Bool
+
+  @Published var surfaceScheme: WorkspaceSurfaceScheme {
+    didSet {
+      defaults.set(surfaceScheme.rawValue, forKey: Self.surfaceDefaultsKey)
+      if syncGlobal {
+        WorkspaceAppearanceSnapshot.shared.update(surface: surfaceScheme, accent: accentTheme)
+      }
+    }
+  }
+
+  @Published var accentTheme: WorkspaceAccentTheme {
+    didSet {
+      defaults.set(accentTheme.rawValue, forKey: Self.accentDefaultsKey)
+      if syncGlobal {
+        WorkspaceAppearanceSnapshot.shared.update(surface: surfaceScheme, accent: accentTheme)
+      }
+    }
+  }
+
+  init(defaults: UserDefaults = .standard, syncGlobal: Bool = false) {
+    self.defaults = defaults
+    self.syncGlobal = syncGlobal
+    let savedSurface = defaults.string(forKey: Self.surfaceDefaultsKey)
+      .flatMap(WorkspaceSurfaceScheme.init(rawValue:)) ?? .oled
+    let savedAccent = defaults.string(forKey: Self.accentDefaultsKey)
+      .flatMap(WorkspaceAccentTheme.init(rawValue:)) ?? .emerald
+    self.surfaceScheme = savedSurface
+    self.accentTheme = savedAccent
+    if syncGlobal {
+      WorkspaceAppearanceSnapshot.shared.update(surface: savedSurface, accent: savedAccent)
+    }
+  }
+
+  var canvas: Color { WorkspaceTheme.canvas(for: surfaceScheme) }
+  var sidebarBg: Color { WorkspaceTheme.sidebarBg(for: surfaceScheme) }
+  var surface: Color { WorkspaceTheme.surface(for: surfaceScheme) }
+  var surfaceHover: Color { WorkspaceTheme.surfaceHover(for: surfaceScheme) }
+  var surfaceActive: Color { WorkspaceTheme.surfaceActive(for: surfaceScheme) }
+  var surfaceFill: Color { surfaceActive }
+  var elevated: Color { WorkspaceTheme.elevated(for: surfaceScheme) }
+  var edge: Color { WorkspaceTheme.edge(for: surfaceScheme) }
+  var edgeStrong: Color { WorkspaceTheme.edgeStrong(for: surfaceScheme) }
+
+  var ink: Color { WorkspaceTheme.ink }
+  var inkSecondary: Color { WorkspaceTheme.inkSecondary }
+  var muted: Color { WorkspaceTheme.muted }
+  var dim: Color { WorkspaceTheme.dim }
+
+  var accent: Color { WorkspaceTheme.accent(for: accentTheme) }
+  var live: Color { accent }
+  var accentSoft: Color { accent.opacity(0.12) }
+  var accentBorder: Color { accent.opacity(0.28) }
+  var accentForeground: Color {
+    Color.dynamic(light: 0xFFFFFF, dark: 0x050806)
+  }
+
+  var alert: Color { WorkspaceTheme.alert }
+  var caution: Color { WorkspaceTheme.caution }
+
+  var canvasNSColor: NSColor {
+    let hex = surfaceScheme.darkCanvasHex
+    return NSColor(name: nil) { appearance in
+      let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+      let chosen = (isDark == .darkAqua || isDark == .vibrantDark) ? hex : 0xF4F5F6
+      return NSColor(
+        srgbRed: CGFloat((chosen >> 16) & 0xFF) / 255.0,
+        green: CGFloat((chosen >> 8) & 0xFF) / 255.0,
+        blue: CGFloat(chosen & 0xFF) / 255.0,
+        alpha: 1.0
+      )
+    }
+  }
+}
+
+/// Native macOS Pure OLED Focus design tokens with dynamic surface & accent
+/// support, crisp 0.5pt hairlines, monochrome icons, and high-density type.
 enum WorkspaceTheme {
-  static let canvas = Color.dynamic(light: 0xF1F3F2, dark: 0x0C0D10)
-  static let surface = Color.dynamic(light: 0xFFFFFF, dark: 0x121418)
-  static let surfaceFill = Color.dynamic(light: 0xE6EBE8, dark: 0x1A1D23)
-  static let ink = Color.dynamic(light: 0x13171A, dark: 0xEDEFF2)
-  static let muted = Color.dynamic(light: 0x5C6763, dark: 0x8B93A1)
-  static let live = Color.dynamic(light: 0x0E6F4E, dark: 0x3ECF8E)
-  static let alert = Color.dynamic(light: 0xA32C22, dark: 0xF07167)
-  static let caution = Color.dynamic(light: 0xB8620A, dark: 0xF5A623)
-  static let edge = Color.dynamic(light: 0xE2E6E4, dark: 0x22262E)
+  static var canvas: Color { canvas(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var sidebarBg: Color { sidebarBg(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var surface: Color { surface(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var surfaceHover: Color { surfaceHover(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var surfaceActive: Color { surfaceActive(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var surfaceFill: Color { surfaceActive }
+  static var elevated: Color { elevated(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var edge: Color { edge(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+  static var edgeStrong: Color { edgeStrong(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
+
+  static let ink = Color.dynamic(light: 0x13171A, dark: 0xEDEDEF)
+  static let inkSecondary = Color.dynamic(light: 0x4B5563, dark: 0xA1A1AA)
+  static let muted = Color.dynamic(light: 0x6B7280, dark: 0x71717A)
+  static let dim = Color.dynamic(light: 0x9CA3AF, dark: 0x46464F)
+
+  static var live: Color { accent(for: WorkspaceAppearanceSnapshot.shared.current().accent) }
+  static var accent: Color { live }
+  static var accentSoft: Color { live.opacity(0.12) }
+  static var accentBorder: Color { live.opacity(0.28) }
+  static let accentForeground = Color.dynamic(light: 0xFFFFFF, dark: 0x050806)
+
+  static let alert = Color.dynamic(light: 0xA32C22, dark: 0xE55B5B)
+  static let caution = Color.dynamic(light: 0xB8620A, dark: 0xE5A040)
+
+  static func canvas(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamic(light: 0xF4F5F6, dark: scheme.darkCanvasHex)
+  }
+
+  static func sidebarBg(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamic(light: 0xECEEEF, dark: scheme.darkSidebarHex)
+  }
+
+  static func surface(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamic(light: 0xFFFFFF, dark: scheme.darkSurfaceHex)
+  }
+
+  static func surfaceHover(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamic(light: 0xE5E7EB, dark: scheme.darkSurfaceHoverHex)
+  }
+
+  static func surfaceActive(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamic(light: 0xDCE0E5, dark: scheme.darkSurfaceActiveHex)
+  }
+
+  static func elevated(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamic(light: 0xFFFFFF, dark: scheme.darkElevatedHex)
+  }
+
+  static func edge(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.085, darkHex: 0xFFFFFF, darkAlpha: scheme.darkEdgeAlpha)
+  }
+
+  static func edgeStrong(for scheme: WorkspaceSurfaceScheme) -> Color {
+    Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.14, darkHex: 0xFFFFFF, darkAlpha: scheme.darkEdgeStrongAlpha)
+  }
+
+  static func accent(for theme: WorkspaceAccentTheme) -> Color {
+    Color.dynamic(light: theme.lightHex, dark: theme.darkHex)
+  }
 
   enum Spacing {
     static let x1: CGFloat = 4
@@ -24,13 +331,13 @@ enum WorkspaceTheme {
     static let x8: CGFloat = 28
   }
 
-  static let cardRadius: CGFloat = 10
-  static let groupRadius: CGFloat = 10
+  static let cardRadius: CGFloat = 8
+  static let groupRadius: CGFloat = 8
   static let pillRadius: CGFloat = 12
-  static let bubbleRadius: CGFloat = 14
+  static let bubbleRadius: CGFloat = 10
 
   enum Typography {
-    static let screenTitle = Font.system(size: 20, weight: .bold)
+    static let screenTitle = Font.system(size: 19, weight: .bold)
     static let section = Font.system(size: 13.5, weight: .semibold)
     static let headline = Font.system(size: 13.5, weight: .semibold)
     static let body = Font.system(size: 13)
@@ -38,6 +345,94 @@ enum WorkspaceTheme {
     static let secondary = Font.system(size: 12)
     static let caption = Font.system(size: 11)
     static let dataMono = Font.system(size: 11, design: .monospaced)
+  }
+}
+
+/// Compact Surface + Accent theme switcher rendered inside Appearance & Settings popovers.
+struct WorkspaceAppearanceSwitcherView: View {
+  @ObservedObject var store: WorkspaceAppearanceStore = .shared
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Surface")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(store.muted)
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+          ForEach(WorkspaceSurfaceScheme.allCases) { scheme in
+            let selected = store.surfaceScheme == scheme
+            Button {
+              store.surfaceScheme = scheme
+            } label: {
+              HStack(spacing: 6) {
+                Circle()
+                  .fill(scheme.swatchColor)
+                  .frame(width: 10, height: 10)
+                  .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+                Text(scheme.displayName)
+                  .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                  .foregroundStyle(selected ? store.ink : store.inkSecondary)
+                  .lineLimit(1)
+                Spacer(minLength: 0)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 6)
+              .background(
+                selected ? store.surfaceActive : store.surface,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+              )
+              .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                  .strokeBorder(selected ? store.accent.opacity(0.55) : store.edge, lineWidth: selected ? 1 : 0.5)
+              )
+              .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          Text("Accent")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(store.muted)
+          Spacer()
+          Text(store.accentTheme.displayName)
+            .font(.system(size: 11))
+            .foregroundStyle(store.inkSecondary)
+        }
+        HStack(spacing: 8) {
+          ForEach(WorkspaceAccentTheme.allCases) { theme in
+            let selected = store.accentTheme == theme
+            Button {
+              store.accentTheme = theme
+            } label: {
+              ZStack {
+                Circle()
+                  .fill(theme.swatchColor)
+                  .frame(width: 20, height: 20)
+                  .overlay(
+                    Circle()
+                      .strokeBorder(selected ? Color.white : Color.white.opacity(0.22), lineWidth: selected ? 1.8 : 0.75)
+                  )
+                if selected {
+                  Image(systemName: "checkmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Color(nsColor: NSColor(srgbRed: 0.02, green: 0.03, blue: 0.02, alpha: 1)))
+                }
+              }
+              .frame(width: 26, height: 26)
+              .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(theme.displayName)
+            .accessibilityLabel("\(theme.displayName) accent")
+          }
+          Spacer(minLength: 0)
+        }
+      }
+    }
   }
 }
 
@@ -65,14 +460,20 @@ final class WorkspaceThumbnailCache {
 
 private extension Color {
   static func dynamic(light: UInt32, dark: UInt32) -> Color {
+    dynamicAlpha(lightHex: light, lightAlpha: 1.0, darkHex: dark, darkAlpha: 1.0)
+  }
+
+  static func dynamicAlpha(lightHex: UInt32, lightAlpha: CGFloat, darkHex: UInt32, darkAlpha: CGFloat) -> Color {
     Color(nsColor: NSColor(name: nil) { appearance in
       let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
-      let hex = (isDark == .darkAqua || isDark == .vibrantDark) ? dark : light
+      let darkMode = (isDark == .darkAqua || isDark == .vibrantDark)
+      let hex = darkMode ? darkHex : lightHex
+      let alpha = darkMode ? darkAlpha : lightAlpha
       return NSColor(
         srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
         green: CGFloat((hex >> 8) & 0xFF) / 255.0,
         blue: CGFloat(hex & 0xFF) / 255.0,
-        alpha: 1.0
+        alpha: alpha
       )
     })
   }
@@ -83,10 +484,10 @@ extension View {
   func workspaceGlassCapsule(cornerRadius: CGFloat = WorkspaceTheme.pillRadius, focused: Bool = false) -> some View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     self
-      .background(WorkspaceTheme.surface, in: shape)
+      .background(WorkspaceTheme.elevated, in: shape)
       .overlay(
         shape.strokeBorder(
-          focused ? WorkspaceTheme.live.opacity(0.65) : WorkspaceTheme.edge,
+          focused ? WorkspaceTheme.accent.opacity(0.65) : WorkspaceTheme.edgeStrong,
           lineWidth: focused ? 1 : 0.75
         )
       )
@@ -96,7 +497,7 @@ extension View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     return self
       .background(WorkspaceTheme.surface, in: shape)
-      .overlay(shape.strokeBorder(WorkspaceTheme.edge, lineWidth: 0.75))
+      .overlay(shape.strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
   }
 }
 
@@ -138,10 +539,11 @@ struct WorkspaceRowGroup<Content: View>: View {
 }
 
 struct WorkspaceHairline: View {
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
   var leadingInset: CGFloat = WorkspaceTheme.Spacing.x4
 
   var body: some View {
-    WorkspaceTheme.edge
+    appearance.edge
       .frame(height: 0.5)
       .padding(.leading, leadingInset)
   }
