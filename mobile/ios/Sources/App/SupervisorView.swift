@@ -1865,14 +1865,14 @@ struct SupervisorView: View {
     private var modelMenuItems: some View {
             if modelSettings?.providers.claudeCli?.available == true {
                 Button {
-                    Task { await selectModelPreference(preference: "claude-cli", claudeCliModel: "claude-sonnet-4-6") }
+                    Task { await selectModelPreference(preference: "claude-cli", claudeCliModel: "claude-sonnet-5-5") }
                 } label: {
                     modelMenuRow("Claude Account (Pass-Through)", selected: modelSettings?.active.provider == "claude-cli")
                 }
             }
             if modelSettings?.providers.codexCli?.available == true {
                 Button {
-                    Task { await selectModelPreference(preference: "codex-cli", codexCliModel: "gpt-5.4") }
+                    Task { await selectModelPreference(preference: "codex-cli", codexCliModel: "gpt-6.2-sol") }
                 } label: {
                     modelMenuRow("Codex Account (Pass-Through)", selected: modelSettings?.active.provider == "codex-cli")
                 }
@@ -1886,7 +1886,7 @@ struct SupervisorView: View {
             }
             if modelSettings?.providers.openai.configured == true {
                 Section("OpenAI API") {
-                    ForEach(["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.4"], id: \.self) { mId in
+                    ForEach(["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"], id: \.self) { mId in
                         Button {
                             Task { await selectModelPreference(preference: "openai", openaiModel: mId) }
                         } label: {
@@ -1896,10 +1896,14 @@ struct SupervisorView: View {
                 }
             }
             if modelSettings?.providers.anthropic.configured == true {
-                Button {
-                    Task { await selectModelPreference(preference: "anthropic", anthropicModel: "claude-sonnet-4-6") }
-                } label: {
-                    modelMenuRow("Claude API (Sonnet 4.6)", selected: modelSettings?.active.provider == "anthropic")
+                Section("Claude API") {
+                    ForEach([("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5")], id: \.0) { mId, label in
+                        Button {
+                            Task { await selectModelPreference(preference: "anthropic", anthropicModel: mId) }
+                        } label: {
+                            modelMenuRow(label, selected: modelSettings?.active.provider == "anthropic" && modelSettings?.active.model == mId)
+                        }
+                    }
                 }
             }
             if let onOpenModel {

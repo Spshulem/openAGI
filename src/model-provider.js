@@ -1,6 +1,7 @@
 import { imageContent, imageHistory, unsupportedImageInput } from "./message-attachments.js";
 import { classifyAgentFailure, isTransientProviderError, redactFailureDiagnostic } from "./agent-failure.js";
-import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, ModelRouter, reasoningEffortsForModel } from "./model-router.js";
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_REASONING_EFFORT, ModelRouter, reasoningEffortsForModel } from "./model-router.js";
+import { resolveLatestDefaultModel } from "./model-upgrades.js";
 import { AnthropicToolLoopContext, ToolLoopContext, clipToolOutput, maxInputTokensFromEnv } from "./context-trim.js";
 import { OnDeviceModelProvider } from "./on-device-provider.js";
 import { OfflineFallbackProvider } from "./offline-fallback-provider.js";
@@ -83,11 +84,20 @@ export class DeterministicModelProvider {
 export class OpenAIResponsesProvider {
   constructor(options = {}) {
     this.apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
-    this.model = options.model ?? process.env.OPENAI_MODEL ?? DEFAULT_OPENAI_MODEL;
-    // Reasoning depth for models that support it. Left null unless configured,
-    // because sending `reasoning` to a non-reasoning model is a 400 — an opt-in
-    // key must never become a floor that breaks every other model in the table.
-    this.reasoningEffort = options.reasoningEffort ?? process.env.OPENAI_REASONING_EFFORT ?? null;
+    const autoOpenAIDefault = resolveLatestDefaultModel("openai", DEFAULT_OPENAI_MODEL, {
+      dataDir: options.dataDir ?? process.env.OPENAGI_DATA_DIR ?? null
+    });
+    this.model = options.model ?? process.env.OPENAI_MODEL ?? autoOpenAIDefault;
+    // Reasoning depth for models that support it. Live installs default to
+    // "medium" when the active model accepts it and no explicit override was set;
+    // explicit `options.reasoningEffort: null` (e.g. unit tests) stays unset.
+    const explicitEffort = options.reasoningEffort !== undefined
+      ? options.reasoningEffort
+      : (process.env.OPENAI_REASONING_EFFORT || undefined);
+    const defaultLiveEffort = process.env.NODE_ENV !== "test" && reasoningEffortsForModel(this.model).includes(DEFAULT_REASONING_EFFORT)
+      ? DEFAULT_REASONING_EFFORT
+      : null;
+    this.reasoningEffort = explicitEffort !== undefined ? explicitEffort : defaultLiveEffort;
     this.baseUrl = String(options.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 120000;
     // Waits before each retry of a transient provider failure (providerRequest).
@@ -456,7 +466,10 @@ export class OpenAIResponsesProvider {
 export class AnthropicProvider {
   constructor(options = {}) {
     this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY;
-    this.model = options.model ?? process.env.ANTHROPIC_MODEL ?? DEFAULT_ANTHROPIC_MODEL;
+    const autoAnthropicDefault = resolveLatestDefaultModel("anthropic", DEFAULT_ANTHROPIC_MODEL, {
+      dataDir: options.dataDir ?? process.env.OPENAGI_DATA_DIR ?? null
+    });
+    this.model = options.model ?? process.env.ANTHROPIC_MODEL ?? autoAnthropicDefault;
     this.baseUrl = options.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1";
     this.version = options.version ?? "2023-06-01";
     this.maxTokens = options.maxTokens ?? 4096;

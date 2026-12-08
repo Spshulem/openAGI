@@ -981,15 +981,12 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
     MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
     MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
     MacModelOption(id: "gpt-6-luna", label: "GPT-6 Luna"),
-    MacModelOption(id: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
-    MacModelOption(id: "gpt-5.4", label: "GPT-5.4"),
-    MacModelOption(id: "gpt-5.4-mini", label: "GPT-5.4 Mini"),
-    MacModelOption(id: "gpt-4.1", label: "GPT-4.1")
+    MacModelOption(id: "gpt-6.1-terra", label: "GPT-6.1 Terra")
   ]
 
   static let curatedClaude: [MacModelOption] = [
-    MacModelOption(id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6"),
-    MacModelOption(id: "claude-opus-4-7", label: "Claude Opus 4.7")
+    MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
+    MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]
 
   static func displayName(for modelId: String?) -> String {

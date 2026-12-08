@@ -25,7 +25,9 @@
 // only matter for fresh installs and unset keys.
 export const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
 export const DEFAULT_OPENAI_SMALL_MODEL = "gpt-6-luna";
-export const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
+export const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5";
+export const DEFAULT_ANTHROPIC_OPUS_MODEL = "claude-opus-5-5";
+export const DEFAULT_REASONING_EFFORT = "medium";
 
 export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
 

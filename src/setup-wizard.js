@@ -289,7 +289,7 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
       <label>ANTHROPIC_API_KEY${saved("ANTHROPIC_API_KEY")}</label>
       <input type="password" name="ANTHROPIC_API_KEY" placeholder="sk-ant-…" autocomplete="off">
       <label style="margin-top:8px;">Model</label>
-      <input type="text" name="ANTHROPIC_MODEL" value="${val("ANTHROPIC_MODEL", "claude-sonnet-4-6")}">
+      <input type="text" name="ANTHROPIC_MODEL" value="${val("ANTHROPIC_MODEL", "claude-sonnet-5-5")}">
 
       <h3 style="margin-top:14px;">OpenAI API key</h3>
       <p>Get one at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">platform.openai.com</a>. Works with Zero Data Retention orgs.</p>
