@@ -88,13 +88,12 @@ export function registerWorkbenchTools(runtime, client = null) {
     handler: async (args = {}) => {
       switch (args.view) {
         case "overview":
-          return await wb.overview({ bench: args.bench ?? null });
+          return await wb.overview();
         case "items":
           return await wb.listItems({
             bench: args.bench ?? null,
             stage: args.stage ?? null,
-            search: args.search ?? args.title ?? null,
-            mine: args.mine === true,
+            query: args.search ?? args.title ?? null,
             limit: args.limit ?? 30
           });
         case "item":
@@ -108,18 +107,19 @@ export function registerWorkbenchTools(runtime, client = null) {
         case "session":
           return await wb.readSession(args.sessionId, { limit: args.limit ?? 40 });
         case "timeline":
-          return await wb.readTimeline({
-            itemId: args.itemId ?? null,
-            ref: args.ref ?? null,
-            bench: args.bench ?? null,
-            number: args.number ?? null,
-            title: args.title ?? null,
-            limit: args.limit ?? 40
-          });
+          return await wb.readTimeline(
+            {
+              itemId: args.itemId ?? null,
+              ref: args.ref ?? null,
+              bench: args.bench ?? null,
+              number: args.number ?? null,
+              title: args.title ?? null
+            },
+            { limit: args.limit ?? 40 }
+          );
         case "decisions":
           return await wb.listDecisions({
-            status: args.status ?? "open",
-            mine: args.mine !== false,
+            includeDone: args.status === "all" || args.status === "done",
             limit: args.limit ?? 30
           });
         case "tasks":
@@ -128,16 +128,14 @@ export function registerWorkbenchTools(runtime, client = null) {
             ref: args.ref ?? null,
             bench: args.bench ?? null,
             number: args.number ?? null,
-            title: args.title ?? null,
-            status: args.status ?? null,
-            limit: args.limit ?? 50
+            title: args.title ?? null
           });
         case "initiatives":
           return await wb.listInitiatives({ bench: args.bench ?? null });
         case "schedules":
           return await wb.listSchedules({ bench: args.bench ?? null });
         case "runner_status":
-          return await wb.runnerStatus();
+          return await wb.listRunners();
         default:
           throw new Error(`Unsupported workbench_read view: ${args.view}`);
       }
@@ -311,7 +309,7 @@ export function registerWorkbenchTools(runtime, client = null) {
             title: args.title ?? null,
             taskId: args.taskId ?? null,
             taskNumber: args.taskNumber ?? null,
-            listName: args.listName ?? null,
+            listTitle: args.listName ?? null,
             text: args.text ?? null,
             description: args.description ?? null,
             status: args.status ?? null,
