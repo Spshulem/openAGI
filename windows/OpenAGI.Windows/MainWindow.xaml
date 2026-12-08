@@ -1,0 +1,53 @@
+<Window x:Class="OpenAGI.Windows.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OpenAGI" Width="1080" Height="720" MinWidth="760" MinHeight="520"
+        Background="#F7F8FC" WindowStartupLocation="CenterScreen">
+  <Grid Margin="28">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <StackPanel Grid.Row="0" Grid.ColumnSpan="3" Margin="0,0,0,20">
+      <TextBlock Text="OpenAGI" FontSize="28" FontWeight="SemiBold" Foreground="#172033" />
+      <TextBlock Text="Windows native supervisor shell" Foreground="#667085" Margin="0,3,0,0" />
+    </StackPanel>
+    <Border Grid.Row="1" Grid.Column="0" Background="White" CornerRadius="10" Padding="18">
+      <StackPanel>
+        <TextBlock Text="Hub connection" FontSize="16" FontWeight="SemiBold" />
+        <TextBlock Text="Hub URL" Margin="0,18,0,4" Foreground="#667085" />
+        <TextBox x:Name="HubUrlBox" Padding="8" Text="http://127.0.0.1:43210" />
+        <TextBlock Text="Bearer token" Margin="0,12,0,4" Foreground="#667085" />
+        <PasswordBox x:Name="TokenBox" Padding="8" />
+        <Button x:Name="PairButton" Content="Pair and connect" Click="PairButton_Click" Margin="0,16,0,0" Background="{StaticResource AccentBrush}" Foreground="White" />
+        <Button Content="Refresh" Click="RefreshButton_Click" />
+        <TextBlock x:Name="ConnectionText" Text="Not connected" TextWrapping="Wrap" Margin="0,14,0,0" Foreground="#667085" />
+        <Separator Margin="0,18,0,12" />
+        <TextBlock Text="Supervisor" FontSize="16" FontWeight="SemiBold" />
+        <TextBlock x:Name="SupervisorText" Text="Connect to load status." TextWrapping="Wrap" Margin="0,8,0,0" Foreground="#344054" />
+      </StackPanel>
+    </Border>
+    <Border Grid.Row="1" Grid.Column="2" Background="White" CornerRadius="10" Padding="18">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <TextBlock Text="Sessions" FontSize="20" FontWeight="SemiBold" />
+        <Grid Grid.Row="1" Margin="0,14,0,0">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <ListBox x:Name="SessionsList" DisplayMemberPath="Id" SelectionChanged="SessionsList_SelectionChanged" />
+          <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+              <TextBlock x:Name="SessionTitle" Text="Select a session" FontSize="18" FontWeight="SemiBold" />
+              <TextBlock x:Name="SessionMeta" Text="" Foreground="#667085" Margin="0,4,0,14" />
+              <ItemsControl x:Name="MessagesList">
+                <ItemsControl.ItemTemplate><DataTemplate>
+                  <Border Background="#F2F4F7" Padding="12" Margin="0,0,0,8" CornerRadius="6">
+                    <StackPanel><TextBlock Text="{Binding Role}" FontWeight="SemiBold" Foreground="#475467"/><TextBlock Text="{Binding DisplayContent}" TextWrapping="Wrap" Margin="0,4,0,0"/></StackPanel>
+                  </Border>
+                </DataTemplate></ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </Grid>
+    </Border>
+    <TextBlock Grid.Row="2" Grid.ColumnSpan="3" Text="Credentials are protected with Windows DPAPI (CurrentUser). The client only uses the hub's bearer-token contract; approval-gated actions are not enabled in this milestone." Foreground="#667085" TextWrapping="Wrap" Margin="0,16,0,0" />
+  </Grid>
+</Window>
