@@ -18,7 +18,7 @@ import { CodingStore } from "../src/coding/store.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
 import { readThreadConversation } from "../src/fleet/conversation.js";
 import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThreads } from "../src/fleet/sources/coding.js";
-import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { FleetSupervisor, settledAsk } from "../src/fleet/supervisor.js";
 
 function writeJson(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -748,4 +748,52 @@ test("Real-world cutover regressions: unwrap plugin data.sessionId and batched s
   assert.equal(page.hasMore, true);
   assert.equal(page.oldestSeq, 16);
   assert.equal(page.newestSeq, 25);
+});
+
+test("listCodingFleetThreads preserves real historical message timestamps over import updatedAt and settledAsk closes stale merged-PR ghosts", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-ghost-pr-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const store = new CodingStore({ dataDir: tmp });
+  t.after(() => store.close());
+
+  const project = store.upsertProject({ name: "bb-recorder", repoSlug: "acme/bb-recorder" });
+  const oldChat = store.createChat({
+    projectId: project.projectId,
+    title: "Old Imported Paseo Chat",
+    executionState: "direct_owned",
+    executionBinding: { transferredFrom: "paseo", transferredAt: "2026-12-08T10:00:00.000Z" }
+  });
+  await store.appendEvent(oldChat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Approve native ARM64 launch test?",
+    ts: "2026-10-01T12:00:00.000Z"
+  });
+
+  const threads = listCodingFleetThreads(store);
+  assert.equal(threads.length, 1);
+  assert.equal(threads[0].lastActivityAt, "2026-10-01T12:00:00.000Z", "must use actual historical message timestamp, not import-time updatedAt");
+
+  const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+  // Stale PR merged >48h ago with no fresh agent reply auto-resolves even if card createdAt is today.
+  const ghostReason = settledAsk(
+    { id: "fq_ghost", kind: "agent-ask", title: "bb-recorder #295: deploy and run QA?", createdAt: "2026-12-08T10:11:00.000Z", prRef: "acme/bb-recorder#295" },
+    {
+      thread: { lastAgentAt: "2026-10-03T00:00:00.000Z", lastActivityAt: "2026-10-03T00:00:00.000Z" },
+      pr: { ref: "acme/bb-recorder#295", state: "MERGED", mergedAt: "2026-10-02T14:07:01.000Z" },
+      now: nowMs
+    }
+  );
+  assert.equal(ghostReason, "#295 merged");
+
+  // Fresh post-merge QA ask (<48h after merge, agent just asked) stays open.
+  const freshPostMerge = settledAsk(
+    { id: "fq_fresh", kind: "agent-ask", title: "bb-recorder #999: deploy and run QA?", createdAt: "2026-12-08T11:30:00.000Z", agentAskedAt: "2026-12-08T11:25:00.000Z", prRef: "acme/bb-recorder#999" },
+    {
+      thread: { lastAgentAt: "2026-12-08T11:25:00.000Z", lastActivityAt: "2026-12-08T11:25:00.000Z" },
+      pr: { ref: "acme/bb-recorder#999", state: "MERGED", mergedAt: "2026-12-08T11:00:00.000Z" },
+      now: nowMs
+    }
+  );
+  assert.equal(freshPostMerge, null);
 });

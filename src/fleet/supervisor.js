@@ -386,7 +386,7 @@ function isMultiQuestionAsk(question) {
   return questionItemsFor([question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
 }
 
-export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null } = {}) {
+export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = null } = {}) {
   const effectiveAskedAt = Date.parse(
     question.agentAskedAt
     ?? thread?.lastAgentAt
@@ -399,7 +399,8 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   if (question.kind === "ready" && prMissing) return "PR not found";
   if (pr && SETTLED_PR_STATES.has(pr.state)) {
     // An ask made after the merge (a release, QA on it) is not about it —
-    // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk).
+    // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
+    // OR the PR settled >48h ago with no fresh agent activity in the last 48h (merged-PR ghost).
     const settledAt = Date.parse(pr.mergedAt ?? pr.closedAt ?? "");
     const prNum = parsePrRef(pr.ref)?.number;
     const textHay = `${question.title ?? ""} ${question.body ?? ""}`;
@@ -410,8 +411,14 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
         || (prNum && new RegExp(`#${prNum}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(textHay))
       )
     );
+    const recentAgentAt = Date.parse(thread?.lastAgentAt ?? question.agentAskedAt ?? "");
+    const staleMergedGhost = Number.isFinite(now)
+      && Number.isFinite(settledAt)
+      && (now - settledAt) > 48 * 3600_000
+      && (!Number.isFinite(recentAgentAt) || (now - recentAgentAt) > 48 * 3600_000);
     const after = question.kind === "ready"
       || treatsPrAsOpen
+      || staleMergedGhost
       || !Number.isFinite(settledAt)
       || !Number.isFinite(askedAt)
       || settledAt >= askedAt;
@@ -1695,7 +1702,7 @@ export class FleetSupervisor {
     const prRef = question.prRef ?? blockedThread?.prRefs?.[0] ?? null;
     const pr = prRef && prs ? (prs.get(prRef) ?? null) : null;
     const prMissing = Boolean(parsePrRef(prRef)) && !this.skip.github && Boolean(prs?.size) && !prs.has(prRef) && !unreadPrs?.has(prRef);
-    if (settledAsk(question, { thread: blockedThread, pr, prMissing, threadGone })) {
+    if (settledAsk(question, { thread: blockedThread, pr, prMissing, threadGone, now: this.now() })) {
       return { delegated: false, sentNow: false, steward: null };
     }
     if (checkHardRedLine(question).blocked) {
@@ -12987,6 +12994,7 @@ export class FleetSupervisor {
         const settledReason = settledAsk(openQ, {
           thread: targetThread,
           pr: openPr,
+          now: this.now(),
           prMissing,
           threadGone,
           muted: decided?.reason === "muted by owner",
@@ -13417,7 +13425,7 @@ export class FleetSupervisor {
         const prMissing = Boolean(parsePrRef(ref)) && !this.skip.github && !prs.has(ref) && !unreadPrs.has(ref);
         // A PR this scan could not read keeps its last settled read only.
         const notReady = unreadPrs.has(ref) ? null : notReadyBlocker(prs.get(ref));
-        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady });
+        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady, now: this.now() });
         if (reason) {
           store.resolveQuestion(question.id, reason);
           this.resolveOutreach(question, "resolved", "dismissed");
