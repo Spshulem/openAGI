@@ -295,6 +295,10 @@ struct SupervisorWorkspaceView: View {
   @State private var expandedMessageTraces: Set<String> = []
   @State private var newProjectName: String = ""
   @State private var isSupervisorScrollAtBottom: Bool = true
+  /// Bumped when a history read replaces the conversation: the transcript
+  /// is rebuilt (a fresh scroll container that opens at the latest message)
+  /// rather than kept with a lazy size estimate from the old conversation.
+  @State private var transcriptGeneration = 0
   @State private var isAgentScrollAtBottom: Bool = true
   @State private var newProjectTheme: String = ""
   @State private var newProjectAlias: String = ""
@@ -2046,22 +2050,16 @@ struct SupervisorWorkspaceView: View {
             }
             // A history read replaced the conversation (empty then full
             // again, or no messages in common: a restarted or failed-over
-            // main). The scroll offset and the lazy transcript's size
-            // estimate still belong to the old one, and the end-of-chat
-            // anchor going off screen turned auto-scroll off: the pane sat
-            // blank with Latest showing. Go to the latest message, as
-            // returning to Supervisor does.
+            // main). The lazy transcript kept the old conversation's size
+            // estimate and offset, stopped updating, and no scrollTo could
+            // reach a row: the pane sat blank with Latest showing. Rebuild
+            // the transcript instead; the new container opens at the latest
+            // message (onAppear above), as coming back from an agent chat
+            // does.
             .onChange(of: supervisor.messages.map(\.id)) { old, new in
-              guard activeChannel == .general,
-                    SupervisorTranscriptState.replacesConversation(old: old, new: new) else { return }
+              guard SupervisorTranscriptState.replacesConversation(old: old, new: new) else { return }
               isSupervisorScrollAtBottom = true
-              Task { @MainActor in
-                await Task.yield()
-                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-                // A second pass once the rows near the end have laid out.
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-              }
+              transcriptGeneration += 1
             }
             .onChange(of: supervisor.streamingReplyText) { _, text in
               if activeChannel == .general && isSupervisorScrollAtBottom, text != nil {
@@ -2101,6 +2099,7 @@ struct SupervisorWorkspaceView: View {
               performSupervisorMessageJump(messageId, proxy: proxy)
             }
           }
+          .id(transcriptGeneration)
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
