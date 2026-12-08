@@ -322,6 +322,7 @@ struct WorkspaceOnboardingView: View {
   let onComplete: () -> Void
 
   @StateObject private var vm = WorkspaceOnboardingViewModel()
+  @State private var showCutoverWizardSheet = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -351,6 +352,9 @@ struct WorkspaceOnboardingView: View {
     .frame(width: 660, height: 620)
     .background(appearance.canvas)
     .preferredColorScheme(appearance.resolvedColorScheme)
+    .sheet(isPresented: $showCutoverWizardSheet) {
+      WorkspaceImportMigrationSheet(client: codingClient, onClose: { showCutoverWizardSheet = false })
+    }
     .task {
       async let discover: Void = codingClient.discoverHarnesses()
       async let status: Void = vm.refreshSetupStatus(supervisor: supervisor)
@@ -1009,6 +1013,7 @@ struct WorkspaceOnboardingView: View {
                 vm.importCompletedBanner = count > 0
                   ? "Imported \(count) session\(count == 1 ? "" : "s") into OpenAGI (read-only · secrets stripped)."
                   : "All selected harness sessions are up to date."
+                _ = await codingClient.loadMigrationAudit()
               }
             }
           } label: {
@@ -1022,6 +1027,46 @@ struct WorkspaceOnboardingView: View {
             }
           }
           .disabled(codingClient.isImporting || vm.selectedImportSources.isEmpty)
+
+          WorkspaceActionButton(prominent: false, small: false) {
+            showCutoverWizardSheet = true
+          } label: {
+            Label("Open Import & Cutover Wizard", systemImage: "bolt.shield")
+          }
+
+          Button {
+            Task { _ = await codingClient.loadMigrationAudit() }
+          } label: {
+            if codingClient.isAuditingMigration {
+              HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Auditing…")
+              }
+            } else {
+              Label("Verify Migration Audit", systemImage: "checkmark.shield")
+            }
+          }
+          .buttonStyle(.bordered)
+          .disabled(codingClient.isAuditingMigration)
+        }
+
+        if let audit = codingClient.migrationAudit {
+          HStack(spacing: 10) {
+            Image(systemName: "checkmark.shield.fill")
+              .font(.system(size: 11.5))
+              .foregroundStyle(appearance.accent)
+            Text(
+              "Audit: Paseo \(audit.paseo?.activeAgents ?? 0)/\(audit.paseo?.totalAgents ?? 0) active → OpenAGI \(audit.openagi?.importedFromPaseo ?? 0) imported · \(audit.openagi?.directOwned ?? 0) native · \(audit.deduplication?.suppressedPaseoRefs ?? 0) dupes hidden"
+            )
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(appearance.inkSecondary)
+            .lineLimit(2)
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
         }
       }
       .padding(14)

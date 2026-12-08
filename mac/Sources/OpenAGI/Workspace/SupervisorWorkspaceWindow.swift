@@ -3,6 +3,72 @@ import SupervisorChannelsKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Formats the crisp monochrome badge label for `coding:<chatId>` threads surfaced
+/// by `FleetSupervisor` (e.g. `"OpenAGI Native · Claude"` or `"OpenAGI Native"`).
+enum NativeThreadBadge {
+  static func providerDisplayName(_ raw: String?) -> String? {
+    guard let cleaned = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !cleaned.isEmpty else {
+      return nil
+    }
+    switch cleaned {
+    case "claude", "claude-code", "claude_code", "claudecode":
+      return "Claude"
+    case "codex", "codex-cli", "codex_cli":
+      return "Codex"
+    case "antigravity", "anti-gravity", "agy":
+      return "Antigravity"
+    case "opencode", "open-code", "open_code":
+      return "OpenCode"
+    case "cursor", "cursor-ide", "cursor_ide":
+      return "Cursor"
+    case "conductor":
+      return "Conductor"
+    case "direct", "openagi", "coding", "unknown":
+      return nil
+    default:
+      if cleaned.contains("claude") { return "Claude" }
+      if cleaned.contains("codex") { return "Codex" }
+      if cleaned.contains("antigravity") { return "Antigravity" }
+      if cleaned.contains("opencode") { return "OpenCode" }
+      if cleaned.contains("cursor") { return "Cursor" }
+      return nil
+    }
+  }
+
+  static func label(
+    threadKey: String,
+    provider: String? = nil,
+    actorLabel: String? = nil,
+    codingChat: CodingChat? = nil
+  ) -> String? {
+    guard threadKey.hasPrefix("coding:") else { return nil }
+    let resolvedProvider = providerDisplayName(provider)
+      ?? providerDisplayName(codingChat?.provider)
+      ?? providerDisplayName(codingChat?.executionBinding?.runner)
+      ?? providerDisplayName(actorLabel)
+    if let resolvedProvider {
+      return "OpenAGI Native · \(resolvedProvider)"
+    }
+    return "OpenAGI Native"
+  }
+
+  static func compactSidebarTag(
+    threadKey: String,
+    provider: String? = nil,
+    actorLabel: String? = nil,
+    codingChat: CodingChat? = nil
+  ) -> String? {
+    guard threadKey.hasPrefix("coding:") else { return nil }
+    if let resolvedProvider = providerDisplayName(provider)
+      ?? providerDisplayName(codingChat?.provider)
+      ?? providerDisplayName(codingChat?.executionBinding?.runner)
+      ?? providerDisplayName(actorLabel) {
+      return "Native · \(resolvedProvider)"
+    }
+    return "Native"
+  }
+}
+
 enum WorkspaceChannel: Hashable {
   case general
   case needsYou
@@ -304,7 +370,37 @@ struct SupervisorWorkspaceView: View {
     if let detailTitle = fleet.details[threadKey]?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !detailTitle.isEmpty {
       return detailTitle
     }
+    if threadKey.hasPrefix("coding:") {
+      let chatId = String(threadKey.dropFirst("coding:".count))
+      if let chatTitle = codingClient.chat(for: chatId)?.title.trimmingCharacters(in: .whitespacesAndNewlines), !chatTitle.isEmpty {
+        return chatTitle
+      }
+    }
     return threadKey
+  }
+
+  private func nativeBadgeLabel(for threadKey: String) -> String? {
+    guard threadKey.hasPrefix("coding:") else { return nil }
+    let chatId = String(threadKey.dropFirst("coding:".count))
+    let thread = fleet.thread(threadKey)
+    return NativeThreadBadge.label(
+      threadKey: threadKey,
+      provider: thread?.provider ?? hierarchyProvider(for: threadKey),
+      actorLabel: thread?.actorLabel ?? hierarchyActorLabel(for: threadKey),
+      codingChat: codingClient.chat(for: chatId)
+    )
+  }
+
+  private func nativeSidebarTag(for threadKey: String) -> String? {
+    guard threadKey.hasPrefix("coding:") else { return nil }
+    let chatId = String(threadKey.dropFirst("coding:".count))
+    let thread = fleet.thread(threadKey)
+    return NativeThreadBadge.compactSidebarTag(
+      threadKey: threadKey,
+      provider: thread?.provider ?? hierarchyProvider(for: threadKey),
+      actorLabel: thread?.actorLabel ?? hierarchyActorLabel(for: threadKey),
+      codingChat: codingClient.chat(for: chatId)
+    )
   }
 
   /// What Needs You shows: actionable decisions plus tool approvals. FYIs
@@ -579,6 +675,7 @@ struct SupervisorWorkspaceView: View {
       let state = thread?.state ?? brief?.state ?? "idle"
       let projectTag: String? = brief.flatMap { $0.project.lowercased() == "general" ? nil : "#\($0.project)" }
       let parts = [
+        nativeBadgeLabel(for: threadKey),
         state,
         projectTag,
         displayHostLabel(thread?.host ?? brief?.host),
@@ -1718,6 +1815,7 @@ struct SupervisorWorkspaceView: View {
       : SupervisorChannelGrouping.canonicalProjectDisplayName(session.project, displayMap: projectDisplayNameMap)
     let subParts: [String] = [
       showProjectTag ? canonicalProject : nil,
+      nativeSidebarTag(for: session.id),
       isRunning ? "Running" : (hasQuestion ? "Needs decision" : session.state.capitalized),
       displayHostLabel(session.host)
     ].compactMap { $0 }
@@ -2103,6 +2201,21 @@ struct SupervisorWorkspaceView: View {
           .foregroundStyle(projectLabel == nil ? appearance.ink : appearance.inkSecondary)
           .lineLimit(1)
           .truncationMode(.tail)
+        if let nativeBadge = nativeBadgeLabel(for: threadKey) {
+          HStack(spacing: 4) {
+            Image(systemName: "cpu")
+              .font(.system(size: 9.5, weight: .semibold))
+            Text(nativeBadge)
+              .font(.system(size: 10.5, weight: .medium))
+              .lineLimit(1)
+          }
+          .foregroundStyle(appearance.inkSecondary)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2)
+          .background(appearance.surface, in: Capsule())
+          .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+          .fixedSize()
+        }
         if let branchOrHost, !branchOrHost.isEmpty {
           Text("· \(branchOrHost)")
             .font(.system(size: 11.5, design: .monospaced))
@@ -3416,6 +3529,19 @@ struct SupervisorWorkspaceView: View {
       return hostLabelByServerId[raw]
     }
     return raw
+  }
+
+  private func hierarchyProvider(for sessionKey: String) -> String? {
+    for proj in fleet.hierarchyProjects {
+      for th in proj.themes {
+        if let s = th.sessions.first(where: { $0.key == sessionKey }),
+           let provider = s.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !provider.isEmpty {
+          return provider
+        }
+      }
+    }
+    return nil
   }
 
   private func hierarchyActorLabel(for sessionKey: String) -> String? {

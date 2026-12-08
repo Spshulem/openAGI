@@ -3,6 +3,7 @@ import SwiftUI
 
 struct CodingWorkspaceView: View {
   @ObservedObject var client: CodingWorkspaceClient
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
 
   @State private var selectedProjectId: String? = nil
   @State private var selectedChatId: String? = nil
@@ -352,6 +353,28 @@ struct CodingWorkspaceView: View {
             }
           }
           Spacer()
+          if chat.executionState == .linkedLive {
+            let takingOver = client.takingOverChatIds.contains(chat.chatId)
+            WorkspaceActionButton(prominent: true, small: true) {
+              Task {
+                let ok = await client.takeoverChat(chat.chatId)
+                if ok {
+                  await FleetConsumer.shared.refresh()
+                }
+              }
+            } label: {
+              if takingOver {
+                HStack(spacing: 5) {
+                  ProgressView().controlSize(.mini)
+                  Text("Taking Over…")
+                }
+              } else {
+                Label("Take Over Natively", systemImage: "bolt.shield")
+              }
+            }
+            .disabled(takingOver)
+            .help("Promote this linked Paseo session to native OpenAGI direct ownership")
+          }
           WorkspaceActionButton(small: true) {
             showImportSheet = true
           } label: {
@@ -399,12 +422,39 @@ struct CodingWorkspaceView: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
               let events = client.eventsByChat[chat.chatId] ?? []
-              if client.hasMoreEventsByChat[chat.chatId] == true, let firstSeq = events.first?.seq {
-                Button("Load earlier history") {
-                  Task { await client.loadEvents(chatId: chat.chatId, beforeSeq: firstSeq) }
+              if client.hasMoreEventsByChat[chat.chatId] == true {
+                let isLoadingOlder = client.loadingOlderEvents.contains(chat.chatId)
+                HStack {
+                  Spacer(minLength: 0)
+                  Button {
+                    Task { await client.loadOlderEvents(chatId: chat.chatId) }
+                  } label: {
+                    HStack(spacing: 6) {
+                      if isLoadingOlder {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading earlier messages…")
+                      } else {
+                        Image(systemName: "clock.arrow.circlepath")
+                          .font(.system(size: 11, weight: .medium))
+                        Text("Load earlier messages")
+                        if chat.eventCount > events.count {
+                          Text("(\(events.count) of \(chat.eventCount))")
+                            .foregroundStyle(appearance.muted)
+                        }
+                      }
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(appearance.inkSecondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(appearance.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+                  }
+                  .buttonStyle(.plain)
+                  .disabled(isLoadingOlder)
+                  Spacer(minLength: 0)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .padding(.bottom, 4)
               }
               ForEach(events) { ev in
                 VStack(alignment: .leading, spacing: 4) {
