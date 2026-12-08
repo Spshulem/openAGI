@@ -129,6 +129,17 @@ struct WatchCardView: View {
                             .tint(choice.destructive ? Color.red : (choice.recommended ? Color.green : nil))
                             .accessibilityIdentifier("watch-choice-\(choice.label)")
                         }
+                        if card.canReply, let quick = card.quickReplies, !quick.isEmpty {
+                            ForEach(quick, id: \.self) { text in
+                                Button {
+                                    confirming = store.prepared(card.replyAction(text, origin: .watch))
+                                } label: {
+                                    Label(text, systemImage: "arrowshape.turn.up.left").font(.footnote).lineLimit(3)
+                                }
+                                .accessibilityLabel("Reply: \(text)")
+                                .accessibilityIdentifier("watch-quick-reply-\(text)")
+                            }
+                        }
                         if card.canReply {
                             TextField("Reply", text: $reply)
                                 .onSubmit {

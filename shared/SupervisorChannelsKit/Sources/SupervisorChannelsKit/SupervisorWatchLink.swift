@@ -105,10 +105,14 @@ public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
     public var items: [Item]
     public var canReply: Bool
     public var risky: Bool
+    /// One-tap replies the card suggests ("Indigo", "I added it to the
+    /// staging vault"), sent as a reply after the same confirmation. Optional
+    /// so a Watch and an iPhone on different builds still read each other.
+    public var quickReplies: [String]?
 
     public init(id: String, revision: String? = nil, headline: String, detail: String? = nil, project: String? = nil,
                 prRef: String? = nil, headSha: String? = nil, recommendation: String? = nil, recipient: String = "Supervisor",
-                choices: [Choice] = [], items: [Item] = [], canReply: Bool = false, risky: Bool = false) {
+                choices: [Choice] = [], items: [Item] = [], canReply: Bool = false, risky: Bool = false, quickReplies: [String]? = nil) {
         self.id = id
         self.revision = revision
         self.headline = headline
@@ -122,6 +126,7 @@ public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
         self.items = items
         self.canReply = canReply
         self.risky = risky
+        self.quickReplies = quickReplies
     }
 
     /// A card with several questions is answered question by question on
