@@ -405,6 +405,35 @@ public struct CodingEventsResponse: Codable, Sendable {
     public let chatId: String
     public let events: [CodingEvent]
     public let hasMore: Bool
+    public let oldestSeq: Int?
+    public let newestSeq: Int?
+
+    public init(
+        chatId: String,
+        events: [CodingEvent],
+        hasMore: Bool,
+        oldestSeq: Int? = nil,
+        newestSeq: Int? = nil
+    ) {
+        self.chatId = chatId
+        self.events = events
+        self.hasMore = hasMore
+        self.oldestSeq = oldestSeq
+        self.newestSeq = newestSeq
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case chatId, events, hasMore, oldestSeq, newestSeq
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chatId = (try? c.decodeIfPresent(String.self, forKey: .chatId)) ?? ""
+        events = (try? c.decodeIfPresent([CodingEvent].self, forKey: .events)) ?? []
+        hasMore = (try? c.decodeIfPresent(Bool.self, forKey: .hasMore)) ?? false
+        oldestSeq = try? c.decodeIfPresent(Int.self, forKey: .oldestSeq)
+        newestSeq = try? c.decodeIfPresent(Int.self, forKey: .newestSeq)
+    }
 }
 
 public struct CodingSearchResponse: Codable, Sendable {

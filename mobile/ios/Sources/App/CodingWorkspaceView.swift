@@ -369,13 +369,51 @@ private struct CodingChatRowView: View {
     }
 }
 
+enum CodingEventsMerge {
+    /// Prepends an older page of events into an existing list, deduplicating by `eventId`
+    /// (preserving existing entries on conflict) and ordering by ascending `seq`.
+    static func prependOlder(_ older: [CodingEvent], into existing: [CodingEvent]) -> [CodingEvent] {
+        var seenIDs = Set<String>()
+        var combined: [(event: CodingEvent, order: Int)] = []
+        combined.reserveCapacity(older.count + existing.count)
+
+        let existingIDs = Set(existing.map(\.eventId))
+        var order = 0
+
+        for event in older {
+            guard !existingIDs.contains(event.eventId) else { continue }
+            guard seenIDs.insert(event.eventId).inserted else { continue }
+            combined.append((event, order))
+            order += 1
+        }
+        for event in existing {
+            guard seenIDs.insert(event.eventId).inserted else { continue }
+            combined.append((event, order))
+            order += 1
+        }
+
+        return combined
+            .sorted { lhs, rhs in
+                if lhs.event.seq != rhs.event.seq {
+                    return lhs.event.seq < rhs.event.seq
+                }
+                return lhs.order < rhs.order
+            }
+            .map(\.event)
+    }
+}
+
 struct CodingChatDetailView: View {
     @Environment(AppModel.self) private var model
     @State private var chat: CodingChat
     let targetEventId: String?
     @State private var events: [CodingEvent] = []
-    @State private var hasMore: Bool = false
+    @State private var hasMoreOlder: Bool = false
+    @State private var loadingOlder: Bool = false
+    @State private var oldestSeq: Int? = nil
     @State private var busy: Bool = false
+    @State private var takingOver: Bool = false
+    @State private var takeoverNote: (text: String, isError: Bool)? = nil
     @State private var errorText: String? = nil
     @State private var scrollToTargetCounter: Int = 0
     @State private var scrollToBottomCounter: Int = 0
@@ -389,10 +427,37 @@ struct CodingChatDetailView: View {
         self.targetEventId = targetEventId
     }
 
+    private var canTakeOverNatively: Bool {
+        guard chat.executionState == .linkedLive else { return false }
+        let runnerIsPaseo = chat.executionBinding?.runner.lowercased() == "paseo"
+        let provenanceHasPaseo = chat.provenance.contains { $0.sourceKind.lowercased() == "paseo" }
+        return runnerIsPaseo || provenanceHasPaseo || (chat.executionBinding == nil && chat.provenance.isEmpty)
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    if canTakeOverNatively {
+                        linkedPaseoTakeoverHeader
+                    }
+
+                    if let takeoverNote {
+                        HStack(spacing: 8) {
+                            Image(systemName: takeoverNote.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(takeoverNote.isError ? Theme.alert : Theme.live)
+                            Text(takeoverNote.text)
+                                .font(.footnote)
+                                .foregroundStyle(takeoverNote.isError ? Theme.alert : Theme.ink)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            (takeoverNote.isError ? Theme.alert : Theme.live).opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                    }
+
                     if let banner = chat.historyOnlyBannerMessage {
                         VStack(alignment: .leading, spacing: 8) {
                             Label(banner, systemImage: "clock.arrow.circlepath")
@@ -414,11 +479,16 @@ struct CodingChatDetailView: View {
                             .foregroundStyle(.red)
                     }
 
-                    if hasMore, let firstSeq = events.first?.seq {
-                        Button("Load earlier history") {
-                            Task { await loadEvents(beforeSeq: firstSeq) }
-                        }
-                        .buttonStyle(.bordered)
+                    if hasMoreOlder, let firstSeq = oldestSeq ?? events.first?.seq {
+                        loadEarlierMessagesControl(beforeSeq: firstSeq)
+                    }
+
+                    if busy && events.isEmpty {
+                        ProgressView("Loading messages…")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
                     }
 
                     ForEach(events) { ev in
@@ -477,7 +547,21 @@ struct CodingChatDetailView: View {
         .navigationTitle(chat.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if canTakeOverNatively {
+                    Menu {
+                        Button {
+                            Task { await takeOverChatNatively() }
+                        } label: {
+                            Label("Take Over Natively", systemImage: "cpu")
+                        }
+                        .disabled(takingOver)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Chat options")
+                    .accessibilityIdentifier("coding-chat-options-menu")
+                }
                 Button("Browser", systemImage: "safari") {
                     showBrowserTakeover = true
                 }
@@ -491,21 +575,95 @@ struct CodingChatDetailView: View {
             if let targetEventId {
                 await loadEventsContaining(targetEventId: targetEventId)
             } else {
-                await loadEvents(beforeSeq: nil)
+                await loadInitialEvents()
             }
         }
     }
 
+    private var linkedPaseoTakeoverHeader: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                Text("Linked via Paseo")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.muted)
+            }
+            Spacer(minLength: 8)
+            Button {
+                Task { await takeOverChatNatively() }
+            } label: {
+                HStack(spacing: 5) {
+                    if takingOver {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "cpu")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    Text(takingOver ? "Taking over…" : "Take Over Natively")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(Theme.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+            }
+            .buttonStyle(.plain)
+            .disabled(takingOver)
+            .accessibilityIdentifier("coding-chat-takeover-button")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Theme.edge.opacity(0.6), lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    private func loadEarlierMessagesControl(beforeSeq: Int) -> some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            Button {
+                Task { await loadOlderEvents(beforeSeq: beforeSeq) }
+            } label: {
+                HStack(spacing: 6) {
+                    if loadingOlder {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.caption.weight(.medium))
+                    }
+                    Text(loadingOlder ? "Loading earlier messages…" : "Load earlier messages")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(Theme.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+            }
+            .buttonStyle(.plain)
+            .disabled(loadingOlder)
+            .accessibilityIdentifier("coding-chat-load-earlier")
+            Spacer(minLength: 0)
+        }
+    }
+
     private func loadEventsContaining(targetEventId: String, maxPages: Int = 25) async {
-        await loadEvents(beforeSeq: nil)
+        await loadInitialEvents(scrollToBottom: false)
         if events.contains(where: { $0.eventId == targetEventId }) {
             scrollToTargetCounter += 1
             return
         }
         var pages = 1
-        while pages < maxPages, hasMore, let firstSeq = events.first?.seq {
+        while pages < maxPages, hasMoreOlder, let firstSeq = oldestSeq ?? events.first?.seq {
             let beforeCount = events.count
-            await loadEvents(beforeSeq: firstSeq)
+            await loadOlderEvents(beforeSeq: firstSeq)
             pages += 1
             if events.contains(where: { $0.eventId == targetEventId }) {
                 scrollToTargetCounter += 1
@@ -515,20 +673,55 @@ struct CodingChatDetailView: View {
         }
     }
 
-    private func loadEvents(beforeSeq: Int?) async {
+    private func loadInitialEvents(scrollToBottom: Bool = true) async {
         busy = true
+        errorText = nil
         defer { busy = false }
         do {
-            let res = try await model.client.codingChatEvents(chatId: chat.chatId, beforeSeq: beforeSeq)
-            if beforeSeq != nil {
-                let seen = Set(events.map(\.eventId))
-                events = res.events.filter { !seen.contains($0.eventId) } + events
-            } else {
-                events = res.events
+            let res = try await model.client.codingChatEvents(chatId: chat.chatId, beforeSeq: nil, limit: 40)
+            let normalized = CodingEventsMerge.prependOlder([], into: res.events)
+            events = normalized
+            oldestSeq = res.oldestSeq ?? normalized.first?.seq
+            hasMoreOlder = res.hasMore
+            if scrollToBottom && !normalized.isEmpty {
+                scrollToBottomCounter += 1
             }
-            hasMore = res.hasMore
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+
+    private func loadOlderEvents(beforeSeq: Int) async {
+        guard !loadingOlder else { return }
+        loadingOlder = true
+        errorText = nil
+        defer { loadingOlder = false }
+        do {
+            let previousCount = events.count
+            let res = try await model.client.codingChatEvents(chatId: chat.chatId, beforeSeq: beforeSeq, limit: 50)
+            let merged = CodingEventsMerge.prependOlder(res.events, into: events)
+            events = merged
+            oldestSeq = res.oldestSeq ?? merged.first?.seq
+            hasMoreOlder = (merged.count > previousCount) && res.hasMore
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func takeOverChatNatively() async {
+        guard !takingOver else { return }
+        takingOver = true
+        takeoverNote = nil
+        defer { takingOver = false }
+        do {
+            if let updated = try await model.client.codingChatTakeover(chatId: chat.chatId) {
+                chat = updated
+            }
+            takeoverNote = ("Now running natively in OpenAGI (read-only on Paseo).", false)
+        } catch let err as DaemonError {
+            takeoverNote = (SupervisorFormat.failureNote(err).text, true)
+        } catch {
+            takeoverNote = (error.localizedDescription, true)
         }
     }
 
@@ -593,8 +786,7 @@ struct CodingChatDetailView: View {
             let res = try await model.client.codingReply(chatId: chat.chatId, text: trimmed)
             replyText = ""
             replyNote = (res.statusSummary, false)
-            await loadEvents(beforeSeq: nil)
-            scrollToBottomCounter += 1
+            await loadInitialEvents(scrollToBottom: true)
         } catch let err as DaemonError {
             replyNote = (SupervisorFormat.failureNote(err).text, true)
         } catch {
@@ -653,7 +845,13 @@ struct CodingImportSheet: View {
     @State private var includeAntigravity = true
     @State private var includeOpenCode = true
     @State private var includeArchived = true
+    @State private var takeOverPaseoNatively = false
+    @State private var importSchedules = true
     @State private var preview: CodingImportPreview? = nil
+    @State private var takeoverResult: PaseoTakeoverResponse? = nil
+    @State private var audit: PaseoMigrationAudit? = nil
+    @State private var loadingAudit = false
+    @State private var auditError: String? = nil
     @State private var busy = false
     @State private var errorText: String? = nil
 
@@ -680,6 +878,49 @@ struct CodingImportSheet: View {
                 Toggle("Include Archived", isOn: $includeArchived)
             }
 
+            Section {
+                Toggle("Take over Paseo agents natively", isOn: $takeOverPaseoNatively)
+                    .accessibilityIdentifier("coding-import-paseo-takeover-toggle")
+                Toggle("Import schedules", isOn: $importSchedules)
+                    .disabled(!takeOverPaseoNatively)
+                    .accessibilityIdentifier("coding-import-schedules-toggle")
+                Button {
+                    Task { await runTakeoverOnly() }
+                } label: {
+                    HStack {
+                        Label("Take Over Paseo Agents Now", systemImage: "cpu")
+                        Spacer()
+                        if busy {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(busy)
+                .accessibilityIdentifier("coding-paseo-takeover-now-button")
+            } header: {
+                Text("Native Paseo Cutover")
+            } footer: {
+                Text("Read-only on Paseo — nothing is deleted or modified in Paseo. Eligible Paseo sessions are promoted to OpenAGI native execution.")
+            }
+
+            if let takeoverResult {
+                Section("Takeover Summary") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(
+                            takeoverResult.ok ? "Paseo takeover complete" : "Paseo takeover finished with warnings",
+                            systemImage: takeoverResult.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(takeoverResult.ok ? Theme.live : Theme.alert)
+                        Text(takeoverResult.summaryLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
             if let preview {
                 Section("Preview") {
                     Text(CodingWorkspaceProjection.previewSummaryLine(preview))
@@ -691,6 +932,8 @@ struct CodingImportSheet: View {
                     }
                 }
             }
+
+            verifyAuditSection
 
             if let errorText {
                 Section {
@@ -704,7 +947,7 @@ struct CodingImportSheet: View {
                 }
                 .disabled(busy || selectedSources.isEmpty)
 
-                Button("Import Selected") {
+                Button(takeOverPaseoNatively ? "Import & Take Over Natively" : "Import Selected") {
                     Task { await executeImport() }
                 }
                 .disabled(busy || selectedSources.isEmpty)
@@ -713,8 +956,139 @@ struct CodingImportSheet: View {
         .navigationTitle("Import Coding History")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Close") { onImported() }
+                Button(takeoverResult != nil ? "Done" : "Close") { onImported() }
             }
+        }
+        .task {
+            await loadAudit()
+        }
+    }
+
+    private var verifyAuditSection: some View {
+        Section {
+            if loadingAudit && audit == nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Checking Paseo & OpenAGI migration counts…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let audit {
+                VStack(alignment: .leading, spacing: 10) {
+                    auditMetricRow(
+                        title: "Paseo Agents",
+                        value: audit.paseo.map { "\($0.totalAgents)" } ?? "—",
+                        detail: paseoAuditDetail(audit.paseo)
+                    )
+                    Divider()
+                    auditMetricRow(
+                        title: "OpenAGI Imported",
+                        value: audit.openagi.map { "\($0.importedFromPaseo)" } ?? "—",
+                        detail: openagiImportedDetail(audit.openagi)
+                    )
+                    Divider()
+                    auditMetricRow(
+                        title: "Native Direct-Owned",
+                        value: audit.openagi.map { "\($0.directOwned)" } ?? "—",
+                        detail: openagiOwnershipDetail(audit.openagi)
+                    )
+                    Divider()
+                    auditMetricRow(
+                        title: "Suppressed Paseo Duplicates",
+                        value: audit.deduplication.map { "\($0.suppressedPaseoRefs)" } ?? "0",
+                        detail: audit.deduplication.map { "\($0.activeNativeFleetThreads) active native fleet threads" }
+                    )
+                    Divider()
+                    auditMetricRow(
+                        title: "Schedules Imported",
+                        value: "\(audit.openagi?.schedulesImported ?? 0)",
+                        detail: audit.paseo?.schedulesCount.map { "\($0) found in Paseo" }
+                    )
+
+                    if let sample = audit.untransferredSample, !sample.isEmpty {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Untransferred sample (\(sample.count))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(sample.prefix(3)) { item in
+                                Text("\(item.title ?? item.externalId ?? "Session") · \(item.reason ?? "skipped")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            } else if let auditError {
+                Text(auditError)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task { await loadAudit() }
+            } label: {
+                HStack {
+                    Label("Verify Audit", systemImage: "checkmark.shield")
+                    Spacer()
+                    if loadingAudit {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(loadingAudit)
+            .accessibilityIdentifier("coding-verify-audit-button")
+        } header: {
+            Text("Verify Audit")
+        }
+    }
+
+    private func auditMetricRow(title: String, value: String, detail: String?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Text(value)
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+        }
+    }
+
+    private func paseoAuditDetail(_ paseo: PaseoMigrationAudit.PaseoSummary?) -> String? {
+        guard let paseo else { return nil }
+        if !paseo.available { return "Paseo not detected on this host" }
+        return "\(paseo.activeAgents) active · \(paseo.runningAgents) running · \(paseo.archivedAgents) archived"
+    }
+
+    private func openagiImportedDetail(_ openagi: PaseoMigrationAudit.OpenAGISummary?) -> String? {
+        guard let openagi else { return nil }
+        return "\(openagi.totalChats) total chats · \(openagi.chatsWithMessages) with messages · \(openagi.totalEvents) events"
+    }
+
+    private func openagiOwnershipDetail(_ openagi: PaseoMigrationAudit.OpenAGISummary?) -> String? {
+        guard let openagi else { return nil }
+        return "\(openagi.linkedLive) live linked · \(openagi.historyOnly) history only"
+    }
+
+    private func loadAudit() async {
+        guard !loadingAudit else { return }
+        loadingAudit = true
+        auditError = nil
+        defer { loadingAudit = false }
+        do {
+            audit = try await model.client.codingMigrationAudit()
+        } catch {
+            auditError = error.localizedDescription
         }
     }
 
@@ -729,13 +1103,38 @@ struct CodingImportSheet: View {
         }
     }
 
+    private func runTakeoverOnly() async {
+        busy = true
+        errorText = nil
+        defer { busy = false }
+        do {
+            takeoverResult = try await model.client.codingPaseoTakeover(
+                hostNodeId: nil,
+                includeSchedules: importSchedules,
+                includeArchived: includeArchived
+            )
+            await loadAudit()
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
     private func executeImport() async {
         busy = true
         errorText = nil
         defer { busy = false }
         do {
             _ = try await model.client.codingImportRun(sources: selectedSources, includeArchived: includeArchived)
-            onImported()
+            if takeOverPaseoNatively {
+                takeoverResult = try await model.client.codingPaseoTakeover(
+                    hostNodeId: nil,
+                    includeSchedules: importSchedules,
+                    includeArchived: includeArchived
+                )
+                await loadAudit()
+            } else {
+                onImported()
+            }
         } catch {
             errorText = error.localizedDescription
         }
