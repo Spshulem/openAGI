@@ -12,6 +12,12 @@ final class ComposerKeyHandlingTests: XCTestCase {
     XCTAssertFalse(ComposerKeyHandling.insertsNewline(.option), "⌥↩ keeps its send-with-the-other-behavior meaning")
     XCTAssertFalse(ComposerKeyHandling.insertsNewline(.command), "⌘↩ keeps its save meaning")
     XCTAssertFalse(ComposerKeyHandling.insertsNewline([.shift, .command]))
+    // The same rule for AppKit's flags (caps lock and the like ignored).
+    XCTAssertTrue(ComposerKeyHandling.insertsNewline(NSEvent.ModifierFlags([.shift, .capsLock])))
+    XCTAssertFalse(ComposerKeyHandling.insertsNewline(NSEvent.ModifierFlags([.shift, .option])))
+    XCTAssertTrue(ComposerKeyHandling.isReturn(36))
+    XCTAssertTrue(ComposerKeyHandling.isReturn(76), "keypad Enter")
+    XCTAssertFalse(ComposerKeyHandling.isReturn(48))
   }
 
   private final class Draft: ObservableObject {
