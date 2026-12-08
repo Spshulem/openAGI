@@ -37,12 +37,16 @@ function sanitizeToolPayloadText(rawPayload) {
 function scanLinuxProcWriterLocks(dir, wantedSet, { isPidAlive = defaultIsPidAlive } = {}) {
   const locked = new Set();
   const dirPrefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
   let entries;
   try { entries = fs.readdirSync("/proc"); } catch { return null; }
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
-    if (!Number.isFinite(pid) || pid === process.pid) continue;
+    if (!Number.isFinite(pid)) continue;
+    if (myUid !== null) {
+      try { if (fs.statSync(`/proc/${name}`).uid !== myUid) continue; } catch { continue; }
+    }
     let fds;
     try { fds = fs.readdirSync(`/proc/${name}/fd`); } catch { continue; }
     for (const fd of fds) {
