@@ -19,7 +19,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
+import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
@@ -3454,11 +3454,15 @@ export class FleetSupervisor {
       return summary && prCache ? { ...summary, prCache } : summary;
     }, null);
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
-    const precedentsSummary = part("precedents", () => ({
-      total: this.precedentMemory.list().length,
-      minedHabits: this.historyMiner.listHabits().length,
-      recentApplications: this.precedentMemory.applications(5)
-    }), null);
+    const precedentsSummary = part("precedents", () => {
+      const all = this.precedentMemory.list({ limit: 500 });
+      return {
+        total: all.length,
+        minedHabits: this.historyMiner.listHabits().length,
+        manualLearnedCount: all.filter((p) => p?.source === "manual_message_learner").length,
+        recentApplications: this.precedentMemory.applications(5)
+      };
+    }, null);
     const goalContractsSummary = part("goal-contracts", () => {
       const list = this.goalContracts.list({ limit: 300 });
       return {
@@ -5644,6 +5648,51 @@ export class FleetSupervisor {
     text = prepared.text;
     opts = { ...(opts ?? {}), files: prepared.files };
     if (!text) return { delivery: { status: "blocked", route: null, detail: "empty message" } };
+    const recordManualFollowupIfEligible = (result) => {
+      if (
+        opts?.questionId
+        || opts?.resume
+        || opts?.sensitive
+        || !raw
+        || isSupervisorOwnPrompt(raw)
+        || raw.startsWith(SUPERVISOR_PREFIX)
+        || /^\[OpenAGI\s+supervisor\]/i.test(raw)
+      ) {
+        return;
+      }
+      const deliveryStatus = String(result?.delivery?.status ?? "").toLowerCase();
+      if (deliveryStatus !== "sent" && deliveryStatus !== "queued") return;
+      try {
+        const cleanKey = String(threadKey ?? "").trim();
+        const priorThread = cleanKey
+          ? (this.lastThreads.get(cleanKey) ?? this.knownThreads.get(cleanKey) ?? null)
+          : null;
+        let priorAgentText = String(priorThread?.lastAgentFull || priorThread?.lastAgentText || "").trim();
+        if (!priorAgentText && cleanKey.startsWith("coding:")) {
+          const codingStore = this.deps?.codingStore ?? this.codingStore ?? this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+          const chatId = cleanKey.slice("coding:".length).trim();
+          const tail = chatId && typeof codingStore?.readEvents === "function"
+            ? (codingStore.readEvents(chatId, { limit: 12 })?.events ?? [])
+            : [];
+          for (let i = tail.length - 1; i >= 0; i -= 1) {
+            if (tail[i]?.type === "message" && tail[i]?.role === "assistant" && tail[i]?.text) {
+              priorAgentText = String(tail[i].text).trim();
+              break;
+            }
+          }
+        }
+        if (priorAgentText && this.precedentMemory && typeof this.precedentMemory.recordManualOwnerFollowup === "function") {
+          this.precedentMemory.recordManualOwnerFollowup({
+            threadKey: priorThread?.key ?? cleanKey,
+            repo: priorThread?.repo ?? "*",
+            project: priorThread?.project ?? priorThread?.workspace ?? "*",
+            title: priorThread?.title ?? "",
+            agentText: priorAgentText,
+            ownerMessage: raw
+          });
+        }
+      } catch { /* non-fatal manual-message learning hook */ }
+    };
     const key = typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim().slice(0, 160) : null;
     if (key && !resume) {
       const known = this.handoffs.get(key);
@@ -5666,9 +5715,13 @@ export class FleetSupervisor {
         if (this._inFlightApprovals.get(key) === promise) this._inFlightApprovals.delete(key);
       });
       this._inFlightApprovals.set(key, promise);
-      return await promise;
+      const res = await promise;
+      recordManualFollowupIfEligible(res);
+      return res;
     }
-    return await this._deliverOwnerMessage(threadKey, text, { ...opts, key });
+    const res = await this._deliverOwnerMessage(threadKey, text, { ...opts, key });
+    recordManualFollowupIfEligible(res);
+    return res;
   }
 
   async _deliverCodingThread({ thread, text, queue = false } = {}) {
@@ -8266,10 +8319,12 @@ export class FleetSupervisor {
     const homeDir = this.config?.paths?.home ?? os.homedir();
     const codexHome = this.config?.paths?.codexHome ?? this.deps?.env?.CODEX_HOME ?? null;
     const claudeHome = this.config?.paths?.claudeHome ?? this.deps?.env?.CLAUDE_CONFIG_DIR ?? null;
+    const codingStore = this.deps?.codingStore ?? this.codingStore ?? this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
     const res = this.historyMiner.mine({
       homeDir,
       codexHome,
       claudeHome,
+      codingStore,
       dataDir: this.dataDir,
       store: this.store,
       maxFiles,
@@ -8288,7 +8343,7 @@ export class FleetSupervisor {
 
   maybeMinePrecedentHistory(now = this.now()) {
     if (this.config?.historyMiner?.enabled === false || this.deps?.skipHistoryMine === true) return null;
-    const intervalMs = Number(this.config?.historyMiner?.intervalMs) || (6 * 60 * MIN);
+    const intervalMs = Number(this.config?.historyMiner?.intervalMs) || (30 * MIN);
     if (this._lastHistoryMineAt && now - this._lastHistoryMineAt < intervalMs) return null;
     this._lastHistoryMineAt = now;
     try {

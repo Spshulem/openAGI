@@ -774,7 +774,21 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, "Pass integer maxFiles (1-1000) and minSessions (1-20).");
         }
         const result = supervisor.minePrecedentHistory({ force: true, maxFiles, minSessions });
-        return ok({ result, state: state() });
+        const allPrecedents = typeof supervisor.precedentMemory?.list === "function"
+          ? supervisor.precedentMemory.list({ limit: 500 })
+          : [];
+        const manualLearnedCount = allPrecedents.filter((p) => p?.source === "manual_message_learner").length;
+        const habits = Array.isArray(result?.habits)
+          ? result.habits
+          : (typeof supervisor.historyMiner?.listHabits === "function" ? supervisor.historyMiner.listHabits() : []);
+        return ok({
+          ok: true,
+          habits,
+          manualLearnedCount,
+          totalPrecedents: allPrecedents.length,
+          result,
+          state: state()
+        });
       }
       if (parts[0] === "projects" && (parts.length === 1 || parts.length === 2)) {
         if (parts.length === 1 && method === "GET") {
