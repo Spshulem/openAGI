@@ -46,6 +46,7 @@ import { CodingAuthBroker } from "./coding/auth-broker.js";
 import { BrowserSessionBroker } from "./coding/browser/broker.js";
 import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
+import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
@@ -666,6 +667,30 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     dir: path.join(dataDir, "conversation-queues"),
     liveTurns,
     ...(Number.isFinite(options.queueHoldMs) ? { holdMs: options.queueHoldMs } : {}),
+    maxParallel: Number.isFinite(options.maxParallelSupervisorLanes) ? Math.max(1, Number(options.maxParallelSupervisorLanes)) : 3,
+    isParallelSession: (sessionId) => sharedThreadForSession(sessionId) === "supervisor",
+    classifyParallel: typeof options.classifyParallel === "function"
+      ? options.classifyParallel
+      : async ({ candidate, running }) => {
+          if (process.env.OPENAGI_PARALLEL_LANES === "0" || process.env.NODE_TEST_CONTEXT) {
+            return { parallel: false, reason: null };
+          }
+          const fleetDecisions = runtime.fleetSupervisor?.config?.decisions;
+          if (!fleetDecisions || fleetDecisions.enabled !== true) {
+            return { parallel: false, reason: null };
+          }
+          const apiKey = String(fleetDecisions.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
+          const url = String(fleetDecisions.url ?? process.env.OPENAGI_DECISIONS_URL ?? "").trim() || undefined;
+          const model = String(fleetDecisions.model ?? process.env.OPENAGI_DECISIONS_MODEL ?? "").trim() || undefined;
+          const res = await classifyParallelTurnWithDecisions({
+            candidate,
+            running,
+            apiKey,
+            ...(url ? { url } : {}),
+            ...(model ? { model } : {})
+          });
+          return { parallel: res.parallel === true, reason: res.reason ?? null };
+        },
     // The sender's authority is checked again when the message runs, not
     // only when it was queued: a device unpaired (or an owner proxy revoked)
     // while its message waited, or across a restart, never runs it.
@@ -682,7 +707,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return principal;
       };
       try { authorize(); } catch (error) { return Promise.reject(error); }
-      return channels.handleLocalMessage(item.body, { ...hooks, authorize });
+      return channels.handleLocalMessage(item.body, { ...hooks, authorize, parallel: hooks?.parallel === true });
     },
     mintPrincipal: (spec) => mintQueuedPrincipal(spec),
     onChange: ({ sessionId, revision }) => {
@@ -2793,7 +2818,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             return sendJson(res, 200, { thread: queueRoute.thread, conversationId, ...conversationQueue.snapshot(sessionId, actorKey) });
           }
           if (!queueRoute.requestId) return sendJson(res, 405, { error: "method_not_allowed" });
-          if (method === "PATCH" && !queueRoute.sendNow) {
+          if (method === "PATCH" && !queueRoute.sendNow && !queueRoute.runParallel) {
             const body = await readJsonLimited(req, 96 * 1024).catch(() => null);
             if (!body || typeof body !== "object" || Array.isArray(body)
                 || Object.keys(body).some((key) => !["text", "hold", "baseRevision", "conversationId"].includes(key))
@@ -2806,7 +2831,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const item = conversationQueue.update(sessionId, queueRoute.requestId, actor, body);
             return sendJson(res, 200, { item, queue: conversationQueue.snapshot(sessionId, actorKey) });
           }
-          if (method === "DELETE" && !queueRoute.sendNow) {
+          if (method === "DELETE" && !queueRoute.sendNow && !queueRoute.runParallel) {
             const sessionId = sharedSessionId(queueRoute.thread, conversationId);
             const raw = url.searchParams.get("baseRevision");
             if (raw !== null && !/^\d{1,9}$/.test(raw)) return sendJson(res, 400, { error: "invalid_queue_edit" });
@@ -2817,6 +2842,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const sessionId = sharedSessionId(queueRoute.thread, conversationId);
             const { outcome, item } = await sendQueuedNext(sessionId, queueRoute.requestId, actor);
             return sendJson(res, 200, { ...outcome, item, queue: conversationQueue.snapshot(sessionId, actorKey) });
+          }
+          if (method === "POST" && queueRoute.runParallel) {
+            const sessionId = sharedSessionId(queueRoute.thread, conversationId);
+            const item = conversationQueue.runInParallel(sessionId, queueRoute.requestId, actor);
+            return sendJson(res, 200, { status: "running", lane: item.lane ?? "parallel", item, queue: conversationQueue.snapshot(sessionId, actorKey) });
           }
           return sendJson(res, 405, { error: "method_not_allowed" });
         } catch (error) {

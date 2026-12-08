@@ -435,6 +435,10 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var localThumbnailData: [Data] = []
   /// The turn this line belongs to (main's history carries it).
   var requestId: String? = nil
+  /// True when this turn ran in a parallel Supervisor lane.
+  var parallelLane: Bool? = nil
+  /// Quoted prompt preview for replies merged back from a parallel lane.
+  var replyToText: String? = nil
   /// Tools executed during this assistant reply (names & outcomes only).
   var tools: [SyncedSupervisorToolCall]? = nil
 
@@ -447,7 +451,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, tools
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools
   }
 }
 
@@ -703,8 +707,12 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var hubQueueAvailable = false {
     didSet { savePendingIfChanged() }
   }
-  /// The message the hub runs now, when it came through the queue.
+  /// The primary message the hub runs now, when it came through the queue.
   @Published private(set) var hubRunning: HubQueueItem? = nil
+  /// Additional queued messages currently executing in parallel background lanes.
+  @Published private(set) var hubParallelRunning: [HubQueueItem] = []
+  /// Request IDs currently requesting a manual parallel launch.
+  @Published private(set) var parallelRequestingIds: Set<String> = []
   private var uploadTask: Task<Void, Never>?
   private var holdRenewal: Task<Void, Never>?
   /// The hub revision the open editor started from: Save sends this, so a
@@ -939,6 +947,7 @@ final class SharedSupervisorClient: ObservableObject {
       hubQueueAvailable = true
     }
     hubRunning = snapshot.running
+    hubParallelRunning = snapshot.parallelRunning
     // Every waiting message keeps its controls here, including this Mac's
     // own streamed send that the hub queued behind another turn.
     queue.mirror(snapshot, payload: { _ in SupervisorQueuedPayload(focusedCardId: nil, attachments: []) }, skip: removeAfterUpload)
@@ -1060,6 +1069,63 @@ final class SharedSupervisorClient: ObservableObject {
     guard let item = queue.item(id) else { return false }
     if hubQueueAvailable && (item.origin?.pendingUpload == true || item.origin?.heldBy != nil) { return false }
     return queue.canSendNow(id)
+  }
+
+  func canRunQueuedInParallel(id: UUID) -> Bool {
+    guard hubQueueAvailable, let item = queue.item(id), queue.editingID != id else { return false }
+    if item.origin?.pendingUpload == true || item.origin?.heldBy != nil { return false }
+    return !parallelRequestingIds.contains(item.requestID)
+  }
+
+  /// Launches a queued message immediately in a parallel Supervisor lane without
+  /// interrupting the currently running primary turn.
+  func runQueuedInParallel(id: UUID) async {
+    guard let item = queue.item(id), isOnHub(item), canRunQueuedInParallel(id: id) else { return }
+    parallelRequestingIds.insert(item.requestID)
+    defer { parallelRequestingIds.remove(item.requestID) }
+    do {
+      let data = try await queueCall("/conversations/supervisor/queue/\(item.requestID)/run-parallel", method: "POST")
+      let envelope = try? JSONDecoder().decode(QueueEnvelope.self, from: data)
+      applyHubQueue(envelope?.queue)
+      await refreshMessages()
+    } catch let refused as HubQueueRefused {
+      queue.setOrigin(id) { $0.error = refused.displayMessage }
+      await refreshMessages()
+    } catch {
+      queue.setOrigin(id) { $0.error = "Couldn't start parallel lane right now." }
+    }
+  }
+
+  /// Stops one individual parallel lane without disturbing the primary turn.
+  func stopParallelTurn(requestId: String) async {
+    _ = await interruptReply(requestId: requestId)
+    await refreshMessages()
+  }
+
+  /// Live stage/tool summary for a specific running turn (used by parallel lane cards).
+  func progressLine(for requestId: String, now: Date = Date()) -> String {
+    guard let turn = hubTurns.first(where: { $0.requestId == requestId }) else {
+      return "Working in parallel…"
+    }
+    let elapsed: String = {
+      guard let since = turn.runningSince ?? turn.queuedAt else { return "" }
+      let secs = max(0, Int(now.timeIntervalSince(since)))
+      if secs < 60 { return "\(secs)s" }
+      return "\(secs / 60)m \(secs % 60)s"
+    }()
+    let action: String = {
+      if let tool = turn.tool, !tool.isEmpty {
+        return "Using \(tool.replacingOccurrences(of: "_", with: " "))"
+      }
+      switch turn.stage {
+      case "routing", "accepted", "queued": return "Starting"
+      case "thinking": return "Thinking"
+      case "tool": return "Running tool"
+      case "saving": return "Saving reply"
+      default: return "Working"
+      }
+    }()
+    return elapsed.isEmpty ? action : "\(action) · \(elapsed)"
   }
 
   /// Moves the item to the front and asks main to stop the running reply.

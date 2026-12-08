@@ -54,6 +54,9 @@ export class AgentHost {
   }
 
   async handleMessage(input, options = {}) {
+    if (options.parallel === true) {
+      return this.handleMessageNow(input, options);
+    }
     const queueKey = String(
       input?.sessionId ?? `${input?.channel ?? "local"}:${input?.from ?? "user"}:${input?.agentId ?? "main"}`
     );
@@ -192,18 +195,40 @@ export class AgentHost {
       }
     }
 
+    const isParallelLane = options.parallel === true && !ephemeral;
+    const userMessageRecord = {
+      role: "user",
+      content: text,
+      agentId,
+      channel,
+      from,
+      // noCapture travels with the stored message so background miners
+      // (skill suggestions, proactive excerpts) skip it too.
+      metadata: {
+        ...metadata,
+        ...(isParallelLane ? { parallelLane: true } : {}),
+        ...(attachments.length ? { attachments } : {}),
+        ...(implicitCapture ? {} : { noCapture: true })
+      }
+    };
+    let parallelUserPersisted = !isParallelLane;
+    const persistParallelUserOnce = () => {
+      if (parallelUserPersisted || ephemeral) return;
+      this.store.appendMessage(sessionId, userMessageRecord);
+      parallelUserPersisted = true;
+    };
     const sessionBefore = ephemeral
       ? { id: sessionId, messages: [{ role: "user", content: text }] }
-      : this.store.appendMessage(sessionId, {
-          role: "user",
-          content: text,
-          agentId,
-          channel,
-          from,
-          // noCapture travels with the stored message so background miners
-          // (skill suggestions, proactive excerpts) skip it too.
-          metadata: { ...metadata, ...(attachments.length ? { attachments } : {}), ...(implicitCapture ? {} : { noCapture: true }) }
-        });
+      : isParallelLane
+        ? (() => {
+            const snap = this.store.getSession(sessionId);
+            return {
+              ...snap,
+              id: snap?.id ?? sessionId,
+              messages: [...(snap?.messages ?? []), { ...userMessageRecord, createdAt: nowIso() }]
+            };
+          })()
+        : this.store.appendMessage(sessionId, userMessageRecord);
 
     // This is the first durable milestone. Streaming clients receive the real
     // session identity here, before embeddings, model calls or tools can take
@@ -245,6 +270,7 @@ export class AgentHost {
         const replyText = preConfirmScrubSecrets.length > 0
           ? scrubSecretsFromText(rawReplyText, preConfirmScrubSecrets)
           : rawReplyText;
+        persistParallelUserOnce();
         const sessionAfter = this.store.appendMessage(sessionId, {
           role: "assistant",
           content: replyText,
@@ -255,6 +281,7 @@ export class AgentHost {
             provider: "internal",
             model: "budget-guard",
             ...(requestId ? { requestId } : {}),
+            ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {}),
             ownerTurn: { untrusted: false }
           }
         });
@@ -292,6 +319,7 @@ export class AgentHost {
               ? `Updated daily budget limit to $${Number(b.dailyUsdLimit ?? directBudget.dailyUsdLimit).toFixed(2)}/day.`
               : "Reset today's extra budget.";
           const replyText = `${headline} Today's spend is $${Number(b.spentUsd ?? 0).toFixed(2)} of $${Number(b.effectiveLimitUsd ?? b.dailyUsdLimit ?? 0).toFixed(2)} ($${Math.max(0, Number(b.remainingUsd ?? 0)).toFixed(2)} remaining). Send or retry your request whenever you're ready.`;
+          persistParallelUserOnce();
           const sessionAfter = this.store.appendMessage(sessionId, {
             role: "assistant",
             content: replyText,
@@ -302,6 +330,7 @@ export class AgentHost {
               provider: "internal",
               model: "budget-guard",
               ...(requestId ? { requestId } : {}),
+              ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {}),
               ownerTurn: { untrusted: false },
               toolCalls: [{ name: "update_budget", arguments: directBudget, ok: true }]
             }
@@ -626,7 +655,7 @@ export class AgentHost {
       memoryHits: modelMemoryHits,
       messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {
@@ -758,6 +787,7 @@ export class AgentHost {
       }
     }) ?? null;
 
+    persistParallelUserOnce();
     const sessionAfter = ephemeral
       ? { id: sessionId, messages: [{ role: "user", content: finalUserText }, { role: "assistant", content: finalReplyText }] }
       : this.store.appendMessage(sessionId, {
@@ -775,6 +805,7 @@ export class AgentHost {
             ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
             ...(finalModelHistoryContent ? { modelHistoryContent: finalModelHistoryContent } : {}),
             ...(requestId ? { requestId } : {}),
+            ...(isParallelLane ? { parallelLane: true, replyToText: finalUserText.slice(0, 160) } : {}),
             // An owner turn that read nothing untrusted: the next owner turn
             // may count this reply as clean history.
             ...(turnState ? { ownerTurn: { untrusted: turnState.untrusted === true } } : {}),
@@ -876,6 +907,7 @@ export class AgentHost {
       let failedSession = null;
       if (!ephemeral && !assistantPersisted) {
         try {
+          persistParallelUserOnce();
           failedSession = this.store.appendMessage(sessionId, {
             role: "assistant",
             content: interrupted ? publicFailure.message : `I couldn't complete that request: ${publicFailure.message}`,
@@ -885,7 +917,8 @@ export class AgentHost {
             metadata: {
               status: "failed",
               code: publicFailure.code,
-              ...(failure.openagiRequestId ? { requestId: failure.openagiRequestId } : {})
+              ...(failure.openagiRequestId ? { requestId: failure.openagiRequestId } : {}),
+              ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {})
             }
           });
           failure.openagiFailurePersisted = true;

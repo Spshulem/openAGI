@@ -131,9 +131,11 @@ public struct QueuedOrigin: Equatable, Sendable {
     /// connection dropped): the hub may have it. Removing it must ask the
     /// hub too, never only drop it here.
     public var uploadAttempted: Bool
+    /// Why this message is waiting instead of running in a parallel lane (if reported by the hub).
+    public var waitReason: String?
 
     public init(sourceName: String? = nil, mine: Bool = true, heldBy: String? = nil, revision: Int = 0, pendingUpload: Bool = false,
-                error: String? = nil, sendNext: Bool = false, uploadAttempted: Bool = false) {
+                error: String? = nil, sendNext: Bool = false, uploadAttempted: Bool = false, waitReason: String? = nil) {
         self.sourceName = sourceName
         self.mine = mine
         self.heldBy = heldBy
@@ -142,6 +144,7 @@ public struct QueuedOrigin: Equatable, Sendable {
         self.error = error
         self.sendNext = sendNext
         self.uploadAttempted = uploadAttempted
+        self.waitReason = waitReason
     }
 }
 
@@ -244,7 +247,7 @@ public struct QueuedTurnQueue<Payload: Equatable>: Equatable {
             let known = previous[hubItem.requestId]
             let origin = QueuedOrigin(sourceName: hubItem.source?.name, mine: hubItem.mine ?? false,
                                       heldBy: hubItem.state == "held" && hubItem.heldByMe != true ? hubItem.heldBy : nil, revision: hubItem.revision,
-                                      pendingUpload: false, error: known?.origin?.error)
+                                      pendingUpload: false, error: known?.origin?.error, waitReason: hubItem.waitReason)
             next.append(QueuedTurn(id: known?.id ?? UUID(), text: hubItem.text, payload: known?.payload ?? payload(hubItem),
                                    requestID: hubItem.requestId, sendNow: known?.sendNow, origin: origin))
         }
@@ -401,6 +404,10 @@ public struct HubQueueItem: Codable, Equatable, Sendable, Identifiable {
     public let mine: Bool?
     /// "running", "queued" or "held" (being edited on some device).
     public let state: String
+    /// "primary" or "parallel" when running on a multi-lane hub.
+    public let lane: String?
+    /// Why a queued item is waiting rather than starting in parallel.
+    public let waitReason: String?
     public let heldBy: String?
     /// True when this device holds the edit (its own open editor).
     public let heldByMe: Bool?
@@ -409,13 +416,15 @@ public struct HubQueueItem: Codable, Equatable, Sendable, Identifiable {
     public var id: String { requestId }
 
     public init(requestId: String, text: String, attachmentCount: Int? = nil, source: Source? = nil, mine: Bool? = nil,
-                state: String, heldBy: String? = nil, heldByMe: Bool? = nil, position: Int? = nil, revision: Int) {
+                state: String, lane: String? = nil, waitReason: String? = nil, heldBy: String? = nil, heldByMe: Bool? = nil, position: Int? = nil, revision: Int) {
         self.requestId = requestId
         self.text = text
         self.attachmentCount = attachmentCount
         self.source = source
         self.mine = mine
         self.state = state
+        self.lane = lane
+        self.waitReason = waitReason
         self.heldBy = heldBy
         self.heldByMe = heldByMe
         self.position = position
@@ -446,8 +455,12 @@ public struct HubQueueSnapshot: Codable, Equatable, Sendable {
         self.items = items
         self.ended = ended
     }
-    /// The message the hub is running now, if it came through the queue.
-    public var running: HubQueueItem? { items.first { $0.state == "running" } }
+    /// The primary message the hub is running now, if it came through the queue.
+    public var running: HubQueueItem? { items.first { $0.state == "running" && $0.lane != "parallel" } ?? items.first { $0.state == "running" } }
+    /// All currently running items across primary + parallel lanes.
+    public var runningItems: [HubQueueItem] { items.filter { $0.state == "running" } }
+    /// Additional items running concurrently in parallel lanes.
+    public var parallelRunning: [HubQueueItem] { items.filter { $0.state == "running" && $0.lane == "parallel" } }
 }
 
 /// Plain words for a hub refusal of an edit, removal or Send Now.
@@ -459,6 +472,7 @@ public enum HubQueueRefusal {
         case "already_sent": return "This message was already sent, so it can't be changed."
         case "already_removed": return "This message was already removed."
         case "queue_full": return "The queue is full. Wait for some messages to send."
+        case "parallel_limit": return fallback ?? "Too many parallel lanes are already running. Wait for one to finish or use Send now."
         default: return fallback ?? "Couldn't update the queue. Try again."
         }
     }

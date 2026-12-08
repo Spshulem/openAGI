@@ -63,7 +63,7 @@ export class ConversationQueue {
   // the sender's authority and returns its promise. mintPrincipal(spec)
   // rebuilds that authority, or returns null when the sender is no longer
   // allowed (checked again at restore, and by startTurn when it runs).
-  constructor({ dir, liveTurns, startTurn, mintPrincipal = () => null, onChange = () => {}, now = () => Date.now(), holdMs = HOLD_MS, saveRetryMs = 1_000 }) {
+  constructor({ dir, liveTurns, startTurn, mintPrincipal = () => null, onChange = () => {}, now = () => Date.now(), holdMs = HOLD_MS, saveRetryMs = 1_000, maxParallel = 1, isParallelSession = null, classifyParallel = null }) {
     this.holdMs = holdMs;
     this.saveRetryMs = saveRetryMs;
     this.saveRetries = new Map();
@@ -73,9 +73,18 @@ export class ConversationQueue {
     this.mintPrincipal = mintPrincipal;
     this.onChange = onChange;
     this.now = now;
+    this.maxParallel = Math.max(1, Number(maxParallel) || 1);
+    this.isParallelSession = typeof isParallelSession === "function" ? isParallelSession : null;
+    this.classifyParallel = typeof classifyParallel === "function" ? classifyParallel : null;
     this.sessions = new Map();
     this.timers = new Map();
     if (dir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  parallelLimitFor(sessionId) {
+    if (this.maxParallel <= 1) return 1;
+    if (this.isParallelSession && !this.isParallelSession(sessionId)) return 1;
+    return this.maxParallel;
   }
 
   // Loads every saved queue and starts what was waiting. An item that was
@@ -100,7 +109,7 @@ export class ConversationQueue {
           this.tombstone(state, item.requestId, "not_run", UNPAIRED_TEXT);
           continue;
         }
-        state.items.push({ ...item, state: "queued", started: false });
+        state.items.push({ ...item, state: "queued", started: false, lane: null, waitReason: null });
       }
       state.revision += 1;
       this.save(saved.sessionId);
@@ -112,7 +121,7 @@ export class ConversationQueue {
   session(sessionId) {
     let state = this.sessions.get(sessionId);
     if (!state) {
-      state = { items: [], running: null, revision: 0, tombstones: [], waiters: new Map() };
+      state = { items: [], running: null, runningIds: new Set(), evaluatingIds: new Set(), revision: 0, tombstones: [], waiters: new Map() };
       this.sessions.set(sessionId, state);
     }
     return state;
@@ -189,7 +198,7 @@ export class ConversationQueue {
         }
         hooks.onProgress?.(data);
       };
-      return this.startTurn(current, { ...hooks, onProgress });
+      return this.startTurn(current, { ...hooks, onProgress, parallel: current.lane === "parallel" });
     });
     turn.promise.then(() => this.settled(sessionId, entry.requestId, "complete"),
       (error) => this.settled(sessionId, entry.requestId, error?.code === "OWNER_INTERRUPTED" ? "stopped"
@@ -199,7 +208,7 @@ export class ConversationQueue {
 
   slot(sessionId, requestId, signal) {
     const state = this.session(sessionId);
-    if (state.running === requestId) return Promise.resolve();
+    if (state.running === requestId || state.runningIds.has(requestId)) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const onAbort = () => { state.waiters.delete(requestId); reject(signal.reason); };
       if (signal?.aborted) return onAbort();
@@ -211,25 +220,103 @@ export class ConversationQueue {
     });
   }
 
-  // Starts the first item when nothing of this queue is running, unless it
-  // is held for an edit (the queue waits there).
+  startItem(sessionId, state, item, lane = "primary") {
+    item.state = "running";
+    item.lane = lane;
+    item.hold = null;
+    item.waitReason = null;
+    item.updatedAt = new Date(this.now()).toISOString();
+    // Keep all running items grouped at the front in launch order.
+    const idx = state.items.indexOf(item);
+    if (idx >= 0) {
+      state.items.splice(idx, 1);
+      let insertAt = 0;
+      while (insertAt < state.items.length && state.items[insertAt].state === "running") insertAt += 1;
+      state.items.splice(insertAt, 0, item);
+    }
+    if (!state.running) state.running = item.requestId;
+    state.runningIds.add(item.requestId);
+    this.changed(sessionId);
+    const waiter = state.waiters.get(item.requestId);
+    state.waiters.delete(item.requestId);
+    waiter?.go();
+  }
+
+  // Starts the primary item when nothing is running, and optionally launches
+  // independent queued items in parallel lanes when `classifyParallel` approves
+  // or the owner explicitly requested `runInParallel`.
   dispatch(sessionId) {
     const state = this.session(sessionId);
-    if (state.running) return;
-    const head = state.items[0];
-    if (!head) return;
-    if (this.isHeld(head)) {
-      this.armHoldTimer(sessionId, head);
-      return;
+    if (!state.running) {
+      const head = state.items.find((entry) => entry.state !== "running");
+      if (!head) return;
+      if (this.isHeld(head)) {
+        this.armHoldTimer(sessionId, head);
+        return;
+      }
+      this.startItem(sessionId, state, head, "primary");
     }
-    head.state = "running";
-    head.hold = null;
-    head.updatedAt = new Date(this.now()).toISOString();
-    state.running = head.requestId;
-    this.changed(sessionId);
-    const waiter = state.waiters.get(head.requestId);
-    state.waiters.delete(head.requestId);
-    waiter?.go();
+    const limit = this.parallelLimitFor(sessionId);
+    if (limit <= 1 || state.runningIds.size >= limit) return;
+    const runningItems = state.items.filter((entry) => entry.state === "running");
+    if (runningItems.length === 0) return;
+    const runningSig = runningItems.map((entry) => entry.requestId).sort().join(",");
+    for (const candidate of [...state.items]) {
+      if (state.runningIds.size >= limit) break;
+      if (candidate.state === "running") continue;
+      if (this.isHeld(candidate)) continue;
+      if (candidate.forceParallel === true) {
+        this.startItem(sessionId, state, candidate, "parallel");
+        continue;
+      }
+      if (!this.classifyParallel) continue;
+      if (state.evaluatingIds.has(candidate.requestId)) continue;
+      if (candidate.parallelDecision?.evaluatedFor === runningSig) {
+        if (candidate.parallelDecision.parallel === true) {
+          this.startItem(sessionId, state, candidate, "parallel");
+        }
+        continue;
+      }
+      state.evaluatingIds.add(candidate.requestId);
+      const reqId = candidate.requestId;
+      const candidateInfo = {
+        requestId: reqId,
+        text: candidate.text,
+        attachmentCount: candidate.body?.attachments?.length ?? 0,
+        focusedCardId: candidate.body?.metadata?.focusedCardId ?? null,
+        focusedThreadKey: candidate.body?.metadata?.focusedThreadKey ?? null
+      };
+      const activeInfo = runningItems.map((r) => ({
+        requestId: r.requestId,
+        text: r.text,
+        focusedCardId: r.body?.metadata?.focusedCardId ?? null,
+        focusedThreadKey: r.body?.metadata?.focusedThreadKey ?? null
+      }));
+      Promise.resolve()
+        .then(() => this.classifyParallel({ sessionId, candidate: candidateInfo, running: activeInfo }))
+        .then((verdict) => {
+          state.evaluatingIds.delete(reqId);
+          const liveItem = this.find(sessionId, reqId);
+          if (!liveItem || liveItem.state !== "queued" || this.isHeld(liveItem)) return;
+          const canParallel = verdict?.parallel === true;
+          const reason = typeof verdict?.reason === "string" && verdict.reason.trim() ? verdict.reason.trim().slice(0, 140) : null;
+          liveItem.parallelDecision = { evaluatedFor: runningSig, parallel: canParallel, reason };
+          if (canParallel && state.runningIds.size < this.parallelLimitFor(sessionId)) {
+            this.startItem(sessionId, state, liveItem, "parallel");
+          } else if (liveItem.waitReason !== reason) {
+            liveItem.waitReason = reason;
+            this.changed(sessionId);
+          }
+          this.dispatch(sessionId);
+        })
+        .catch(() => {
+          state.evaluatingIds.delete(reqId);
+          const liveItem = this.find(sessionId, reqId);
+          if (liveItem && liveItem.state === "queued") {
+            liveItem.parallelDecision = { evaluatedFor: runningSig, parallel: false, reason: null };
+          }
+        });
+    }
   }
 
   settled(sessionId, requestId, outcome) {
@@ -247,7 +334,16 @@ export class ConversationQueue {
       // so a resend after re-pairing replays this instead of running it.
       if (!began && outcome === "not_run") this.tombstone(state, requestId, "not_run", UNPAIRED_TEXT);
     }
-    if (state.running === requestId) state.running = null;
+    state.runningIds.delete(requestId);
+    state.evaluatingIds.delete(requestId);
+    if (state.running === requestId) {
+      const nextRunning = state.items.find((entry) => entry.state === "running");
+      state.running = nextRunning?.requestId ?? null;
+    }
+    // Re-evaluate queued items against the updated running set.
+    for (const item of state.items) {
+      if (item.state === "queued") delete item.parallelDecision;
+    }
     this.changed(sessionId);
     this.dispatch(sessionId);
   }
@@ -319,17 +415,35 @@ export class ConversationQueue {
     return { removed: requestId };
   }
 
-  // Moves one waiting item to the front. Returns the running item's id, if
-  // any, for the caller to interrupt (message-turns.js interruptTurn).
+  // Moves one waiting item to the front (right after any running items).
+  // Returns the primary running item's id, if any, for the caller to interrupt.
   moveToFront(sessionId, requestId, actor) {
     const item = this.editable(sessionId, requestId, actor);
     const state = this.session(sessionId);
-    const runningIndex = state.items.findIndex((entry) => entry.state === "running");
     state.items = state.items.filter((entry) => entry !== item);
-    state.items.splice(runningIndex >= 0 ? runningIndex + 1 : 0, 0, item);
+    let insertAt = 0;
+    while (insertAt < state.items.length && state.items[insertAt].state === "running") insertAt += 1;
+    state.items.splice(insertAt, 0, item);
     item.updatedAt = new Date(this.now()).toISOString();
     this.changed(sessionId);
     return { running: state.running, item: this.project(sessionId, item) };
+  }
+
+  // Starts one queued item immediately in a parallel lane without interrupting
+  // the currently running turn.
+  runInParallel(sessionId, requestId, actor) {
+    const item = this.editable(sessionId, requestId, actor);
+    const state = this.session(sessionId);
+    const maxAllowed = Math.max(this.parallelLimitFor(sessionId), 4);
+    if (state.runningIds.size >= maxAllowed) {
+      throw fail("parallel_limit", 429, `Up to ${maxAllowed} turns can run in parallel. Wait for one to finish or use Send now.`);
+    }
+    item.forceParallel = true;
+    item.hold = null;
+    item.waitReason = null;
+    const lane = state.running ? "parallel" : "primary";
+    this.startItem(sessionId, state, item, lane);
+    return this.project(sessionId, item, actor?.key ?? null);
   }
 
   changed(sessionId) {
@@ -389,6 +503,8 @@ export class ConversationQueue {
       source: { device: item.source?.device ?? null, name: item.source?.name ?? null, nodeId: item.source?.nodeId ?? null },
       ...(actorKey ? { mine: item.source?.key === actorKey } : {}),
       state: item.state === "running" ? "running" : this.isHeld(item) ? "held" : "queued",
+      ...(item.state === "running" && item.lane ? { lane: item.lane } : {}),
+      ...(item.state !== "running" && typeof item.waitReason === "string" && item.waitReason ? { waitReason: item.waitReason } : {}),
       ...(this.isHeld(item) && item.state !== "running" ? {
         heldBy: item.hold.name, heldUntil: new Date(item.hold.until).toISOString(),
         ...(actorKey ? { heldByMe: item.hold.key === actorKey } : {})

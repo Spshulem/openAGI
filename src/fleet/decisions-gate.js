@@ -543,3 +543,148 @@ export async function evaluateOwnerIntentClarityWithDecisions({
   ownerIntentClarityCache.set(cKey, { at: nowTs, value: result });
   return result;
 }
+
+const SHORT_CONFIRMATION_RE = /^(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|allow|deny|approve|reject|skip|stop|cancel|abort|wait|hold on|never\s*mind|nvm|go ahead|do it|proceed|continue|sounds good|lgtm|approved|confirmed|yes\s+\d+|no\s+\d+)(?:[\s,.!?]+(?:please|thanks|thank you|now|for now))?[.!?]*$/i;
+const BACK_REFERENCE_RE = /^(?:actually|oh\s+also|wait\b|instead\b|scratch that|forget that|skip that|on that\b|for that\b|in that list|what about that|same thing|do that too)\b/i;
+
+// Fast deterministic pre-filter before calling `/v1/decisions` to decide if a
+// queued Supervisor message is even eligible to start in a parallel lane.
+export function canConsiderParallelTurn(candidate, running = []) {
+  const text = String(candidate?.text ?? "").trim();
+  if (!text || !Array.isArray(running) || running.length === 0) {
+    return { eligible: false, reason: "Waiting on active turn." };
+  }
+  if (SHORT_CONFIRMATION_RE.test(text)) {
+    return { eligible: false, reason: "Waiting on active turn (short reply)." };
+  }
+  const hasAttachments = Number(candidate?.attachmentCount ?? candidate?.attachments?.length ?? 0) > 0;
+  if (text.length < 22 && !hasAttachments && !/#[a-z0-9_-]+/i.test(text) && !/https?:\/\//i.test(text)) {
+    return { eligible: false, reason: "Waiting on active turn (brief follow-up)." };
+  }
+  if (BACK_REFERENCE_RE.test(text) && text.length < 95 && !hasAttachments) {
+    return { eligible: false, reason: "Waiting on active turn (references current turn)." };
+  }
+  const candCard = typeof candidate?.focusedCardId === "string" && candidate.focusedCardId.trim() ? candidate.focusedCardId.trim() : null;
+  const candThread = typeof candidate?.focusedThreadKey === "string" && candidate.focusedThreadKey.trim() ? candidate.focusedThreadKey.trim() : null;
+  for (const active of running) {
+    const activeCard = typeof active?.focusedCardId === "string" && active.focusedCardId.trim() ? active.focusedCardId.trim() : null;
+    const activeThread = typeof active?.focusedThreadKey === "string" && active.focusedThreadKey.trim() ? active.focusedThreadKey.trim() : null;
+    if (candCard && activeCard && candCard === activeCard) {
+      return { eligible: false, reason: "Waiting on active turn (same decision card)." };
+    }
+    if (candThread && activeThread && candThread === activeThread) {
+      return { eligible: false, reason: "Waiting on active turn (same coding thread)." };
+    }
+  }
+  return { eligible: true, reason: null };
+}
+
+const parallelLaneDecisionCache = new Map();
+const PARALLEL_LANE_CACHE_TTL_MS = 5 * 60_000;
+const PARALLEL_LANE_CACHE_MAX = 300;
+
+// Uses OpenAI `/v1/decisions` (`gpt-6-luna`, output_tokens: 0) to decide
+// whether a queued Supervisor message is on an independent topic/workstream
+// that can safely run in parallel right now without colliding with or
+// depending on any currently running Supervisor turn.
+export async function classifyParallelTurnWithDecisions({
+  candidate,
+  running = [],
+  apiKey,
+  url = DEFAULT_DECISIONS_URL,
+  model = DEFAULT_DECISIONS_MODEL,
+  timeoutMs = 4_500,
+  independentThreshold = 0.70,
+  dependsMax = 0.35,
+  fetchImpl = globalThis.fetch,
+  meter = null
+} = {}) {
+  const pre = canConsiderParallelTurn(candidate, running);
+  if (!pre.eligible) {
+    return { ok: true, parallel: false, deterministic: true, reason: pre.reason };
+  }
+  const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!cleanKey) {
+    return { ok: false, parallel: false, reason: "Waiting on active turn.", error: "decisions apiKey missing" };
+  }
+  if (
+    fetchImpl === globalThis.fetch
+    && (!url || url === DEFAULT_DECISIONS_URL)
+    && !(cleanKey.startsWith("sk-") && cleanKey.length >= 20)
+  ) {
+    return { ok: false, parallel: false, reason: "Waiting on active turn.", error: "non-live test key" };
+  }
+
+  const runningSummary = running.slice(0, 5).map((item) => ({
+    text: clampText(redactSecrets(String(item?.text ?? "")), 360),
+    ...(item?.focusedCardId ? { focusedCardId: String(item.focusedCardId).slice(0, 80) } : {}),
+    ...(item?.focusedThreadKey ? { focusedThreadKey: String(item.focusedThreadKey).slice(0, 120) } : {})
+  }));
+  const candidateSummary = {
+    text: clampText(redactSecrets(String(candidate?.text ?? "")), 500),
+    attachmentCount: Number(candidate?.attachmentCount ?? candidate?.attachments?.length ?? 0) || 0,
+    ...(candidate?.focusedCardId ? { focusedCardId: String(candidate.focusedCardId).slice(0, 80) } : {}),
+    ...(candidate?.focusedThreadKey ? { focusedThreadKey: String(candidate.focusedThreadKey).slice(0, 120) } : {})
+  };
+
+  const nowTs = Date.now();
+  const cKey = cacheDigest([runningSummary, candidateSummary]);
+  const hit = parallelLaneDecisionCache.get(cKey);
+  if (hit && nowTs - hit.at < PARALLEL_LANE_CACHE_TTL_MS) {
+    return hit.value;
+  }
+
+  const res = await callDecisionsEndpoint({
+    input: {
+      running_supervisor_turns: runningSummary,
+      queued_owner_message: candidateSummary
+    },
+    questions: [
+      {
+        type: "predicate",
+        name: "independent_topic",
+        instructions:
+          "Is `queued_owner_message` an independent request, bug report, handoff, research task, or separate project/feature " +
+          "that does NOT depend on the output of any turn in `running_supervisor_turns` and does NOT target the exact same " +
+          "workstream, PR, or coding session as any turn in `running_supervisor_turns`, so a parallel Supervisor worker can " +
+          "safely start working on it immediately?"
+      },
+      {
+        type: "predicate",
+        name: "depends_on_running",
+        instructions:
+          "Does `queued_owner_message` modify, clarify, answer, cancel, follow up on, depend on the result of, or target " +
+          "the exact same workstream/PR/thread as one of the turns in `running_supervisor_turns`?"
+      }
+    ],
+    apiKey: cleanKey,
+    url,
+    model,
+    timeoutMs,
+    fetchImpl,
+    meter
+  });
+  if (!res.ok) {
+    return { ok: false, parallel: false, reason: "Waiting on active turn.", error: res.error };
+  }
+  const independentProb = res.probabilities.get("independent_topic");
+  const dependsProb = res.probabilities.get("depends_on_running");
+  if (typeof independentProb !== "number" || typeof dependsProb !== "number") {
+    return { ok: false, parallel: false, reason: "Waiting on active turn.", error: "decisions omitted probabilities" };
+  }
+  const parallel = independentProb >= independentThreshold && dependsProb <= dependsMax;
+  const result = {
+    ok: true,
+    parallel,
+    independentProb,
+    dependsProb,
+    reason: parallel ? "Running in parallel (independent topic)" : "Waiting on active turn (related topic)",
+    model: res.model
+  };
+  if (parallelLaneDecisionCache.size >= PARALLEL_LANE_CACHE_MAX) {
+    const oldest = parallelLaneDecisionCache.keys().next().value;
+    if (oldest) parallelLaneDecisionCache.delete(oldest);
+  }
+  parallelLaneDecisionCache.set(cKey, { at: nowTs, value: result });
+  return result;
+}
