@@ -576,6 +576,7 @@ struct CodingWorkspaceView: View {
       }
       HStack(alignment: .bottom, spacing: 8) {
         TextField("Reply to \(chat.title)…", text: draft, axis: .vertical)
+          .shiftReturnInsertsNewline()
           .textFieldStyle(.roundedBorder)
           .lineLimit(1...4)
           .disabled(isSending)

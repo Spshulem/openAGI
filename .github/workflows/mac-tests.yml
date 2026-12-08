@@ -28,7 +28,7 @@ jobs:
       - name: Build Mac app and run Fleet, privacy-link and Supervisor queue regressions
         # The snapshot directory makes FleetNeedsYouSnapshotTests and
         # MenuBarIconTests write review screenshots; nothing else reads it.
-        run: OPENAGI_UI_SNAPSHOT_DIR="$RUNNER_TEMP/needs-you-shots" swift test --package-path mac --filter 'Fleet|AppLink|PhonePairing|PendingApproval|AttentionBadge|MenuBarIcon|MacPendingQueue|SupervisorQueueControlsTests/testPartialText'
+        run: OPENAGI_UI_SNAPSHOT_DIR="$RUNNER_TEMP/needs-you-shots" swift test --package-path mac --filter 'Fleet|AppLink|PhonePairing|PendingApproval|AttentionBadge|MenuBarIcon|MacPendingQueue|SupervisorQueueControlsTests/testPartialText|ComposerKey'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

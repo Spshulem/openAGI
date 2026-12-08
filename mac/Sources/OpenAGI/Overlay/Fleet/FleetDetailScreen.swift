@@ -360,6 +360,7 @@ struct FleetReplyBox: View {
           get: { fleet.drafts[item.key] ?? "" },
           set: { fleet.setDraft($0, for: item) }
         ), axis: .vertical)
+        .shiftReturnInsertsNewline()
         .lineLimit(1...5)
         .textFieldStyle(.roundedBorder)
         .font(.system(size: 11))

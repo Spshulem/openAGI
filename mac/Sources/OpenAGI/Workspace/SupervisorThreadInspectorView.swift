@@ -1054,6 +1054,7 @@ struct SupervisorThreadInspectorView: View {
           text: $draftText,
           axis: .vertical
         )
+        .shiftReturnInsertsNewline()
         .focused($replyFocused)
         .textFieldStyle(.plain)
         .font(WorkspaceTheme.Typography.secondary)

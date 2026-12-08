@@ -382,6 +382,7 @@ struct SupervisorQueueTray: View {
   private func editor(_ item: QueuedSupervisorTurn) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       TextField("Queued message", text: $supervisor.queuedEditDraft, axis: .vertical)
+        .shiftReturnInsertsNewline()
         .textFieldStyle(.plain)
         .font(WorkspaceTheme.Typography.caption)
         .lineLimit(1...6)
