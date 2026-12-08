@@ -148,6 +148,8 @@ targets:
       properties:
         com.apple.security.application-groups: [$(OPENAGI_APP_GROUP)]
         keychain-access-groups: [$(AppIdentifierPrefix)sh.openagi.mobile]
+    dependencies:
+      - package: SupervisorChannelsKit
   # Notification Service Extension: decrypts a supervisor alert and adds its
   # answer buttons. Shares the keychain group (push key) with the app and
   # widget; compiles only the push files it needs.

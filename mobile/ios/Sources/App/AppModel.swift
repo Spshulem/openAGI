@@ -77,7 +77,10 @@ final class AppModel {
     var requestedOpenThreadKey: String? = nil
     var requestedDirectConversationThreadKey: String? = nil
     var workspaceChannel: iOSWorkspaceChannel = .general
-    var latestFleetState: FleetState? = nil
+    var latestFleetState: FleetState? = nil {
+        // Widgets and complications show the same counts the app does.
+        didSet { if let latestFleetState { SupervisorGlanceBuilder.publish(latestFleetState) } }
+    }
     var latestFleetHierarchy: FleetHierarchyResponse? = nil
     // In-memory cache of coding thread transcripts and session settings so
     // switching sibling tabs or reopening a thread renders instantly without
@@ -446,5 +449,9 @@ final class AppModel {
 enum WidgetReload {
     static func reloadToday() {
         WidgetCenter.shared.reloadTimelines(ofKind: TodayWidgetKind.value)
+    }
+
+    static func reloadGlance() {
+        WidgetCenter.shared.reloadTimelines(ofKind: SupervisorGlanceKind.value)
     }
 }
