@@ -16,7 +16,7 @@ struct CodingWorkspaceView: View {
   @State private var searchRequestId: Int = 0
   @State private var showImportSheet: Bool = false
   @State private var showBrowserTakeover: Bool = false
-  @State private var importSources: Set<String> = ["paseo", "codex", "claude"]
+  @State private var importSources: Set<String> = ["paseo", "codex", "claude", "conductor"]
   @State private var importIncludeArchived: Bool = true
   @State private var replyDraftByChat: [String: String] = [:]
   @State private var replyFeedbackByChat: [String: (text: String, isError: Bool)] = [:]
@@ -126,7 +126,7 @@ struct CodingWorkspaceView: View {
       }
     }
     .sheet(isPresented: $showImportSheet) {
-      importSheet
+      WorkspaceImportMigrationSheet(client: client, onClose: { showImportSheet = false })
     }
     .sheet(isPresented: $showBrowserTakeover) {
       CodingBrowserTakeoverView(
@@ -174,13 +174,12 @@ struct CodingWorkspaceView: View {
               }
             }
           }
-        Button {
+        WorkspaceActionButton(prominent: false, small: true) {
           showImportSheet = true
         } label: {
           Label("Import", systemImage: "square.and.arrow.down")
-            .labelStyle(.iconOnly)
         }
-        .help("Import from Paseo, Codex, and Claude Code")
+        .help("1-click import from Paseo, Codex, Claude Code, and Conductor")
       }
       .padding(10)
 
@@ -338,6 +337,12 @@ struct CodingWorkspaceView: View {
             }
           }
           Spacer()
+          WorkspaceActionButton(small: true) {
+            showImportSheet = true
+          } label: {
+            Label("Import / Migrate", systemImage: "square.and.arrow.down")
+          }
+          .help("Import chats from Paseo, Codex, Claude Code, or Conductor")
           Button {
             showBrowserTakeover = true
           } label: {
@@ -465,15 +470,16 @@ struct CodingWorkspaceView: View {
           .foregroundStyle(.secondary)
         Text("No Coding Chats Yet")
           .font(.headline)
-        Text("Import history from Paseo, Codex, or Claude Code to browse projects and search transcripts here.")
+        Text("Import history from Paseo, Codex, Claude Code, or Conductor to browse projects and search transcripts here.")
           .font(.subheadline)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
           .frame(maxWidth: 360)
-        Button("Preview Import…") {
+        WorkspaceActionButton(prominent: true, small: false) {
           showImportSheet = true
+        } label: {
+          Label("1-Click Import / Migrate…", systemImage: "square.and.arrow.down")
         }
-        .buttonStyle(.borderedProminent)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -547,73 +553,6 @@ struct CodingWorkspaceView: View {
     }
   }
 
-  private var importSheet: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      Text("Import Coding History")
-        .font(.title3.weight(.semibold))
-      Text("Read-only import into OpenAGI's canonical store. Secrets and env files are stripped before persistence.")
-        .font(.caption)
-        .foregroundStyle(.secondary)
-
-      HStack(spacing: 12) {
-        ForEach(["paseo", "codex", "claude"], id: \.self) { src in
-          Toggle(src.capitalized, isOn: Binding(
-            get: { importSources.contains(src) },
-            set: { on in
-              if on { importSources.insert(src) } else { importSources.remove(src) }
-            }
-          ))
-        }
-      }
-      Toggle("Include archived sessions", isOn: $importIncludeArchived)
-
-      if let preview = client.importPreview {
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Preview Summary")
-            .font(.subheadline.weight(.semibold))
-          Text(CodingWorkspaceProjection.previewSummaryLine(preview))
-            .font(.caption)
-          if !preview.privacy.skippedSecretFiles.isEmpty {
-            Text("Skipped secret files: \(preview.privacy.skippedSecretFiles.joined(separator: ", "))")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-          }
-        }
-        .padding(10)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-      }
-
-      if let err = client.errorMessage, !err.isEmpty {
-        Text(err)
-          .font(.caption)
-          .foregroundStyle(Color.red)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(8)
-          .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-      }
-
-      HStack {
-        Button("Close") { showImportSheet = false }
-        Spacer()
-        Button("Preview") {
-          Task { await client.previewImport(sources: Array(importSources), includeArchived: importIncludeArchived) }
-        }
-        .disabled(client.isImporting || importSources.isEmpty)
-        Button("Import Selected") {
-          Task {
-            let succeeded = await client.runImport(sources: Array(importSources), includeArchived: importIncludeArchived)
-            if succeeded {
-              showImportSheet = false
-            }
-          }
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(client.isImporting || importSources.isEmpty)
-      }
-    }
-    .padding(20)
-    .frame(width: 440)
-  }
 }
 
 private struct MacCodingToolCallsView: View {

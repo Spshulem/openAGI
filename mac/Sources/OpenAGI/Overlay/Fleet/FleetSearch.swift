@@ -119,12 +119,63 @@ struct FleetSearchThreadCandidate: Equatable {
   var inScan: Bool = true
 }
 
+/// Search scope for Command-K: instant local filter vs full hub transcript search.
+enum FleetSearchMode: String, Equatable, CaseIterable {
+  case simple
+  case deep
+
+  var label: String {
+    self == .simple ? "Simple" : "Deep Search"
+  }
+}
+
+/// Built-in Command-K quick actions for 1-click navigation and migration.
+enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
+  case importHistory
+  case openHosts
+  case openSchedules
+
+  var title: String {
+    switch self {
+    case .importHistory: return "Import from Paseo / Codex / Claude / Conductor"
+    case .openHosts: return "Open Hosts & Load Balancer"
+    case .openSchedules: return "Open Schedules"
+    }
+  }
+
+  var context: String {
+    switch self {
+    case .importHistory: return "1-click read-only migration wizard"
+    case .openHosts: return "Host topology, active agent load & latency"
+    case .openSchedules: return "Cron jobs, fleet cadence, pause/resume & run now"
+    }
+  }
+
+  var symbolName: String {
+    switch self {
+    case .importHistory: return "square.and.arrow.down"
+    case .openHosts: return "server.rack"
+    case .openSchedules: return "calendar.badge.clock"
+    }
+  }
+
+  var keywords: [String] {
+    switch self {
+    case .importHistory: return ["import", "migrate", "migration", "paseo", "codex", "claude", "conductor", "history"]
+    case .openHosts: return ["hosts", "nodes", "load", "balancer", "machines", "servers", "cluster"]
+    case .openSchedules: return ["schedules", "cron", "jobs", "timers", "automations", "cadence"]
+    }
+  }
+}
+
 /// Where a result opens.
 enum FleetSearchDestination: Equatable, Hashable {
   /// The sidebar's project channel.
   case project(String)
   /// That exact thread, by its canonical fleet key, in the Thread Inspector.
   case thread(key: String)
+  /// A workspace quick action command.
+  case action(FleetSearchQuickAction)
 }
 
 /// A thread's state, as the palette labels it.
@@ -157,7 +208,7 @@ enum FleetSearchActivity: String, Equatable {
 
 /// One palette row.
 struct FleetSearchResult: Identifiable, Equatable {
-  enum Section: String, Equatable { case projects = "Projects", threads = "Threads" }
+  enum Section: String, Equatable { case projects = "Projects", threads = "Threads", actions = "Quick Actions" }
 
   let destination: FleetSearchDestination
   let title: String
@@ -170,14 +221,18 @@ struct FleetSearchResult: Identifiable, Equatable {
   let score: Double
 
   var section: Section {
-    if case .project = destination { return .projects }
-    return .threads
+    switch destination {
+    case .project: return .projects
+    case .thread: return .threads
+    case .action: return .actions
+    }
   }
 
   var id: String {
     switch destination {
     case let .project(name): return "project:" + name.lowercased()
     case let .thread(key): return "thread:" + key
+    case let .action(action): return "action:" + action.rawValue
     }
   }
 
@@ -302,9 +357,10 @@ enum FleetSearchRanking {
                       projects: [FleetSearchProjectCandidate],
                       threads: [FleetSearchThreadCandidate],
                       hits: [FleetSearchHit],
+                      actions: [FleetSearchQuickAction] = [],
                       projectOf: (FleetSearchHit) -> String? = { $0.project ?? $0.workspace }) -> [FleetSearchResult] {
     let terms = FleetSearchQuery.terms(FleetSearchQuery.normalize(raw))
-    if terms.isEmpty { return idleResults(projects: projects, threads: threads) }
+    if terms.isEmpty { return idleResults(projects: projects, threads: threads, actions: actions) }
 
     var projectRows: [FleetSearchResult] = []
     var seenProjects = Set<String>()
@@ -372,14 +428,30 @@ enum FleetSearchRanking {
       }
     }
 
+    var actionRows: [FleetSearchResult] = []
+    for action in actions {
+      guard let score = FleetSearchQuery.score(title: action.title, other: action.keywords + [action.context], terms: terms) else { continue }
+      actionRows.append(FleetSearchResult(
+        destination: .action(action),
+        title: action.title,
+        context: action.context,
+        snippet: nil,
+        activity: nil,
+        score: score
+      ))
+    }
+
     let rankedProjects = stableSorted(projectRows).prefix(maxProjects)
     let rankedThreads = stableSorted(order.compactMap { threadRows[$0] }).prefix(maxThreads)
-    return Array(rankedProjects) + Array(rankedThreads)
+    let rankedActions = stableSorted(actionRows)
+    return Array(rankedProjects) + Array(rankedThreads) + rankedActions
   }
 
   /// No query yet: projects waiting on the owner or running, then the
-  /// most recently active threads the workspace lists.
-  static func idleResults(projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate]) -> [FleetSearchResult] {
+  /// most recently active threads the workspace lists, then quick actions.
+  static func idleResults(projects: [FleetSearchProjectCandidate],
+                          threads: [FleetSearchThreadCandidate],
+                          actions: [FleetSearchQuickAction] = []) -> [FleetSearchResult] {
     var seen = Set<String>()
     let busy = projects
       .filter { seen.insert($0.name.lowercased()).inserted }
@@ -416,7 +488,17 @@ enum FleetSearchRanking {
           score: 0
         )
       }
-    return Array(busy) + Array(recent)
+    let actionRows = actions.map { action in
+      FleetSearchResult(
+        destination: .action(action),
+        title: action.title,
+        context: action.context,
+        snippet: nil,
+        activity: nil,
+        score: 0
+      )
+    }
+    return Array(busy) + Array(recent) + actionRows
   }
 
   private static func projectContext(_ p: FleetSearchProjectCandidate) -> String {

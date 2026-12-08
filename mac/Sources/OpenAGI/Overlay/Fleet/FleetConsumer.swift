@@ -58,13 +58,26 @@ final class FleetConsumer: ObservableObject {
   /// Each item's last reply result, under its reply box.
   @Published private(set) var replyNotes: [String: FleetNote] = [:]
   /// GET /fleet/api/threads/:key, by thread key, for opened rows and cards.
+  /// Bounded with LRU eviction (`maxCachedDetails`) so hours of browsing do not
+  /// accumulate unbounded transcript memory.
   @Published private(set) var details: [String: FleetThreadDetail] = [:]
   @Published private(set) var detailLoading: Set<String> = []
+  /// Per-thread Paseo/agent session settings (`GET/POST /fleet/api/threads/:key/settings`).
+  @Published private(set) var sessionSettings: [String: FleetSessionSettings] = [:]
+  @Published private(set) var sessionSettingsLoading: Set<String> = []
+  @Published private(set) var sessionSettingsUpdating: Set<String> = []
+  @Published private(set) var sessionSettingsNotes: [String: FleetNote] = [:]
   /// Threads opened from Command-K search, newest last. The last scan may
   /// not list them (a sleeping or archived chat), so their detail is kept
   /// across refreshes instead of being dropped with the scan's.
   @Published private(set) var keptThreadKeys: [String] = []
   static let keptThreadLimit = 12
+  nonisolated static let defaultMaxCachedDetails = 40
+  /// Thread keys pinned or actively focused in the workspace (protected from LRU eviction).
+  var pinnedDetailKeys: Set<String> = []
+  /// LRU access order for cached `details` (oldest first, most recently used last).
+  private var detailAccessOrder: [String] = []
+  let maxCachedDetails: Int
   /// Thread keys with a Push now, Mute or Unmute in flight.
   @Published private(set) var threadInFlight: Set<String> = []
   /// Each thread's last Push now, Mute or Unmute result, in its row.
@@ -114,14 +127,20 @@ final class FleetConsumer: ObservableObject {
   private let fetchDetail: (URLRequest) async throws -> (Data, URLResponse)
   /// Replies' POSTs; tests stand in for the hub.
   private let send: (URLRequest) async throws -> (Data, URLResponse)
+  /// State GETs; defaults to URLSession.shared, injectable so tests never hit a live daemon.
+  private let fetchState: (URLRequest) async throws -> (Data, URLResponse)
   private let itemDraftStore: FleetQuestionItemDraftStore
 
   init(fetchDetail: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
        send: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
-       itemDraftDefaults: UserDefaults = .standard) {
+       fetchState: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
+       itemDraftDefaults: UserDefaults = .standard,
+       maxCachedDetails: Int = FleetConsumer.defaultMaxCachedDetails) {
     self.fetchDetail = fetchDetail
     self.send = send
+    self.fetchState = fetchState
     self.itemDraftStore = FleetQuestionItemDraftStore(defaults: itemDraftDefaults)
+    self.maxCachedDetails = max(1, maxCachedDetails)
   }
 
   func refresh() async {
@@ -135,7 +154,7 @@ final class FleetConsumer: ObservableObject {
     }
     let req = request(path: "/fleet/api/state", method: "GET", timeout: 6)
     do {
-      let (data, response) = try await URLSession.shared.data(for: req)
+      let (data, response) = try await fetchState(req)
       guard mine == generation else { return }
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       switch code {
@@ -967,13 +986,137 @@ final class FleetConsumer: ObservableObject {
     guard let (data, response) = try? await fetchDetail(req) else { return }
     switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
     case 200..<300:
-      if let detail = FleetThreadDetail.decodeResponse(data) { details[key] = detail }
+      if let detail = FleetThreadDetail.decodeResponse(data) {
+        storeDetail(detail, for: key)
+      }
     case 404:
       // Not in the last scan any more.
       details[key] = nil
+      detailAccessOrder.removeAll { $0 == key }
     default:
       return
     }
+  }
+
+  /// Marks a cached thread detail as recently viewed so LRU eviction keeps hot threads.
+  func touchDetail(_ key: String) {
+    guard details[key] != nil else { return }
+    detailAccessOrder.removeAll { $0 == key }
+    detailAccessOrder.append(key)
+  }
+
+  private func storeDetail(_ detail: FleetThreadDetail, for key: String) {
+    details[key] = detail
+    detailAccessOrder.removeAll { $0 == key }
+    detailAccessOrder.append(key)
+    evictDetailsIfNeeded()
+  }
+
+  private func evictDetailsIfNeeded() {
+    guard details.count > maxCachedDetails else { return }
+    var protected = pinnedDetailKeys
+    protected.formUnion(keptThreadKeys)
+    if let openKey = openThreadKey {
+      protected.insert(openKey)
+    }
+    var remainingOrder: [String] = []
+    remainingOrder.reserveCapacity(detailAccessOrder.count)
+    for key in detailAccessOrder {
+      guard details[key] != nil else { continue }
+      if details.count > maxCachedDetails && !protected.contains(key) {
+        details.removeValue(forKey: key)
+        sessionSettings.removeValue(forKey: key)
+      } else {
+        remainingOrder.append(key)
+      }
+    }
+    detailAccessOrder = remainingOrder
+  }
+
+  // MARK: - Per-Session Settings (GET/POST /fleet/api/threads/:key/settings)
+
+  @discardableResult
+  func loadSessionSettings(_ key: String) async -> FleetSessionSettings? {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !sessionSettingsLoading.contains(trimmed) else {
+      return sessionSettings[trimmed]
+    }
+    sessionSettingsLoading.insert(trimmed)
+    defer { sessionSettingsLoading.remove(trimmed) }
+    let req = request(path: Self.threadPath(trimmed) + "/settings", method: "GET", timeout: 15)
+    do {
+      let (data, response) = try await fetchDetail(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let decoded = FleetSessionSettings.decodeResponse(data)
+      if (200..<300).contains(code), let settings = decoded?.settings {
+        sessionSettings[trimmed] = settings
+        return settings
+      }
+      if let partial = decoded?.settings {
+        sessionSettings[trimmed] = partial
+        return partial
+      }
+      return sessionSettings[trimmed]
+    } catch {
+      return sessionSettings[trimmed]
+    }
+  }
+
+  @discardableResult
+  func updateSessionSettings(
+    _ key: String,
+    model: String? = nil,
+    reasoningEffort: String? = nil,
+    permissions: String? = nil,
+    serviceTier: String? = nil
+  ) async -> FleetNote {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      return FleetNote(text: "Invalid thread key.", isError: true)
+    }
+    guard !sessionSettingsUpdating.contains(trimmed) else {
+      return FleetNote(text: "Updating session settings…", isError: false)
+    }
+    sessionSettingsUpdating.insert(trimmed)
+    defer { sessionSettingsUpdating.remove(trimmed) }
+    sessionSettingsNotes[trimmed] = nil
+
+    var body: [String: Any] = ["confirmed": true]
+    if let fp = sessionSettings[trimmed]?.targetFingerprint, !fp.isEmpty {
+      body["expectedFingerprint"] = fp
+    }
+    if let model, !model.isEmpty { body["model"] = model }
+    if let reasoningEffort, !reasoningEffort.isEmpty { body["reasoningEffort"] = reasoningEffort }
+    if let permissions, !permissions.isEmpty { body["permissions"] = permissions }
+    if let serviceTier, !serviceTier.isEmpty { body["serviceTier"] = serviceTier }
+
+    var req = request(path: Self.threadPath(trimmed) + "/settings", method: "POST", timeout: 25)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    do {
+      let (data, response) = try await send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let decoded = FleetSessionSettings.decodeResponse(data)
+      if let updated = decoded?.settings {
+        sessionSettings[trimmed] = updated
+      }
+      if (200..<300).contains(code) {
+        let note = FleetNote(text: decoded?.detail ?? "Session settings updated.", isError: false)
+        sessionSettingsNotes[trimmed] = note
+        return note
+      }
+      let msg = decoded?.error ?? decoded?.detail ?? Self.serverError(data) ?? "Couldn't update session settings (HTTP \(code))."
+      let note = FleetNote(text: msg, isError: true)
+      sessionSettingsNotes[trimmed] = note
+      return note
+    } catch {
+      let note = FleetNote(text: "Couldn't reach the hub to update settings.", isError: true)
+      sessionSettingsNotes[trimmed] = note
+      return note
+    }
+  }
+
+  func clearSessionSettingsNote(_ key: String) {
+    sessionSettingsNotes[key] = nil
   }
 
   /// Push now: the thread's planned nudge goes out at once, as the owner's
@@ -1344,7 +1487,10 @@ final class FleetConsumer: ObservableObject {
     drafts = drafts.filter { liveSlots.contains($0.key) || replyInFlight.contains($0.key) }
     replyNotes = replyNotes.filter { liveSlots.contains($0.key) || replyInFlight.contains($0.key) }
     let kept = Set(keptThreadKeys)
-    details = details.filter { keys.contains($0.key) || kept.contains($0.key) }
+    details = details.filter { keys.contains($0.key) || kept.contains($0.key) || pinnedDetailKeys.contains($0.key) }
+    detailAccessOrder.removeAll { details[$0] == nil }
+    evictDetailsIfNeeded()
+    sessionSettings = sessionSettings.filter { keys.contains($0.key) || kept.contains($0.key) || pinnedDetailKeys.contains($0.key) }
     for (key, note) in threadNotes where !keys.contains(key) {
       lastOutcome = "\(key): \(note.text)"
     }
@@ -1380,6 +1526,9 @@ final class FleetConsumer: ObservableObject {
     pendingReplyImages = [:]
     replyNotes = [:]
     details = [:]
+    detailAccessOrder = []
+    sessionSettings = [:]
+    sessionSettingsNotes = [:]
     keptThreadKeys = []
     threadNotes = [:]
     hasSupervisor = false
