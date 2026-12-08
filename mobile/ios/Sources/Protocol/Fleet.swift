@@ -38,7 +38,7 @@ public extension JSONValue {
     }
 }
 
-public struct FleetActivityEvent: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetActivityEvent: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var kind: String
     public var actor: String?
@@ -94,8 +94,8 @@ public struct FleetActivityEvent: Decodable, Sendable, Equatable, Identifiable {
 // banner is shown: one headline and one line per source that is not live,
 // each naming its own reason (GitHub quota, model budget, offline host,
 // read error), its last good check and its next try.
-public struct SupervisorFreshness: Decodable, Sendable, Equatable {
-    public struct Banner: Decodable, Sendable, Equatable {
+public struct SupervisorFreshness: Codable, Sendable, Equatable {
+    public struct Banner: Codable, Sendable, Equatable {
         public var tone: String
         public var headline: String
         public var lines: [String]
@@ -137,7 +137,7 @@ public struct SupervisorFreshness: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetState: Decodable, Sendable, Equatable {
+public struct FleetState: Codable, Sendable, Equatable {
     public var mode: String?
     public var enabled: Bool
     public var running: Bool
@@ -259,7 +259,7 @@ public struct SupervisorWalkthrough: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetSnapshot: Decodable, Sendable, Equatable {
+public struct FleetSnapshot: Codable, Sendable, Equatable {
     public var at: Date?
     public var threads: [FleetThread]
     public var sourceErrors: [String: JSONValue]
@@ -293,7 +293,7 @@ public struct FleetLastAgentMessage: Decodable, Sendable {
     public var text: String
 }
 
-public struct FleetConversation: Decodable, Sendable, Equatable {
+public struct FleetConversation: Codable, Sendable, Equatable {
     public var messages: [FleetConversationMessage]
     public var truncated: Bool
     public var unavailableReason: String?
@@ -334,7 +334,7 @@ public struct FleetConversation: Decodable, Sendable, Equatable {
 
 public typealias FleetThreadConversation = FleetConversation
 
-public struct FleetConversationMessage: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var role: String
     public var text: String
@@ -361,7 +361,7 @@ public struct FleetConversationMessage: Decodable, Sendable, Equatable, Identifi
     }
 }
 
-public struct FleetThread: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
     public var key: String
     public var kind: String?
     public var title: String?
@@ -455,7 +455,7 @@ public struct FleetThread: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct FleetWatchdogDiagnosis: Decodable, Sendable, Equatable {
+public struct FleetWatchdogDiagnosis: Codable, Sendable, Equatable {
     public var kind: String?
     public var label: String?
     public var resolution: String?
@@ -476,7 +476,7 @@ public struct FleetWatchdogDiagnosis: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetWatchdog: Decodable, Sendable, Equatable {
+public struct FleetWatchdog: Codable, Sendable, Equatable {
     public var phase: String?
     public var expectedMinutes: Int?
     public var silentMinutes: Int?
@@ -557,7 +557,7 @@ public struct FleetWatchdog: Decodable, Sendable, Equatable {
         diagnosis = c.lenient(FleetWatchdogDiagnosis.self, .diagnosis)
     }
 }
-public struct FleetPR: Decodable, Sendable, Equatable {
+public struct FleetPR: Codable, Sendable, Equatable {
     public var ref: String?
     public var url: String?
     public var state: String?
@@ -607,7 +607,7 @@ public struct FleetPR: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetCI: Decodable, Sendable, Equatable {
+public struct FleetCI: Codable, Sendable, Equatable {
     public var state: String?
     public var failing: [String]
     public var pending: [String]
@@ -628,7 +628,7 @@ public struct FleetCI: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetThreadError: Decodable, Sendable, Equatable {
+public struct FleetThreadError: Codable, Sendable, Equatable {
     public var kind: String?
     public var resetAt: Date?
 
@@ -646,7 +646,7 @@ public struct FleetThreadError: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetDecision: Decodable, Sendable, Equatable {
+public struct FleetDecision: Codable, Sendable, Equatable {
     public var action: String?
     public var playbook: String?
     public var reason: String?
@@ -670,7 +670,7 @@ public struct FleetDecision: Decodable, Sendable, Equatable {
     }
 }
 
-public struct SupervisorDecisionSource: Decodable, Sendable, Equatable {
+public struct SupervisorDecisionSource: Codable, Sendable, Equatable {
     public var questionId: String?
     public var threadKey: String?
     public var threadKeys: [String]
@@ -696,7 +696,7 @@ public struct SupervisorDecisionSource: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetDecisionItem: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetDecisionItem: Codable, Sendable, Equatable, Identifiable {
     public var itemId: String?
     public var source: SupervisorDecisionSource?
     public var headline: String
@@ -720,7 +720,7 @@ public struct FleetDecisionItem: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct FleetQuestion: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetQuestion: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var title: String?
     public var body: String?
@@ -781,7 +781,7 @@ public struct FleetQuestion: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct FleetAction: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetAction: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var status: String?
     public var playbook: String?
@@ -826,7 +826,7 @@ public struct FleetAction: Decodable, Sendable, Equatable, Identifiable {
 
 // How an answer or a proposed nudge reached (or failed to reach) the agent:
 // status is "sent", "blocked", "failed" or "dry-run" (src/fleet/executor.js).
-public struct FleetDelivery: Decodable, Sendable, Equatable {
+public struct FleetDelivery: Codable, Sendable, Equatable {
     public var status: String?
     public var route: String?
     public var detail: String?
@@ -929,7 +929,7 @@ public struct FleetThreadDetail: Decodable, Sendable {
 
 // MARK: - Supervisor Duet Cards, Progressive Preferences & Search
 
-public struct SupervisorCardAction: Decodable, Sendable, Equatable {
+public struct SupervisorCardAction: Codable, Sendable, Equatable {
     public var op: String
     public var label: String
     public var value: String?
@@ -969,8 +969,8 @@ public struct SupervisorCardAction: Decodable, Sendable, Equatable {
 /// before its buttons. Each section says when the source did not state it
 /// (`unknown`) so the phone labels the gap instead of hiding or inventing it.
 /// Absent on older hubs; cards then keep their previous rendering.
-public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
-    public struct Goal: Decodable, Sendable, Equatable {
+public struct SupervisorDecisionView: Codable, Sendable, Equatable {
+    public struct Goal: Codable, Sendable, Equatable {
         public var title: String?
         public var text: String?
         public var unknown: Bool
@@ -991,7 +991,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct PullRequest: Decodable, Sendable, Equatable, Identifiable {
+    public struct PullRequest: Codable, Sendable, Equatable, Identifiable {
         public var ref: String
         public var title: String?
         public var facts: [String]
@@ -1014,7 +1014,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Status: Decodable, Sendable, Equatable {
+    public struct Status: Codable, Sendable, Equatable {
         public var done: [String]
         public var blocked: [String]
         public var unverified: [String]
@@ -1043,7 +1043,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Option: Decodable, Sendable, Equatable, Identifiable {
+    public struct Option: Codable, Sendable, Equatable, Identifiable {
         public var value: String
         public var label: String
         public var consequence: String?
@@ -1075,7 +1075,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Decision: Decodable, Sendable, Equatable {
+    public struct Decision: Codable, Sendable, Equatable {
         public var question: String?
         public var options: [Option]
         public var unknown: Bool
@@ -1096,7 +1096,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Recommendation: Decodable, Sendable, Equatable {
+    public struct Recommendation: Codable, Sendable, Equatable {
         public var option: String?
         public var label: String?
         public var why: String?
@@ -1120,7 +1120,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Evidence: Decodable, Sendable, Equatable, Identifiable {
+    public struct Evidence: Codable, Sendable, Equatable, Identifiable {
         public var label: String
         public var url: String
 
@@ -1140,7 +1140,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Media: Decodable, Sendable, Equatable, Identifiable {
+    public struct Media: Codable, Sendable, Equatable, Identifiable {
         public var id: String
         public var kind: String
         public var label: String?
@@ -1206,7 +1206,7 @@ public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
     }
 }
 
-public struct SupervisorTimelineItem: Decodable, Sendable, Equatable, Identifiable {
+public struct SupervisorTimelineItem: Codable, Sendable, Equatable, Identifiable {
     public var at: Date?
     public var label: String
     public var detail: String?
@@ -1229,7 +1229,7 @@ public struct SupervisorTimelineItem: Decodable, Sendable, Equatable, Identifiab
     }
 }
 
-public struct SupervisorResource: Decodable, Sendable, Equatable, Identifiable {
+public struct SupervisorResource: Codable, Sendable, Equatable, Identifiable {
     public var kind: String
     public var label: String
     public var url: String?
@@ -1262,7 +1262,7 @@ public struct SupervisorResource: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct FleetOpenChat: Decodable, Sendable, Equatable {
+public struct FleetOpenChat: Codable, Sendable, Equatable {
     public var app: String?
     public var url: String?
     public var label: String?
@@ -1293,7 +1293,7 @@ public struct FleetOpenChat: Decodable, Sendable, Equatable {
     }
 }
 
-public struct SupervisorPRGate: Decodable, Sendable, Equatable, Identifiable {
+public struct SupervisorPRGate: Codable, Sendable, Equatable, Identifiable {
     public var label: String
     public var state: String?
 
@@ -1313,7 +1313,7 @@ public struct SupervisorPRGate: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct SupervisorPRContext: Decodable, Sendable, Equatable {
+public struct SupervisorPRContext: Codable, Sendable, Equatable {
     public var ref: String?
     public var url: String?
     public var title: String?
@@ -1366,7 +1366,7 @@ public struct SupervisorPRContext: Decodable, Sendable, Equatable {
     }
 }
 
-public struct SupervisorRecentMessage: Decodable, Sendable, Equatable, Identifiable {
+public struct SupervisorRecentMessage: Codable, Sendable, Equatable, Identifiable {
     public var role: String
     public var text: String
     public var at: Date?
@@ -1389,7 +1389,7 @@ public struct SupervisorRecentMessage: Decodable, Sendable, Equatable, Identifia
     }
 }
 
-public struct SupervisorCardBrief: Decodable, Sendable, Equatable {
+public struct SupervisorCardBrief: Codable, Sendable, Equatable {
     public var context: String?
     public var currentState: String?
     public var whatChanged: String?
@@ -1413,7 +1413,7 @@ public struct SupervisorCardBrief: Decodable, Sendable, Equatable {
     }
 }
 
-public struct SupervisorSuggestionPlan: Decodable, Sendable, Equatable {
+public struct SupervisorSuggestionPlan: Codable, Sendable, Equatable {
     public var remedy: String?
     public var label: String?
     public var nextAction: String?
@@ -1444,8 +1444,8 @@ public struct SupervisorSuggestionPlan: Decodable, Sendable, Equatable {
 /// One of several independent questions in a single ask. Present only when
 /// an ask carries two or more; each is answered, skipped or retried on its
 /// own and never folded into a group reply.
-public struct SupervisorQuestionItem: Decodable, Sendable, Equatable, Identifiable {
-    public struct State: Decodable, Sendable, Equatable {
+public struct SupervisorQuestionItem: Codable, Sendable, Equatable, Identifiable {
+    public struct State: Codable, Sendable, Equatable {
         /// "unanswered" | "skipped" | "queued" | "delivered" | "failed".
         public var status: String
         public var answer: String?
@@ -1532,7 +1532,7 @@ public struct SupervisorQuestionItem: Decodable, Sendable, Equatable, Identifiab
     }
 }
 
-public struct SupervisorQuestionItemsSummary: Decodable, Sendable, Equatable {
+public struct SupervisorQuestionItemsSummary: Codable, Sendable, Equatable {
     public var total: Int
     public var unanswered: Int
     public var skipped: Int
@@ -1586,7 +1586,7 @@ public struct SupervisorQuestionItemAnswer: Sendable, Equatable {
     }
 }
 
-public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
+public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     // The hub's name for the decision this card asks (it changes with a new
     // ask, other options or a new PR head). Sent back as `expected` so a
@@ -1810,7 +1810,7 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct SupervisorPreferences: Decodable, Sendable, Equatable {
+public struct SupervisorPreferences: Codable, Sendable, Equatable {
     public var autoApprove: Bool
     public var mergePolicy: String
     public var allowAdminMergeOnOwnerApproval: Bool
@@ -1857,7 +1857,7 @@ public struct SupervisorPreferences: Decodable, Sendable, Equatable {
     }
 }
 
-public struct SupervisorAutonomousAction: Decodable, Sendable, Equatable, Identifiable {
+public struct SupervisorAutonomousAction: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var slice: String?
     public var sliceLabel: String?
@@ -1896,9 +1896,21 @@ public struct SupervisorAutonomousAction: Decodable, Sendable, Equatable, Identi
         vetoed = isVetoed
         canVeto = c.lenient(Bool.self, .canVeto) ?? (decodedSlice != nil && !isVetoed)
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(slice, forKey: .slice)
+        try c.encodeIfPresent(sliceLabel, forKey: .sliceLabel)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(threadKey, forKey: .threadKey)
+        try c.encodeIfPresent(at, forKey: .at)
+        try c.encode(vetoed, forKey: .vetoed)
+        try c.encode(canVeto, forKey: .canVeto)
+    }
 }
 
-public struct SupervisorAutonomy: Decodable, Sendable, Equatable {
+public struct SupervisorAutonomy: Codable, Sendable, Equatable {
     public var handledCount: Int
     public var totalDecisions: Int
     public var autonomousPercent: Int
@@ -1924,9 +1936,17 @@ public struct SupervisorAutonomy: Decodable, Sendable, Equatable {
         autonomousPercent = c.lenient(Int.self, .autonomousPercent) ?? c.lenient(Int.self, .autonomyPercent) ?? 0
         recentActions = c.lenientList(SupervisorAutonomousAction.self, .recentActions)
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(handledCount, forKey: .handledCount)
+        try c.encode(totalDecisions, forKey: .totalDecisions)
+        try c.encode(autonomousPercent, forKey: .autonomousPercent)
+        try c.encode(recentActions, forKey: .recentActions)
+    }
 }
 
-public struct SupervisorActiveSummary: Decodable, Sendable, Equatable {
+public struct SupervisorActiveSummary: Codable, Sendable, Equatable {
     public var running: Int
     public var waitingCi: Int
     public var needsYou: Int
@@ -2197,7 +2217,7 @@ public struct FleetBatchCardsResult: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetHierarchyCounts: Decodable, Sendable, Equatable {
+public struct FleetHierarchyCounts: Codable, Sendable, Equatable {
     public var running: Int
     public var idle: Int
     public var sleeping: Int
@@ -2221,7 +2241,7 @@ public struct FleetHierarchyCounts: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetHierarchySession: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetHierarchySession: Codable, Sendable, Equatable, Identifiable {
     public var id: String {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "\(host ?? "local"):\(title ?? "session")" : trimmed
@@ -2254,7 +2274,7 @@ public struct FleetHierarchySession: Decodable, Sendable, Equatable, Identifiabl
     }
 }
 
-public struct FleetThemeGroup: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetThemeGroup: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
     public var labelPath: String?
@@ -2282,7 +2302,7 @@ public struct FleetThemeGroup: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct FleetProjectPrSummary: Decodable, Sendable, Equatable {
+public struct FleetProjectPrSummary: Codable, Sendable, Equatable {
     public var total: Int
     public var open: Int
     public var ready: Int
@@ -2314,7 +2334,7 @@ public struct FleetProjectPrSummary: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetProjectWorkItem: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetProjectWorkItem: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var goal: String
     public var state: String?
@@ -2345,7 +2365,7 @@ public struct FleetProjectWorkItem: Decodable, Sendable, Equatable, Identifiable
     }
 }
 
-public struct FleetProjectActiveWorkSummary: Decodable, Sendable, Equatable {
+public struct FleetProjectActiveWorkSummary: Codable, Sendable, Equatable {
     public var total: Int
     public var active: Int
     public var blocked: Int
@@ -2377,7 +2397,7 @@ public struct FleetProjectActiveWorkSummary: Decodable, Sendable, Equatable {
     }
 }
 
-public struct FleetProjectScheduleItem: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetProjectScheduleItem: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
     public var enabled: Bool
@@ -2398,7 +2418,7 @@ public struct FleetProjectScheduleItem: Decodable, Sendable, Equatable, Identifi
     }
 }
 
-public struct FleetProjectGroup: Decodable, Sendable, Equatable, Identifiable {
+public struct FleetProjectGroup: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
     public var supervisorTitle: String
@@ -2440,7 +2460,7 @@ public struct FleetProjectGroup: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct FleetHierarchyResponse: Decodable, Sendable, Equatable {
+public struct FleetHierarchyResponse: Codable, Sendable, Equatable {
     public var totalProjects: Int
     public var totalThemes: Int
     public var totalSessions: Int

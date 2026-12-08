@@ -81,8 +81,19 @@ final class AppModel {
     var requestedOpenThreadKey: String? = nil
     var requestedDirectConversationThreadKey: String? = nil
     var workspaceChannel: iOSWorkspaceChannel = .general
-    var latestFleetState: FleetState? = nil
-    var latestFleetHierarchy: FleetHierarchyResponse? = nil
+    @ObservationIgnored private var isUpdatingFleetCache = false
+    var latestFleetState: FleetState? = nil {
+        didSet {
+            guard !isUpdatingFleetCache, latestFleetState != oldValue else { return }
+            persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
+        }
+    }
+    var latestFleetHierarchy: FleetHierarchyResponse? = nil {
+        didSet {
+            guard !isUpdatingFleetCache, latestFleetHierarchy != oldValue else { return }
+            persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
+        }
+    }
     // In-memory cache of coding thread transcripts and session settings so
     // switching sibling tabs or reopening a thread renders instantly without
     // a blank loading state.
@@ -123,6 +134,8 @@ final class AppModel {
         self.workspaceCache = workspaceCache
         let cachedWorkspace = workspaceCache.load()
         self.workspace = cachedWorkspace
+        self.latestFleetState = cachedWorkspace.fleetState
+        self.latestFleetHierarchy = cachedWorkspace.fleetHierarchy
         self.pendingActionsCount = cachedWorkspace.pendingActions?.count ?? 0
         self.clarificationsCount = cachedWorkspace.clarifications?.count ?? 0
         self.agentChat = ChatConversation(thread: .agent, client: client,
@@ -264,7 +277,9 @@ final class AppModel {
             await running.value
             return
         }
-        if !force && latestFleetState != nil && latestFleetHierarchy != nil {
+        if !force, latestFleetState != nil, latestFleetHierarchy != nil,
+           let fetchedAt = workspace.fleetFetchedAt,
+           Date().timeIntervalSince(fetchedAt) < 30 {
             return
         }
         let running = Task {
@@ -277,15 +292,28 @@ final class AppModel {
             async let hierarchyResult = try? client.fleetHierarchy(limit: 40)
             let (freshState, freshHierarchy) = await (stateResult, hierarchyResult)
             guard isActive, !Task.isCancelled else { return }
-            if let freshState {
-                latestFleetState = freshState
-            }
-            if let freshHierarchy {
-                latestFleetHierarchy = freshHierarchy
+            if freshState != nil || freshHierarchy != nil {
+                isUpdatingFleetCache = true
+                if let freshState {
+                    latestFleetState = freshState
+                }
+                if let freshHierarchy {
+                    latestFleetHierarchy = freshHierarchy
+                }
+                isUpdatingFleetCache = false
+                persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
             }
         }
         fleetRefresh = running
         await running.value
+    }
+
+    private func persistFleetSnapshot(state: FleetState?, hierarchy: FleetHierarchyResponse?, fetchedAt: Date) {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        workspace.fleetState = state
+        workspace.fleetHierarchy = hierarchy
+        workspace.fleetFetchedAt = fetchedAt
+        try? workspaceCache.save(workspace)
     }
 
     // MARK: - Inbox badge
@@ -405,9 +433,9 @@ final class AppModel {
 
     // MARK: - Live events
 
-    func startEventStream() {
+    func startEventStream(monitorNetwork: Bool = true) {
         guard isActive, eventStream == nil else { return }
-        let controller = EventStreamController(client: client)
+        let controller = EventStreamController(client: client, monitorNetwork: monitorNetwork)
         eventStream = controller
         Task { [weak self] in
             guard let self else { return }
@@ -417,12 +445,27 @@ final class AppModel {
         }
     }
 
+    func handleForeground() {
+        reconnectIfNeeded()
+    }
+
+    func reconnectIfNeeded() {
+        guard isActive else { return }
+        if let eventStream {
+            eventStream.reconnectNow()
+        } else {
+            startEventStream()
+        }
+    }
+
     func stopEventStream() {
         eventStream?.stop()
         eventStream = nil
     }
 
     var isStreamConnected: Bool { eventStream?.isConnected ?? false }
+    var streamReconnectCount: Int { eventStream?.reconnectCount ?? 0 }
+    var streamLastConnectedAt: Date? { eventStream?.lastConnectedAt }
 
     private func handle(_ event: DaemonEvent) {
         switch event {

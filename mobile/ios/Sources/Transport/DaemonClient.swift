@@ -98,10 +98,29 @@ public struct PushRegistrationResult: Decodable, Sendable, Equatable {
 }
 
 public actor DaemonClient {
+    public static let sseReadIdleTimeoutSeconds: TimeInterval = 60
+    public static let sseResourceTimeoutSeconds: TimeInterval = 86_400
+    private static let transientGETRetryDelayNanoseconds: UInt64 = 350_000_000
+
+    public static func makeSSESessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        // Half-open NAT/Tailscale watchdog: the daemon sends a heartbeat every
+        // 15s, so 60s of silence between bytes means a dead socket; meanwhile
+        // timeoutIntervalForResource keeps healthy streams open all day.
+        config.timeoutIntervalForRequest = sseReadIdleTimeoutSeconds
+        config.timeoutIntervalForResource = sseResourceTimeoutSeconds
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        return config
+    }
+
+    private static let defaultSSESession: URLSession = URLSession(configuration: makeSSESessionConfiguration())
+
     private let server: URL
     private let nodeID: String
     private let token: String
     private let session: URLSession
+    private let sseSession: URLSession
     // Set when this pairing's main rejected `thread` on `/message` (it
     // predates shared threads). In memory only: a relaunch probes again, so
     // an updated main is picked up.
@@ -121,17 +140,18 @@ public actor DaemonClient {
     /// confirmed for.
     public nonisolated var pairingID: String { "\(server.absoluteString)#\(nodeID)" }
 
-    public init(server: URL, nodeID: String, token: String, session: URLSession = .shared) {
+    public init(server: URL, nodeID: String, token: String, session: URLSession = .shared, sseSession: URLSession? = nil) {
         self.server = server
         self.nodeID = nodeID
         self.token = token
         self.session = session
+        self.sseSession = sseSession ?? (session === URLSession.shared ? Self.defaultSSESession : session)
     }
 
     public func summary(ifNoneMatch etag: String?) async throws -> SummaryResponse {
         var request = try authorizedRequest(path: "/mobile/summary", method: "GET")
         if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        let (data, http) = try await perform(request)
+        let (data, http) = try await performIdempotentGET(request)
         if http.statusCode == 304 { return .unchanged }
         let summary = try Self.decodeJSON(MobileSummary.self, from: data)
         return .fresh(summary, etag: http.value(forHTTPHeaderField: "ETag"))
@@ -185,7 +205,7 @@ public actor DaemonClient {
         if let status { items.append(URLQueryItem(name: "status", value: status)) }
         if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
         let request = try authorizedRequest(path: "/tasks", method: "GET", queryItems: items)
-        let (data, _) = try await perform(request)
+        let (data, _) = try await performIdempotentGET(request)
         return try Self.decodeJSON(TasksListResponse.self, from: data).tasks
     }
 
@@ -712,7 +732,7 @@ public actor DaemonClient {
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET", queryItems: queryItems)
         request.timeoutInterval = 25
-        let (data, _) = try await perform(request)
+        let (data, _) = try await performIdempotentGET(request)
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }
         return detail
@@ -756,7 +776,7 @@ public actor DaemonClient {
 
     public func fleetState() async throws -> FleetState {
         let request = try authorizedRequest(path: "/fleet/api/state", method: "GET")
-        let (data, _) = try await perform(request)
+        let (data, _) = try await performIdempotentGET(request)
         return try Self.decodeJSON(FleetState.self, from: data)
     }
 
@@ -1099,7 +1119,7 @@ public actor DaemonClient {
         }
         var request = try authorizedRequest(path: "/fleet/api/hierarchy", method: "GET", queryItems: items)
         request.timeoutInterval = 35
-        let (data, _) = try await perform(request)
+        let (data, _) = try await performIdempotentGET(request)
         return try Self.decodeJSON(FleetHierarchyResponse.self, from: data)
     }
 
@@ -1211,10 +1231,11 @@ public actor DaemonClient {
     public func eventStream() async throws -> AsyncThrowingStream<DaemonEvent, Error> {
         var request = try authorizedRequest(path: "/events", method: "GET")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        // Long-lived by design; the daemon pings every 15s specifically so
-        // intermediaries (and this timeout) don't treat silence as dead.
-        request.timeoutInterval = 3600
-        let (bytes, response) = try await Self.bytesCall(request, session: session)
+        // The daemon pings every 15s; a 60s idle read timeout detects half-open
+        // NAT/Tailscale sockets cleanly so EventStreamController recycles them,
+        // while `sseSession` keeps healthy streams open all day (86400s).
+        request.timeoutInterval = Self.sseReadIdleTimeoutSeconds
+        let (bytes, response) = try await Self.bytesCall(request, session: sseSession)
         _ = try validate(response)
         return AsyncThrowingStream { continuation in
             let pump = Task {
@@ -1310,6 +1331,31 @@ public actor DaemonClient {
         request.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
         request.timeoutInterval = 12
         return request
+    }
+
+    public nonisolated static func shouldRetryTransientGET(_ error: Error) -> Bool {
+        if case let DaemonError.transport(underlying) = error {
+            return shouldRetryTransientGET(underlying)
+        }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .networkConnectionLost, .timedOut, .cannotConnectToHost, .notConnectedToInternet, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func performIdempotentGET(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        assert(request.httpMethod?.uppercased() == "GET", "performIdempotentGET must only be used for GET requests")
+        do {
+            return try await perform(request)
+        } catch {
+            guard !Task.isCancelled, Self.shouldRetryTransientGET(error) else { throw error }
+            try await Task.sleep(nanoseconds: Self.transientGETRetryDelayNanoseconds)
+            try Task.checkCancellation()
+            return try await perform(request)
+        }
     }
 
     func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {

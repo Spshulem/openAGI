@@ -106,10 +106,9 @@ struct RootTabView: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
-                // A `/events` socket iOS cut while suspended can look open for
-                // up to its hour-long timeout; reconnect, and its `hello`
-                // refreshes the open chats again.
-                if runsBackgroundServices { model.startEventStream() }
+                // Wake up any sleeping backoff timer immediately or restart a
+                // stream stopped on background; its `hello` refreshes open chats.
+                if runsBackgroundServices { model.handleForeground() }
                 model.conversations.resumeOpenChats()
                 SupervisorActionCenter.shared.drain()
                 if runsBackgroundServices { WatchBridge.shared.scheduleSnapshot() }
