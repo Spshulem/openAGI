@@ -1507,6 +1507,8 @@ enum ChatErrorCopy {
         switch error {
         case .imagesUnsupported:
             return "Update OpenAGI on your main server to send images. The images were not sent without their content."
+        case .invalidImages(let detail):
+            return detail
         case .agentHostDisabled:
             return "OpenAGI can't reply -- no agent host is configured on this daemon. Open its dashboard and finish setup, then try again."
         case .unauthorized:

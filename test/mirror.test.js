@@ -258,7 +258,7 @@ test("imports reject malformed, oversized and unknown-version input", async () =
   rejects({ ...snap, threads: { agent: [{ id: "m1", role: "tool", content: "hi" }], supervisor: [] } }, "invalid_mirror");
   rejects({ ...snap, memories: [{ id: "m1", tier: "forever", content: "x" }] }, "invalid_mirror");
   rejects({ ...snap, tasks: [{ id: "t1", queue: "user", title: "" }] }, "invalid_mirror");
-  const big = Array.from({ length: 90 }, (_, i) => ({ id: `m${i}`, role: "user", content: "y".repeat(60 * 1024) }));
+  const big = Array.from({ length: Math.ceil(MIRROR_MAX_BYTES / (60 * 1024)) + 5 }, (_, i) => ({ id: `m${i}`, role: "user", content: "y".repeat(60 * 1024) }));
   rejects({ ...snap, threads: { agent: big, supervisor: [] } }, "mirror_too_large");
   assert.ok(JSON.stringify({ big }).length > MIRROR_MAX_BYTES);
   // Nothing was written by a rejected import.

@@ -6,7 +6,7 @@ import { navigation, shellStyles } from "./app-shell.js";
 import { isSavedMemory, isProtectedMemory } from "./memory-system.js";
 import { getStartedStatus } from "./get-started-status.js";
 import http from "node:http";
-import { normalizeMessageImages, MAX_IMAGE_MESSAGE_BODY } from "./message-attachments.js";
+import { normalizeMessageImages, MAX_MESSAGE_IMAGES, MAX_IMAGE_MESSAGE_BODY } from "./message-attachments.js";
 import fsSync from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
@@ -2576,7 +2576,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // catchUp: GET /fleet/api/catch-up; cardActGuards: card acts take an
         // idempotencyKey and the `expected` decision revision; outcomeAlerts:
         // a phone may register outcomes: true for verified-outcome alerts.
-        return sendJson(res, 200, { protocol: 1, imageAttachments: true, conversationCatalog: true, catchUp: true, cardActGuards: true, outcomeAlerts: true });
+        return sendJson(res, 200, {
+          protocol: 1,
+          imageAttachments: true,
+          maxImageAttachments: MAX_MESSAGE_IMAGES,
+          maxImageMessageBodyBytes: MAX_IMAGE_MESSAGE_BODY,
+          conversationCatalog: true,
+          catchUp: true,
+          cardActGuards: true,
+          outcomeAlerts: true
+        });
       }
       if (method === "GET" && pathname === "/brief/today") {
         const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "5", 10);
@@ -6327,7 +6336,7 @@ function readJson(req) {
 }
 
 const MODEL_PREFERENCES = ["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "on-device", "local"];
-const MIRROR_BODY_LIMIT = 6 * 1024 * 1024;
+const MIRROR_BODY_LIMIT = 28 * 1024 * 1024;
 
 function providerKind(provider) {
   const name = provider?.constructor?.name ?? "";

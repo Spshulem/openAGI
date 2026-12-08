@@ -3,8 +3,8 @@ import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
 
 export const MAX_MESSAGE_IMAGES = 20;
 export const MAX_IMAGE_BYTES = 1024 * 1024;
-export const MAX_MESSAGE_IMAGE_BYTES = 16 * 1024 * 1024;
-export const MAX_IMAGE_MESSAGE_BODY = 24 * 1024 * 1024;
+export const MAX_MESSAGE_IMAGE_BYTES = MAX_MESSAGE_IMAGES * MAX_IMAGE_BYTES;
+export const MAX_IMAGE_MESSAGE_BODY = 30 * 1024 * 1024;
 
 // Inline pixels only: a phone cannot make main fetch a URL or read a file.
 // Thumbnails are separately bounded so history never returns the originals.
@@ -24,7 +24,7 @@ export function normalizeMessageImages(value) {
     if (!["image/jpeg", "image/png", "image/webp"].includes(image.mimeType)) throw new Error("Use JPEG, PNG or WebP images.");
     const data = imageBytes(image.data, image.mimeType, MAX_IMAGE_BYTES);
     total += data.length;
-    if (total > MAX_MESSAGE_IMAGE_BYTES) throw new Error("Images must total no more than 16 MB.");
+    if (total > MAX_MESSAGE_IMAGE_BYTES) throw new Error(`Images must total no more than ${Math.round(MAX_MESSAGE_IMAGE_BYTES / (1024 * 1024))} MB.`);
     if (image.name !== undefined && (typeof image.name !== "string" || image.name.length > 120 || /[\x00-\x1f]/.test(image.name))) throw new Error("Use a short image filename.");
     if (image.thumbnail !== undefined) imageBytes(image.thumbnail, "image/jpeg", 24 * 1024);
     return { id, name: image.name || "Image", mimeType: image.mimeType, data: image.data,

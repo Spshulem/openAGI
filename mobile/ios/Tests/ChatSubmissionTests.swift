@@ -232,4 +232,65 @@ final class ChatSubmissionTests: XCTestCase {
         XCTAssertTrue(conversation.queuedSubmissions.isEmpty)
         XCTAssertEqual(sent.withLock { $0 }, ["First turn", "Second edited", "Third queued"])
     }
+
+    func testMoreThanFourSyntheticImagesStreamCleanlyAndLegacyServerErrorSurfacesGuidance() async throws {
+        nonisolated(unsafe) var sentAttachmentCount = 0
+        StubProtocol.handler = { request in
+            if request.url!.path == "/mobile/capabilities" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"imageAttachments":true,"maxImageAttachments":20}"#.utf8))
+            }
+            let body = try? Self.body(request)
+            sentAttachmentCount = (body?["attachments"] as? [[String: Any]])?.count ?? 0
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                    headerFields: ["Content-Type": "text/event-stream"])!,
+                    Data("event: final\ndata: {\"reply\":\"Received \(sentAttachmentCount) synthetic images.\"}\n\n".utf8))
+        }
+        let six = (1...6).map { i in
+            ChatAttachment(id: "syn-\(i)", name: "Synthetic-\(i).png", mimeType: "image/png", data: Self.png)
+        }
+        var finalReply = ""
+        let stream = try await client().sendMessageStreaming(text: "Inspect six synthetic images", thread: .supervisor, attachments: six)
+        for try await event in stream {
+            if case .final(let frame) = event { finalReply = frame.reply ?? "" }
+        }
+        XCTAssertEqual(sentAttachmentCount, 6)
+        XCTAssertEqual(finalReply, "Received 6 synthetic images.")
+
+        // Legacy hub (pre-v0.0.118) returning 400 invalid_images "Attach up to 4 images."
+        StubProtocol.handler = { request in
+            if request.url!.path == "/mobile/capabilities" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"imageAttachments":true}"#.utf8))
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"error":"invalid_images","message":"Attach up to 4 images."}"#.utf8))
+        }
+        do {
+            let legacyStream = try await client().sendMessageStreaming(text: "Six", thread: .supervisor, attachments: six)
+            for try await _ in legacyStream {}
+            XCTFail("Legacy 4-image rejection should throw invalidImages")
+        } catch let error as DaemonError {
+            guard case .invalidImages(let detail) = error else {
+                return XCTFail("Expected .invalidImages, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("v0.0.118+"))
+        }
+
+        // Queue endpoint returning 413 must classify as HubQueueRefused rather than offline retry
+        StubProtocol.handler = { request in
+            if request.url!.path == "/mobile/capabilities" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"imageAttachments":true}"#.utf8))
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 413, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        do {
+            _ = try await client().enqueueMessage(thread: .supervisor, text: "Six queued", attachments: six, requestId: "req-six-413-test")
+            XCTFail("413 queue upload should throw HubQueueRefused")
+        } catch let refused as HubQueueRefused {
+            XCTAssertEqual(refused.code, "payload_too_large")
+            XCTAssertTrue(refused.message?.contains("v0.0.118+") == true)
+        }
+    }
 }
