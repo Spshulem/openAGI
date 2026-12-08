@@ -778,6 +778,20 @@ enum SupervisorChatPulseCalculator {
     pattern: #"\b(\d{2,3})\b"#
   )
 
+  static func messageScrollAnchorID(for messageId: String) -> String {
+    "supervisor-msg-\(messageId)"
+  }
+
+  static func shouldClearSearchForJump(searchQuery: String, message: SyncedSupervisorMessage?) -> Bool {
+    let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    guard let message else { return true }
+    let needle = trimmed.lowercased()
+    if message.text.lowercased().contains(needle) { return false }
+    if let source = message.sourceName, source.lowercased().contains(needle) { return false }
+    return true
+  }
+
   static func compute(
     messages: [SyncedSupervisorMessage],
     threads: [FleetThread],

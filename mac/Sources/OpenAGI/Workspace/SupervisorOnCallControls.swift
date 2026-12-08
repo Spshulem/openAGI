@@ -131,6 +131,73 @@ struct SupervisorOnCallControls: View {
   }
 }
 
+/// Active-only On Call strip shown above the Supervisor composer dock only while
+/// an On Call session or live voice turn is active (keeps the chat canvas clean
+/// when idle — call entry now lives directly in the composer bar).
+struct SupervisorActiveOnCallTray: View {
+  @ObservedObject private var call = SupervisorOnCall.shared
+  @ObservedObject private var voice = SupervisorOnCall.shared.voice
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
+
+  var body: some View {
+    if Self.shouldShowTray(enabled: call.enabled, voiceActive: voice.active) {
+      SupervisorOnCallControls()
+        .padding(.vertical, 6)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+  }
+
+  static func shouldShowTray(enabled: Bool, voiceActive: Bool) -> Bool {
+    enabled || voiceActive
+  }
+}
+
+/// Compact composer-bar phone icon that starts/ends Supervisor On Call directly
+/// from the chat input pill. Observes `SupervisorOnCall.shared` locally so voice
+/// state ticks never trigger full-window re-renders.
+struct SupervisorOnCallComposerButton: View {
+  @ObservedObject private var call = SupervisorOnCall.shared
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
+  var onBeforeStart: () -> Void = {}
+
+  var body: some View {
+    let active = call.enabled
+    Button {
+      if active {
+        call.end()
+      } else {
+        onBeforeStart()
+        VoiceSession.shared.stop(sendControl: false)
+        call.start()
+      }
+    } label: {
+      Image(systemName: active ? "phone.fill" : "phone")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(active ? appearance.accentForeground : appearance.inkSecondary)
+        .frame(width: 30, height: 30)
+        .background(
+          active ? appearance.accent : appearance.surfaceActive.opacity(0.55),
+          in: Circle()
+        )
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .help(Self.helpText(enabled: active, status: call.status))
+    .accessibilityLabel(active ? "End On Call" : "Start On Call")
+  }
+
+  static func helpText(enabled: Bool, status: String) -> String {
+    if enabled {
+      return "On Call (\(status)) — click to end voice call"
+    }
+    return "Start On Call voice session with Supervisor"
+  }
+}
+
 extension SupervisorOnCall {
   var statusIcon: String {
     switch status {
