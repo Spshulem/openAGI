@@ -127,6 +127,13 @@ export class CodingStore {
     this.eventDedupCache = new Map();
     this.chatsNeedingMetaReconcile = new Set();
     this.chatsNeedingIndexReconcile = new Set();
+    this._batchDepth = 0;
+    this._batchDirtyChats = new Set();
+    this._batchEventBuffers = new Map();
+    this._batchInSqliteTx = false;
+    this._insertEventStmt = null;
+    this._deferProvenanceSave = false;
+    this._provenanceDirty = false;
 
     this._loadRegistries();
 
@@ -509,6 +516,8 @@ export class CodingStore {
       this.db = new sqlite.DatabaseSync(this.dbPath);
       chmodOwnerOnly(this.dbPath);
       this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS coding_events USING fts5(
           event_id UNINDEXED,
@@ -562,11 +571,23 @@ export class CodingStore {
   }
 
   _saveProvenanceMap() {
+    if (this._deferProvenanceSave) {
+      this._provenanceDirty = true;
+      return;
+    }
     writeJsonAtomic(this.provenancePath, {
       version: 1,
       updatedAt: nowIso(),
       entries: Object.fromEntries(this.provenanceMap.entries())
     }, 0o600);
+    this._provenanceDirty = false;
+  }
+
+  flushProvenanceMap() {
+    this._deferProvenanceSave = false;
+    if (this._provenanceDirty) {
+      this._saveProvenanceMap();
+    }
   }
 
   _saveJobs() {
@@ -1579,8 +1600,17 @@ export class CodingStore {
     };
 
     const eventsPath = this._chatEventsPath(chatId);
-    this._ensureCleanEventsTail(eventsPath);
-    appendJsonLine(eventsPath, record, 0o600);
+    if (this._batchDepth > 0) {
+      let buf = this._batchEventBuffers.get(eventsPath);
+      if (!buf) {
+        buf = [];
+        this._batchEventBuffers.set(eventsPath, buf);
+      }
+      buf.push(`${JSON.stringify(record)}\n`);
+    } else {
+      this._ensureCleanEventsTail(eventsPath);
+      appendJsonLine(eventsPath, record, 0o600);
+    }
     this._recordEventInDedupCache(chatId, record);
     this.chatsNeedingMetaReconcile.add(chatId);
     chat.lastSeq = seq;
@@ -1591,16 +1621,86 @@ export class CodingStore {
     if (String(ts) > String(chat.updatedAt ?? "")) {
       chat.updatedAt = ts;
     }
-    this._writeChatMeta(chat);
-    this.chatsNeedingMetaReconcile.delete(chatId);
+    if (this._batchDepth > 0) {
+      this.chatsCache.set(chat.chatId, chat);
+      this._batchDirtyChats.add(chat.chatId);
+    } else {
+      this._writeChatMeta(chat);
+      this.chatsNeedingMetaReconcile.delete(chatId);
+    }
 
     if (this._searchableEventText(record)) {
       this.chatsNeedingIndexReconcile.add(chatId);
       await this._indexEventRow(chat, record);
-      this.chatsNeedingIndexReconcile.delete(chatId);
+      if (this._batchDepth === 0) {
+        this.chatsNeedingIndexReconcile.delete(chatId);
+      }
     }
 
     return { appended: true, event: record, redactedCount, droppedFields };
+  }
+
+  async runInBatch(fn) {
+    await this.ready;
+    this._batchDepth += 1;
+    let startedTx = false;
+    if (this._batchDepth === 1 && this.db && !this.fallback && !this._batchInSqliteTx) {
+      try {
+        this.db.exec("BEGIN;");
+        this._batchInSqliteTx = true;
+        startedTx = true;
+      } catch {
+        this._batchInSqliteTx = false;
+      }
+    }
+    try {
+      const result = await fn();
+      if (this._batchDepth === 1) {
+        for (const [evPath, lines] of this._batchEventBuffers.entries()) {
+          if (!lines.length) continue;
+          ensureDir(path.dirname(evPath));
+          this._ensureCleanEventsTail(evPath);
+          const fd = fs.openSync(evPath, "a", 0o600);
+          try {
+            fs.writeSync(fd, lines.join(""));
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        this._batchEventBuffers.clear();
+        if (startedTx && this._batchInSqliteTx) {
+          this.db.exec("COMMIT;");
+          this._batchInSqliteTx = false;
+        }
+        for (const cid of this._batchDirtyChats) {
+          const c = this.chatsCache.get(cid);
+          if (c) this._writeChatMeta(c);
+          this.chatsNeedingMetaReconcile.delete(cid);
+          this.chatsNeedingIndexReconcile.delete(cid);
+        }
+        this._batchDirtyChats.clear();
+      }
+      return result;
+    } catch (err) {
+      if (this._batchDepth === 1) {
+        this._batchEventBuffers.clear();
+        if (startedTx && this._batchInSqliteTx) {
+          try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+          this._batchInSqliteTx = false;
+        }
+        for (const cid of this._batchDirtyChats) {
+          const c = this.chatsCache.get(cid);
+          if (c) {
+            try { this._writeChatMeta(c); } catch { /* ignore */ }
+          }
+        }
+        this._batchDirtyChats.clear();
+      }
+      throw err;
+    } finally {
+      this._batchDepth = Math.max(0, this._batchDepth - 1);
+    }
   }
 
   writeArtifact(chatId, artifactName, content) {
@@ -1826,10 +1926,13 @@ export class CodingStore {
       appendJsonLine(this.fallbackIndexPath, row, 0o600);
       return;
     }
-    this.db.prepare(`
-      INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(row.eventId, row.chatId, row.projectId, row.hostNodeId, row.sourceKind, row.archived, row.ts, row.role, row.text);
+    if (!this._insertEventStmt) {
+      this._insertEventStmt = this.db.prepare(`
+        INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+    }
+    this._insertEventStmt.run(row.eventId, row.chatId, row.projectId, row.hostNodeId, row.sourceKind, row.archived, row.ts, row.role, row.text);
   }
 
   async rebuildIndexFromEvents() {

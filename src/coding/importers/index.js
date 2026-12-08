@@ -515,6 +515,9 @@ export async function runImport({
   job.totalCount = scanned.candidates.length;
   redactedTokens = scanned.privacy.redactedTokens;
 
+  const hadDeferFlag = Boolean(store._deferProvenanceSave);
+  if (typeof store.flushProvenanceMap === "function") store._deferProvenanceSave = true;
+  try {
   for (const c of scanned.candidates) {
     const primaryKey = provenanceKey(c.sourceKind, c.hostNodeId, c.externalId);
     const aliasKeys = [
@@ -739,14 +742,24 @@ export async function runImport({
     const loaded = await c.loadEvents({ startByteOffset, expectedInode });
     redactedTokens += loaded?.redactedTokens ?? 0;
 
-    for (const ev of loaded?.events ?? []) {
-      const res = await store.appendEvent(chat.chatId, {
-        ...ev,
-        provenanceId: ev.provenanceId ?? primaryKey
-      }, { dedupe: true });
-      redactedTokens += res.redactedCount ?? 0;
-      if (res.appended) eventsAppended += 1;
-      else if (res.deduped) eventsDeduped += 1;
+    const loadedEvents = loaded?.events ?? [];
+    if (loadedEvents.length > 0) {
+      const appendLoop = async () => {
+        for (const ev of loadedEvents) {
+          const res = await store.appendEvent(chat.chatId, {
+            ...ev,
+            provenanceId: ev.provenanceId ?? primaryKey
+          }, { dedupe: true });
+          redactedTokens += res.redactedCount ?? 0;
+          if (res.appended) eventsAppended += 1;
+          else if (res.deduped) eventsDeduped += 1;
+        }
+      };
+      if (typeof store.runInBatch === "function") {
+        await store.runInBatch(appendLoop);
+      } else {
+        await appendLoop();
+      }
     }
 
     for (const art of loaded?.artifacts ?? []) {
@@ -777,6 +790,11 @@ export async function runImport({
     }
 
     job.processedCount += 1;
+  }
+  } finally {
+    if (!hadDeferFlag && typeof store.flushProvenanceMap === "function") {
+      store.flushProvenanceMap();
+    }
   }
 
   const finishedJob = store.saveImportJob({
