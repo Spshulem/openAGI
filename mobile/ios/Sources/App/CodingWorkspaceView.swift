@@ -387,6 +387,7 @@ struct CodingChatDetailView: View {
     @State private var replyText: String = ""
     @State private var sendingReply: Bool = false
     @State private var replyNote: (text: String, isError: Bool)? = nil
+    @State private var showBrowserTakeover: Bool = false
 
     init(initialChat: CodingChat, targetEventId: String? = nil) {
         _chat = State(initialValue: initialChat)
@@ -480,6 +481,17 @@ struct CodingChatDetailView: View {
         }
         .navigationTitle(chat.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Browser", systemImage: "safari") {
+                    showBrowserTakeover = true
+                }
+                .accessibilityIdentifier("coding-browser-takeover-button")
+            }
+        }
+        .sheet(isPresented: $showBrowserTakeover) {
+            CodingBrowserTakeoverSheet(chatId: chat.chatId, projectId: chat.projectId)
+        }
         .task {
             if let targetEventId {
                 await loadEventsContaining(targetEventId: targetEventId)
