@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import WidgetKit
 import Observation
 import SupervisorChannelsKit
 import WatchConnectivity
@@ -296,6 +297,9 @@ final class WatchStore: NSObject {
 
     fileprivate func accept(_ fresh: SupervisorWatchSnapshot) {
         snapshot = fresh
+        if let glance = fresh.glance, WatchGlanceFile.save(glance) {
+            WidgetCenter.shared.reloadTimelines(ofKind: WatchGlanceFile.kind)
+        }
         // The phone's last word on each Watch action, in case a report was
         // missed while out of reach.
         for (id, state) in fresh.actionStates where outbox.entry(id) != nil { outbox.apply(id, state: state) }
@@ -316,6 +320,9 @@ final class WatchStore: NSObject {
     /// UI-test and screenshot fixtures only.
     func loadFixture(snapshot: SupervisorWatchSnapshot, outbox: SupervisorActionOutbox, transcripts: [String: Transcript]) {
         self.snapshot = snapshot
+        if let glance = snapshot.glance, WatchGlanceFile.save(glance) {
+            WidgetCenter.shared.reloadTimelines(ofKind: WatchGlanceFile.kind)
+        }
         self.outbox = outbox
         self.transcripts = transcripts
         lastRecording = transcripts.keys.sorted().last

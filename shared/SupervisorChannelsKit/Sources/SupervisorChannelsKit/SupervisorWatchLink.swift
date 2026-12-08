@@ -42,6 +42,9 @@ public struct SupervisorWatchSnapshot: Codable, Equatable, Sendable {
     /// The phone's last word on Watch actions, so a Watch that missed a
     /// report still learns how each one ended.
     public var actionStates: [String: SupervisorActionState]
+    /// The counts for the Watch's complications and Smart Stack widget.
+    /// Optional: an older iPhone sends none, and the widget says so.
+    public var glance: SupervisorGlance?
 
     public init(generatedAt: Date = Date(), hubReachable: Bool, cards: [SupervisorWatchCard],
                 catchUp: SupervisorCatchUp? = nil, actionStates: [String: SupervisorActionState] = [:]) {
