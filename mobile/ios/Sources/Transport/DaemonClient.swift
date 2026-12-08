@@ -698,12 +698,19 @@ public actor DaemonClient {
     // state/scan/mode; the Supervisor screen maps both. On a question or an
     // action a 404 means that one item is gone and 409 that it was already
     // closed elsewhere -- `.notFound` / `.conflict`, as everywhere else.
-    public func fleetThreadDetail(key: String) async throws -> FleetThreadDetail {
+    public func fleetThreadDetail(key: String, limit: Int? = 30, before: String? = nil) async throws -> FleetThreadDetail {
         // One identity segment, never an arbitrary caller-supplied path.
         guard Self.isValidFleetThreadKey(key) else {
             throw DaemonError.malformedResponse
         }
-        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET")
+        var queryItems: [URLQueryItem] = []
+        if let limit {
+            queryItems.append(URLQueryItem(name: "limit", value: String(max(1, min(limit, 200)))))
+        }
+        if let before = before?.trimmingCharacters(in: .whitespacesAndNewlines), !before.isEmpty {
+            queryItems.append(URLQueryItem(name: "before", value: before))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET", queryItems: queryItems)
         request.timeoutInterval = 25
         let (data, _) = try await perform(request)
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread

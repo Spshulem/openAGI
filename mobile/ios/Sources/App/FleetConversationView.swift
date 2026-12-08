@@ -4,6 +4,57 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+enum FleetConversationMerge {
+    static func prependOlder(
+        existing: FleetConversation,
+        olderPage: FleetConversation
+    ) -> (conversation: FleetConversation, addedCount: Int) {
+        var seenIDs = Set<String>()
+        var combined: [FleetConversationMessage] = []
+        combined.reserveCapacity(olderPage.messages.count + existing.messages.count)
+
+        var addedCount = 0
+        let existingIDs = Set(existing.messages.compactMap { $0.id.isEmpty ? nil : $0.id })
+
+        for message in olderPage.messages {
+            let key = message.id.isEmpty ? "\(message.role):\(message.text)" : message.id
+            guard seenIDs.insert(key).inserted else { continue }
+            if message.id.isEmpty || !existingIDs.contains(message.id) {
+                addedCount += 1
+            }
+            combined.append(message)
+        }
+        for message in existing.messages {
+            let key = message.id.isEmpty ? "\(message.role):\(message.text)" : message.id
+            guard seenIDs.insert(key).inserted else { continue }
+            combined.append(message)
+        }
+
+        let resolvedHasOlder: Bool
+        if addedCount == 0 {
+            resolvedHasOlder = false
+        } else if let explicit = olderPage.hasOlder {
+            resolvedHasOlder = explicit
+        } else {
+            resolvedHasOlder = olderPage.truncated
+        }
+
+        let nextOldestID = olderPage.oldestMessageId
+            ?? combined.first(where: { !$0.id.isEmpty })?.id
+            ?? existing.oldestMessageId
+
+        let merged = FleetConversation(
+            messages: combined,
+            truncated: resolvedHasOlder,
+            unavailableReason: existing.unavailableReason ?? olderPage.unavailableReason,
+            hasOlder: resolvedHasOlder,
+            oldestMessageId: nextOldestID,
+            totalCount: olderPage.totalCount ?? existing.totalCount
+        )
+        return (merged, addedCount)
+    }
+}
+
 struct FleetConversationView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
@@ -23,6 +74,9 @@ struct FleetConversationView: View {
     @State private var activeThread: FleetThread
     @State private var detail: FleetThreadDetail?
     @State private var loading = false
+    @State private var loadingOlder = false
+    @State private var olderLoadError: String?
+    @State private var suppressBottomScroll = false
     @State private var error: String?
     @State private var requestID = UUID()
 
@@ -169,7 +223,11 @@ struct FleetConversationView: View {
                         proxy.scrollTo("conversation-bottom", anchor: .bottom)
                     }
                     .onChange(of: detail?.conversation?.messages.count) { _, _ in
-                        proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                        if suppressBottomScroll {
+                            suppressBottomScroll = false
+                        } else {
+                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                        }
                     }
                     .safeAreaInset(edge: .bottom) {
                         bottomReplyBar(proxy: proxy)
@@ -247,6 +305,8 @@ struct FleetConversationView: View {
         .task(id: activeThread.key + "|" + model.credentials.server.absoluteString) {
             dictation.stop()
             error = nil
+            olderLoadError = nil
+            loadingOlder = false
             settingsNote = nil
             // Hydrate immediately from cache so reopening or switching tabs never blanks.
             detail = model.cachedThreadDetails[activeThread.key]
@@ -447,9 +507,21 @@ struct FleetConversationView: View {
         if let conversation = detail?.conversation {
             if let reason = conversation.unavailableReason {
                 Text(reason).font(Theme.Typography.secondary).foregroundStyle(Theme.muted)
-            } else if conversation.truncated {
-                Text("Recent conversation · earlier messages may be outside this view.")
-                    .font(Theme.Typography.caption).foregroundStyle(Theme.muted)
+            } else if conversation.hasOlder == true || conversation.truncated {
+                loadEarlierMessagesControl(conversation: conversation)
+            }
+            if let olderLoadError {
+                HStack(spacing: 8) {
+                    Text(olderLoadError)
+                        .font(.caption)
+                        .foregroundStyle(Theme.alert)
+                    Button("Retry") {
+                        Task { await loadEarlierMessages() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentPalette.color)
+                    .buttonStyle(.plain)
+                }
             }
             let cleanedMessages = cleanedDetailMessages
             ForEach(cleanedMessages) { message in
@@ -880,6 +952,45 @@ struct FleetConversationView: View {
         }
     }
 
+    private func loadEarlierMessagesControl(conversation: FleetConversation) -> some View {
+        let loaded = cleanedDetailMessages.count
+        let remainingHint: String? = {
+            guard let total = conversation.totalCount, total > loaded else { return nil }
+            let remaining = total - loaded
+            return "\(remaining) earlier"
+        }()
+
+        return HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            Button {
+                Task { await loadEarlierMessages() }
+            } label: {
+                HStack(spacing: 6) {
+                    if loadingOlder {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: Theme.compactIconSize, weight: .medium))
+                    }
+                    Text(loadingOlder
+                         ? "Loading earlier messages…"
+                         : (remainingHint.map { "Load earlier messages (\($0))" } ?? "Load earlier messages"))
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(Theme.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+            }
+            .buttonStyle(.plain)
+            .disabled(loadingOlder)
+            .accessibilityIdentifier("conversation-load-earlier")
+            Spacer(minLength: 0)
+        }
+    }
+
     private func load() async {
         let request = UUID()
         let targetKey = activeThread.key
@@ -888,7 +999,7 @@ struct FleetConversationView: View {
         error = nil
         defer { if requestID == request { loading = false } }
         do {
-            let fresh = try await model.client.fleetThreadDetail(key: targetKey)
+            let fresh = try await model.client.fleetThreadDetail(key: targetKey, limit: 30)
             try Task.checkCancellation()
             guard requestID == request, activeThread.key == targetKey else { return }
             detail = fresh
@@ -902,6 +1013,40 @@ struct FleetConversationView: View {
         } catch {
             if requestID == request, activeThread.key == targetKey {
                 self.error = "Couldn’t read this conversation. Check the connection and try again."
+            }
+        }
+    }
+
+    private func loadEarlierMessages() async {
+        guard !loadingOlder, let currentDetail = detail, let currentConversation = currentDetail.conversation else { return }
+        let targetKey = activeThread.key
+        let cursor = currentConversation.oldestMessageId
+            ?? currentConversation.messages.first(where: { !$0.id.isEmpty })?.id
+        loadingOlder = true
+        olderLoadError = nil
+        defer { loadingOlder = false }
+        do {
+            let olderDetail = try await model.client.fleetThreadDetail(key: targetKey, limit: 40, before: cursor)
+            try Task.checkCancellation()
+            guard activeThread.key == targetKey else { return }
+            guard let olderConversation = olderDetail.conversation else {
+                var updated = currentDetail
+                updated.conversation?.hasOlder = false
+                updated.conversation?.truncated = false
+                detail = updated
+                model.cachedThreadDetails[targetKey] = updated
+                return
+            }
+            let merged = FleetConversationMerge.prependOlder(existing: currentConversation, olderPage: olderConversation)
+            suppressBottomScroll = true
+            var updated = currentDetail
+            updated.conversation = merged.conversation
+            detail = updated
+            model.cachedThreadDetails[targetKey] = updated
+        } catch is CancellationError {
+        } catch {
+            if activeThread.key == targetKey {
+                olderLoadError = "Couldn't load earlier messages."
             }
         }
     }

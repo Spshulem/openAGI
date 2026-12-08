@@ -26,6 +26,7 @@ struct CompletionControl: View {
 // are optional so the same row can be used read-only (e.g. inside a
 // clarification's linked-task reference) without a control.
 struct TaskRow: View {
+    var taskID: String? = nil
     let title: String
     let secondaryText: String?
     let secondaryIsAlert: Bool
@@ -58,6 +59,8 @@ struct TaskRow: View {
             }
         }
         .frame(minHeight: 44)
+        .onChange(of: taskID) { _, _ in isDone = false }
+        .onChange(of: title) { _, _ in isDone = false }
     }
 }
 

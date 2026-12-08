@@ -123,7 +123,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules
+        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, search
         var id: String { rawValue }
     }
 
@@ -432,6 +432,12 @@ struct SupervisorView: View {
                 // Board, Model and Settings in More; channels in the chips;
                 // tasks in the Tasks tab.
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if !isUITesting {
+                        Button("Search", systemImage: "magnifyingglass") {
+                            activeSheet = .search
+                        }
+                        .accessibilityIdentifier("open-mobile-search")
+                    }
                     activeSessionsPill
                     Button("Conversations", systemImage: "text.bubble") {
                         if let onOpenConversations {
@@ -508,7 +514,12 @@ struct SupervisorView: View {
         .onChange(of: displayedCards.map(\.id)) { previous, _ in
             reconcileFocus(previousIDs: previous)
         }
-        .onAppear { restoreFocusIfNeeded() }
+        .onAppear {
+            if state == nil, let cached = model.latestFleetState {
+                state = cached
+            }
+            restoreFocusIfNeeded()
+        }
         // Another Supervisor conversation was picked (this view stays): its
         // own saved target, never the previous conversation's.
         .onChange(of: conversation.identity) { _, _ in
@@ -582,12 +593,18 @@ struct SupervisorView: View {
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
+            case .search:
+                MobileSearchSheet()
+                    .environment(model)
             case .board, .sessions:
                 ActiveSessionsSheet(
                     state: state,
                     initialMode: initialBrowseMode,
                     scanning: scanning || state?.running == true,
+                    isLoadingState: state == nil && loadError == nil,
+                    loadErrorMessage: loadError.map { SupervisorFormat.errorCopy($0).headline },
                     onScan: { Task { await scan() } },
+                    onRetryRefresh: { Task { await refresh() } },
                     onAcceptState: { fresh in accept(nextSequence(), fresh) },
                     onSelectThread: { thread in
                         activeSheet = nil
@@ -849,11 +866,14 @@ struct SupervisorView: View {
                     .frame(height: Theme.hairlineWidth)
                 if projectsSegment == 0 {
                     ActiveSessionsSheet(
-                        state: state,
+                        state: state ?? model.latestFleetState,
                         initialMode: .themes,
                         embeddedInWorkspace: true,
                         scanning: scanning || state?.running == true,
+                        isLoadingState: state == nil && model.latestFleetState == nil && loadError == nil,
+                        loadErrorMessage: loadError.map { SupervisorFormat.errorCopy($0).headline },
                         onScan: { Task { await scan() } },
+                        onRetryRefresh: { Task { await refresh() } },
                         onAcceptState: { fresh in accept(nextSequence(), fresh) },
                         onSelectThread: { thread in
                             openThread = ThreadPresentation(thread: thread)
@@ -863,6 +883,14 @@ struct SupervisorView: View {
                             openDirectConversation(thread)
                         }
                     )
+                    .onAppear {
+                        if state == nil, let cached = model.latestFleetState {
+                            state = cached
+                        }
+                        if state == nil || model.latestFleetHierarchy == nil {
+                            Task { await refresh() }
+                        }
+                    }
                 } else {
                     CodingProjectsView(embedded: true)
                 }
@@ -3598,7 +3626,10 @@ private struct ActiveSessionsSheet: View {
     var initialMode: BoardBrowseMode = .themes
     var embeddedInWorkspace: Bool = false
     let scanning: Bool
+    var isLoadingState: Bool = false
+    var loadErrorMessage: String? = nil
     let onScan: () -> Void
+    var onRetryRefresh: (() -> Void)? = nil
     var onAcceptState: ((FleetState) -> Void)? = nil
     let onSelectThread: (FleetThread) -> Void
     var onOpenConversation: ((FleetThread) -> Void)? = nil
@@ -3633,7 +3664,10 @@ private struct ActiveSessionsSheet: View {
         initialMode: BoardBrowseMode = .themes,
         embeddedInWorkspace: Bool = false,
         scanning: Bool,
+        isLoadingState: Bool = false,
+        loadErrorMessage: String? = nil,
         onScan: @escaping () -> Void,
+        onRetryRefresh: (() -> Void)? = nil,
         onAcceptState: ((FleetState) -> Void)? = nil,
         onSelectThread: @escaping (FleetThread) -> Void,
         onOpenConversation: ((FleetThread) -> Void)? = nil
@@ -3642,7 +3676,10 @@ private struct ActiveSessionsSheet: View {
         self.initialMode = initialMode
         self.embeddedInWorkspace = embeddedInWorkspace
         self.scanning = scanning
+        self.isLoadingState = isLoadingState
+        self.loadErrorMessage = loadErrorMessage
         self.onScan = onScan
+        self.onRetryRefresh = onRetryRefresh
         self.onAcceptState = onAcceptState
         self.onSelectThread = onSelectThread
         self.onOpenConversation = onOpenConversation
@@ -3755,6 +3792,9 @@ private struct ActiveSessionsSheet: View {
             browseMode = next
         }
         .task {
+            if hierarchy == nil, let cached = model.latestFleetHierarchy {
+                hierarchy = cached
+            }
             await loadHierarchy()
         }
         .task(id: browseMode) {
@@ -3994,11 +4034,34 @@ private struct ActiveSessionsSheet: View {
 
     @ViewBuilder
     private func themesContent(isWide: Bool) -> some View {
-        if loadingHierarchy && hierarchy == nil {
+        let effectiveHierarchy = hierarchy ?? model.latestFleetHierarchy
+        if (loadingHierarchy || isLoadingState) && effectiveHierarchy == nil && threads.isEmpty {
             Section {
-                ProgressView("Loading projects & themes…")
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Loading live projects…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    ForEach(0..<3, id: \.self) { _ in
+                        HStack(spacing: 10) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Theme.surfaceFill)
+                                .frame(width: 130, height: 14)
+                            Spacer()
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Theme.surfaceFill)
+                                .frame(width: 54, height: 12)
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .redacted(reason: .placeholder)
+                }
+                .padding(.vertical, 6)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
         } else if let project = activeProject {
             if embeddedInWorkspace {
@@ -4172,9 +4235,9 @@ private struct ActiveSessionsSheet: View {
                     }
                 }
             }
-        } else if let hierarchy, !hierarchy.projects.isEmpty {
-            Section("Active Projects (\(hierarchy.projects.count))") {
-                ForEach(hierarchy.projects) { project in
+        } else if let effectiveHierarchy, !effectiveHierarchy.projects.isEmpty {
+            Section("Active Projects (\(effectiveHierarchy.projects.count))") {
+                ForEach(effectiveHierarchy.projects) { project in
                     let isSelected = selectedProjectId == project.id
                     Button {
                         selectedProjectId = project.id
@@ -4244,19 +4307,93 @@ private struct ActiveSessionsSheet: View {
                     .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                 }
             }
-        } else {
-            Section("Projects & Themes") {
-                Text("Switch to Sessions or tap Reload Projects to populate project themes.")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.muted)
+        } else if !threads.isEmpty {
+            let grouped = Dictionary(grouping: threads) { thread in
+                SupervisorChannelGrouping.normalizeProject(explicit: thread.project, repo: thread.repo, workspace: thread.workspace)
+            }
+            let sortedNames = grouped.keys.sorted { lhs, rhs in
+                let lCount = grouped[lhs]?.count ?? 0
+                let rCount = grouped[rhs]?.count ?? 0
+                if lCount != rCount { return lCount > rCount }
+                return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            }
+            Section("Live Projects (\(sortedNames.count))") {
+                ForEach(sortedNames, id: \.self) { projectName in
+                    let projectThreads = grouped[projectName] ?? []
+                    let runningCount = projectThreads.filter { $0.live || $0.state == "running" || $0.state == "local-verify" }.count
+                    Button {
+                        if let first = projectThreads.first {
+                            selectThread(first, isWide: isWide)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("#")
+                                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 14, alignment: .center)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(projectName)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                if let latest = projectThreads.first {
+                                    Text(SupervisorFormat.name(latest))
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.muted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            if runningCount > 0 {
+                                Text("\(runningCount) active")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(accentPalette.color)
+                            } else {
+                                Text("\(projectThreads.count) chats")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-                Button(loadingHierarchy ? "Loading…" : "Reload Projects") {
-                    Task { await loadHierarchy() }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                 }
-                .foregroundStyle(accentPalette.color)
-                .buttonStyle(.plain)
-                .disabled(loadingHierarchy)
+            }
+        } else {
+            Section("Live Projects") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(loadErrorMessage ?? "No live projects loaded yet.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.ink)
+                    Text("Check your connection or retry to pull active coding projects from your Mac or hub.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                    HStack(spacing: 10) {
+                        Button {
+                            onRetryRefresh?()
+                            Task { await loadHierarchy() }
+                        } label: {
+                            Label(loadingHierarchy ? "Retrying…" : "Retry", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(loadingHierarchy)
+
+                        Button("Scan now") {
+                            onScan()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(scanning)
+                    }
+                }
+                .padding(.vertical, 6)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             }
@@ -4554,18 +4691,18 @@ private struct ActiveSessionsSheet: View {
 
     private func loadHierarchy() async {
         guard !loadingHierarchy else { return }
+        if hierarchy == nil, let cached = model.latestFleetHierarchy {
+            hierarchy = cached
+        }
         loadingHierarchy = true
         defer { loadingHierarchy = false }
         do {
             let loaded = try await model.client.fleetHierarchy(limit: 40)
             hierarchy = loaded
-            if loaded.projects.isEmpty && browseMode == .themes {
-                browseMode = .sessions
-            }
+            model.latestFleetHierarchy = loaded
         } catch {
-            if hierarchy == nil && browseMode == .themes {
-                browseMode = .sessions
-            }
+            // Keep cached hierarchy or let themesContent render thread-derived
+            // live projects / Retry card without silently discarding Live Projects.
         }
     }
 
