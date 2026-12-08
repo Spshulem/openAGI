@@ -7,11 +7,11 @@ import XCTest
 @MainActor
 final class ComposerKeyHandlingTests: XCTestCase {
   func testOnlyShiftReturnStartsANewLine() {
-    XCTAssertTrue(ComposerKeyHandling.insertsNewline(.shift))
-    XCTAssertFalse(ComposerKeyHandling.insertsNewline([]), "Return sends")
-    XCTAssertFalse(ComposerKeyHandling.insertsNewline(.option), "⌥↩ keeps its send-with-the-other-behavior meaning")
-    XCTAssertFalse(ComposerKeyHandling.insertsNewline(.command), "⌘↩ keeps its save meaning")
-    XCTAssertFalse(ComposerKeyHandling.insertsNewline([.shift, .command]))
+    XCTAssertTrue(ComposerKeyHandling.insertsNewline(EventModifiers.shift))
+    XCTAssertFalse(ComposerKeyHandling.insertsNewline(EventModifiers()), "Return sends")
+    XCTAssertFalse(ComposerKeyHandling.insertsNewline(EventModifiers.option), "⌥↩ keeps its send-with-the-other-behavior meaning")
+    XCTAssertFalse(ComposerKeyHandling.insertsNewline(EventModifiers.command), "⌘↩ keeps its save meaning")
+    XCTAssertFalse(ComposerKeyHandling.insertsNewline(EventModifiers([.shift, .command])))
     // The same rule for AppKit's flags (caps lock and the like ignored).
     XCTAssertTrue(ComposerKeyHandling.insertsNewline(NSEvent.ModifierFlags([.shift, .capsLock])))
     XCTAssertFalse(ComposerKeyHandling.insertsNewline(NSEvent.ModifierFlags([.shift, .option])))
