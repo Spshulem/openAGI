@@ -33,7 +33,12 @@ export function unwrapAntigravityPluginSessionId(rawSessionId) {
   if (!s.startsWith("plugin:")) return null;
   try {
     const parsed = JSON.parse(s.slice("plugin:".length));
-    const convId = parsed?.data?.conversationId ?? parsed?.data?.threadId ?? parsed?.conversationId ?? null;
+    const convId = parsed?.data?.conversationId
+      ?? parsed?.data?.sessionId
+      ?? parsed?.data?.threadId
+      ?? parsed?.conversationId
+      ?? parsed?.sessionId
+      ?? null;
     return typeof convId === "string" && convId.trim() ? convId.trim() : null;
   } catch {
     return null;

@@ -9,7 +9,7 @@ import test from "node:test";
 import { AntigravityDirectDriver, buildAntigravitySpawnArgs } from "../src/coding/direct-runner/antigravity-direct.js";
 import { DirectRunnerManager } from "../src/coding/direct-runner/index.js";
 import { discoverCodingHarnesses, runImport } from "../src/coding/importers/index.js";
-import { scanPaseoSource } from "../src/coding/importers/paseo.js";
+import { scanPaseoSource, unwrapAntigravityPluginSessionId } from "../src/coding/importers/paseo.js";
 import { importPaseoSchedules, scanPaseoSchedules } from "../src/coding/importers/paseo-schedules.js";
 import { WriterLeaseManager } from "../src/coding/leases.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
@@ -719,4 +719,33 @@ test("CodingStore.readEvents tail-first chunked fast path handles 2,500+ line JS
   assert.equal(forward.hasMore, true);
   assert.equal(forward.oldestSeq, 2491);
   assert.equal(forward.newestSeq, 2495);
+});
+
+test("Real-world cutover regressions: unwrap plugin data.sessionId and batched store appends", async (t) => {
+  assert.equal(
+    unwrapAntigravityPluginSessionId('plugin:{"version":1,"data":{"sessionId":"e8b9db19-dae3-4406-84b6-81df9fff3df8"}}'),
+    "e8b9db19-dae3-4406-84b6-81df9fff3df8"
+  );
+  assert.equal(
+    unwrapAntigravityPluginSessionId('plugin:{"sessionId":"top-level-sess-1"}'),
+    "top-level-sess-1"
+  );
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-batch-reg-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const store = new CodingStore({ dataDir: tmp });
+  await store.ready;
+  const project = store.upsertProject({ name: "Batch", repoSlug: "acme/batch" });
+  const chat = store.createChat({ projectId: project.projectId, title: "Batched", provider: "codex" });
+  await store.runInBatch(async () => {
+    for (let i = 1; i <= 25; i += 1) {
+      await store.appendEvent(chat.chatId, { role: "user", text: `turn ${i}`, sourceEventKey: `b:${i}` }, { dedupe: true });
+    }
+  });
+  const updated = store.getChat(chat.chatId);
+  assert.equal(updated.eventCount, 25);
+  const page = store.readEvents(chat.chatId, { limit: 10 });
+  assert.equal(page.events.length, 10);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.oldestSeq, 16);
+  assert.equal(page.newestSeq, 25);
 });

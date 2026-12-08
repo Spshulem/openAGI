@@ -186,24 +186,54 @@ export function findAntigravityTranscriptPathSync(antigravityDir, conversationId
   return null;
 }
 
+const MAX_READ_SLICE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+
+function readBoundedRangeSync(fd, fileSize, startOffset, { maxBytes = DEFAULT_MAX_TRANSCRIPT_BYTES, fromHead = false } = {}) {
+  const remaining = Math.max(0, fileSize - startOffset);
+  if (remaining <= 0) return { buf: Buffer.alloc(0), readStart: startOffset, skippedPartialFirstLine: false };
+  const cap = Math.max(1024, Number(maxBytes) || DEFAULT_MAX_TRANSCRIPT_BYTES);
+  let readStart = startOffset;
+  let toRead = remaining;
+  let skippedPartialFirstLine = false;
+  if (remaining > cap) {
+    if (fromHead) {
+      toRead = cap;
+    } else {
+      readStart = fileSize - cap;
+      toRead = cap;
+      skippedPartialFirstLine = readStart > 0;
+    }
+  }
+  const buf = Buffer.allocUnsafe(toRead);
+  let offset = 0;
+  while (offset < toRead) {
+    const chunkLen = Math.min(MAX_READ_SLICE_BYTES, toRead - offset);
+    const n = fs.readSync(fd, buf, offset, chunkLen, readStart + offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  return { buf: offset < toRead ? buf.subarray(0, offset) : buf, readStart, skippedPartialFirstLine };
+}
+
 export function parseAntigravityTranscriptChunk(
   filePath,
-  { startByteOffset = 0, expectedInode = null, sessionId, includeThinking = false } = {}
+  { startByteOffset = 0, expectedInode = null, sessionId, includeThinking = false, maxBytes = DEFAULT_MAX_TRANSCRIPT_BYTES, fromHead = false } = {}
 ) {
   const stat = fs.statSync(filePath);
   const currentInode = Number(stat.ino) || 0;
   const inodeChanged = Boolean(expectedInode && currentInode && Number(expectedInode) !== currentInode);
-  const safeOffset = (inodeChanged || startByteOffset > stat.size) ? 0 : startByteOffset;
+  const initialOffset = (inodeChanged || startByteOffset > stat.size) ? 0 : startByteOffset;
 
   const fd = fs.openSync(filePath, "r");
   let buf = Buffer.alloc(0);
+  let safeOffset = initialOffset;
+  let skippedPartialFirstLine = false;
   try {
-    const len = stat.size - safeOffset;
-    if (len > 0) {
-      buf = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, buf, 0, len, safeOffset);
-      if (bytesRead < len) buf = buf.subarray(0, bytesRead);
-    }
+    const slice = readBoundedRangeSync(fd, stat.size, initialOffset, { maxBytes, fromHead });
+    buf = slice.buf;
+    safeOffset = slice.readStart;
+    skippedPartialFirstLine = slice.skippedPartialFirstLine;
   } finally {
     fs.closeSync(fd);
   }
@@ -221,7 +251,11 @@ export function parseAntigravityTranscriptChunk(
   let redactedTokens = 0;
 
   let pos = 0;
-  let committedByteOffset = safeOffset;
+  if (skippedPartialFirstLine) {
+    const firstNl = buf.indexOf(0x0a, 0);
+    pos = firstNl === -1 ? buf.length : firstNl + 1;
+  }
+  let committedByteOffset = safeOffset + pos;
   let lineIdx = 0;
 
   while (pos < buf.length) {

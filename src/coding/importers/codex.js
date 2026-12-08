@@ -202,20 +202,50 @@ function extractTextFromContent(content) {
     .trim();
 }
 
-export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expectedInode = null, sessionId } = {}) {
+const MAX_READ_SLICE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+
+function readBoundedRangeSync(fd, fileSize, startOffset, { maxBytes = DEFAULT_MAX_TRANSCRIPT_BYTES, fromHead = false } = {}) {
+  const remaining = Math.max(0, fileSize - startOffset);
+  if (remaining <= 0) return { buf: Buffer.alloc(0), readStart: startOffset, skippedPartialFirstLine: false };
+  const cap = Math.max(1024, Number(maxBytes) || DEFAULT_MAX_TRANSCRIPT_BYTES);
+  let readStart = startOffset;
+  let toRead = remaining;
+  let skippedPartialFirstLine = false;
+  if (remaining > cap) {
+    if (fromHead) {
+      toRead = cap;
+    } else {
+      readStart = fileSize - cap;
+      toRead = cap;
+      skippedPartialFirstLine = readStart > 0;
+    }
+  }
+  const buf = Buffer.allocUnsafe(toRead);
+  let offset = 0;
+  while (offset < toRead) {
+    const chunkLen = Math.min(MAX_READ_SLICE_BYTES, toRead - offset);
+    const n = fs.readSync(fd, buf, offset, chunkLen, readStart + offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  return { buf: offset < toRead ? buf.subarray(0, offset) : buf, readStart, skippedPartialFirstLine };
+}
+
+export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expectedInode = null, sessionId, maxBytes = DEFAULT_MAX_TRANSCRIPT_BYTES, fromHead = false } = {}) {
   const stat = fs.statSync(filePath);
   const currentInode = Number(stat.ino) || 0;
   const inodeChanged = Boolean(expectedInode && currentInode && Number(expectedInode) !== currentInode);
-  const safeOffset = (inodeChanged || startByteOffset > stat.size) ? 0 : startByteOffset;
+  const initialOffset = (inodeChanged || startByteOffset > stat.size) ? 0 : startByteOffset;
   const fd = fs.openSync(filePath, "r");
   let buf = Buffer.alloc(0);
+  let safeOffset = initialOffset;
+  let skippedPartialFirstLine = false;
   try {
-    const len = stat.size - safeOffset;
-    if (len > 0) {
-      buf = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, buf, 0, len, safeOffset);
-      if (bytesRead < len) buf = buf.subarray(0, bytesRead);
-    }
+    const slice = readBoundedRangeSync(fd, stat.size, initialOffset, { maxBytes, fromHead });
+    buf = slice.buf;
+    safeOffset = slice.readStart;
+    skippedPartialFirstLine = slice.skippedPartialFirstLine;
   } finally {
     fs.closeSync(fd);
   }
@@ -226,7 +256,11 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
   let redactedTokens = 0;
 
   let pos = 0;
-  let committedByteOffset = safeOffset;
+  if (skippedPartialFirstLine) {
+    const firstNl = buf.indexOf(0x0a, 0);
+    pos = firstNl === -1 ? buf.length : firstNl + 1;
+  }
+  let committedByteOffset = safeOffset + pos;
   let lineIdx = 0;
   while (pos < buf.length) {
     const nlIdx = buf.indexOf(0x0a, pos);
@@ -402,6 +436,9 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
   };
 }
 
+const CODEX_ROLLOUT_CACHE = new Map();
+const CODEX_ROLLOUT_CACHE_TTL_MS = 30_000;
+
 export function findCodexRolloutPathSync(codexHome, sessionId, knownSourcePath = null) {
   if (knownSourcePath) {
     try {
@@ -409,9 +446,22 @@ export function findCodexRolloutPathSync(codexHome, sessionId, knownSourcePath =
     } catch { /* fall through to sessions scan */ }
   }
   if (!sessionId || !codexHome) return null;
-  const sessionsDir = path.join(codexHome, "sessions");
-  const files = walkRolloutFiles(sessionsDir, []);
-  return files.find((f) => extractSessionIdFromFilename(f) === sessionId) ?? null;
+  const now = Date.now();
+  let entry = CODEX_ROLLOUT_CACHE.get(codexHome);
+  if (!entry || now - entry.at > CODEX_ROLLOUT_CACHE_TTL_MS) {
+    const sessionsDir = path.join(codexHome, "sessions");
+    const files = walkRolloutFiles(sessionsDir, []);
+    const byId = new Map();
+    for (const f of files) {
+      const sid = extractSessionIdFromFilename(f);
+      if (sid && !byId.has(sid)) byId.set(sid, f);
+    }
+    entry = { at: now, byId };
+    CODEX_ROLLOUT_CACHE.set(codexHome, entry);
+  }
+  const hit = entry.byId.get(sessionId) ?? null;
+  if (hit && fs.existsSync(hit)) return hit;
+  return null;
 }
 
 export function codexSessionExistsSync(codexHome, sessionId, knownSourcePath = null) {
@@ -509,8 +559,11 @@ export async function scanCodexSource({
     const archived = Boolean(row?.archived);
     if (!includeArchived && archived) continue;
 
-    // Peek metadata from rollout if not present in SQLite catalog.
-    const peek = rolloutPath ? parseCodexRolloutChunk(rolloutPath, { startByteOffset: 0, sessionId: id }) : null;
+    // Peek metadata from rollout head (64KB max) only when SQLite catalog is missing fields.
+    const needsPeek = Boolean(rolloutPath) && (!row?.cwd || !(row?.title || row?.name) || !row?.originator);
+    const peek = needsPeek
+      ? parseCodexRolloutChunk(rolloutPath, { startByteOffset: 0, sessionId: id, maxBytes: 65536, fromHead: true })
+      : null;
     if (peek?.redactedTokens) redactedTokens += peek.redactedTokens;
     const cwd = row?.cwd ?? peek?.meta?.cwd ?? null;
     const rawBranch = row?.git_branch ?? peek?.meta?.branch ?? null;
