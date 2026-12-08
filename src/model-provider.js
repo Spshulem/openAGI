@@ -478,7 +478,11 @@ export class AnthropicProvider {
       dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
     this.model = options.model ?? env.ANTHROPIC_MODEL ?? autoAnthropicDefault;
-    this.baseUrl = String(options.baseUrl ?? env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    const rawAnthropicBase = String(options.baseUrl ?? env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
+    // Anthropic SDKs and Claude CLI expect ANTHROPIC_BASE_URL without `/v1` (e.g.
+    // http://100.99.3.113:8318), while OpenAGI posts to `${baseUrl}/messages`.
+    // Append `/v1` when a bare origin/root URL is given so one env var works for both.
+    this.baseUrl = /\/v\d+$/i.test(rawAnthropicBase) ? rawAnthropicBase : `${rawAnthropicBase}/v1`;
     this.version = options.version ?? "2023-06-01";
     this.maxTokens = options.maxTokens ?? 4096;
     this.timeoutMs = options.timeoutMs ?? 120000;

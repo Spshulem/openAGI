@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AntigravityDirectDriver, buildAntigravitySpawnArgs } from "../src/coding/direct-runner/antigravity-direct.js";
+import { buildSafeChildEnv } from "../src/coding/direct-runner/codex-direct.js";
 import { DirectRunnerManager } from "../src/coding/direct-runner/index.js";
 import { discoverCodingHarnesses, runImport } from "../src/coding/importers/index.js";
 import { scanPaseoSource, unwrapAntigravityPluginSessionId } from "../src/coding/importers/paseo.js";
@@ -234,15 +235,21 @@ test("AntigravityDirectDriver builds spawn args, parses NDJSON stream, redacts s
     sessionId: "conv-123",
     model: "gemini-3-pro",
     effort: "high",
-    mode: "accept-edits"
+    mode: "accept-edits",
+    text: "Ship it"
   });
   assert.deepEqual(args, [
-    "--print",
     "--output-format", "stream-json",
-    "--input-format", "stream-json",
     "--conversation", "conv-123",
     "--model", "gemini-3-pro",
     "--effort", "high",
+    "--mode", "accept-edits",
+    "--print", "Ship it"
+  ]);
+  const argsNoText = buildAntigravitySpawnArgs({ sessionId: "conv-123" });
+  assert.deepEqual(argsNoText, [
+    "--output-format", "stream-json",
+    "--conversation", "conv-123",
     "--mode", "accept-edits"
   ]);
 
@@ -295,6 +302,83 @@ test("AntigravityDirectDriver builds spawn args, parses NDJSON stream, redacts s
   assert.ok(!receivedDeltas.join("").includes("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
   assert.ok(res.text.includes("Hello with "));
   assert.ok(res.text.includes("done"));
+});
+
+test("AntigravityDirectDriver parses native agy event-keyed init/step_update/result frames and rejects ERROR results", async () => {
+  const deltas = [];
+  const sessions = [];
+  const driver = new AntigravityDirectDriver({
+    env: { PATH: "/usr/bin" },
+    transportFactory: async () => ({
+      send() {},
+      onMessage(fn) {
+        queueMicrotask(() => {
+          fn({ event: "init", conversation_id: "agy-conv-77", init: { model: "Gemini 4 Carbon (Low)" } });
+          fn({ event: "step_update", step_update: { conversation_id: "agy-conv-77", step_index: 0, state: "DONE", step_type: "user_input" } });
+          fn({ event: "step_update", step_update: { conversation_id: "agy-conv-77", step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "PONG" } });
+          fn({ event: "step_update", step_update: { conversation_id: "agy-conv-77", step_index: 1, state: "DONE", step_type: "agent_response", text_delta: "\n" } });
+          fn({ event: "result", result: { conversation_id: "agy-conv-77", status: "SUCCESS", response: "PONG\n" } });
+        });
+        return () => {};
+      },
+      onError() { return () => {}; },
+      onExit() { return () => {}; },
+      interrupt() {},
+      close() {}
+    })
+  });
+
+  const ok = await driver.runTurn({
+    chatId: "chat_agy_native_1",
+    cwd: process.cwd(),
+    text: "Reply PONG",
+    onDelta: (d) => deltas.push(d.delta),
+    onSession: (sid) => sessions.push(sid)
+  });
+  assert.equal(ok.nativeSessionId, "agy-conv-77");
+  assert.equal(ok.resumeCommand, "agy --conversation agy-conv-77");
+  assert.equal(ok.text.trim(), "PONG");
+  assert.deepEqual(sessions, ["agy-conv-77"]);
+  assert.ok(deltas.join("").includes("PONG"));
+
+  const errDriver = new AntigravityDirectDriver({
+    env: { PATH: "/usr/bin" },
+    transportFactory: async () => ({
+      send() {},
+      onMessage(fn) {
+        queueMicrotask(() => {
+          fn({ event: "result", result: { conversation_id: "", status: "ERROR", response: "", error: "invalid model selection", finished_reason: "error" } });
+        });
+        return () => {};
+      },
+      onError() { return () => {}; },
+      onExit() { return () => {}; },
+      interrupt() {},
+      close() {}
+    })
+  });
+  await assert.rejects(
+    () => errDriver.runTurn({ chatId: "chat_agy_err_1", cwd: process.cwd(), text: "hi" }),
+    /invalid model selection/
+  );
+});
+
+test("buildSafeChildEnv allows CODEX_LB_API_KEY, CCODEX_HOME, ANTHROPIC_AUTH_TOKEN while blocking host secrets", () => {
+  const safe = buildSafeChildEnv({
+    PATH: "/usr/bin",
+    CODEX_LB_API_KEY: "lb-key-123",
+    CCODEX_HOME: "/home/dev/.ccodex",
+    ANTHROPIC_AUTH_TOKEN: "ant-auth-123",
+    CLAUDE_EFFORT: "medium",
+    OPENAGI_AUTH_TOKEN: "must-strip",
+    OPENAGI_INTERNAL_SECRET: "must-strip"
+  });
+  assert.equal(safe.CODEX_LB_API_KEY, "lb-key-123");
+  assert.equal(safe.CCODEX_HOME, "/home/dev/.ccodex");
+  assert.equal(safe.ANTHROPIC_AUTH_TOKEN, "ant-auth-123");
+  assert.equal(safe.CLAUDE_EFFORT, "medium");
+  assert.equal(safe.OPENAGI_AUTH_TOKEN, undefined);
+  assert.equal(safe.OPENAGI_INTERNAL_SECRET, undefined);
 });
 
 test("Takeover endpoints (single + batch), persistent allowlist, migration-audit, and non-destructive Paseo preservation", async (t) => {
