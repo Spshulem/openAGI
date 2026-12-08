@@ -4,7 +4,10 @@
 // so Android, push extensions, and older clients stay 100% compatible.
 
 import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
-import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
+import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse, isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction } from "./decision-view.js";
+import { extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
+
+export { isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction };
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
@@ -217,7 +220,12 @@ export function buildOwnerDecision(question, { kind = question?.kind ?? null, pr
   const action = primaryAction ? {
     op: primaryAction.op ?? null,
     ...(primaryAction.value != null ? { value: primaryAction.value } : {}),
-    ...(primaryAction.label ? { label: primaryAction.label } : {})
+    ...(primaryAction.label ? { label: primaryAction.label } : {}),
+    ...(primaryAction.requiresInput ? {
+      requiresInput: true,
+      ...(primaryAction.inputPrompt ? { inputPrompt: primaryAction.inputPrompt } : {}),
+      ...(primaryAction.inputPlaceholder ? { inputPlaceholder: primaryAction.inputPlaceholder } : {})
+    } : {})
   } : null;
   const remaining = itemIds.filter((id) => id !== activeItemId);
   const decisionItems = Array.isArray(question?.meta?.items)
@@ -473,30 +481,39 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
   const first = realOptions[0] ?? null;
   const second = realOptions[1] ?? null;
   const hasOpenThread = options.some((opt) => String(opt).toLowerCase() === "open thread");
+  const makeAnswerAction = (opt, destructiveRe) => {
+    const label = humanOptionLabel(opt);
+    const requiresInput = isInputSeekingActionLabel(opt) || isInputSeekingActionLabel(label);
+    return {
+      op: "answer",
+      label,
+      value: opt,
+      destructive: destructiveRe.test(opt),
+      ...(requiresInput ? {
+        requiresInput: true,
+        inputPrompt: buildInputPromptForAction(label, {
+          headline: ownerActionHeadline(question),
+          decisionFact: ownerDecisionFact(question),
+          askContext: question?.askContext ?? question?.body ?? null
+        }),
+        inputPlaceholder: buildInputPlaceholderForAction(label)
+      } : {})
+    };
+  };
   const primaryAction = first
-    ? {
-        op: "answer",
-        label: humanOptionLabel(first),
-        value: first,
-        destructive: /^(?:delete|destroy|wipe|close pr|stop)$/i.test(first)
-      }
+    ? makeAnswerAction(first, /^(?:delete|destroy|wipe|close pr|stop)$/i)
     : hasOpenThread
       ? { op: "open_chat", label: "Open chat", value: "open thread", destructive: false }
       : { ...DISMISS_ACTION };
 
   const secondaryAction = second && !["later", "dismiss"].includes(second.toLowerCase())
-    ? { op: "answer", label: humanOptionLabel(second), value: second, destructive: /^(?:delete|destroy|wipe)$/i.test(second) }
+    ? makeAnswerAction(second, /^(?:delete|destroy|wipe)$/i)
     : { ...LATER_ACTION };
 
   const extraActions = realOptions
     .slice(2, 4)
     .filter((opt) => !["later", "dismiss"].includes(opt.toLowerCase()))
-    .map((opt) => ({
-      op: "answer",
-      label: humanOptionLabel(opt),
-      value: opt,
-      destructive: /^(?:delete|destroy|wipe)$/i.test(opt)
-    }));
+    .map((opt) => makeAnswerAction(opt, /^(?:delete|destroy|wipe)$/i));
   const mentionsFixCi = [primaryAction, secondaryAction, ...extraActions]
     .some((a) => a && (a.op === "fix_ci" || /\bfix\s*ci\b/i.test(String(a.label ?? ""))));
   if ((ciState === "FAILURE" || ciState === "ERROR") && prRef && (question.threadKey || row?.key) && !mentionsFixCi && question.kind !== "prompt") {
@@ -1353,7 +1370,12 @@ export function buildSupervisorCard(
     itemName: decisionContext.itemName ?? sessionTitle
   });
   redactStringsInPlace(decisionView);
-  let aligned = alignActionsWithDecisionView(decisionView, { primaryAction, secondaryAction, extraActions });
+  let aligned = alignActionsWithDecisionView(decisionView, { primaryAction, secondaryAction, extraActions }, {
+    headline,
+    decisionQuestion: decisionView?.decision?.question ?? null,
+    decisionFact: ownerDecision?.decisionFact ?? null,
+    askContext: question?.askContext ?? question?.body ?? null
+  });
 
   // An ask carrying several independent questions is shown as those
   // questions (each with choices or free text, recommendation and what it
@@ -1647,54 +1669,18 @@ export function buildCatchUpSummary(cards = [], activeSummary = null) {
   return "All clear—no coding sessions need you right now.";
 }
 
-const JUNK_PROJECT_NAMES = new Set([
-  "general", "workspace", "workspaces", "worktree", "worktrees", "codex-worktrees",
-  "imported-history", "imported history", "history", "tmp", "temp", "private", "var",
-  "folders", "outputs", "migrated", "mac", "users", "home", "dev", "documents",
-  "downloads", "desktop", "repos", "projects", "code", "src", "main", "master", "smoke"
-]);
-
 function isJunkProjectToken(token) {
-  const clean = String(token ?? "").trim();
-  if (!clean) return true;
-  const lower = clean.toLowerCase();
-  if (JUNK_PROJECT_NAMES.has(lower)) return true;
-  if (OPAQUE_SESSION_ID_RE.test(clean)) return true;
-  if (/^\d{3,8}$/.test(clean)) return true;
-  if (/^[0-9a-f]{4,16}$/i.test(clean)) return true;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return true;
-  return false;
+  return isJunkProjectName(token);
 }
 
 function applyProjectAlias(name, aliases = null) {
   const clean = String(name ?? "").trim().replace(/^#/, "");
   if (!clean) return "general";
-  if (aliases && typeof aliases === "object") {
-    const slug = clean.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-    if (slug && typeof aliases[slug] === "string" && aliases[slug].trim()) {
-      return aliases[slug].trim();
-    }
-  }
-  return clean;
+  return normalizeProjectAlias(clean, aliases) || "general";
 }
 
 function extractProjectFromPath(rawPath) {
-  const clean = String(rawPath ?? "").trim().replace(/\/+$/, "");
-  if (!clean) return null;
-  const wtMatch = /\/(?:\.paseo|paseo)\/worktrees\/([^/]+)\/([^/]+)/.exec(clean)
-    ?? /\/conductor\/workspaces\/([^/]+)\/([^/]+)/.exec(clean)
-    ?? /\/([^/]+)\/\.conductor\/([^/]+)/.exec(clean);
-  if (wtMatch?.[1] && !isJunkProjectToken(wtMatch[1])) return wtMatch[1];
-  const repoMatch = /\/conductor\/repos\/([^/]+)/.exec(clean)
-    ?? /\/codex-worktrees\/[0-9a-f_-]+\/([^/]+)/i.exec(clean)
-    ?? /(?:\/Users\/[^/]+|\/home\/[^/]+)\/(?:Dev|Developer|Code|Projects|Repos)\/([^/]+)/i.exec(clean);
-  if (repoMatch?.[1] && !isJunkProjectToken(repoMatch[1])) return repoMatch[1];
-  if (/\/imported[- ]history(?:\/|$)/i.test(clean)) return null;
-  const base = clean.includes("/") ? clean.split("/").filter(Boolean).at(-1) : clean;
-  if (!base || isJunkProjectToken(base)) {
-    return null;
-  }
-  return base;
+  return extractProjectFromCwd(rawPath);
 }
 
 export function deriveCardProject(card = null, thread = null, orgOverride = null) {

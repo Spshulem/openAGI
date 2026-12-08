@@ -8,6 +8,15 @@ import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
 import { describeSchedule } from "../scheduled-prompt.js";
+import {
+  DEFAULT_PROJECT_ALIASES,
+  canonicalizeProjectName,
+  isGarbageProjectName,
+  isJunkProjectName,
+  normalizeProjectAlias
+} from "./project-normalize.js";
+
+export { DEFAULT_PROJECT_ALIASES, canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
 
 const PROJECT_PRIORITY_RANK = Object.freeze({ asap: 3, critical: 3, high: 2, normal: 1, low: 0 });
 
@@ -185,23 +194,8 @@ function deterministicColor(name) {
   return PASEO_LABEL_COLORS[Math.abs(hash) % PASEO_LABEL_COLORS.length];
 }
 
-const DEFAULT_PROJECT_ALIASES = Object.freeze({
-  bbapp: "BuildBetter"
-});
-
 function resolveProjectAlias(name, projectAliases = null) {
-  const clean = String(name ?? "").trim();
-  if (!clean) return "";
-  const key = clean.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const map = projectAliases && typeof projectAliases === "object"
-    ? { ...DEFAULT_PROJECT_ALIASES, ...projectAliases }
-    : DEFAULT_PROJECT_ALIASES;
-  for (const [alias, canonical] of Object.entries(map)) {
-    const normAlias = String(alias).toLowerCase().replace(/[^a-z0-9]/g, "");
-    const normCanon = String(canonical).toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (key === normAlias || key === normCanon) return String(canonical);
-  }
-  return clean;
+  return normalizeProjectAlias(name, projectAliases);
 }
 
 function displayProjectLabel(projectName, projectAliases = null) {
@@ -338,8 +332,30 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
   // without Paseo (or without Paseo workspace labels) get full Project/Theme
   // organization natively on the OpenAGI side.
   const workspacesById = new Map();
+  const projectMatchesFilter = (candidateName) => {
+    if (!project) return true;
+    const queryClean = String(project).trim();
+    const queryCanon = resolveProjectAlias(queryClean, projectAliases);
+    const candCanon = resolveProjectAlias(candidateName, projectAliases);
+    return slugify(queryClean) === slugify(candidateName)
+      || slugify(queryCanon) === slugify(candCanon)
+      || String(candidateName ?? "").toLowerCase().includes(queryClean.toLowerCase())
+      || candCanon.toLowerCase().includes(queryClean.toLowerCase());
+  };
   const ensureWorkspaceBucket = (rawName, base = {}) => {
-    const cleanName = String(rawName ?? "").trim().replace(/^#/, "");
+    const rawClean = String(rawName ?? "").trim().replace(/^#/, "");
+    const isAutoBucket = base.source !== "openagi";
+    let cleanName = rawClean;
+    if (isAutoBucket && (!cleanName || isGarbageProjectName(cleanName))) {
+      cleanName = canonicalizeProjectName({
+        repo: base.repo ?? null,
+        cwd: base.defaultTarget?.cwd ?? null,
+        aliases: projectAliases,
+        fallback: "General"
+      });
+    } else if (cleanName) {
+      cleanName = resolveProjectAlias(cleanName, projectAliases);
+    }
     const id = slugify(cleanName || base.id || "general");
     let ws = workspacesById.get(id);
     if (!ws) {
@@ -394,7 +410,7 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
   const customProjectsWithMatchers = [];
   for (const custom of org.projects ?? []) {
     if (!custom?.name) continue;
-    if (project && slugify(project) !== slugify(custom.name) && !custom.name.toLowerCase().includes(String(project).trim().toLowerCase())) {
+    if (!projectMatchesFilter(custom.name)) {
       continue;
     }
     const rawMatchers = Array.isArray(custom.matchers) ? custom.matchers.filter((m) => typeof m === "string" && m.trim()) : [];
@@ -435,8 +451,8 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
     const isPromoted = item.pinned === true || urgency === "asap" || urgency === "critical";
     if (!isPromoted) continue;
     const initName = String(item.customer || item.project || "").trim();
-    if (!initName || slugify(initName) === "general") continue;
-    if (project && slugify(project) !== slugify(initName) && !initName.toLowerCase().includes(String(project).trim().toLowerCase())) {
+    if (!initName || slugify(initName) === "general" || isGarbageProjectName(initName)) continue;
+    if (!projectMatchesFilter(initName)) {
       continue;
     }
     const matchers = item.customer ? [item.customer] : [];
@@ -500,8 +516,8 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         : [...(taskStore.tasks?.values?.() ?? [])].filter((tk) => !["completed", "cancelled"].includes(String(tk?.status ?? "").toLowerCase()));
       for (const tk of openTasks) {
         const taskProj = String(tk?.sourceMeta?.project ?? "").trim().replace(/^#/, "");
-        if (!taskProj || taskProj.toLowerCase() === "general") continue;
-        if (project && slugify(project) !== slugify(taskProj) && !taskProj.toLowerCase().includes(String(project).trim().toLowerCase())) {
+        if (!taskProj || taskProj.toLowerCase() === "general" || isGarbageProjectName(taskProj)) continue;
+        if (!projectMatchesFilter(taskProj)) {
           continue;
         }
         const bucket = ensureWorkspaceBucket(taskProj, { source: "openagi" });

@@ -3,6 +3,9 @@
 
 import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
+import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
+
+export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
 
 function extractPaseoAgentId(ref) {
   const s = String(ref ?? "").trim();
@@ -203,9 +206,17 @@ export function listCodingFleetThreads(
     const workspace = chat.workspaceId ? (workspacesById.get(chat.workspaceId) ?? null) : null;
     const cwd = workspace?.cwd ?? chat.executionBinding?.cwd ?? chat.metadata?.cwd ?? null;
     const repo = project?.repoSlug ?? null;
-    const workspaceName = workspace?.displayName
-      ?? project?.name
-      ?? (cwd ? path.basename(cwd) : "General");
+    const canonicalProject = canonicalizeProjectName({
+      project: project?.name ?? null,
+      repo,
+      workspace: workspace?.displayName ?? null,
+      cwd,
+      fallback: "General"
+    });
+    const rawWorkspaceName = typeof workspace?.displayName === "string" ? workspace.displayName.trim() : "";
+    const workspaceName = rawWorkspaceName && !isJunkProjectName(rawWorkspaceName)
+      ? normalizeProjectAlias(rawWorkspaceName)
+      : canonicalProject;
     const branch = chat.branch ?? workspace?.branch ?? null;
 
     let lastUserText = "";
@@ -254,6 +265,7 @@ export function listCodingFleetThreads(
       id: chat.chatId,
       title: chat.title || "OpenAGI chat",
       workspace: workspaceName,
+      project: canonicalProject,
       repo,
       branch,
       cwd,

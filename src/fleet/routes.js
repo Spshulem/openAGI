@@ -9,6 +9,7 @@ import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
 import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
 import { summarizeSupervisorActivity } from "./activity-summary.js";
+import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -279,6 +280,44 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     });
   }
 
+  const CUSTOM_INPUT_REQUIRED_ERROR = "This decision needs your specific answer — please type it instead of sending the placeholder label.";
+
+  function findCardForQuestion(currentState, id) {
+    return (currentState?.cards ?? []).find((c) => c?.id === id || c?.questionId === id) ?? null;
+  }
+
+  function resolveAnswerActionForCard(card, op, value) {
+    if (!card) return null;
+    const normOp = String(op ?? "primary").toLowerCase();
+    if (normOp === "primary") return card.primaryAction ?? null;
+    if (normOp === "secondary") return card.secondaryAction ?? null;
+    if (normOp === "answer") {
+      const target = typeof value === "string" ? value.trim().toLowerCase() : "";
+      const actions = [card.primaryAction, card.secondaryAction, ...(Array.isArray(card.extraActions) ? card.extraActions : [])].filter(Boolean);
+      return actions.find((a) => a.op === "answer" && (
+        !target
+        || String(a.value ?? "").trim().toLowerCase() === target
+        || String(a.label ?? "").trim().toLowerCase() === target
+      )) ?? null;
+    }
+    return null;
+  }
+
+  function customInputPromptFor({ action = null, label = "", card = null, open = null } = {}) {
+    return action?.inputPrompt
+      || buildInputPromptForAction(label || action?.label || action?.value || "", {
+        headline: card?.headline ?? open?.title ?? null,
+        decisionQuestion: card?.decisionView?.decision?.question ?? null,
+        decisionFact: card?.decisionFact ?? null,
+        askContext: open?.askContext ?? open?.body ?? null
+      });
+  }
+
+  function hasAdditionalUserInput(body) {
+    return [body?.clarification, body?.customInput, body?.instructions]
+      .some((s) => typeof s === "string" && s.trim().length > 0);
+  }
+
   async function handleQuestion(id, readBody, sendOptions) {
     const body = await readObject(readBody);
     if (!body) return fail(400, "Send a JSON object: { answer }, { reply }, { dismiss: true } or { reopen: true }.");
@@ -332,6 +371,23 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     if (!open) return fail(404, "No open question with that id.");
     const options = Array.isArray(open.options) ? open.options : [];
     if (answer !== "dismiss" && !options.includes(answer)) return fail(400, "Pick one of the question's options.");
+    if (answer === "Answer question" && typeof body.clarification === "string" && body.clarification.length > 2000) {
+      return fail(400, "Provide a clarification of 1 to 2000 characters.");
+    }
+    if (answer !== "dismiss" && !hasAdditionalUserInput(body)) {
+      const card = findCardForQuestion(current, id);
+      const matchedAction = resolveAnswerActionForCard(card, "answer", answer);
+      const matchesPlaceholderOption = options.some((opt) => String(opt ?? "").trim().toLowerCase() === answer.toLowerCase())
+        && isInputSeekingActionLabel(answer);
+      if (matchedAction?.requiresInput === true || matchesPlaceholderOption) {
+        const inputPrompt = customInputPromptFor({ action: matchedAction, label: answer, card, open });
+        return fail(400, CUSTOM_INPUT_REQUIRED_ERROR, {
+          ok: false,
+          code: "custom_input_required",
+          inputPrompt
+        });
+      }
+    }
     if (answer === "Answer question" && (typeof body.clarification !== "string" || !body.clarification.trim() || body.clarification.length > 2000)) {
       return fail(400, "Provide a clarification of 1 to 2000 characters.");
     }
@@ -1118,11 +1174,46 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, "idempotencyKey must be 8-160 letters, digits, _ . : or -.");
         }
         const runAct = async () => {
+          const currentState = state();
           if (expected) {
-            const stale = staleReason(state(), cardId, expected, { op, value });
+            const stale = staleReason(currentState, cardId, expected, { op, value });
             if (stale) {
               logCardActRejection({ route: "cards.act", cardId, op, status: 409, code: "stale", reason: stale.reason, detail: stale.detail, actor: resolvedActor, actorVia: resolvedActorVia });
               return fail(409, stale.detail, { code: "stale", reason: stale.reason, sent: false, state: state() });
+            }
+          }
+          const card = findCardForQuestion(currentState, cardId);
+          const openQId = card?.questionId ?? cardId;
+          const open = [...(currentState.questions ?? []), ...(currentState.snoozedQuestions ?? [])].find((q) => q?.id === openQId) ?? null;
+          const normalizedOp = String(op ?? "primary").toLowerCase();
+          const matchedAction = resolveAnswerActionForCard(card, normalizedOp, value);
+          const effectiveOp = (normalizedOp === "primary" || normalizedOp === "secondary")
+            ? String(matchedAction?.op ?? "answer").toLowerCase()
+            : normalizedOp;
+          if (effectiveOp === "answer" && !hasAdditionalUserInput(body)) {
+            const effectiveValue = (typeof value === "string" && value.trim())
+              ? value.trim()
+              : (typeof matchedAction?.value === "string" ? matchedAction.value.trim() : "");
+            const openOptions = Array.isArray(open?.options) ? open.options : [];
+            const matchesMatchedAction = Boolean(
+              matchedAction?.requiresInput === true
+              && (!effectiveValue
+                || effectiveValue.toLowerCase() === String(matchedAction.value ?? "").trim().toLowerCase()
+                || effectiveValue.toLowerCase() === String(matchedAction.label ?? "").trim().toLowerCase())
+            );
+            const matchesOpenPlaceholder = Boolean(
+              effectiveValue
+              && isInputSeekingActionLabel(effectiveValue)
+              && openOptions.some((opt) => String(opt ?? "").trim().toLowerCase() === effectiveValue.toLowerCase())
+            );
+            if (matchesMatchedAction || matchesOpenPlaceholder) {
+              const inputPrompt = customInputPromptFor({ action: matchedAction, label: effectiveValue, card, open });
+              logCardActRejection({ route: "cards.act", cardId, op, status: 400, code: "custom_input_required", detail: inputPrompt, actor: resolvedActor, actorVia: resolvedActorVia });
+              return fail(400, CUSTOM_INPUT_REQUIRED_ERROR, {
+                ok: false,
+                code: "custom_input_required",
+                inputPrompt
+              });
             }
           }
           const outcome = await supervisor.actCard(cardId, {
@@ -1280,7 +1371,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok(state());
       }
-      if (parts.length === 2 && parts[0] === "questions") {
+      if ((parts.length === 2 || (parts.length === 3 && parts[2] === "answer")) && parts[0] === "questions") {
         if (method !== "POST") return fail(405, "Use POST.");
         if (!ID_PATTERN.test(parts[1])) return fail(400, "Bad question id.");
         return await handleQuestion(parts[1], readBody, sendOptions);

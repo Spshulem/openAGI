@@ -7592,10 +7592,16 @@ export class FleetSupervisor {
         force: forceDeep,
         embedBudget: 0
       });
+      const postRefreshIndex = !forceDeep
+        ? await this.sessionIndex.searchHybrid(options.query, { limit, includeArchived })
+        : null;
+      const skipRecentClaudeScan = Boolean(!forceDeep && (postRefreshIndex?.confident || (postRefreshIndex?.results?.length ?? 0) >= 3));
       const archives = await collectArchiveThreads({
         query: options.query,
         homeDir,
-        includeRemotePaseoHosts: options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled)
+        includeRemotePaseoHosts: options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled),
+        skipRecentClaudeScan,
+        timeBudgetMs: forceDeep ? 2500 : 1200
       });
       threads = mergeThreadsWithArchives(threads, archives);
       const mergedDiscovered = [];
