@@ -1,20 +1,20 @@
 [
   {
     "channel" : "general",
-    "documentHeight" : 14792,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.05568791788303983,
+    "ink" : 0.05920048968829457,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "cold",
     "visibleHeight" : 819,
-    "visibleMinY" : 14042
+    "visibleMinY" : 12377
   },
   {
     "channel" : "general",
-    "documentHeight" : 14652,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06583482437140974,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r0-via-sessions-fast",
@@ -23,31 +23,31 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r0-via-sessions-fast+1s",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r1-via-needs-you-settled",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14652,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06583482437140974,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r2-via-tasks-fast",
@@ -56,31 +56,31 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r2-via-tasks-fast+1s",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r3-via-activity-settled",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14847,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06561823147189001,
+    "ink" : 0.06564177417835955,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r4-via-agent-chat-fast",
@@ -89,31 +89,31 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14792,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.05581033995668142,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r4-via-agent-chat-fast+1s",
     "visibleHeight" : 819,
-    "visibleMinY" : 14036
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r5-via-sessions-settled",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14652,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06583482437140974,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r6-via-needs-you-fast",
@@ -122,31 +122,31 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r6-via-needs-you-fast+1s",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r7-via-tasks-settled",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14652,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06583482437140974,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r8-via-activity-fast",
@@ -155,64 +155,64 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r8-via-activity-fast+1s",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14792,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.05581033995668142,
+    "ink" : 0.06564177417835955,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r9-via-agent-chat-settled",
     "visibleHeight" : 819,
-    "visibleMinY" : 14036
+    "visibleMinY" : 0
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.057816178547885864,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r10-via-sessions-fast",
     "visibleHeight" : 819,
-    "visibleMinY" : 13896
+    "visibleMinY" : 0
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r10-via-sessions-fast+1s",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "r11-via-needs-you-settled",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14214,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06583482437140974,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "scrolled-to-top",
@@ -221,53 +221,53 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "back-after-reading-old",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14693,
+    "documentHeight" : 13135,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06200207175816932,
+    "ink" : 0.06031641397495056,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "read-failed",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 14393,
+    "documentHeight" : 13135,
     "draft" : "draft kept across navigation",
-    "ink" : 0.05683680195875318,
+    "ink" : 0.06585836707787927,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "slow-read-in-flight",
     "visibleHeight" : 819,
-    "visibleMinY" : 13655
+    "visibleMinY" : 0
   },
   {
     "channel" : "general",
-    "documentHeight" : 14367,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.05982672568038422,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "slow-read-landed",
     "visibleHeight" : 819,
-    "visibleMinY" : 13629
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
     "documentHeight" : 439,
     "draft" : "draft kept across navigation",
-    "ink" : 0.018302100009417083,
+    "ink" : 0.018316225633298804,
     "messages" : 0,
     "scrollViewFound" : true,
     "step" : "empty-history",
@@ -276,35 +276,35 @@
   },
   {
     "channel" : "general",
-    "documentHeight" : 14667,
+    "documentHeight" : 13109,
     "draft" : "draft kept across navigation",
-    "ink" : 0.06165363970242019,
+    "ink" : 0.059967981919201434,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "history-back",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12371
   },
   {
     "channel" : "general",
-    "documentHeight" : 15087,
+    "documentHeight" : 13307,
     "draft" : "draft kept across navigation",
-    "ink" : 0.07207835012713061,
+    "ink" : 0.0696299086542989,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "window-slid",
     "visibleHeight" : 819,
-    "visibleMinY" : 13911
+    "visibleMinY" : 12569
   },
   {
     "channel" : "general",
-    "documentHeight" : 13222,
+    "documentHeight" : 13151,
     "draft" : "draft kept across navigation",
-    "ink" : 0.052726245409172236,
+    "ink" : 0.05660608343535173,
     "messages" : 60,
     "scrollViewFound" : true,
     "step" : "conversation-replaced",
     "visibleHeight" : 819,
-    "visibleMinY" : 12466
+    "visibleMinY" : 12413
   }
 ]
