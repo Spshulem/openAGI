@@ -10,6 +10,9 @@ import SwiftUI
 extension SupervisorCard {
     var needsYouDigest: SupervisorNeedsYouDigest {
         let pr = prContext?.ref ?? prRef
+        let prEvidence = pr.map {
+            GitHubPRLink.markdown(ref: $0, fallbackRepo: repo, explicitURL: prContext?.url ?? prUrl)
+        }
         // Where it stands: the hub's short current state, else what changed.
         // When both are there, what changed leads the evidence.
         let current = brief?.currentState
@@ -21,7 +24,7 @@ extension SupervisorCard {
             blocker: decisionFact,
             decision: brief?.decision,
             recommendation: recommendation ?? plan?.nextAction,
-            evidence: [current == nil ? nil : changed, agentSummary, pr.map { "Pull request \($0)" }]
+            evidence: [current == nil ? nil : changed, agentSummary, prEvidence]
         )
     }
 
@@ -41,7 +44,11 @@ extension SupervisorCard {
     }
 
     var needsYouPullRequestURL: URL? {
-        (prContext?.url ?? prUrl).flatMap { URL(string: $0) }
+        GitHubPRLink.url(
+            fromRef: prContext?.ref ?? prRef,
+            fallbackRepo: repo,
+            explicitURL: prContext?.url ?? prUrl
+        )
     }
 }
 

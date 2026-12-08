@@ -118,7 +118,7 @@ struct FleetOptionButtons: View {
     } else if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
       // A four-part decision card: one button per option, the recommended
       // one prominent, an admin bypass captioned.
-      NeedsYouDecisionButtons(buttons: decision.buttons) { button in
+      NeedsYouDecisionButtons(buttons: decision.buttons, inFlightOption: fleet.inFlightOption[question.id]) { button in
         Task { await fleet.answer(question, option: button.value) }
       }
     } else {
@@ -137,7 +137,14 @@ struct FleetOptionButtons: View {
       ) {
         Task { await fleet.answer(question, option: option) }
       } label: {
-        Text(question.label(for: option)).lineLimit(1)
+        if fleet.inFlightOption[question.id] == option {
+          HStack(spacing: 4) {
+            ProgressView().controlSize(.mini)
+            Text("Sending…")
+          }
+        } else {
+          Text(question.label(for: option)).lineLimit(1)
+        }
       }
     }
   }

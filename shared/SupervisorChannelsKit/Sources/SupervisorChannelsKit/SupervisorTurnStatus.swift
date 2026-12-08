@@ -29,10 +29,7 @@ public struct HubTurnProgress: Equatable, Sendable {
   /// Parses main's ISO-8601 times (with or without fractional seconds).
   public static func date(_ text: String?) -> Date? {
     guard let text, !text.isEmpty else { return nil }
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: text) { return date }
-    return ISO8601DateFormatter().date(from: text)
+    return CachedISO8601Parser.parse(text)
   }
 }
 

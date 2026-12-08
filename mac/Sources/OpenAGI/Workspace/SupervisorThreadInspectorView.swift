@@ -86,40 +86,64 @@ struct WorkspaceMilestoneStrip: View {
 struct WorkspaceLabelChipsRow: View {
   let labels: [SupervisorBoardLabel]
   @Binding var activeFilters: Set<String>
+  var fallbackRepo: String? = nil
+  var fallbackPRURL: String? = nil
 
   var body: some View {
     if !labels.isEmpty {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 5) {
           ForEach(labels) { item in
-            let isSelected = activeFilters.contains(item.raw.lowercased())
-            Button {
-              let key = item.raw.lowercased()
-              if isSelected {
-                activeFilters.remove(key)
-              } else {
-                activeFilters.insert(key)
+            if item.key == "pr",
+               let prURL = GitHubPRLink.url(fromRef: item.value, fallbackRepo: fallbackRepo, explicitURL: fallbackPRURL) {
+              Link(destination: prURL) {
+                HStack(spacing: 2) {
+                  Text(item.key)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                  Text("=")
+                    .foregroundStyle(WorkspaceTheme.muted.opacity(0.7))
+                  Text(item.value)
+                    .fontWeight(.semibold)
+                  Text("↗")
+                    .fontWeight(.semibold)
+                }
+                .font(.caption2.monospaced())
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(WorkspaceTheme.live.opacity(0.12), in: Capsule())
+                .foregroundStyle(WorkspaceTheme.live)
               }
-            } label: {
-              HStack(spacing: 2) {
-                Text(item.key)
-                  .foregroundStyle(isSelected ? .white.opacity(0.85) : WorkspaceTheme.muted)
-                Text("=")
-                  .foregroundStyle(isSelected ? .white.opacity(0.65) : WorkspaceTheme.muted.opacity(0.7))
-                Text(item.value)
-                  .fontWeight(.semibold)
+              .help("Open \(item.value) on GitHub")
+            } else {
+              let isSelected = activeFilters.contains(item.raw.lowercased())
+              Button {
+                let key = item.raw.lowercased()
+                if isSelected {
+                  activeFilters.remove(key)
+                } else {
+                  activeFilters.insert(key)
+                }
+              } label: {
+                HStack(spacing: 2) {
+                  Text(item.key)
+                    .foregroundStyle(isSelected ? .white.opacity(0.85) : WorkspaceTheme.muted)
+                  Text("=")
+                    .foregroundStyle(isSelected ? .white.opacity(0.65) : WorkspaceTheme.muted.opacity(0.7))
+                  Text(item.value)
+                    .fontWeight(.semibold)
+                }
+                .font(.caption2.monospaced())
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                  isSelected ? WorkspaceTheme.live : WorkspaceTheme.surfaceFill,
+                  in: Capsule()
+                )
+                .foregroundStyle(isSelected ? Color.white : WorkspaceTheme.ink)
               }
-              .font(.caption2.monospaced())
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(
-                isSelected ? WorkspaceTheme.live : WorkspaceTheme.surfaceFill,
-                in: Capsule()
-              )
-              .foregroundStyle(isSelected ? Color.white : WorkspaceTheme.ink)
+              .buttonStyle(.plain)
+              .help(isSelected ? "Clear filter \(item.raw)" : "Filter by \(item.raw)")
             }
-            .buttonStyle(.plain)
-            .help(isSelected ? "Clear filter \(item.raw)" : "Filter by \(item.raw)")
           }
         }
       }
@@ -185,6 +209,7 @@ struct SupervisorThreadInspectorView: View {
   @State private var showAttachMenu = false
   @State private var showConversation = false
   @State private var showPlanDetails = false
+  @State private var expandedDecision = false
   @State private var isPreviewingAdminMerge = false
   @State private var pendingAdminMerge: (question: FleetQuestion, consent: FleetAdminMergeConsent, detail: String)? = nil
   @FocusState private var replyFocused: Bool
@@ -316,6 +341,7 @@ struct SupervisorThreadInspectorView: View {
     .onChange(of: selection) { _, _ in
       showConversation = false
       showPlanDetails = false
+      expandedDecision = false
       pendingAdminMerge = nil
     }
     .alert(
@@ -380,12 +406,67 @@ struct SupervisorThreadInspectorView: View {
           }
         }
 
+        let fallbackRepo = resolvedFallbackRepo(question: q, card: card)
+        let fallbackPRURL = resolvedFallbackPRURL(card: card)
+        let sanitizedBody = Self.sanitizeTranscriptText(q.body)
+        let sanitizedContext = q.displayAskContext.map(Self.sanitizeTranscriptText)
         if let decision {
           // Goal, Status, Decision, Recommendation, then the buttons.
-          NeedsYouDecisionSections(presentation: decision, style: .full)
+          NeedsYouDecisionSections(
+            presentation: decision,
+            style: .full,
+            fallbackRepo: fallbackRepo,
+            fallbackPRURL: fallbackPRURL,
+            fullBody: sanitizedBody.isEmpty ? nil : sanitizedBody,
+            askContext: sanitizedContext?.isEmpty == false ? sanitizedContext : nil
+          )
         } else {
           NeedsYouSections(digest: digest, kinds: [.goal, .state, .blocker])
           NeedsYouSections(digest: digest, kinds: [.decision, .recommendation])
+          let hasFullExtra = (!sanitizedBody.isEmpty && (sanitizedBody.count > 160 || sanitizedBody.contains("\n")))
+            || (sanitizedContext?.isEmpty == false)
+          if hasFullExtra {
+            if expandedDecision {
+              VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+                if !sanitizedBody.isEmpty {
+                  Text("Full decision details")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(WorkspaceTheme.muted)
+                  WorkspaceMarkdownContent(
+                    blocks: WorkspaceMarkdownParser.parse(sanitizedBody),
+                    bodyFont: WorkspaceTheme.Typography.secondary,
+                    textColor: WorkspaceTheme.ink
+                  )
+                  .textSelection(.enabled)
+                }
+                if let ctx = sanitizedContext, !ctx.isEmpty, ctx != sanitizedBody {
+                  Text("Additional context")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(WorkspaceTheme.muted)
+                  WorkspaceMarkdownContent(
+                    blocks: WorkspaceMarkdownParser.parse(ctx),
+                    bodyFont: WorkspaceTheme.Typography.secondary,
+                    textColor: WorkspaceTheme.muted
+                  )
+                  .textSelection(.enabled)
+                }
+              }
+              .padding(WorkspaceTheme.Spacing.x3)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .workspaceCardSurface(cornerRadius: 10)
+            }
+            Button {
+              expandedDecision.toggle()
+            } label: {
+              Label(
+                expandedDecision ? "Show less" : "Show full decision",
+                systemImage: expandedDecision ? "chevron.up" : "chevron.down"
+              )
+              .font(.caption.weight(.medium))
+              .foregroundStyle(WorkspaceTheme.live)
+            }
+            .buttonStyle(.plain)
+          }
         }
 
         if let itemsCard = fleet.questionItemsCard(for: q) {
@@ -453,14 +534,23 @@ struct SupervisorThreadInspectorView: View {
         } else {
           NeedsYouSections(digest: digest, kinds: [.evidence])
         }
-        if let url = card?.prUrl.flatMap({ URL(string: $0) }) {
+        if let url = GitHubPRLink.url(
+          fromRef: card?.prRef ?? q.prRef ?? resolvedThread?.prRef ?? resolvedDetail?.pr?.ref,
+          fallbackRepo: fallbackRepo,
+          explicitURL: fallbackPRURL
+        ) {
           Link("Open pull request ↗", destination: url)
             .font(.caption)
         }
 
         let parsedLabels = SupervisorBoardLabel.extract(from: rawLabels)
         if !parsedLabels.isEmpty {
-          WorkspaceLabelChipsRow(labels: parsedLabels, activeFilters: $activeLabelFilters)
+          WorkspaceLabelChipsRow(
+            labels: parsedLabels,
+            activeFilters: $activeLabelFilters,
+            fallbackRepo: fallbackRepo,
+            fallbackPRURL: fallbackPRURL
+          )
         }
 
         if directThreadKey != nil {
@@ -479,6 +569,29 @@ struct SupervisorThreadInspectorView: View {
       .padding(WorkspaceTheme.Spacing.x4)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
+  }
+
+  private func resolvedFallbackRepo(question: FleetQuestion?, card: FleetCardBrief?) -> String? {
+    for candidate in [
+      resolvedThread?.repo,
+      GitHubPRLink.repo(fromRef: card?.prRef),
+      GitHubPRLink.repo(fromRef: question?.prRef),
+      GitHubPRLink.repo(fromRef: resolvedThread?.prRef),
+      GitHubPRLink.repo(fromRef: resolvedDetail?.pr?.ref),
+      GitHubPRLink.repo(fromRef: card?.prUrl),
+      GitHubPRLink.repo(fromRef: resolvedThread?.prURL),
+      GitHubPRLink.repo(fromRef: resolvedDetail?.pr?.url),
+      GitHubPRLink.repo(fromRef: resolvedActivity?.prRef)
+    ] {
+      if let clean = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+        return clean
+      }
+    }
+    return nil
+  }
+
+  private func resolvedFallbackPRURL(card: FleetCardBrief?) -> String? {
+    card?.prUrl ?? resolvedThread?.prURL ?? resolvedDetail?.pr?.url
   }
 
   /// "#atlas /Checkout · atlas · Checkout (Codex) · asked 3h ago".
@@ -639,7 +752,12 @@ struct SupervisorThreadInspectorView: View {
       }
 
       let parsedLabels = SupervisorBoardLabel.extract(from: rawLabels)
-      WorkspaceLabelChipsRow(labels: parsedLabels, activeFilters: $activeLabelFilters)
+      WorkspaceLabelChipsRow(
+        labels: parsedLabels,
+        activeFilters: $activeLabelFilters,
+        fallbackRepo: resolvedFallbackRepo(question: resolvedQuestion, card: resolvedQuestion.flatMap { fleet.cardBriefs[$0.id] }),
+        fallbackPRURL: resolvedFallbackPRURL(card: resolvedQuestion.flatMap { fleet.cardBriefs[$0.id] })
+      )
 
       actionStrip
     }
@@ -693,17 +811,6 @@ struct SupervisorThreadInspectorView: View {
               .font(.caption2)
               .foregroundStyle(WorkspaceTheme.muted)
               .lineLimit(1)
-          }
-        }
-        if let cardNote = fleet.notes[q.id], !cardNote.text.isEmpty {
-          HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: cardNote.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-              .font(.caption2)
-              .foregroundStyle(cardNote.isError ? WorkspaceTheme.alert : WorkspaceTheme.live)
-            Text(cardNote.text)
-              .font(.caption)
-              .foregroundStyle(cardNote.isError ? WorkspaceTheme.alert : WorkspaceTheme.muted)
-              .fixedSize(horizontal: false, vertical: true)
           }
         }
         HStack(spacing: 6) {
@@ -790,7 +897,7 @@ struct SupervisorThreadInspectorView: View {
       }
     } else if let decision = q.decisionPresentation(card: fleet.cardBriefs[q.id]) {
       // One button per option, the recommended one prominent.
-      NeedsYouDecisionButtons(buttons: decision.buttons) { button in
+      NeedsYouDecisionButtons(buttons: decision.buttons, inFlightOption: fleet.inFlightOption[q.id]) { button in
         Task { await fleet.answer(q, option: button.value) }
       }
       .disabled(busy)
@@ -803,6 +910,7 @@ struct SupervisorThreadInspectorView: View {
   private func legacyOptionButtons(_ q: FleetQuestion, busy: Bool) -> some View {
     ForEach(Array(q.tappableOptions.prefix(4).enumerated()), id: \.offset) { idx, opt in
       let handlesLocally = opt == "Answer question" || (opt == "Review plan" && q.plan != nil)
+      let isSendingThis = fleet.inFlightOption[q.id] == opt
       WorkspaceActionButton(prominent: idx == 0 && !q.risky, small: true) {
         if opt == "Answer question" {
           replyFocused = true
@@ -810,13 +918,21 @@ struct SupervisorThreadInspectorView: View {
           showPlanDetails.toggle()
         } else if let op = Self.mergeOp(option: opt, card: fleet.cardBriefs[q.id]) {
           // "merge" on a PR's merge card is its guarded Merge, never an answer.
-          Task { await fleet.mergeCard(q, op: op) }
+          Task { await fleet.mergeCard(q, op: op, optionKey: opt) }
         } else {
           Task { await fleet.answer(q, option: opt) }
         }
       } label: {
-        Text(q.label(for: opt))
-          .fixedSize()
+        if isSendingThis {
+          HStack(spacing: 5) {
+            ProgressView()
+              .controlSize(.mini)
+            Text("Sending…")
+          }
+        } else {
+          Text(q.label(for: opt))
+            .fixedSize()
+        }
       }
       .disabled(busy && !handlesLocally)
     }
@@ -848,8 +964,9 @@ struct SupervisorThreadInspectorView: View {
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  static func dedupedMessages(_ list: [FleetConversationMessage]) -> [FleetConversationMessage] {
+  static func dedupedMessages(_ list: [FleetConversationMessage], cap: Int? = nil) -> [FleetConversationMessage] {
     var out: [FleetConversationMessage] = []
+    out.reserveCapacity(list.count)
     var prevNorm: String? = nil
     var prevOwner: Bool? = nil
     for msg in list {
@@ -863,7 +980,10 @@ struct SupervisorThreadInspectorView: View {
       prevNorm = norm
       out.append(msg)
     }
-    return Array(out.suffix(40))
+    if let cap, cap > 0, out.count > cap {
+      return Array(out.suffix(cap))
+    }
+    return out
   }
 
   private var transcriptBody: some View {

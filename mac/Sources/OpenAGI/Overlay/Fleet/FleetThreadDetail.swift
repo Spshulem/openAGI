@@ -169,11 +169,26 @@ struct FleetConversation: Decodable, Equatable {
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let raw = ((try? c.decodeIfPresent([LossyValue<FleetConversationMessage>].self, forKey: .messages)) ?? [])
-    // Ids are list keys: a missing or repeated one gets its position.
+    // Deterministic fallback IDs when a hub omits ids or sends duplicates,
+    // so SwiftUI row identity and pagination merging stay stable across polls.
     var seen = Set<String>()
-    messages = raw.enumerated().compactMap { index, item in
+    var fallbackCounts: [String: Int] = [:]
+    messages = raw.compactMap { item in
       guard let message = item.value else { return nil }
-      let id = message.id.isEmpty || seen.contains(message.id) ? "#\(index)" : message.id
+      let id: String
+      if !message.id.isEmpty, !seen.contains(message.id) {
+        id = message.id
+      } else {
+        let baseKey = Self.stableFallbackID(role: message.role, at: message.at, text: message.text, occurrence: 0)
+        var occ = fallbackCounts[baseKey, default: 0]
+        var candidate = Self.stableFallbackID(role: message.role, at: message.at, text: message.text, occurrence: occ)
+        while seen.contains(candidate) {
+          occ += 1
+          candidate = Self.stableFallbackID(role: message.role, at: message.at, text: message.text, occurrence: occ)
+        }
+        fallbackCounts[baseKey] = occ + 1
+        id = candidate
+      }
       seen.insert(id)
       return FleetConversationMessage(id: id, role: message.role, text: message.text, at: message.at, actor: message.actor)
     }
@@ -184,6 +199,19 @@ struct FleetConversation: Decodable, Equatable {
     let rawOldest = (try? c.decodeIfPresent(String.self, forKey: .oldestMessageId))?.trimmingCharacters(in: .whitespacesAndNewlines)
     oldestMessageId = (rawOldest?.isEmpty ?? true) ? nil : rawOldest
     totalCount = try? c.decodeIfPresent(Int.self, forKey: .totalCount)
+  }
+
+  /// Deterministic FNV-1a 64-bit content/timestamp fallback ID so row identity
+  /// remains stable across polls, refreshes, and prepended history pages.
+  static func stableFallbackID(role: String, at: String?, text: String, occurrence: Int = 0) -> String {
+    var hash: UInt64 = 14695981039346656037
+    for byte in text.utf8 {
+      hash ^= UInt64(byte)
+      hash &*= 1099511628211
+    }
+    let stableHash = String(hash, radix: 16)
+    let base = "\(role)|\(at ?? "")|\(stableHash)"
+    return occurrence == 0 ? base : "\(base)#\(occurrence)"
   }
 
   /// Prepends an older page of messages in front of `self`, deduplicating by `id`
