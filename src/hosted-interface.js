@@ -42,6 +42,9 @@ import { CodingWriteRouter } from "./coding/write-router.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
 import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
+import { CodingAuthBroker } from "./coding/auth-broker.js";
+import { BrowserSessionBroker } from "./coding/browser/broker.js";
+import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
@@ -206,6 +209,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let codingChatQueue = null;
   let codingPaseoBridge = null;
   let codingDirectRunner = null;
+  let codingAuthBroker = options.codingAuthBroker ?? runtime.codingAuthBroker ?? null;
+  let codingBrowserBroker = options.codingBrowserBroker ?? null;
   const getCodingStore = () => {
     if (!codingStore) {
       codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
@@ -335,6 +340,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     return codingChatQueue;
   };
+  const getCodingAuthBroker = () => {
+    if (!codingAuthBroker) {
+      codingAuthBroker = new CodingAuthBroker({ dataDir });
+      if (runtime && !runtime.codingAuthBroker) runtime.codingAuthBroker = codingAuthBroker;
+    }
+    return codingAuthBroker;
+  };
+  const getCodingBrowserBroker = () => {
+    if (!codingBrowserBroker) {
+      codingBrowserBroker = new BrowserSessionBroker({
+        dataDir,
+        leaseManager: getCodingLeases(),
+        ...(options.codingBrowserOptions ?? {}),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingBrowserBroker;
+  };
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
@@ -404,6 +427,20 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       status: (...a) => getCodingDirectRunner().status(...a),
       startChat: (...a) => getCodingDirectRunner().startChat(...a)
     },
+    browserBroker: new Proxy({}, {
+      get(_target, prop) {
+        const target = getCodingBrowserBroker();
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    }),
+    authBroker: new Proxy({}, {
+      get(_target, prop) {
+        const target = getCodingAuthBroker();
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    }),
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
     localHostNodeId: () => localIdentity.nodeId,
     importerOptions: () => options.codingImporterOptions ?? {},
@@ -4101,8 +4138,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               : { via: "owner", nodeId: null });
         const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
           actor: codingActor.by,
-          principal: codingPrincipalSpec
+          principal: codingPrincipalSpec,
+          headers: req.headers
         });
+        if (result && result.rawBody !== undefined) {
+          res.writeHead(result.status ?? 200, result.headers ?? { "cache-control": "no-store" });
+          res.end(result.rawBody);
+          return;
+        }
         return sendJson(res, result.status, result.body);
       }
       if (pathname.startsWith("/fleet/api/")) {
@@ -5311,7 +5354,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   });
   // WS /device/model: the phone app's native model bridge (phone-only mode).
   const deviceModelRelay = attachDeviceModelRelay({ getAuthToken });
-  const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay] : [voiceRelay, deviceModelRelay] });
+  // WSS /coding/api/browser/sessions/:id/stream: live browser takeover & Private Login screencast/input relay.
+  const codingBrowserRelay = attachCodingBrowserRelay({
+    getBroker: () => getCodingBrowserBroker(),
+    nodeRegistry,
+    getAuthToken
+  });
+  const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay, codingBrowserRelay] : [voiceRelay, deviceModelRelay, codingBrowserRelay] });
   const app = {
     runtime,
     channels,
@@ -5462,7 +5511,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           .then(() => Promise.allSettled([
             Promise.resolve(codingChatQueue?.close?.()),
             Promise.resolve(codingDirectRunner?.close?.()),
-            Promise.resolve(codingDirectCapability?.close?.())
+            Promise.resolve(codingDirectCapability?.close?.()),
+            Promise.resolve(codingBrowserRelay?.close?.()),
+            Promise.resolve(codingBrowserBroker?.close?.())
           ]))
           .catch(() => {})
           .then(() => codingPaseoBridge?.close?.())

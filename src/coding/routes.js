@@ -5,6 +5,12 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
+import { CodingAuthBrokerError } from "./auth-broker.js";
+import { BrowserBrokerError } from "./browser/broker.js";
+import { BrowserEngineError } from "./browser/cdp-engine.js";
+import { PreviewProxyError } from "./browser/preview-proxy.js";
+import { BrowserProfileError } from "./browser/profiles.js";
+import { SteelAdapterError } from "./browser/steel-adapter.js";
 import { DirectRunnerError } from "./direct-runner/index.js";
 import { DirectWorktreeError } from "./direct-runner/worktree.js";
 import { exportCodingBundle } from "./export.js";
@@ -29,13 +35,15 @@ export function createCodingRoute({
   chatQueue = null,
   approvalStore = null,
   directRunner = null,
+  browserBroker = null,
+  authBroker = null,
   dataDir = null,
   nodeDispatch = null,
   localHostNodeId = () => "local",
   importerOptions = () => ({}),
   failoverCallbacks = () => ({})
 } = {}) {
-  return async function codingRoute(method, pathname, url, readBody, { actor = "owner", principal = null } = {}) {
+  return async function codingRoute(method, pathname, url, readBody, { actor = "owner", principal = null, headers = {} } = {}) {
     if (!pathname.startsWith(PREFIX)) return null;
     if (!store) return fail(503, "Coding workspace store is unavailable.");
 
@@ -469,6 +477,138 @@ export function createCodingRoute({
         }
       }
 
+      // /coding/api/browser/* (Slice 5: Browser Preview Proxy, Takeover, Private Login, Profile Vault & Audit)
+      if (parts[0] === "browser") {
+        if (!browserBroker) return fail(503, "Coding browser broker is unavailable.");
+
+        // GET /coding/api/browser/audit
+        if (parts.length === 2 && parts[1] === "audit") {
+          if (method !== "GET") return fail(405, "Use GET.");
+          const limit = Number(url?.searchParams?.get("limit") ?? 200);
+          const sessionId = url?.searchParams?.get("sessionId") || null;
+          const profileId = url?.searchParams?.get("profileId") || null;
+          return ok({ entries: browserBroker.vault.readAudit({ limit, sessionId, profileId }) });
+        }
+
+        // GET/POST /coding/api/browser/profiles & POST /coding/api/browser/profiles/:id/{revoke,logout}
+        if (parts[1] === "profiles") {
+          if (parts.length === 2) {
+            if (method === "GET") {
+              const projectId = url?.searchParams?.get("projectId") || null;
+              const includeRevoked = url?.searchParams?.get("includeRevoked") !== "0"
+                && url?.searchParams?.get("includeRevoked") !== "false";
+              return ok({ profiles: browserBroker.vault.listProfiles({ projectId, includeRevoked }) });
+            }
+            if (method === "POST") {
+              const body = (await readBody?.()) ?? {};
+              const profile = browserBroker.vault.createProfile({
+                ...body,
+                ownerId: body.ownerId ?? "owner",
+                actor
+              });
+              return ok({ profile }, 201);
+            }
+            return fail(405, "Use GET or POST.");
+          }
+          if (parts.length === 4 && (parts[3] === "revoke" || parts[3] === "logout")) {
+            if (method !== "POST") return fail(405, "Use POST.");
+            const profileId = decodeURIComponent(parts[2]);
+            const body = (await readBody?.()) ?? {};
+            const res = parts[3] === "revoke"
+              ? await browserBroker.vault.revokeProfile(profileId, { actor, reason: body.reason ?? "owner_revoked" })
+              : await browserBroker.vault.logoutProfile(profileId, { actor, reason: body.reason ?? "owner_logout_wipe" });
+            return ok(res);
+          }
+        }
+
+        // GET/POST /coding/api/browser/sessions & /coding/api/browser/sessions/:id[/{takeover,private-login,handback,input,act,save-profile,close}]
+        if (parts[1] === "sessions") {
+          if (parts.length === 2) {
+            if (method === "GET") {
+              const chatId = url?.searchParams?.get("chatId") || null;
+              const projectId = url?.searchParams?.get("projectId") || null;
+              const includeRevoked = url?.searchParams?.get("includeRevoked") === "1"
+                || url?.searchParams?.get("includeRevoked") === "true";
+              return ok({ sessions: browserBroker.listSessions({ chatId, projectId, includeRevoked }) });
+            }
+            if (method === "POST") {
+              const body = (await readBody?.()) ?? {};
+              const session = await browserBroker.openSession({
+                ...body,
+                actor,
+                hostNodeId: body.hostNodeId ?? (typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId))
+              });
+              return ok({ session }, 201);
+            }
+            return fail(405, "Use GET or POST.");
+          }
+          if (parts.length >= 3) {
+            const sessionId = decodeURIComponent(parts[2]);
+            if (parts.length === 3) {
+              if (method !== "GET") return fail(405, "Use GET.");
+              const session = browserBroker.getSession(sessionId);
+              if (!session) return fail(404, "session_not_found");
+              return ok({ session });
+            }
+            if (parts.length === 4) {
+              if (method !== "POST") return fail(405, "Use POST.");
+              const action = parts[3];
+              const body = (await readBody?.()) ?? {};
+              const device = body.device ?? (principal?.via === "phone" ? "iphone" : "web");
+              if (action === "takeover") {
+                const session = await browserBroker.takeover(sessionId, { actor, device });
+                return ok({ session });
+              }
+              if (action === "private-login") {
+                const session = await browserBroker.startPrivateLogin(sessionId, { actor, device });
+                return ok({ session });
+              }
+              if (action === "handback") {
+                const res = await browserBroker.handback(sessionId, { actor, device });
+                return ok(res);
+              }
+              if (action === "input") {
+                const res = await browserBroker.humanInput(sessionId, body, { actor, device });
+                return ok(res);
+              }
+              if (action === "act") {
+                const res = await browserBroker.agentAction(sessionId, body);
+                return ok(res);
+              }
+              if (action === "save-profile") {
+                const res = await browserBroker.saveSessionAsProfile(sessionId, { ...body, actor });
+                return ok(res, 201);
+              }
+              if (action === "close") {
+                const res = await browserBroker.closeSession(sessionId, { actor, reason: body.reason ?? "owner_closed" });
+                return ok(res);
+              }
+            }
+          }
+        }
+
+        // GET /coding/api/browser/preview/:id/*
+        if (parts[1] === "preview" && parts.length >= 3) {
+          if (method !== "GET" && method !== "HEAD") return fail(405, "Use GET or HEAD.");
+          const sessionId = decodeURIComponent(parts[2]);
+          const prefix = `/coding/api/browser/preview/${parts[2]}`;
+          const subPath = pathname.length > prefix.length ? pathname.slice(prefix.length) : "/";
+          const proxied = await browserBroker.proxyPreview(sessionId, {
+            subPath: subPath || "/",
+            search: url?.search ?? "",
+            method,
+            headers
+          });
+          return { status: proxied.status, headers: proxied.headers, rawBody: proxied.rawBody };
+        }
+
+        // Optional OAuth grant listing for inspection
+        if (parts.length === 2 && parts[1] === "auth-grants" && authBroker) {
+          if (method !== "GET") return fail(405, "Use GET.");
+          return ok({ grants: authBroker.listGrants() });
+        }
+      }
+
       // POST /coding/api/export (owner-only lossless export bundle)
       if (parts.length === 1 && parts[0] === "export") {
         if (method !== "POST") return fail(405, "Use POST.");
@@ -497,6 +637,12 @@ export function createCodingRoute({
         || err instanceof FailoverError
         || err instanceof DirectRunnerError
         || err instanceof DirectWorktreeError
+        || err instanceof BrowserBrokerError
+        || err instanceof BrowserProfileError
+        || err instanceof BrowserEngineError
+        || err instanceof PreviewProxyError
+        || err instanceof SteelAdapterError
+        || err instanceof CodingAuthBrokerError
       ) {
         return fail(err.status ?? 409, err.code ?? "conflict", { detail: err.message });
       }

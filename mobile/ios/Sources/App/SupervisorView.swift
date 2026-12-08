@@ -221,7 +221,26 @@ struct SupervisorView: View {
     }
 
     private var channelSummaries: [SupervisorChannelSummary] {
-        var base = SupervisorChannelGrouping.projectChannels(from: decisionItems, sessions: sessionBriefs)
+        let pinnedKeys = Set(
+            hierarchyProjects
+                .filter(\.pinned)
+                .map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).lowercased() }
+                .filter { !$0.isEmpty && $0 != "general" }
+        )
+        let preferredNames = hierarchyProjects.map {
+            SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo)
+        }
+        let displayMap = SupervisorChannelGrouping.canonicalProjectDisplayNames(
+            preferred: preferredNames,
+            items: decisionItems,
+            sessions: sessionBriefs
+        )
+        var base = SupervisorChannelGrouping.projectChannels(
+            from: decisionItems,
+            sessions: sessionBriefs,
+            pinnedProjects: pinnedKeys,
+            preferredDisplayNames: preferredNames
+        )
         var seen = Set(base.map { ch -> String in
             if case let .project(name) = ch.kind { return name.lowercased() }
             return ch.displayName.lowercased()
@@ -230,16 +249,23 @@ struct SupervisorView: View {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
             guard key != "general", seen.insert(key).inserted else { continue }
+            let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
                 id: "project:\(key)",
-                kind: .project(norm),
-                displayName: "# \(norm)",
+                kind: .project(canonical),
+                displayName: "# \(canonical)",
                 waitingCount: proj.needsYouCount,
                 runningCount: proj.counts.running,
-                totalCount: proj.counts.total
+                totalCount: proj.counts.total,
+                isPinned: proj.pinned || pinnedKeys.contains(key)
             ))
         }
-        return base
+        return base.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
+            if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
     }
 
     private var subchannelSummaries: [SupervisorSubchannelSummary] {
@@ -5428,7 +5454,7 @@ private struct ThreadDetailSheet: View {
         guard !preparingReplyImages else { return }
         let remaining = ChatAttachment.maximumCount - replyAttachments.count
         guard remaining > 0 else {
-            replyAttachmentError = "Attach up to four images per message."
+            replyAttachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
             return
         }
         let rawImages: [UIImage] = UIPasteboard.general.images ?? (UIPasteboard.general.image.map { [$0] } ?? [])

@@ -530,7 +530,7 @@ final class FleetConsumer: ObservableObject {
   }
 
   @discardableResult
-  func upsertProject(name: String, theme: String? = nil, alias: String? = nil) async -> Bool {
+  func upsertProject(name: String, theme: String? = nil, alias: String? = nil, pinned: Bool? = nil) async -> Bool {
     let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanName.isEmpty else { return false }
     var payload: [String: Any] = ["name": cleanName]
@@ -539,6 +539,9 @@ final class FleetConsumer: ObservableObject {
     }
     if let cleanAlias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanAlias.isEmpty {
       payload["alias"] = cleanAlias
+    }
+    if let pinned {
+      payload["pinned"] = pinned
     }
     var req = request(path: "/fleet/api/projects", method: "POST", timeout: 15)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -722,8 +725,8 @@ final class FleetConsumer: ObservableObject {
     let attachedFiles = pendingReplyFiles[slot] ?? []
     // A selection over the limits (two drafts merged) is never cut: the owner
     // removes what should not go, and nothing is sent until then.
-    if attachedFiles.count > FleetHandoffFile.maxFiles || attachedImages.count > 4 {
-      replyNotes[slot] = FleetNote(text: "Too many attachments: \(attachedFiles.count) files and \(attachedImages.count) images; the limit is \(FleetHandoffFile.maxFiles) files and 4 images. Clear some and send again. Nothing was sent.", isError: true)
+    if attachedFiles.count > FleetHandoffFile.maxFiles || attachedImages.count > WorkspaceImageAttachment.maxAttachments {
+      replyNotes[slot] = FleetNote(text: "Too many attachments: \(attachedFiles.count) files and \(attachedImages.count) images; the limit is \(FleetHandoffFile.maxFiles) files and \(WorkspaceImageAttachment.maxAttachments) images. Clear some and send again. Nothing was sent.", isError: true)
       return
     }
     var target = replyTarget(item)

@@ -15,6 +15,7 @@ struct CodingWorkspaceView: View {
   @State private var isSearchInFlight: Bool = false
   @State private var searchRequestId: Int = 0
   @State private var showImportSheet: Bool = false
+  @State private var showBrowserTakeover: Bool = false
   @State private var importSources: Set<String> = ["paseo", "codex", "claude"]
   @State private var importIncludeArchived: Bool = true
   @State private var replyDraftByChat: [String: String] = [:]
@@ -126,6 +127,13 @@ struct CodingWorkspaceView: View {
     }
     .sheet(isPresented: $showImportSheet) {
       importSheet
+    }
+    .sheet(isPresented: $showBrowserTakeover) {
+      CodingBrowserTakeoverView(
+        chatId: selectedChat?.chatId,
+        projectId: selectedChat?.projectId ?? selectedProjectId,
+        onClose: { showBrowserTakeover = false }
+      )
     }
   }
 
@@ -330,6 +338,14 @@ struct CodingWorkspaceView: View {
             }
           }
           Spacer()
+          Button {
+            showBrowserTakeover = true
+          } label: {
+            Label("Browser", systemImage: "safari")
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .help("Open live browser preview, takeover & Private Login Mode")
           if chat.provenance.count > 1 {
             Text("\(chat.provenance.count) sources merged")
               .font(.caption2)

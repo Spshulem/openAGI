@@ -7,7 +7,6 @@ struct ConversationBrowser: View {
     var onSelect: (UUID?) -> Void
     @State private var search = ""
     @State private var showLegacyAgentChats = false
-    @State private var showMoreProjects = false
     @State private var showingNewProjectAlert = false
     @State private var newProjectName = ""
     @State private var newProjectTheme = ""
@@ -99,8 +98,32 @@ struct ConversationBrowser: View {
         return out
     }
 
+    private var pinnedProjectKeys: Set<String> {
+        Set(
+            hierarchyProjects
+                .filter(\.pinned)
+                .map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).lowercased() }
+                .filter { !$0.isEmpty && $0 != "general" }
+        )
+    }
+
+    private var preferredProjectDisplayNames: [String] {
+        hierarchyProjects.map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo) }
+    }
+
     private var projectChannels: [SupervisorChannelSummary] {
-        var base = SupervisorChannelGrouping.projectChannels(from: decisionItems, sessions: sessionBriefs)
+        let pinnedKeys = pinnedProjectKeys
+        let displayMap = SupervisorChannelGrouping.canonicalProjectDisplayNames(
+            preferred: preferredProjectDisplayNames,
+            items: decisionItems,
+            sessions: sessionBriefs
+        )
+        var base = SupervisorChannelGrouping.projectChannels(
+            from: decisionItems,
+            sessions: sessionBriefs,
+            pinnedProjects: pinnedKeys,
+            preferredDisplayNames: preferredProjectDisplayNames
+        )
         var seen = Set(base.map { ch -> String in
             if case let .project(name) = ch.kind { return name.lowercased() }
             return ch.displayName.lowercased()
@@ -109,16 +132,23 @@ struct ConversationBrowser: View {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
             guard key != "general", seen.insert(key).inserted else { continue }
+            let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
                 id: "project:\(key)",
-                kind: .project(norm),
-                displayName: "# \(norm)",
+                kind: .project(canonical),
+                displayName: "# \(canonical)",
                 waitingCount: proj.needsYouCount,
                 runningCount: proj.counts.running,
-                totalCount: proj.counts.total
+                totalCount: proj.counts.total,
+                isPinned: proj.pinned || pinnedKeys.contains(key)
             ))
         }
-        return base
+        return base.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
+            if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
     }
 
     private func mergedSubchannels(forProject projName: String) -> [SupervisorSubchannelSummary] {
@@ -285,27 +315,14 @@ struct ConversationBrowser: View {
     }
 
     private var projectsSection: some View {
-        let primaryLimit = 8
-        let primaryProjects = Array(projectChannels.prefix(primaryLimit))
-        let overflowProjects = projectChannels.count > primaryLimit
-            ? Array(projectChannels.dropFirst(primaryLimit))
-            : []
-        return Section {
+        Section {
             if projectChannels.isEmpty {
                 Text("No projects yet — tap + to create one.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(primaryProjects) { ch in
+                ForEach(projectChannels) { ch in
                     projectChannelRows(ch)
-                }
-                if !overflowProjects.isEmpty {
-                    DisclosureGroup("More projects (\(overflowProjects.count))", isExpanded: $showMoreProjects) {
-                        ForEach(overflowProjects) { ch in
-                            projectChannelRows(ch)
-                        }
-                    }
-                    .font(.subheadline)
                 }
             }
         } header: {
@@ -330,7 +347,7 @@ struct ConversationBrowser: View {
         channelButton(
             .project(projName),
             title: "#\(projName)",
-            systemImage: "folder",
+            systemImage: ch.isPinned ? "pin.fill" : "folder",
             badge: ch.waitingCount > 0 ? "\(ch.waitingCount)" : nil,
             badgeTint: Theme.caution
         )

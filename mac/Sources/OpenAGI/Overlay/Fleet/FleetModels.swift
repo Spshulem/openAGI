@@ -104,16 +104,35 @@ struct FleetHierarchyProject: Decodable, Equatable, Identifiable {
   let id: String
   let name: String
   let repo: String?
+  let pinned: Bool
+  let priority: String?
+  let deadlineAt: String?
+  let goal: String?
   let counts: Counts?
   let needsYouCount: Int?
   let themes: [FleetHierarchyTheme]
 
-  enum CodingKeys: String, CodingKey { case id, name, repo, counts, needsYouCount, themes }
+  enum CodingKeys: String, CodingKey { case id, name, repo, pinned, priority, deadlineAt, goal, counts, needsYouCount, themes }
 
-  init(id: String, name: String, repo: String? = nil, counts: Counts? = nil, needsYouCount: Int? = nil, themes: [FleetHierarchyTheme] = []) {
+  init(
+    id: String,
+    name: String,
+    repo: String? = nil,
+    pinned: Bool = false,
+    priority: String? = nil,
+    deadlineAt: String? = nil,
+    goal: String? = nil,
+    counts: Counts? = nil,
+    needsYouCount: Int? = nil,
+    themes: [FleetHierarchyTheme] = []
+  ) {
     self.id = id
     self.name = name
     self.repo = repo
+    self.pinned = pinned
+    self.priority = priority
+    self.deadlineAt = deadlineAt
+    self.goal = goal
     self.counts = counts
     self.needsYouCount = needsYouCount
     self.themes = themes
@@ -124,6 +143,10 @@ struct FleetHierarchyProject: Decodable, Equatable, Identifiable {
     id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
     name = (try? c.decode(String.self, forKey: .name)) ?? id
     repo = try? c.decodeIfPresent(String.self, forKey: .repo)
+    pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
+    priority = try? c.decodeIfPresent(String.self, forKey: .priority)
+    deadlineAt = try? c.decodeIfPresent(String.self, forKey: .deadlineAt)
+    goal = try? c.decodeIfPresent(String.self, forKey: .goal)
     counts = try? c.decodeIfPresent(Counts.self, forKey: .counts)
     needsYouCount = try? c.decodeIfPresent(Int.self, forKey: .needsYouCount)
     themes = ((try? c.decodeIfPresent([Lossy<FleetHierarchyTheme>].self, forKey: .themes)) ?? []).compactMap(\.value)

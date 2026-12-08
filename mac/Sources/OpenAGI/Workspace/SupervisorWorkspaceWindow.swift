@@ -203,8 +203,10 @@ struct SupervisorWorkspaceView: View {
   @State private var composerMode: WorkspaceComposerMode = .chat
   @State private var composerClaimInPaseo: Bool = true
   @State private var claimingTaskIDs: Set<String> = []
-  @State private var showMoreProjects: Bool = false
   @State private var showNewProjectPopover: Bool = false
+  @State private var showBackgroundWatchesPopover: Bool = false
+  @State private var expandedLiveTrace: Bool = false
+  @State private var expandedMessageTraces: Set<String> = []
   @State private var newProjectName: String = ""
   @State private var newProjectTheme: String = ""
   @State private var newProjectAlias: String = ""
@@ -364,26 +366,67 @@ struct SupervisorWorkspaceView: View {
     return out
   }
 
+  private var pinnedProjectKeys: Set<String> {
+    Set(
+      fleet.hierarchyProjects
+        .filter(\.pinned)
+        .map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).lowercased() }
+        .filter { !$0.isEmpty && $0 != "general" }
+    )
+  }
+
+  private var preferredProjectDisplayNames: [String] {
+    fleet.hierarchyProjects.map {
+      SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo)
+    }
+  }
+
+  private var projectDisplayNameMap: [String: String] {
+    SupervisorChannelGrouping.canonicalProjectDisplayNames(
+      preferred: preferredProjectDisplayNames,
+      items: decisionItems,
+      sessions: sessionBriefs
+    )
+  }
+
   private var projectChannels: [SupervisorChannelSummary] {
-    var base = SupervisorChannelGrouping.projectChannels(from: decisionItems, sessions: sessionBriefs)
+    let pinnedKeys = pinnedProjectKeys
+    let displayMap = projectDisplayNameMap
+    var base = SupervisorChannelGrouping.projectChannels(
+      from: decisionItems,
+      sessions: sessionBriefs,
+      pinnedProjects: pinnedKeys,
+      preferredDisplayNames: preferredProjectDisplayNames
+    )
     var seen = Set(base.map { projectName(for: $0).lowercased() })
     for proj in fleet.hierarchyProjects {
       let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
       let key = norm.lowercased()
       guard key != "general", seen.insert(key).inserted else { continue }
+      let canonical = displayMap[key] ?? norm
       base.append(SupervisorChannelSummary(
         id: "project:\(key)",
-        kind: .project(norm),
-        displayName: "# \(norm)",
+        kind: .project(canonical),
+        displayName: "# \(canonical)",
         // Decisions are counted from the open questions above, the same
         // ones Needs You lists; a project known only from the hierarchy has
         // none of them (its own needsYouCount can include FYIs).
         waitingCount: 0,
         runningCount: proj.counts?.running ?? 0,
-        totalCount: proj.counts?.total ?? 0
+        totalCount: proj.counts?.total ?? 0,
+        isPinned: proj.pinned || pinnedKeys.contains(key)
       ))
     }
-    return base
+    return base.sorted { lhs, rhs in
+      if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+      if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
+      if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
+      return projectName(for: lhs).localizedCaseInsensitiveCompare(projectName(for: rhs)) == .orderedAscending
+    }
+  }
+
+  private var pinnedSidebarProjects: [SupervisorChannelSummary] {
+    projectChannels.filter(\.isPinned)
   }
 
   private static func canonicalSubchannelKey(_ raw: String) -> String {
@@ -752,8 +795,31 @@ struct SupervisorWorkspaceView: View {
           .tag(WorkspaceChannel.activity)
       }
 
-      if !pinnedAndActiveSidebarSessions.isEmpty {
+      if !pinnedSidebarProjects.isEmpty || !pinnedAndActiveSidebarSessions.isEmpty {
         Section("Pinned & Active") {
+          ForEach(pinnedSidebarProjects) { summary in
+            let projName = projectName(for: summary)
+            let isSelected = activeChannel == .project(projName)
+            Button {
+              nav.selectedChannel = .project(projName)
+            } label: {
+              sidebarPinnedProjectRow(summary, projectName: projName)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                  isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+              Button("Unpin Project", systemImage: "pin.slash") {
+                Task { _ = await fleet.upsertProject(name: projName, pinned: false) }
+              }
+            }
+          }
           ForEach(pinnedAndActiveSidebarSessions) { session in
             let isSelected = activeChannel == .agentChat(session.id)
             Button {
@@ -775,21 +841,8 @@ struct SupervisorWorkspaceView: View {
       }
 
       Section {
-        let primaryProjects = Array(projectChannels.prefix(8))
-        let overflowProjects = Array(projectChannels.dropFirst(8))
-        ForEach(primaryProjects) { summary in
+        ForEach(projectChannels) { summary in
           projectSidebarRows(summary)
-        }
-        if !overflowProjects.isEmpty {
-          DisclosureGroup(isExpanded: $showMoreProjects) {
-            ForEach(overflowProjects) { summary in
-              projectSidebarRows(summary)
-            }
-          } label: {
-            Label("More projects (\(overflowProjects.count))", systemImage: "ellipsis.circle")
-              .font(.caption.weight(.medium))
-              .foregroundStyle(WorkspaceTheme.muted)
-          }
         }
         if projectChannels.isEmpty {
           Text("No projects yet — click + to organize.")
@@ -906,8 +959,13 @@ struct SupervisorWorkspaceView: View {
       limit: 5
     )
     if subs.isEmpty && agentChats.isEmpty {
-      sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount)
+      sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount, isPinned: summary.isPinned)
         .tag(WorkspaceChannel.project(projName))
+        .contextMenu {
+          Button(summary.isPinned ? "Unpin Project" : "Pin Project", systemImage: summary.isPinned ? "pin.slash" : "pin") {
+            Task { _ = await fleet.upsertProject(name: projName, pinned: !summary.isPinned) }
+          }
+        }
     } else {
       DisclosureGroup(isExpanded: projectExpansion(projName, waiting: summary.waitingCount)) {
         ForEach(agentChats) { session in
@@ -923,10 +981,44 @@ struct SupervisorWorkspaceView: View {
           .tag(WorkspaceChannel.subchannel(project: projName, subchannel: sub.subchannel))
         }
       } label: {
-        sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount)
+        sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount, isPinned: summary.isPinned)
           .tag(WorkspaceChannel.project(projName))
+          .contextMenu {
+            Button(summary.isPinned ? "Unpin Project" : "Pin Project", systemImage: summary.isPinned ? "pin.slash" : "pin") {
+              Task { _ = await fleet.upsertProject(name: projName, pinned: !summary.isPinned) }
+            }
+          }
       }
     }
+  }
+
+  /// Compact pinned-project row inside Pinned & Active so hub-pinned projects
+  /// are always 1 click away above active agent chats.
+  private func sidebarPinnedProjectRow(_ summary: SupervisorChannelSummary, projectName: String) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: "pin.fill")
+        .font(.system(size: 9))
+        .foregroundStyle(WorkspaceTheme.muted)
+      Text("#\(projectName)")
+        .font(.callout.weight(.medium))
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      if summary.runningCount > 0 {
+        Circle()
+          .fill(WorkspaceTheme.live)
+          .frame(width: 6, height: 6)
+          .accessibilityLabel("\(summary.runningCount) running")
+      }
+      if summary.waitingCount > 0 {
+        Text("\(summary.waitingCount)")
+          .font(.caption2.weight(.semibold).monospacedDigit())
+          .padding(.horizontal, 5)
+          .padding(.vertical, 1)
+          .background(WorkspaceTheme.caution.opacity(0.16), in: Capsule())
+          .foregroundStyle(WorkspaceTheme.caution)
+      }
+    }
+    .help("Pinned project #\(projectName)")
   }
 
   /// Compact Paseo-style sidebar row that jumps straight into a live agent chat.
@@ -960,7 +1052,11 @@ struct SupervisorWorkspaceView: View {
           .frame(width: 5, height: 5)
           .accessibilityLabel("Waiting on you")
       } else if showProjectTag, session.project.lowercased() != "general" {
-        Text("#\(session.project)")
+        let canonicalProject = SupervisorChannelGrouping.canonicalProjectDisplayName(
+          session.project,
+          displayMap: projectDisplayNameMap
+        )
+        Text("#\(canonicalProject)")
           .font(.caption2)
           .foregroundStyle(WorkspaceTheme.muted)
           .lineLimit(1)
@@ -1020,9 +1116,9 @@ struct SupervisorWorkspaceView: View {
     )
   }
 
-  /// A project or theme in the sidebar: its name, and a count only when
-  /// decisions there wait on the owner.
-  private func sidebarChannelRow(title: String, systemImage: String?, waiting: Int) -> some View {
+  /// A project or theme in the sidebar: its name, an optional pin badge, and a
+  /// count only when decisions there wait on the owner.
+  private func sidebarChannelRow(title: String, systemImage: String?, waiting: Int, isPinned: Bool = false) -> some View {
     HStack(spacing: 6) {
       if let systemImage {
         Label(title, systemImage: systemImage)
@@ -1032,6 +1128,12 @@ struct SupervisorWorkspaceView: View {
           .lineLimit(1)
       }
       Spacer(minLength: 4)
+      if isPinned {
+        Image(systemName: "pin.fill")
+          .font(.system(size: 9))
+          .foregroundStyle(WorkspaceTheme.muted)
+          .accessibilityLabel("Pinned project")
+      }
       if waiting > 0 {
         Text("\(waiting)")
           .font(.caption2.weight(.semibold).monospacedDigit())
@@ -1212,20 +1314,7 @@ struct SupervisorWorkspaceView: View {
             }
           )
         } else {
-          VStack(spacing: 8) {
-            Image(systemName: "sidebar.trailing")
-              .font(.title2)
-              .foregroundStyle(WorkspaceTheme.muted)
-            Text("Thread Inspector")
-              .font(WorkspaceTheme.Typography.headline)
-            Text("Select any decision, session, task, or activity event to inspect its live transcript, milestones, and reply directly.")
-              .font(WorkspaceTheme.Typography.caption)
-              .foregroundStyle(WorkspaceTheme.muted)
-              .multilineTextAlignment(.center)
-              .padding(.horizontal, 24)
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(WorkspaceTheme.canvas)
+          watchingForYouInspectorView
         }
       }
       .inspectorColumnWidth(min: 310, ideal: 365, max: 460)
@@ -2283,17 +2372,17 @@ struct SupervisorWorkspaceView: View {
 
           HStack(spacing: WorkspaceTheme.Spacing.x2) {
             Button {
-              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - newSessionImages.count))
+              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - newSessionImages.count))
               appendAttachments(picked, to: &newSessionImages)
             } label: {
               Label("Attach Photo", systemImage: "photo.on.rectangle")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isStartingSession || newSessionImages.count >= 4)
+            .disabled(isStartingSession || newSessionImages.count >= WorkspaceImageAttachment.maxAttachments)
 
             Button {
-              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - newSessionImages.count))
+              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - newSessionImages.count))
               if pasted.isEmpty {
                 newSessionNote = FleetNote(text: "Clipboard doesn't have an image.", isError: true)
               } else {
@@ -2304,7 +2393,7 @@ struct SupervisorWorkspaceView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isStartingSession || newSessionImages.count >= 4)
+            .disabled(isStartingSession || newSessionImages.count >= WorkspaceImageAttachment.maxAttachments)
 
             Spacer()
 
@@ -2964,13 +3053,13 @@ struct SupervisorWorkspaceView: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(attached.count >= 4)
-        .help("Attach or paste up to 4 images")
+        .disabled(attached.count >= WorkspaceImageAttachment.maxAttachments)
+        .help("Attach or paste up to \(WorkspaceImageAttachment.maxAttachments) images")
         .popover(isPresented: attachPopoverBinding, arrowEdge: .top) {
           VStack(alignment: .leading, spacing: 4) {
             Button {
               threadAttachPopoverSlot = nil
-              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - attached.count))
+              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - attached.count))
               appendAttachments(picked, to: &threadReplyImages[slotKey, default: []])
             } label: {
               Label("Photo or Screenshot…", systemImage: "photo.on.rectangle")
@@ -2982,7 +3071,7 @@ struct SupervisorWorkspaceView: View {
 
             Button {
               threadAttachPopoverSlot = nil
-              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - attached.count))
+              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - attached.count))
               if pasted.isEmpty {
                 threadReplyFeedback[slotKey] = FleetNote(text: "Clipboard doesn't have an image.", isError: true)
               } else {
@@ -3007,7 +3096,7 @@ struct SupervisorWorkspaceView: View {
           .lineLimit(1...4)
           .focused($focusedThreadSlot, equals: slotKey)
           .onChange(of: draft.wrappedValue) { _, newValue in
-            let remaining = max(0, 4 - (threadReplyImages[slotKey]?.count ?? 0))
+            let remaining = max(0, WorkspaceImageAttachment.maxAttachments - (threadReplyImages[slotKey]?.count ?? 0))
             guard remaining > 0 else { return }
             let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: newValue, limit: remaining)
             if !extracted.attachments.isEmpty {
@@ -3061,7 +3150,7 @@ struct SupervisorWorkspaceView: View {
           let currentCount = await MainActor.run { threadReplyImages[slotKey]?.count ?? 0 }
           let dropped = await WorkspaceImageAttachment.fromDropProviders(
             providers,
-            limit: max(1, 4 - currentCount)
+            limit: max(1, WorkspaceImageAttachment.maxAttachments - currentCount)
           )
           await MainActor.run {
             if !dropped.isEmpty {
@@ -3081,7 +3170,7 @@ struct SupervisorWorkspaceView: View {
   ) {
     var rawText = threadReplyText[slotKey] ?? ""
     var imgs = threadReplyImages[slotKey] ?? []
-    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, 4 - imgs.count))
+    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
     if !extracted.attachments.isEmpty {
       rawText = extracted.cleanedText
       appendAttachments(extracted.attachments, to: &imgs)
@@ -3205,10 +3294,14 @@ struct SupervisorWorkspaceView: View {
                   .foregroundStyle(WorkspaceTheme.muted)
               }
             }
+            if !supervisor.liveTurnSteps.isEmpty {
+              liveWorkTracePill(steps: supervisor.liveTurnSteps, now: context.date)
+            }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
+      Color.clear.frame(height: 20)
     }
   }
 
@@ -3282,6 +3375,9 @@ struct SupervisorWorkspaceView: View {
         .padding(.vertical, 3)
         .background(WorkspaceTheme.live.opacity(0.10), in: Capsule())
       }
+      if let tools = msg.tools, !tools.isEmpty {
+        persistedWorkTracePill(messageId: msg.id, tools: tools)
+      }
       WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
       if showsActions {
         if let code = Self.extractApprovalCode(from: msg.text) {
@@ -3321,6 +3417,412 @@ struct SupervisorWorkspaceView: View {
   private func copyText(_ text: String) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
+  }
+
+  // MARK: - Paseo-Style Expandable Work Trace & Background Watches
+
+  private struct SupervisorBackgroundWatch: Identifiable {
+    enum Kind {
+      case runningAgent
+      case monitoringCI
+      case needsDecision
+      case trackingBlocker
+    }
+    let id: String
+    let title: String
+    let subtitle: String
+    let project: String?
+    let kind: Kind
+    let threadKey: String?
+    let questionId: String?
+    let sinceISO: String?
+  }
+
+  private var backgroundWatches: [SupervisorBackgroundWatch] {
+    var out: [SupervisorBackgroundWatch] = []
+    var seenThreads = Set<String>()
+
+    // 1. Live running / working agent sessions Supervisor is watching for a reply.
+    for t in fleet.threads where isActiveAgentState(t.state ?? "") {
+      seenThreads.insert(t.key)
+      let proj = SupervisorChannelGrouping.normalizeProject(explicit: t.project, repo: t.repo, workspace: t.workspace, cwd: t.cwd)
+      out.append(SupervisorBackgroundWatch(
+        id: "run:\(t.key)",
+        title: t.name,
+        subtitle: "Working · will ping when done",
+        project: proj.lowercased() == "general" ? nil : proj,
+        kind: .runningAgent,
+        threadKey: t.key,
+        questionId: nil,
+        sinceISO: t.lastActivityAt
+      ))
+    }
+
+    // 2. Sessions actively waiting on CI.
+    for t in fleet.threads where (t.state ?? "").lowercased() == "waiting-ci" && !seenThreads.contains(t.key) {
+      seenThreads.insert(t.key)
+      let proj = SupervisorChannelGrouping.normalizeProject(explicit: t.project, repo: t.repo, workspace: t.workspace, cwd: t.cwd)
+      let prLabel = t.prRef.map { "Monitoring CI · \($0)" } ?? "Monitoring CI · will ping on result"
+      out.append(SupervisorBackgroundWatch(
+        id: "ci:\(t.key)",
+        title: t.name,
+        subtitle: prLabel,
+        project: proj.lowercased() == "general" ? nil : proj,
+        kind: .monitoringCI,
+        threadKey: t.key,
+        questionId: nil,
+        sinceISO: t.lastActivityAt
+      ))
+    }
+
+    // 3. Actionable Needs You items waiting on your call (top 8 so the popover stays crisp).
+    for q in fleet.questions.filter({ SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }).prefix(8) {
+      out.append(SupervisorBackgroundWatch(
+        id: "q:\(q.id)",
+        title: q.decisionHeadline ?? q.title,
+        subtitle: "Waiting on your decision",
+        project: q.project,
+        kind: .needsDecision,
+        threadKey: q.threadKey,
+        questionId: q.id,
+        sinceISO: q.askedTime
+      ))
+    }
+
+    return out
+  }
+
+  private func watchTint(_ kind: SupervisorBackgroundWatch.Kind) -> Color {
+    switch kind {
+    case .runningAgent: return WorkspaceTheme.live
+    case .monitoringCI: return Color.blue
+    case .needsDecision: return WorkspaceTheme.caution
+    case .trackingBlocker: return WorkspaceTheme.alert
+    }
+  }
+
+  private func openWatchTarget(_ watch: SupervisorBackgroundWatch) {
+    showBackgroundWatchesPopover = false
+    if let qid = watch.questionId {
+      openInspector(.question(qid))
+    } else if let tk = watch.threadKey {
+      nav.selectedChannel = .agentChat(tk)
+    }
+  }
+
+  private var backgroundWatchesPopoverView: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("Watching for You")
+          .font(.callout.weight(.semibold))
+        Spacer()
+        Text("\(backgroundWatches.count) active")
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      Text("OpenAGI monitors these threads and CI checks in the background and will ping you when they finish or need your call.")
+        .font(.caption2)
+        .foregroundStyle(WorkspaceTheme.muted)
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(backgroundWatches) { watch in
+            Button {
+              openWatchTarget(watch)
+            } label: {
+              HStack(alignment: .center, spacing: 8) {
+                Circle()
+                  .fill(watchTint(watch.kind))
+                  .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(watch.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(WorkspaceTheme.ink)
+                    .lineLimit(1)
+                  HStack(spacing: 4) {
+                    Text(watch.subtitle)
+                      .font(.caption2)
+                      .foregroundStyle(WorkspaceTheme.muted)
+                      .lineLimit(1)
+                    if let proj = watch.project {
+                      Text("· #\(proj)")
+                        .font(.caption2)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                        .lineLimit(1)
+                    }
+                  }
+                }
+                Spacer(minLength: 4)
+                Text("Open")
+                  .font(.caption2.weight(.medium))
+                  .foregroundStyle(WorkspaceTheme.live)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 6)
+              .background(WorkspaceTheme.surfaceFill.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+      .frame(maxHeight: 280)
+    }
+    .padding(12)
+    .frame(width: 340)
+  }
+
+  private var watchingForYouInspectorView: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Watching for You")
+            .font(WorkspaceTheme.Typography.headline)
+          Text("Active agent threads, CI checks, and open decisions")
+            .font(.caption2)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+        Spacer()
+        if !backgroundWatches.isEmpty {
+          Text("\(backgroundWatches.count)")
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(WorkspaceTheme.live.opacity(0.16), in: Capsule())
+            .foregroundStyle(WorkspaceTheme.live)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 12)
+      Divider()
+
+      if backgroundWatches.isEmpty {
+        VStack(spacing: 8) {
+          Image(systemName: "checkmark.circle")
+            .font(.title2)
+            .foregroundStyle(WorkspaceTheme.muted)
+          Text("All quiet")
+            .font(WorkspaceTheme.Typography.headline)
+          Text("When Supervisor hands off work to a coding agent or watches CI for you, active threads appear here so you know it's being tracked.")
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(WorkspaceTheme.muted)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 8) {
+            ForEach(backgroundWatches) { watch in
+              Button {
+                openWatchTarget(watch)
+              } label: {
+                HStack(alignment: .top, spacing: 8) {
+                  Circle()
+                    .fill(watchTint(watch.kind))
+                    .frame(width: 7, height: 7)
+                    .padding(.top, 5)
+                  VStack(alignment: .leading, spacing: 3) {
+                    Text(watch.title)
+                      .font(.callout.weight(.medium))
+                      .foregroundStyle(WorkspaceTheme.ink)
+                      .lineLimit(2)
+                      .multilineTextAlignment(.leading)
+                    HStack(spacing: 5) {
+                      Text(watch.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                        .lineLimit(1)
+                      if let proj = watch.project {
+                        Text("#\(proj)")
+                          .font(.caption2)
+                          .foregroundStyle(WorkspaceTheme.muted)
+                          .lineLimit(1)
+                      }
+                    }
+                  }
+                  Spacer(minLength: 4)
+                  Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            }
+          }
+          .padding(12)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(WorkspaceTheme.canvas)
+  }
+
+  private func formatElapsedSeconds(_ seconds: TimeInterval) -> String {
+    let secs = max(0, Int(seconds.rounded()))
+    if secs < 60 { return "\(secs)s" }
+    let mins = secs / 60
+    let rem = secs % 60
+    return rem == 0 ? "\(mins)m" : "\(mins)m \(rem)s"
+  }
+
+  private func liveWorkTracePill(steps: [SupervisorLiveStep], now: Date) -> some View {
+    let activeLabel = steps.last?.label ?? "Working"
+    let totalElapsed = steps.first.map { now.timeIntervalSince($0.startedAt) } ?? 0
+    return VStack(alignment: .leading, spacing: 6) {
+      Button {
+        withAnimation(.easeInOut(duration: 0.15)) {
+          expandedLiveTrace.toggle()
+        }
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: expandedLiveTrace ? "chevron.down" : "chevron.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(WorkspaceTheme.muted)
+          Text("\(activeLabel) · \(steps.count) \(steps.count == 1 ? "step" : "steps") · \(formatElapsedSeconds(totalElapsed))")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(WorkspaceTheme.ink.opacity(0.85))
+            .lineLimit(1)
+          Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if expandedLiveTrace {
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(steps) { step in
+            let stepDur = (step.finishedAt ?? now).timeIntervalSince(step.startedAt)
+            HStack(spacing: 8) {
+              if step.isRunning {
+                ProgressView()
+                  .controlSize(.mini)
+                  .frame(width: 12, height: 12)
+              } else {
+                Image(systemName: step.systemImage)
+                  .font(.system(size: 10))
+                  .foregroundStyle(WorkspaceTheme.muted)
+                  .frame(width: 12)
+              }
+              Text(step.label)
+                .font(.caption)
+                .foregroundStyle(step.isRunning ? WorkspaceTheme.ink : WorkspaceTheme.muted)
+                .lineLimit(1)
+              Spacer(minLength: 4)
+              Text(formatElapsedSeconds(stepDur))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+          }
+        }
+        .padding(.leading, 14)
+        .padding(.vertical, 4)
+        .overlay(alignment: .leading) {
+          Rectangle()
+            .fill(WorkspaceTheme.edge)
+            .frame(width: 1.5)
+            .padding(.leading, 5)
+        }
+      }
+    }
+  }
+
+  private func persistedWorkTracePill(messageId: String, tools: [SyncedSupervisorToolCall]) -> some View {
+    let isExpanded = expandedMessageTraces.contains(messageId)
+    let didHandoff = tools.contains { $0.isAgentHandoff && $0.ok && !$0.isWaitingApproval }
+    let hasPendingApproval = tools.contains { $0.isWaitingApproval }
+    let failedCount = tools.filter { !$0.ok && !$0.isWaitingApproval }.count
+    let summaryText: String = {
+      let base = "Ran \(tools.count) \(tools.count == 1 ? "tool" : "tools")"
+      if didHandoff { return "\(base) · handed off to agent" }
+      if hasPendingApproval { return "\(base) · waiting on approval" }
+      if failedCount > 0 { return "\(base) · \(failedCount) warning" }
+      return base
+    }()
+
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Button {
+          withAnimation(.easeInOut(duration: 0.15)) {
+            if isExpanded {
+              expandedMessageTraces.remove(messageId)
+            } else {
+              expandedMessageTraces.insert(messageId)
+            }
+          }
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(WorkspaceTheme.muted)
+            Text(summaryText)
+              .font(.caption.weight(.medium))
+              .foregroundStyle(WorkspaceTheme.muted)
+              .lineLimit(1)
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 5)
+          .background(WorkspaceTheme.surfaceFill.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if didHandoff {
+          HStack(spacing: 4) {
+            Image(systemName: "paperplane.fill")
+              .font(.system(size: 9))
+            Text("Sent to agent · Watching")
+              .font(.caption2.weight(.semibold))
+          }
+          .padding(.horizontal, 8)
+          .padding(.vertical, 4)
+          .background(WorkspaceTheme.live.opacity(0.14), in: Capsule())
+          .foregroundStyle(WorkspaceTheme.live)
+        }
+      }
+
+      if isExpanded {
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in
+            HStack(spacing: 8) {
+              Image(systemName: tool.isWaitingApproval ? "pause.circle" : (tool.ok ? tool.systemImage : "exclamationmark.triangle"))
+                .font(.system(size: 10))
+                .foregroundStyle(
+                  tool.isWaitingApproval
+                    ? WorkspaceTheme.caution
+                    : (tool.ok ? (tool.isAgentHandoff ? WorkspaceTheme.live : WorkspaceTheme.muted) : WorkspaceTheme.alert)
+                )
+                .frame(width: 12)
+              Text(tool.displayLabel)
+                .font(.caption)
+                .foregroundStyle(tool.ok ? WorkspaceTheme.ink.opacity(0.85) : WorkspaceTheme.alert)
+                .lineLimit(1)
+              if tool.isWaitingApproval {
+                Text("needs approval")
+                  .font(.caption2)
+                  .foregroundStyle(WorkspaceTheme.caution)
+              }
+            }
+          }
+        }
+        .padding(.leading, 14)
+        .padding(.vertical, 4)
+        .overlay(alignment: .leading) {
+          Rectangle()
+            .fill(WorkspaceTheme.edge)
+            .frame(width: 1.5)
+            .padding(.leading, 5)
+        }
+      }
+    }
   }
 
   private var sendingStageLabel: String {
@@ -3429,15 +3931,47 @@ struct SupervisorWorkspaceView: View {
 
       floatingPillBar
 
-      Text(activeTargetLabel)
-        .font(.caption2)
-        .foregroundStyle(WorkspaceTheme.muted)
+      HStack(spacing: 10) {
+        if !backgroundWatches.isEmpty {
+          Button {
+            showBackgroundWatchesPopover.toggle()
+          } label: {
+            HStack(spacing: 5) {
+              Circle()
+                .fill(WorkspaceTheme.live)
+                .frame(width: 6, height: 6)
+              Text("\(backgroundWatches.count) watching")
+                .font(.caption2.weight(.medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(WorkspaceTheme.surfaceFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+          }
+          .buttonStyle(.plain)
+          .help("Active agent sessions, CI monitors, and follow-ups OpenAGI is watching for you")
+          .popover(isPresented: $showBackgroundWatchesPopover, arrowEdge: .top) {
+            backgroundWatchesPopoverView
+          }
+        }
+        Text(activeTargetLabel)
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
     }
     .frame(maxWidth: 740)
     .padding(.horizontal, WorkspaceTheme.Spacing.x5)
     .padding(.bottom, WorkspaceTheme.Spacing.x3)
-    .padding(.top, 6)
+    .padding(.top, 8)
     .frame(maxWidth: .infinity)
+    .background(
+      WorkspaceTheme.canvas.opacity(0.96)
+        .overlay(alignment: .top) {
+          Rectangle()
+            .fill(WorkspaceTheme.edge.opacity(0.6))
+            .frame(height: 0.5)
+        }
+    )
   }
 
   private var floatingPillBar: some View {
@@ -3460,14 +3994,14 @@ struct SupervisorWorkspaceView: View {
           .contentShape(Circle())
       }
       .buttonStyle(.plain)
-      .disabled(composerImages.count >= 4)
-      .help("Attach or paste up to 4 images")
+      .disabled(composerImages.count >= WorkspaceImageAttachment.maxAttachments)
+      .help("Attach or paste up to \(WorkspaceImageAttachment.maxAttachments) images")
       .popover(isPresented: $showAttachPopover, arrowEdge: .top) {
         VStack(alignment: .leading, spacing: 4) {
           Button {
             showAttachPopover = false
             composerStatusNote = nil
-            let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - composerImages.count))
+            let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - composerImages.count))
             appendAttachments(picked, to: &composerImages)
           } label: {
             Label("Photo or Screenshot…", systemImage: "photo.on.rectangle")
@@ -3479,7 +4013,7 @@ struct SupervisorWorkspaceView: View {
 
           Button {
             showAttachPopover = false
-            let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - composerImages.count))
+            let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - composerImages.count))
             if pasted.isEmpty {
               composerStatusNote = "Clipboard has no image to attach."
             } else {
@@ -3505,7 +4039,7 @@ struct SupervisorWorkspaceView: View {
         .focused($composerFocused)
         .padding(.vertical, 7)
         .onChange(of: composerText) { _, newValue in
-          let remaining = max(0, 4 - composerImages.count)
+          let remaining = max(0, WorkspaceImageAttachment.maxAttachments - composerImages.count)
           guard remaining > 0 else { return }
           let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: newValue, limit: remaining)
           if !extracted.attachments.isEmpty {
@@ -3628,7 +4162,7 @@ struct SupervisorWorkspaceView: View {
       Task {
         let dropped = await WorkspaceImageAttachment.fromDropProviders(
           providers,
-          limit: max(1, 4 - composerImages.count)
+          limit: max(1, WorkspaceImageAttachment.maxAttachments - composerImages.count)
         )
         await MainActor.run {
           composerStatusNote = nil
@@ -3712,7 +4246,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func appendAttachments(_ incoming: [WorkspaceImageAttachment], to target: inout [WorkspaceImageAttachment]) {
-    for item in incoming where target.count < 4 {
+    for item in incoming where target.count < WorkspaceImageAttachment.maxAttachments {
       if !target.contains(item) {
         target.append(item)
       }
@@ -3748,7 +4282,7 @@ struct SupervisorWorkspaceView: View {
   private func sendFromWorkspace(override: BusySendBehavior? = nil) {
     var rawDraft = composerText
     var imgs = composerImages
-    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawDraft, limit: max(0, 4 - imgs.count))
+    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawDraft, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
     if !extracted.attachments.isEmpty {
       rawDraft = extracted.cleanedText
       appendAttachments(extracted.attachments, to: &imgs)
@@ -3839,8 +4373,8 @@ struct SupervisorWorkspaceView: View {
     }
     if let slot = focusedThreadSlot {
       let current = threadReplyImages[slot] ?? []
-      guard current.count < 4 else { return event }
-      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: 4 - current.count)
+      guard current.count < WorkspaceImageAttachment.maxAttachments else { return event }
+      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: WorkspaceImageAttachment.maxAttachments - current.count)
       guard !pasted.isEmpty else { return event }
       appendAttachments(pasted, to: &threadReplyImages[slot, default: []])
       threadReplyFeedback[slot] = nil
@@ -3849,8 +4383,8 @@ struct SupervisorWorkspaceView: View {
     if case let .agentChat(threadKey) = activeChannel {
       let slot = "agent:\(threadKey)"
       let current = threadReplyImages[slot] ?? []
-      guard current.count < 4 else { return event }
-      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: 4 - current.count)
+      guard current.count < WorkspaceImageAttachment.maxAttachments else { return event }
+      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: WorkspaceImageAttachment.maxAttachments - current.count)
       guard !pasted.isEmpty else { return event }
       appendAttachments(pasted, to: &threadReplyImages[slot, default: []])
       threadReplyFeedback[slot] = nil
@@ -3858,8 +4392,8 @@ struct SupervisorWorkspaceView: View {
       return nil
     }
     guard activeChannel.showsSupervisorBottomDock else { return event }
-    guard composerImages.count < 4 else { return event }
-    let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: 4 - composerImages.count)
+    guard composerImages.count < WorkspaceImageAttachment.maxAttachments else { return event }
+    let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: WorkspaceImageAttachment.maxAttachments - composerImages.count)
     guard !pasted.isEmpty else { return event }
     appendAttachments(pasted, to: &composerImages)
     composerStatusNote = nil

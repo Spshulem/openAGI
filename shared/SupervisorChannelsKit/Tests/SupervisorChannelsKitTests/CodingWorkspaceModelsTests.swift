@@ -195,4 +195,45 @@ final class CodingWorkspaceModelsTests: XCTestCase {
         )
         XCTAssertEqual(openAGIChats.map(\.id), ["idle-pinned", "running-a", "idle-recent"])
     }
+
+    func testCanonicalProjectDisplayNamesAndPinnedProjectSorting() {
+        let sessions = [
+            SupervisorSessionBrief(id: "s1", project: "buildbetter", title: "ZeroShot", state: "running"),
+            SupervisorSessionBrief(id: "s2", project: "BuildBetter", title: "Staging MCP", state: "running"),
+            SupervisorSessionBrief(id: "s3", project: "openagi", title: "Supervisor", state: "idle"),
+            SupervisorSessionBrief(id: "s4", project: "seo", title: "Daily Audit", state: "idle")
+        ]
+        let items = [
+            SupervisorDecisionItem(id: "d1", project: "buildbetter", headline: "Review PR")
+        ]
+
+        // Canonical display names collapse #buildbetter and #BuildBetter into one label
+        // and honor hub-preferred casing like "openAGI".
+        let displayMap = SupervisorChannelGrouping.canonicalProjectDisplayNames(
+            preferred: ["openAGI"],
+            items: items,
+            sessions: sessions
+        )
+        XCTAssertEqual(displayMap["buildbetter"], "BuildBetter")
+        XCTAssertEqual(displayMap["openagi"], "openAGI")
+        XCTAssertEqual(
+            SupervisorChannelGrouping.canonicalProjectDisplayName("buildbetter", displayMap: displayMap),
+            "BuildBetter"
+        )
+        XCTAssertEqual(
+            SupervisorChannelGrouping.canonicalProjectDisplayName("BuildBetter", displayMap: displayMap),
+            "BuildBetter"
+        )
+
+        // Hub-pinned project ("seo") sorts ahead of unpinned projects even when
+        // unpinned projects have waiting decisions and running chats.
+        let channels = SupervisorChannelGrouping.projectChannels(
+            from: items,
+            sessions: sessions,
+            pinnedProjects: ["SEO"],
+            preferredDisplayNames: ["openAGI", "SEO"]
+        )
+        XCTAssertEqual(channels.map(\.displayName), ["# SEO", "# BuildBetter", "# openAGI"])
+        XCTAssertEqual(channels.map(\.isPinned), [true, false, false])
+    }
 }

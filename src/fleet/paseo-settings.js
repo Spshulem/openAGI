@@ -7,6 +7,31 @@ import { hostApi, withPaseo } from "./sources/paseo.js";
 const SETTING_NAMES = new Set(["model", "reasoningEffort", "permissions", "serviceTier"]);
 const PERMISSION_WORDS = /permission|approval|sandbox|tool.?policy/i;
 const BUSY_STATUSES = new Set(["running", "initializing"]);
+const SETTINGS_TOTAL_TIMEOUT_MS = 20_000;
+const SETTINGS_STEP_TIMEOUT_MS = 8_000;
+
+async function withBoundedTimeout(promise, ms, message) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function boundedSettingsConfig(config) {
+  const paseo = config?.paseo ?? {};
+  const configured = Number(paseo.timeoutMs);
+  const timeoutMs = Number.isFinite(configured) && configured > 0
+    ? Math.min(configured, SETTINGS_TOTAL_TIMEOUT_MS)
+    : SETTINGS_TOTAL_TIMEOUT_MS;
+  return { ...config, paseo: { ...paseo, timeoutMs } };
+}
 
 function clean(value, max = 160) {
   const text = String(value ?? "").trim();
@@ -194,7 +219,7 @@ function validatePatch(patch, settings) {
 async function refreshedTarget(api, agentId) {
   const ref = api?.agents?.ref?.(agentId);
   if (!ref || typeof ref.refresh !== "function") return { ref, agent: ref?.current?.() ?? null };
-  const result = await ref.refresh();
+  const result = await withBoundedTimeout(ref.refresh(), SETTINGS_STEP_TIMEOUT_MS, "Paseo session refresh timed out.");
   return { ref, agent: result?.agent ?? ref.current?.() ?? null };
 }
 
@@ -203,12 +228,28 @@ async function readWithApi(api, serverId, agentId) {
   if (!agent || String(agent.id) !== String(agentId)) return { ok: false, status: "wrong-target", detail: "Paseo returned a different session than requested." };
   let providerSnapshot = null;
   try {
-    providerSnapshot = await api?.providers?.snapshot?.({ cwd: agent.cwd });
+    if (typeof api?.providers?.snapshot === "function") {
+      providerSnapshot = await withBoundedTimeout(
+        api.providers.snapshot({ cwd: agent.cwd }),
+        SETTINGS_STEP_TIMEOUT_MS,
+        "Paseo provider snapshot timed out."
+      );
+    }
     if ((!providerSnapshot || !Array.isArray(providerSnapshot.entries) || providerSnapshot.entries.length === 0)
-      && typeof api?.providers?.waitForReady === "function") providerSnapshot = await api.providers.waitForReady({ cwd: agent.cwd, timeoutMs: 8000 });
+      && typeof api?.providers?.waitForReady === "function") {
+      providerSnapshot = await withBoundedTimeout(
+        api.providers.waitForReady({ cwd: agent.cwd, timeoutMs: SETTINGS_STEP_TIMEOUT_MS }),
+        SETTINGS_STEP_TIMEOUT_MS + 500,
+        "Paseo provider catalog wait timed out."
+      );
+    }
     if ((!providerSnapshot || !Array.isArray(providerSnapshot.entries) || providerSnapshot.entries.length === 0)
       && typeof api?.providers?.listModels === "function") {
-      const models = await api.providers.listModels(providerFamily(agent.provider), { cwd: agent.cwd });
+      const models = await withBoundedTimeout(
+        api.providers.listModels(providerFamily(agent.provider), { cwd: agent.cwd }),
+        SETTINGS_STEP_TIMEOUT_MS,
+        "Paseo provider model list timed out."
+      );
       providerSnapshot = { entries: [{ provider: providerFamily(agent.provider), models: models?.models ?? models?.entries ?? [] }] };
     }
   } catch { /* choices remain explicitly unavailable */ }
@@ -231,10 +272,18 @@ async function readWithApi(api, serverId, agentId) {
 export async function readPaseoSessionSettings(config, { serverId, agentId, factory } = {}) {
   if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
   if (!serverId || !agentId) return { ok: false, status: "wrong-target", detail: "Choose one exact Paseo session." };
-  return withPaseo(config, async (client) => {
-    const api = await hostApi(client, serverId);
-    return readWithApi(api, serverId, agentId);
-  }, factory);
+  try {
+    return await withPaseo(boundedSettingsConfig(config), async (client) => {
+      const api = await withBoundedTimeout(hostApi(client, serverId), SETTINGS_STEP_TIMEOUT_MS, "Paseo host lookup timed out.");
+      return readWithApi(api, serverId, agentId);
+    }, factory);
+  } catch (error) {
+    return {
+      ok: false,
+      status: "unavailable",
+      detail: clampText(String(error?.message ?? "Paseo session settings timed out."), 240)
+    };
+  }
 }
 
 async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { serviceTierFeatureId = null, permissionWrite = null, serviceTierWrite = null } = {}) {
@@ -313,8 +362,9 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
   if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
   const patch = requestedPatch(body);
   if (!Object.keys(patch).length) return { ok: false, status: "invalid", detail: "Choose a model, reasoning effort, speed tier, or permission setting." };
-  return withPaseo(config, async (client) => {
-    const api = await hostApi(client, serverId);
+  try {
+  return await withPaseo(boundedSettingsConfig(config), async (client) => {
+    const api = await withBoundedTimeout(hostApi(client, serverId), SETTINGS_STEP_TIMEOUT_MS, "Paseo host lookup timed out.");
     const before = await readWithApi(api, serverId, agentId);
     if (!before.ok) return before;
     if (body.targetFingerprint && body.targetFingerprint !== before.settings.targetFingerprint) return { ok: false, status: "stale-target", detail: "The session changed since it was read. Refresh before changing settings." };
@@ -351,6 +401,13 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
     if (mismatch) return { ok: false, status: "unconfirmed", settings: after.settings, detail: `Paseo did not confirm the requested ${mismatch[0]} setting.` };
     return { ok: true, status: "applied", settings: after.settings, detail: after.settings.takesEffect };
   }, factory);
+  } catch (error) {
+    return {
+      ok: false,
+      status: "unavailable",
+      detail: clampText(String(error?.message ?? "Paseo session settings update timed out."), 240)
+    };
+  }
 }
 
 export function parsePaseoSettingsTarget(threadKey) {

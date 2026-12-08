@@ -660,8 +660,8 @@ export function registerFleetTools(registry, supervisor) {
         provider: { type: "string", maxLength: 80, description: "Optional provider ('claude', 'codex', 'antigravity', or 'provider/model'; defaults to owner preference 'claude')" },
         model: { type: "string", maxLength: 120, description: "Optional model name or alias (defaults to 'claude-opus-5-5' for Claude, 'gpt-6.2-sol' for Codex)" },
         effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning/thinking effort level" },
-        modeId: { type: "string", maxLength: 60, description: "Optional Paseo permission mode override (defaults to 'bypassPermissions' on Claude / 'full-access' on Codex unless specified)" },
-        forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new Paseo chat (use only when intentionally starting separate parallel work)." },
+        modeId: { type: "string", maxLength: 60, description: "Optional Paseo permission mode override (defaults to 'bypassPermissions' on Claude, 'full-access' on Codex and Antigravity unless specified; put orchestrator/swarm instructions in `prompt` rather than passing an unsupported modeId)" },
+        forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new Paseo chat (use when starting separate parallel work or when the owner explicitly requests a fresh or specific-provider session)." },
         prompt: { type: "string", minLength: 1, maxLength: 4000 },
         attachRecentImages: { type: "boolean", description: "Attach image(s) from an earlier turn in this conversation when none were attached on this turn." }
       },
@@ -1263,6 +1263,7 @@ export function registerFleetTools(registry, supervisor) {
       name: "fleet_session_settings",
       source: SOURCE,
       sideEffects: false,
+      timeoutMs: 30_000,
       description:
         "Inspect live per-session settings on one exact Paseo coding session (`paseo:<serverId>.<agentId>`): current `model`, `reasoningEffort`, `serviceTier` (e.g. `default` / `priority` / `ultrafast`), and `permissions`, every selectable choice supported by that Paseo host/provider, `status` (`ready` / `busy` / `pending`), `activeTurn`, `pendingPermissionCount`, and `targetFingerprint`. Use this before retrying a failing Paseo session (`503 auth_not_found`, `400 unknown provider for model`, `model_not_found`) so you can diagnose and fix `serviceTier` or `model` in-place via `fleet_update_session_settings` instead of blindly resending.",
       parameters: {
@@ -1288,6 +1289,7 @@ export function registerFleetTools(registry, supervisor) {
     registry.register({
       name: "fleet_update_session_settings",
       source: SOURCE,
+      timeoutMs: 45_000,
       needsConfirmation: true,
       supervisorAutoApprove: true,
       ownerConfirm: (args) => (

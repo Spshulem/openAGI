@@ -4,6 +4,8 @@ import SupervisorChannelsKit
 import UniformTypeIdentifiers
 
 struct WorkspaceImageAttachment: Identifiable, Equatable {
+  static let maxAttachments = 20
+
   let id: String
   let name: String
   let mimeType: String
@@ -111,7 +113,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   @MainActor
-  static func pickImages(limit: Int = 4) -> [WorkspaceImageAttachment] {
+  static func pickImages(limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
@@ -160,7 +162,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   @MainActor
-  static func fromPasteboard(_ pb: NSPasteboard = .general, limit: Int = 4) -> [WorkspaceImageAttachment] {
+  static func fromPasteboard(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
       let fromURLs = urls.prefix(limit).compactMap { url -> WorkspaceImageAttachment? in
         guard let uti = UTType(filenameExtension: url.pathExtension),
@@ -183,7 +185,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   /// Resolves image attachments on `Cmd+V` without hijacking normal prose paste
   /// (e.g. rich-text copies that include a string alongside non-image formatting).
   @MainActor
-  static func pasteboardImagesForCommandV(_ pb: NSPasteboard = .general, limit: Int = 4) -> [WorkspaceImageAttachment] {
+  static func pasteboardImagesForCommandV(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     guard limit > 0 else { return [] }
     if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
       let fromURLs = urls.prefix(limit).compactMap { url -> WorkspaceImageAttachment? in
@@ -222,7 +224,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   @MainActor
-  static func extractInlineLocalImages(from text: String, limit: Int = 4) -> (cleanedText: String, attachments: [WorkspaceImageAttachment]) {
+  static func extractInlineLocalImages(from text: String, limit: Int = maxAttachments) -> (cleanedText: String, attachments: [WorkspaceImageAttachment]) {
     guard limit > 0, text.contains("/") else { return (text, []) }
     let pattern = #"(?i)(?:(?<=^)|(?<=[\s"'(]))(?:file://)?((?:~|/)[^\n\r]*?\.(?:png|jpe?g|webp|gif|heic))(?=$|[\s"')\]])"#
     guard let regex = try? NSRegularExpression(pattern: pattern) else {
@@ -268,7 +270,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
     return (cleaned, attachments)
   }
 
-  static func fromDropProviders(_ providers: [NSItemProvider], limit: Int = 4) async -> [WorkspaceImageAttachment] {
+  static func fromDropProviders(_ providers: [NSItemProvider], limit: Int = maxAttachments) async -> [WorkspaceImageAttachment] {
     var result: [WorkspaceImageAttachment] = []
     for provider in providers.prefix(limit) {
       if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -319,6 +321,109 @@ struct SyncedAttachmentPreview: Decodable, Equatable, Sendable {
   let thumbnail: String?
 }
 
+struct SyncedSupervisorToolCall: Identifiable, Decodable, Equatable, Sendable {
+  let name: String
+  let ok: Bool
+  let approval: Bool?
+
+  var id: String { "\(name):\(ok):\(approval ?? false)" }
+
+  var isAgentHandoff: Bool {
+    ["fleet_send_message", "fleet_start_session", "fleet_dispatch_goal", "reply_to_coding_agent"].contains(name)
+  }
+
+  var isWaitingApproval: Bool { approval == true }
+
+  var displayLabel: String {
+    Self.friendlyLabel(for: name)
+  }
+
+  var systemImage: String {
+    Self.iconName(for: name)
+  }
+
+  static func friendlyLabel(for raw: String) -> String {
+    switch raw {
+    case "fleet_search": return "Search sessions"
+    case "fleet_workspaces": return "Inspect workspaces"
+    case "fleet_hierarchy": return "Inspect projects & themes"
+    case "fleet_read_chat": return "Read agent chat"
+    case "fleet_repo_status": return "Check repo & PRs"
+    case "fleet_pr_audit": return "Audit open PRs"
+    case "fleet_session_lifecycle": return "Audit session lifecycle"
+    case "fleet_status": return "Check fleet status"
+    case "fleet_thread": return "Inspect thread state"
+    case "fleet_send_message", "reply_to_coding_agent": return "Send to coding agent"
+    case "fleet_start_session": return "Start coding agent"
+    case "fleet_dispatch_goal": return "Dispatch goal to agent"
+    case "fleet_answer_question": return "Answer agent prompt"
+    case "fleet_act_card", "fleet_batch_cards": return "Update decision card"
+    case "fleet_session_settings", "fleet_update_session_settings": return "Check/update agent settings"
+    case "fleet_organize_project": return "Organize project"
+    case "fleet_track_work", "fleet_act_active_work": return "Update tracked work"
+    case "schedule_message", "list_cron_jobs", "update_cron_job": return "Manage schedule"
+    case "computer_screenshot": return "Capture screenshot"
+    default:
+      let cleaned = raw
+        .replacingOccurrences(of: "fleet_", with: "")
+        .replacingOccurrences(of: "_", with: " ")
+      return cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+    }
+  }
+
+  static func iconName(for raw: String) -> String {
+    switch raw {
+    case "fleet_send_message", "reply_to_coding_agent", "fleet_dispatch_goal": return "paperplane.fill"
+    case "fleet_start_session": return "plus.bubble.fill"
+    case "fleet_search": return "magnifyingglass"
+    case "fleet_read_chat", "fleet_thread": return "text.bubble"
+    case "fleet_repo_status", "fleet_pr_audit": return "arrow.triangle.pull"
+    case "fleet_workspaces", "fleet_hierarchy", "fleet_organize_project": return "folder"
+    case "fleet_answer_question", "fleet_act_card", "fleet_batch_cards": return "checkmark.seal"
+    case "schedule_message", "list_cron_jobs", "update_cron_job": return "clock"
+    default: return "wrench.and.screwdriver"
+    }
+  }
+}
+
+struct SupervisorLiveStep: Identifiable, Equatable, Sendable {
+  let id: UUID
+  let stage: String
+  let tool: String?
+  let startedAt: Date
+  var finishedAt: Date?
+
+  var isRunning: Bool { finishedAt == nil }
+
+  var label: String {
+    if let tool, !tool.isEmpty {
+      return SyncedSupervisorToolCall.friendlyLabel(for: tool)
+    }
+    switch stage {
+    case "queued": return "Queued"
+    case "routing": return "Routing"
+    case "accepted": return "Accepted"
+    case "context": return "Gathering context"
+    case "reasoning", "model": return "Thinking"
+    case "tool": return "Running tool"
+    case "saving": return "Saving reply"
+    default: return stage.capitalized
+    }
+  }
+
+  var systemImage: String {
+    if let tool, !tool.isEmpty {
+      return SyncedSupervisorToolCall.iconName(for: tool)
+    }
+    switch stage {
+    case "reasoning", "model": return "brain"
+    case "context": return "doc.text.magnifyingglass"
+    case "saving": return "tray.and.arrow.down"
+    default: return "sparkles"
+    }
+  }
+}
+
 struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   let id: String
   let role: String
@@ -334,6 +439,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var parallelLane: Bool? = nil
   /// Quoted prompt preview for replies merged back from a parallel lane.
   var replyToText: String? = nil
+  /// Tools executed during this assistant reply (names & outcomes only).
+  var tools: [SyncedSupervisorToolCall]? = nil
 
   var thumbnailImageData: [Data] {
     if !localThumbnailData.isEmpty { return localThumbnailData }
@@ -344,7 +451,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools
   }
 }
 
@@ -408,6 +515,8 @@ private struct ModelSettingsResponse: Decodable {
 
 private struct SupervisorStreamStatus: Decodable {
   let stage: String?
+  let tool: String?
+  let hop: Int?
 }
 
 private struct SupervisorStreamDelta: Decodable {
@@ -647,6 +756,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var replyBaselineIds: Set<String> = []
   @Published private(set) var replyPromptText: String? = nil
   @Published private(set) var progressStage: String? = nil
+  @Published private(set) var liveTurnSteps: [SupervisorLiveStep] = []
   @Published private(set) var activeModelId: String? = nil
   @Published private(set) var activeProvider: String? = nil
   @Published private(set) var modelPreference: String = "auto"
@@ -1092,6 +1202,7 @@ final class SharedSupervisorClient: ObservableObject {
         isSending = false
         streamingReplyText = nil
         progressStage = nil
+        liveTurnSteps = []
       }
       await drainQueue()
     }
@@ -1425,6 +1536,31 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
+  private func recordLiveTurnStep(stage: String, tool: String?) {
+    let cleanStage = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanTool = tool?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveTool = (cleanTool?.isEmpty == false) ? cleanTool : nil
+    guard !cleanStage.isEmpty else { return }
+    // Skip noisy duplicate heartbeats for the exact same running step.
+    if let last = liveTurnSteps.last, last.isRunning, last.stage == cleanStage, last.tool == effectiveTool {
+      return
+    }
+    let now = Date()
+    if !liveTurnSteps.isEmpty, liveTurnSteps[liveTurnSteps.count - 1].finishedAt == nil {
+      liveTurnSteps[liveTurnSteps.count - 1].finishedAt = now
+    }
+    liveTurnSteps.append(SupervisorLiveStep(
+      id: UUID(),
+      stage: cleanStage,
+      tool: effectiveTool,
+      startedAt: now,
+      finishedAt: nil
+    ))
+    if liveTurnSteps.count > 40 {
+      liveTurnSteps.removeFirst(liveTurnSteps.count - 40)
+    }
+  }
+
   /// What this Mac itself is doing with its latest send.
   var localTurnPhase: LocalTurnPhase {
     if replyInFlight { return streamOpened ? .streaming(requestId: runningRequestId, stage: progressStage) : .submitting }
@@ -1556,6 +1692,7 @@ final class SharedSupervisorClient: ObservableObject {
     lastError = nil
     streamingReplyText = nil
     progressStage = "queued"
+    liveTurnSteps = []
 
     let displayText = Self.wireText(text)
     replyPromptText = displayText
@@ -1765,6 +1902,7 @@ final class SharedSupervisorClient: ObservableObject {
         if let status = try? JSONDecoder().decode(SupervisorStreamStatus.self, from: data),
            let stage = status.stage, !stage.isEmpty {
           progressStage = stage
+          recordLiveTurnStep(stage: stage, tool: status.tool)
         }
       case "delta":
         if let delta = try? JSONDecoder().decode(SupervisorStreamDelta.self, from: data),

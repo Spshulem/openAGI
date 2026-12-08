@@ -1,7 +1,7 @@
 import Foundation
 
 public struct ChatAttachment: Codable, Sendable, Equatable, Identifiable {
-    public static let maximumCount = 4
+    public static let maximumCount = 20
     public let id: String
     public let name: String
     public let mimeType: String
