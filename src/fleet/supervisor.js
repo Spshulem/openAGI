@@ -626,7 +626,7 @@ function askTimes(questions) {
 // The owner's last message in the chat: null when the last user turn is the
 // supervisor's own (it arrives as a user turn too) or none was read.
 // The chat's Paseo host was not reachable: retryable once it is back.
-const HOST_UNAVAILABLE = /Paseo host unavailable/i;
+const HOST_UNAVAILABLE = /Paseo host unavailable|host\s+\S+\s+is\s+offline|selected\s+(?:fleet\s+computer|node)\s+is\s+(?:offline|not\s+connected)|connection\s+refused|ECONNREFUSED/i;
 
 // What a held or finished handoff reports to the caller.
 function handoffDelivery(entry) {
@@ -4769,6 +4769,22 @@ export class FleetSupervisor {
           delivery = { status: "sent", route: "openagi-review", detail: "Notification dismissed." };
         }
       }
+      if (question.kind === "undelivered-handoff") {
+        const lowerAns = String(answer ?? "").trim().toLowerCase();
+        if (lowerAns === "dismiss") {
+          delivery = { status: "sent", route: "openagi-review", detail: "Undelivered handoff alert dismissed." };
+        } else if (lowerAns === "retry send now") {
+          const retryMsg = String(question.meta?.originalMessage ?? "").trim();
+          if (question.threadKey && retryMsg) {
+            const retried = await this.sendOwnerMessage(question.threadKey, retryMsg, { resume: true });
+            delivery = retried?.delivery ?? { status: "blocked", route: null, detail: "Retry delivery failed." };
+          } else {
+            delivery = { status: "blocked", route: null, detail: "Original message unavailable to retry automatically; resend in chat." };
+          }
+        } else {
+          delivery = { status: "sent", route: "openagi-review", detail: "Cleared so you can start a fresh session on an online host." };
+        }
+      }
       // A tap on one of a permission card's buttons clicks that button in
       // the thread (the card the question was raised for: its stateId).
       if (question.kind === "prompt" && question.threadKey && !["later", "opened"].includes(answer)) {
@@ -4949,7 +4965,7 @@ export class FleetSupervisor {
       // A failed or unreachable delivery remains actionable on every surface.
       if (delivery && delivery.status !== "sent") {
         this.reopenIfUndelivered(id, settling, answer);
-        const agentBound = question.kind === "agent-ask" || inlineCardAnswer || retry;
+        const agentBound = question.kind === "agent-ask" || question.kind === "undelivered-handoff" || inlineCardAnswer || retry;
         return { question: agentBound ? this.noteUndeliveredAnswer(id, answer, delivery) : this.store.question(id), delivery };
       }
       if (answer === "open thread") return { question, delivery: { status: "blocked", route: null, detail: "Answer in the original thread, then scan again." } };
@@ -5895,7 +5911,7 @@ export class FleetSupervisor {
     if (delivery.status === "sent") {
       this.store.markCompletionReviewed(thread.key, this.now());
       for (const q of this.store.openQuestions()) {
-        if (["completed", "session-error"].includes(q.kind) && q.threadKey === thread.key) {
+        if (["completed", "session-error", "undelivered-handoff"].includes(q.kind) && q.threadKey === thread.key) {
           this.store.answerQuestion(q.id, safeDurableText);
           this.resolveOutreach(q, "reply", "acted");
         }
@@ -5925,33 +5941,69 @@ export class FleetSupervisor {
         ?? (recovered ? this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? matchingOpen?.prRef ?? null)?.id ?? null : null);
       followThroughWatch = this.registerFollowThroughWatch(watchThread, safeDurableText, { source: "owner-message", question: matchingOpen, goalId: watchGoalId });
     }
-    if (key && !resume && !blockDurableText && thread.kind === "paseo") {
+    const raiseUndeliveredNeedsYou = ({ reason, autoRetry = false }) => {
+      if (resume || delivery.duplicate === true || delivery.permissionRequired === true) return;
+      const safeLabel = clampText(thread.title || thread.workspace || thread.key, 72);
+      const excerpt = clampText(safeDurableText, 240);
+      const dedupeKey = `undelivered:${thread.key}:${shortHash(text)}`;
+      this.store.upsertQuestion({
+        dedupeKey,
+        kind: "undelivered-handoff",
+        threadKey: thread.key,
+        project: thread.project ?? thread.workspace ?? null,
+        title: autoRetry
+          ? `Message held (host offline) for ${safeLabel}`
+          : `Message not delivered to ${safeLabel}`,
+        body: [
+          `Your message was not yet delivered to ${safeLabel}.`,
+          `Reason: ${clampText(String(reason || "delivery failed"), 200)}`,
+          autoRetry
+            ? "Automatic timed retry is active — OpenAGI will resend as soon as the host comes back online and clear this alert."
+            : "Choose whether to retry delivery now or start a fresh session on an online host.",
+          excerpt ? `Message: "${excerpt}"` : null
+        ].filter(Boolean).join("\n"),
+        options: autoRetry
+          ? ["Start fresh session", "Dismiss"]
+          : ["Retry send now", "Start fresh session", "Dismiss"],
+        meta: { originalMessage: safeDurableText, autoRetry }
+      });
+    };
+
+    const effectiveHandoffKey = key || (!resume && !blockDurableText && thread.kind === "paseo" && delivery.status === "blocked" && HOST_UNAVAILABLE.test(String(delivery.detail ?? "")) && !delivery.unconfirmed
+      ? `auto-${shortHash(`${thread.key}:${text}:${Math.floor(this.now() / 60_000)}`)}`
+      : null);
+
+    if (effectiveHandoffKey && !resume && !blockDurableText && thread.kind === "paseo") {
       const supersededWhileInFlight = sendSeq != null && (this._threadOwnerSendSeq?.get(thread.key) ?? sendSeq) !== sendSeq;
       if (delivery.status === "blocked" && HOST_UNAVAILABLE.test(String(delivery.detail ?? "")) && !delivery.unconfirmed) {
         if (supersededWhileInFlight) {
-          this.handoffs.enqueue({ key, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, reason: "superseded", createdAt: approvalStartedAt, supersedeExisting: false });
-          const superseded = this.handoffs.update(key, { status: "superseded", detail: "replaced by a newer owner send while the offline attempt was in flight" });
+          this.handoffs.enqueue({ key: effectiveHandoffKey, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, reason: "superseded", createdAt: approvalStartedAt, supersedeExisting: false });
+          const superseded = this.handoffs.update(effectiveHandoffKey, { status: "superseded", detail: "replaced by a newer owner send while the offline attempt was in flight" });
           return { delivery: handoffDelivery(superseded) };
         }
-        const { entry } = this.handoffs.enqueue({ key, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, images, files,
+        const { entry } = this.handoffs.enqueue({ key: effectiveHandoffKey, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, images, files,
           reason: `held: Paseo host ${thread.meta?.serverId ?? "for this chat"} is offline`, createdAt: approvalStartedAt });
         const prefixedHash = shortHash(text.startsWith(SUPERVISOR_PREFIX) ? text : `${SUPERVISOR_PREFIX} ${text}`);
-        this.store.recordAction({ threadKey: thread.key, playbook: "owner-message", status: "queued", route, messageHash: prefixedHash, detail: `${entry.detail}; sends when the host is back (approval ${key})` });
-        return { delivery: handoffDelivery(entry) };
+        this.store.recordAction({ threadKey: thread.key, playbook: "owner-message", status: "queued", route, messageHash: prefixedHash, detail: `${entry.detail}; automatic timed retry scheduled (${effectiveHandoffKey})` });
+        raiseUndeliveredNeedsYou({ reason: entry.detail, autoRetry: true });
+        return { delivery: { ...handoffDelivery(entry), autoRetry: true } };
       }
       // Any other outcome (sent, unconfirmed, refused): this approval is the
       // chat's latest unless a newer send superseded it while in flight.
-      if (!supersededWhileInFlight) this.handoffs.supersedeWaiting(thread.key, key);
+      if (!supersededWhileInFlight) this.handoffs.supersedeWaiting(thread.key, effectiveHandoffKey);
       // Accepted but unconfirmed: it may be in the chat, so this approval is
       // never sent again, even after other messages replace its receipt.
       if (delivery.unconfirmed) {
-        this.handoffs.enqueue({ key, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, reason: "unconfirmed", createdAt: approvalStartedAt });
-        this.handoffs.update(key, { status: "unconfirmed", receiptMessageId: delivery.messageId ?? null, detail: `${clampText(delivery.detail ?? "", 160)}; not sent again so it cannot arrive twice` });
+        this.handoffs.enqueue({ key: effectiveHandoffKey, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, reason: "unconfirmed", createdAt: approvalStartedAt });
+        this.handoffs.update(effectiveHandoffKey, { status: "unconfirmed", receiptMessageId: delivery.messageId ?? null, detail: `${clampText(delivery.detail ?? "", 160)}; not sent again so it cannot arrive twice` });
+        raiseUndeliveredNeedsYou({ reason: delivery.detail || "delivery timed out / unconfirmed", autoRetry: false });
       }
       if (delivery.status === "sent") {
-        this.handoffs.enqueue({ key, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, reason: "sent", createdAt: approvalStartedAt });
-        this.handoffs.update(key, { status: "delivered", deliveredAt: new Date(this.now()).toISOString(), deliveredActionId: delivery.actionId ?? null, detail: delivery.detail ?? "sent" });
+        this.handoffs.enqueue({ key: effectiveHandoffKey, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, reason: "sent", createdAt: approvalStartedAt });
+        this.handoffs.update(effectiveHandoffKey, { status: "delivered", deliveredAt: new Date(this.now()).toISOString(), deliveredActionId: delivery.actionId ?? null, detail: delivery.detail ?? "sent" });
       }
+    } else if (!resume && ["blocked", "failed"].includes(delivery.status)) {
+      raiseUndeliveredNeedsYou({ reason: delivery.detail || `delivery ${delivery.status}`, autoRetry: false });
     }
     // A card in the way comes back with the block: the owner can answer it
     // (fleet_click) and send again.
@@ -6028,6 +6080,12 @@ export class FleetSupervisor {
       const action = this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-message", status: "done", route: "paseo-send", detail: `handoff ${entry.key} ${detail}` });
       this.handoffs.update(entry.key, { status: "delivered", deliveredAt: new Date(now).toISOString(), deliveredActionId: action?.id ?? null, detail });
       this.settleItemsForHandoff(entry.key);
+      for (const q of this.store.openQuestions()) {
+        if (q.kind === "undelivered-handoff" && q.threadKey === entry.threadKey) {
+          this.store.answerQuestion(q.id, "Delivered");
+          this.resolveOutreach(q, "delivered", "acted");
+        }
+      }
       settled.push(entry.key);
     }
     return settled;

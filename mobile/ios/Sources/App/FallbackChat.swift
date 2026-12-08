@@ -22,7 +22,7 @@ enum FallbackProvider: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .local: "apple-foundation-models"
         case .openAI: "gpt-5-mini"
-        case .anthropic: "claude-sonnet-4-6"
+        case .anthropic: "claude-sonnet-5-5"
         case .openRouter: "openai/gpt-5-mini"
         case .gemini: "gemini-2.5-flash"
         }

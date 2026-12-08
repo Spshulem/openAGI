@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clipToolOutput } from "./context-trim.js";
-import { DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
 // What the CLI's config accepts AND the target model takes.
@@ -84,7 +84,7 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir() } = 
   }
   return {
     available: Boolean(bin && hasAuthDir),
-    model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || "claude-sonnet-4-6"
+    model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL
   };
 }
 
@@ -414,7 +414,7 @@ export class ClaudeCliProvider {
     this.name = "claude-cli";
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
-    this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || "claude-sonnet-4-6");
+    this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
     this.run = options.run ?? defaultRunCli;

@@ -2065,9 +2065,9 @@ struct SupervisorWorkspaceView: View {
       HStack(spacing: 10) {
         Picker("Model", selection: $newSessionModel) {
           Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
-          Text("GPT-5.4").tag("gpt-5.4")
-          Text("Claude Sonnet 4.6").tag("claude-sonnet-4-6")
-          Text("Claude Opus 4.7").tag("claude-opus-4-7")
+          Text("GPT-6.1 Sol").tag("gpt-6.1-sol")
+          Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
+          Text("Claude Opus 5.5").tag("claude-opus-5-5")
         }
         .pickerStyle(.menu)
 
@@ -3759,9 +3759,9 @@ struct SupervisorWorkspaceView: View {
           HStack(spacing: WorkspaceTheme.Spacing.x3) {
             Picker("Model", selection: $newSessionModel) {
               Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
-              Text("GPT-5.4").tag("gpt-5.4")
-              Text("Claude Sonnet 4.6").tag("claude-sonnet-4-6")
-              Text("Claude Opus 4.7").tag("claude-opus-4-7")
+              Text("GPT-6.1 Sol").tag("gpt-6.1-sol")
+              Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
+              Text("Claude Opus 5.5").tag("claude-opus-5-5")
             }
             .pickerStyle(.menu)
             .frame(maxWidth: 220)
