@@ -334,7 +334,7 @@ export class ToolRegistry {
       let result;
       try {
         result = await Promise.race([
-          Promise.resolve().then(() => tool.handler(args, handlerContext)),
+          tool.handler(args, handlerContext),
           new Promise((_, reject) => {
             timer = setTimeout(() => {
               const err = new Error(`Tool ${tool.name} timed out after ${Math.round(effectiveTimeoutMs / 1000)}s.`);
