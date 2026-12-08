@@ -597,33 +597,47 @@ export async function readThreadConversation(thread, config, options = {}) {
         if (seqMatch) beforeSeq = Number(seqMatch[1]);
       }
 
-      const fetchLimit = Math.min(500, Math.max(effectiveLimit, effectiveLimit * 2));
-      const page = codingStore.readEvents(chatId, {
-        limit: fetchLimit,
-        ...(Number.isInteger(beforeSeq) ? { beforeSeq } : {})
-      });
-      const rawEvents = Array.isArray(page?.events) ? page.events : [];
+      const chunkLimit = Math.min(400, Math.max(120, effectiveLimit * 6));
       const mapped = [];
       let anyTextTruncated = false;
-      for (const ev of rawEvents) {
-        if (!ev || (ev.type !== "message" && ev.type !== "error")) continue;
-        if (ev.role !== "user" && ev.role !== "assistant" && ev.type !== "error") continue;
-        const rawText = typeof ev.text === "string" ? ev.text : "";
-        if (!rawText.trim()) continue;
-        const clean = redactSecrets(rawText).trim();
-        const text = clean.slice(0, MAX_TEXT);
-        if (text.length < clean.length) anyTextTruncated = true;
-        mapped.push({
-          id: Number.isInteger(ev.seq) ? `seq:${ev.seq}` : String(ev.eventId ?? `idx:${mapped.length}`),
-          role: ev.role === "user" ? "user" : "assistant",
-          text,
-          at: toIso(ev.ts ?? ev.at)
+      let cursorBeforeSeq = Number.isInteger(beforeSeq) ? beforeSeq : null;
+      let hasMoreEvents = false;
+      for (let pass = 0; pass < 4; pass++) {
+        const page = codingStore.readEvents(chatId, {
+          limit: chunkLimit,
+          ...(Number.isInteger(cursorBeforeSeq) ? { beforeSeq: cursorBeforeSeq } : {})
         });
+        const rawEvents = Array.isArray(page?.events) ? page.events : [];
+        hasMoreEvents = Boolean(page?.hasMore);
+        if (!rawEvents.length) break;
+        const passMapped = [];
+        for (const ev of rawEvents) {
+          if (!ev || (ev.type !== "message" && ev.type !== "error")) continue;
+          if (ev.role !== "user" && ev.role !== "assistant" && ev.type !== "error") continue;
+          const rawText = typeof ev.text === "string" ? ev.text : "";
+          if (!rawText.trim()) continue;
+          const clean = redactSecrets(rawText).trim();
+          const text = clean.slice(0, MAX_TEXT);
+          if (text.length < clean.length) anyTextTruncated = true;
+          passMapped.push({
+            id: Number.isInteger(ev.seq) ? `seq:${ev.seq}` : String(ev.eventId ?? `idx:${pass}:${passMapped.length}`),
+            role: ev.role === "user" ? "user" : "assistant",
+            text,
+            at: toIso(ev.ts ?? ev.at)
+          });
+        }
+        if (passMapped.length) {
+          mapped.unshift(...passMapped);
+        }
+        if (mapped.length >= effectiveLimit || !hasMoreEvents) break;
+        const firstSeq = rawEvents[0]?.seq;
+        if (!Number.isInteger(firstSeq) || (cursorBeforeSeq !== null && firstSeq >= cursorBeforeSeq)) break;
+        cursorBeforeSeq = firstSeq;
       }
 
       const selected = mapped.length > effectiveLimit ? mapped.slice(-effectiveLimit) : mapped;
       const slicedExtra = mapped.length > effectiveLimit;
-      const hasOlder = Boolean(page?.hasMore || slicedExtra);
+      const hasOlder = Boolean(hasMoreEvents || slicedExtra);
       const chatMeta = typeof codingStore.getChat === "function" ? codingStore.getChat(chatId) : null;
       const totalCount = Math.max(Number(chatMeta?.eventCount ?? 0) || 0, selected.length);
 

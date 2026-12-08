@@ -7496,7 +7496,146 @@ export class FleetSupervisor {
     return inspectRepoStatus(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
+  _codingSessionSettings(threadKey) {
+    const rawKey = String(threadKey ?? "").trim();
+    if (!rawKey.startsWith("coding:")) return null;
+    const cid = rawKey.slice("coding:".length).trim();
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const chat = cid && codingStore?.getChat ? codingStore.getChat(cid) : null;
+    if (!chat) return { ok: false, status: "wrong-target", detail: "OpenAGI coding session not found." };
+
+    const binding = chat.executionBinding ?? {};
+    const providerRaw = String(binding.provider ?? chat.provider ?? "codex").trim().toLowerCase();
+    const isClaude = providerRaw.includes("claude");
+    const isAntigravity = providerRaw.includes("antigravity") || providerRaw === "agy";
+    const curModel = String(binding.model ?? chat.model ?? "").trim() || null;
+    const curEffort = String(binding.effort ?? binding.reasoningEffort ?? "medium").trim() || "medium";
+    const curPerms = String(binding.modeId ?? binding.permissions ?? (isClaude ? "bypassPermissions" : "full-access")).trim();
+
+    const defaultModels = isAntigravity
+      ? [
+          { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+          { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)" },
+          { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+          { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+          { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }
+        ]
+      : isClaude
+        ? [
+            { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+            { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
+          ]
+        : [
+            { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+            { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
+            { id: "gpt-6-luna", label: "GPT-6 Luna" },
+            { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+            { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
+          ];
+    const modelChoices = defaultModels.map((m) => ({ ...m, selectable: true }));
+    if (curModel && !modelChoices.some((m) => m.id === curModel)) {
+      modelChoices.unshift({ id: curModel, label: curModel, selectable: true });
+    }
+    const effortChoices = [
+      { id: "low", label: "Low", selectable: true },
+      { id: "medium", label: "Medium", selectable: true },
+      { id: "high", label: "High", selectable: true },
+      { id: "xhigh", label: "Extra High", selectable: true },
+      { id: "max", label: "Max", selectable: true }
+    ];
+    const permissionChoices = isClaude
+      ? [
+          { id: "bypassPermissions", label: "Bypass permissions", selectable: true },
+          { id: "acceptEdits", label: "Accept edits", selectable: true },
+          { id: "default", label: "Ask", selectable: true },
+          { id: "plan", label: "Plan", selectable: true }
+        ]
+      : [
+          { id: "full-access", label: "Full access", selectable: true },
+          { id: "auto", label: "Auto", selectable: true },
+          { id: "default", label: "Ask", selectable: true },
+          { id: "plan", label: "Plan", selectable: true }
+        ];
+    if (curPerms && !permissionChoices.some((p) => p.id === curPerms)) {
+      permissionChoices.unshift({ id: curPerms, label: curPerms, selectable: true });
+    }
+    const busy = String(chat.status ?? "").toLowerCase() === "running";
+    return {
+      ok: true,
+      settings: {
+        status: busy ? "busy" : "ready",
+        provider: providerRaw || "direct",
+        serverId: chat.hostNodeId ?? "local",
+        agentId: cid,
+        updatedAt: chat.updatedAt ?? null,
+        targetFingerprint: `coding:${cid}:${chat.updatedAt ?? ""}:${curModel ?? ""}:${curEffort}:${curPerms}`,
+        authoritative: true,
+        current: {
+          model: curModel,
+          reasoningEffort: curEffort,
+          permissions: curPerms,
+          serviceTier: null
+        },
+        supported: {
+          model: modelChoices,
+          reasoningEffort: effortChoices,
+          permissions: permissionChoices,
+          serviceTier: []
+        },
+        unavailable: {},
+        pendingPermissionCount: 0,
+        activeTurn: null,
+        takesEffect: busy
+          ? "Changes take effect on the next OpenAGI native turn."
+          : "The next OpenAGI native turn uses the confirmed settings."
+      }
+    };
+  }
+
+  _updateCodingSessionSettings(threadKey, body = {}) {
+    const rawKey = String(threadKey ?? "").trim();
+    if (!rawKey.startsWith("coding:")) return null;
+    const cid = rawKey.slice("coding:".length).trim();
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const chat = cid && codingStore?.getChat ? codingStore.getChat(cid) : null;
+    if (!chat) return { ok: false, status: "wrong-target", detail: "OpenAGI coding session not found." };
+    if (typeof codingStore.updateChat !== "function") {
+      return { ok: false, status: "unavailable", detail: "Coding store cannot update session settings." };
+    }
+    const binding = { ...(chat.executionBinding ?? {}) };
+    const changed = [];
+    if (typeof body.model === "string" && body.model.trim()) {
+      binding.model = body.model.trim();
+      changed.push(`model=${binding.model}`);
+    }
+    if (typeof body.reasoningEffort === "string" && body.reasoningEffort.trim()) {
+      binding.effort = body.reasoningEffort.trim().toLowerCase();
+      changed.push(`effort=${binding.effort}`);
+    }
+    if (typeof body.permissions === "string" && body.permissions.trim()) {
+      const p = body.permissions.trim();
+      const normalized = p === "full_access" ? "full-access" : p === "ask" ? "default" : p;
+      binding.modeId = normalized;
+      changed.push(`permissions=${normalized}`);
+    }
+    if (!changed.length) {
+      return { ok: false, status: "invalid", detail: "No supported OpenAGI session setting was provided." };
+    }
+    codingStore.updateChat(cid, {
+      executionBinding: binding,
+      ...(binding.model ? { model: binding.model } : {})
+    }, { preserveUpdatedAt: true });
+    const refreshed = this._codingSessionSettings(rawKey);
+    return {
+      ok: true,
+      settings: refreshed?.settings ?? null,
+      detail: `Updated OpenAGI native session (${changed.join(", ")}).`
+    };
+  }
+
   async paseoSessionSettings(threadKey, options = {}) {
+    const codingResult = this._codingSessionSettings(threadKey);
+    if (codingResult) return codingResult;
     const target = parsePaseoSettingsTarget(threadKey);
     if (!target) return { ok: false, status: "wrong-target", detail: "Choose one exact Paseo session." };
     return readPaseoSessionSettings(this.config, {
@@ -7506,6 +7645,8 @@ export class FleetSupervisor {
   }
 
   async updatePaseoSessionSettings(threadKey, body = {}, options = {}) {
+    const codingResult = this._updateCodingSessionSettings(threadKey, body);
+    if (codingResult) return codingResult;
     const target = parsePaseoSettingsTarget(threadKey);
     if (!target) return { ok: false, status: "wrong-target", detail: "Choose one exact Paseo session." };
     return applyPaseoSessionSettings(this.config, {
@@ -10098,7 +10239,14 @@ export class FleetSupervisor {
         const prevMs = this._lastCodingTailSyncAt.get(cid) ?? 0;
         if (nowMs - prevMs >= 8_000) {
           this._lastCodingTailSyncAt.set(cid, nowMs);
-          try { await syncChatFromLocalTranscript(codingStore, cid); } catch { /* non-fatal */ }
+          const hasLocalEvents = (Number(codingStore.getChat?.(cid)?.eventCount ?? 0) || 0) > 0;
+          if (hasLocalEvents) {
+            // Never block progressive conversation loads on a 30MB+ transcript tail sync;
+            // return cached tail events immediately and sync in the background.
+            void Promise.resolve().then(() => syncChatFromLocalTranscript(codingStore, cid)).catch(() => {});
+          } else {
+            try { await syncChatFromLocalTranscript(codingStore, cid); } catch { /* non-fatal */ }
+          }
         }
       }
     }
