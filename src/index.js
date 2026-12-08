@@ -39,7 +39,15 @@ export { ScrutinyFitter } from "./scrutiny-fitter.js";
 export { ScrutinyPanel } from "./scrutiny-panel.js";
 export { SpecialistRouter } from "./specialist-router.js";
 export { MemorySystem } from "./memory-system.js";
-export { AnthropicProvider, createModelProvider, DeterministicModelProvider, OpenAIResponsesProvider } from "./model-provider.js";
+export {
+  AnthropicProvider,
+  createModelProvider,
+  DeterministicModelProvider,
+  FailoverModelProvider,
+  isUnmeteredProxy,
+  isUnmeteredProxyBaseUrl,
+  OpenAIResponsesProvider
+} from "./model-provider.js";
 export { ModelRouter, TASK_PROFILES, TIERS, renderModelPlan } from "./model-router.js";
 export { PropagationController } from "./propagation-controller.js";
 export { SkillRegistry } from "./skills.js";

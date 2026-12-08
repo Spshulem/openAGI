@@ -1,9 +1,37 @@
 import SupervisorChannelsKit
 import SwiftUI
 
+private enum TasksSegment: String, CaseIterable, Identifiable {
+    case user
+    case agent
+    case scheduled
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .user: return TaskQueue.user.label
+        case .agent: return TaskQueue.agent.label
+        case .scheduled: return "Scheduled"
+        }
+    }
+
+    var taskQueue: TaskQueue? {
+        switch self {
+        case .user: return .user
+        case .agent: return .agent
+        case .scheduled: return nil
+        }
+    }
+}
+
 struct TasksView: View {
     @Environment(AppModel.self) private var model
-    @State private var queue: TaskQueue = .user
+    @State private var segment: TasksSegment = .user
+    @State private var scheduledJobs: [ScheduledJob] = []
+    @State private var loadingScheduled = false
+    @State private var scheduledError: String?
+    private var queue: TaskQueue { segment.taskQueue ?? .user }
     @State private var stateFilter: SupervisorBoardTaskState = .all
     @State private var activeLabelFilters: Set<String> = []
     private var rawQueueTasks: [TaskRecord] {
@@ -44,36 +72,77 @@ struct TasksView: View {
             List {
                 Section {
                     if !model.isSynced { AgentConnectionRow() }
-                    Picker("Queue", selection: $queue) {
-                        ForEach(TaskQueue.allCases) { Text($0.label).tag($0) }
+                    Picker("Queue", selection: $segment) {
+                        ForEach(TasksSegment.allCases) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("tasks-queue")
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(SupervisorBoardTaskState.allCases) { state in
-                                let active = stateFilter == state
-                                Button {
-                                    stateFilter = state
-                                } label: {
-                                    Label(state.label, systemImage: state.systemImage)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(active ? Theme.live : Theme.canvas, in: Capsule())
-                                        .foregroundStyle(active ? Color.white : Theme.ink)
+                    if segment != .scheduled {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(SupervisorBoardTaskState.allCases) { state in
+                                    let active = stateFilter == state
+                                    Button {
+                                        stateFilter = state
+                                    } label: {
+                                        Label(state.label, systemImage: state.systemImage)
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(active ? Theme.live : Theme.canvas, in: Capsule())
+                                            .foregroundStyle(active ? Color.white : Theme.ink)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
+                            }
+                        }
+                        .accessibilityIdentifier("tasks-board-filters")
+
+                        if !availableLabels.isEmpty {
+                            BoardLabelChipsRow(labels: availableLabels, activeFilters: $activeLabelFilters)
+                        }
+                    }
+                }
+                if segment == .scheduled {
+                    if let scheduledError {
+                        Section {
+                            Label(scheduledError, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.red)
+                            Button("Retry") { Task { await loadScheduled() } }
+                        }
+                    } else if loadingScheduled && scheduledJobs.isEmpty {
+                        Section {
+                            ProgressView("Loading scheduled tasks…").frame(maxWidth: .infinity)
+                        }
+                    } else if scheduledJobs.isEmpty {
+                        Section {
+                            ContentUnavailableView(
+                                "No scheduled tasks yet",
+                                systemImage: "calendar.badge.clock",
+                                description: Text("Recurring checks and daily reminders you assign to OpenAGI appear here alongside your tasks.")
+                            )
+                        }
+                    } else {
+                        Section("Recurring & Scheduled (\(scheduledJobs.count))") {
+                            ForEach(scheduledJobs) { job in
+                                Toggle(isOn: Binding(
+                                    get: { job.enabled },
+                                    set: { enabled in Task { await setScheduledJob(job, enabled: enabled) } }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(job.name)
+                                            .font(Theme.Typography.body)
+                                            .foregroundStyle(Theme.ink)
+                                        Text(job.scheduleLabel)
+                                            .font(Theme.Typography.secondary)
+                                            .foregroundStyle(Theme.muted)
+                                    }
+                                }
                             }
                         }
                     }
-                    .accessibilityIdentifier("tasks-board-filters")
-
-                    if !availableLabels.isEmpty {
-                        BoardLabelChipsRow(labels: availableLabels, activeFilters: $activeLabelFilters)
-                    }
-                }
+                } else {
                 if let errorHeadline {
                     Section {
                         Label(errorHeadline, systemImage: "exclamationmark.triangle")
@@ -148,15 +217,29 @@ struct TasksView: View {
                         }
                     }
                 }
+                }
             }
             .accessibilityIdentifier("tasks-list")
             .navigationTitle("Tasks")
-            .refreshable { await load(force: true) }
-            .task(id: "\(queue.rawValue)-\(model.tasksGeneration)") { await load() }
+            .refreshable {
+                if segment == .scheduled {
+                    await loadScheduled()
+                } else {
+                    await load(force: true)
+                }
+            }
+            .task(id: "\(segment.rawValue)-\(model.tasksGeneration)") {
+                if segment == .scheduled {
+                    await loadScheduled()
+                } else {
+                    await load()
+                }
+            }
             .toolbar {
                 WorkspaceChatToolbar()
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Search", systemImage: "magnifyingglass") { showingSearch = true }
+                        .keyboardShortcut("k", modifiers: .command)
                         .accessibilityIdentifier("open-mobile-search")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -196,5 +279,21 @@ struct TasksView: View {
     private func load(force: Bool = false) async {
         actionError = nil
         await model.refreshTasks(queue: queue, force: force)
+    }
+
+    private func loadScheduled() async {
+        loadingScheduled = true
+        defer { loadingScheduled = false }
+        do {
+            scheduledJobs = try await model.client.scheduledJobs()
+            scheduledError = nil
+        } catch {
+            scheduledError = "Couldn't load scheduled tasks."
+        }
+    }
+
+    private func setScheduledJob(_ job: ScheduledJob, enabled: Bool) async {
+        try? await model.client.setJob(id: job.id, enabled: enabled)
+        await loadScheduled()
     }
 }

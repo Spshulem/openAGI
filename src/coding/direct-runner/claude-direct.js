@@ -13,6 +13,7 @@ import readline from "node:readline";
 import { buildPaseoPermissionResponse } from "../paseo-stream.js";
 import { redactCodingText, stripSecretFields } from "../redact.js";
 import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
+import { resolveHarnessBinary } from "./resolve-binary.js";
 
 export function buildClaudeSpawnArgs({ sessionId = null, model = null } = {}) {
   const args = [
@@ -31,8 +32,9 @@ export function buildClaudeSpawnArgs({ sessionId = null, model = null } = {}) {
 function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = null, text = "", model = null }) {
   const args = buildClaudeSpawnArgs({ sessionId, model });
   const useProcessGroup = process.platform !== "win32";
+  const resolvedBinary = resolveHarnessBinary(binary, env);
 
-  const child = spawn(binary, args, {
+  const child = spawn(resolvedBinary, args, {
     cwd,
     env: buildSafeChildEnv(env),
     stdio: ["pipe", "pipe", "pipe"],

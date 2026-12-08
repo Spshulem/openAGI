@@ -19,6 +19,7 @@ import { MOBILE_PLATFORM } from "../mobile-node.js";
 import { pinnedRemoteOrigin } from "../node-control.js";
 import { createResampler } from "./audio.js";
 import { VOICE_RATE, voiceEnabled, voiceWakeWordEnabled } from "./broker.js";
+import { redactFailureDiagnostic } from "../agent-failure.js";
 
 export const VOICE_PATH = "/nodes/voice";
 export const VOICE_PROTOCOL = "openagi-voice";
@@ -160,13 +161,17 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
       deny(status);
       cleanup(true, false);
     });
-    upstream.on("error", () => {
+    upstream.on("error", (err) => {
+      const detail = redactFailureDiagnostic(String(err?.message ?? err?.code ?? "")).replace(/\s+/g, " ").trim().slice(0, 160);
+      try {
+        process.stderr.write(`[openagi] ${JSON.stringify({ at: new Date().toISOString(), event: "voice-relay-proxy-error", level: "error", component: "voice", detail: detail || "upstream error" })}\n`);
+      } catch { /* best-effort */ }
       if (!settled) {
         settled = true;
         deny(502);
         cleanup(true, false);
       } else {
-        cleanup(true, true, 1011, "Main voice connection interrupted.");
+        cleanup(true, true, 1011, detail ? `Main voice connection interrupted (${detail}).` : "Main voice connection interrupted.");
       }
     });
     upstream.once("close", () => {
@@ -309,7 +314,7 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
 
     const end = (reason, closeCode = 1000, code = "ended") => {
       if (done) return;
-      if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "end", code, reason: String(reason ?? "").slice(0, 200) }));
+      if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "end", code, reason: String(reason ?? "").slice(0, 280) }));
       done = true;
       queued = [];
       queuedBytes = 0;

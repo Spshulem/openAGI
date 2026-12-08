@@ -1665,15 +1665,21 @@ export function registerCoreTools(registry, runtime) {
         ? args.reasoningEffort.trim().toLowerCase()
         : null;
 
+      const unwrapPrimaryProvider = (p) => {
+        let cur = p;
+        while (cur?.primary) cur = cur.primary;
+        return cur;
+      };
       // Read-only inspection when called with no mutation fields.
       if (!requestedPref && !requestedModel && !rawEffort) {
         const provider = runtime.agentHost?.modelProvider;
+        const inner = unwrapPrimaryProvider(provider);
         const effortInfo = context.sessionId && runtime.agentHost?.store
           ? describeSessionReasoningEffort({ store: runtime.agentHost.store, provider, sessionId: context.sessionId })
           : null;
         return {
           preference: process.env.OPENAGI_PROVIDER ?? "auto",
-          current: provider?.constructor?.name ?? null,
+          current: inner?.constructor?.name ?? null,
           model: provider?.resolveModel?.({ task: "chat" }) ?? provider?.model ?? null,
           reasoningEffort: effortInfo?.effective ?? process.env.OPENAI_REASONING_EFFORT_TASK_CHAT ?? process.env.OPENAI_REASONING_EFFORT ?? null,
           supportedEfforts: effortInfo?.options ?? [],
@@ -1729,7 +1735,7 @@ export function registerCoreTools(registry, runtime) {
           }
           inferredPref = configuredProviders.anthropic ? "anthropic" : "claude-cli";
         } else if (/^(?:gpt-|o[1-9](?:\b|-)|chatgpt|codex)/i.test(requestedModel)) {
-          const curClass = String(runtime.agentHost?.modelProvider?.constructor?.name ?? "");
+          const curClass = String(unwrapPrimaryProvider(runtime.agentHost?.modelProvider)?.constructor?.name ?? "");
           const alreadyOpenAIFamily = ["OpenAIResponsesProvider", "ChatGPTPlanProvider", "CodexCliProvider"].includes(curClass);
           if (!configuredProviders.openai && !configuredProviders.chatgpt && !configuredProviders.codexCli && !alreadyOpenAIFamily) {
             return {
@@ -1769,7 +1775,7 @@ export function registerCoreTools(registry, runtime) {
         ? (() => {
             const isClaude = /^claude/i.test(requestedModel) || inferredPref === "anthropic" || inferredPref === "claude-cli";
             const effectivePref = String(inferredPref || process.env.OPENAGI_PROVIDER || "auto").toLowerCase();
-            const currentClass = String(runtime.agentHost?.modelProvider?.constructor?.name ?? "");
+            const currentClass = String(unwrapPrimaryProvider(runtime.agentHost?.modelProvider)?.constructor?.name ?? "");
             if (effectivePref === "anthropic") return "ANTHROPIC_MODEL";
             if (effectivePref === "claude-cli") return "CLAUDE_CLI_MODEL";
             if (effectivePref === "openai") return "OPENAI_MODEL";
@@ -1901,13 +1907,14 @@ export function registerCoreTools(registry, runtime) {
         } catch { /* unsupported provider effort is already checked above */ }
       }
       const activeProvider = runtime.agentHost?.modelProvider;
+      const activeInner = unwrapPrimaryProvider(activeProvider);
       const effortReadback = context.sessionId && runtime.agentHost?.store
         ? describeSessionReasoningEffort({ store: runtime.agentHost.store, provider: activeProvider, sessionId: context.sessionId })
         : null;
       return {
         ok: true,
         preference: process.env.OPENAGI_PROVIDER ?? "auto",
-        current: activeProvider?.constructor?.name ?? null,
+        current: activeInner?.constructor?.name ?? null,
         model: activeProvider?.resolveModel?.({ task: "chat" }) ?? activeProvider?.model ?? null,
         reasoningEffort: effortReadback?.effective ?? process.env.OPENAI_REASONING_EFFORT_TASK_CHAT ?? process.env.OPENAI_REASONING_EFFORT ?? null,
         ...(clearedIncompatibleEffort ? { clearedIncompatibleEffort } : {}),

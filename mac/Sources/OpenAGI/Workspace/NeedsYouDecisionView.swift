@@ -1,3 +1,4 @@
+import SupervisorChannelsKit
 import SwiftUI
 
 // A Needs You decision in four parts, before any button: Goal, Status,
@@ -243,13 +244,52 @@ enum NeedsYouDecisionStyle {
 struct NeedsYouDecisionSections: View {
   let presentation: FleetDecisionPresentation
   var style: NeedsYouDecisionStyle = .full
+  var fallbackRepo: String? = nil
+  var fallbackPRURL: String? = nil
+  var fullBody: String? = nil
+  var askContext: String? = nil
+
+  @State private var expandedDecision = false
 
   private var view: FleetDecisionView { presentation.view }
   private var isCompact: Bool { style == .compact }
+  private var isTruncatedMode: Bool { isCompact && !expandedDecision }
   private var titleFont: Font { isCompact ? .system(size: 10, weight: .semibold) : .caption.weight(.semibold) }
   private var bodyFont: Font { isCompact ? .system(size: 11) : WorkspaceTheme.Typography.secondary }
   private var smallFont: Font { isCompact ? .system(size: 10) : .caption }
-  private var listLimit: Int { isCompact ? 2 : .max }
+  private var listLimit: Int { isTruncatedMode ? 2 : .max }
+
+  private var cleanedFullBody: String? {
+    let text = (fullBody ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return text.isEmpty ? nil : text
+  }
+
+  private var cleanedAskContext: String? {
+    let text = (askContext ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return text.isEmpty ? nil : text
+  }
+
+  private var hasExpandableContent: Bool {
+    if isCompact {
+      let texts: [String?] = [
+        view.goal.title, view.goal.text,
+        view.decision.question,
+        view.recommendation.why
+      ] + view.status.done + view.status.blocked + view.status.unverified
+      let hasLongText = texts.compactMap { $0 }.contains { $0.count > 120 || $0.contains("\n") }
+      let hasOverflowLists = view.status.done.count > 2 || view.status.blocked.count > 2 || view.status.unverified.count > 2
+      if hasLongText || hasOverflowLists || !view.unknowns.isEmpty {
+        return true
+      }
+    }
+    if let body = cleanedFullBody, body.count > 120 || body.contains("\n") {
+      return true
+    }
+    if cleanedAskContext != nil {
+      return true
+    }
+    return false
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
@@ -262,7 +302,7 @@ struct NeedsYouDecisionSections: View {
       }
       section("Decision") { decision }
       section("Recommendation") { recommendation }
-      if !isCompact && !view.unknowns.isEmpty {
+      if (!isCompact || expandedDecision) && !view.unknowns.isEmpty {
         section("Not stated") {
           ForEach(Array(view.unknowns.enumerated()), id: \.offset) { _, item in
             Text(FleetDecisionPresentation.displayText(item))
@@ -271,6 +311,39 @@ struct NeedsYouDecisionSections: View {
               .fixedSize(horizontal: false, vertical: true)
           }
         }
+      }
+      if expandedDecision {
+        if let body = cleanedFullBody {
+          section("Full decision details") {
+            WorkspaceMarkdownContent(
+              blocks: WorkspaceMarkdownParser.parse(body),
+              bodyFont: bodyFont,
+              textColor: WorkspaceTheme.ink
+            )
+          }
+        }
+        if let context = cleanedAskContext, context != cleanedFullBody {
+          section("Additional context") {
+            WorkspaceMarkdownContent(
+              blocks: WorkspaceMarkdownParser.parse(context),
+              bodyFont: bodyFont,
+              textColor: WorkspaceTheme.muted
+            )
+          }
+        }
+      }
+      if hasExpandableContent {
+        Button {
+          expandedDecision.toggle()
+        } label: {
+          Label(
+            expandedDecision ? "Show less" : "Show full decision",
+            systemImage: expandedDecision ? "chevron.up" : "chevron.down"
+          )
+          .font(smallFont.weight(.medium))
+          .foregroundStyle(WorkspaceTheme.live)
+        }
+        .buttonStyle(.plain)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -298,7 +371,7 @@ struct NeedsYouDecisionSections: View {
     Text(FleetDecisionPresentation.displayText(text))
       .font(bodyFont.weight(weight))
       .foregroundStyle(color)
-      .lineLimit(isCompact ? 3 : nil)
+      .lineLimit(isTruncatedMode ? 3 : nil)
       .fixedSize(horizontal: false, vertical: true)
   }
 
@@ -332,12 +405,27 @@ struct NeedsYouDecisionSections: View {
             .foregroundStyle(WorkspaceTheme.muted)
             .accessibilityHidden(true)
           VStack(alignment: .leading, spacing: 1) {
-            line([pr.ref, pr.title].compactMap { $0 }.joined(separator: " "), weight: .medium)
+            let prDisplay = [pr.ref, pr.title].compactMap { $0 }.joined(separator: " ")
+            if let prURL = GitHubPRLink.url(fromRef: pr.ref, fallbackRepo: fallbackRepo, explicitURL: fallbackPRURL) {
+              Link(destination: prURL) {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                  Text(FleetDecisionPresentation.displayText(prDisplay))
+                    .font(bodyFont.weight(.medium))
+                    .lineLimit(isTruncatedMode ? 3 : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                  Text("↗")
+                    .font(smallFont)
+                }
+              }
+              .help("Open \(pr.ref) on GitHub")
+            } else {
+              line(prDisplay, weight: .medium)
+            }
             if !pr.facts.isEmpty {
               Text(FleetDecisionPresentation.displayText(pr.facts.joined(separator: " · ")))
                 .font(smallFont)
                 .foregroundStyle(WorkspaceTheme.muted)
-                .lineLimit(isCompact ? 2 : nil)
+                .lineLimit(isTruncatedMode ? 2 : nil)
                 .fixedSize(horizontal: false, vertical: true)
             }
           }
@@ -457,6 +545,7 @@ struct NeedsYouAdminBypassCaption: View {
 /// they fit, else one per line. The caller disables them while busy.
 struct NeedsYouDecisionButtons: View {
   let buttons: [FleetDecisionButton]
+  var inFlightOption: String? = nil
   let onAnswer: (FleetDecisionButton) -> Void
 
   var body: some View {
@@ -468,14 +557,23 @@ struct NeedsYouDecisionButtons: View {
 
   @ViewBuilder private var cells: some View {
     ForEach(buttons) { button in
+      let isSendingThis = inFlightOption == button.value
       VStack(alignment: .leading, spacing: 4) {
         let hint: String = button.adminBypass ? "Admin bypass: skips required review" : ""
         WorkspaceActionButton(prominent: button.recommended, small: true) {
           onAnswer(button)
         } label: {
-          Text(button.label)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
+          if isSendingThis {
+            HStack(spacing: 5) {
+              ProgressView()
+                .controlSize(.mini)
+              Text("Sending…")
+            }
+          } else {
+            Text(button.label)
+              .lineLimit(2)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
         .accessibilityHint(hint)
         if button.recommended { NeedsYouRecommendedTag() }

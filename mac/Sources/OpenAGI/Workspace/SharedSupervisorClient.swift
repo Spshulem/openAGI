@@ -542,6 +542,55 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var tools: [SyncedSupervisorToolCall]? = nil
   /// Agents dispatched or referenced by this assistant reply.
   var dispatchedAgents: [SyncedDispatchedAgent]? = nil
+  /// Optional turn completion status from main (e.g., "failed").
+  var status: String? = nil
+
+  var isFailedTurn: Bool {
+    guard role != "user" else { return false }
+    if let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       normalizedStatus == "failed" {
+      return true
+    }
+    let normalized = text
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "\u{2019}", with: "'")
+      .lowercased()
+    return normalized.hasPrefix("i couldn't complete that request")
+      || normalized.hasPrefix("openagi couldn't complete that request")
+      || normalized.hasPrefix("supervisor could not complete that request")
+  }
+
+  /// Resolves the user prompt that triggered a failed assistant turn, preferring
+  /// `requestId` match, then `replyToText`, then the nearest preceding user message.
+  static func triggeringPrompt(for failedMessage: SyncedSupervisorMessage, in messages: [SyncedSupervisorMessage]) -> String? {
+    let failedIndex = messages.firstIndex(where: { $0.id == failedMessage.id })
+    if let reqId = failedMessage.requestId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !reqId.isEmpty {
+      let searchSlice = failedIndex.map { messages[..<$0] } ?? messages[...]
+      if let matched = searchSlice.last(where: { $0.role == "user" && $0.requestId == reqId }),
+         !matched.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return matched.text
+      }
+      if let matched = messages.last(where: { $0.role == "user" && $0.requestId == reqId }),
+         !matched.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return matched.text
+      }
+    }
+    if let replyTo = failedMessage.replyToText?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !replyTo.isEmpty {
+      let searchSlice = failedIndex.map { messages[..<$0] } ?? messages[...]
+      if let matched = searchSlice.last(where: { $0.role == "user" && $0.text.localizedCaseInsensitiveContains(replyTo) }) {
+        return matched.text
+      }
+      return replyTo
+    }
+    if let idx = failedIndex, idx > 0 {
+      if let preceding = messages[..<idx].last(where: { $0.role == "user" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+        return preceding.text
+      }
+    }
+    return nil
+  }
 
   var thumbnailImageData: [Data] {
     if !localThumbnailData.isEmpty { return localThumbnailData }
@@ -552,7 +601,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, status
   }
 
   init(
@@ -568,7 +617,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     parallelLane: Bool? = nil,
     replyToText: String? = nil,
     tools: [SyncedSupervisorToolCall]? = nil,
-    dispatchedAgents: [SyncedDispatchedAgent]? = nil
+    dispatchedAgents: [SyncedDispatchedAgent]? = nil,
+    status: String? = nil
   ) {
     self.id = id
     self.role = role
@@ -583,6 +633,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     self.replyToText = replyToText
     self.tools = tools
     self.dispatchedAgents = dispatchedAgents
+    self.status = status
   }
 
   init(from decoder: Decoder) throws {
@@ -605,6 +656,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     } else {
       dispatchedAgents = nil
     }
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
   }
 }
 
@@ -981,15 +1033,12 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
     MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
     MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
     MacModelOption(id: "gpt-6-luna", label: "GPT-6 Luna"),
-    MacModelOption(id: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
-    MacModelOption(id: "gpt-5.4", label: "GPT-5.4"),
-    MacModelOption(id: "gpt-5.4-mini", label: "GPT-5.4 Mini"),
-    MacModelOption(id: "gpt-4.1", label: "GPT-4.1")
+    MacModelOption(id: "gpt-6.1-terra", label: "GPT-6.1 Terra")
   ]
 
   static let curatedClaude: [MacModelOption] = [
-    MacModelOption(id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6"),
-    MacModelOption(id: "claude-opus-4-7", label: "Claude Opus 4.7")
+    MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
+    MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]
 
   static func displayName(for modelId: String?) -> String {
@@ -1211,6 +1260,9 @@ final class SharedSupervisorClient: ObservableObject {
   static let shared = SharedSupervisorClient()
 
   @Published private(set) var messages: [SyncedSupervisorMessage] = []
+  @Published private(set) var hasMoreMessages = false
+  @Published private(set) var loadingEarlierMessages = false
+  private var messageFetchLimit = 20
   @Published private(set) var tasks: [MacTaskItem] = []
   @Published private(set) var allTasks: [MacTaskItem] = []
   @Published private(set) var isSending = false
@@ -2099,26 +2151,49 @@ final class SharedSupervisorClient: ObservableObject {
     return false
   }
 
-  func refreshMessages() async {
+  func loadEarlierMessages() async {
+    guard !loadingEarlierMessages else { return }
+    loadingEarlierMessages = true
+    defer { loadingEarlierMessages = false }
+    messageFetchLimit = min(200, messageFetchLimit + 30)
+    await refreshMessages(limit: messageFetchLimit)
+  }
+
+  func refreshMessages(limit: Int? = nil) async {
+    let effectiveLimit = max(1, min(200, limit ?? messageFetchLimit))
+    if limit != nil {
+      messageFetchLimit = max(messageFetchLimit, effectiveLimit)
+    }
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
-      path: "/conversations/supervisor/messages?limit=50"))
+      path: "/conversations/supervisor/messages?limit=\(effectiveLimit)"))
     authed(&req)
     req.timeoutInterval = 8
     do {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
-      let decoded = try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
-      messages = decoded.messages
+      let decoded = try await Task.detached(priority: .userInitiated) {
+        try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+      }.value
+      if messages != decoded.messages {
+        messages = decoded.messages
+      }
+      let nextHasMore = decoded.messages.count >= effectiveLimit && effectiveLimit < 200
+      if hasMoreMessages != nextHasMore {
+        hasMoreMessages = nextHasMore
+      }
       applyHubQueue(decoded.queue)
-      hubTurns = (decoded.inFlight ?? []).map(\.progress)
+      let nextTurns = (decoded.inFlight ?? []).map(\.progress)
+      if hubTurns != nextTurns {
+        hubTurns = nextTurns
+      }
       hubLink = .reachable(lastSync: Date())
       settleOutstanding(decoded)
       pollWhileTurnsRun()
       // A main without a hub queue: messages restored after a relaunch (or
       // left waiting while it was out of reach) go now, one at a time.
       if !hubQueueAvailable { drainIfIdle() }
-      lastError = nil
+      if lastError != nil { lastError = nil }
     } catch {
       // Keep cached transcript cleanly when daemon is restarting, and say
       // main is out of reach (since when, and the last good read).
@@ -2204,7 +2279,9 @@ final class SharedSupervisorClient: ObservableObject {
       do {
         let (data, response) = try await session.data(for: req)
         try AppState.ensureOK(response, data)
-        return try JSONDecoder().decode(TasksListResponse.self, from: data).tasks
+        return try await Task.detached(priority: .userInitiated) {
+          try JSONDecoder().decode(TasksListResponse.self, from: data).tasks
+        }.value
       } catch {
         return []
       }
@@ -2220,8 +2297,13 @@ final class SharedSupervisorClient: ObservableObject {
     let done = deduped
       .filter { ["done", "completed", "cancelled"].contains($0.status.lowercased()) }
       .prefix(30)
-    tasks = active
-    allTasks = active + done
+    if tasks != active {
+      tasks = active
+    }
+    let nextAll = active + done
+    if allTasks != nextAll {
+      allTasks = nextAll
+    }
   }
 
   @discardableResult

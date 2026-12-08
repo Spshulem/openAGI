@@ -201,13 +201,53 @@ async function readObject(readBody) {
   }
 }
 
+const MAX_HTTP_HISTORICAL_QUESTIONS = 25;
+
+function stripQuestionContext(question) {
+  if (!question || typeof question !== "object") return question;
+  if (!Object.hasOwn(question, "contextSnapshot")) return question;
+  const { contextSnapshot: _contextSnapshot, ...rest } = question;
+  return rest;
+}
+
+function slimQuestionsForHttp(list) {
+  if (!Array.isArray(list)) return list;
+  const open = [];
+  const historical = [];
+  for (const q of list) {
+    if (!q || typeof q !== "object") continue;
+    if (!q.status || q.status === "open") open.push(q);
+    else historical.push(q);
+  }
+  if (!historical.length) return open;
+  const keptHistorical = historical
+    .sort((a, b) => (Date.parse(b.answeredAt ?? b.expiredAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.answeredAt ?? a.expiredAt ?? a.updatedAt ?? "") || 0))
+    .slice(0, MAX_HTTP_HISTORICAL_QUESTIONS)
+    .map(stripQuestionContext);
+  return [...open, ...keptHistorical];
+}
+
+export function slimHttpState(raw) {
+  if (!raw || typeof raw !== "object") return raw;
+  const out = { ...raw };
+  delete out.ledger;
+  delete out.lastPrReads;
+  if (Array.isArray(out.questions)) {
+    out.questions = slimQuestionsForHttp(out.questions);
+  }
+  if (Array.isArray(out.reviewClosed)) {
+    out.reviewClosed = out.reviewClosed.slice(0, MAX_HTTP_HISTORICAL_QUESTIONS).map(stripQuestionContext);
+  }
+  return out;
+}
+
 export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   // Every card carries its `revision`, so a device can say which decision it
   // showed and the hub can tell at send time whether it is still that one.
-  const state = () => withCardRevisions(supervisor.getState());
+  const state = () => slimHttpState(withCardRevisions(supervisor.getState()));
 
   function logCardActRejection({ route, cardId, op = null, status, code = null, reason = null, detail = null, actor = null, actorVia = null }) {
     try {
@@ -1441,9 +1481,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const conversation = await (hasConvOpts
             ? supervisor.threadConversation?.(threadKey, convOptions)
             : supervisor.threadConversation?.(threadKey));
-          // Live Paseo / coding reads may update knownThreads (e.g. idle -> running or a new reply);
-          // re-read threadDetail so the returned status metadata matches the live conversation.
-          const thread = (initialThread.kind === "paseo" || initialThread.kind === "coding")
+          // Live Paseo reads may update knownThreads (e.g. idle -> running or a new reply);
+          // re-read threadDetail only for Paseo so coding:* progressive loads avoid double scans.
+          const thread = initialThread.kind === "paseo"
             ? (await (hasConvOpts
                 ? supervisor.threadDetail(threadKey, convOptions)
                 : supervisor.threadDetail(threadKey))) ?? initialThread

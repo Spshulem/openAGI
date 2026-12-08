@@ -359,12 +359,12 @@ final class FleetThreadDetailTests: XCTestCase {
     })
 
     await consumer.loadDetail("paseo:t1")
-    XCTAssertEqual(requestedQueries, ["limit=30"])
+    XCTAssertEqual(requestedQueries, ["limit=8"])
     XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.messages.map(\.id), ["m3", "m4"])
     XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.hasOlder, true)
 
     await consumer.loadOlderMessages("paseo:t1")
-    XCTAssertEqual(requestedQueries, ["limit=30", "limit=40&before=m3"])
+    XCTAssertEqual(requestedQueries, ["limit=8", "limit=40&before=m3"])
     XCTAssertFalse(consumer.loadingOlderDetail.contains("paseo:t1"))
     XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.messages.map(\.id), ["m1", "m2", "m3", "m4"])
     XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.hasOlder, false)

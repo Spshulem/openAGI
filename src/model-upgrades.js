@@ -163,6 +163,30 @@ export function readModelUpgradeCache(dataDir) {
   return readJsonFile(path.join(dataDir, CACHE_FILE), null);
 }
 
+// Automatically resolve the latest available frontier successor for an unpinned
+// default model using the cached /v1/models check, so installs that did not pin
+// a legacy model always stay on the newest non-denied release.
+export function resolveLatestDefaultModel(provider, fallbackModel, { dataDir = null, env = process.env } = {}) {
+  const base = String(fallbackModel ?? "").trim();
+  if (!base || !dataDir) return base;
+  const envKey = provider === "openai" ? "OPENAI_MODEL" : provider === "anthropic" ? "ANTHROPIC_MODEL" : null;
+  if (envKey && String(env?.[envKey] ?? "").trim()) return base;
+  const cache = readModelUpgradeCache(dataDir);
+  const suggestions = Array.isArray(cache?.suggestions) ? cache.suggestions : [];
+  const isDenied = (model) => deniedModel(model, env);
+  const matching = suggestions.filter(
+    (s) => s?.kind === "upgrade"
+      && s.provider === provider
+      && s.explicit === false
+      && typeof s.suggested === "string"
+      && s.suggested.trim()
+      && !isDenied(s.suggested)
+  );
+  if (matching.length === 0) return base;
+  const candidate = newestSuccessor(base, matching.map((s) => s.suggested), { isDenied });
+  return candidate || base;
+}
+
 function describe(s) {
   if (s.kind === "upgrade") {
     return {

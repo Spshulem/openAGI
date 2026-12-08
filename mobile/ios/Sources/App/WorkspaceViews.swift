@@ -121,7 +121,7 @@ struct ModelSettingsView: View {
 
                 keySection(title: "Claude", configured: settings.providers.anthropic.configured,
                            key: $anthropicKey, modelName: $anthropicModel,
-                           modelPlaceholder: settings.providers.anthropic.model ?? "claude-sonnet-4-6",
+                           modelPlaceholder: settings.providers.anthropic.model ?? "claude-sonnet-5-5",
                            keyField: "anthropicKey", modelField: "anthropicModel",
                            help: "Create a key at console.anthropic.com.")
 
@@ -152,13 +152,13 @@ struct ModelSettingsView: View {
                    (settings.providers.claudeCli?.available == true || settings.providers.codexCli?.available == true) {
                     Section {
                         if let claudeCli = settings.providers.claudeCli, claudeCli.available {
-                            LabeledContent("Claude Account", value: claudeCli.model ?? "claude-sonnet-4-6")
+                            LabeledContent("Claude Account", value: claudeCli.model ?? "claude-sonnet-5-5")
                             Button("Use Claude Account (Pass-Through)") {
                                 Task { await save(ModelSettingsUpdate(preference: "claude-cli")) }
                             }
                         }
                         if let codexCli = settings.providers.codexCli, codexCli.available {
-                            LabeledContent("Codex Account", value: codexCli.model ?? "gpt-5.4")
+                            LabeledContent("Codex Account", value: codexCli.model ?? "gpt-6.2-sol")
                             Button("Use Codex Account (Pass-Through)") {
                                 Task { await save(ModelSettingsUpdate(preference: "codex-cli")) }
                             }

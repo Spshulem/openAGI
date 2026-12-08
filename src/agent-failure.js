@@ -48,7 +48,10 @@ export function classifyAgentFailure(error) {
   const code = safeErrorField(error, "code");
   const name = safeErrorField(error, "name");
   const message = safeErrorMessage(error);
-  const detail = `${code} ${name} ${message}`;
+  const causeCode = safeErrorField(error?.cause, "code");
+  const causeName = safeErrorField(error?.cause, "name");
+  const causeMessage = safeErrorMessage(error?.cause);
+  const detail = `${code} ${name} ${message} ${causeCode} ${causeName} ${causeMessage}`;
 
   if (code.startsWith("device-model-") && Object.hasOwn(PUBLIC_FAILURES, code)) {
     return { code, message: PUBLIC_FAILURES[code] };
@@ -57,7 +60,7 @@ export function classifyAgentFailure(error) {
   if (code === "INPUT_CONTEXT_TOO_LARGE") return { code: "input-limit", message: PUBLIC_FAILURES["input-limit"] };
   // ChatGPT plan errors carry their own stable codes (chatgpt-provider.js).
   if (code === "chatgpt-signed-out" || code === "chatgpt-not-eligible") return { code: "provider-auth", message: PUBLIC_FAILURES["provider-auth"] };
-  if (code === "chatgpt-plan-limit") return { code: "provider-rate-limit", message: PUBLIC_FAILURES["provider-rate-limit"] };
+  if (code === "chatgpt-plan-limit") return { code: "provider-rate-limit", message: withDiagnosticHint(PUBLIC_FAILURES["provider-rate-limit"], error) };
   if (code === "PROVIDER_CONFIG_MISMATCH") return { code: "provider-config", message: PUBLIC_FAILURES["provider-config"] };
   if (/unsupported_country_region_territory|country,? region,? or territory not supported|(?:country|region|territory).{0,40}(?:not supported|unsupported)/i.test(detail)) {
     return { code: "provider-region", message: PUBLIC_FAILURES["provider-region"] };
@@ -65,45 +68,92 @@ export function classifyAgentFailure(error) {
   if (code === "BUDGET_EXCEEDED" || /\b(?:daily )?budget\b|spend cap/i.test(detail)) {
     return { code: "budget", message: PUBLIC_FAILURES.budget };
   }
-  if (/\b(?:401|403)\b|api[_ -]?key|credential|authentication|unauthori[sz]ed|forbidden/i.test(detail)) {
+  const status = Number(error?.status ?? error?.providerStatus);
+  if (status === 401 || status === 403 || /\b(?:401|403)\b|api[_ -]?key|credential|authentication|unauthori[sz]ed|forbidden/i.test(detail)) {
     return { code: "provider-auth", message: PUBLIC_FAILURES["provider-auth"] };
   }
-  if (/\b(?:429|rate limit|too many requests|insufficient_quota)\b/i.test(detail)) {
-    return { code: "provider-rate-limit", message: PUBLIC_FAILURES["provider-rate-limit"] };
+  if (status === 429 || /\b(?:429|rate limit|too many requests|insufficient_quota)\b/i.test(detail)) {
+    return { code: "provider-rate-limit", message: withDiagnosticHint(PUBLIC_FAILURES["provider-rate-limit"], error) };
   }
-  if (/AbortError|TimeoutError|timed? out|absolute timeout|idle timeout|ETIMEDOUT/i.test(detail)) {
-    return { code: "provider-timeout", message: PUBLIC_FAILURES["provider-timeout"] };
+  if (/AbortError|TimeoutError|timed? out|absolute timeout|idle timeout|ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT/i.test(detail)) {
+    return { code: "provider-timeout", message: withDiagnosticHint(PUBLIC_FAILURES["provider-timeout"], error) };
   }
   if (code === "EMPTY_MODEL_RESPONSE" || /empty final response|returned no answer/i.test(detail)) {
     return { code: "provider-empty-response", message: PUBLIC_FAILURES["provider-empty-response"] };
   }
   if (isTransientProviderError(error)) {
-    return { code: "provider-transient", message: PUBLIC_FAILURES["provider-transient"] };
+    return { code: "provider-transient", message: withDiagnosticHint(PUBLIC_FAILURES["provider-transient"], error) };
   }
   if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|UND_ERR_[A-Z_]+)\b|network|fetch failed|provider unavailable|request failed with 5\d\d|stream (?:ended|was unavailable)/i.test(detail)) {
-    return { code: "provider-unavailable", message: PUBLIC_FAILURES["provider-unavailable"] };
+    return { code: "provider-unavailable", message: withDiagnosticHint(PUBLIC_FAILURES["provider-unavailable"], error) };
   }
   return { code: "agent-error", message: PUBLIC_FAILURES["agent-error"] };
 }
 
-const TRANSIENT_PROVIDER_STATUSES = new Set([500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
-const TRANSIENT_PROVIDER_TEXT = /fetch failed|socket hang up|other side closed|ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|UND_ERR_[A-Z_]+|stream ended before|stream was unavailable|overloaded|server_error|internal server error|bad gateway|service unavailable|gateway time-?out|temporarily unavailable/i;
+const TRANSIENT_PROVIDER_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
+const TRANSIENT_PROVIDER_TEXT = /fetch failed|socket hang up|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EPIPE|EAI_AGAIN|UND_ERR_[A-Z_]+|stream ended before|stream was unavailable|overloaded|server_error|internal server error|bad gateway|service unavailable|gateway time-?out|temporarily unavailable/i;
+const TURN_LEVEL_TIMEOUT_TEXT = /exceeded its (?:absolute|idle) timeout/i;
+const NON_RETRYABLE_QUOTA_TEXT = /insufficient_quota|billing_hard_limit|quota_exceeded/i;
 
 // A model-provider failure that a short, bounded retry can fix: a 5xx or an
-// overloaded model, a connection reset or refused, or a stream cut before
-// its terminal event. Never: an owner stop, auth, quota or rate limits,
-// input limits, budget, or a timeout (the turn has already waited its full
-// timeout; a retry would double it).
+// overloaded model, transient 429 rate limits (excluding hard quota/plan limits),
+// undici connect/headers/body timeouts, DNS/socket failures, or a stream cut
+// before its terminal event. Never: an owner stop, auth, hard quota/plan limits,
+// input limits, budget, or a turn-level AbortError / absolute or idle timeout
+// (the turn has already waited its full timeout; a retry would double it).
 export function isTransientProviderError(error) {
   if (!error || typeof error !== "object") return false;
   if (error.name === "AbortError" || error.code === "OWNER_INTERRUPTED") return false;
-  const status = Number(error.status ?? error.providerStatus);
-  if (Number.isFinite(status) && status > 0) return TRANSIENT_PROVIDER_STATUSES.has(status);
+  if (error.code === "chatgpt-plan-limit" || error.code === "chatgpt-signed-out" || error.code === "chatgpt-not-eligible") return false;
   if (error.code === "chatgpt-unavailable") return true;
+
+  const text = `${safeErrorField(error, "code")} ${safeErrorField(error.cause, "code")} ${safeErrorField(error, "upstreamType")} ${safeErrorMessage(error)} ${safeErrorMessage(error.cause)}`;
+  if (TURN_LEVEL_TIMEOUT_TEXT.test(text)) return false;
+
+  const status = Number(error.status ?? error.providerStatus);
+  if (Number.isFinite(status) && status > 0) {
+    if (status === 429 && NON_RETRYABLE_QUOTA_TEXT.test(text)) return false;
+    return TRANSIENT_PROVIDER_STATUSES.has(status);
+  }
   if (typeof error.code === "string" && error.code.startsWith("chatgpt-")) return false;
-  const text = `${safeErrorField(error, "code")} ${safeErrorField(error.cause, "code")} ${safeErrorField(error, "upstreamType")} ${safeErrorMessage(error)}`;
-  if (/TimeoutError|timed? ?out/i.test(text)) return false;
+  if (error.name === "TimeoutError" || error.code === "TimeoutError") return false;
   return TRANSIENT_PROVIDER_TEXT.test(text);
+}
+
+function safeProviderTag(value) {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!raw) return "";
+  const cleaned = raw.replace(/[^a-z0-9._-]/g, "").slice(0, 32);
+  return cleaned;
+}
+
+function safeCauseCodeTag(error) {
+  for (const candidate of [safeErrorField(error?.cause, "code"), safeErrorField(error, "code")]) {
+    const trimmed = candidate.trim();
+    if (/^[A-Z][A-Z0-9_]{2,40}$/.test(trimmed)) return trimmed;
+  }
+  return "";
+}
+
+function withDiagnosticHint(baseMessage, error) {
+  if (!error || typeof error !== "object") return baseMessage;
+  const parts = [];
+  const provider = safeProviderTag(error.openagiProvider ?? error.provider);
+  if (provider) parts.push(provider);
+  const status = Number(error.status ?? error.providerStatus);
+  if (Number.isFinite(status) && status > 0) {
+    parts.push(`HTTP ${Math.trunc(status)}`);
+  } else {
+    const causeCode = safeCauseCodeTag(error);
+    if (causeCode) parts.push(causeCode);
+  }
+  const attempts = Number(error.openagiProviderAttempts);
+  if (Number.isInteger(attempts) && attempts > 1) {
+    parts.push(`${attempts} attempts`);
+  }
+  if (parts.length === 0) return baseMessage;
+  const hint = redactFailureDiagnostic(parts.join(", ")).slice(0, 120);
+  return hint ? `${baseMessage} (${hint})` : baseMessage;
 }
 
 export function publicAgentFailure(error, sessionId = null, requestId = null) {
@@ -131,12 +181,16 @@ export function logAgentFailure(error, context = {}) {
     return;
   }
   const diagnostic = redactFailureDiagnostic(safeErrorDiagnostic(error)).slice(0, 16_000);
+  const provider = boundedString(context.provider, 80);
+  const model = boundedString(context.model, 120);
   const record = {
     at: new Date().toISOString(),
     event: "agent-turn-failed",
     level: "error",
     component: "agent",
     code: failure.code,
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
     sessionId: boundedString(context.sessionId, 500) || null,
     requestId: boundedString(context.requestId, 200) || null,
     diagnostic: diagnostic || "Unknown agent error"
@@ -178,11 +232,31 @@ function safeErrorMessage(error) {
   return "";
 }
 
-function safeErrorDiagnostic(error) {
+export function safeErrorDiagnostic(error) {
+  const parts = [];
   try {
-    if (typeof error?.stack === "string" && error.stack) return error.stack;
+    if (typeof error?.stack === "string" && error.stack) {
+      parts.push(error.stack);
+    } else {
+      const msg = safeErrorMessage(error);
+      if (msg) parts.push(msg);
+    }
+    const code = safeErrorField(error, "code");
+    if (code && !parts.join(" ").includes(code)) parts.push(`code=${code}`);
+    const status = Number(error?.status ?? error?.providerStatus);
+    if (Number.isFinite(status) && status > 0) parts.push(`status=${Math.trunc(status)}`);
+    let cause = error?.cause;
+    let depth = 0;
+    while (cause && depth < 3) {
+      const causeCode = safeErrorField(cause, "code");
+      const causeMessage = safeErrorMessage(cause);
+      const causeParts = [causeCode ? `code=${causeCode}` : "", causeMessage].filter(Boolean);
+      if (causeParts.length > 0) parts.push(`cause: ${causeParts.join(" ")}`);
+      cause = cause?.cause;
+      depth += 1;
+    }
   } catch { /* fall through */ }
-  return safeErrorMessage(error);
+  return parts.join(" | ");
 }
 
 function boundedString(value, max) {
