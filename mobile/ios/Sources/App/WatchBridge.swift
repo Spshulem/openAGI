@@ -83,8 +83,12 @@ final class WatchBridge: NSObject, WCSessionDelegate {
                 snapshot.cards = lastCards
                 snapshot.cardsAt = lastCardsAt
             }
+            // Complications keep the last counts (with their time, so they
+            // read as out of date) while the hub is out of reach.
+            snapshot.glance = SupervisorGlanceFile.load()
             if let state = try? await client.fleetState() {
                 snapshot.hubReachable = true
+                snapshot.glance = SupervisorGlanceBuilder.glance(from: state)
                 snapshot.cards = SupervisorWatchCards.cards(from: state)
                 snapshot.openCardIds = SupervisorFormat.resolvedCards(state).prefix(500).map(\.id)
                 lastCards = snapshot.cards
