@@ -33,6 +33,7 @@ public enum DaemonError: Error {
     // chat's UI must say plainly rather than showing a generic server error.
     case agentHostDisabled
     case imagesUnsupported
+    case invalidImages(String)
     case mainConnection(MainConnectionIssue)
 }
 
@@ -64,6 +65,7 @@ extension DaemonError: Equatable {
         case (.malformedResponse, .malformedResponse): return true
         case (.transport, .transport): return true
         case (.agentHostDisabled, .agentHostDisabled), (.imagesUnsupported, .imagesUnsupported): return true
+        case let (.invalidImages(a), .invalidImages(b)): return a == b
         case let (.mainConnection(a), .mainConnection(b)): return a == b
         default: return false
         }
@@ -400,7 +402,44 @@ public actor DaemonClient {
     private struct FocusedCardRejected: Error {}
     private struct FocusedThreadRejected: Error {}
 
-    private struct MessageCapabilities: Decodable { let imageAttachments: Bool }
+    private struct MessageCapabilities: Decodable {
+        let imageAttachments: Bool
+        let maxImageAttachments: Int?
+    }
+
+    private static let legacyFourImageMessage =
+        "Connected OpenAGI server only accepts up to 4 images per message. Update your main server to v0.0.118+ or switch to an updated host (up to \(ChatAttachment.maximumCount) images supported)."
+
+    static func legacyFourImageOutdatedMessage(code: String?, message: String?) -> String? {
+        let text = "\(code ?? "") \(message ?? "")".lowercased()
+        guard text.contains("up to 4 image") || text.contains("at most 4 image") else { return nil }
+        return legacyFourImageMessage
+    }
+
+    static func parseInvalidImagesRejection(text: String) -> String? {
+        guard let data = text.data(using: .utf8),
+              let body = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data) else {
+            return nil
+        }
+        if let outdated = legacyFourImageOutdatedMessage(code: body.error, message: body.message) {
+            return outdated
+        }
+        if body.error == "invalid_images" {
+            let clean = body.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return clean.isEmpty ? "One or more attached images were rejected by the server." : clean
+        }
+        return nil
+    }
+
+    static func attachmentRejectionError(status: Int, text: String) -> DaemonError {
+        if let parsed = parseInvalidImagesRejection(text: text) {
+            return .invalidImages(parsed)
+        }
+        if status == 413 {
+            return .invalidImages("Attached images exceed this server's upload limit. If you attached more than 4 images, update your main server to v0.0.118+ or switch to an updated host.")
+        }
+        return .server(status)
+    }
 
     private func requireImageSupport() async throws {
         let request = try authorizedRequest(path: "/mobile/capabilities", method: "GET")
@@ -474,7 +513,10 @@ public actor DaemonClient {
             // src/hosted-interface.js before shared threads: "node message
             // contains unsupported fields". Only meaningful when `thread`
             // was sent; the caller retries once without it.
-            if http.statusCode == 413, body["attachments"] != nil { throw DaemonError.imagesUnsupported }
+            if http.statusCode == 413, body["attachments"] != nil {
+                let text = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
+                throw Self.attachmentRejectionError(status: 413, text: text)
+            }
             if http.statusCode == 400 {
                 let text = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
                 if text.contains("unsupported fields") {
@@ -485,6 +527,10 @@ public actor DaemonClient {
                     if body["attachments"] != nil { throw DaemonError.imagesUnsupported }
                     if body["focusedCardId"] != nil { throw FocusedCardRejected() }
                     if body["thread"] != nil { throw SharedThreadsRejected() }
+                }
+                if body["attachments"] != nil,
+                   let parsed = Self.parseInvalidImagesRejection(text: text) {
+                    throw DaemonError.invalidImages(parsed)
                 }
             }
             _ = try validate(response)
@@ -584,8 +630,15 @@ public actor DaemonClient {
         request.timeoutInterval = 20
         let (data, response) = try await Self.networkCall(request, session: session)
         guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
-        if [400, 409, 429].contains(http.statusCode) {
+        if [400, 409, 413, 429].contains(http.statusCode) {
             let refusal = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data)
+            if let message = Self.legacyFourImageOutdatedMessage(code: refusal?.error, message: refusal?.message) {
+                throw HubQueueRefused(code: "images_hub_outdated", message: message)
+            }
+            if http.statusCode == 413 {
+                let fallback = refusal?.message ?? "Attached images exceed this server's upload limit. If you attached more than 4 images, update your OpenAGI server to v0.0.118+ or switch to an updated host."
+                throw HubQueueRefused(code: refusal?.error ?? "payload_too_large", message: fallback)
+            }
             throw HubQueueRefused(code: refusal?.error ?? "status_\(http.statusCode)", message: refusal?.message)
         }
         _ = try validate(response, data: data)

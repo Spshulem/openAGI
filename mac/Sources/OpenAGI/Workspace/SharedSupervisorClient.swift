@@ -118,6 +118,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
 
   @MainActor
   static func pickImages(limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
@@ -125,10 +126,14 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
     panel.allowedContentTypes = [.image]
     panel.prompt = "Attach"
     guard panel.runModal() == .OK else { return [] }
-    return panel.urls.prefix(limit).compactMap { url in
-      guard let img = NSImage(contentsOf: url) else { return nil }
-      return encode(img, name: url.lastPathComponent)
+    var out: [WorkspaceImageAttachment] = []
+    for url in panel.urls {
+      guard out.count < limit else { break }
+      guard let img = NSImage(contentsOf: url),
+            let encoded = encode(img, name: url.lastPathComponent) else { continue }
+      out.append(encoded)
     }
+    return out
   }
 
   @MainActor
@@ -167,17 +172,27 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
 
   @MainActor
   static func fromPasteboard(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
     if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-      let fromURLs = urls.prefix(limit).compactMap { url -> WorkspaceImageAttachment? in
+      var fromURLs: [WorkspaceImageAttachment] = []
+      for url in urls {
+        guard fromURLs.count < limit else { break }
         guard let uti = UTType(filenameExtension: url.pathExtension),
               uti.conforms(to: .image),
-              let img = NSImage(contentsOf: url) else { return nil }
-        return encode(img, name: url.lastPathComponent)
+              let img = NSImage(contentsOf: url),
+              let encoded = encode(img, name: url.lastPathComponent) else { continue }
+        fromURLs.append(encoded)
       }
       if !fromURLs.isEmpty { return fromURLs }
     }
-    if let str = pb.string(forType: .string), let fromPath = fromLocalImagePath(str) {
-      return [fromPath]
+    if let str = pb.string(forType: .string) {
+      if let fromPath = fromLocalImagePath(str) {
+        return [fromPath]
+      }
+      let extracted = extractInlineLocalImages(from: str, limit: limit)
+      if !extracted.attachments.isEmpty && extracted.cleanedText.isEmpty {
+        return extracted.attachments
+      }
     }
     if let img = NSImage(pasteboard: pb),
        let encoded = encode(img, name: "Pasted image.jpg") {
@@ -192,17 +207,26 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   static func pasteboardImagesForCommandV(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     guard limit > 0 else { return [] }
     if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-      let fromURLs = urls.prefix(limit).compactMap { url -> WorkspaceImageAttachment? in
+      var fromURLs: [WorkspaceImageAttachment] = []
+      for url in urls {
+        guard fromURLs.count < limit else { break }
         guard let uti = UTType(filenameExtension: url.pathExtension),
               uti.conforms(to: .image),
-              let img = NSImage(contentsOf: url) else { return nil }
-        return encode(img, name: url.lastPathComponent)
+              let img = NSImage(contentsOf: url),
+              let encoded = encode(img, name: url.lastPathComponent) else { continue }
+        fromURLs.append(encoded)
       }
       if !fromURLs.isEmpty { return fromURLs }
     }
     let rawString = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !rawString.isEmpty, let fromPath = fromLocalImagePath(rawString) {
-      return [fromPath]
+    if !rawString.isEmpty {
+      if let fromPath = fromLocalImagePath(rawString) {
+        return [fromPath]
+      }
+      let extracted = extractInlineLocalImages(from: rawString, limit: limit)
+      if !extracted.attachments.isEmpty && extracted.cleanedText.isEmpty {
+        return extracted.attachments
+      }
     }
     let rasterTypes: [NSPasteboard.PasteboardType] = [
       .png,
@@ -278,8 +302,10 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   static func fromDropProviders(_ providers: [NSItemProvider], limit: Int = maxAttachments) async -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
     var result: [WorkspaceImageAttachment] = []
-    for provider in providers.prefix(limit) {
+    for provider in providers {
+      guard result.count < limit else { break }
       if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
         let loadedURL: URL? = await withCheckedContinuation { cont in
           provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
@@ -1119,6 +1145,8 @@ private struct QueueSendNowAnswer: Decodable { let status: String?; let tool: St
 struct HubQueueRefused: Error, Equatable {
   static let parallelHubOutdatedCode = "parallel_hub_outdated"
   static let parallelHubOutdatedMessage = "Hub needs v0.0.118+ for parallel lanes — update your main host"
+  static let imageLimitHubOutdatedCode = "images_hub_outdated"
+  static let imageLimitHubOutdatedMessage = "Connected OpenAGI server only accepts up to 4 images per message. Update your main host to v0.0.118+ or switch to an updated server (up to \(WorkspaceImageAttachment.maxAttachments) images supported)."
 
   let code: String
   let message: String?
@@ -1126,7 +1154,15 @@ struct HubQueueRefused: Error, Equatable {
     if code == Self.parallelHubOutdatedCode {
       return message ?? Self.parallelHubOutdatedMessage
     }
+    if code == Self.imageLimitHubOutdatedCode {
+      return message ?? Self.imageLimitHubOutdatedMessage
+    }
     return HubQueueRefusal.message(code: code, fallback: message)
+  }
+
+  static func isLegacyFourImageRejection(code: String?, message: String?) -> Bool {
+    let text = "\(code ?? "") \(message ?? "")".lowercased()
+    return text.contains("up to 4 image") || text.contains("at most 4 image")
   }
 }
 
@@ -1552,8 +1588,18 @@ final class SharedSupervisorClient: ObservableObject {
   /// Crucially distinguishes a pre-v0.0.118 hub returning generic 404 on
   /// `/run-parallel` from a real `queue_item_not_found` 404.
   nonisolated static func queueRefusal(path: String, status: Int, data: Data) -> HubQueueRefused? {
-    if [400, 409, 429].contains(status) {
+    if [400, 409, 413, 429].contains(status) {
       let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+      if HubQueueRefused.isLegacyFourImageRejection(code: refusal?.error, message: refusal?.message) {
+        return HubQueueRefused(
+          code: HubQueueRefused.imageLimitHubOutdatedCode,
+          message: HubQueueRefused.imageLimitHubOutdatedMessage
+        )
+      }
+      if status == 413 {
+        let fallback = refusal?.message ?? "Attached images exceed this server's upload limit. If you attached more than 4 images, update your main host to v0.0.118+ or switch to an updated server."
+        return HubQueueRefused(code: refusal?.error ?? "payload_too_large", message: fallback)
+      }
       return HubQueueRefused(code: refusal?.error ?? "status_\(status)", message: refusal?.message)
     }
     if status == 404 {
@@ -1573,6 +1619,28 @@ final class SharedSupervisorClient: ObservableObject {
       if isMissingQueueItem {
         return HubQueueRefused(code: "already_sent", message: refusal?.message)
       }
+    }
+    return nil
+  }
+
+  /// Surfaces a clear actionable error when an older Hub (e.g. pre-v0.0.118)
+  /// rejects >4 images or oversized image batches on `/message`.
+  nonisolated static func attachmentRejectionError(status: Int, data: Data, hasAttachments: Bool) -> Error? {
+    guard hasAttachments, status == 400 || status == 413 else { return nil }
+    let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+    let rawMessage = refusal?.message ?? AppState.extractErrorMessage(data)
+    if HubQueueRefused.isLegacyFourImageRejection(code: refusal?.error, message: rawMessage) {
+      return NSError(domain: "OpenAGI", code: status, userInfo: [
+        NSLocalizedDescriptionKey: HubQueueRefused.imageLimitHubOutdatedMessage
+      ])
+    }
+    if status == 413 {
+      let detail = rawMessage.isEmpty
+        ? "Attached images exceed this server's upload limit. If you attached more than 4 images, update your main host to v0.0.118+ or switch to an updated server."
+        : rawMessage
+      return NSError(domain: "OpenAGI", code: status, userInfo: [
+        NSLocalizedDescriptionKey: detail
+      ])
     }
     return nil
   }
@@ -2269,6 +2337,9 @@ final class SharedSupervisorClient: ObservableObject {
              index + 1 < attempts.count {
             continue
           }
+          if let attachmentError = Self.attachmentRejectionError(status: http.statusCode, data: errData, hasAttachments: !attachments.isEmpty) {
+            throw attachmentError
+          }
           try AppState.ensureOK(response, errData)
         }
         // Drain stream frames in background without clobbering primary turn state.
@@ -2513,6 +2584,9 @@ final class SharedSupervisorClient: ObservableObject {
       if http.statusCode == 400,
          AppState.extractErrorMessage(errData).localizedCaseInsensitiveContains("unsupported fields") {
         throw UnsupportedFieldsError()
+      }
+      if let attachmentError = Self.attachmentRejectionError(status: http.statusCode, data: errData, hasAttachments: payload["attachments"] != nil) {
+        throw attachmentError
       }
       try AppState.ensureOK(response, errData)
       return nil

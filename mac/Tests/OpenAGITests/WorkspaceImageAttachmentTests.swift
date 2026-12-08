@@ -69,4 +69,53 @@ final class WorkspaceImageAttachmentTests: XCTestCase {
     pb.setData(pngData, forType: .png)
     XCTAssertEqual(WorkspaceImageAttachment.pasteboardImagesForCommandV(pb).count, 1)
   }
+
+  func testSupportsMoreThanFourSyntheticImagesInInlinePasteAndFileURLs() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MultiImageTest-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var urls: [URL] = []
+    for i in 1...6 {
+      let url = tempDir.appendingPathComponent("synthetic-\(i).png")
+      try makeTestPNG(at: url)
+      urls.append(url)
+    }
+    let nonImageURL = tempDir.appendingPathComponent("notes.txt")
+    try "not an image".write(to: nonImageURL, atomically: true, encoding: .utf8)
+
+    // 1) Inline extraction with default limit (20) must keep all 6 synthetic images (>4)
+    let inlineText = urls.map(\.path).joined(separator: " ") + " please inspect all six"
+    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: inlineText)
+    XCTAssertEqual(extracted.attachments.count, 6)
+    XCTAssertEqual(extracted.cleanedText, "please inspect all six")
+
+    // 2) Pasteboard multi-URL with non-image mixed in must filter non-images before capping
+    let pb = NSPasteboard(name: .init("openagi-multi-\(UUID().uuidString)"))
+    defer { pb.releaseGlobally() }
+    pb.clearContents()
+    pb.writeObjects(([nonImageURL] + urls).map { $0 as NSURL })
+    XCTAssertEqual(WorkspaceImageAttachment.pasteboardImagesForCommandV(pb).count, 6)
+
+    // 3) Pasteboard multi-path string (6 newline-separated synthetic paths) must attach all 6
+    pb.clearContents()
+    pb.setString(urls.map(\.path).joined(separator: "\n"), forType: .string)
+    XCTAssertEqual(WorkspaceImageAttachment.pasteboardImagesForCommandV(pb).count, 6)
+  }
+
+  func testLegacyFourImageServerRejectionProducesOutdatedHubGuidance() {
+    let legacyBody = Data(#"{"error":"invalid_images","message":"Attach up to 4 images."}"#.utf8)
+    let refused = SharedSupervisorClient.queueRefusal(path: "/conversations/supervisor/queue", status: 400, data: legacyBody)
+    XCTAssertEqual(refused?.code, HubQueueRefused.imageLimitHubOutdatedCode)
+    XCTAssertTrue(refused?.displayMessage.contains("v0.0.118+") == true)
+
+    let payloadTooLarge = SharedSupervisorClient.queueRefusal(path: "/conversations/supervisor/queue", status: 413, data: Data())
+    XCTAssertEqual(payloadTooLarge?.code, "payload_too_large")
+    XCTAssertTrue(payloadTooLarge?.displayMessage.contains("v0.0.118+") == true)
+
+    let streamErr = SharedSupervisorClient.attachmentRejectionError(status: 400, data: legacyBody, hasAttachments: true)
+    XCTAssertNotNil(streamErr)
+    XCTAssertTrue(streamErr?.localizedDescription.contains("v0.0.118+") == true)
+  }
 }

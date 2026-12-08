@@ -6,7 +6,7 @@ import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
 
 const LEGACY_TOOL_ARGUMENT_PARSE_MAX_BYTES = 1_048_576;
-const LEGACY_SESSION_MIGRATION_MAX_BYTES = 16 * 1024 * 1024;
+const LEGACY_SESSION_MIGRATION_MAX_BYTES = 36 * 1024 * 1024;
 
 export class InMemoryAgentStore {
   constructor(options = {}) {
@@ -95,7 +95,9 @@ export class FileBackedAgentStore extends InMemoryAgentStore {
     this.archivesDir = path.join(this.dir, "session-archives");
     this.maxActiveMessages = options.maxActiveMessages ?? 2000;
     this.retainedMessages = options.retainedMessages ?? 1000;
-    this.maxSessionBytes = options.maxSessionBytes ?? 16 * 1024 * 1024;
+    // Sized above MAX_IMAGE_MESSAGE_BODY (30 MB) so a valid 20-image Supervisor
+    // turn never trips SESSION_TOO_LARGE on save or reload.
+    this.maxSessionBytes = options.maxSessionBytes ?? 36 * 1024 * 1024;
     if (!Number.isSafeInteger(this.maxActiveMessages) || this.maxActiveMessages < 2
       || !Number.isSafeInteger(this.retainedMessages) || this.retainedMessages < 1 || this.retainedMessages >= this.maxActiveMessages
       || !Number.isSafeInteger(this.maxSessionBytes) || this.maxSessionBytes < 1024) throw new Error("Invalid session history limits");

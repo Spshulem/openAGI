@@ -206,7 +206,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                      Self.task(id: "demo-two", title: "Review a synthetic demo")]
         switch url.path {
         case "/mobile/capabilities":
-            finish(object: ["protocol": 1, "imageAttachments": true, "conversationCatalog": true])
+            finish(object: ["protocol": 1, "imageAttachments": true, "maxImageAttachments": 20, "conversationCatalog": true])
         case "/conversations":
             if request.httpMethod == "POST" {
                 guard let body = Self.body(request), let payload = try? JSONSerialization.jsonObject(with: body) as? [String: String],

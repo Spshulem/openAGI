@@ -24,7 +24,7 @@ export const MIRROR_VERSION = 1;
 // Legacy readers drop attachment fields. Photo pages must fail their version
 // check before they can acknowledge a text-only import and discard originals.
 export const MIRROR_IMAGE_VERSION = 2;
-export const MIRROR_MAX_BYTES = 5 * 1024 * 1024;
+export const MIRROR_MAX_BYTES = 24 * 1024 * 1024;
 const OFFLINE_ORIGIN = "phone-offline";
 
 const LIMITS = Object.freeze({
@@ -342,7 +342,7 @@ export function buildMirrorSnapshot(runtime, { dataDir, maxMessages = 500, maxMe
 function checkSize(input) {
   let size;
   try { size = byteLength(input); } catch { throw bad("Input must be JSON."); }
-  if (size > MIRROR_MAX_BYTES) throw fail("mirror_too_large", 413, "Input exceeds the 5 MB limit.");
+  if (size > MIRROR_MAX_BYTES) throw fail("mirror_too_large", 413, `Input exceeds the ${Math.round(MIRROR_MAX_BYTES / (1024 * 1024))} MB limit.`);
 }
 
 function checkKeys(obj, allowed, label) {
