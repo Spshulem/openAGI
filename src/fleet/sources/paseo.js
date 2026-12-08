@@ -535,7 +535,17 @@ export async function withPaseo(config, operation, factory) {
     clearTimeout(timer);
     abort.abort();
     if (client) {
-      try { await client.close(); } catch { /* ignore */ }
+      let closeTimer;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => client.close()),
+          new Promise((resolve) => {
+            closeTimer = setTimeout(resolve, 3_000);
+          })
+        ]);
+      } catch { /* ignore */ } finally {
+        clearTimeout(closeTimer);
+      }
     }
   }
 }

@@ -1263,6 +1263,7 @@ export function registerFleetTools(registry, supervisor) {
       name: "fleet_session_settings",
       source: SOURCE,
       sideEffects: false,
+      timeoutMs: 30_000,
       description:
         "Inspect live per-session settings on one exact Paseo coding session (`paseo:<serverId>.<agentId>`): current `model`, `reasoningEffort`, `serviceTier` (e.g. `default` / `priority` / `ultrafast`), and `permissions`, every selectable choice supported by that Paseo host/provider, `status` (`ready` / `busy` / `pending`), `activeTurn`, `pendingPermissionCount`, and `targetFingerprint`. Use this before retrying a failing Paseo session (`503 auth_not_found`, `400 unknown provider for model`, `model_not_found`) so you can diagnose and fix `serviceTier` or `model` in-place via `fleet_update_session_settings` instead of blindly resending.",
       parameters: {
@@ -1288,6 +1289,7 @@ export function registerFleetTools(registry, supervisor) {
     registry.register({
       name: "fleet_update_session_settings",
       source: SOURCE,
+      timeoutMs: 45_000,
       needsConfirmation: true,
       supervisorAutoApprove: true,
       ownerConfirm: (args) => (

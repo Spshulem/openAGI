@@ -38,6 +38,7 @@ export class ToolRegistry {
       parameters: tool.parameters ?? { type: "object", properties: {}, additionalProperties: false },
       source: tool.source ?? "internal",
       handler: tool.handler,
+      timeoutMs: Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0 ? Math.floor(tool.timeoutMs) : null,
       // When true, invoke() queues a pending-action and returns
       // {status:"awaiting_confirmation"} instead of running. The action is
       // surfaced in the dashboard for the user to approve/deny.
@@ -326,7 +327,25 @@ export class ToolRegistry {
       // computer action): an owner's interrupt never reaches it, so that
       // action finishes; other aborts still do (message-turns.js toolSignal).
       const handlerContext = context?.signal ? { ...context, actionSignal: toolSignal(context.signal) } : context;
-      const result = await tool.handler(args, handlerContext);
+      const effectiveTimeoutMs = Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0
+        ? tool.timeoutMs
+        : 300_000;
+      let timer;
+      let result;
+      try {
+        result = await Promise.race([
+          tool.handler(args, handlerContext),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error(`Tool ${tool.name} timed out after ${Math.round(effectiveTimeoutMs / 1000)}s.`);
+              err.code = "TOOL_TIMEOUT";
+              reject(err);
+            }, effectiveTimeoutMs);
+          })
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.
       taintTurn(tool, context);
