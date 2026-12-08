@@ -1441,9 +1441,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const conversation = await (hasConvOpts
             ? supervisor.threadConversation?.(threadKey, convOptions)
             : supervisor.threadConversation?.(threadKey));
-          // Live Paseo / coding reads may update knownThreads (e.g. idle -> running or a new reply);
-          // re-read threadDetail so the returned status metadata matches the live conversation.
-          const thread = (initialThread.kind === "paseo" || initialThread.kind === "coding")
+          // Live Paseo reads may update knownThreads (e.g. idle -> running or a new reply);
+          // re-read threadDetail only for Paseo so coding:* progressive loads avoid double scans.
+          const thread = initialThread.kind === "paseo"
             ? (await (hasConvOpts
                 ? supervisor.threadDetail(threadKey, convOptions)
                 : supervisor.threadDetail(threadKey))) ?? initialThread
