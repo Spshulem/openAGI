@@ -429,16 +429,4 @@ final class FleetSupervisorTranscriptStateTests: XCTestCase {
     XCTAssertTrue(SupervisorTranscriptState.replacesConversation(old: shown, new: (500..<550).map { "m\($0)" }))
   }
 
-  func testBlankMeansMessagesButNoneOnScreen() {
-    let ids = ["m1", "m2", "m3"]
-    XCTAssertTrue(SupervisorTranscriptState.isBlank(messageIDs: ids, visibleMessageIDs: [], bottomVisible: false))
-    // Ids from a conversation no longer shown do not count.
-    XCTAssertTrue(SupervisorTranscriptState.isBlank(messageIDs: ids, visibleMessageIDs: ["old9"], bottomVisible: false))
-    // Scrolled up reading: a message is on screen.
-    XCTAssertFalse(SupervisorTranscriptState.isBlank(messageIDs: ids, visibleMessageIDs: ["m2"], bottomVisible: false))
-    // The end of the conversation is on screen.
-    XCTAssertFalse(SupervisorTranscriptState.isBlank(messageIDs: ids, visibleMessageIDs: [], bottomVisible: true))
-    // No messages: the empty, loading or unreachable state shows instead.
-    XCTAssertFalse(SupervisorTranscriptState.isBlank(messageIDs: [], visibleMessageIDs: [], bottomVisible: false))
-  }
 }

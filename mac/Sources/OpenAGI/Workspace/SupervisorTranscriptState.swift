@@ -41,18 +41,5 @@ extension SupervisorTranscriptState {
     if old.isEmpty { return false }
     return Set(old).isDisjoint(with: new)
   }
-
-  /// The pane is blank: there are messages, but none of them, nor the end
-  /// of the conversation, is on screen.
-  static func isBlank(messageIDs: [String], visibleMessageIDs: Set<String>, bottomVisible: Bool) -> Bool {
-    guard !messageIDs.isEmpty, !bottomVisible else { return false }
-    return visibleMessageIDs.isDisjoint(with: messageIDs)
-  }
 }
 
-/// The Supervisor transcript's on-screen message ids. A reference type held
-/// in @State so rows can update it while scrolling without re-rendering the
-/// workspace.
-final class TranscriptVisibility {
-  var ids: Set<String> = []
-}
