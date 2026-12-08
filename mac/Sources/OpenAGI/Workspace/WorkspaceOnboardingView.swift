@@ -84,6 +84,44 @@ struct SetupStatusSnapshot: Decodable, Equatable {
   }
 }
 
+/// The two primary ways to run OpenAGI, highlighted clearly on onboarding Step 1.
+enum OnboardingUseMode: String, CaseIterable, Identifiable, Equatable {
+  case personalChat
+  case fleetSupervisor
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .personalChat: return "Personal Chat Agent"
+    case .fleetSupervisor: return "Coding Fleet Supervisor"
+    }
+  }
+
+  var badge: String {
+    switch self {
+    case .personalChat: return "Hermes-style"
+    case .fleetSupervisor: return "Full Fleet"
+    }
+  }
+
+  var subtitle: String {
+    switch self {
+    case .personalChat:
+      return "Standalone AI assistant with local/cloud models, tasks, memory, and skills — no coding fleet required."
+    case .fleetSupervisor:
+      return "Supervises all coding agents across Paseo, Claude Code, Codex, Conductor, Antigravity, and OpenCode, synced to your iPhone & Even G2."
+    }
+  }
+
+  var icon: String {
+    switch self {
+    case .personalChat: return "bubble.left.and.text.bubble.right"
+    case .fleetSupervisor: return "square.stack.3d.up"
+    }
+  }
+}
+
 @MainActor
 final class WorkspaceOnboardingViewModel: ObservableObject {
   enum Step: Int, CaseIterable, Identifiable {
@@ -96,7 +134,7 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
 
     var title: String {
       switch self {
-      case .lookAndFeel: return "Look & Feel"
+      case .lookAndFeel: return "Mode & Look"
       case .harnessesAndModel: return "Harnesses & Model"
       case .importSessions: return "Import Sessions"
       case .companionAndPermissions: return "Companion"
@@ -107,6 +145,7 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   static let completedDefaultsKey = "openagi.mac.onboardingCompleted"
 
   @Published var step: Step = .lookAndFeel
+  @Published var selectedMode: OnboardingUseMode = .fleetSupervisor
   @Published var selectedProvider: OnboardingModelProvider = .claudeCli
   @Published var apiKeyDraft: String = ""
   @Published var localBaseURLDraft: String = "http://127.0.0.1:11434/v1"
@@ -309,7 +348,7 @@ struct WorkspaceOnboardingView: View {
       Rectangle().fill(appearance.edge).frame(height: 0.5)
       footerBar
     }
-    .frame(width: 660, height: 590)
+    .frame(width: 660, height: 620)
     .background(appearance.canvas)
     .preferredColorScheme(appearance.resolvedColorScheme)
     .task {
@@ -396,36 +435,57 @@ struct WorkspaceOnboardingView: View {
     .background(appearance.sidebarBg)
   }
 
-  // MARK: - Step 1: Look & Feel
+  // MARK: - Step 1: Mode & Look
 
   private var lookAndFeelStep: some View {
-    VStack(alignment: .leading, spacing: 18) {
+    VStack(alignment: .leading, spacing: 16) {
       VStack(alignment: .leading, spacing: 6) {
         Text("Welcome to OpenAGI")
           .font(.system(size: 22, weight: .bold))
           .foregroundStyle(appearance.ink)
-        Text("Pick your surface and signal accent. Changes apply live across the Mac workspace.")
+        Text("Use OpenAGI as a standalone personal AI assistant or to supervise your entire coding fleet — both work out of the box.")
           .font(.system(size: 13))
           .foregroundStyle(appearance.inkSecondary)
       }
 
-      HStack(spacing: 12) {
-        heroSurfaceCard(
-          scheme: .oled,
-          title: "Pure OLED",
-          subtitle: "True #000000 canvas · zero glare · crisp hairlines",
-          previewBg: Color(nsColor: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)),
-          previewCard: Color(nsColor: NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1)),
-          previewText: Color(nsColor: NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1))
-        )
-        heroSurfaceCard(
-          scheme: .pureWhite,
-          title: "Pure White",
-          subtitle: "True #FFFFFF daylight canvas · razor-sharp ink",
-          previewBg: Color(nsColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)),
-          previewCard: Color(nsColor: NSColor(srgbRed: 0.95, green: 0.96, blue: 0.97, alpha: 1)),
-          previewText: Color(nsColor: NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1))
-        )
+      VStack(alignment: .leading, spacing: 8) {
+        Text("Choose How You Use OpenAGI")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+        HStack(alignment: .top, spacing: 12) {
+          ForEach(OnboardingUseMode.allCases) { mode in
+            modeCard(mode)
+          }
+        }
+        if vm.selectedMode == .personalChat {
+          Text("Personal Chat mode works immediately with just a model provider — you can skip harness import and add coding agents anytime later.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.muted)
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("Surface & Theme")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+        HStack(spacing: 12) {
+          heroSurfaceCard(
+            scheme: .oled,
+            title: "Pure OLED",
+            subtitle: "True #000000 canvas · zero glare · crisp hairlines",
+            previewBg: Color(nsColor: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)),
+            previewCard: Color(nsColor: NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1)),
+            previewText: Color(nsColor: NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1))
+          )
+          heroSurfaceCard(
+            scheme: .pureWhite,
+            title: "Pure White",
+            subtitle: "True #FFFFFF daylight canvas · razor-sharp ink",
+            previewBg: Color(nsColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)),
+            previewCard: Color(nsColor: NSColor(srgbRed: 0.95, green: 0.96, blue: 0.97, alpha: 1)),
+            previewText: Color(nsColor: NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1))
+          )
+        }
       }
 
       VStack(alignment: .leading, spacing: 8) {
@@ -500,6 +560,57 @@ struct WorkspaceOnboardingView: View {
         }
       }
     }
+  }
+
+  private func modeCard(_ mode: OnboardingUseMode) -> some View {
+    let selected = vm.selectedMode == mode
+    return Button {
+      withAnimation(.easeInOut(duration: 0.14)) {
+        vm.selectedMode = mode
+      }
+    } label: {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 8) {
+          Image(systemName: mode.icon)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(selected ? appearance.accent : appearance.inkSecondary)
+            .frame(width: 26, height: 26)
+            .background(selected ? appearance.accentSoft : appearance.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(selected ? appearance.accentBorder : appearance.edge, lineWidth: 0.5)
+            )
+          Text(mode.badge)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(selected ? appearance.accent : appearance.muted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(selected ? appearance.accentSoft : appearance.canvas, in: Capsule())
+            .overlay(Capsule().strokeBorder(selected ? appearance.accentBorder : appearance.edge, lineWidth: 0.5))
+          Spacer(minLength: 4)
+          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 15))
+            .foregroundStyle(selected ? appearance.accent : appearance.dim)
+        }
+
+        Text(mode.title)
+          .font(.system(size: 13.5, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+
+        Text(mode.subtitle)
+          .font(.system(size: 11.5))
+          .foregroundStyle(appearance.inkSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(12)
+      .frame(maxWidth: .infinity, minHeight: 116, alignment: .topLeading)
+      .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.4 : 0.5)
+      )
+    }
+    .buttonStyle(.plain)
   }
 
   private func heroSurfaceCard(
@@ -1067,6 +1178,8 @@ struct WorkspaceOnboardingView: View {
       .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
 
+      mobileNetworkingGuideCard
+
       VStack(spacing: 0) {
         permissionRow(
           title: "Microphone",
@@ -1094,6 +1207,92 @@ struct WorkspaceOnboardingView: View {
       .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
     }
+  }
+
+  private var mobileNetworkingGuideCard: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 7) {
+        Image(systemName: "network")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.inkSecondary)
+        Text("Mobile Pairing & Networking Guide")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+        Spacer()
+        Text("3 ways to connect")
+          .font(.system(size: 10.5))
+          .foregroundStyle(appearance.muted)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 10)
+
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+
+      networkingGuideRow(
+        icon: "wifi",
+        title: "Same Wi-Fi",
+        badge: "Automatic",
+        detail: "Automatic local discovery — open the OpenAGI iPhone app and tap Find servers on the same network.",
+        highlightBadge: false
+      )
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+      networkingGuideRow(
+        icon: "shield.lefthalf.filled",
+        title: "Tailscale",
+        badge: "Recommended",
+        detail: "Connect from anywhere — enter your Mac/hub's Tailscale MagicDNS name or 100.x.y.z IP + one-time pairing code.",
+        highlightBadge: true
+      )
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+      networkingGuideRow(
+        icon: "globe",
+        title: "No Tailscale / Remote HTTPS",
+        badge: "Reverse Proxy",
+        detail: "Pair with any HTTPS reverse-proxy URL (Caddy, Cloudflare Tunnel, or nginx) + one-time pairing code.",
+        highlightBadge: false
+      )
+    }
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+  }
+
+  private func networkingGuideRow(
+    icon: String,
+    title: String,
+    badge: String,
+    detail: String,
+    highlightBadge: Bool
+  ) -> some View {
+    HStack(alignment: .top, spacing: 11) {
+      Image(systemName: icon)
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(highlightBadge ? appearance.accent : appearance.muted)
+        .frame(width: 20, height: 20)
+        .padding(.top, 1)
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Text(title)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(appearance.ink)
+          Text(badge)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(highlightBadge ? appearance.accent : appearance.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(highlightBadge ? appearance.accentSoft : appearance.canvas, in: Capsule())
+            .overlay(
+              Capsule().strokeBorder(highlightBadge ? appearance.accentBorder : appearance.edge, lineWidth: 0.5)
+            )
+        }
+        Text(detail)
+          .font(.system(size: 11.5))
+          .foregroundStyle(appearance.inkSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 10)
   }
 
   private func permissionRow(

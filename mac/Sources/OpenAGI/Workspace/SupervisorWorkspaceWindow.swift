@@ -853,7 +853,7 @@ struct SupervisorWorkspaceView: View {
         fleet: fleet,
         window: hostWindow,
         candidates: { searchCandidates },
-        onOpen: { nav.open($0) }
+        onOpen: { nav.open($0, fleet: fleet) }
       )
     }
     .background(WorkspaceWindowAccessor(window: $hostWindow))
@@ -3544,6 +3544,8 @@ struct SupervisorWorkspaceView: View {
     let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [])
     let fallbackExcerpt = detail?.lastAgentText ?? thread?.lastAgentText
     let hasFullMessages = !messages.isEmpty
+    let canLoadOlder = hasFullMessages && (detail?.conversation?.hasOlder == true || detail?.conversation?.truncated == true)
+    let isLoadingOlder = fleet.loadingOlderDetail.contains(threadKey)
     let isRefreshing = fleet.detailLoading.contains(threadKey)
     let detailError = fleet.detailErrors[threadKey]
 
@@ -3701,6 +3703,39 @@ struct SupervisorWorkspaceView: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
               if hasFullMessages {
+                if canLoadOlder {
+                  HStack {
+                    Spacer(minLength: 0)
+                    Button {
+                      Task { await fleet.loadOlderMessages(threadKey) }
+                    } label: {
+                      HStack(spacing: 6) {
+                        if isLoadingOlder {
+                          ProgressView().controlSize(.mini)
+                          Text("Loading earlier messages…")
+                        } else {
+                          Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 11, weight: .medium))
+                          Text("Load earlier messages")
+                          if let total = detail?.conversation?.totalCount, total > messages.count {
+                            Text("(\(messages.count) of \(total))")
+                              .foregroundStyle(appearance.muted)
+                          }
+                        }
+                      }
+                      .font(.system(size: 11.5, weight: .medium))
+                      .foregroundStyle(appearance.inkSecondary)
+                      .padding(.horizontal, 12)
+                      .padding(.vertical, 6)
+                      .background(appearance.surface, in: Capsule())
+                      .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLoadingOlder)
+                    Spacer(minLength: 0)
+                  }
+                  .padding(.bottom, 4)
+                }
                 ForEach(messages) { msg in
                   agentChatMessageRow(
                     speaker: msg.displaySpeaker,

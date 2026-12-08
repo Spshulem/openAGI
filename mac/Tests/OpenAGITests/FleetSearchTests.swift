@@ -137,6 +137,56 @@ final class FleetSearchTests: XCTestCase {
   func testEmptyQueryListsBusyProjectsThenRecentListedThreads() {
     let results = FleetSearchRanking.results(query: "   ", projects: projects, threads: localThreads, hits: [])
     XCTAssertEqual(results.map(\.destination), [.project("harbor"), .project("ledger"), .thread(key: "codex:harbor-live")])
+    XCTAssertEqual(results.last?.lastActivityAt, "2026-12-01T10:00:00Z")
+  }
+
+  func testRecencySortingWithinMatchingRelevanceTierAndIdleActiveFirst() {
+    let threads = [
+      FleetSearchThreadCandidate(key: "codex:old-idle", title: "Harbor worker cleanup", project: "harbor",
+                                 state: "idle", lastActivityAt: "2026-12-01T08:00:00Z", inScan: true),
+      FleetSearchThreadCandidate(key: "codex:newest-idle", title: "Harbor worker metrics", project: "harbor",
+                                 state: "idle", lastActivityAt: "2026-12-08T08:00:00Z", inScan: true),
+      FleetSearchThreadCandidate(key: "codex:active-older", title: "Harbor worker alerts", project: "harbor",
+                                 state: "running", lastActivityAt: "2026-12-05T08:00:00Z", inScan: true),
+      FleetSearchThreadCandidate(key: "codex:waiting-newest", title: "Harbor worker deploy", project: "harbor",
+                                 state: "needs-human", lastActivityAt: "2026-12-07T08:00:00Z", inScan: true)
+    ]
+
+    // Query matching all 4 at the exact same relevance tier (title prefix "Harbor") sorts by recency descending.
+    let queried = FleetSearchRanking.results(query: "harbor", projects: [], threads: threads, hits: [])
+    XCTAssertEqual(queried.compactMap(\.threadKey), [
+      "codex:newest-idle",
+      "codex:waiting-newest",
+      "codex:active-older",
+      "codex:old-idle"
+    ])
+    XCTAssertEqual(queried.first?.lastActivityAt, "2026-12-08T08:00:00Z")
+
+    // Empty/idle query puts active/waiting threads first (sorted by recency), then idle threads by recency.
+    let idle = FleetSearchRanking.results(query: "", projects: [], threads: threads, hits: [])
+    XCTAssertEqual(idle.compactMap(\.threadKey), [
+      "codex:waiting-newest",
+      "codex:active-older",
+      "codex:newest-idle",
+      "codex:old-idle"
+    ])
+
+    // Higher relevance tier (exact/prefix title match) still beats a newer content-only match.
+    let hits = [
+      FleetSearchHit(key: "codex:content-newer", title: "Unrelated title",
+                     lastActivityAt: "2026-12-08T12:00:00Z", snippet: "mentions harbor deployment"),
+      FleetSearchHit(key: "codex:title-older", title: "Harbor release",
+                     lastActivityAt: "2026-11-01T12:00:00Z", snippet: "notes")
+    ]
+    let tiered = FleetSearchRanking.results(query: "harbor", projects: [], threads: [], hits: hits)
+    XCTAssertEqual(tiered.compactMap(\.threadKey), ["codex:title-older", "codex:content-newer"])
+
+    // Compact relative time formatting ("now", "2m", "1h", "3d").
+    let now = FleetSearchRanking.parseDate("2026-12-08T10:00:00Z")!
+    XCTAssertEqual(FleetSearchRanking.compactRelativeTime("2026-12-08T09:59:30Z", now: now), "now")
+    XCTAssertEqual(FleetSearchRanking.compactRelativeTime("2026-12-08T09:58:00Z", now: now), "2m")
+    XCTAssertEqual(FleetSearchRanking.compactRelativeTime("2026-12-08T09:00:00Z", now: now), "1h")
+    XCTAssertEqual(FleetSearchRanking.compactRelativeTime("2026-12-05T10:00:00Z", now: now), "3d")
   }
 
   func testSourceLabels() {

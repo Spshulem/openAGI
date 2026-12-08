@@ -232,6 +232,12 @@ final class OnboardingAndChatPulseTests: XCTestCase {
     XCTAssertEqual(parsed.remoteDaemons.count, 1)
     XCTAssertEqual(parsed.remoteDaemons[0].name, "dev-box")
 
+    // Verify both onboarding modes (Personal Chat Agent & Coding Fleet Supervisor).
+    XCTAssertEqual(OnboardingUseMode.allCases, [.personalChat, .fleetSupervisor])
+    XCTAssertTrue(OnboardingUseMode.personalChat.title.contains("Personal Chat Agent"))
+    XCTAssertTrue(OnboardingUseMode.personalChat.badge.contains("Hermes"))
+    XCTAssertTrue(OnboardingUseMode.fleetSupervisor.title.contains("Coding Fleet Supervisor"))
+
     // Verify all 7 native model providers exist in onboarding.
     XCTAssertEqual(
       OnboardingModelProvider.allCases.map(\.rawValue),

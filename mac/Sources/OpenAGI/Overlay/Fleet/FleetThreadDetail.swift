@@ -147,13 +147,23 @@ struct FleetConversation: Decodable, Equatable {
   let messages: [FleetConversationMessage]
   let truncated: Bool
   let unavailableReason: String?
+  /// Progressive transcript pagination metadata from newer hubs (optional for backwards compatibility).
+  let hasOlder: Bool?
+  let oldestMessageId: String?
+  let totalCount: Int?
 
-  enum CodingKeys: String, CodingKey { case messages, truncated, unavailableReason }
+  enum CodingKeys: String, CodingKey {
+    case messages, truncated, unavailableReason, hasOlder, oldestMessageId, totalCount
+  }
 
-  init(messages: [FleetConversationMessage], truncated: Bool = false, unavailableReason: String? = nil) {
+  init(messages: [FleetConversationMessage], truncated: Bool = false, unavailableReason: String? = nil,
+       hasOlder: Bool? = nil, oldestMessageId: String? = nil, totalCount: Int? = nil) {
     self.messages = messages
     self.truncated = truncated
     self.unavailableReason = unavailableReason
+    self.hasOlder = hasOlder
+    self.oldestMessageId = oldestMessageId
+    self.totalCount = totalCount
   }
 
   init(from decoder: Decoder) throws {
@@ -170,6 +180,78 @@ struct FleetConversation: Decodable, Equatable {
     truncated = (try? c.decodeIfPresent(Bool.self, forKey: .truncated)) ?? false
     let reason = (try? c.decodeIfPresent(String.self, forKey: .unavailableReason))?.trimmingCharacters(in: .whitespacesAndNewlines)
     unavailableReason = (reason?.isEmpty ?? true) ? nil : reason
+    hasOlder = try? c.decodeIfPresent(Bool.self, forKey: .hasOlder)
+    let rawOldest = (try? c.decodeIfPresent(String.self, forKey: .oldestMessageId))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    oldestMessageId = (rawOldest?.isEmpty ?? true) ? nil : rawOldest
+    totalCount = try? c.decodeIfPresent(Int.self, forKey: .totalCount)
+  }
+
+  /// Prepends an older page of messages in front of `self`, deduplicating by `id`
+  /// while preserving chronological order.
+  func prepending(_ older: FleetConversation) -> FleetConversation {
+    var seen = Set<String>()
+    var merged: [FleetConversationMessage] = []
+    merged.reserveCapacity(older.messages.count + messages.count)
+    for msg in older.messages {
+      if seen.insert(msg.id).inserted {
+        merged.append(msg)
+      }
+    }
+    for msg in messages {
+      if seen.insert(msg.id).inserted {
+        merged.append(msg)
+      }
+    }
+    let addedAny = merged.count > messages.count
+    let resolvedHasOlder: Bool?
+    if !addedAny {
+      resolvedHasOlder = false
+    } else if let olderHasOlder = older.hasOlder {
+      resolvedHasOlder = olderHasOlder
+    } else {
+      resolvedHasOlder = older.truncated
+    }
+    let resolvedOldest = older.oldestMessageId ?? merged.first?.id
+    let resolvedTotal = older.totalCount ?? totalCount
+    return FleetConversation(
+      messages: merged,
+      truncated: resolvedHasOlder ?? false,
+      unavailableReason: unavailableReason ?? older.unavailableReason,
+      hasOlder: resolvedHasOlder,
+      oldestMessageId: resolvedOldest,
+      totalCount: resolvedTotal
+    )
+  }
+
+  /// Preserves previously loaded older messages when a fresh latest-page fetch arrives.
+  func mergingRefresh(_ fresh: FleetConversation) -> FleetConversation {
+    guard let firstFresh = fresh.messages.first,
+          !firstFresh.id.hasPrefix("#"),
+          let splitIndex = messages.firstIndex(where: { $0.id == firstFresh.id }),
+          splitIndex > 0 else {
+      return fresh
+    }
+    let olderPrefix = Array(messages[..<splitIndex])
+    var seen = Set<String>()
+    var merged: [FleetConversationMessage] = []
+    merged.reserveCapacity(olderPrefix.count + fresh.messages.count)
+    for msg in olderPrefix where seen.insert(msg.id).inserted {
+      merged.append(msg)
+    }
+    for msg in fresh.messages where seen.insert(msg.id).inserted {
+      merged.append(msg)
+    }
+    let resolvedHasOlder = hasOlder ?? fresh.hasOlder
+    let resolvedOldest = oldestMessageId ?? merged.first?.id
+    let resolvedTotal = fresh.totalCount ?? totalCount
+    return FleetConversation(
+      messages: merged,
+      truncated: resolvedHasOlder ?? truncated,
+      unavailableReason: fresh.unavailableReason,
+      hasOlder: resolvedHasOlder,
+      oldestMessageId: resolvedOldest,
+      totalCount: resolvedTotal
+    )
   }
 }
 
