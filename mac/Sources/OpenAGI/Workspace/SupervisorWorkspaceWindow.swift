@@ -3351,13 +3351,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private static func extractApprovalCode(from text: String) -> String? {
-    let pattern = #"(?i)\bsay\s+['"\u2018\u2019\u201C\u201D`]*yes\s+(\d{2,3})['"\u2018\u2019\u201C\u201D`]*"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-    let range = NSRange(text.startIndex..<text.endIndex, in: text)
-    guard let match = regex.firstMatch(in: text, range: range),
-          match.numberOfRanges > 1,
-          let codeRange = Range(match.range(at: 1), in: text) else { return nil }
-    return String(text[codeRange])
+    ApprovalCodeParser.extractFirstCode(from: text)
   }
 
   private func assistantDocumentRow(_ msg: SyncedSupervisorMessage, showsActions: Bool) -> some View {
@@ -3380,17 +3374,37 @@ struct SupervisorWorkspaceView: View {
       }
       WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
       if showsActions {
-        if let code = Self.extractApprovalCode(from: msg.text) {
-          HStack(spacing: 8) {
-            WorkspaceActionButton(prominent: true, small: true) {
-              Task { _ = await supervisor.sendMessage("yes \(code)") }
-            } label: {
-              Label("Approve", systemImage: "checkmark.circle.fill")
+        let approvalItems = ApprovalCodeParser.extractAll(from: msg.text)
+        if !approvalItems.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            if approvalItems.count > 1 {
+              HStack(spacing: 8) {
+                WorkspaceActionButton(prominent: true, small: true) {
+                  Task { _ = await supervisor.sendMessage(ApprovalCodeParser.approveAllCommand(for: approvalItems)) }
+                } label: {
+                  Label("Approve all (\(approvalItems.count))", systemImage: "checkmark.circle.fill")
+                }
+                WorkspaceActionButton(small: true) {
+                  Task { _ = await supervisor.sendMessage(ApprovalCodeParser.cancelAllCommand(for: approvalItems)) }
+                } label: {
+                  Text("Cancel all")
+                }
+              }
             }
-            WorkspaceActionButton(small: true) {
-              Task { _ = await supervisor.sendMessage("no \(code)") }
-            } label: {
-              Text("Cancel")
+            ForEach(approvalItems) { item in
+              HStack(spacing: 8) {
+                WorkspaceActionButton(prominent: approvalItems.count == 1, small: true) {
+                  Task { _ = await supervisor.sendMessage("yes \(item.code)") }
+                } label: {
+                  Label(item.approveTitle, systemImage: "checkmark.circle.fill")
+                    .lineLimit(1)
+                }
+                WorkspaceActionButton(small: true) {
+                  Task { _ = await supervisor.sendMessage("no \(item.code)") }
+                } label: {
+                  Text(approvalItems.count == 1 ? "Cancel" : "Cancel \(item.code)")
+                }
+              }
             }
           }
           .padding(.top, 2)
