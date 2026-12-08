@@ -666,6 +666,26 @@ export async function readThreadConversation(thread, config, options = {}) {
   }
   if (thread.kind === "paseo") {
     const conv = Array.isArray(thread.meta?.conversation) ? thread.meta.conversation : [];
+    // Prefer a live Paseo timeline read when fetching the latest window (no `before` cursor)
+    // so messages the owner just sent and replies just produced appear immediately instead
+    // of staying stuck on the cached scan snapshot. Fall back cleanly on timeout/error.
+    if (typeof options?.liveRead === "function" && !options?.before) {
+      try {
+        const liveTimeoutMs = Math.min(timeoutMs, 6_000);
+        const live = await withReadTimeout(options.liveRead(), liveTimeoutMs, "paseo transcript");
+        const liveRaw = Array.isArray(live) ? live : Array.isArray(live?.messages) ? live.messages : [];
+        const liveMessages = [];
+        for (const m of liveRaw) {
+          if (!m || (m.role !== "user" && m.role !== "assistant")) continue;
+          const prevLen = liveMessages.length;
+          append(liveMessages, m.role, m.text, m.at ?? m.ts);
+          if (liveMessages.length > prevLen && typeof m.actor === "string" && m.actor.trim()) {
+            liveMessages[liveMessages.length - 1].actor = m.actor.trim();
+          }
+        }
+        if (liveMessages.length) return boundConversation(liveMessages, true, null, pageOpts);
+      } catch { /* timeout or RPC error: fall back immediately to local/cached transcript */ }
+    }
     const linked = findLinkedTranscript(thread, config);
     const directFile = !linked && typeof thread.meta?.file === "string" && thread.meta.file.trim()
       ? thread.meta.file.trim()
@@ -702,7 +722,11 @@ export async function readThreadConversation(thread, config, options = {}) {
         const liveMessages = [];
         for (const m of liveRaw) {
           if (!m || (m.role !== "user" && m.role !== "assistant")) continue;
+          const prevLen = liveMessages.length;
           append(liveMessages, m.role, m.text, m.at ?? m.ts);
+          if (liveMessages.length > prevLen && typeof m.actor === "string" && m.actor.trim()) {
+            liveMessages[liveMessages.length - 1].actor = m.actor.trim();
+          }
         }
         if (liveMessages.length) return boundConversation(liveMessages, true, null, pageOpts);
       } catch { /* timeout or RPC error: fall back immediately */ }

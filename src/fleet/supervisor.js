@@ -58,6 +58,7 @@ import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
 import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThreads } from "./sources/coding.js";
+import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -10028,25 +10029,79 @@ export class FleetSupervisor {
     if (!thread) return null;
     const row = state.snapshot?.threads?.find((r) => r?.key === threadKey) ?? this.knownRows.get(threadKey) ?? null;
     const assistantActor = deriveActorLabel(row, thread);
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    if (thread.kind === "coding" && !options?.before && codingStore) {
+      const cid = thread.meta?.chatId
+        ?? thread.id
+        ?? (String(threadKey ?? "").startsWith("coding:") ? String(threadKey).slice("coding:".length).trim() : null);
+      if (cid) {
+        if (!this._lastCodingTailSyncAt) this._lastCodingTailSyncAt = new Map();
+        const nowMs = Date.now();
+        const prevMs = this._lastCodingTailSyncAt.get(cid) ?? 0;
+        if (nowMs - prevMs >= 8_000) {
+          this._lastCodingTailSyncAt.set(cid, nowMs);
+          try { await syncChatFromLocalTranscript(codingStore, cid); } catch { /* non-fatal */ }
+        }
+      }
+    }
+    const isAutonomousSupervisorPrompt = (stripped) => {
+      const s = String(stripped ?? "").trim();
+      if (!s) return true;
+      return /^(?:Continue(?:\s+with\s+that)?\.?|Check\s+again\.?|Goal\s+completion\s+check\s+for\b|Close-out\s+check\s+before\s+archiving\b|Please\s+continue\b|Keep\s+going\b|Status\s+check\b)/i.test(s);
+    };
+    const ownerMessageHashes = new Set();
+    for (const action of Array.isArray(this.store?.state?.actions) ? this.store.state.actions : []) {
+      if (action?.threadKey === threadKey && ["owner-message", "owner-answer"].includes(action.playbook) && action.messageHash) {
+        ownerMessageHashes.add(action.messageHash);
+      }
+    }
     const annotate = (conv) => {
       if (!conv || !Array.isArray(conv.messages)) return conv;
-      const cleaned = dedupeConsecutiveMessages(conv.messages);
-      return {
-        ...conv,
-        messages: cleaned.map((m) => ({
-          ...m,
-          text: stripAgentInternalMarkup(m.text),
-          actor: m.actor ?? (m.role === "assistant" ? assistantActor : (String(m.text ?? "").startsWith(SUPERVISOR_PREFIX) ? "Supervisor" : "You"))
-        }))
-      };
+      const cleaned = dedupeConsecutiveMessages(conv.messages).map((m) => ({
+        ...m,
+        text: stripAgentInternalMarkup(m.text),
+        actor: m.actor ?? (m.role === "assistant" ? assistantActor : (String(m.text ?? "").startsWith(SUPERVISOR_PREFIX) ? "Supervisor" : "You"))
+      }));
+      if (!options?.before && typeof this.store?.queuedOwnerMessages === "function") {
+        const queued = this.store.queuedOwnerMessages(threadKey) ?? [];
+        const recentNorm = new Set(
+          cleaned.slice(-10).map((m) => String(m.text ?? "").replace(/\s+/g, " ").trim().toLowerCase())
+        );
+        for (const q of queued) {
+          const qText = String(q?.message ?? "").trim();
+          if (!qText) continue;
+          const norm = qText.replace(/\s+/g, " ").trim().toLowerCase();
+          if (recentNorm.has(norm)) continue;
+          recentNorm.add(norm);
+          cleaned.push({
+            id: `queued:${q.id ?? shortHash(qText)}`,
+            role: "user",
+            text: qText,
+            at: q.createdAt ?? new Date(this.now()).toISOString(),
+            actor: "You · Queued"
+          });
+        }
+      }
+      return { ...conv, messages: cleaned };
     };
-    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
     const liveRead = thread.kind === "paseo" && this.config.paseo?.enabled && typeof this.readChatTranscript === "function"
       ? async () => {
         const live = await this.readChatTranscript({ key: threadKey, limit: 60 });
-        return (live?.messages ?? [])
-          .filter((m) => m && (m.role === "user" || m.role === "assistant"))
-          .map((m) => ({ role: m.role, text: m.text, at: m.at }));
+        const out = [];
+        for (const m of live?.messages ?? []) {
+          if (!m) continue;
+          if (m.role === "user" || m.role === "assistant") {
+            out.push({ role: m.role, text: m.text, at: m.at });
+          } else if (m.role === "supervisor") {
+            const raw = String(m.text ?? "").trim();
+            const stripped = raw.replace(/^\[OpenAGI supervisor\]\s*/i, "").trim();
+            if (!stripped) continue;
+            if (ownerMessageHashes.has(shortHash(raw)) || !isAutonomousSupervisorPrompt(stripped)) {
+              out.push({ role: "user", text: stripped, at: m.at, actor: "You" });
+            }
+          }
+        }
+        return out;
       }
       : null;
     const readOpts = {
