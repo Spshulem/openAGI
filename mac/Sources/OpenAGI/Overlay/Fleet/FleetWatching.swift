@@ -74,6 +74,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
   let host: String?
   let cwd: String?
   let state: String?
+  let health: String?
   let prRef: String?
   let prURL: String?
   let lastActivityAt: String?
@@ -102,13 +103,13 @@ struct FleetThread: Decodable, Equatable, Identifiable {
   var id: String { key }
 
   enum CodingKeys: String, CodingKey {
-    case key, title, workspace, repo, project, host, cwd, state, pr, lastActivityAt, lastAgentAt, watch
+    case key, title, workspace, repo, project, host, cwd, state, health, pr, lastActivityAt, lastAgentAt, watch
     case lastAgentText, lastOwnerAt, muted, openChat, decision, pushPreview, pushing
     case nextCheckAt, actorLabel, provider, subchannel, labels
   }
   private enum PRKeys: String, CodingKey { case ref, url }
 
-  init(key: String, title: String? = nil, workspace: String? = nil, repo: String? = nil, project: String? = nil, host: String? = nil, cwd: String? = nil, state: String? = nil,
+  init(key: String, title: String? = nil, workspace: String? = nil, repo: String? = nil, project: String? = nil, host: String? = nil, cwd: String? = nil, state: String? = nil, health: String? = nil,
        prRef: String? = nil, prURL: String? = nil, lastActivityAt: String? = nil, lastAgentAt: String? = nil,
        watch: FleetWatch?, pr: FleetPR? = nil, lastAgentText: String? = nil, lastOwnerAt: String? = nil,
        muted: String? = nil, openChat: FleetOpenChat? = nil, decision: FleetDecision? = nil, pushPreview: FleetDecision? = nil, pushing: Bool = false,
@@ -121,6 +122,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
     self.host = host
     self.cwd = cwd
     self.state = state
+    self.health = health
     self.prRef = prRef
     self.prURL = prURL
     self.lastActivityAt = lastActivityAt
@@ -154,6 +156,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
     host = try? c.decodeIfPresent(String.self, forKey: .host)
     cwd = try? c.decodeIfPresent(String.self, forKey: .cwd)
     state = try? c.decodeIfPresent(String.self, forKey: .state)
+    health = try? c.decodeIfPresent(String.self, forKey: .health)
     let prKeys = try? c.nestedContainer(keyedBy: PRKeys.self, forKey: .pr)
     prRef = (try? prKeys?.decodeIfPresent(String.self, forKey: .ref)) ?? nil
     prURL = (try? prKeys?.decodeIfPresent(String.self, forKey: .url)) ?? nil
