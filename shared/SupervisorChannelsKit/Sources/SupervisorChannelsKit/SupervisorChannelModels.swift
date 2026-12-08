@@ -17,6 +17,7 @@ public struct SupervisorChannelSummary: Identifiable, Equatable, Hashable, Senda
     public let waitingCount: Int
     public let runningCount: Int
     public let totalCount: Int
+    public let isPinned: Bool
 
     public init(
         id: String,
@@ -24,7 +25,8 @@ public struct SupervisorChannelSummary: Identifiable, Equatable, Hashable, Senda
         displayName: String,
         waitingCount: Int = 0,
         runningCount: Int = 0,
-        totalCount: Int = 0
+        totalCount: Int = 0,
+        isPinned: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -32,6 +34,7 @@ public struct SupervisorChannelSummary: Identifiable, Equatable, Hashable, Senda
         self.waitingCount = waitingCount
         self.runningCount = runningCount
         self.totalCount = totalCount
+        self.isPinned = isPinned
     }
 }
 
@@ -222,45 +225,133 @@ public enum SupervisorChannelGrouping {
         }
     }
 
+    /// Prefer a human-cased project label (e.g. "BuildBetter", "openAGI") over
+    /// an all-lowercase slug ("buildbetter", "openagi") when merging variants of
+    /// the same project across hub hierarchy, repos, and thread tags.
+    public static func prefersProjectDisplayName(_ candidate: String, over existing: String) -> Bool {
+        let c = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !c.isEmpty else { return false }
+        guard !e.isEmpty else { return true }
+        let cHasUpper = c.rangeOfCharacter(from: .uppercaseLetters) != nil
+        let eHasUpper = e.rangeOfCharacter(from: .uppercaseLetters) != nil
+        if cHasUpper != eHasUpper { return cHasUpper }
+        return false
+    }
+
+    /// Builds a deterministic `[lowercasedKey: canonicalDisplayName]` table so
+    /// sidebar project headers and `#project` tags never render duplicate casing
+    /// (such as `#buildbetter` alongside `#BuildBetter`).
+    public static func canonicalProjectDisplayNames(
+        preferred: [String] = [],
+        items: [SupervisorDecisionItem] = [],
+        sessions: [SupervisorSessionBrief] = []
+    ) -> [String: String] {
+        var displayNames: [String: String] = [:]
+        var lockedPreferred = Set<String>()
+
+        func record(_ raw: String, isPreferred: Bool) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            guard key != "general" else { return }
+            if isPreferred {
+                if let existing = displayNames[key] {
+                    if !lockedPreferred.contains(key) || prefersProjectDisplayName(trimmed, over: existing) {
+                        displayNames[key] = trimmed
+                    }
+                } else {
+                    displayNames[key] = trimmed
+                }
+                lockedPreferred.insert(key)
+            } else if !lockedPreferred.contains(key) {
+                if let existing = displayNames[key] {
+                    if prefersProjectDisplayName(trimmed, over: existing) {
+                        displayNames[key] = trimmed
+                    }
+                } else {
+                    displayNames[key] = trimmed
+                }
+            }
+        }
+
+        for name in preferred {
+            record(normalizeProject(explicit: name), isPreferred: true)
+        }
+        for item in items {
+            record(normalizeProject(explicit: item.project), isPreferred: false)
+        }
+        for s in sessions {
+            record(normalizeProject(explicit: s.project, cwd: s.cwd), isPreferred: false)
+        }
+        return displayNames
+    }
+
+    public static func canonicalProjectDisplayName(_ raw: String, displayMap: [String: String]) -> String {
+        let normalized = normalizeProject(explicit: raw)
+        let key = normalized.lowercased()
+        return displayMap[key] ?? normalized
+    }
+
     public static func projectChannels(
         from items: [SupervisorDecisionItem],
-        sessions: [SupervisorSessionBrief] = []
+        sessions: [SupervisorSessionBrief] = [],
+        pinnedProjects: Set<String> = [],
+        preferredDisplayNames: [String] = []
     ) -> [SupervisorChannelSummary] {
-        var displayNames: [String: String] = [:]
+        var displayNames = canonicalProjectDisplayNames(
+            preferred: preferredDisplayNames,
+            items: items,
+            sessions: sessions
+        )
+        let pinnedKeys = Set(
+            pinnedProjects
+                .map { normalizeProject(explicit: $0).lowercased() }
+                .filter { !$0.isEmpty && $0 != "general" }
+        )
         var waiting: [String: Int] = [:]
         var running: [String: Int] = [:]
         var total: [String: Int] = [:]
+        var activeKeys = Set<String>()
 
         for item in items {
             let proj = normalizeProject(explicit: item.project)
             let key = proj.lowercased()
-            displayNames[key] = displayNames[key] ?? proj
+            guard key != "general" else { continue }
+            activeKeys.insert(key)
+            if displayNames[key] == nil { displayNames[key] = proj }
             waiting[key, default: 0] += 1
         }
         for s in sessions {
             let proj = normalizeProject(explicit: s.project, cwd: s.cwd)
             let key = proj.lowercased()
-            displayNames[key] = displayNames[key] ?? proj
+            guard key != "general" else { continue }
+            activeKeys.insert(key)
+            if displayNames[key] == nil { displayNames[key] = proj }
             total[key, default: 0] += 1
             if s.state.lowercased() == "running" {
                 running[key, default: 0] += 1
             }
         }
 
-        return displayNames.keys.filter { $0 != "general" }.sorted { lhs, rhs in
+        return activeKeys.sorted { lhs, rhs in
+            let lp = pinnedKeys.contains(lhs), rp = pinnedKeys.contains(rhs)
+            if lp != rp { return lp }
             let lw = waiting[lhs, default: 0], rw = waiting[rhs, default: 0]
             if lw != rw { return lw > rw }
             let lr = running[lhs, default: 0], rr = running[rhs, default: 0]
             if lr != rr { return lr > rr }
             return (displayNames[lhs] ?? lhs).localizedCaseInsensitiveCompare(displayNames[rhs] ?? rhs) == .orderedAscending
         }.map { key in
-            SupervisorChannelSummary(
+            let name = displayNames[key] ?? key
+            return SupervisorChannelSummary(
                 id: "project:\(key)",
-                kind: .project(displayNames[key] ?? key),
-                displayName: "# \(displayNames[key] ?? key)",
+                kind: .project(name),
+                displayName: "# \(name)",
                 waitingCount: waiting[key, default: 0],
                 runningCount: running[key, default: 0],
-                totalCount: total[key, default: 0]
+                totalCount: total[key, default: 0],
+                isPinned: pinnedKeys.contains(key)
             )
         }
     }

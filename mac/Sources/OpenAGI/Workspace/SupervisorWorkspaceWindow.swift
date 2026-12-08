@@ -203,7 +203,6 @@ struct SupervisorWorkspaceView: View {
   @State private var composerMode: WorkspaceComposerMode = .chat
   @State private var composerClaimInPaseo: Bool = true
   @State private var claimingTaskIDs: Set<String> = []
-  @State private var showMoreProjects: Bool = false
   @State private var showNewProjectPopover: Bool = false
   @State private var showBackgroundWatchesPopover: Bool = false
   @State private var expandedLiveTrace: Bool = false
@@ -367,26 +366,67 @@ struct SupervisorWorkspaceView: View {
     return out
   }
 
+  private var pinnedProjectKeys: Set<String> {
+    Set(
+      fleet.hierarchyProjects
+        .filter(\.pinned)
+        .map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).lowercased() }
+        .filter { !$0.isEmpty && $0 != "general" }
+    )
+  }
+
+  private var preferredProjectDisplayNames: [String] {
+    fleet.hierarchyProjects.map {
+      SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo)
+    }
+  }
+
+  private var projectDisplayNameMap: [String: String] {
+    SupervisorChannelGrouping.canonicalProjectDisplayNames(
+      preferred: preferredProjectDisplayNames,
+      items: decisionItems,
+      sessions: sessionBriefs
+    )
+  }
+
   private var projectChannels: [SupervisorChannelSummary] {
-    var base = SupervisorChannelGrouping.projectChannels(from: decisionItems, sessions: sessionBriefs)
+    let pinnedKeys = pinnedProjectKeys
+    let displayMap = projectDisplayNameMap
+    var base = SupervisorChannelGrouping.projectChannels(
+      from: decisionItems,
+      sessions: sessionBriefs,
+      pinnedProjects: pinnedKeys,
+      preferredDisplayNames: preferredProjectDisplayNames
+    )
     var seen = Set(base.map { projectName(for: $0).lowercased() })
     for proj in fleet.hierarchyProjects {
       let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
       let key = norm.lowercased()
       guard key != "general", seen.insert(key).inserted else { continue }
+      let canonical = displayMap[key] ?? norm
       base.append(SupervisorChannelSummary(
         id: "project:\(key)",
-        kind: .project(norm),
-        displayName: "# \(norm)",
+        kind: .project(canonical),
+        displayName: "# \(canonical)",
         // Decisions are counted from the open questions above, the same
         // ones Needs You lists; a project known only from the hierarchy has
         // none of them (its own needsYouCount can include FYIs).
         waitingCount: 0,
         runningCount: proj.counts?.running ?? 0,
-        totalCount: proj.counts?.total ?? 0
+        totalCount: proj.counts?.total ?? 0,
+        isPinned: proj.pinned || pinnedKeys.contains(key)
       ))
     }
-    return base
+    return base.sorted { lhs, rhs in
+      if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+      if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
+      if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
+      return projectName(for: lhs).localizedCaseInsensitiveCompare(projectName(for: rhs)) == .orderedAscending
+    }
+  }
+
+  private var pinnedSidebarProjects: [SupervisorChannelSummary] {
+    projectChannels.filter(\.isPinned)
   }
 
   private static func canonicalSubchannelKey(_ raw: String) -> String {
@@ -755,8 +795,31 @@ struct SupervisorWorkspaceView: View {
           .tag(WorkspaceChannel.activity)
       }
 
-      if !pinnedAndActiveSidebarSessions.isEmpty {
+      if !pinnedSidebarProjects.isEmpty || !pinnedAndActiveSidebarSessions.isEmpty {
         Section("Pinned & Active") {
+          ForEach(pinnedSidebarProjects) { summary in
+            let projName = projectName(for: summary)
+            let isSelected = activeChannel == .project(projName)
+            Button {
+              nav.selectedChannel = .project(projName)
+            } label: {
+              sidebarPinnedProjectRow(summary, projectName: projName)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                  isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+              Button("Unpin Project", systemImage: "pin.slash") {
+                Task { _ = await fleet.upsertProject(name: projName, pinned: false) }
+              }
+            }
+          }
           ForEach(pinnedAndActiveSidebarSessions) { session in
             let isSelected = activeChannel == .agentChat(session.id)
             Button {
@@ -778,21 +841,8 @@ struct SupervisorWorkspaceView: View {
       }
 
       Section {
-        let primaryProjects = Array(projectChannels.prefix(8))
-        let overflowProjects = Array(projectChannels.dropFirst(8))
-        ForEach(primaryProjects) { summary in
+        ForEach(projectChannels) { summary in
           projectSidebarRows(summary)
-        }
-        if !overflowProjects.isEmpty {
-          DisclosureGroup(isExpanded: $showMoreProjects) {
-            ForEach(overflowProjects) { summary in
-              projectSidebarRows(summary)
-            }
-          } label: {
-            Label("More projects (\(overflowProjects.count))", systemImage: "ellipsis.circle")
-              .font(.caption.weight(.medium))
-              .foregroundStyle(WorkspaceTheme.muted)
-          }
         }
         if projectChannels.isEmpty {
           Text("No projects yet — click + to organize.")
@@ -909,8 +959,13 @@ struct SupervisorWorkspaceView: View {
       limit: 5
     )
     if subs.isEmpty && agentChats.isEmpty {
-      sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount)
+      sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount, isPinned: summary.isPinned)
         .tag(WorkspaceChannel.project(projName))
+        .contextMenu {
+          Button(summary.isPinned ? "Unpin Project" : "Pin Project", systemImage: summary.isPinned ? "pin.slash" : "pin") {
+            Task { _ = await fleet.upsertProject(name: projName, pinned: !summary.isPinned) }
+          }
+        }
     } else {
       DisclosureGroup(isExpanded: projectExpansion(projName, waiting: summary.waitingCount)) {
         ForEach(agentChats) { session in
@@ -926,10 +981,44 @@ struct SupervisorWorkspaceView: View {
           .tag(WorkspaceChannel.subchannel(project: projName, subchannel: sub.subchannel))
         }
       } label: {
-        sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount)
+        sidebarChannelRow(title: projName, systemImage: "number", waiting: summary.waitingCount, isPinned: summary.isPinned)
           .tag(WorkspaceChannel.project(projName))
+          .contextMenu {
+            Button(summary.isPinned ? "Unpin Project" : "Pin Project", systemImage: summary.isPinned ? "pin.slash" : "pin") {
+              Task { _ = await fleet.upsertProject(name: projName, pinned: !summary.isPinned) }
+            }
+          }
       }
     }
+  }
+
+  /// Compact pinned-project row inside Pinned & Active so hub-pinned projects
+  /// are always 1 click away above active agent chats.
+  private func sidebarPinnedProjectRow(_ summary: SupervisorChannelSummary, projectName: String) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: "pin.fill")
+        .font(.system(size: 9))
+        .foregroundStyle(WorkspaceTheme.muted)
+      Text("#\(projectName)")
+        .font(.callout.weight(.medium))
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      if summary.runningCount > 0 {
+        Circle()
+          .fill(WorkspaceTheme.live)
+          .frame(width: 6, height: 6)
+          .accessibilityLabel("\(summary.runningCount) running")
+      }
+      if summary.waitingCount > 0 {
+        Text("\(summary.waitingCount)")
+          .font(.caption2.weight(.semibold).monospacedDigit())
+          .padding(.horizontal, 5)
+          .padding(.vertical, 1)
+          .background(WorkspaceTheme.caution.opacity(0.16), in: Capsule())
+          .foregroundStyle(WorkspaceTheme.caution)
+      }
+    }
+    .help("Pinned project #\(projectName)")
   }
 
   /// Compact Paseo-style sidebar row that jumps straight into a live agent chat.
@@ -963,7 +1052,11 @@ struct SupervisorWorkspaceView: View {
           .frame(width: 5, height: 5)
           .accessibilityLabel("Waiting on you")
       } else if showProjectTag, session.project.lowercased() != "general" {
-        Text("#\(session.project)")
+        let canonicalProject = SupervisorChannelGrouping.canonicalProjectDisplayName(
+          session.project,
+          displayMap: projectDisplayNameMap
+        )
+        Text("#\(canonicalProject)")
           .font(.caption2)
           .foregroundStyle(WorkspaceTheme.muted)
           .lineLimit(1)
@@ -1023,9 +1116,9 @@ struct SupervisorWorkspaceView: View {
     )
   }
 
-  /// A project or theme in the sidebar: its name, and a count only when
-  /// decisions there wait on the owner.
-  private func sidebarChannelRow(title: String, systemImage: String?, waiting: Int) -> some View {
+  /// A project or theme in the sidebar: its name, an optional pin badge, and a
+  /// count only when decisions there wait on the owner.
+  private func sidebarChannelRow(title: String, systemImage: String?, waiting: Int, isPinned: Bool = false) -> some View {
     HStack(spacing: 6) {
       if let systemImage {
         Label(title, systemImage: systemImage)
@@ -1035,6 +1128,12 @@ struct SupervisorWorkspaceView: View {
           .lineLimit(1)
       }
       Spacer(minLength: 4)
+      if isPinned {
+        Image(systemName: "pin.fill")
+          .font(.system(size: 9))
+          .foregroundStyle(WorkspaceTheme.muted)
+          .accessibilityLabel("Pinned project")
+      }
       if waiting > 0 {
         Text("\(waiting)")
           .font(.caption2.weight(.semibold).monospacedDigit())
