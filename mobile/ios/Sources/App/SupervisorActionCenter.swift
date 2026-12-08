@@ -267,6 +267,19 @@ enum SupervisorWatchCards {
             detail: card.decisionFact ?? card.summary, project: card.project, prRef: card.prRef, headSha: card.headSha,
             recommendation: card.recommendation, recipient: card.sessionTitle ?? card.actorLabel ?? "Supervisor",
             choices: items.isEmpty ? Array(choices.prefix(4)) : [], items: items,
-            canReply: card.canReply && items.isEmpty, risky: card.risky)
+            canReply: card.canReply && items.isEmpty, risky: card.risky,
+            quickReplies: card.canReply && items.isEmpty ? quickReplies(card, excluding: choices) : nil)
+    }
+
+    /// The card's suggested replies as one-tap Watch replies: cards where an
+    /// agent waits for an answer usually offer only "Reply", so these are the
+    /// quick actions. Short ones only, none repeating a choice, at most three.
+    static func quickReplies(_ card: SupervisorCard, excluding choices: [SupervisorWatchCard.Choice]) -> [String]? {
+        let taken = Set(choices.map { $0.label.lowercased() })
+        var seen = Set<String>()
+        let replies = card.suggestedReplies
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.count <= 80 && !taken.contains($0.lowercased()) && seen.insert($0).inserted }
+        return replies.isEmpty ? nil : Array(replies.prefix(3))
     }
 }
