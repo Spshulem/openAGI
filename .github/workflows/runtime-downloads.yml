@@ -3,21 +3,17 @@ name: Windows and Linux downloads
 on:
   pull_request:
     paths:
-      - 'src/**'
-      - 'bin/**'
-      - 'examples/**'
       - 'scripts/package-runtime.mjs'
       - 'scripts/smoke-runtime.mjs'
-      - 'test/get-started.test.js'
       - 'test/runtime-downloads.test.js'
       - 'test/runtime-smoke.test.js'
-      - 'test/atomic-write.test.js'
-      - 'docs/INSTALL.md'
-      - 'docs/GETTING_STARTED.md'
-      - 'package*.json'
       - '.github/workflows/runtime-downloads.yml'
   workflow_call:
   workflow_dispatch:
+
+concurrency:
+  group: runtime-downloads-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
