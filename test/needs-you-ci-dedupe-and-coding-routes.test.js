@@ -298,7 +298,7 @@ test("2a. review.js settleDuplicates closes same-PR approval/merge duplicates an
   assert.doesNotMatch(byId.get("fq_cred_2").reason, /open question fq_|asks the same|fq_cred_1/i);
 });
 
-test("2b. store.js _supersedeAgentAsk handles <= timestamps + null agentAskedAt, and upsertQuestion dedupes PR merge/approval asks", (t) => {
+test("2b. store.js _supersedeAgentAsk handles <= timestamps + null agentAskedAt while preserving fresh IDs for renewed goal gates", (t) => {
   let now = NOW;
   const store = new FleetStore({ dir: tempDir(t), now: () => now });
 
@@ -350,32 +350,28 @@ test("2b. store.js _supersedeAgentAsk handles <= timestamps + null agentAskedAt,
   assert.equal(nullSecond.id, nullFirst.id);
   assert.equal(nullSecond.superseded, true);
 
-  // Cross-thread PR merge/approval dedupe on same canonical prRef (case-insensitive)
-  const prAsk1 = store.upsertQuestion({
-    dedupeKey: "ask:coding:c3:pr",
+  // Renewed goal gates on the same thread keep a fresh question ID even at the same agentAskedAt
+  const gate1 = store.upsertQuestion({
+    dedupeKey: "goal-gate:gc_1:v1",
     kind: "agent-ask",
-    mergeAsk: true,
     threadKey: "coding:c3",
-    prRef: "Spshulem/openAGI#572",
-    title: "openAGI #572: ready to merge?",
-    body: "Both checks green, approve and merge?",
-    options: ["merge", "later"],
-    agentAskedAt: new Date(now).toISOString()
+    title: "Deploy to prod?",
+    body: "Ready for prod deploy gate.",
+    options: ["approve", "hold"],
+    meta: { goalContractId: "gc_1" },
+    agentAskedAt: sameTs
   });
-  now += MIN;
-  const prAsk2 = store.upsertQuestion({
-    dedupeKey: "ready:spshulem/openagi#572:head1",
-    kind: "ready",
-    threadKey: "coding:c4",
-    prRef: "spshulem/openagi#572",
-    title: "openAGI #572 ready. Merge?",
-    body: "CI green.",
-    options: ["merged", "later"]
+  const gate2 = store.upsertQuestion({
+    dedupeKey: "goal-gate:gc_1:v2",
+    kind: "agent-ask",
+    threadKey: "coding:c3",
+    title: "Deploy to prod?",
+    body: "Ready for renewed prod deploy gate.",
+    options: ["approve", "hold"],
+    meta: { goalContractId: "gc_1" },
+    agentAskedAt: sameTs
   });
-  assert.notEqual(prAsk2.id, prAsk1.id);
-  assert.equal(store.question(prAsk1.id).status, "resolved");
-  assert.match(store.question(prAsk1.id).resolveReason, /superseded by/i);
-  assert.equal(store.openQuestions().filter((q) => /#572$/i.test(q.prRef ?? "")).length, 1);
+  assert.notEqual(gate2.id, gate1.id, "renewed goal gate must get a fresh question ID");
 });
 
 test("2c. supervisor.getState() marks deck-deduped questions needsYou: false and aligns snapshot.counts.needsYou", async (t) => {

@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, parsePrRef, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
@@ -65,21 +65,6 @@ const HOURS = /^\d+(?:\.\d+)?$/;
 const ASK_CONTEXT_MAX = 600;
 // An agent's own question: one it wrote, or an item of its question card.
 const AGENT_KINDS = new Set(["agent-ask", "agent-card"]);
-const PR_APPROVAL_OR_MERGE_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|--admin)\b/i;
-
-function canonicalPrKey(prRef) {
-  const parsed = parsePrRef(prRef);
-  return parsed ? `${parsed.repo.toLowerCase()}#${parsed.number}` : null;
-}
-
-function isPrApprovalOrMergeAsk(question) {
-  if (!question || !canonicalPrKey(question.prRef)) return false;
-  if (question.kind === "ready" || question.mergeAsk === true) return true;
-  if (question.kind === "agent-ask") {
-    return PR_APPROVAL_OR_MERGE_RE.test(`${question.title ?? ""} ${question.body ?? ""}`);
-  }
-  return false;
-}
 
 // Only a delivered nudge spends the no-progress budget. A failed send still
 // starts the cooldown so a broken route is not retried every tick; dry-runs,
@@ -839,7 +824,9 @@ export class FleetStore {
       prRef: prRef ?? null,
       title: clampText(redactSecrets(title), this.limits.titleMax) || "(untitled)",
       // A card item's body is its whole question and its choices.
-      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : this.limits.bodyMax),
+      // Grouped delivery-failure summaries stay compact (220 chars max) so
+      // long per-member error lists never bloat the stored summary prose.
+      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : (kind === "deliver" ? Math.min(this.limits.bodyMax, 220) : this.limits.bodyMax)),
       options: normalizeOptions(options),
       playbook: playbook ?? null,
       kind: kind ?? null,
@@ -918,7 +905,6 @@ export class FleetStore {
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
         lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + questionTtlMs(resolved))
       });
-      this._supersedeOlderPrAsks(resolved, now);
       this._save();
       return { ...resolved, reopened: true };
     }
@@ -942,7 +928,6 @@ export class FleetStore {
       pushedAt: null
     };
     this.state.questions.push(question);
-    this._supersedeOlderPrAsks(question, now);
     this._pruneQuestions();
     this._save();
     return { ...question };
@@ -1765,43 +1750,17 @@ export class FleetStore {
   // PR) keeps its push and its expiry; a different one is put to the owner
   // anew, with its own day and push (milan: a new decision 23 h into an old
   // ask would expire an hour later, never pushed, then stay quiet a day).
-  _supersedeOlderPrAsks(incoming, now) {
-    if (!isPrApprovalOrMergeAsk(incoming)) return 0;
-    const prKey = canonicalPrKey(incoming.prRef);
-    const parsed = parsePrRef(incoming.prRef);
-    const prNumRe = parsed ? new RegExp(`#${parsed.number}\\b`) : null;
-    const incomingAt = toMs(incoming.agentAskedAt ?? incoming.createdAt, now);
-    const norm = (text) => String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
-    const incomingBody = norm(incoming.body);
-    const incomingBodyNamesPr = Boolean(prNumRe && prNumRe.test(incoming.body ?? ""));
-    let closed = 0;
-    for (const other of this.state.questions) {
-      if (!other || other.id === incoming.id || other.status !== "open" || other.pinned === true) continue;
-      if (!isPrApprovalOrMergeAsk(other) || canonicalPrKey(other.prRef) !== prKey) continue;
-      const sameThread = Boolean(incoming.threadKey && other.threadKey && incoming.threadKey === other.threadKey);
-      const involvesReady = incoming.kind === "ready" || other.kind === "ready";
-      const otherBody = norm(other.body);
-      const otherBodyNamesPr = Boolean(prNumRe && prNumRe.test(other.body ?? ""));
-      const sameBodyOrExplicitPr = (incomingBody && incomingBody === otherBody) || (incomingBodyNamesPr && otherBodyNamesPr);
-      if (!sameThread && !involvesReady && !sameBodyOrExplicitPr) continue;
-      const otherAt = toMs(other.agentAskedAt ?? other.createdAt, null);
-      if (otherAt !== null && otherAt > incomingAt) continue;
-      other.status = "resolved";
-      other.resolveReason = `superseded by ${incoming.id} for ${incoming.prRef}`;
-      other.answeredAt = iso(now);
-      other.updatedAt = iso(now);
-      closed += 1;
-    }
-    return closed;
-  }
-
   _supersedeAgentAsk(key, fields, origin, head, now, contextSnapshot = null, mergeContext = null) {
     if (fields.kind !== "agent-ask" || !fields.threadKey) return null;
+    // Renewed goal gates (e.g. after editing doneCriteria) must get a fresh
+    // question ID instead of reusing an older/stale gate's ID in place.
+    if (String(key).startsWith("goal-gate:") || fields.meta?.goalContractId) return null;
     const askedAt = toMs(origin.agentAskedAt, null);
     if (askedAt === null) return null;
     const older = this.state.questions.find((q) => {
       if (q.status !== "open" || q.kind !== "agent-ask" || q.threadKey !== fields.threadKey) return false;
       if (q.dedupeKey === key) return false;
+      if (String(q.dedupeKey ?? "").startsWith("goal-gate:") || q.meta?.goalContractId) return false;
       const olderAt = toMs(q.agentAskedAt ?? q.createdAt, null);
       return olderAt !== null && olderAt <= askedAt;
     });
@@ -1846,7 +1805,6 @@ export class FleetStore {
         }
       }
     }
-    this._supersedeOlderPrAsks(older, now);
     this._save();
     return { ...older, superseded: true };
   }
