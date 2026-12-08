@@ -79,6 +79,11 @@ final class AppModel {
     var workspaceChannel: iOSWorkspaceChannel = .general
     var latestFleetState: FleetState? = nil
     var latestFleetHierarchy: FleetHierarchyResponse? = nil
+    // In-memory cache of coding thread transcripts and session settings so
+    // switching sibling tabs or reopening a thread renders instantly without
+    // a blank loading state.
+    var cachedThreadDetails: [String: FleetThreadDetail] = [:]
+    var cachedThreadSettings: [String: FleetSessionSettings] = [:]
 
     private(set) var pendingActionsCount = 0
     private(set) var clarificationsCount = 0

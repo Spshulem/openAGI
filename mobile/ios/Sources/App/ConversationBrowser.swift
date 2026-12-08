@@ -10,6 +10,12 @@ struct ConversationBrowser: View {
     @State private var showingNewProjectAlert = false
     @State private var newProjectName = ""
     @State private var newProjectTheme = ""
+    @State private var utilitySheet: SidebarUtilitySheet?
+
+    private enum SidebarUtilitySheet: String, Identifiable {
+        case importHistory, hosts, schedules
+        var id: String { rawValue }
+    }
 
     private var isUITesting: Bool {
         ProcessInfo.processInfo.arguments.contains("--ui-testing")
@@ -232,8 +238,38 @@ struct ConversationBrowser: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(Theme.canvas)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !isUITesting {
+                sidebarFooterUtilityRow
+            }
+        }
         .navigationTitle(showsWorkspaceChannels ? "Workspace" : "Conversations")
         .searchable(text: $search, prompt: showsWorkspaceChannels ? "Search channels & threads" : "Search conversations")
+        .sheet(item: $utilitySheet) { sheet in
+            switch sheet {
+            case .importHistory:
+                NavigationStack {
+                    CodingImportSheet {
+                        utilitySheet = nil
+                    }
+                }
+            case .hosts:
+                ServerDiscoverySheet(server: model.credentials.server) { _ in
+                    utilitySheet = nil
+                }
+            case .schedules:
+                NavigationStack {
+                    ScheduledJobsView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { utilitySheet = nil }
+                            }
+                        }
+                }
+            }
+        }
         .refreshable {
             await model.conversations.refresh()
             if showsWorkspaceChannels {
@@ -280,6 +316,68 @@ struct ConversationBrowser: View {
             Text("Organize sessions and tasks into projects and themes directly inside OpenAGI.")
         }
         .accessibilityIdentifier("conversation-browser")
+    }
+
+    private var sidebarFooterUtilityRow: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Theme.edge)
+                .frame(height: Theme.hairlineWidth)
+            HStack(spacing: 4) {
+                sidebarUtilityButton(
+                    title: "Import",
+                    systemImage: "square.and.arrow.down",
+                    identifier: "sidebar-utility-import"
+                ) {
+                    utilitySheet = .importHistory
+                }
+                sidebarUtilityButton(
+                    title: "Hosts",
+                    systemImage: "server.rack",
+                    identifier: "sidebar-utility-hosts"
+                ) {
+                    utilitySheet = .hosts
+                }
+                sidebarUtilityButton(
+                    title: "Schedules",
+                    systemImage: "calendar.badge.clock",
+                    identifier: "sidebar-utility-schedules"
+                ) {
+                    utilitySheet = .schedules
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Theme.surface)
+        }
+    }
+
+    private func sidebarUtilityButton(
+        title: String,
+        systemImage: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: Theme.compactIconSize, weight: .medium))
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Theme.muted)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
     }
 
     private var workspaceChannelsSection: some View {
@@ -412,25 +510,25 @@ struct ConversationBrowser: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
-                    .font(indented ? .caption2 : .subheadline)
+                    .font(.system(size: indented ? 12 : Theme.iconSize, weight: .medium))
                     .foregroundStyle(isSelected ? Theme.live : Theme.muted)
                     .frame(width: 18)
                 Text(title)
                     .font(indented ? .footnote.weight(isSelected ? .semibold : .regular) : .subheadline.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Theme.ink : .primary)
+                    .foregroundStyle(isSelected ? Theme.ink : Theme.ink.opacity(0.9))
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if let badge {
                     Text(badge)
                         .font(.caption2.weight(.bold).monospacedDigit())
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(badgeTint.opacity(0.16), in: Capsule())
                         .foregroundStyle(badgeTint)
                 }
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.live)
                 }
             }

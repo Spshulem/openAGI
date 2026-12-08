@@ -217,9 +217,9 @@ struct CodingProjectsView: View {
                 Section {
                     Toggle("Show Archived", isOn: $includeArchived)
                     if visibleChats.isEmpty && !loading {
-                        Text("No chats yet. Tap Import to bring in Paseo, Codex, or Claude history.")
+                        Text("No chats yet. Tap Import to bring in Paseo, Conductor, Codex, or Claude history.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.muted)
                     } else {
                         ForEach(visibleChats) { chat in
                             NavigationLink(value: CodingChatRoute(chat: chat, targetEventId: nil)) {
@@ -333,41 +333,36 @@ struct CodingProjectsView: View {
 private struct CodingChatRowView: View {
     let chat: CodingChat
 
-    private var iconColor: Color {
-        chat.executionState == .historyOnly ? Color.secondary : Color.blue
+    private var dotColor: Color {
+        chat.executionState == .historyOnly ? Theme.muted : Theme.live
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: chat.executionState.symbolName)
-                    .font(.caption)
-                    .foregroundStyle(iconColor)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
                 Text(chat.title)
                     .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
                     .lineLimit(1)
-            }
-            HStack(spacing: 6) {
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(chat.runnerDisplayLabel)
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
-                Text(chat.hostNodeId)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                if let branch = chat.branch, !branch.isEmpty {
-                    Text(branch)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Theme.muted)
             }
-            if !chat.lastMessagePreview.isEmpty {
-                Text(chat.lastMessagePreview)
+            let meta = [chat.hostNodeId, chat.branch, chat.lastMessagePreview]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(2)
+                .joined(separator: " · ")
+            if !meta.isEmpty {
+                Text(meta)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .padding(.leading, 15)
             }
         }
         .padding(.vertical, 2)
@@ -652,6 +647,7 @@ struct CodingImportSheet: View {
     let onImported: () -> Void
 
     @State private var includePaseo = true
+    @State private var includeConductor = true
     @State private var includeCodex = true
     @State private var includeClaude = true
     @State private var includeArchived = true
@@ -660,17 +656,19 @@ struct CodingImportSheet: View {
     @State private var errorText: String? = nil
 
     private var selectedSources: [String] {
-        var s: [String] = []
-        if includePaseo { s.append("paseo") }
-        if includeCodex { s.append("codex") }
-        if includeClaude { s.append("claude") }
-        return s
+        CodingImportSources.selected(
+            paseo: includePaseo,
+            conductor: includeConductor,
+            codex: includeCodex,
+            claude: includeClaude
+        )
     }
 
     var body: some View {
         Form {
             Section("Sources (Read-Only, Secrets Stripped)") {
                 Toggle("Paseo", isOn: $includePaseo)
+                Toggle("Conductor", isOn: $includeConductor)
                 Toggle("Codex", isOn: $includeCodex)
                 Toggle("Claude Code", isOn: $includeClaude)
                 Toggle("Include Archived", isOn: $includeArchived)
