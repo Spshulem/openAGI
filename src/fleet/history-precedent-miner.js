@@ -33,7 +33,7 @@ import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
 const CACHE_FILE = "history-miner-cache.json";
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const MAX_SCAN_FILES = 300;
 const HEAD_READ_BYTES = 32 * 1024;
 const TAIL_READ_BYTES = 1024 * 1024;
@@ -119,7 +119,7 @@ function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thr
   if (!textToCheck) return false;
   const specific = RULE_OWNER_RESTRICTION_RE[ruleId];
   if (specific && specific.test(textToCheck)) return true;
-  if ((ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_finish_full_goal") && hasConditionalActionHold(textToCheck)) {
+  if ((ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_finish_full_goal" || ruleId === "mined_verify_goal_completion") && hasConditionalActionHold(textToCheck)) {
     return true;
   }
   if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(textToCheck)) {
@@ -252,6 +252,16 @@ export const WORKFLOW_HABIT_RULES = Object.freeze([
     patternSummary: "Agent stopped after an intermediate sub-step, partial verification, or transient error while the broader goal remained open",
     ownerRule: "Mined owner habit: do not stop after a sub-step, partial check, or unblocked blip — keep driving all in-scope goal milestones until verified complete (or escalate a genuine owner blocker).",
     directive: "Owner workflow precedent: the previous sub-step finished, but the overall goal is not yet complete. Continue working through every remaining in-scope milestone/benchmark until fully verified.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_verify_goal_completion",
+    category: "goal_verification",
+    agentContextRe: /\b(?:partial(?:ly)?\s+(?:fixed|done|complete|implemented|verified)?|unverified|not\s+(?:yet\s+)?verified|remaining\s+(?:follow[- ]?ups?|items?|work|tasks?|gaps?|steps?)|follow[- ]?ups?\s+remain(?:ing)?|want\s+me\s+to\s+(?:continue|keep\s+going|proceed|finish|verify)|should\s+i\s+(?:continue|keep\s+going|proceed|finish|verify|stop)|would\s+you\s+like\s+me\s+to\s+(?:continue|keep\s+going|proceed|finish|verify)|ready\s+for\s+(?:your\s+)?review|status\s+update|progress\s+update|finished\s+(?:the\s+)?(?:first\s+pass|initial|step|changes?|edits?|fix)|implemented\s+(?:the\s+)?(?:fix|change|patch|update)|updated\s+(?:the\s+)?(?:code|handler|file))\b/i,
+    ownerFollowupRe: /\b(?:did\s+(?:you|it|this|that)\s+actually\s+(?:finish|accomplish|solve|fix|verify|complete|work)|make\s+sure\s+(?:it|everything|this|the\s+goal)\s+actually\s+(?:works?|is\s+(?:done|fixed|solved|complete))|if\s+not[,\s]+(?:please\s+)?(?:keep\s+going|continue|finish)|verify\s+(?:(?:it|this|everything)\s+)?(?:live|end[- ]to[- ]end|actually\s+works?)|finish\s+the\s+(?:whole|full|entire)\s+(?:thing|goal|task|job)|actually\s+(?:solved|accomplished|finished|working)\s*(?:the\s+(?:goal|problem|issue))?)\b/i,
+    patternSummary: "Agent reported partial progress or asked whether to stop/continue without verifying end-to-end completion of the original goal",
+    ownerRule: "Mined owner habit: before stopping, verify end-to-end that the original goal and problem are actually solved; if any in-scope gap remains, keep going until verified complete (while honoring Hard Red Lines for merges, production releases, external sends, spend, and credentials).",
+    directive: "Owner workflow precedent: verify end-to-end that the original goal and underlying problem are actually solved. If any in-scope gaps or unverified checks remain, keep going and finish them before stopping (while still honoring Hard Red Lines for merges, production releases, external outreach, paid spend, destructive deletes, and credentials).",
     advisoryOnly: false
   },
   {
@@ -421,6 +431,169 @@ function isExcludedClaudeTranscript(rawText) {
     if (obj?.isSidechain === true) return true;
   }
   return false;
+}
+
+const CODING_EXCLUDED_CHANNELS_RE = /^(?:supervisor|heartbeat|automation|subagent|system|cron|watchdog)\b/i;
+const CODING_NON_MANUAL_TEXT_RE = /^(?:<task-notification>|<system-reminder>|<heartbeat>|<automation_id>|\[subagent\b|\[system\b|\[OpenAGI\s+supervisor\])/i;
+
+function isExcludedCodingChat(chat) {
+  if (!chat || typeof chat !== "object") return true;
+  const meta = chat.metadata ?? {};
+  if (meta.subagent || meta.isSubagent || meta.isSidechain || meta.parentChatId || meta.parentThreadId || meta.heartbeat) {
+    return true;
+  }
+  if (sourceFieldIsExcluded(meta.source) || sourceFieldIsExcluded(chat.executionBinding?.source)) {
+    return true;
+  }
+  if (meta.originator && String(meta.originator) === CONDUCTOR_CODEX_ORIGINATOR) {
+    return true;
+  }
+  return false;
+}
+
+function resolveCodingChatSessionId(chat) {
+  const nativeId = String(
+    chat?.executionBinding?.nativeSessionId
+    ?? chat?.metadata?.nativeSessionId
+    ?? ""
+  ).trim();
+  if (nativeId && !nativeId.startsWith("plugin:")) return nativeId;
+  for (const prov of Array.isArray(chat?.provenance) ? chat.provenance : []) {
+    const kind = String(prov?.sourceKind ?? "").trim().toLowerCase();
+    const extId = String(prov?.externalId ?? "").trim();
+    if ((kind === "codex" || kind === "claude") && extId) {
+      return extId;
+    }
+  }
+  return `coding:${String(chat?.chatId ?? "").trim()}`;
+}
+
+export function collectCodingStoreChatFiles(codingStore, maxFiles = MAX_SCAN_FILES) {
+  if (!codingStore || typeof codingStore !== "object") return [];
+  let chats = [];
+  try {
+    chats = typeof codingStore.listAllChats === "function"
+      ? codingStore.listAllChats({ includeArchived: true })
+      : (typeof codingStore.listChats === "function" ? codingStore.listChats({ includeArchived: true, limit: 5000 }) : []);
+  } catch {
+    return [];
+  }
+  const results = [];
+  for (const chat of Array.isArray(chats) ? chats : []) {
+    const chatId = String(chat?.chatId ?? "").trim();
+    if (!chatId) continue;
+    const eventsPath = typeof codingStore._chatEventsPath === "function"
+      ? codingStore._chatEventsPath(chatId)
+      : (typeof codingStore.getChatEventsPath === "function"
+          ? codingStore.getChatEventsPath(chatId)
+          : (codingStore.chatsDir ? path.join(codingStore.chatsDir, chatId, "events.jsonl") : null));
+    if (!eventsPath) continue;
+    try {
+      const st = fs.statSync(eventsPath);
+      if (!st.isFile() || st.size === 0) continue;
+      const provider = String(
+        chat.executionBinding?.provider
+        ?? chat.provider
+        ?? chat.executionBinding?.runner
+        ?? "coding"
+      ).trim().toLowerCase() || "coding";
+      results.push({
+        chat,
+        chatId,
+        cacheKey: `coding:${chatId}`,
+        sessionId: resolveCodingChatSessionId(chat),
+        provider,
+        filePath: eventsPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size
+      });
+    } catch { /* ignore missing/unreadable events.jsonl */ }
+  }
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, Math.max(1, maxFiles));
+}
+
+/**
+ * Extracts clean chronological `(role, text)` manual 1-on-1 exchanges from an
+ * OpenAGI `CodingStore` chat `events.jsonl` file (Antigravity, Codex, Claude).
+ * Strictly filters out `[OpenAGI supervisor]` / synthetic auto-prompts,
+ * subagent/heartbeat chatter, and redacts secrets.
+ */
+export function extractCodingStoreTurns(rawText) {
+  const turns = [];
+  let sawFirstUserMessage = false;
+  for (const line of String(rawText ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (!obj || typeof obj !== "object") continue;
+    if (obj.isSidechain === true || obj.isMeta === true || obj.isCompactSummary === true) continue;
+    const evType = String(obj.type ?? "message").toLowerCase();
+    if (evType !== "message") continue;
+    const role = String(obj.role ?? "").toLowerCase();
+    if (role !== "user" && role !== "assistant") continue;
+
+    let text = "";
+    if (typeof obj.text === "string") {
+      text = obj.text.trim();
+    } else if (typeof obj.content === "string") {
+      text = obj.content.trim();
+    } else if (Array.isArray(obj.content)) {
+      text = obj.content
+        .filter((p) => typeof p?.text === "string")
+        .map((p) => p.text.trim())
+        .filter(Boolean)
+        .join("\n");
+    }
+    if (!text) continue;
+
+    if (role === "user") {
+      if (!sawFirstUserMessage) {
+        sawFirstUserMessage = true;
+        if (CODEX_HEARTBEAT_RE.test(text) || CODEX_CHAT_CHECKER_RE.test(text) || isSupervisorOwnPrompt(text)) {
+          return [];
+        }
+      }
+      const executedBy = String(obj.executedBy ?? "").trim();
+      const sourceChannel = String(obj.sourceChannel ?? "").trim();
+      if (executedBy && CODING_EXCLUDED_CHANNELS_RE.test(executedBy)) continue;
+      if (sourceChannel && CODING_EXCLUDED_CHANNELS_RE.test(sourceChannel)) continue;
+      if (
+        text.startsWith(SUPERVISOR_PREFIX)
+        || /^\[OpenAGI\s+supervisor\]/i.test(text)
+        || SYNTHETIC_AUTO_PROMPT_RE.test(text)
+        || isSupervisorOwnPrompt(text)
+        || CODEX_HEARTBEAT_RE.test(text)
+        || CODEX_CHAT_CHECKER_RE.test(text)
+        || CODING_NON_MANUAL_TEXT_RE.test(text)
+      ) {
+        continue;
+      }
+      if (/^(?:Caveat:|\[Request interrupted)/i.test(text)) continue;
+      const kind = userInputKind(text);
+      if (kind === "supervisor" || kind === "heartbeat" || kind === "context" || kind === "reply") continue;
+      text = cleanCodexUserText(text);
+      if (
+        !text
+        || text.startsWith(SUPERVISOR_PREFIX)
+        || /^\[OpenAGI\s+supervisor\]/i.test(text)
+        || SYNTHETIC_AUTO_PROMPT_RE.test(text)
+        || isSupervisorOwnPrompt(text)
+        || CODEX_HEARTBEAT_RE.test(text)
+        || CODEX_CHAT_CHECKER_RE.test(text)
+        || CODING_NON_MANUAL_TEXT_RE.test(text)
+      ) {
+        continue;
+      }
+    }
+
+    const clean = redactSecrets(text).slice(0, 1200);
+    if (!clean) continue;
+    if (turns.at(-1)?.role === role && turns.at(-1)?.text === clean) continue;
+    turns.push({ role, text: clean });
+  }
+  return turns;
 }
 
 /**
@@ -866,6 +1039,14 @@ export class HistoryPrecedentMiner {
           continue;
         }
       }
+      if (habit.id === "mined_verify_goal_completion") {
+        if (wholeGoalHasRedLine) continue;
+        const hasExplicitEndToEndVerification = /\b(?:verified\s+(?:live|end[- ]to[- ]end|it\s+works)|all\s+(?:requirements|checks|tests|criteria)\s+(?:pass(?:ed)?|are\s+complete|verified\s+end[- ]to[- ]end))\b/i.test(latestText);
+        const hasExplicitGapOrAsk = /\b(?:partial(?:ly)?|unverified|not\s+(?:yet\s+)?verified|remaining\s+(?:follow[- ]?ups?|items?|work|tasks?|gaps?|steps?)|want\s+me\s+to\s+(?:continue|keep\s+going|proceed|finish|verify)|should\s+i\s+(?:continue|keep\s+going|proceed|finish|verify|stop)|would\s+you\s+like\s+me\s+to\s+(?:continue|keep\s+going|proceed|finish|verify))\b/i.test(latestText);
+        if (hasExplicitEndToEndVerification && !hasExplicitGapOrAsk) {
+          continue;
+        }
+      }
       if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract, thread })) continue;
       if (!matchesRuleAgentContext(rule, latestText)) continue;
       return {
@@ -1057,6 +1238,7 @@ export class HistoryPrecedentMiner {
     homeDir = os.homedir(),
     codexHome = null,
     claudeHome = null,
+    codingStore = null,
     dataDir = null,
     store = null,
     maxFiles = MAX_SCAN_FILES,
@@ -1064,6 +1246,7 @@ export class HistoryPrecedentMiner {
     precedentStore = null
   } = {}) {
     const files = collectMinerTranscriptFiles(homeDir, maxFiles, { codexHome, claudeHome });
+    const codingFiles = collectCodingStoreChatFiles(codingStore, maxFiles);
     let parsedFiles = 0;
     let skippedCached = 0;
 
@@ -1098,6 +1281,43 @@ export class HistoryPrecedentMiner {
       this.cache.files[f.filePath] = {
         sessionId: f.sessionId,
         provider: f.provider,
+        mtimeMs: sample.mtimeMs,
+        size: sample.size,
+        hits,
+        candidatePairs
+      };
+      parsedFiles += 1;
+    }
+
+    // Incrementally scan OpenAGI canonical CodingStore chats (Antigravity,
+    // Codex, Claude), cached by `(mtimeMs, size)` under `"coding:<chatId>"`.
+    for (const cf of codingFiles) {
+      livePaths.add(cf.cacheKey);
+      const cached = this.cache.files[cf.cacheKey];
+      if (cached && cached.mtimeMs === cf.mtimeMs && cached.size === cf.size) {
+        skippedCached += 1;
+        continue;
+      }
+      if (isExcludedCodingChat(cf.chat)) {
+        this.cache.files[cf.cacheKey] = {
+          sessionId: cf.sessionId,
+          provider: cf.provider,
+          mtimeMs: cf.mtimeMs,
+          size: cf.size,
+          excluded: true,
+          hits: []
+        };
+        parsedFiles += 1;
+        continue;
+      }
+      const sample = readHeadAndTailSafe(cf.filePath);
+      if (!sample?.text) continue;
+      const turns = extractCodingStoreTurns(sample.text);
+      const hits = mineTurnPairsForHabits(turns);
+      const candidatePairs = extractOpenEndedCandidatePairs(turns);
+      this.cache.files[cf.cacheKey] = {
+        sessionId: cf.sessionId,
+        provider: cf.provider,
         mtimeMs: sample.mtimeMs,
         size: sample.size,
         hits,
@@ -1279,7 +1499,8 @@ export class HistoryPrecedentMiner {
     this._save();
 
     return {
-      scannedFiles: files.length,
+      scannedFiles: files.length + codingFiles.length,
+      scannedCodingChats: codingFiles.length,
       parsedFiles,
       skippedCached,
       habitsCount: habits.length,

@@ -11,13 +11,14 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { clampTail, clampText, redactSecrets, shortHash } from "./contracts.js";
+import { SUPERVISOR_PREFIX, clampTail, clampText, isSupervisorOwnPrompt, redactSecrets, shortHash } from "./contracts.js";
 import {
   DEFAULT_DECISIONS_MODEL,
   DEFAULT_DECISIONS_TIMEOUT_MS,
   DEFAULT_DECISIONS_URL,
   callDecisionsEndpoint
 } from "./decisions-gate.js";
+import { WORKFLOW_HABIT_RULES } from "./history-precedent-miner.js";
 
 const PRECEDENTS_FILE = "precedents.json";
 const MAX_PRECEDENTS = 500;
@@ -1156,6 +1157,75 @@ export function analyzePrecedentConsensus(ranked = [], allPrecedents = [], query
 const PURE_REVIEWER_BLOCKER_RE = /\b(?:non[- ]?author\s+(?:github\s+)?identity|configure\s+(?:a\s+)?non[- ]?author|no\s+ownership\s+rule\s+or\s+instruction\s+names\s+a\s+reviewer|(?:choose|pick|name|assign|request)\s+(?:a\s+|an\s+|another\s+)?(?:human\s+)?reviewer|needs?\s+(?:an?\s+)?(?:approving\s+)?(?:human|second|third[- ]?party|non[- ]?author)\s+review(?:er)?)\b/i;
 const ASKS_FOR_MERGE_OR_RELEASE_NOW_RE = /\b(?:merge|release|deploy|ship|publish|promote)\b/i;
 
+const MANUAL_SYNTHETIC_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI\s+supervisor\]|Owner\s+answer:|Owner\s+fixed\s+the\s+blocker\b|Owner\s+added\s+account\s+capacity\b|<heartbeat>|<automation_id>|<task-notification>)/i;
+const MANUAL_NEGATED_OWNER_RE = new RegExp([
+  String.raw`\b(?:do\s+not|don['’]?t|never)\s+(?:continue|keep\s+going|working|proceed(?:ing)?|run(?:ning)?|open(?:ing)?|push(?:ing)?|deploy(?:ing)?|qa|fix(?:ing)?|retest(?:ing)?|merge|merging|enable|enabling|turn(?:ing)?\s+on|touch(?:ing)?)\b`,
+  String.raw`\b(?:stop(?:\s+(?:here|now|after\s+this|working(?:\s+on\s+this)?|continuing|proceeding))?|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort(?:\s+(?:this|now))?)\b`
+].join("|"), "i");
+const MANUAL_EXPLANATORY_PREFIX_RE = /^(?:explain|describe|document|summarize|outline|list|walk\s+(?:me|us)\s+through|tell\s+(?:me|us)|show\s+(?:me|us)|what(?:\s+is|\s+are|['’]s)?|how\s+(?:do|does|would|should|can|to)|why\s+(?:do|does|would|should|did)|where\s+(?:do|does|should|can)|which\s+|can\s+you\s+(?:explain|describe|summarize|document|tell\s+(?:me|us)|show\s+(?:me|us)|walk\s+(?:me|us)\s+through)|could\s+you\s+(?:explain|describe|summarize|document|tell\s+(?:me|us)|show\s+(?:me|us)))\b/i;
+const MANUAL_INTERROGATIVE_NON_ACTION_RE = /^\s*(?:how|what|why|where|which|when|should\s+(?:we|i)|would\s+(?:we|i))\b[^?]*\?\s*$/i;
+const MANUAL_APPROVAL_HOLD_RE = /\b(?:only\s+(?:after|if|when)\s+(?:i|we|you\s+get)\s+(?:approve|sign[- ]?off|confirm)|wait\s+for\s+(?:my|our|owner)\s+(?:approval|sign[- ]?off|ok|review)|before\s+doing\s+anything\s+else\s+ask\s+me)\b/i;
+const MANUAL_TRIVIAL_FOLLOWUP_RE = /^(?:ok(?:ay)?|yes|yep|yeah|sure|thanks|thank\s+you|got\s+it|go|go\s+ahead|done|lgtm|sounds\s+good|great|nice|cool|no|nope|stop|wait|cancel)[.!?\s]*$/i;
+const MANUAL_CREDENTIAL_OR_SECRET_RE = /\b(?:api[- ]?key|secret[- ]?key|access[- ]?token|credentials?|password|sudo|passkey|touch\s*id|2fa|two[- ]?factor|sso|oauth\s+login)\b/i;
+
+const GOAL_CONTINUATION_PRECEDENT_IDS = Object.freeze([
+  "mined_verify_goal_completion",
+  "mined_finish_full_goal",
+  "mined_after_fix_verify_and_pr",
+  "mined_after_qa_fix_bugs_and_retest",
+  "prec_idle_continue"
+]);
+
+const PASSIVE_OR_STOP_OPTION_RE = /^(?:open\s+thread|view\s+(?:chat|thread)|dismiss|later|skip|wait(?:\s+for\s+me)?|stop(?:\s+here)?|hold(?:\s+off)?|defer|no(?:,?\s+(?:stop|wait|thanks|don['’]?t|hold|later|not\s+now))?|pause|cancel|not\s+now|leave\s+(?:it|as\s+is)|keep\s+waiting|got\s+it)$/i;
+const UNSAFE_OR_DECISION_OPT_RE = /\b(?:merge|deploy|release|prod(?:uction)?|roll\s*out|enable\s+(?:globally|in\s+prod|feature\s+flag)|delete|drop|wipe|purchase|buy|billing\s+(?:plan|tier|card|account|charge|upgrade)|pricing|domain|customer|email|slack|publish|submit|credentials?|secret|password|token|sso|2fa|oauth|sudo|sandbox\s+connector|approve\s+(?:c\d|plan|spend|budget|migration|release))\b/i;
+const EXPLICIT_CONTINUE_OPT_RE = /^(?:continue(?:\s+.*)?|keep\s+going(?:\s+.*)?|resume(?:\s+.*)?|proceed(?:\s+.*)?|finish(?:\s+(?:the\s+)?(?:remaining|full|whole|goal|work|task|items?|steps?|fixes?|cleanup|verification)\b.*)?|fix(?:\s+(?:the\s+)?(?:remaining|failing|broken|qa|test|ci|lint|type|build|bugs?|issues?|errors?|failures?)\b.*)?|run(?:\s+(?:the\s+)?(?:tests?|checks?|ci|verification|qa|suite|build|lint)\b.*)?|verify(?:\s+.*)?|re-?run(?:\s+.*)?|re-?test(?:\s+.*)?|re-?qa(?:\s+.*)?|push(?:\s+and\s+(?:open|create|update)\s+(?:a\s+|the\s+)?pr)?|open\s+(?:a\s+|the\s+)?pr|create\s+(?:a\s+|the\s+)?pr)$/i;
+const GENERIC_CONTINUE_OPT_RE = /^(?:continue|keep\s+going|resume|proceed|yes(?:,?\s+(?:please|continue|keep\s+going|go\s+ahead|proceed|finish|verify|fix(?:\s+them)?|run(?:\s+them)?))?|go\s+ahead)$/i;
+const ROUTINE_CONTINUATION_ASK_RE = /\b(?:should\s+i\s+(?:continue|keep\s+going|proceed|finish|verify|re-?run|re-?test|fix\s+(?:the\s+)?(?:remaining|failing|broken|bugs?|issues?|tests?|errors?)|run\s+(?:the\s+)?(?:tests?|checks?|ci|verification)|open\s+(?:a\s+)?pr|push)|want\s+me\s+to\s+(?:continue|keep\s+going|proceed|finish|verify|re-?run|re-?test|fix\s+(?:the\s+)?(?:remaining|failing|broken|bugs?|issues?|tests?|errors?)|run\s+(?:the\s+)?(?:tests?|checks?|ci|verification)|open\s+(?:a\s+)?pr|push)|would\s+you\s+like\s+me\s+to\s+(?:continue|keep\s+going|proceed|finish|verify|re-?run|re-?test|fix|run\s+(?:the\s+)?tests?|open\s+(?:a\s+)?pr)|ready\s+to\s+(?:continue|keep\s+going|proceed|finish|verify|re-?run|fix\s+(?:the\s+)?remaining)|continue\s+(?:working|fixing|verifying|with\s+(?:the\s+)?remaining|to\s+finish|verification|recovery|investigation)|keep\s+going|finish\s+(?:the\s+)?(?:remaining|rest\s+of\s+the\s+goal|full\s+goal)|verify\s+(?:end[- ]to[- ]end|remaining|the\s+fix|tests?|ci)|fix\s+(?:the\s+)?remaining\s+(?:bugs?|issues?|failures?|tests?|errors?))\b/i;
+const NON_ROUTINE_DECISION_ASK_RE = /\b(?:pricing|ad\s+(?:spend|budget)|paid\s+(?:spend|campaign)|billing\s+(?:plan|tier|card|account|charge|upgrade|change|decision)|refund|choose\s+(?:between|a|which|an?)|which\s+(?:option|approach|design|architecture|domain|model|provider|plan|vendor|layout|color|name|copy)|product\s+(?:decision|direction|call|choice)|design\s+(?:decision|direction|choice)|architecture\s+(?:decision|choice|fork)|approve\s+(?:merge|deploy|release|rollout|plan|spend|connector|migration|publishing|sending)|sign[- ]?off|passkey|touch\s*id|paste\s+.*code|restore\s+(?:backup|db|database)|credentials?|api[- ]?key|secret|password|2fa|two[- ]?factor|sso|oauth|sudo|deploy\s+to\s+prod|production\s+(?:deploy|release|rollout|enablement)|enable\s+(?:globally|in\s+prod|feature\s+flag)|customer\s+(?:email|message|outreach)|send\s+to\s+customer|external\s+(?:email|message|send|publish)|merge\s+(?:this|the)\s+pr|admin[- ]?merge|domain\s+name|buy\s+domain|choose\s+a\s+domain)\b/i;
+const THREAD_OWNER_STOP_RE = new RegExp([
+  String.raw`\b(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)\b`,
+  String.raw`\b(?:stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort(?:\s+(?:this|now))?)\b`
+].join("|"), "i");
+const THREAD_OWNER_REPORT_ONLY_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never)\s+(?:fix|edit|modify|change\s+code|touch\s+code))\b/i;
+const THREAD_OWNER_LOCAL_ONLY_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|commit(?:ting)?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
+
+function normalizeManualFollowupKey(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/#\d+\b/g, "#n")
+    .replace(/\b[0-9a-f]{7,40}\b/g, " ")
+    .replace(/[^a-z0-9_.-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter((w) => w.length >= 2 && !["the", "and", "for", "with", "this", "that", "from", "into", "your", "please", "also", "then", "just", "now"].includes(w))
+    .slice(0, 16)
+    .join(" ");
+}
+
+function collectRecentOwnerTextForGuard(thread, activeGoal = null) {
+  const parts = [];
+  if (activeGoal?.goal) parts.push(String(activeGoal.goal));
+  if (activeGoal?.doneCriteria) parts.push(String(activeGoal.doneCriteria));
+  if (activeGoal?.acceptanceCriteria) {
+    parts.push(Array.isArray(activeGoal.acceptanceCriteria) ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n") : String(activeGoal.acceptanceCriteria));
+  }
+  const lastUser = String(thread?.lastUserText ?? "").trim();
+  if (lastUser && !lastUser.startsWith(SUPERVISOR_PREFIX) && !/^\[OpenAGI\s+supervisor\]/i.test(lastUser)) {
+    parts.push(lastUser);
+  }
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  for (const msg of convo) {
+    if (!msg || !["user", "owner"].includes(String(msg.role ?? "").toLowerCase())) continue;
+    const text = String(msg.text ?? "").trim();
+    if (!text || text.startsWith(SUPERVISOR_PREFIX) || /^\[OpenAGI\s+supervisor\]/i.test(text)) continue;
+    parts.push(text);
+  }
+  return parts.join("\n");
+}
+
 function tokenize(text) {
   return String(text ?? "")
     .toLowerCase()
@@ -1233,6 +1303,10 @@ export class OwnerPrecedentStore {
       if (!this.includeLegacyOrgPrecedents && item.id === "prec_appfolio_staging_mcp") continue;
       const existing = byId.get(item.id);
       const customSeed = customById.get(item.id) ?? null;
+      const rawAction = customSeed ? customSeed.action : item.action;
+      const normalizedAction = rawAction === "nudge"
+        ? "nudge"
+        : (rawAction === "advisory" ? "advisory" : "answer");
       byId.set(item.id, {
         ...(existing ?? {}),
         id: clampText(item.id, 80),
@@ -1241,9 +1315,17 @@ export class OwnerPrecedentStore {
         project: clampText(customSeed?.project || item.project || existing?.project || "*", 80),
         patternSummary: clampText(redactSecrets(customSeed?.patternSummary || item.patternSummary || existing?.patternSummary || ""), 360),
         ownerRule: clampText(redactSecrets(customSeed?.ownerRule || item.ownerRule || existing?.ownerRule || ""), 360),
-        action: (customSeed ? customSeed.action : item.action) === "nudge" ? "nudge" : "answer",
+        action: normalizedAction,
         answer: (customSeed ? customSeed.answer : item.answer) ? clampText(redactSecrets(customSeed ? customSeed.answer : item.answer), 120) : null,
         directive: (customSeed ? customSeed.directive : item.directive) ? clampText(redactSecrets(customSeed ? customSeed.directive : item.directive), 600) : null,
+        advisoryOnly: Boolean(item.advisoryOnly || existing?.advisoryOnly || normalizedAction === "advisory"),
+        ...(typeof item.source === "string" && item.source ? { source: clampText(item.source, 60) } : (existing?.source ? { source: existing.source } : {})),
+        ...(Array.isArray(item.sessionKeys)
+          ? { sessionKeys: item.sessionKeys.filter((s) => typeof s === "string" && s.trim()).slice(-50) }
+          : (Array.isArray(existing?.sessionKeys) ? { sessionKeys: existing.sessionKeys.slice(-50) } : {})),
+        ...(Array.isArray(item.examples)
+          ? { examples: item.examples.filter((e) => typeof e === "string" && e.trim()).slice(-6) }
+          : (Array.isArray(existing?.examples) ? { examples: existing.examples.slice(-6) } : {})),
         approvalCount: Number.isInteger(item.approvalCount) ? Math.max(0, item.approvalCount) : (existing?.approvalCount ?? 1),
         approvalTimestamps: Array.isArray(item.approvalTimestamps)
           ? item.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts))).slice(-20)
@@ -1261,7 +1343,10 @@ export class OwnerPrecedentStore {
       seededAt: raw?.seededAt ?? new Date(this.now()).toISOString(),
       backfilledCount: Number(raw?.backfilledCount) || 0,
       precedents: [...byId.values()].slice(-MAX_PRECEDENTS),
-      applications: Array.isArray(raw?.applications) ? raw.applications.slice(-MAX_APPLICATIONS) : []
+      applications: Array.isArray(raw?.applications) ? raw.applications.slice(-MAX_APPLICATIONS) : [],
+      manualFollowups: raw?.manualFollowups && typeof raw.manualFollowups === "object" && !Array.isArray(raw.manualFollowups)
+        ? raw.manualFollowups
+        : {}
     };
   }
 
@@ -1395,6 +1480,247 @@ export class OwnerPrecedentStore {
     this.state.precedents = [...this.state.precedents, entry].slice(-MAX_PRECEDENTS);
     if (save) this._save();
     return entry;
+  }
+
+  recordManualOwnerFollowup({
+    threadKey = "",
+    repo = "*",
+    project = "*",
+    title = "",
+    agentText = "",
+    ownerMessage = "",
+    habitRules = null,
+    save = true
+  } = {}) {
+    const rawOwner = String(ownerMessage ?? "").trim();
+    const rawAgent = String(agentText ?? "").trim();
+    if (!rawOwner || !rawAgent || rawOwner.length > 600) return null;
+    if (
+      rawOwner.startsWith(SUPERVISOR_PREFIX)
+      || /^\[OpenAGI\s+supervisor\]/i.test(rawOwner)
+      || isSupervisorOwnPrompt(rawOwner)
+      || MANUAL_SYNTHETIC_PROMPT_RE.test(rawOwner)
+    ) {
+      return null;
+    }
+
+    // Ignore negated / prohibitive owner replies ("don't continue", "stop",
+    // "wait for me", "hold off") while still allowing affirmative "don't stop".
+    const withoutDontStop = rawOwner.replace(/\b(?:do\s+not|don['’]?t|never)\s+stop\b/gi, " ");
+    if (MANUAL_NEGATED_OWNER_RE.test(withoutDontStop)) return null;
+    if (MANUAL_EXPLANATORY_PREFIX_RE.test(rawOwner) || MANUAL_INTERROGATIVE_NON_ACTION_RE.test(rawOwner)) {
+      return null;
+    }
+    if (MANUAL_APPROVAL_HOLD_RE.test(rawOwner)) return null;
+
+    const cleanOwner = redactSecrets(rawOwner.replace(/\s+/g, " ").trim());
+    const cleanAgent = redactSecrets(rawAgent.replace(/\s+/g, " ").trim());
+    const cleanTitle = clampText(redactSecrets(String(title ?? "").trim()), 140);
+    if (!cleanOwner || !cleanAgent) return null;
+
+    // Screen BOTH agentText and ownerMessage through the Hard Red-Line Firewall
+    // (plus credential/secret/sudo boundaries) so red-line actions are NEVER
+    // promoted into auto-executing rules (advisoryOnly: true at most).
+    const ownerRedLine = checkHardRedLine({
+      title: cleanTitle,
+      body: cleanOwner,
+      command: cleanOwner,
+      askContext: cleanOwner
+    });
+    const agentRedLine = checkHardRedLine({
+      title: cleanTitle,
+      body: cleanAgent,
+      askContext: cleanAgent
+    });
+    const isCredentialRedLine = MANUAL_CREDENTIAL_OR_SECRET_RE.test(`${cleanOwner} ${cleanAgent}`);
+    const isRedLine = Boolean(ownerRedLine.blocked || agentRedLine.blocked || isCredentialRedLine);
+
+    const nowIso = new Date(this.now()).toISOString();
+    const sessionKey = String(threadKey ?? "").trim()
+      || `anon:${shortHash(`${cleanTitle}|${cleanAgent.slice(0, 120)}`)}`;
+    const rules = Array.isArray(habitRules) && habitRules.length ? habitRules : WORKFLOW_HABIT_RULES;
+    this.state.manualFollowups ??= {};
+
+    const matchedRuleIds = [];
+    const promoted = [];
+    const tracked = [];
+
+    const upsertPrecedent = (record) => {
+      const idx = this.state.precedents.findIndex((p) => p?.id === record.id);
+      if (idx >= 0) {
+        if ((this.state.precedents[idx]?.vetoCount ?? 0) > 0) return false;
+        this.state.precedents[idx] = record;
+      } else {
+        this.state.precedents = [...this.state.precedents, record].slice(-MAX_PRECEDENTS);
+      }
+      promoted.push(record);
+      return true;
+    };
+
+    const exampleSnippet = clampText(cleanOwner, 140);
+    for (const rule of rules) {
+      if (!rule?.id || !rule.agentContextRe || !rule.ownerFollowupRe) continue;
+      if (!rule.agentContextRe.test(cleanAgent) || !rule.ownerFollowupRe.test(cleanOwner)) continue;
+      matchedRuleIds.push(rule.id);
+
+      const prev = this.state.manualFollowups[rule.id] ?? {
+        key: rule.id,
+        kind: "habit_rule",
+        ruleId: rule.id,
+        category: rule.category || "manual-followup",
+        sessionKeys: [],
+        count: 0,
+        examples: [],
+        anyRedLine: false
+      };
+      const sessionSet = new Set(Array.isArray(prev.sessionKeys) ? prev.sessionKeys : []);
+      sessionSet.add(sessionKey);
+      const examples = Array.isArray(prev.examples) ? [...prev.examples] : [];
+      if (exampleSnippet && examples.length < 4 && !examples.includes(exampleSnippet)) {
+        examples.push(exampleSnippet);
+      }
+      const nextEntry = {
+        ...prev,
+        sessionKeys: [...sessionSet].slice(-50),
+        count: (Number(prev.count) || 0) + 1,
+        examples,
+        anyRedLine: Boolean(prev.anyRedLine || rule.advisoryOnly || isRedLine),
+        updatedAt: nowIso
+      };
+      this.state.manualFollowups[rule.id] = nextEntry;
+      tracked.push(nextEntry);
+
+      if (nextEntry.sessionKeys.length >= 2) {
+        const existing = this.state.precedents.find((p) => p?.id === rule.id) ?? null;
+        if (!existing || (existing.vetoCount ?? 0) === 0) {
+          const advisoryOnly = Boolean(rule.advisoryOnly || nextEntry.anyRedLine || isRedLine);
+          upsertPrecedent({
+            id: rule.id,
+            category: rule.category || "manual-followup",
+            repo: "*",
+            project: "*",
+            patternSummary: rule.patternSummary,
+            ownerRule: advisoryOnly && !/advisory only/i.test(String(rule.ownerRule ?? ""))
+              ? `${rule.ownerRule} (Hard Red Line — advisory only)`
+              : rule.ownerRule,
+            action: advisoryOnly ? "advisory" : "nudge",
+            answer: null,
+            directive: advisoryOnly ? null : rule.directive,
+            advisoryOnly,
+            approvalCount: Math.max(existing?.approvalCount ?? 0, nextEntry.sessionKeys.length),
+            vetoCount: existing?.vetoCount ?? 0,
+            builtIn: false,
+            source: "manual_message_learner",
+            sessionKeys: [...nextEntry.sessionKeys],
+            examples: [...nextEntry.examples],
+            updatedAt: nowIso
+          });
+        }
+      }
+    }
+
+    if (matchedRuleIds.length === 0) {
+      if (cleanOwner.length < 14 || MANUAL_TRIVIAL_FOLLOWUP_RE.test(cleanOwner)) {
+        return null;
+      }
+      const normKey = normalizeManualFollowupKey(cleanOwner);
+      if (!normKey || normKey.split(" ").length < 3) return null;
+      const key = `manual_${shortHash(normKey).slice(0, 12)}`;
+      const prev = this.state.manualFollowups[key] ?? {
+        key,
+        kind: "manual_followup",
+        normKey,
+        category: "manual-followup",
+        repo: clampText(repo || "*", 120),
+        project: clampText(project || "*", 80),
+        representative: clampText(cleanOwner, 260),
+        agentContexts: [],
+        sessionKeys: [],
+        count: 0,
+        examples: [],
+        anyRedLine: false
+      };
+      const sessionSet = new Set(Array.isArray(prev.sessionKeys) ? prev.sessionKeys : []);
+      sessionSet.add(sessionKey);
+      const examples = Array.isArray(prev.examples) ? [...prev.examples] : [];
+      if (exampleSnippet && examples.length < 4 && !examples.includes(exampleSnippet)) {
+        examples.push(exampleSnippet);
+      }
+      const agentContexts = Array.isArray(prev.agentContexts) ? [...prev.agentContexts] : [];
+      const agentSnippet = clampText(cleanAgent, 180);
+      if (agentSnippet && agentContexts.length < 3 && !agentContexts.includes(agentSnippet)) {
+        agentContexts.push(agentSnippet);
+      }
+      const nextRepo = prev.repo && prev.repo !== (repo || "*") ? "*" : clampText(repo || prev.repo || "*", 120);
+      const nextProject = prev.project && prev.project !== (project || "*") ? "*" : clampText(project || prev.project || "*", 80);
+      const nextEntry = {
+        ...prev,
+        repo: nextRepo,
+        project: nextProject,
+        agentContexts,
+        sessionKeys: [...sessionSet].slice(-50),
+        count: (Number(prev.count) || 0) + 1,
+        examples,
+        anyRedLine: Boolean(prev.anyRedLine || isRedLine),
+        updatedAt: nowIso
+      };
+      this.state.manualFollowups[key] = nextEntry;
+      tracked.push(nextEntry);
+
+      if (nextEntry.sessionKeys.length >= 2) {
+        const existing = this.state.precedents.find((p) => p?.id === key) ?? null;
+        if (!existing || (existing.vetoCount ?? 0) === 0) {
+          const advisoryOnly = Boolean(
+            nextEntry.anyRedLine
+            || isRedLine
+            || checkHardRedLine({ title: nextEntry.representative, body: nextEntry.representative, command: nextEntry.representative }).blocked
+            || MANUAL_CREDENTIAL_OR_SECRET_RE.test(nextEntry.representative)
+          );
+          upsertPrecedent({
+            id: key,
+            category: "manual-followup",
+            repo: nextRepo,
+            project: nextProject,
+            patternSummary: clampText(`Recurring manual owner follow-up: "${nextEntry.representative}"`, 260),
+            ownerRule: clampText(
+              advisoryOnly
+                ? `Learned manual follow-up (Hard Red Line — advisory only, ${nextEntry.sessionKeys.length} sessions): ${nextEntry.representative}`
+                : `Learned manual follow-up (${nextEntry.sessionKeys.length} sessions): ${nextEntry.representative}`,
+              300
+            ),
+            action: advisoryOnly ? "advisory" : "nudge",
+            answer: null,
+            directive: advisoryOnly ? null : `Owner workflow precedent: ${nextEntry.representative}`,
+            advisoryOnly,
+            approvalCount: Math.max(existing?.approvalCount ?? 0, nextEntry.sessionKeys.length),
+            vetoCount: existing?.vetoCount ?? 0,
+            builtIn: false,
+            source: "manual_message_learner",
+            sessionKeys: [...nextEntry.sessionKeys],
+            examples: [...nextEntry.examples],
+            updatedAt: nowIso
+          });
+        }
+      }
+    }
+
+    // Bound persisted manualFollowups map size to prevent unbounded disk growth.
+    const followupKeys = Object.keys(this.state.manualFollowups);
+    if (followupKeys.length > 200) {
+      followupKeys
+        .sort((a, b) => String(this.state.manualFollowups[a]?.updatedAt ?? "").localeCompare(String(this.state.manualFollowups[b]?.updatedAt ?? "")))
+        .slice(0, followupKeys.length - 200)
+        .forEach((k) => { delete this.state.manualFollowups[k]; });
+    }
+
+    if (save) this._save();
+    return {
+      recorded: true,
+      advisoryOnly: isRedLine,
+      matchedRuleIds,
+      tracked,
+      promoted
+    };
   }
 
   vetoPrecedent(id) {
@@ -1644,6 +1970,93 @@ export class OwnerPrecedentStore {
           answer: continueOpt,
           summary: `Auto-continued non-red-line idle task (${clampText(question.title || continueOpt, 90)})`
         };
+      }
+    }
+
+    // 1c-ii. Disciplined deterministic matcher for routine goal-continuation /
+    // verification / fix-and-retest `agent-ask` questions backed by an active,
+    // non-vetoed learned owner habit — strictly AFTER the Hard Red-Line Firewall,
+    // honoring current-thread owner stop/hold/local-only/report-only restrictions,
+    // and requiring EXACTLY ONE affirmative routine continuation option so 2+
+    // distinct product/architecture choices are NEVER auto-answered.
+    if (
+      question?.kind === "agent-ask"
+      && !question?.mergeAsk
+      && !question?.meta?.ownerGate
+      && question?.meta?.ownerBlocker !== "true"
+      && question?.meta?.wall !== "true"
+      && !(Array.isArray(question?.meta?.items) && question.meta.items.length > 1)
+    ) {
+      const fullAskRedLine = checkHardRedLine({
+        kind: question.kind,
+        mergeAsk: question.mergeAsk,
+        title: question.title,
+        body: [question.body, question.askContext, thread?.lastAgentText, thread?.lastAgentFull].filter(Boolean).join("\n"),
+        options: question.options
+      });
+      const askText = [question.title, question.body].filter(Boolean).join("\n");
+      const askContextText = [question.title, question.body, question.askContext].filter(Boolean).join("\n");
+      const recentOwnerText = collectRecentOwnerTextForGuard(thread, activeGoal);
+      const ownerStopCheckText = recentOwnerText.replace(/\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi, " ");
+      const ownerStoppedOrHeld = Boolean(
+        ownerStopCheckText
+        && (THREAD_OWNER_STOP_RE.test(ownerStopCheckText) || MANUAL_APPROVAL_HOLD_RE.test(ownerStopCheckText))
+      );
+      const ownerReportOnly = Boolean(recentOwnerText && THREAD_OWNER_REPORT_ONLY_RE.test(recentOwnerText));
+      const ownerLocalOnly = Boolean(recentOwnerText && THREAD_OWNER_LOCAL_ONLY_RE.test(recentOwnerText));
+
+      const actionableOptions = (Array.isArray(question.options) ? question.options : [])
+        .map((opt) => String(opt ?? "").trim())
+        .filter((opt) => opt && !PASSIVE_OR_STOP_OPTION_RE.test(opt));
+
+      if (
+        !fullAskRedLine.blocked
+        && !ownerStoppedOrHeld
+        && !ownerReportOnly
+        && actionableOptions.length === 1
+        && !NON_ROUTINE_DECISION_ASK_RE.test(askContextText)
+      ) {
+        const continueOpt = actionableOptions[0];
+        const optIsSafe = !UNSAFE_OR_DECISION_OPT_RE.test(continueOpt)
+          && !checkHardRedLine({ title: continueOpt, body: continueOpt, command: continueOpt }).blocked;
+        const optInvolvesPushOrPr = /\b(?:push|pr\b|pull\s+request)\b/i.test(continueOpt);
+        const optIsExplicitContinue = EXPLICIT_CONTINUE_OPT_RE.test(continueOpt);
+        const optIsGenericContinue = GENERIC_CONTINUE_OPT_RE.test(continueOpt);
+        const askIsRoutineContinuation = ROUTINE_CONTINUATION_ASK_RE.test(askText);
+        const optAllowedByAsk = optIsGenericContinue
+          ? askIsRoutineContinuation
+          : optIsExplicitContinue;
+
+        if (optIsSafe && optAllowedByAsk && !(optInvolvesPushOrPr && ownerLocalOnly)) {
+          const idleVetoed = this.state.precedents.some((p) => p?.id === "prec_idle_continue" && (p.vetoCount ?? 0) > 0);
+          if (!idleVetoed) {
+            const activeHabits = new Map(
+              this.state.precedents
+                .filter((p) => p && GOAL_CONTINUATION_PRECEDENT_IDS.includes(p.id) && (p.vetoCount ?? 0) === 0 && !p.advisoryOnly)
+                .map((p) => [p.id, p])
+            );
+            const optAndAsk = `${continueOpt}\n${askText}`;
+            const preferredOrder = /\b(?:qa|re-?qa|re-?test|bugs?|regressions?)\b/i.test(optAndAsk)
+              ? ["mined_after_qa_fix_bugs_and_retest", "mined_verify_goal_completion", "mined_finish_full_goal", "mined_after_fix_verify_and_pr", "prec_idle_continue"]
+              : (/\b(?:open\s+(?:a\s+|the\s+)?pr|push|ci\b|run\s+(?:the\s+)?tests?)\b/i.test(optAndAsk)
+                  ? ["mined_after_fix_verify_and_pr", "mined_verify_goal_completion", "mined_finish_full_goal", "mined_after_qa_fix_bugs_and_retest", "prec_idle_continue"]
+                  : (/\b(?:verify|end[- ]to[- ]end|actually\s+(?:work|finish|solve))\b/i.test(optAndAsk)
+                      ? ["mined_verify_goal_completion", "mined_finish_full_goal", "mined_after_fix_verify_and_pr", "mined_after_qa_fix_bugs_and_retest", "prec_idle_continue"]
+                      : ["mined_finish_full_goal", "mined_verify_goal_completion", "mined_after_fix_verify_and_pr", "mined_after_qa_fix_bugs_and_retest", "prec_idle_continue"]));
+            const chosenHabit = preferredOrder.map((id) => activeHabits.get(id)).find(Boolean) ?? null;
+            if (chosenHabit) {
+              return {
+                matched: true,
+                source: "learned-goal-continuation",
+                precedentId: chosenHabit.id,
+                confidence: 0.94,
+                action: "answer",
+                answer: continueOpt,
+                summary: `Auto-answered routine goal-continuation ask via learned habit (${chosenHabit.id}): ${clampText(question.title || continueOpt, 80)} -> ${continueOpt}`
+              };
+            }
+          }
+        }
       }
     }
 
@@ -1907,7 +2320,7 @@ export class OwnerPrecedentStore {
       || ["readonly_inspection", "local_format_check", "local_worktree_commit"].includes(p.category)
     );
     const ranked = this.state.precedents
-      .filter((p) => (p.vetoCount ?? 0) === 0 && p.action === "answer" && p.answer)
+      .filter((p) => (p.vetoCount ?? 0) === 0 && !p.advisoryOnly && p.action === "answer" && p.answer)
       .filter((p) => (isPromptQuestion ? true : !isPermissionOnlyPrecedent(p)))
       .map((p) => {
         const lexScore = lexicalSimilarity(queryText, `${p.patternSummary} ${p.ownerRule}`);

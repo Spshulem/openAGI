@@ -1425,12 +1425,19 @@ export function registerFleetTools(registry, supervisor) {
       handler: (args = {}) => {
         const limit = Number.isInteger(args.limit) ? args.limit : 40;
         if (supervisor.precedentMemory) {
+          const allPrecedents = supervisor.precedentMemory.list({ limit: 500 });
+          const manualLearnedCount = allPrecedents.filter((p) => p?.source === "manual_message_learner").length;
+          const minedHabits = typeof supervisor.historyMiner?.listHabits === "function"
+            ? supervisor.historyMiner.listHabits()
+            : [];
           return {
             precedents: supervisor.precedentMemory.list({ limit }),
-            recentApplications: supervisor.precedentMemory.applications(20)
+            recentApplications: supervisor.precedentMemory.applications(20),
+            minedHabits,
+            manualLearnedCount
           };
         }
-        return readState(supervisor).precedentsSummary ?? { precedents: [], recentApplications: [] };
+        return readState(supervisor).precedentsSummary ?? { precedents: [], recentApplications: [], minedHabits: [], manualLearnedCount: 0 };
       }
     });
   }

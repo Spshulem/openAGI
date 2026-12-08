@@ -596,7 +596,7 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       enabled: overrides.historyMiner?.enabled ?? !envOff(env.OPENAGI_FLEET_HISTORY_MINER),
       intervalMs: Number.isFinite(Number(overrides.historyMiner?.intervalMs)) && Number(overrides.historyMiner.intervalMs) > 0
         ? Number(overrides.historyMiner.intervalMs)
-        : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 6 * 60 * MIN))
+        : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 30 * MIN))
     },
     ownerName: String(overrides.ownerName ?? env.OPENAGI_OWNER_NAME ?? "").trim() || "the owner",
     assistantName: String(overrides.assistantName ?? env.OPENAGI_ASSISTANT_NAME ?? "").trim() || "OpenAGI Supervisor",
