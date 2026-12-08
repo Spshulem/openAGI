@@ -116,6 +116,10 @@ export function createFleetCapability(supervisor) {
       if (/^\/fleet\/api\/threads\/[^/]+\/transcript$/.test(payload.path) && payload.body?.limit !== undefined) {
         url.searchParams.set('limit', String(payload.body.limit));
       }
+      if (/^\/fleet\/api\/threads\/[^/]+$/.test(payload.path) && payload.method === 'GET') {
+        if (payload.body?.limit !== undefined && payload.body?.limit !== null) url.searchParams.set('limit', String(payload.body.limit));
+        if (typeof payload.body?.before === 'string' && payload.body.before.trim()) url.searchParams.set('before', payload.body.before.trim());
+      }
       const response = await route(payload.method, payload.path, url, async () => payload.body ?? {},
         {
           deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null,
@@ -1754,10 +1758,14 @@ export class RemoteFleetSupervisor {
   async stopFix(id) { if (this.selfFixHub) return this.selfFixHub.stop(id); return (await this.request('POST', `/fleet/api/fixes/${id}/stop`)).stopped ?? []; }
 
   // A thread the computer's last scan does not have is null, not an outage.
-  async threadDetail(threadKey) {
-    const path = `/fleet/api/threads/${encodeURIComponent(threadKey)}`;
+  async threadDetail(threadKey, options = {}) {
+    const reqPath = `/fleet/api/threads/${encodeURIComponent(threadKey)}`;
+    const queryBody = {};
+    if (options?.limit !== undefined && options.limit !== null) queryBody.limit = options.limit;
+    if (typeof options?.before === 'string' && options.before.trim()) queryBody.before = options.before.trim();
+    const hasQuery = Object.keys(queryBody).length > 0;
     try {
-      return (await this.request('GET', path)).thread ?? null;
+      return (await (hasQuery ? this.request('GET', reqPath, queryBody) : this.request('GET', reqPath))).thread ?? null;
     } catch (error) {
       if (error.status !== 404) throw error;
     }
@@ -1769,7 +1777,7 @@ export class RemoteFleetSupervisor {
           peer.nodeId,
           'fleet-supervisor',
           'request',
-          { method: 'GET', path },
+          { method: 'GET', path: reqPath, ...(hasQuery ? { body: queryBody } : {}) },
           { timeoutMs: 15000 }
         );
         if (res?.response?.status === 200 && res.response.body?.thread) {

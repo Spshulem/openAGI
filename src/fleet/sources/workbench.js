@@ -94,6 +94,16 @@ export function workbenchOpenChat(session, item, bench) {
   };
 }
 
+function isWorkbenchUnauthenticatedError(err) {
+  const status = Number(err?.status ?? 0);
+  const msg = String(err?.message ?? "");
+  if (status === 401) return true;
+  if (status === 503 && /not configured|not authenticated/i.test(msg)) return true;
+  if (status === 400 && /invalid_grant|refresh_token_not_found|invalid refresh token|already used|jwt expired|session.*expired/i.test(msg)) return true;
+  if (/desktop session token expired|not configured yet|not authenticated yet|no refresh token|jwt expired/i.test(msg)) return true;
+  return false;
+}
+
 export async function listWorkbenchThreads(config, { client = null, now = Date.now() } = {}) {
   if (config?.workbench?.enabled === false) return [];
   const wb = client ?? new WorkbenchClient({
@@ -105,8 +115,18 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
     timeoutMs: config?.workbench?.timeoutMs ?? 15_000
   });
   if (!wb.configured) return [];
+  if (typeof wb.status === "function") {
+    const st = wb.status();
+    if (!st?.configured || !st?.connected || st?.expired) return [];
+  }
 
-  const listing = await wb.listSessions({ limit: 80 });
+  let listing;
+  try {
+    listing = await wb.listSessions({ limit: 80 });
+  } catch (err) {
+    if (isWorkbenchUnauthenticatedError(err)) return [];
+    throw err;
+  }
   const { dir, itemsById, prByItem, sessions, userId } = listing;
   if (!sessions.length) return [];
 
