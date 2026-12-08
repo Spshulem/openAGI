@@ -392,8 +392,21 @@ test("cli-proxy-api on Tailscale IP skips BudgetGuard & per-turn $2 cap and stri
   const aRes = await anthropicProxy.generate({ input: "ping", agent: { name: "Test" } });
   assert.equal(aRes.text, "proxy anthropic ok");
 
+  const anthropicBareProxy = createModelProvider({
+    preferred: "anthropic",
+    mobile: false,
+    failover: false,
+    budgetGuard: exhaustedBudget,
+    env: {},
+    anthropic: { apiKey: "proxy-key", baseUrl: "http://100.99.3.113:8318", fetchImpl }
+  });
+  assert.equal(anthropicBareProxy.budgetGuard, null);
+  const aBareRes = await anthropicBareProxy.generate({ input: "ping", agent: { name: "Test" } });
+  assert.equal(aBareRes.text, "proxy anthropic ok");
+
   assert.deepEqual(requestedUrls, [
     "http://100.99.3.113:8318/v1/responses",
+    "http://100.99.3.113:8318/v1/messages",
     "http://100.99.3.113:8318/v1/messages"
   ]);
 });
