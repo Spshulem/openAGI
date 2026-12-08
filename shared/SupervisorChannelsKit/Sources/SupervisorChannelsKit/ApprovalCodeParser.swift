@@ -22,11 +22,20 @@ public struct ApprovalCodePromptItem: Identifiable, Equatable, Sendable {
 
 public enum ApprovalCodeParser {
     private static let pattern = #"(?i)\bsay\s+['"\u2018\u2019\u201C\u201D`]*yes\s+(\d{2,3})['"\u2018\u2019\u201C\u201D`]*(?:\s+to\s+([^\n]+))?"#
+    private static let codeRegex: NSRegularExpression? = try? NSRegularExpression(pattern: pattern)
+    private static let stripRegexes: [NSRegularExpression] = [
+        #"(?i),?\s*queued behind its active turn\.?$"#,
+        #"(?i),?\s*queued behind [^\n.]{0,60}\.?$"#,
+        #"(?i)\s*\(or say ['"\u2018\u2019\u201C\u201D`]*no\s+\d{2,3}['"\u2018\u2019\u201C\u201D`]*[^)]*\)\.?$"#,
+        #"(?i)\.\s+Say\s+['"\u2018\u2019\u201C\u201D`]*no\b.*$"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    private static let leadingSendToRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)^send\s+to\s+"#)
 
     /// Extracts every distinct confirmation code in appearance order along with
     /// a clean, compact action summary for each item.
     public static func extractAll(from text: String) -> [ApprovalCodePromptItem] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard text.range(of: "yes", options: .caseInsensitive) != nil,
+              let regex = codeRegex else { return [] }
         let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, range: fullRange)
         var seen = Set<String>()
@@ -66,20 +75,12 @@ public enum ApprovalCodeParser {
             s = String(s[..<sentenceBreak.lowerBound])
         }
         // Drop trailing boilerplate clauses that add noise to button labels.
-        let stripPatterns = [
-            #"(?i),?\s*queued behind its active turn\.?$"#,
-            #"(?i),?\s*queued behind [^\n.]{0,60}\.?$"#,
-            #"(?i)\s*\(or say ['"\u2018\u2019\u201C\u201D`]*no\s+\d{2,3}['"\u2018\u2019\u201C\u201D`]*[^)]*\)\.?$"#,
-            #"(?i)\.\s+Say\s+['"\u2018\u2019\u201C\u201D`]*no\b.*$"#
-        ]
-        for pat in stripPatterns {
-            if let rx = try? NSRegularExpression(pattern: pat) {
-                let r = NSRange(s.startIndex..<s.endIndex, in: s)
-                s = rx.stringByReplacingMatches(in: s, range: r, withTemplate: "")
-            }
+        for rx in stripRegexes {
+            let r = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = rx.stringByReplacingMatches(in: s, range: r, withTemplate: "")
         }
         // Strip leading "Send to " when it makes a target name cleaner while keeping short verbs intact.
-        if let rx = try? NSRegularExpression(pattern: #"(?i)^send\s+to\s+"#) {
+        if let rx = leadingSendToRegex {
             let r = NSRange(s.startIndex..<s.endIndex, in: s)
             let stripped = rx.stringByReplacingMatches(in: s, range: r, withTemplate: "")
             if !stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

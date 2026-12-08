@@ -122,6 +122,11 @@ public enum SupervisorChatPulse {
     private static let singleCodePattern = #"(?i)\b(?:yes|no|approve|approved|confirm|confirmed|cancel|cancelled|canceled|deny|denied|reject|rejected|skip|ok)\s+['"\u2018\u2019\u201C\u201D`]*(\d{2,3})['"\u2018\u2019\u201C\u201D`]*(?:\b|$)"#
     private static let codeListSegmentPattern = #"(?i)\b(?:yes|no|approve|confirm|cancel|deny|reject|skip)\s+((?:\d{2,3})(?:\s*(?:,|&|\band\b)\s*\d{2,3})+)\b"#
 
+    private static let allCommandRegex: NSRegularExpression? = try? NSRegularExpression(pattern: allCommandPattern)
+    private static let singleCodeRegex: NSRegularExpression? = try? NSRegularExpression(pattern: singleCodePattern)
+    private static let codeListSegmentRegex: NSRegularExpression? = try? NSRegularExpression(pattern: codeListSegmentPattern)
+    private static let digitsRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\b(\d{2,3})\b"#)
+
     /// Parses an owner reply to determine whether it resolves all prior pending
     /// codes or a specific set of numeric confirmation codes.
     public static func resolvedApprovalOutcome(in ownerText: String) -> (resolvesAll: Bool, resolvedCodes: Set<String>) {
@@ -129,14 +134,14 @@ public enum SupervisorChatPulse {
         guard !trimmed.isEmpty else { return (false, []) }
 
         let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        if let allRx = try? NSRegularExpression(pattern: allCommandPattern),
+        if let allRx = allCommandRegex,
            allRx.firstMatch(in: trimmed, range: fullRange) != nil {
             return (true, [])
         }
 
         var codes = Set<String>()
 
-        if let singleRx = try? NSRegularExpression(pattern: singleCodePattern) {
+        if let singleRx = singleCodeRegex {
             for match in singleRx.matches(in: trimmed, range: fullRange) {
                 if match.numberOfRanges > 1,
                    let r = Range(match.range(at: 1), in: trimmed) {
@@ -146,8 +151,8 @@ public enum SupervisorChatPulse {
         }
 
         // Also support shorthand lists like "yes 12, 22" or "cancel 12 and 22".
-        if let listRx = try? NSRegularExpression(pattern: codeListSegmentPattern),
-           let numRx = try? NSRegularExpression(pattern: #"\b(\d{2,3})\b"#) {
+        if let listRx = codeListSegmentRegex,
+           let numRx = digitsRegex {
             for match in listRx.matches(in: trimmed, range: fullRange) {
                 guard match.numberOfRanges > 1,
                       let segRange = Range(match.range(at: 1), in: trimmed) else { continue }

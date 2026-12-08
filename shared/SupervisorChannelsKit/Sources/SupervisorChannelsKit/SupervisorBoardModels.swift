@@ -171,6 +171,13 @@ public enum SupervisorMilestoneParser {
         ("[blocked]", .blocked, "Blocked")
     ]
 
+    private static let prRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)|https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)|\bPR\s+#(\d+))"#
+    )
+    private static let shaRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:commit|pushed|head|at|sha)\s+`?([0-9a-f]{7,10})`?\b"#
+    )
+
     public static func parse(from text: String) -> [SupervisorMilestoneItem] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -206,7 +213,7 @@ public enum SupervisorMilestoneParser {
         let ns = trimmed as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
 
-        if let prRegex = try? NSRegularExpression(pattern: #"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)|https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)|\bPR\s+#(\d+))"#) {
+        if let prRegex {
             for match in prRegex.matches(in: trimmed, range: fullRange) {
                 let ref: String
                 if match.range(at: 1).location != NSNotFound, match.range(at: 2).location != NSNotFound {
@@ -231,7 +238,7 @@ public enum SupervisorMilestoneParser {
             }
         }
 
-        if let shaRegex = try? NSRegularExpression(pattern: #"(?i)\b(?:commit|pushed|head|at|sha)\s+`?([0-9a-f]{7,10})`?\b"#) {
+        if let shaRegex {
             for match in shaRegex.matches(in: trimmed, range: fullRange) {
                 guard match.range(at: 1).location != NSNotFound else { continue }
                 let sha = ns.substring(with: match.range(at: 1))

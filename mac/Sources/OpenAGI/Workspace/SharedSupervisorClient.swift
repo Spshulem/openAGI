@@ -227,11 +227,14 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
     return []
   }
 
+  private static let inlineLocalImageRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?i)(?:(?<=^)|(?<=[\s"'(]))(?:file://)?((?:~|/)[^\n\r]*?\.(?:png|jpe?g|webp|gif|heic))(?=$|[\s"')\]])"#
+  )
+
   @MainActor
   static func extractInlineLocalImages(from text: String, limit: Int = maxAttachments) -> (cleanedText: String, attachments: [WorkspaceImageAttachment]) {
     guard limit > 0, text.contains("/") else { return (text, []) }
-    let pattern = #"(?i)(?:(?<=^)|(?<=[\s"'(]))(?:file://)?((?:~|/)[^\n\r]*?\.(?:png|jpe?g|webp|gif|heic))(?=$|[\s"')\]])"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else {
+    guard let regex = inlineLocalImageRegex else {
       return (text, [])
     }
     let nsText = text as NSString
@@ -628,18 +631,23 @@ enum SupervisorDispatchedAgentResolver {
     options: [.caseInsensitive]
   )
 
+  static func indexThreads(_ threads: [FleetThread]) -> [String: FleetThread] {
+    Dictionary(threads.map { ($0.key.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+  }
+
   static func resolve(
     for message: SyncedSupervisorMessage,
     threads: [FleetThread],
+    threadsByKey: [String: FleetThread]? = nil,
     now: Date = Date()
   ) -> [ResolvedDispatchedAgent] {
     guard message.role != "user" else { return [] }
-    let threadsByKey = Dictionary(threads.map { ($0.key.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
     var rawAgents: [SyncedDispatchedAgent] = message.dispatchedAgents ?? []
     var seenKeys = Set(rawAgents.map { $0.threadKey.lowercased() })
 
     // Fallback 1: extract canonical fleet thread keys mentioned in assistant text.
-    if let rx = threadKeyRegex {
+    // Fast-path: every canonical key contains ":", so skip regex scanning when absent.
+    if let rx = threadKeyRegex, message.text.contains(":") {
       let ns = message.text as NSString
       let matches = rx.matches(in: message.text, range: NSRange(location: 0, length: ns.length))
       for m in matches where m.numberOfRanges > 1 {
@@ -675,8 +683,11 @@ enum SupervisorDispatchedAgentResolver {
       }
     }
 
+    guard !rawAgents.isEmpty else { return [] }
+    let lookup = threadsByKey ?? indexThreads(threads)
+
     return rawAgents.map { item in
-      let live = threadsByKey[item.threadKey.lowercased()]
+      let live = lookup[item.threadKey.lowercased()]
       let title: String = {
         if let t = live?.name.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
         if let t = item.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
@@ -792,18 +803,44 @@ enum SupervisorChatPulseCalculator {
     return true
   }
 
+  /// O(1) cache key for Chat Pulse invalidation so SwiftUI body passes during
+  /// typing, hovering, or scrolling skip recomputing regexes across hundreds of
+  /// messages and threads unless transcript or fleet state actually changed.
+  static func cacheKey(
+    messages: [SyncedSupervisorMessage],
+    threads: [FleetThread],
+    fleetRevision: UInt64 = 0,
+    lastFetchedAt: Date? = nil
+  ) -> String {
+    let firstMsgID = messages.first?.id ?? ""
+    let lastMsg = messages.last
+    let lastMsgID = lastMsg?.id ?? ""
+    let lastMsgBytes = lastMsg?.text.utf8.count ?? 0
+    let lastMsgDispatched = lastMsg?.dispatchedAgents?.count ?? 0
+    let firstThread = threads.first
+    let lastThread = threads.last
+    let fetchedStamp = lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0
+    return "\(messages.count):\(firstMsgID):\(lastMsgID):\(lastMsgBytes):\(lastMsgDispatched)|\(threads.count):\(firstThread?.key ?? ""):\(firstThread?.state ?? ""):\(lastThread?.key ?? ""):\(lastThread?.state ?? ""):\(fleetRevision):\(fetchedStamp)"
+  }
+
   static func compute(
     messages: [SyncedSupervisorMessage],
     threads: [FleetThread],
     now: Date = Date()
   ) -> SupervisorChatPulseSnapshot {
     let pendingApprovals = unrespondedApprovals(in: messages)
+    let threadsByKey = SupervisorDispatchedAgentResolver.indexThreads(threads)
 
     // Collect latest dispatch message per active/waiting thread key across visible transcript.
     var latestByKey: [String: WorkingChatAgentEntry] = [:]
     var order: [String] = []
     for msg in messages where msg.role != "user" {
-      let resolved = SupervisorDispatchedAgentResolver.resolve(for: msg, threads: threads, now: now)
+      let resolved = SupervisorDispatchedAgentResolver.resolve(
+        for: msg,
+        threads: threads,
+        threadsByKey: threadsByKey,
+        now: now
+      )
       for agent in resolved where agent.status.isWorking {
         let lower = agent.threadKey.lowercased()
         if latestByKey[lower] == nil {
@@ -860,6 +897,53 @@ enum SupervisorChatPulseCalculator {
     }
 
     return openOrder.compactMap { openByCode[$0] }
+  }
+}
+
+/// Pure single-entry memoizer for `SupervisorChatPulseCalculator.compute` keyed by
+/// `SupervisorChatPulseCalculator.cacheKey`.
+final class SupervisorChatPulseCache {
+  private(set) var lastKey: String?
+  private(set) var lastSnapshot = SupervisorChatPulseSnapshot(pendingApprovals: [], workingAgents: [])
+  private(set) var computeCount = 0
+
+  func snapshot(
+    messages: [SyncedSupervisorMessage],
+    threads: [FleetThread],
+    fleetRevision: UInt64 = 0,
+    lastFetchedAt: Date? = nil,
+    now: Date = Date()
+  ) -> SupervisorChatPulseSnapshot {
+    let key = SupervisorChatPulseCalculator.cacheKey(
+      messages: messages,
+      threads: threads,
+      fleetRevision: fleetRevision,
+      lastFetchedAt: lastFetchedAt
+    )
+    if key == lastKey {
+      return lastSnapshot
+    }
+    let computed = SupervisorChatPulseCalculator.compute(messages: messages, threads: threads, now: now)
+    lastKey = key
+    lastSnapshot = computed
+    computeCount += 1
+    return computed
+  }
+}
+
+/// Pure idle-gating predicates preventing 1 Hz `TimelineView` wakeups when no live turn
+/// or parallel worker is active.
+enum SupervisorTimelineGating {
+  static func shouldTickTurnStatus(isSending: Bool, turnStatusActive: Bool) -> Bool {
+    isSending || turnStatusActive
+  }
+
+  static func shouldTickQueueWaitingBehind(hasWaitingBehind: Bool) -> Bool {
+    hasWaitingBehind
+  }
+
+  static func shouldTickParallelLanes(parallelCount: Int) -> Bool {
+    parallelCount > 0
   }
 }
 
