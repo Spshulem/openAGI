@@ -1657,8 +1657,92 @@ export class CodingStore {
 
   readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
     const file = this._chatEventsPath(chatId);
+    const cap = Math.max(1, Math.min(500, Number(limit) || 100));
+
+    // Fast tail-first chunked reader for the common latest-messages load path:
+    // reads from the end of events.jsonl in doubling chunks (starting at 256KB)
+    // until cap + 1 valid JSONL events are parsed or start-of-file is reached.
+    if (beforeSeq == null && afterSeq == null) {
+      let fd = null;
+      try {
+        fd = fs.openSync(file, "r");
+        const size = fs.fstatSync(fd).size;
+        if (size <= 0) {
+          return { events: [], hasMore: false, oldestSeq: null, newestSeq: null };
+        }
+        let chunkSize = 256 * 1024;
+        let offset = size;
+        let carryBuf = Buffer.alloc(0);
+        const blocks = [];
+        let totalParsed = 0;
+
+        while (offset > 0 && totalParsed < cap + 1) {
+          const readLen = Math.min(offset, chunkSize);
+          const readStart = offset - readLen;
+          const chunkBuf = Buffer.allocUnsafe(readLen);
+          let bytesRead = 0;
+          while (bytesRead < readLen) {
+            const n = fs.readSync(fd, chunkBuf, bytesRead, readLen - bytesRead, readStart + bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
+          const slice = bytesRead < readLen ? chunkBuf.subarray(0, bytesRead) : chunkBuf;
+          const combined = carryBuf.length > 0 ? Buffer.concat([slice, carryBuf]) : slice;
+
+          let completeBuf;
+          if (readStart > 0) {
+            const firstNl = combined.indexOf(0x0a);
+            if (firstNl === -1) {
+              carryBuf = combined;
+              offset = readStart;
+              chunkSize = Math.min(chunkSize * 2, 16 * 1024 * 1024);
+              continue;
+            }
+            carryBuf = combined.subarray(0, firstNl);
+            completeBuf = combined.subarray(firstNl + 1);
+          } else {
+            carryBuf = Buffer.alloc(0);
+            completeBuf = combined;
+          }
+
+          const blockEvents = [];
+          for (const line of completeBuf.toString("utf8").split("\n")) {
+            if (!line.trim()) continue;
+            try { blockEvents.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+          }
+          if (blockEvents.length > 0) {
+            blocks.push(blockEvents);
+            totalParsed += blockEvents.length;
+          }
+          offset = readStart;
+          if (totalParsed < cap + 1) {
+            chunkSize = Math.min(chunkSize * 2, 16 * 1024 * 1024);
+          }
+        }
+
+        const tail = [];
+        for (let i = blocks.length - 1; i >= 0; i -= 1) {
+          for (const ev of blocks[i]) tail.push(ev);
+        }
+        const hasMore = tail.length > cap;
+        const events = tail.slice(-cap);
+        return {
+          events,
+          hasMore,
+          oldestSeq: events[0]?.seq ?? null,
+          newestSeq: events.at(-1)?.seq ?? null
+        };
+      } catch {
+        return { events: [], hasMore: false, oldestSeq: null, newestSeq: null };
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
+      }
+    }
+
     let raw;
-    try { raw = fs.readFileSync(file, "utf8"); } catch { return { events: [], hasMore: false }; }
+    try { raw = fs.readFileSync(file, "utf8"); } catch { return { events: [], hasMore: false, oldestSeq: null, newestSeq: null }; }
     const all = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -1667,10 +1751,14 @@ export class CodingStore {
     let filtered = all;
     if (Number.isInteger(beforeSeq)) filtered = filtered.filter((e) => e.seq < beforeSeq);
     if (Number.isInteger(afterSeq)) filtered = filtered.filter((e) => e.seq > afterSeq);
-    const cap = Math.max(1, Math.min(500, Number(limit) || 100));
     const hasMore = filtered.length > cap;
     const events = Number.isInteger(afterSeq) ? filtered.slice(0, cap) : filtered.slice(-cap);
-    return { events, hasMore };
+    return {
+      events,
+      hasMore,
+      oldestSeq: events[0]?.seq ?? null,
+      newestSeq: events.at(-1)?.seq ?? null
+    };
   }
 
   readAllEvents(chatId) {

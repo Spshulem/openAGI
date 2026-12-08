@@ -544,7 +544,7 @@ test("GET /coding/api/discover returns all 6 harnesses, CLI providers, and paire
   assert.ok(elapsedMs < 500, `Expected discover < 500ms, got ${elapsedMs}ms`);
 
   const byId = Object.fromEntries(discRes.body.harnesses.map((h) => [h.id, h]));
-  assert.deepEqual(discRes.body.harnesses.map((h) => h.id), ["paseo", "codex", "claude", "conductor", "antigravity", "opencode"]);
+  assert.deepEqual(discRes.body.harnesses.map((h) => h.id), ["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"]);
   assert.equal(byId.paseo.installed, true);
   assert.equal(byId.paseo.authenticated, true);
   assert.equal(byId.paseo.sessionCount, 1);
@@ -622,7 +622,7 @@ test("discoverCodingHarnesses direct export handles missing directories cleanly"
     isBinaryAvailable: () => false
   });
   assert.equal(result.ok, true);
-  assert.equal(result.harnesses.length, 6);
+  assert.equal(result.harnesses.length, 7);
   for (const h of result.harnesses) {
     assert.equal(h.installed, false);
     assert.equal(h.authenticated, false);

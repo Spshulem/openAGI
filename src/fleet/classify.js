@@ -403,7 +403,7 @@ export function threadHealth(state, error = null) {
 // A Claude transcript and a Conductor session are the same agent when the
 // Conductor row points at the transcript's session id. Conductor owns status.
 // Antigravity conversations stand alone.
-export function mergeThreads({ codex = [], claude = [], conductor = [], antigravity = [], paseo = [], workbench = [] } = {}) {
+export function mergeThreads({ codex = [], claude = [], conductor = [], antigravity = [], paseo = [], workbench = [], coding = [] } = {}) {
   const merged = conductor.filter(Boolean).map((thread) => ({ ...thread }));
   const byClaudeId = new Map();
   for (const thread of merged) if (thread.claudeSessionId) byClaudeId.set(thread.claudeSessionId, thread);
@@ -414,9 +414,18 @@ export function mergeThreads({ codex = [], claude = [], conductor = [], antigrav
     else loose.push({ ...thread });
   }
   const migrated = new Set(paseo.flatMap(t => t.meta?.aliases ?? []));
+  const codingThreads = coding.filter(Boolean);
+  for (const ct of codingThreads) {
+    const sid = ct.meta?.nativeSessionId;
+    const prov = String(ct.meta?.provider ?? "").toLowerCase();
+    if (sid && prov) {
+      migrated.add(`${prov}:${sid}`);
+      if (prov === "claude") migrated.add(`claude:${sid}`);
+    }
+  }
   const legacy = [...codex.filter(Boolean).map(t => ({ ...t })), ...merged, ...loose, ...antigravity.filter(Boolean).map(t => ({ ...t }))];
   for (const t of legacy) if (migrated.has(t.key) || migrated.has(`claude:${t.claudeSessionId}`)) t.excluded = "paseo-migrated";
-  return [...legacy, ...paseo, ...workbench.filter(Boolean)];
+  return [...legacy, ...paseo, ...workbench.filter(Boolean), ...codingThreads];
 }
 
 function foldClaudeInto(target, claude) {

@@ -401,9 +401,19 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         : null
     );
   }
+  if (runtime && typeof runtime.getCodingDirectRunner !== "function") {
+    runtime.getCodingDirectRunner = () => (codingDirectRunner ?? null);
+  }
+  if (runtime && typeof runtime.getCodingWriteRouter !== "function") {
+    runtime.getCodingWriteRouter = () => getCodingWriteRouter();
+  }
+  if (runtime && typeof runtime.getCodingChatQueue !== "function") {
+    runtime.getCodingChatQueue = () => getCodingChatQueue();
+  }
   const codingRoute = createCodingRoute({
     store: lazyCodingStore,
     dataDir,
+    cronJobsPath: path.join(dataDir, "cron", "jobs.json"),
     leaseManager: {
       get: (...a) => getCodingLeases().get(...a),
       acquire: (...a) => getCodingLeases().acquire(...a),
@@ -436,7 +446,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     },
     directRunner: {
       status: (...a) => getCodingDirectRunner().status(...a),
-      startChat: (...a) => getCodingDirectRunner().startChat(...a)
+      startChat: (...a) => getCodingDirectRunner().startChat(...a),
+      enableNode: (...a) => getCodingDirectRunner().enableNode(...a),
+      isNodeAllowed: (...a) => getCodingDirectRunner().isNodeAllowed(...a),
+      takeoverChat: (...a) => getCodingDirectRunner().takeoverChat(...a)
     },
     browserBroker: new Proxy({}, {
       get(_target, prop) {

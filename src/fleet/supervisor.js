@@ -57,6 +57,7 @@ import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
+import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThreads } from "./sources/coding.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -1102,6 +1103,7 @@ export class FleetSupervisor {
     this.allDiscoveredThreads = new Map();
     this.knownRows = new Map();
     this.lastPrs = new Map();
+    this.lastSuppressedPaseoCount = 0;
     // threadKey -> scan ordinal. Activity alone must not keep quiet chats
     // outside the scan forever when a fleet is larger than maxThreads.
     this.scopeReadAt = new Map();
@@ -5565,6 +5567,79 @@ export class FleetSupervisor {
     const approvalStartedAt = new Date(this.now()).toISOString();
     let effectiveKey = String(threadKey ?? "").trim();
     let redirectedFrom = null;
+    // Direct native OpenAGI coding:* chats bypass legacy Paseo/UI routes and
+    // deliver straight into CodingChatQueue / CodingWriteRouter.
+    if (effectiveKey.startsWith("coding:")) {
+      const chatId = effectiveKey.slice("coding:".length).trim();
+      const chatQueue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.() ?? null;
+      const writeRouter = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.() ?? null;
+      const requestId = key ?? `fleet_${Date.now()}_${randomBytes(4).toString("hex")}`;
+      if (chatQueue && typeof chatQueue.enqueue === "function") {
+        try {
+          const enq = chatQueue.enqueue(chatId, {
+            requestId,
+            text,
+            senderDevice: "fleet",
+            sendNow: queue === false
+          });
+          if (typeof chatQueue.drain === "function") {
+            chatQueue.drain(chatId).catch(() => {});
+          }
+          this.ownerAnsweredAt.set(effectiveKey, this.now());
+          const action = this.store.recordAction({
+            threadKey: effectiveKey,
+            playbook: "owner-message",
+            status: "sent",
+            route: "coding-send",
+            detail: "queued via OpenAGI native coding queue"
+          });
+          return {
+            delivery: {
+              status: "sent",
+              route: "coding-send",
+              chatId,
+              requestId: enq?.receipt?.requestId ?? requestId,
+              receipt: enq?.receipt ?? null,
+              actionId: action?.id ?? null
+            }
+          };
+        } catch (err) {
+          const detail = clampText(redactSecrets(String(err?.message ?? err ?? "coding queue error")), 180);
+          const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
+          return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
+        }
+      }
+      if (writeRouter && typeof writeRouter.sendTurn === "function") {
+        try {
+          const res = await writeRouter.sendTurn({ chatId, requestId, text, senderDevice: "fleet" });
+          this.ownerAnsweredAt.set(effectiveKey, this.now());
+          const action = this.store.recordAction({
+            threadKey: effectiveKey,
+            playbook: "owner-message",
+            status: "sent",
+            route: "coding-send",
+            detail: "sent via OpenAGI native coding write router"
+          });
+          return {
+            delivery: {
+              status: "sent",
+              route: "coding-send",
+              chatId,
+              requestId,
+              result: res,
+              actionId: action?.id ?? null
+            }
+          };
+        } catch (err) {
+          const detail = clampText(redactSecrets(String(err?.message ?? err ?? "coding write router error")), 180);
+          const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
+          return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
+        }
+      }
+      const detail = "OpenAGI native coding runner is unavailable for this chat.";
+      const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
+      return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
+    }
     // Dead / failed-over session guard: if this session was already failed over
     // to a live replacement and is now closed/archived/errored, redirect cleanly
     // instead of firing messages into a dead session (disabled for resumed
@@ -9855,11 +9930,26 @@ export class FleetSupervisor {
     const state = this.getState();
     const matchingQ = state.questions.find((q) => q.threadKey === threadKey || (q.threadKeys ?? []).includes(threadKey)) ?? null;
     const persistedIndexRec = this.sessionIndex ? await this.sessionIndex.getSession(threadKey) : null;
+    const codingStoreForLookup = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const syntheticCodingThread = (() => {
+      if (!String(threadKey ?? "").startsWith("coding:") || !codingStoreForLookup) return null;
+      const cid = String(threadKey).slice("coding:".length).trim();
+      const chat = codingStoreForLookup.getChat?.(cid) ?? null;
+      if (!chat) return null;
+      return {
+        key: threadKey,
+        kind: "coding",
+        id: cid,
+        title: chat.title ?? "OpenAGI chat",
+        meta: { chatId: cid, provider: chat.executionBinding?.provider ?? chat.provider ?? null }
+      };
+    })();
     const thread = this.lastThreads.get(threadKey)
       ?? this.knownThreads.get(threadKey)
       ?? state.snapshot?.threads?.find((row) => row.key === threadKey)
       ?? this.knownRows.get(threadKey)
       ?? this._threadFromIndexRecord(persistedIndexRec)
+      ?? syntheticCodingThread
       ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? this.syntheticWorkbenchThread(threadKey, matchingQ) ?? {
         key: threadKey,
         kind: String(threadKey ?? "").split(":")[0] || "unknown",
@@ -10408,7 +10498,33 @@ export class FleetSupervisor {
     // Each source's freshness, on its own: one that failed or paused never
     // holds the others back (freshness.js).
     try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, readHosts: paseoThreads?.readHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
-    const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [], workbench: workbenchThreads ?? [] }));
+    // Transfer-aware deduplication: suppress any Paseo thread already promoted
+    // to native OpenAGI `direct_owned` execution BEFORE classification/nudging,
+    // and inject native `coding:*` threads as first-class Fleet citizens.
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const transferredRefs = getTransferredPaseoRefs(codingStore);
+    const rawPaseoList = Array.isArray(paseoThreads) ? paseoThreads : [];
+    let suppressedPaseoCount = 0;
+    const activePaseoThreads = rawPaseoList.filter((t) => {
+      if (isPaseoThreadTransferred(t, transferredRefs)) {
+        suppressedPaseoCount += 1;
+        return false;
+      }
+      return true;
+    });
+    this.lastSuppressedPaseoCount = suppressedPaseoCount;
+    const directRunner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.() ?? null;
+    const activeTurnChatIds = new Set(directRunner?.status?.()?.activeTurnChatIds ?? []);
+    const codingThreads = listCodingFleetThreads(codingStore, { activeTurnChatIds });
+    const threads = linkUiHosts(mergeThreads({
+      codex: codexThreads ?? [],
+      claude: claudeThreads ?? [],
+      conductor: conductorThreads ?? [],
+      antigravity: antigravityThreads ?? [],
+      paseo: activePaseoThreads,
+      workbench: workbenchThreads ?? [],
+      coding: codingThreads
+    }));
     // Keep a full discovered-session inventory (including older sleeping Paseo
     // sessions outside the 7-day active window) so lifecycle auditing accounts
     // for every unarchived session with zero purgatory.
@@ -10421,10 +10537,10 @@ export class FleetSupervisor {
     }
     this.allDiscoveredThreads = nextDiscovered;
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
-    if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo" && t.kind !== "workbench") t.excluded = "paseo-migrated";
+    if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo" && t.kind !== "workbench" && t.kind !== "coding") t.excluded = "paseo-migrated";
     // With migration discovery unavailable, legacy identities are not safe to resume.
     if (config.paseo?.enabled && sourceErrors.paseo) {
-      for (const thread of threads) if (thread.kind !== "paseo" && thread.kind !== "workbench") thread.excluded = "paseo-discovery-unavailable";
+      for (const thread of threads) if (thread.kind !== "paseo" && thread.kind !== "workbench" && thread.kind !== "coding") thread.excluded = "paseo-discovery-unavailable";
     }
     const ownPaths = this.store.fixes().map((fix) => fix.worktree).filter(Boolean);
     for (const thread of threads) {

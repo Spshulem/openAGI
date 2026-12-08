@@ -12,13 +12,16 @@
 
 import os from "node:os";
 import path from "node:path";
+import { ensureDir, readJsonFile, writeJsonAtomic } from "../../file-utils.js";
 import { discoverCodexWriterLocksSync } from "../importers/codex.js";
 import { readLiveClaudePeers } from "../importers/claude.js";
 import { createCanonicalId } from "../store.js";
 import { redactCodingText } from "../redact.js";
+import { AntigravityDirectDriver } from "./antigravity-direct.js";
 import { ClaudeDirectDriver } from "./claude-direct.js";
 import { CodexDirectDriver } from "./codex-direct.js";
 import { provisionDirectWorktree } from "./worktree.js";
+import { takeoverChat as runTakeoverChat } from "../takeover.js";
 
 export const CODING_DIRECT_CAPABILITY_ID = "coding-direct";
 
@@ -44,26 +47,38 @@ export function parseDirectRunnerAllowlist(raw = process.env.OPENAGI_DIRECT_RUNN
   );
 }
 
+function directResumeCommand(provider, nativeSessionId) {
+  if (!nativeSessionId) return null;
+  const p = String(provider ?? "").trim().toLowerCase();
+  if (p === "claude" || p === "claude-code") return `claude --resume ${nativeSessionId}`;
+  if (p === "antigravity" || p === "agy") return `agy --conversation ${nativeSessionId}`;
+  return `codex resume ${nativeSessionId}`;
+}
+
 export class DirectRunnerManager {
-  constructor({
-    store,
-    approvalStore = null,
-    dataDir,
-    codexDriver = null,
-    claudeDriver = null,
-    getAllowedNodes = () => parseDirectRunnerAllowlist(),
-    localHostNodeId = () => "local",
-    nodeDispatch = null,
-    remotePollIntervalMs = 25,
-    onEvent = () => {}
-  } = {}) {
+  constructor(options = {}) {
+    const {
+      store,
+      approvalStore = null,
+      dataDir,
+      codexDriver = null,
+      claudeDriver = null,
+      antigravityDriver = null,
+      getAllowedNodes = undefined,
+      localHostNodeId = () => "local",
+      nodeDispatch = null,
+      remotePollIntervalMs = 25,
+      onEvent = () => {}
+    } = options;
     if (!store) throw new Error("DirectRunnerManager requires store.");
     this.store = store;
     this.approvalStore = approvalStore;
     this.dataDir = dataDir;
     this.codexDriver = codexDriver ?? new CodexDirectDriver();
     this.claudeDriver = claudeDriver ?? new ClaudeDirectDriver();
-    this.getAllowedNodes = getAllowedNodes;
+    this.antigravityDriver = antigravityDriver ?? new AntigravityDirectDriver();
+    this._customGetAllowedNodes = getAllowedNodes !== undefined;
+    this.getAllowedNodes = getAllowedNodes ?? (() => parseDirectRunnerAllowlist());
     this.localHostNodeId = localHostNodeId;
     this.nodeDispatch = nodeDispatch;
     this.remotePollIntervalMs = Math.max(5, Number(remotePollIntervalMs) || 25);
@@ -73,9 +88,59 @@ export class DirectRunnerManager {
     this.closed = false;
   }
 
+  allowlistPath() {
+    return this.dataDir ? path.join(this.dataDir, "coding", "direct-runner-allowlist.json") : null;
+  }
+
+  _readPersistedAllowedNodes() {
+    const filePath = this.allowlistPath();
+    if (!filePath) return new Set();
+    const doc = readJsonFile(filePath, null);
+    if (!doc || !Array.isArray(doc.nodes)) return new Set();
+    return parseDirectRunnerAllowlist(doc.nodes);
+  }
+
+  enableNode(hostNodeId) {
+    const clean = String(hostNodeId ?? "").trim();
+    if (!clean) {
+      throw new DirectRunnerError("invalid_host_node", 400, "hostNodeId is required to enable direct runner.");
+    }
+    const filePath = this.allowlistPath();
+    if (filePath) {
+      const existing = this._readPersistedAllowedNodes();
+      existing.add(clean);
+      ensureDir(path.dirname(filePath));
+      writeJsonAtomic(filePath, {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        nodes: [...existing].sort()
+      }, 0o600);
+    }
+    return {
+      hostNodeId: clean,
+      allowlistedNodes: [...this.allowedNodes()]
+    };
+  }
+
+  takeoverChat(chatId, { enableNode = true, isDirectory = undefined } = {}) {
+    return runTakeoverChat({
+      store: this.store,
+      directRunner: this,
+      chatId,
+      enableNode,
+      ...(isDirectory ? { isDirectory } : {})
+    });
+  }
+
   allowedNodes() {
     const raw = typeof this.getAllowedNodes === "function" ? this.getAllowedNodes() : this.getAllowedNodes;
-    return raw instanceof Set ? new Set(raw) : parseDirectRunnerAllowlist(raw);
+    const merged = raw instanceof Set ? new Set(raw) : parseDirectRunnerAllowlist(raw);
+    if (!this._customGetAllowedNodes) {
+      for (const node of this._readPersistedAllowedNodes()) {
+        merged.add(node);
+      }
+    }
+    return merged;
   }
 
   isNodeAllowed(hostNodeId) {
@@ -108,6 +173,7 @@ export class DirectRunnerManager {
     const p = String(provider ?? "codex").toLowerCase();
     if (p === "claude" || p === "claude-code") return { provider: "claude", driver: this.claudeDriver };
     if (p === "codex") return { provider: "codex", driver: this.codexDriver };
+    if (p === "antigravity" || p === "agy") return { provider: "antigravity", driver: this.antigravityDriver };
     throw new DirectRunnerError("unsupported_direct_provider", 400, `Unsupported direct runner provider: ${provider}`);
   }
 
@@ -231,19 +297,18 @@ export class DirectRunnerManager {
     if (!chatId || !nativeSessionId) return null;
     const current = this.store.getChat(chatId);
     if (!current) return null;
-    const resumeCommand = provider === "claude"
-      ? `claude --resume ${nativeSessionId}`
-      : `codex resume ${nativeSessionId}`;
+    const normProvider = String(provider ?? "").toLowerCase() === "agy" ? "antigravity" : String(provider ?? "codex").toLowerCase();
+    const resumeCommand = directResumeCommand(normProvider, nativeSessionId);
     const existingProv = Array.isArray(current.provenance) ? [...current.provenance] : [];
-    if (!existingProv.some((p) => p.sourceKind === provider && p.externalId === nativeSessionId)) {
+    if (!existingProv.some((p) => p.sourceKind === normProvider && p.externalId === nativeSessionId)) {
       existingProv.push({
-        sourceKind: provider,
+        sourceKind: normProvider,
         hostNodeId,
         externalId: nativeSessionId,
         role: "native_resume_handle"
       });
       this.store.linkProvenance(chatId, {
-        sourceKind: provider,
+        sourceKind: normProvider,
         hostNodeId,
         externalId: nativeSessionId,
         role: "native_resume_handle"
@@ -289,9 +354,7 @@ export class DirectRunnerManager {
     const buildInterruptedResult = () => ({
       text: "",
       nativeSessionId: effectiveNativeSessionId,
-      resumeCommand: effectiveNativeSessionId
-        ? (String(provider).toLowerCase() === "claude" ? `claude --resume ${effectiveNativeSessionId}` : `codex resume ${effectiveNativeSessionId}`)
-        : null,
+      resumeCommand: directResumeCommand(provider, effectiveNativeSessionId),
       interrupted: true
     });
     if (signal?.aborted) return buildInterruptedResult();
@@ -661,6 +724,8 @@ export class DirectRunnerManager {
         threadId: binding.nativeSessionId ?? null,
         sessionId: binding.nativeSessionId ?? null,
         model: binding.model ?? latestChat.model ?? null,
+        effort: binding.effort ?? latestChat.metadata?.thinkingOptionId ?? null,
+        mode: binding.modeId ?? latestChat.metadata?.modeId ?? undefined,
         signal: turnController.signal,
         onDelta: emitDelta,
         onApproval,
@@ -697,8 +762,7 @@ export class DirectRunnerManager {
 
     const replyText = redactCodingText(String(result?.text ?? "")).text;
     const nativeSessionId = result?.nativeSessionId ?? observedNativeSessionId ?? binding.nativeSessionId ?? null;
-    const resumeCommand = result?.resumeCommand
-      ?? (nativeSessionId ? (provider === "claude" ? `claude --resume ${nativeSessionId}` : `codex resume ${nativeSessionId}`) : null);
+    const resumeCommand = result?.resumeCommand ?? directResumeCommand(provider, nativeSessionId);
 
     if (nativeSessionId) {
       this._persistNativeSessionHandle({
@@ -753,6 +817,7 @@ export class DirectRunnerManager {
     }
     this.codexDriver.interrupt(chatId);
     this.claudeDriver.interrupt(chatId);
+    this.antigravityDriver.interrupt(chatId);
   }
 
   async close() {
@@ -768,6 +833,7 @@ export class DirectRunnerManager {
       }
       try { this.codexDriver.interrupt(chatId); } catch {}
       try { this.claudeDriver.interrupt(chatId); } catch {}
+      try { this.antigravityDriver.interrupt(chatId); } catch {}
       if (entry?.promise) waiters.push(entry.promise);
     }
     if (waiters.length > 0) {
@@ -798,12 +864,14 @@ export function createCodingDirectCapability({
   dataDir,
   codexDriver = null,
   claudeDriver = null,
+  antigravityDriver = null,
   roots = {},
   isPidAlive = undefined,
   getAllowedNodes = () => parseDirectRunnerAllowlist()
 } = {}) {
   const codex = codexDriver ?? new CodexDirectDriver();
   const claude = claudeDriver ?? new ClaudeDirectDriver();
+  const antigravity = antigravityDriver ?? new AntigravityDirectDriver();
   const remoteTurns = new Map();
   const activeTurnsByChat = new Map();
   let closed = false;
@@ -887,7 +955,7 @@ export function createCodingDirectCapability({
                 `External Claude process already holds native session ${payload.nativeSessionId}.`
               );
             }
-          } else {
+          } else if (providerNorm === "codex") {
             const codexHome = roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
             const locks = discoverCodexWriterLocksSync(codexHome, [payload.nativeSessionId], ...(isPidAlive ? [{ isPidAlive }] : []));
             if (locks.has(payload.nativeSessionId)) {
@@ -900,7 +968,9 @@ export function createCodingDirectCapability({
           }
         }
         const turnId = String(payload.turnId || createCanonicalId("dturn"));
-        const driver = providerNorm === "claude" ? claude : codex;
+        const driver = providerNorm === "claude"
+          ? claude
+          : ((providerNorm === "antigravity" || providerNorm === "agy") ? antigravity : codex);
         const controller = new AbortController();
         const state = {
           turnId,
@@ -1013,6 +1083,7 @@ export function createCodingDirectCapability({
         if (payload.chatId) {
           codex.interrupt(payload.chatId);
           claude.interrupt(payload.chatId);
+          antigravity.interrupt(payload.chatId);
         }
         return { ok: true, chatId: payload.chatId ?? null, turnId: payload.turnId ?? null };
       }
@@ -1032,6 +1103,7 @@ export function createCodingDirectCapability({
         if (state.chatId) {
           try { codex.interrupt(state.chatId); } catch {}
           try { claude.interrupt(state.chatId); } catch {}
+          try { antigravity.interrupt(state.chatId); } catch {}
         }
         if (state.promise) waiters.push(state.promise);
       }

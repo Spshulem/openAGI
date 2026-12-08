@@ -387,6 +387,62 @@ async function discoverOpencode({ opencodeDir, homeDir, binCheck, maxScanEntries
   };
 }
 
+async function discoverCursor({ cursorDir, cursorAppSupportDir, binCheck, maxScanEntries }) {
+  const dirExists = isDirSyncSafe(cursorDir);
+  const appSupportExists = isDirSyncSafe(cursorAppSupportDir);
+  const activeRoot = dirExists ? cursorDir : (appSupportExists ? cursorAppSupportDir : cursorDir);
+  const binPresent = binCheck("cursor") || binCheck("cursor-agent");
+  const installed = dirExists || appSupportExists || binPresent;
+
+  let sessionCount = 0;
+  let workspaceCount = 0;
+
+  if (dirExists) {
+    const chatsCount = countFilesBounded(path.join(cursorDir, "chats"), {
+      predicate: (name) => name.endsWith(".json") || name.endsWith(".jsonl") || name.endsWith(".db"),
+      maxDepth: 3,
+      maxVisited: maxScanEntries
+    });
+    const projDir = path.join(cursorDir, "projects");
+    const projDirs = readDirBounded(projDir, maxScanEntries).filter((e) => e.isDirectory() && !e.name.startsWith("."));
+    workspaceCount = projDirs.length;
+    const projSessions = countFilesBounded(projDir, {
+      predicate: (name) => name.endsWith(".jsonl") || name.endsWith(".json"),
+      maxDepth: 3,
+      maxVisited: maxScanEntries
+    });
+    sessionCount = chatsCount + projSessions;
+  }
+
+  if (workspaceCount === 0 && appSupportExists) {
+    const wsStorage = path.join(cursorAppSupportDir, "User", "workspaceStorage");
+    workspaceCount = readDirBounded(wsStorage, maxScanEntries).filter((e) => e.isDirectory() && !e.name.startsWith(".")).length;
+  }
+
+  const authenticated = Boolean(
+    (dirExists && (
+      existsSyncSafe(path.join(cursorDir, "cli-config.json"))
+      || existsSyncSafe(path.join(cursorDir, "auth.json"))
+      || sessionCount > 0
+    ))
+    || (appSupportExists && (
+      existsSyncSafe(path.join(cursorAppSupportDir, "User", "globalStorage", "state.vscdb"))
+      || existsSyncSafe(path.join(cursorAppSupportDir, "User", "globalStorage", "storage.json"))
+      || workspaceCount > 0
+    ))
+  );
+
+  return {
+    id: "cursor",
+    name: "Cursor",
+    installed,
+    authenticated,
+    sessionCount,
+    workspaceCount,
+    path: activeRoot
+  };
+}
+
 function sanitizeRemoteNodes(nodeRegistry, explicitRemoteNodes) {
   if (Array.isArray(explicitRemoteNodes)) {
     return explicitRemoteNodes.map((n) => ({
@@ -456,16 +512,19 @@ export async function discoverCodingHarnesses({
       : (env?.CONDUCTOR_DB || path.join(homeDir, "Library", "Application Support", "com.conductor.app", "conductor.db")));
   const antigravityDir = roots.antigravityDir ?? (env?.ANTIGRAVITY_HOME || path.join(homeDir, ".gemini", "antigravity-cli"));
   const opencodeDir = roots.opencodeDir ?? (env?.OPENCODE_HOME || path.join(homeDir, ".local", "share", "opencode"));
+  const cursorDir = roots.cursorDir ?? (env?.CURSOR_HOME || path.join(homeDir, ".cursor"));
+  const cursorAppSupportDir = roots.cursorAppSupportDir ?? path.join(homeDir, "Library", "Application Support", "Cursor");
 
   const binCheck = (name) => checkBin(name, { isBinaryAvailable, env, homeDir });
 
-  const [paseo, codex, claude, conductor, antigravity, opencode] = await Promise.all([
+  const [paseo, codex, claude, conductor, antigravity, opencode, cursor] = await Promise.all([
     discoverPaseo({ paseoHome, binCheck, maxScanEntries }),
     discoverCodex({ codexHome, env, homeDir, binCheck, maxScanEntries }),
     discoverClaude({ claudeHome, env, binCheck, maxScanEntries }),
     discoverConductor({ conductorDir, conductorWorkspacesDir, conductorDb, maxScanEntries }),
     discoverAntigravity({ antigravityDir, homeDir, binCheck, maxScanEntries }),
-    discoverOpencode({ opencodeDir, homeDir, binCheck, maxScanEntries })
+    discoverOpencode({ opencodeDir, homeDir, binCheck, maxScanEntries }),
+    discoverCursor({ cursorDir, cursorAppSupportDir, binCheck, maxScanEntries })
   ]);
 
   const providers = [
@@ -493,7 +552,7 @@ export async function discoverCodingHarnesses({
 
   return {
     ok: true,
-    harnesses: [paseo, codex, claude, conductor, antigravity, opencode],
+    harnesses: [paseo, codex, claude, conductor, antigravity, opencode, cursor],
     providers,
     remoteNodes: sanitizeRemoteNodes(nodeRegistry, remoteNodes),
     discoveredAt: new Date().toISOString()
