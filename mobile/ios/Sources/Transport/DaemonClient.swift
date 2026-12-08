@@ -703,7 +703,8 @@ public actor DaemonClient {
         guard Self.isValidFleetThreadKey(key) else {
             throw DaemonError.malformedResponse
         }
-        let request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET")
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET")
+        request.timeoutInterval = 25
         let (data, _) = try await perform(request)
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }

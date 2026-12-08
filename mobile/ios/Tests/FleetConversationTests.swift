@@ -34,6 +34,7 @@ final class FleetConversationTests: XCTestCase {
         _ = try await client().fleetThreadDetail(key: "paseo:host.agent")
         let request = try XCTUnwrap(StubProtocol.lastRequest)
         XCTAssertEqual(request.url?.path, "/fleet/api/threads/paseo:host.agent")
+        XCTAssertEqual(request.timeoutInterval, 25, accuracy: 0.01)
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-OpenAGI-Node-ID"), "mobile:abc")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + String(repeating: "a", count: 43))
     }

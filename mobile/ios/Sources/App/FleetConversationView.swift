@@ -7,6 +7,8 @@ import UniformTypeIdentifiers
 struct FleetConversationView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
 
     let thread: FleetThread
     var fallbackMessages: [SupervisorRecentMessage] = []
@@ -131,15 +133,31 @@ struct FleetConversationView: View {
         return Self.dedupe(conversation.messages)
     }
 
+    private var hasFullTranscript: Bool {
+        !cleanedDetailMessages.isEmpty
+    }
+
     private var hasRenderableContent: Bool {
-        if !cleanedDetailMessages.isEmpty { return true }
+        if hasFullTranscript { return true }
         if let last = detail?.lastAgentMessage?.text, !Self.cleanText(last).isEmpty { return true }
         if effectiveFallbackMessages.contains(where: { !Self.cleanText($0.text).isEmpty }) { return true }
         if effectiveFallbackSummary != nil { return true }
         return false
     }
 
+    static func shouldShowInlineTranscriptRetry(
+        loadError: String?,
+        isLoading: Bool,
+        hasFullTranscript: Bool,
+        hasRenderableContent: Bool
+    ) -> Bool {
+        guard loadError != nil, !isLoading else { return false }
+        return hasRenderableContent && !hasFullTranscript
+    }
+
     var body: some View {
+        let _ = surfaceSchema
+        let _ = accentPalette
         VStack(spacing: 0) {
             workspaceAgentTabStrip
             ScrollViewReader { proxy in
@@ -285,7 +303,7 @@ struct FleetConversationView: View {
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
                                 .background(
-                                    selected ? Theme.surfaceFill : Color.clear,
+                                    selected ? Theme.surfaceActive : Color.clear,
                                     in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
                                 )
                                 .overlay(
@@ -360,6 +378,14 @@ struct FleetConversationView: View {
 
     private var messageListContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Spacing.x4) {
+            if Self.shouldShowInlineTranscriptRetry(
+                loadError: error,
+                isLoading: loading,
+                hasFullTranscript: hasFullTranscript,
+                hasRenderableContent: hasRenderableContent
+            ) {
+                inlineTranscriptRetryStrip
+            }
             transcriptSection
             if loading && !hasRenderableContent {
                 ProgressView("Loading conversation…")
@@ -382,6 +408,38 @@ struct FleetConversationView: View {
         .padding(.top, loading && hasRenderableContent ? 36 : Theme.Spacing.x3)
         .padding(.bottom, Theme.Spacing.x4)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var inlineTranscriptRetryStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle")
+                .font(.system(size: Theme.iconSize, weight: .regular))
+                .foregroundStyle(Theme.muted)
+            Text("Couldn't load full conversation")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(2)
+            Text("·")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.muted.opacity(0.6))
+            Button("Retry") {
+                Task { await load() }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(accentPalette.color)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("conversation-retry-full-transcript-button")
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-retry-full-transcript")
     }
 
     @ViewBuilder

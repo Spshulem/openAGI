@@ -3,6 +3,8 @@ import SwiftUI
 
 struct ConversationBrowser: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
     @Binding var thread: ConversationThread
     var onSelect: (UUID?) -> Void
     @State private var search = ""
@@ -13,7 +15,7 @@ struct ConversationBrowser: View {
     @State private var utilitySheet: SidebarUtilitySheet?
 
     private enum SidebarUtilitySheet: String, Identifiable {
-        case importHistory, hosts, schedules
+        case importHistory, hosts, schedules, appearance, settings
         var id: String { rawValue }
     }
 
@@ -188,14 +190,22 @@ struct ConversationBrowser: View {
     }
 
     var body: some View {
+        let _ = surfaceSchema
+        let _ = accentPalette
         List {
             if let error = model.conversations.error {
                 Section {
                     DisclosureGroup("Conversation list unavailable") {
-                        Text(error).font(.footnote)
+                        Text(error).font(.footnote).foregroundStyle(Theme.muted)
                     }
+                    .foregroundStyle(Theme.ink)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                     Button("Retry", systemImage: "arrow.clockwise") { Task { await model.conversations.refresh() } }
-                        .foregroundStyle(Theme.live)
+                        .foregroundStyle(accentPalette.color)
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
             }
 
@@ -223,6 +233,11 @@ struct ConversationBrowser: View {
                             }
                         }
                         .font(.subheadline)
+                        .foregroundStyle(Theme.muted)
+                        .tint(Theme.muted)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
                     }
                 }
             }
@@ -231,15 +246,26 @@ struct ConversationBrowser: View {
                 Section("Messages in selected chat") {
                     ForEach(model.conversations.selected(thread).messages.filter { $0.text.localizedCaseInsensitiveContains(search) }) { message in
                         Button { onSelect(message.id) } label: {
-                            Text(message.text).lineLimit(3).foregroundStyle(.primary)
+                            Text(message.text)
+                                .lineLimit(3)
+                                .foregroundStyle(Theme.ink)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .contentShape(.rect)
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     }
                 }
             }
         }
-        .listStyle(.sidebar)
+        .listStyle(.grouped)
+        .listSectionSpacing(10)
         .scrollContentBackground(.hidden)
-        .background(Theme.canvas)
+        .background(Theme.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !isUITesting {
                 sidebarFooterUtilityRow
@@ -268,6 +294,17 @@ struct ConversationBrowser: View {
                             }
                         }
                 }
+            case .appearance:
+                NavigationStack {
+                    AppearanceView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { utilitySheet = nil }
+                            }
+                        }
+                }
+            case .settings:
+                SettingsView(onRevoked: { AppSession.shared.revoked() })
             }
         }
         .refreshable {
@@ -318,82 +355,88 @@ struct ConversationBrowser: View {
         .accessibilityIdentifier("conversation-browser")
     }
 
+    // Clean Paseo-style icon-only utility bar: Import, Hosts, Schedules, spacer, Appearance/Settings.
     private var sidebarFooterUtilityRow: some View {
         VStack(spacing: 0) {
             Rectangle()
                 .fill(Theme.edge)
                 .frame(height: Theme.hairlineWidth)
             HStack(spacing: 4) {
-                sidebarUtilityButton(
-                    title: "Import",
+                sidebarUtilityIconButton(
+                    label: "Import",
                     systemImage: "square.and.arrow.down",
                     identifier: "sidebar-utility-import"
                 ) {
                     utilitySheet = .importHistory
                 }
-                sidebarUtilityButton(
-                    title: "Hosts",
+                sidebarUtilityIconButton(
+                    label: "Hosts",
                     systemImage: "server.rack",
                     identifier: "sidebar-utility-hosts"
                 ) {
                     utilitySheet = .hosts
                 }
-                sidebarUtilityButton(
-                    title: "Schedules",
-                    systemImage: "calendar.badge.clock",
+                sidebarUtilityIconButton(
+                    label: "Schedules",
+                    systemImage: "clock",
                     identifier: "sidebar-utility-schedules"
                 ) {
                     utilitySheet = .schedules
                 }
+                Spacer(minLength: 8)
+                sidebarUtilityIconButton(
+                    label: "Appearance",
+                    systemImage: "paintpalette",
+                    identifier: "sidebar-utility-appearance"
+                ) {
+                    utilitySheet = .appearance
+                }
+                sidebarUtilityIconButton(
+                    label: "Settings",
+                    systemImage: "gearshape",
+                    identifier: "sidebar-utility-settings"
+                ) {
+                    utilitySheet = .settings
+                }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Theme.surface)
+            .padding(.vertical, 6)
+            .background(Theme.sidebar)
         }
     }
 
-    private func sidebarUtilityButton(
-        title: String,
+    private func sidebarUtilityIconButton(
+        label: String,
         systemImage: String,
         identifier: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.system(size: Theme.compactIconSize, weight: .medium))
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(Theme.muted)
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-            )
-            .contentShape(.rect)
+            Image(systemName: systemImage)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 34, height: 34)
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
+        .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
     }
 
     private var workspaceChannelsSection: some View {
-        Section("Channels") {
-            channelButton(.general, title: "#general", systemImage: "number", badge: nil)
+        Section {
+            channelButton(.general, title: "#general", systemImage: "bubble.left", badge: nil)
             channelButton(
                 .needsYou,
                 title: "#needs-you",
-                systemImage: "bell.badge",
+                systemImage: "exclamationmark.circle",
                 badge: fleetCards.isEmpty ? nil : "\(fleetCards.count)",
                 badgeTint: Theme.caution
             )
             channelButton(
                 .projects,
                 title: "Projects",
-                systemImage: "folder.badge.gearshape",
+                systemImage: "folder",
                 badge: projectChannels.isEmpty ? nil : "\(projectChannels.count)"
             )
             channelButton(.tasks, title: "#tasks", systemImage: "checklist", badge: nil)
@@ -409,6 +452,10 @@ struct ConversationBrowser: View {
                 systemImage: "waveform.path.ecg",
                 badge: (model.latestFleetState?.activityEvents.isEmpty ?? true) ? nil : "\(model.latestFleetState?.activityEvents.count ?? 0)"
             )
+        } header: {
+            Text("Channels")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.muted)
         }
     }
 
@@ -417,7 +464,10 @@ struct ConversationBrowser: View {
             if projectChannels.isEmpty {
                 Text("No projects yet — tap + to create one.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 14))
             } else {
                 ForEach(projectChannels) { ch in
                     projectChannelRows(ch)
@@ -426,11 +476,20 @@ struct ConversationBrowser: View {
         } header: {
             HStack {
                 Text("Projects")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.muted)
                 Spacer()
-                Button("New project", systemImage: "plus") {
+                Button {
                     showingNewProjectAlert = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: Theme.iconSize, weight: .regular))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(.rect)
                 }
-                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .accessibilityLabel("New project")
                 .accessibilityIdentifier("new-openagi-project")
             }
         }
@@ -442,12 +501,12 @@ struct ConversationBrowser: View {
             if case let .project(name) = ch.kind { return name }
             return ch.displayName
         }()
-        channelButton(
+        projectRowButton(
             .project(projName),
-            title: "#\(projName)",
-            systemImage: ch.isPinned ? "pin.fill" : "folder",
-            badge: ch.waitingCount > 0 ? "\(ch.waitingCount)" : nil,
-            badgeTint: Theme.caution
+            name: projName,
+            isPinned: ch.isPinned,
+            waitingCount: ch.waitingCount,
+            totalCount: ch.totalCount
         )
         let projectAgents = SupervisorChannelGrouping.projectAgentSessions(
             forProject: projName,
@@ -457,6 +516,7 @@ struct ConversationBrowser: View {
         ForEach(projectAgents) { session in
             let lowerState = session.state.lowercased()
             let isRunning = lowerState == "running" || lowerState == "initializing"
+            let isSelected = model.requestedDirectConversationThreadKey == session.id
             Button {
                 model.requestedDirectConversationThreadKey = session.id
                 thread = .supervisor
@@ -464,21 +524,32 @@ struct ConversationBrowser: View {
             } label: {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(isRunning ? Theme.live : Theme.muted.opacity(0.45))
-                        .frame(width: 7, height: 7)
-                        .frame(width: 18)
+                        .fill(isRunning ? accentPalette.color : Theme.muted.opacity(0.45))
+                        .frame(width: 6, height: 6)
+                        .frame(width: 16)
                     Text(session.title)
-                        .font(.footnote)
-                        .foregroundStyle(.primary)
+                        .font(.footnote.weight(isSelected ? .medium : .regular))
+                        .foregroundStyle(isSelected ? Theme.ink : Theme.ink.opacity(0.86))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right")
-                        .font(.caption2)
+                        .font(.system(size: 10, weight: .regular))
                         .foregroundStyle(Theme.muted)
                 }
-                .padding(.leading, 14)
-                .padding(.vertical, 2)
+                .padding(.leading, 22)
+                .padding(.trailing, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    isSelected ? Theme.surfaceActive : Color.clear,
+                    in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+                )
+                .contentShape(.rect)
             }
+            .buttonStyle(.plain)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
             .accessibilityIdentifier("workspace-agent-chat-\(session.id)")
         }
         let subs = mergedSubchannels(forProject: projName)
@@ -492,6 +563,63 @@ struct ConversationBrowser: View {
                 indented: true
             )
         }
+    }
+
+    private func projectRowButton(
+        _ channel: iOSWorkspaceChannel,
+        name: String,
+        isPinned: Bool,
+        waitingCount: Int,
+        totalCount: Int
+    ) -> some View {
+        let isSelected = thread == .supervisor && model.workspaceChannel == channel
+        return Button {
+            model.workspaceChannel = channel
+            thread = .supervisor
+            onSelect(nil)
+        } label: {
+            HStack(spacing: 8) {
+                Text("#")
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundStyle(isSelected ? Theme.ink : Theme.muted)
+                    .frame(width: 16, alignment: .center)
+                Text(name)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.ink : Theme.ink.opacity(0.86))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isPinned {
+                    Image(systemName: "pin")
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(Theme.muted.opacity(0.75))
+                }
+                if waitingCount > 0 {
+                    Text("\(waitingCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.caution.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Theme.caution)
+                } else if totalCount > 0 {
+                    Text("\(totalCount)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? Theme.surfaceActive : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+            )
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .accessibilityIdentifier("workspace-channel-\(channel.title)")
     }
 
     private func channelButton(
@@ -510,31 +638,40 @@ struct ConversationBrowser: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
-                    .font(.system(size: indented ? 12 : Theme.iconSize, weight: .medium))
-                    .foregroundStyle(isSelected ? Theme.live : Theme.muted)
-                    .frame(width: 18)
+                    .font(.system(size: indented ? 12 : Theme.iconSize, weight: .regular))
+                    .foregroundStyle(isSelected ? Theme.ink : Theme.muted)
+                    .frame(width: 16, alignment: .center)
                 Text(title)
-                    .font(indented ? .footnote.weight(isSelected ? .semibold : .regular) : .subheadline.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Theme.ink : Theme.ink.opacity(0.9))
+                    .font(indented ? .footnote.weight(isSelected ? .semibold : .regular) : .subheadline.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.ink : Theme.ink.opacity(0.86))
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if let badge {
                     Text(badge)
-                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .font(.caption2.weight(.semibold).monospacedDigit())
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(badgeTint.opacity(0.16), in: Capsule())
+                        .background(
+                            badgeTint == Theme.muted ? Color.clear : badgeTint.opacity(0.14),
+                            in: Capsule()
+                        )
                         .foregroundStyle(badgeTint)
                 }
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.live)
-                }
             }
-            .padding(.leading, indented ? 14 : 0)
-            .padding(.vertical, 2)
+            .padding(.leading, indented ? 22 : 10)
+            .padding(.trailing, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? Theme.surfaceActive : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+            )
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
         .accessibilityIdentifier("workspace-channel-\(channel.title)")
     }
 
@@ -546,8 +683,10 @@ struct ConversationBrowser: View {
         } header: {
             HStack {
                 Text(headerTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.muted)
                 Spacer()
-                Button("New chat", systemImage: "square.and.pencil") {
+                Button {
                     Task {
                         if await model.conversations.create(thread: kind) {
                             if kind == .supervisor {
@@ -557,16 +696,26 @@ struct ConversationBrowser: View {
                             onSelect(nil)
                         }
                     }
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: Theme.iconSize, weight: .regular))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(.rect)
                 }
-                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
                 .disabled(model.conversations.isCreating)
+                .accessibilityLabel("New chat")
                 .accessibilityIdentifier("new-\(kind.rawValue)-chat")
             }
         }
     }
 
     private func conversationRow(record: ConversationSummary, kind: ConversationThread) -> some View {
-        Button {
+        let isSelected = thread == kind
+            && model.conversations.selected(kind).conversationID == record.id
+            && (!showsWorkspaceChannels || model.workspaceChannel == .general || kind == .agent)
+        return Button {
             model.conversations.select(record)
             if kind == .supervisor {
                 model.workspaceChannel = .general
@@ -574,19 +723,43 @@ struct ConversationBrowser: View {
             thread = kind
             onSelect(nil)
         } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: record.readOnly ? "globe" : kind == .agent ? "bubble.left.and.bubble.right" : "binoculars")
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(record.title).lineLimit(1).foregroundStyle(.primary)
-                    Text(record.preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    if record.readOnly { Text("Web chat").font(.caption2).foregroundStyle(.secondary) }
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: record.readOnly ? "globe" : (kind == .agent ? "bubble.left.and.bubble.right" : "binoculars"))
+                    .font(.system(size: Theme.iconSize, weight: .regular))
+                    .foregroundStyle(isSelected ? Theme.ink : Theme.muted)
+                    .frame(width: 16, alignment: .center)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(record.title)
+                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .foregroundStyle(isSelected ? Theme.ink : Theme.ink.opacity(0.9))
+                    Text(record.preview)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
+                    if record.readOnly {
+                        Text("Web chat")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
                 Spacer(minLength: 0)
-                if thread == kind && model.conversations.selected(kind).conversationID == record.id && (!showsWorkspaceChannels || model.workspaceChannel == .general || kind == .agent) {
-                    Image(systemName: "checkmark").accessibilityLabel("Selected")
-                }
-            }.padding(.vertical, 4)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? Theme.surfaceActive : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+            )
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier(record.id == "main" ? "conversation-\(kind.rawValue)" : "conversation-\(kind.rawValue)-\(record.id)")
     }
 
