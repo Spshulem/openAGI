@@ -166,7 +166,18 @@ extension SupervisorWorkspaceNavigation {
     case let .project(name):
       selectedChannel = .project(name)
     case let .thread(key):
-      if key.hasPrefix("coding:") {
+      let isHistoryOnlyCoding = key.hasPrefix("coding:") && {
+        let chatId = String(key.dropFirst("coding:".count))
+        if fleet.thread(key) != nil || fleet.details[key] != nil { return false }
+        if fleet.hierarchyProjects.contains(where: { proj in
+          proj.themes.contains { $0.sessions.contains { $0.key == key } }
+        }) { return false }
+        if let chat = CodingWorkspaceClient.shared.chat(for: chatId) {
+          return chat.executionState == .historyOnly
+        }
+        return false
+      }()
+      if isHistoryOnlyCoding {
         let chatId = String(key.dropFirst("coding:".count))
         CodingWorkspaceClient.shared.requestedChatId = chatId
         selectedChannel = .codingWorkspace

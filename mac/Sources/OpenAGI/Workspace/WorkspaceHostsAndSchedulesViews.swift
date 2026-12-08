@@ -748,7 +748,7 @@ struct WorkspaceSchedulesView: View {
   }
 }
 
-// MARK: - 1-Click Import / Migration Wizard Sheet
+// MARK: - Full Migration & Cutover Wizard Sheet
 
 struct WorkspaceImportMigrationSheet: View {
   @ObservedObject var client: CodingWorkspaceClient
@@ -757,24 +757,36 @@ struct WorkspaceImportMigrationSheet: View {
 
   @State private var selectedSources: Set<String> = Set(CodingHarnessCatalog.allSourceIDs)
   @State private var includeArchived: Bool = true
+  @State private var takeoverPaseoNatively: Bool = true
+  @State private var importPaseoSchedules: Bool = true
+  @State private var showUntransferredSample: Bool = false
   @State private var statusBanner: String? = nil
 
   static var allSources: [CodingHarnessSource] {
     CodingHarnessCatalog.allSources
   }
 
+  private var visibleSources: [CodingHarnessSource] {
+    CodingHarnessCatalog.displaySources(discovered: client.discoveredHarnesses)
+  }
+
+  private var isBusy: Bool {
+    client.isImporting || client.isTakingOver
+  }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+    VStack(spacing: 0) {
+      // Header
       HStack(alignment: .top) {
         VStack(alignment: .leading, spacing: 2) {
-          Text("1-Click Import & Migration")
+          Text("Full Migration & Cutover Wizard")
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(appearance.ink)
-          Text("Import projects, transcripts, and agent history across all 6 coding harnesses. Read-only · secrets stripped.")
+          Text("Import projects & transcripts across detected harnesses, promote Paseo agents natively, and verify transfer counts.")
             .font(WorkspaceTheme.Typography.caption)
             .foregroundStyle(appearance.muted)
         }
-        Spacer()
+        Spacer(minLength: 10)
         HStack(spacing: 4) {
           Image(systemName: "lock.shield.fill")
             .font(.system(size: 10))
@@ -786,139 +798,481 @@ struct WorkspaceImportMigrationSheet: View {
         .padding(.vertical, 3)
         .background(appearance.accentSoft, in: Capsule())
       }
+      .padding(.horizontal, 20)
+      .padding(.top, 18)
+      .padding(.bottom, 12)
 
-      VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          Text("Sources")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(appearance.muted)
-          Spacer()
-          if client.isDiscovering {
-            ProgressView().controlSize(.mini)
-          }
-        }
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-          ForEach(Self.allSources) { src in
-            let active = selectedSources.contains(src.id)
-            let discovered = client.discoveredHarnesses[src.id]
-            let detected = discovered?.detected == true
-            Button {
-              if active {
-                selectedSources.remove(src.id)
-              } else {
-                selectedSources.insert(src.id)
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+          // Detected Harnesses Grid
+          VStack(alignment: .leading, spacing: 8) {
+            HStack {
+              Text("Detected Harnesses")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appearance.muted)
+              Spacer()
+              if client.isDiscovering {
+                ProgressView().controlSize(.mini)
               }
-            } label: {
-              HStack(spacing: 5) {
-                Image(systemName: src.icon)
-                  .font(.system(size: 11, weight: .semibold))
-                VStack(alignment: .leading, spacing: 1) {
-                  Text(src.label)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                  if detected {
-                    Text(discovered?.sessionCount.map { "\($0) found" } ?? "Detected")
-                      .font(.system(size: 9.5, weight: .medium))
-                      .foregroundStyle(appearance.accent)
-                      .lineLimit(1)
-                  }
-                }
-                Spacer(minLength: 0)
-                if detected {
-                  Circle()
-                    .fill(appearance.accent)
-                    .frame(width: 6, height: 6)
-                }
-              }
-              .padding(.horizontal, 9)
-              .padding(.vertical, 7)
-              .background(active ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-              .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                  .strokeBorder(active ? appearance.accent.opacity(0.6) : appearance.edge, lineWidth: active ? 1 : 0.5)
-              )
-              .foregroundStyle(active ? appearance.ink : appearance.muted)
             }
-            .buttonStyle(.plain)
+            LazyVGrid(
+              columns: [
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8)
+              ],
+              spacing: 8
+            ) {
+              ForEach(visibleSources) { src in
+                let active = selectedSources.contains(src.id)
+                let discovered = client.discoveredHarnesses[src.id]
+                let detected = discovered?.detected == true
+                Button {
+                  if active {
+                    selectedSources.remove(src.id)
+                  } else {
+                    selectedSources.insert(src.id)
+                  }
+                } label: {
+                  HStack(spacing: 5) {
+                    Image(systemName: src.icon)
+                      .font(.system(size: 11, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 1) {
+                      Text(src.label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                      if detected {
+                        Text(discovered?.sessionCount.map { "\($0) found" } ?? "Detected")
+                          .font(.system(size: 9.5, weight: .medium))
+                          .foregroundStyle(appearance.accent)
+                          .lineLimit(1)
+                      }
+                    }
+                    Spacer(minLength: 0)
+                    if detected {
+                      Circle()
+                        .fill(appearance.accent)
+                        .frame(width: 6, height: 6)
+                    }
+                  }
+                  .padding(.horizontal, 9)
+                  .padding(.vertical, 7)
+                  .background(active ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                      .strokeBorder(active ? appearance.accent.opacity(0.6) : appearance.edge, lineWidth: active ? 1 : 0.5)
+                  )
+                  .foregroundStyle(active ? appearance.ink : appearance.muted)
+                }
+                .buttonStyle(.plain)
+              }
+            }
           }
-        }
-      }
 
-      Toggle("Include archived sessions", isOn: $includeArchived)
-        .font(WorkspaceTheme.Typography.secondary)
+          // Options + Paseo Native Cutover Controls
+          VStack(alignment: .leading, spacing: 8) {
+            Toggle("Include archived sessions", isOn: $includeArchived)
+              .font(WorkspaceTheme.Typography.secondary)
+              .foregroundStyle(appearance.ink)
 
-      if let preview = client.importPreview {
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Preview Summary")
-            .font(WorkspaceTheme.Typography.caption.weight(.semibold))
-            .foregroundStyle(appearance.ink)
-          Text(CodingWorkspaceProjection.previewSummaryLine(preview))
-            .font(WorkspaceTheme.Typography.caption)
-            .foregroundStyle(appearance.muted)
-          if !preview.privacy.skippedSecretFiles.isEmpty {
-            Text("Skipped secret files: \(preview.privacy.skippedSecretFiles.joined(separator: ", "))")
-              .font(.caption2)
+            Toggle("Take over Paseo agents natively (Claude, Codex, Antigravity)", isOn: $takeoverPaseoNatively)
+              .font(WorkspaceTheme.Typography.secondary.weight(.medium))
+              .foregroundStyle(appearance.ink)
+
+            Toggle("Import Paseo schedules", isOn: $importPaseoSchedules)
+              .font(WorkspaceTheme.Typography.secondary)
+              .foregroundStyle(takeoverPaseoNatively ? appearance.inkSecondary : appearance.muted)
+              .disabled(!takeoverPaseoNatively)
+              .padding(.leading, 18)
+
+            Text("Read-only on Paseo — nothing in ~/.paseo is deleted. Transferred agents run natively in OpenAGI and old Paseo duplicates are automatically hidden.")
+              .font(.system(size: 11))
               .foregroundStyle(appearance.muted)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.top, 2)
+          }
+          .padding(12)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(appearance.surface, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+
+          // Import Preview Card
+          if let preview = client.importPreview {
+            VStack(alignment: .leading, spacing: 6) {
+              Text("Preview Summary")
+                .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+                .foregroundStyle(appearance.ink)
+              Text(CodingWorkspaceProjection.previewSummaryLine(preview))
+                .font(WorkspaceTheme.Typography.caption)
+                .foregroundStyle(appearance.muted)
+              if !preview.privacy.skippedSecretFiles.isEmpty {
+                Text("Skipped secret files: \(preview.privacy.skippedSecretFiles.joined(separator: ", "))")
+                  .font(.caption2)
+                  .foregroundStyle(appearance.muted)
+              }
+            }
+            .padding(WorkspaceTheme.Spacing.x3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+          }
+
+          // Last Takeover Result Summary
+          if let takeover = client.lastTakeoverResult {
+            takeoverResultCard(takeover)
+          }
+
+          // Live Transfer Audit Card
+          transferAuditCard
+
+          if let banner = statusBanner {
+            HStack(spacing: 6) {
+              Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(appearance.accent)
+              Text(banner)
+                .font(WorkspaceTheme.Typography.caption.weight(.medium))
+                .foregroundStyle(appearance.ink)
+            }
+          }
+
+          if let err = client.errorMessage, !err.isEmpty {
+            Text(err)
+              .font(WorkspaceTheme.Typography.caption)
+              .foregroundStyle(appearance.alert)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(8)
+              .background(appearance.alert.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
           }
         }
-        .padding(WorkspaceTheme.Spacing.x3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(appearance.surface, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
       }
+      .frame(maxHeight: 500)
 
-      if let banner = statusBanner {
-        Text(banner)
-          .font(WorkspaceTheme.Typography.caption)
-          .foregroundStyle(appearance.accent)
-      }
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
 
-      if let err = client.errorMessage, !err.isEmpty {
-        Text(err)
-          .font(WorkspaceTheme.Typography.caption)
-          .foregroundStyle(appearance.alert)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(8)
-          .background(appearance.alert.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-      }
-
-      HStack {
+      // Footer Actions
+      HStack(spacing: 8) {
         Button("Close") { onClose() }
+
         Spacer()
+
+        Button {
+          statusBanner = nil
+          Task {
+            _ = await client.loadMigrationAudit()
+          }
+        } label: {
+          if client.isAuditingMigration {
+            HStack(spacing: 5) {
+              ProgressView().controlSize(.mini)
+              Text("Verifying…")
+            }
+          } else {
+            Label("Verify Audit", systemImage: "checkmark.shield")
+          }
+        }
+        .buttonStyle(.bordered)
+        .disabled(client.isAuditingMigration || isBusy)
+
         Button("Preview") {
           statusBanner = nil
-          Task { await client.previewImport(sources: Array(selectedSources).sorted(), includeArchived: includeArchived) }
+          Task {
+            await client.previewImport(sources: Array(selectedSources).sorted(), includeArchived: includeArchived)
+          }
         }
-        .disabled(client.isImporting || selectedSources.isEmpty)
+        .buttonStyle(.bordered)
+        .disabled(isBusy || selectedSources.isEmpty)
 
         WorkspaceActionButton(prominent: true, small: false) {
           statusBanner = nil
           Task {
-            let ok = await client.runImport(sources: Array(selectedSources).sorted(), includeArchived: includeArchived)
-            if ok {
+            let importOK = await client.runImport(
+              sources: Array(selectedSources).sorted(),
+              includeArchived: includeArchived
+            )
+            if importOK && takeoverPaseoNatively {
+              let res = await client.takeoverFromPaseo(
+                includeSchedules: importPaseoSchedules,
+                includeArchived: includeArchived
+              )
+              _ = await client.loadMigrationAudit()
+              async let fleetRefresh: Void = FleetConsumer.shared.refresh()
+              async let hierarchyRefresh: Void = FleetConsumer.shared.loadHierarchy()
+              async let cronRefresh: Void = WorkspaceInfraStore.shared.refreshCron()
+              _ = await (fleetRefresh, hierarchyRefresh, cronRefresh)
+              if let res, res.ok {
+                let schedImported = res.schedules?.imported ?? 0
+                let deduped = res.suppressedPaseoRefs ?? 0
+                statusBanner = "Cutover complete: \(res.promoted) promoted · \(res.alreadyDirect) native · \(schedImported) schedules · \(deduped) duplicates hidden."
+              } else {
+                statusBanner = "Import completed. Review audit details below."
+              }
+            } else if importOK {
+              _ = await client.loadMigrationAudit()
               statusBanner = "Import completed."
-              onClose()
             }
           }
         } label: {
-          if client.isImporting {
+          if client.isTakingOver {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.small)
+              Text("Taking Over…")
+            }
+          } else if client.isImporting {
             HStack(spacing: 6) {
               ProgressView().controlSize(.small)
               Text("Importing…")
             }
           } else {
-            Label("Import Selected", systemImage: "square.and.arrow.down")
+            Label(
+              takeoverPaseoNatively ? "Import & Take Over" : "Import Selected",
+              systemImage: takeoverPaseoNatively ? "bolt.shield" : "square.and.arrow.down"
+            )
           }
         }
-        .disabled(client.isImporting || selectedSources.isEmpty)
+        .disabled(isBusy || selectedSources.isEmpty)
       }
+      .padding(.horizontal, 20)
+      .padding(.vertical, 12)
+      .background(appearance.sidebarBg)
     }
-    .padding(20)
-    .frame(width: 530)
+    .frame(width: 580)
     .background(appearance.canvas)
     .preferredColorScheme(appearance.resolvedColorScheme)
     .task {
-      await client.discoverHarnesses()
+      async let discoverTask: Void = client.discoverHarnesses()
+      async let auditTask: PaseoMigrationAudit? = client.loadMigrationAudit()
+      _ = await (discoverTask, auditTask)
+      for (id, harness) in client.discoveredHarnesses where harness.detected {
+        selectedSources.insert(id)
+      }
     }
+  }
+
+  @ViewBuilder
+  private func takeoverResultCard(_ res: PaseoTakeoverResponse) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Image(systemName: res.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+          .font(.system(size: 12))
+          .foregroundStyle(res.ok ? appearance.accent : appearance.caution)
+        Text("Latest Paseo Takeover")
+          .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+          .foregroundStyle(appearance.ink)
+        Spacer()
+        if let direct = res.directRunnerEnabled {
+          Text(direct ? "Direct Runner Enabled" : "Direct Runner Off")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(direct ? appearance.accent : appearance.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(direct ? appearance.accentSoft : appearance.surfaceActive, in: Capsule())
+        }
+      }
+      HStack(spacing: 10) {
+        auditCompactPill(label: "Promoted", value: "\(res.promoted)")
+        auditCompactPill(label: "Already Native", value: "\(res.alreadyDirect)")
+        if let sched = res.schedules {
+          auditCompactPill(label: "Schedules", value: "\(sched.imported)/\(sched.found)")
+        }
+        if let suppressed = res.suppressedPaseoRefs {
+          auditCompactPill(label: "Hidden Dupes", value: "\(suppressed)")
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous).strokeBorder(appearance.accentBorder, lineWidth: 0.75))
+  }
+
+  @ViewBuilder
+  private var transferAuditCard: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 6) {
+        Image(systemName: "checkmark.shield")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.inkSecondary)
+        Text("Live Transfer Audit")
+          .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+          .foregroundStyle(appearance.ink)
+        Spacer()
+        if client.isAuditingMigration {
+          ProgressView().controlSize(.mini)
+        } else if let audit = client.migrationAudit, let ts = audit.generatedAt.flatMap(FleetWatching.parseDate) {
+          Text("Updated \(FleetThreadSummary.ago(ts, now: Date()))")
+            .font(.system(size: 10.5))
+            .foregroundStyle(appearance.muted)
+        }
+      }
+
+      if let audit = client.migrationAudit {
+        let paseo = audit.paseo
+        let openagi = audit.openagi
+        let dedupe = audit.deduplication
+
+        HStack(alignment: .top, spacing: 10) {
+          // Left: Paseo Source
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+              Text("Paseo")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+              if paseo?.available == false {
+                Text("Unavailable")
+                  .font(.system(size: 9.5, weight: .medium))
+                  .foregroundStyle(appearance.muted)
+                  .padding(.horizontal, 5)
+                  .padding(.vertical, 1)
+                  .background(appearance.surfaceActive, in: Capsule())
+              }
+            }
+            HStack(spacing: 10) {
+              auditMetric(value: "\(paseo?.totalAgents ?? 0)", label: "Total")
+              auditMetric(value: "\(paseo?.activeAgents ?? 0)", label: "Active")
+              auditMetric(value: "\(paseo?.runningAgents ?? 0)", label: "Running")
+            }
+          }
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+
+          Image(systemName: "arrow.right")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(appearance.muted)
+            .padding(.top, 22)
+
+          // Right: OpenAGI Destination
+          VStack(alignment: .leading, spacing: 6) {
+            Text("OpenAGI")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(appearance.ink)
+            HStack(spacing: 10) {
+              auditMetric(value: "\(openagi?.importedFromPaseo ?? 0)", label: "Imported")
+              auditMetric(value: "\(openagi?.chatsWithMessages ?? 0)", label: "Transcripts")
+              auditMetric(value: "\(openagi?.directOwned ?? 0)", label: "Native Direct", highlight: (openagi?.directOwned ?? 0) > 0)
+            }
+          }
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+        }
+
+        HStack(spacing: 8) {
+          auditCompactPill(
+            label: "Suppressed Duplicates",
+            value: "\(dedupe?.suppressedPaseoRefs ?? 0)"
+          )
+          auditCompactPill(
+            label: "Schedules Imported",
+            value: "\(openagi?.schedulesImported ?? 0)"
+          )
+          auditCompactPill(
+            label: "Native Fleet Threads",
+            value: "\(dedupe?.activeNativeFleetThreads ?? 0)"
+          )
+          Spacer(minLength: 0)
+        }
+
+        if let untransferred = audit.untransferredSample, !untransferred.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Button {
+              withAnimation(.easeInOut(duration: 0.14)) {
+                showUntransferredSample.toggle()
+              }
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: showUntransferredSample ? "chevron.down" : "chevron.right")
+                  .font(.system(size: 9.5, weight: .semibold))
+                Text("Untransferred sample (\(untransferred.count))")
+                  .font(.system(size: 11, weight: .medium))
+                Spacer()
+              }
+              .foregroundStyle(appearance.inkSecondary)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showUntransferredSample {
+              VStack(alignment: .leading, spacing: 4) {
+                ForEach(untransferred) { item in
+                  HStack(alignment: .top, spacing: 6) {
+                    Text(item.title ?? item.externalId ?? "Session")
+                      .font(.system(size: 11, weight: .medium))
+                      .foregroundStyle(appearance.ink)
+                      .lineLimit(1)
+                    if let prov = item.provider, !prov.isEmpty {
+                      Text(prov)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(appearance.muted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(appearance.surfaceActive, in: Capsule())
+                    }
+                    Spacer(minLength: 4)
+                    if let reason = item.reason, !reason.isEmpty {
+                      Text(reason)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(appearance.muted)
+                        .lineLimit(1)
+                    }
+                  }
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 4)
+                  .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                  .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+                }
+              }
+            }
+          }
+          .padding(.top, 2)
+        }
+      } else if client.isAuditingMigration {
+        Text("Checking Paseo and OpenAGI session counts…")
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(appearance.muted)
+      } else {
+        Text("Click Verify Audit to compare Paseo agents against native OpenAGI transcripts and schedules.")
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(appearance.muted)
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+  }
+
+  private func auditMetric(value: String, label: String, highlight: Bool = false) -> some View {
+    VStack(alignment: .leading, spacing: 1) {
+      Text(value)
+        .font(.system(size: 15, weight: .bold).monospacedDigit())
+        .foregroundStyle(highlight ? appearance.accent : appearance.ink)
+      Text(label)
+        .font(.system(size: 10))
+        .foregroundStyle(appearance.muted)
+        .lineLimit(1)
+    }
+  }
+
+  private func auditCompactPill(label: String, value: String) -> some View {
+    HStack(spacing: 4) {
+      Text(label)
+        .font(.system(size: 10.5))
+        .foregroundStyle(appearance.muted)
+      Text(value)
+        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+        .foregroundStyle(appearance.ink)
+    }
+    .padding(.horizontal, 7)
+    .padding(.vertical, 3)
+    .background(appearance.canvas, in: Capsule())
+    .overlay(Capsule().strokeBorder(appearance.edge, lineWidth: 0.5))
   }
 }

@@ -95,6 +95,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
   let pushing: Bool
   let nextCheckAt: String?
   let actorLabel: String?
+  let provider: String?
   let subchannel: String?
   let labels: [String]
 
@@ -103,7 +104,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
   enum CodingKeys: String, CodingKey {
     case key, title, workspace, repo, project, host, cwd, state, pr, lastActivityAt, lastAgentAt, watch
     case lastAgentText, lastOwnerAt, muted, openChat, decision, pushPreview, pushing
-    case nextCheckAt, actorLabel, subchannel, labels
+    case nextCheckAt, actorLabel, provider, subchannel, labels
   }
   private enum PRKeys: String, CodingKey { case ref, url }
 
@@ -111,7 +112,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
        prRef: String? = nil, prURL: String? = nil, lastActivityAt: String? = nil, lastAgentAt: String? = nil,
        watch: FleetWatch?, pr: FleetPR? = nil, lastAgentText: String? = nil, lastOwnerAt: String? = nil,
        muted: String? = nil, openChat: FleetOpenChat? = nil, decision: FleetDecision? = nil, pushPreview: FleetDecision? = nil, pushing: Bool = false,
-       nextCheckAt: String? = nil, actorLabel: String? = nil, subchannel: String? = nil, labels: [String] = []) {
+       nextCheckAt: String? = nil, actorLabel: String? = nil, provider: String? = nil, subchannel: String? = nil, labels: [String] = []) {
     self.key = key
     self.title = title
     self.workspace = workspace
@@ -135,6 +136,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
     self.pushing = pushing
     self.nextCheckAt = nextCheckAt
     self.actorLabel = actorLabel
+    self.provider = provider
     self.subchannel = subchannel
     self.labels = labels
   }
@@ -167,6 +169,7 @@ struct FleetThread: Decodable, Equatable, Identifiable {
     pushing = (try? c.decodeIfPresent(Bool.self, forKey: .pushing)) ?? false
     nextCheckAt = try? c.decodeIfPresent(String.self, forKey: .nextCheckAt)
     actorLabel = try? c.decodeIfPresent(String.self, forKey: .actorLabel)
+    provider = try? c.decodeIfPresent(String.self, forKey: .provider)
     subchannel = try? c.decodeIfPresent(String.self, forKey: .subchannel)
     labels = (try? c.decodeIfPresent([String].self, forKey: .labels)) ?? []
     if c.contains(.watch), (try? c.decodeNil(forKey: .watch)) == true {

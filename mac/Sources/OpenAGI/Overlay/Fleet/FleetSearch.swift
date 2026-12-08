@@ -149,7 +149,7 @@ enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
   var context: String {
     switch self {
     case .runOnboarding: return "4-step setup: theme, harnesses, model, 1-click import & permissions"
-    case .importHistory: return "1-click read-only migration wizard across all 6 harnesses"
+    case .importHistory: return "1-click read-only migration, native Paseo takeover & transfer audit"
     case .openHosts: return "Host topology, active agent load & latency"
     case .openSchedules: return "Cron jobs, fleet cadence, pause/resume & run now"
     }
@@ -167,7 +167,7 @@ enum FleetSearchQuickAction: String, Equatable, Hashable, CaseIterable {
   var keywords: [String] {
     switch self {
     case .runOnboarding: return ["onboarding", "setup", "welcome", "wizard", "model", "provider", "theme", "import"]
-    case .importHistory: return ["import", "migrate", "migration", "paseo", "codex", "claude", "conductor", "antigravity", "opencode", "history"]
+    case .importHistory: return ["import", "migrate", "migration", "takeover", "cutover", "audit", "paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor", "history"]
     case .openHosts: return ["hosts", "nodes", "load", "balancer", "machines", "servers", "cluster"]
     case .openSchedules: return ["schedules", "cron", "jobs", "timers", "automations", "cadence"]
     }
@@ -357,6 +357,7 @@ enum FleetSearchRanking {
     case "antigravity": return "Antigravity"
     case "opencode": return "OpenCode"
     case "cursor": return "Cursor"
+    case "coding", "direct": return "OpenAGI Native"
     default: return raw.prefix(1).uppercased() + raw.dropFirst()
     }
   }

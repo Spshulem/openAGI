@@ -46,13 +46,38 @@ enum CodingHarnessCatalog {
     CodingHarnessSource(id: "opencode", label: "OpenCode", icon: "chevron.left.forwardslash.chevron.right", subtitle: "OpenCode local sessions")
   ]
 
+  static let extraKnownSources: [String: CodingHarnessSource] = [
+    "cursor": CodingHarnessSource(id: "cursor", label: "Cursor", icon: "cursorarrow.rays", subtitle: "Cursor IDE agent sessions")
+  ]
+
   static var allSourceIDs: [String] {
     allSources.map(\.id)
   }
 
   static func source(for id: String) -> CodingHarnessSource? {
     let normalized = canonicalId(id)
-    return allSources.first { $0.id == normalized }
+    return allSources.first { $0.id == normalized } ?? extraKnownSources[normalized]
+  }
+
+  /// Sources to display in the Migration & Cutover Wizard: always includes the
+  /// 6 canonical harnesses plus any additional discovered harnesses (e.g. Cursor).
+  static func displaySources(discovered: [String: CodingDiscoveredHarness]) -> [CodingHarnessSource] {
+    var list = allSources
+    let baseIds = Set(allSources.map(\.id))
+    let extraIds = discovered.keys
+      .map(canonicalId)
+      .filter { !baseIds.contains($0) && !$0.isEmpty }
+      .sorted()
+    var added = Set<String>()
+    for id in extraIds where added.insert(id).inserted {
+      if let known = extraKnownSources[id] {
+        list.append(known)
+      } else {
+        let label = discovered[id]?.name ?? id.capitalized
+        list.append(CodingHarnessSource(id: id, label: label, icon: "terminal", subtitle: "Local agent sessions"))
+      }
+    }
+    return list
   }
 
   static func canonicalId(_ raw: String) -> String {
@@ -61,6 +86,7 @@ enum CodingHarnessCatalog {
     case "codex-cli", "codex_cli": return "codex"
     case "open-code", "open_code": return "opencode"
     case "anti-gravity", "agy": return "antigravity"
+    case "cursor-ide", "cursor_ide": return "cursor"
     default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
   }
@@ -208,18 +234,339 @@ enum CodingHarnessCatalog {
   }
 }
 
+// MARK: - Paseo Cutover & Migration Audit Models (Lenient Decodable)
+
+struct PaseoScheduleTransferSummary: Decodable, Equatable, Sendable {
+  let found: Int
+  let imported: Int
+  let skipped: Int
+
+  enum CodingKeys: String, CodingKey { case found, imported, skipped }
+
+  init(found: Int = 0, imported: Int = 0, skipped: Int = 0) {
+    self.found = found
+    self.imported = imported
+    self.skipped = skipped
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    found = (try? c.decodeIfPresent(Int.self, forKey: .found)) ?? 0
+    imported = (try? c.decodeIfPresent(Int.self, forKey: .imported)) ?? 0
+    skipped = (try? c.decodeIfPresent(Int.self, forKey: .skipped)) ?? 0
+  }
+}
+
+struct PaseoTakeoverResponse: Decodable, Equatable, Sendable {
+  let ok: Bool
+  let hostNodeId: String?
+  let directRunnerEnabled: Bool?
+  let promoted: Int
+  let alreadyDirect: Int
+  let skipped: Int
+  let skippedReasons: [String: Int]?
+  let queuesMigrated: Int?
+  let schedules: PaseoScheduleTransferSummary?
+  let suppressedPaseoRefs: Int?
+  let promotedChatIds: [String]?
+
+  enum CodingKeys: String, CodingKey {
+    case ok, hostNodeId, directRunnerEnabled, promoted, alreadyDirect, skipped
+    case skippedReasons, queuesMigrated, schedules, suppressedPaseoRefs, promotedChatIds
+  }
+
+  init(
+    ok: Bool = false,
+    hostNodeId: String? = nil,
+    directRunnerEnabled: Bool? = nil,
+    promoted: Int = 0,
+    alreadyDirect: Int = 0,
+    skipped: Int = 0,
+    skippedReasons: [String: Int]? = nil,
+    queuesMigrated: Int? = nil,
+    schedules: PaseoScheduleTransferSummary? = nil,
+    suppressedPaseoRefs: Int? = nil,
+    promotedChatIds: [String]? = nil
+  ) {
+    self.ok = ok
+    self.hostNodeId = hostNodeId
+    self.directRunnerEnabled = directRunnerEnabled
+    self.promoted = promoted
+    self.alreadyDirect = alreadyDirect
+    self.skipped = skipped
+    self.skippedReasons = skippedReasons
+    self.queuesMigrated = queuesMigrated
+    self.schedules = schedules
+    self.suppressedPaseoRefs = suppressedPaseoRefs
+    self.promotedChatIds = promotedChatIds
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+    hostNodeId = try? c.decodeIfPresent(String.self, forKey: .hostNodeId)
+    directRunnerEnabled = try? c.decodeIfPresent(Bool.self, forKey: .directRunnerEnabled)
+    promoted = (try? c.decodeIfPresent(Int.self, forKey: .promoted)) ?? 0
+    alreadyDirect = (try? c.decodeIfPresent(Int.self, forKey: .alreadyDirect)) ?? 0
+    skipped = (try? c.decodeIfPresent(Int.self, forKey: .skipped)) ?? 0
+    skippedReasons = try? c.decodeIfPresent([String: Int].self, forKey: .skippedReasons)
+    queuesMigrated = try? c.decodeIfPresent(Int.self, forKey: .queuesMigrated)
+    schedules = try? c.decodeIfPresent(PaseoScheduleTransferSummary.self, forKey: .schedules)
+    suppressedPaseoRefs = try? c.decodeIfPresent(Int.self, forKey: .suppressedPaseoRefs)
+    promotedChatIds = try? c.decodeIfPresent([String].self, forKey: .promotedChatIds)
+  }
+}
+
+struct CodingChatTakeoverResponse: Decodable, Equatable, Sendable {
+  let ok: Bool
+  let chat: CodingChat?
+  let nativeSessionId: String?
+  let resumeCommand: String?
+
+  enum CodingKeys: String, CodingKey { case ok, chat, nativeSessionId, resumeCommand }
+
+  init(ok: Bool = false, chat: CodingChat? = nil, nativeSessionId: String? = nil, resumeCommand: String? = nil) {
+    self.ok = ok
+    self.chat = chat
+    self.nativeSessionId = nativeSessionId
+    self.resumeCommand = resumeCommand
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+    chat = try? c.decodeIfPresent(CodingChat.self, forKey: .chat)
+    nativeSessionId = try? c.decodeIfPresent(String.self, forKey: .nativeSessionId)
+    resumeCommand = try? c.decodeIfPresent(String.self, forKey: .resumeCommand)
+  }
+}
+
+struct PaseoAuditSourceSummary: Decodable, Equatable, Sendable {
+  let available: Bool
+  let totalAgents: Int
+  let activeAgents: Int
+  let runningAgents: Int
+  let archivedAgents: Int
+  let byProvider: [String: Int]?
+  let schedulesCount: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case available, totalAgents, activeAgents, runningAgents, archivedAgents, byProvider, schedulesCount
+  }
+
+  init(
+    available: Bool = false,
+    totalAgents: Int = 0,
+    activeAgents: Int = 0,
+    runningAgents: Int = 0,
+    archivedAgents: Int = 0,
+    byProvider: [String: Int]? = nil,
+    schedulesCount: Int? = nil
+  ) {
+    self.available = available
+    self.totalAgents = totalAgents
+    self.activeAgents = activeAgents
+    self.runningAgents = runningAgents
+    self.archivedAgents = archivedAgents
+    self.byProvider = byProvider
+    self.schedulesCount = schedulesCount
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    available = (try? c.decodeIfPresent(Bool.self, forKey: .available)) ?? false
+    totalAgents = (try? c.decodeIfPresent(Int.self, forKey: .totalAgents)) ?? 0
+    activeAgents = (try? c.decodeIfPresent(Int.self, forKey: .activeAgents)) ?? 0
+    runningAgents = (try? c.decodeIfPresent(Int.self, forKey: .runningAgents)) ?? 0
+    archivedAgents = (try? c.decodeIfPresent(Int.self, forKey: .archivedAgents)) ?? 0
+    byProvider = try? c.decodeIfPresent([String: Int].self, forKey: .byProvider)
+    schedulesCount = try? c.decodeIfPresent(Int.self, forKey: .schedulesCount)
+  }
+}
+
+struct PaseoAuditOpenAGISummary: Decodable, Equatable, Sendable {
+  let totalChats: Int
+  let importedFromPaseo: Int
+  let chatsWithMessages: Int
+  let totalEvents: Int
+  let directOwned: Int
+  let linkedLive: Int
+  let historyOnly: Int
+  let byProvider: [String: Int]?
+  let schedulesImported: Int?
+  let directRunnerAllowedNodes: [String]?
+
+  enum CodingKeys: String, CodingKey {
+    case totalChats, importedFromPaseo, chatsWithMessages, totalEvents
+    case directOwned, linkedLive, historyOnly, byProvider, schedulesImported, directRunnerAllowedNodes
+  }
+
+  init(
+    totalChats: Int = 0,
+    importedFromPaseo: Int = 0,
+    chatsWithMessages: Int = 0,
+    totalEvents: Int = 0,
+    directOwned: Int = 0,
+    linkedLive: Int = 0,
+    historyOnly: Int = 0,
+    byProvider: [String: Int]? = nil,
+    schedulesImported: Int? = nil,
+    directRunnerAllowedNodes: [String]? = nil
+  ) {
+    self.totalChats = totalChats
+    self.importedFromPaseo = importedFromPaseo
+    self.chatsWithMessages = chatsWithMessages
+    self.totalEvents = totalEvents
+    self.directOwned = directOwned
+    self.linkedLive = linkedLive
+    self.historyOnly = historyOnly
+    self.byProvider = byProvider
+    self.schedulesImported = schedulesImported
+    self.directRunnerAllowedNodes = directRunnerAllowedNodes
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    totalChats = (try? c.decodeIfPresent(Int.self, forKey: .totalChats)) ?? 0
+    importedFromPaseo = (try? c.decodeIfPresent(Int.self, forKey: .importedFromPaseo)) ?? 0
+    chatsWithMessages = (try? c.decodeIfPresent(Int.self, forKey: .chatsWithMessages)) ?? 0
+    totalEvents = (try? c.decodeIfPresent(Int.self, forKey: .totalEvents)) ?? 0
+    directOwned = (try? c.decodeIfPresent(Int.self, forKey: .directOwned)) ?? 0
+    linkedLive = (try? c.decodeIfPresent(Int.self, forKey: .linkedLive)) ?? 0
+    historyOnly = (try? c.decodeIfPresent(Int.self, forKey: .historyOnly)) ?? 0
+    byProvider = try? c.decodeIfPresent([String: Int].self, forKey: .byProvider)
+    schedulesImported = try? c.decodeIfPresent(Int.self, forKey: .schedulesImported)
+    directRunnerAllowedNodes = try? c.decodeIfPresent([String].self, forKey: .directRunnerAllowedNodes)
+  }
+}
+
+struct PaseoAuditDedupeSummary: Decodable, Equatable, Sendable {
+  let suppressedPaseoRefs: Int
+  let activeNativeFleetThreads: Int
+
+  enum CodingKeys: String, CodingKey { case suppressedPaseoRefs, activeNativeFleetThreads }
+
+  init(suppressedPaseoRefs: Int = 0, activeNativeFleetThreads: Int = 0) {
+    self.suppressedPaseoRefs = suppressedPaseoRefs
+    self.activeNativeFleetThreads = activeNativeFleetThreads
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    suppressedPaseoRefs = (try? c.decodeIfPresent(Int.self, forKey: .suppressedPaseoRefs)) ?? 0
+    activeNativeFleetThreads = (try? c.decodeIfPresent(Int.self, forKey: .activeNativeFleetThreads)) ?? 0
+  }
+}
+
+struct PaseoAuditUntransferredItem: Decodable, Equatable, Identifiable, Sendable {
+  let externalId: String?
+  let title: String?
+  let provider: String?
+  let reason: String?
+
+  var id: String {
+    let ext = externalId ?? ""
+    let ttl = title ?? ""
+    let rsn = reason ?? ""
+    return "\(ext)|\(ttl)|\(rsn)"
+  }
+
+  enum CodingKeys: String, CodingKey { case externalId, title, provider, reason }
+
+  init(externalId: String? = nil, title: String? = nil, provider: String? = nil, reason: String? = nil) {
+    self.externalId = externalId
+    self.title = title
+    self.provider = provider
+    self.reason = reason
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    externalId = try? c.decodeIfPresent(String.self, forKey: .externalId)
+    title = try? c.decodeIfPresent(String.self, forKey: .title)
+    provider = try? c.decodeIfPresent(String.self, forKey: .provider)
+    reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+  }
+}
+
+struct PaseoMigrationAudit: Decodable, Equatable, Sendable {
+  let ok: Bool
+  let generatedAt: String?
+  let paseo: PaseoAuditSourceSummary?
+  let openagi: PaseoAuditOpenAGISummary?
+  let deduplication: PaseoAuditDedupeSummary?
+  let untransferredSample: [PaseoAuditUntransferredItem]?
+
+  enum CodingKeys: String, CodingKey {
+    case ok, generatedAt, paseo, openagi, deduplication, untransferredSample
+  }
+
+  init(
+    ok: Bool = false,
+    generatedAt: String? = nil,
+    paseo: PaseoAuditSourceSummary? = nil,
+    openagi: PaseoAuditOpenAGISummary? = nil,
+    deduplication: PaseoAuditDedupeSummary? = nil,
+    untransferredSample: [PaseoAuditUntransferredItem]? = nil
+  ) {
+    self.ok = ok
+    self.generatedAt = generatedAt
+    self.paseo = paseo
+    self.openagi = openagi
+    self.deduplication = deduplication
+    self.untransferredSample = untransferredSample
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+    generatedAt = try? c.decodeIfPresent(String.self, forKey: .generatedAt)
+    paseo = try? c.decodeIfPresent(PaseoAuditSourceSummary.self, forKey: .paseo)
+    openagi = try? c.decodeIfPresent(PaseoAuditOpenAGISummary.self, forKey: .openagi)
+    deduplication = try? c.decodeIfPresent(PaseoAuditDedupeSummary.self, forKey: .deduplication)
+    untransferredSample = try? c.decodeIfPresent([PaseoAuditUntransferredItem].self, forKey: .untransferredSample)
+  }
+}
+
+private struct CodingEventsPageResponse: Decodable {
+  let chatId: String
+  let events: [CodingEvent]
+  let hasMore: Bool
+  let oldestSeq: Int?
+  let newestSeq: Int?
+
+  enum CodingKeys: String, CodingKey { case chatId, events, hasMore, oldestSeq, newestSeq }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    chatId = (try? c.decodeIfPresent(String.self, forKey: .chatId)) ?? ""
+    events = (try? c.decodeIfPresent([CodingEvent].self, forKey: .events)) ?? []
+    hasMore = (try? c.decodeIfPresent(Bool.self, forKey: .hasMore)) ?? false
+    oldestSeq = try? c.decodeIfPresent(Int.self, forKey: .oldestSeq)
+    newestSeq = try? c.decodeIfPresent(Int.self, forKey: .newestSeq)
+  }
+}
+
 @MainActor
 final class CodingWorkspaceClient: ObservableObject {
   static let shared = CodingWorkspaceClient()
+  static let initialEventsPageLimit = 40
+  static let olderEventsPageLimit = 50
 
   @Published var projects: [CodingProject] = []
   @Published var chats: [CodingChat] = []
   @Published var fetchedChatsById: [String: CodingChat] = [:]
   @Published var eventsByChat: [String: [CodingEvent]] = [:]
   @Published var hasMoreEventsByChat: [String: Bool] = [:]
+  @Published var loadingOlderEvents: Set<String> = []
   @Published var searchHits: [CodingSearchHit] = []
   @Published var importPreview: CodingImportPreview? = nil
   @Published var lastImportJob: CodingImportJob? = nil
+  @Published var isTakingOver: Bool = false
+  @Published var lastTakeoverResult: PaseoTakeoverResponse? = nil
+  @Published var migrationAudit: PaseoMigrationAudit? = nil
+  @Published var isAuditingMigration: Bool = false
+  @Published var takingOverChatIds: Set<String> = []
   @Published var discoveredHarnesses: [String: CodingDiscoveredHarness] = [:]
   @Published var discoveredRemoteDaemons: [CodingDiscoveredRemoteDaemon] = []
   @Published var isDiscovering = false
@@ -238,6 +585,7 @@ final class CodingWorkspaceClient: ObservableObject {
   private var chatsRequestGeneration: Int = 0
   private var searchRequestGeneration: Int = 0
   private var eventsRequestGenerationByChat: [String: Int] = [:]
+  private var oldestSeqByChat: [String: Int] = [:]
 
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
 
@@ -386,21 +734,56 @@ final class CodingWorkspaceClient: ObservableObject {
     return next
   }
 
-  func loadEvents(chatId: String, beforeSeq: Int? = nil) async {
-    let generation = nextEventsGeneration(for: chatId)
-    await loadEvents(chatId: chatId, beforeSeq: beforeSeq, generation: generation)
+  /// Pure, deterministic prepend-merge for older coding chat event pages.
+  /// Deduplicates by `eventId` (preserving existing entries) and orders by `seq`.
+  nonisolated static func mergePrependedEvents(_ older: [CodingEvent], into existing: [CodingEvent]) -> [CodingEvent] {
+    guard !older.isEmpty else { return existing }
+    var seen = Set(existing.map(\.eventId))
+    var uniqueOlder: [CodingEvent] = []
+    uniqueOlder.reserveCapacity(older.count)
+    for event in older {
+      if seen.insert(event.eventId).inserted {
+        uniqueOlder.append(event)
+      }
+    }
+    guard !uniqueOlder.isEmpty else { return existing }
+    return (uniqueOlder + existing).sorted { lhs, rhs in
+      if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+      return lhs.eventId < rhs.eventId
+    }
   }
 
-  private func loadEvents(chatId: String, beforeSeq: Int?, generation: Int) async {
+  func loadEvents(chatId: String, beforeSeq: Int? = nil, limit: Int? = nil) async {
+    let generation = nextEventsGeneration(for: chatId)
+    let resolvedLimit = limit ?? (beforeSeq == nil ? Self.initialEventsPageLimit : Self.olderEventsPageLimit)
+    await loadEvents(chatId: chatId, beforeSeq: beforeSeq, limit: resolvedLimit, generation: generation)
+  }
+
+  /// Lazily fetches the next older page (`limit=50&beforeSeq=<firstSeq>`) and
+  /// prepends deduplicated events while updating `hasMoreEventsByChat[chatId]`.
+  func loadOlderEvents(chatId: String) async {
+    guard !loadingOlderEvents.contains(chatId) else { return }
+    let firstSeq = oldestSeqByChat[chatId] ?? eventsByChat[chatId]?.first?.seq
+    guard let firstSeq else {
+      hasMoreEventsByChat[chatId] = false
+      return
+    }
+    loadingOlderEvents.insert(chatId)
+    defer { loadingOlderEvents.remove(chatId) }
+    let generation = nextEventsGeneration(for: chatId)
+    await loadEvents(chatId: chatId, beforeSeq: firstSeq, limit: Self.olderEventsPageLimit, generation: generation)
+  }
+
+  private func loadEvents(chatId: String, beforeSeq: Int?, limit: Int, generation: Int) async {
     do {
-      let query = beforeSeq.map { "?beforeSeq=\($0)&limit=100" } ?? "?limit=100"
-      let res = try await request(CodingEventsResponse.self, path: "/coding/api/chats/\(chatId)/events\(query)")
+      let query = beforeSeq.map { "?limit=\(limit)&beforeSeq=\($0)" } ?? "?limit=\(limit)"
+      let res = try await request(CodingEventsPageResponse.self, path: "/coding/api/chats/\(chatId)/events\(query)")
       guard generation == eventsRequestGenerationByChat[chatId] else { return }
       if beforeSeq != nil, let existing = eventsByChat[chatId] {
-        let seen = Set(existing.map(\.eventId))
-        let older = res.events.filter { !seen.contains($0.eventId) }
-        eventsByChat[chatId] = older + existing
-        hasMoreEventsByChat[chatId] = res.hasMore
+        let merged = Self.mergePrependedEvents(res.events, into: existing)
+        eventsByChat[chatId] = merged
+        oldestSeqByChat[chatId] = res.oldestSeq ?? merged.first?.seq
+        hasMoreEventsByChat[chatId] = res.events.isEmpty ? false : res.hasMore
       } else if let existing = eventsByChat[chatId], !existing.isEmpty {
         // Only merge with cached history when the incoming tail overlaps or is contiguous
         // with the cached range; when >1 page of new events creates a sequence gap, reset to
@@ -411,16 +794,22 @@ final class CodingWorkspaceClient: ObservableObject {
         if isContiguous {
           let incomingIds = Set(res.events.map(\.eventId))
           let retainedOlder = existing.filter { !incomingIds.contains($0.eventId) }
-          eventsByChat[chatId] = (retainedOlder + res.events).sorted { $0.seq < $1.seq }
+          let merged = (retainedOlder + res.events).sorted { $0.seq < $1.seq }
+          eventsByChat[chatId] = merged
           if retainedOlder.isEmpty {
+            oldestSeqByChat[chatId] = res.oldestSeq ?? merged.first?.seq
             hasMoreEventsByChat[chatId] = res.hasMore
+          } else {
+            oldestSeqByChat[chatId] = merged.first?.seq
           }
         } else {
           eventsByChat[chatId] = res.events
+          oldestSeqByChat[chatId] = res.oldestSeq ?? res.events.first?.seq
           hasMoreEventsByChat[chatId] = res.hasMore
         }
       } else {
         eventsByChat[chatId] = res.events
+        oldestSeqByChat[chatId] = res.oldestSeq ?? res.events.first?.seq
         hasMoreEventsByChat[chatId] = res.hasMore
       }
     } catch {
@@ -436,7 +825,7 @@ final class CodingWorkspaceClient: ObservableObject {
     if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
       return true
     }
-    await loadEvents(chatId: chatId, beforeSeq: nil, generation: generation)
+    await loadEvents(chatId: chatId, beforeSeq: nil, limit: Self.initialEventsPageLimit, generation: generation)
     guard generation == eventsRequestGenerationByChat[chatId] else { return false }
     if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
       return true
@@ -444,10 +833,10 @@ final class CodingWorkspaceClient: ObservableObject {
     var pagesLoaded = 1
     while pagesLoaded < maxPages,
           hasMoreEventsByChat[chatId] == true,
-          let firstSeq = eventsByChat[chatId]?.first?.seq
+          let firstSeq = oldestSeqByChat[chatId] ?? eventsByChat[chatId]?.first?.seq
     {
       let beforeCount = eventsByChat[chatId]?.count ?? 0
-      await loadEvents(chatId: chatId, beforeSeq: firstSeq, generation: generation)
+      await loadEvents(chatId: chatId, beforeSeq: firstSeq, limit: Self.olderEventsPageLimit, generation: generation)
       guard generation == eventsRequestGenerationByChat[chatId] else { return false }
       pagesLoaded += 1
       if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
@@ -636,6 +1025,93 @@ final class CodingWorkspaceClient: ObservableObject {
     } catch {
       errorMessage = error.localizedDescription
       return false
+    }
+  }
+
+  /// Promotes Paseo agents to native OpenAGI direct-owned sessions and optionally
+  /// imports Paseo schedules (read-only on `~/.paseo`).
+  @discardableResult
+  func takeoverFromPaseo(
+    hostNodeId: String? = nil,
+    includeSchedules: Bool = true,
+    includeArchived: Bool = false,
+    enableDirectRunner: Bool = true
+  ) async -> PaseoTakeoverResponse? {
+    guard !isTakingOver else { return nil }
+    isTakingOver = true
+    errorMessage = nil
+    defer { isTakingOver = false }
+    do {
+      var body: [String: Any] = [
+        "includeSchedules": includeSchedules,
+        "includeArchived": includeArchived,
+        "enableDirectRunner": enableDirectRunner
+      ]
+      if let hostNodeId, !hostNodeId.isEmpty {
+        body["hostNodeId"] = hostNodeId
+      }
+      let res = try await request(
+        PaseoTakeoverResponse.self,
+        path: "/coding/api/paseo/takeover",
+        method: "POST",
+        body: body,
+        timeout: 180
+      )
+      lastTakeoverResult = res
+      await refreshCurrentScope()
+      return res
+    } catch {
+      errorMessage = error.localizedDescription
+      return nil
+    }
+  }
+
+  /// Promotes a single `linked_live` Paseo chat to native OpenAGI direct ownership.
+  @discardableResult
+  func takeoverChat(_ chatId: String, enableDirectRunner: Bool = true) async -> Bool {
+    guard !takingOverChatIds.contains(chatId) else { return false }
+    takingOverChatIds.insert(chatId)
+    errorMessage = nil
+    defer { takingOverChatIds.remove(chatId) }
+    do {
+      let encodedId = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
+      let res = try await request(
+        CodingChatTakeoverResponse.self,
+        path: "/coding/api/chats/\(encodedId)/takeover",
+        method: "POST",
+        body: ["enableDirectRunner": enableDirectRunner],
+        timeout: 60
+      )
+      if let updated = res.chat {
+        if let idx = chats.firstIndex(where: { $0.chatId == chatId }) {
+          chats[idx] = updated
+        }
+        fetchedChatsById[chatId] = updated
+      }
+      return res.ok
+    } catch {
+      errorMessage = error.localizedDescription
+      return false
+    }
+  }
+
+  /// Loads the live Paseo → OpenAGI transfer audit snapshot (`GET /coding/api/migration-audit`).
+  @discardableResult
+  func loadMigrationAudit() async -> PaseoMigrationAudit? {
+    isAuditingMigration = true
+    defer { isAuditingMigration = false }
+    do {
+      let res = try await request(
+        PaseoMigrationAudit.self,
+        path: "/coding/api/migration-audit",
+        method: "GET",
+        timeout: 30
+      )
+      migrationAudit = res
+      return res
+    } catch {
+      errorMessage = error.localizedDescription
+      return nil
     }
   }
 }
