@@ -38,3 +38,18 @@ final class SupervisorGlanceTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(SupervisorGlance.self, from: encoder.encode(a)), a)
     }
 }
+
+final class SupervisorWatchSnapshotGlanceTests: XCTestCase {
+    func testTheWatchSnapshotCarriesTheGlanceAndAnOlderPhonesSnapshotStillDecodes() throws {
+        var snapshot = SupervisorWatchSnapshot(hubReachable: true, cards: [])
+        snapshot.glance = SupervisorGlance(needsYou: 2, running: 4, waitingCi: 1, observedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let decoded = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: SupervisorWatchLink.encode(snapshot))
+        XCTAssertEqual(decoded?.glance?.countsLine, "2 need you · 4 running · 1 in CI")
+
+        var older = SupervisorWatchSnapshot(hubReachable: true, cards: [])
+        older.glance = nil
+        let decodedOlder = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: SupervisorWatchLink.encode(older))
+        XCTAssertNotNil(decodedOlder)
+        XCTAssertNil(decodedOlder?.glance, "no glance from an older iPhone: the complication says it has no counts")
+    }
+}
