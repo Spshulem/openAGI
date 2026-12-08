@@ -63,6 +63,49 @@ final class FleetChannelGroupingTests: XCTestCase {
     XCTAssertTrue(SupervisorChannelGrouping.shouldShowInOverlay(mode: "queue", raisedAtISO: nil, createdAtISO: nil, now: now))
   }
 
+  func testNormalizeProjectRejectsUUIDsHexHashesAndPromptSlugs() {
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "cea03720-07ac-4854-a123-0123456789ab"), "general")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "f9db4282-ce95-4560-8888-abcdef012345"), "general")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "can-you-use-the-buildbetter-mcp"), "general")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "check-for-explicitly-requested"), "general")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "unknown"), "general")
+    // Legitimate short hyphenated repo names still pass.
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "bb-recorder"), "bb-recorder")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "remote-dev-setup"), "remote-dev-setup")
+  }
+
+  func testStatusBucketGroupsOrganizesPaseoStyleBucketsWithProjectsAndThemes() {
+    let sessions = [
+      SupervisorSessionBrief(id: "s-input", project: "BuildBetter", theme: "Sales, CRM & Signals", title: "StayVista", state: "idle-no-pr", lastActivityISO: "2026-12-08T15:30:00Z"),
+      SupervisorSessionBrief(id: "s-fail", project: "ads", theme: "Sales, CRM & Signals", title: "Product Theory Book", state: "error", lastActivityISO: "2026-12-08T14:00:00Z"),
+      SupervisorSessionBrief(id: "s-fail2", project: "AIddiction", theme: "General", title: "AIddiction app", state: "idle-no-pr", lastActivityISO: "2026-12-08T12:00:00Z"),
+      SupervisorSessionBrief(id: "s-review", project: "openAGI", theme: "Mobile", title: "PR #558", state: "pr-not-ready", lastActivityISO: "2026-12-08T15:10:00Z"),
+      SupervisorSessionBrief(id: "s-work", project: "openAGI", theme: "AI Agents & Supervisor", title: "openagi supervisor probe", state: "running", lastActivityISO: "2026-12-08T15:49:00Z"),
+      SupervisorSessionBrief(id: "s-done", project: "BuildBetter", theme: "General", title: "Old completed chat", state: "done", lastActivityISO: "2026-12-07T08:00:00Z")
+    ]
+    let buckets = SupervisorChannelGrouping.statusBucketGroups(
+      from: sessions,
+      openQuestionThreadKeys: ["s-input"],
+      readyReviewThreadKeys: [],
+      failedThreadKeys: ["s-fail2"]
+    )
+    XCTAssertEqual(buckets.map(\.bucket), [.needsInput, .failed, .readyToReview, .working, .done])
+    XCTAssertEqual(buckets[0].sessionCount, 1)
+    XCTAssertEqual(buckets[0].projects.map(\.project), ["BuildBetter"])
+    XCTAssertEqual(buckets[0].projects[0].themes.first?.name, "Sales, CRM & Signals")
+
+    // Failed bucket has 2 projects sorted by recency (ads 14:00 before AIddiction 12:00)
+    // and AIddiction's "General" theme is flattened (name == nil).
+    XCTAssertEqual(buckets[1].sessionCount, 2)
+    XCTAssertEqual(buckets[1].projects.map(\.project), ["ads", "AIddiction"])
+    XCTAssertEqual(buckets[1].projects[0].themes.first?.name, "Sales, CRM & Signals")
+    XCTAssertNil(buckets[1].projects[1].themes.first?.name)
+
+    XCTAssertEqual(buckets[2].projects.map(\.project), ["openAGI"])
+    XCTAssertEqual(buckets[3].projects.map(\.project), ["openAGI"])
+    XCTAssertEqual(buckets[4].projects.map(\.project), ["BuildBetter"])
+  }
+
   func testWorkspaceChannelHidesSupervisorBottomDockOnNonSupervisorStages() {
     XCTAssertTrue(WorkspaceChannel.general.showsSupervisorBottomDock)
     XCTAssertTrue(WorkspaceChannel.project("openAGI").showsSupervisorBottomDock)

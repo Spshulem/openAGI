@@ -157,9 +157,114 @@ public struct SupervisorOverlapNotice: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum SupervisorWorkspaceStatusBucket: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case needsInput
+    case failed
+    case readyToReview
+    case working
+    case done
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .needsInput: return "Needs input"
+        case .failed: return "Failed"
+        case .readyToReview: return "Ready to review"
+        case .working: return "Working"
+        case .done: return "Done"
+        }
+    }
+}
+
+public struct SupervisorStatusThemeGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    /// Nil when flattened (sessions had only generic / default theme).
+    public let name: String?
+    public let sessions: [SupervisorSessionBrief]
+
+    public init(id: String, name: String?, sessions: [SupervisorSessionBrief]) {
+        self.id = id
+        self.name = name
+        self.sessions = sessions
+    }
+}
+
+public struct SupervisorStatusProjectGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let project: String
+    public let themes: [SupervisorStatusThemeGroup]
+    public let sessionCount: Int
+    public let latestActivityISO: String?
+
+    public init(
+        id: String,
+        project: String,
+        themes: [SupervisorStatusThemeGroup],
+        sessionCount: Int,
+        latestActivityISO: String? = nil
+    ) {
+        self.id = id
+        self.project = project
+        self.themes = themes
+        self.sessionCount = sessionCount
+        self.latestActivityISO = latestActivityISO
+    }
+}
+
+public struct SupervisorStatusBucketGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let bucket: SupervisorWorkspaceStatusBucket
+    public let projects: [SupervisorStatusProjectGroup]
+    public let sessionCount: Int
+
+    public init(
+        bucket: SupervisorWorkspaceStatusBucket,
+        projects: [SupervisorStatusProjectGroup],
+        sessionCount: Int
+    ) {
+        self.id = bucket.id
+        self.bucket = bucket
+        self.projects = projects
+        self.sessionCount = sessionCount
+    }
+}
+
 public enum SupervisorChannelGrouping {
+    private static let ignoredProjectNames: Set<String> = [
+        "general", "unknown", "null", "undefined", "none", "tmp", "temp",
+        "worktrees", "workspaces", "workspace", "home", "users", "dev"
+    ]
+
+    private static func isUUIDOrHexHash(_ s: String) -> Bool {
+        let lower = s.lowercased()
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdef-")
+        guard lower.unicodeScalars.allSatisfy({ hexChars.contains($0) }) else { return false }
+        let stripped = lower.replacingOccurrences(of: "-", with: "")
+        // Standard UUID (32 hex chars with dashes) or raw hex hash >= 16 chars
+        if stripped.count == 32 && lower.contains("-") { return true }
+        if stripped.count >= 16 && !lower.contains("-") { return true }
+        return false
+    }
+
+    private static func isPromptSlug(_ s: String) -> Bool {
+        let parts = s.split(separator: "-").filter { !$0.isEmpty }
+        // e.g. "can-you-use-the-buildbetter-mcp", "check-for-explicitly-requested"
+        return parts.count >= 4 && s.count >= 22
+    }
+
     private static func looksLikeProjectSlug(_ raw: String) -> Bool {
-        !raw.isEmpty && raw.count <= 36 && !raw.contains(": ") && !raw.contains(" ") && !raw.contains("(") && !raw.contains(")")
+        guard !raw.isEmpty, raw.count <= 36,
+              !raw.contains(": "), !raw.contains(" "),
+              !raw.contains("("), !raw.contains(")"),
+              !raw.hasPrefix("[") else {
+            return false
+        }
+        let lower = raw.lowercased()
+        if ignoredProjectNames.contains(lower) { return false }
+        if isUUIDOrHexHash(lower) { return false }
+        if isPromptSlug(lower) { return false }
+        return true
     }
 
     public static func normalizeProject(
@@ -671,6 +776,175 @@ public enum SupervisorChannelGrouping {
         }
         guard let iso, let date = parseFlexibleISO8601(iso) else { return true }
         return now.timeIntervalSince(date) < maxQueueAgeSeconds
+    }
+
+    public static func statusBucket(
+        for session: SupervisorSessionBrief,
+        openQuestionThreadKeys: Set<String> = [],
+        readyReviewThreadKeys: Set<String> = [],
+        failedThreadKeys: Set<String> = []
+    ) -> SupervisorWorkspaceStatusBucket {
+        let lower = session.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if openQuestionThreadKeys.contains(session.id)
+            || ["needs-human", "needs-input", "waiting", "waiting-human", "blocked-on-owner", "permission", "input"].contains(lower) {
+            return .needsInput
+        }
+        if failedThreadKeys.contains(session.id)
+            || ["error", "failed", "infra-blocked", "stalled", "aborted", "crashed", "ci-failed", "blocked"].contains(lower) {
+            return .failed
+        }
+        if readyReviewThreadKeys.contains(session.id)
+            || ["ready", "ready-needs-human", "pr-ready", "pr-not-ready", "ready-to-review", "review", "completed"].contains(lower) {
+            return .readyToReview
+        }
+        if ["running", "initializing", "working", "waiting-ci", "in-progress", "active"].contains(lower) {
+            return .working
+        }
+        return .done
+    }
+
+    /// Paseo-style Workspaces grouping: 5 canonical status buckets
+    /// (Needs input, Failed, Ready to review, Working, Done), and within each
+    /// bucket only projects that actually contain sessions — organized by
+    /// Project → optional non-generic Theme → Sessions sorted by recency.
+    public static func statusBucketGroups(
+        from sessions: [SupervisorSessionBrief],
+        openQuestionThreadKeys: Set<String> = [],
+        readyReviewThreadKeys: Set<String> = [],
+        failedThreadKeys: Set<String> = [],
+        displayMap: [String: String] = [:],
+        pinnedProjects: Set<String> = []
+    ) -> [SupervisorStatusBucketGroup] {
+        let pinnedNorm = Set(
+            pinnedProjects
+                .map { normalizeProject(explicit: $0).lowercased() }
+                .filter { !$0.isEmpty && $0 != "general" }
+        )
+
+        var byBucket: [SupervisorWorkspaceStatusBucket: [SupervisorSessionBrief]] = [:]
+        for session in sessions {
+            let bucket = statusBucket(
+                for: session,
+                openQuestionThreadKeys: openQuestionThreadKeys,
+                readyReviewThreadKeys: readyReviewThreadKeys,
+                failedThreadKeys: failedThreadKeys
+            )
+            byBucket[bucket, default: []].append(session)
+        }
+
+        func recencyCompare(_ lhs: SupervisorSessionBrief, _ rhs: SupervisorSessionBrief) -> Bool {
+            let l = lhs.lastActivityISO ?? ""
+            let r = rhs.lastActivityISO ?? ""
+            if l != r { return l > r }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+
+        func cleanThemeName(_ session: SupervisorSessionBrief, projectName: String) -> String? {
+            let rawTheme = session.theme.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fromSub = subchannelLeaf(session.subchannel)
+            let candidate = (!rawTheme.isEmpty && rawTheme.caseInsensitiveCompare("General") != .orderedSame && rawTheme.caseInsensitiveCompare("General & Standalone") != .orderedSame)
+                ? rawTheme
+                : fromSub
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.caseInsensitiveCompare("General") != .orderedSame,
+                  trimmed.caseInsensitiveCompare("General & Standalone") != .orderedSame,
+                  trimmed.caseInsensitiveCompare(projectName) != .orderedSame else {
+                return nil
+            }
+            return trimmed
+        }
+
+        return SupervisorWorkspaceStatusBucket.allCases.map { bucket in
+            let bucketSessions = byBucket[bucket] ?? []
+            var byProjectKey: [String: [SupervisorSessionBrief]] = [:]
+            var projectLabels: [String: String] = [:]
+
+            for s in bucketSessions {
+                let norm = normalizeProject(explicit: s.project, cwd: s.cwd)
+                let pKey = norm.lowercased()
+                let label = pKey == "general" ? "General" : (displayMap[pKey] ?? norm)
+                if projectLabels[pKey] == nil || prefersProjectDisplayName(label, over: projectLabels[pKey] ?? "") {
+                    projectLabels[pKey] = label
+                }
+                byProjectKey[pKey, default: []].append(s)
+            }
+
+            let projectGroups: [SupervisorStatusProjectGroup] = byProjectKey.map { pKey, pSessions in
+                let projName = projectLabels[pKey] ?? pKey
+                let sortedSessions = pSessions.sorted(by: recencyCompare)
+                let latestISO = sortedSessions.compactMap(\.lastActivityISO).max()
+
+                var themedBuckets: [String: (label: String, sessions: [SupervisorSessionBrief])] = [:]
+                var unthemed: [SupervisorSessionBrief] = []
+                for s in sortedSessions {
+                    if let themeName = cleanThemeName(s, projectName: projName) {
+                        let tKey = canonicalSubchannelKey(themeName)
+                        let effectiveKey = tKey.isEmpty ? themeName.lowercased() : tKey
+                        if var existing = themedBuckets[effectiveKey] {
+                            existing.sessions.append(s)
+                            themedBuckets[effectiveKey] = existing
+                        } else {
+                            themedBuckets[effectiveKey] = (label: themeName, sessions: [s])
+                        }
+                    } else {
+                        unthemed.append(s)
+                    }
+                }
+
+                var themeGroups: [SupervisorStatusThemeGroup] = themedBuckets
+                    .sorted { lhs, rhs in
+                        let lMax = lhs.value.sessions.compactMap(\.lastActivityISO).max() ?? ""
+                        let rMax = rhs.value.sessions.compactMap(\.lastActivityISO).max() ?? ""
+                        if lMax != rMax { return lMax > rMax }
+                        return lhs.value.label.localizedCaseInsensitiveCompare(rhs.value.label) == .orderedAscending
+                    }
+                    .map { tKey, entry in
+                        SupervisorStatusThemeGroup(
+                            id: "\(bucket.id):\(pKey):\(tKey)",
+                            name: entry.label,
+                            sessions: entry.sessions
+                        )
+                    }
+
+                if !unthemed.isEmpty {
+                    themeGroups.append(
+                        SupervisorStatusThemeGroup(
+                            id: "\(bucket.id):\(pKey):_general",
+                            name: nil,
+                            sessions: unthemed
+                        )
+                    )
+                }
+
+                return SupervisorStatusProjectGroup(
+                    id: "\(bucket.id):\(pKey)",
+                    project: projName,
+                    themes: themeGroups,
+                    sessionCount: sortedSessions.count,
+                    latestActivityISO: latestISO
+                )
+            }
+            .sorted { lhs, rhs in
+                let lGen = lhs.project.caseInsensitiveCompare("General") == .orderedSame
+                let rGen = rhs.project.caseInsensitiveCompare("General") == .orderedSame
+                if lGen != rGen { return !lGen }
+                let lISO = lhs.latestActivityISO ?? ""
+                let rISO = rhs.latestActivityISO ?? ""
+                if lISO != rISO { return lISO > rISO }
+                let lPin = pinnedNorm.contains(lhs.project.lowercased())
+                let rPin = pinnedNorm.contains(rhs.project.lowercased())
+                if lPin != rPin { return lPin }
+                return lhs.project.localizedCaseInsensitiveCompare(rhs.project) == .orderedAscending
+            }
+
+            return SupervisorStatusBucketGroup(
+                bucket: bucket,
+                projects: projectGroups,
+                sessionCount: bucketSessions.count
+            )
+        }
     }
 
     private static func parseFlexibleISO8601(_ string: String) -> Date? {

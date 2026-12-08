@@ -37,6 +37,8 @@ import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
 import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
 import { readLiveClaudePeers } from "./coding/importers/claude.js";
+import { runImport as runCodingImport } from "./coding/importers/index.js";
+import { batchPaseoTakeover } from "./coding/takeover.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
 import { CodingApprovalStore } from "./coding/approvals.js";
@@ -1173,6 +1175,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let closing = false;
   let tickerHandle = null;
   let heartbeatHandle = null;
+  let paseoDeltaSyncHandle = null;
   let nodeControlWorker = null;
   let computerExecutor = null;
   let imessageNodeCapability = null;
@@ -5621,6 +5624,58 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               ...(Number.isFinite(options.codingPaseoRetryDelayMs) ? { retryDelayMs: options.codingPaseoRetryDelayMs } : {})
             });
           }
+          // Periodic lightweight Paseo delta-sync while Paseo is still present locally,
+          // keeping transferred/active chats fresh without manual re-import.
+          const paseoDeltaSyncEnabled = options.codingPaseoDeltaSync !== false
+            && process.env.NODE_ENV !== "test"
+            && process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC !== "1";
+          if (paseoDeltaSyncEnabled) {
+            const paseoHomeDir = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
+            let deltaSyncInFlight = false;
+            let lastDeltaSyncMs = Date.now() - 15 * 60_000;
+            const runPaseoDeltaSync = async () => {
+              if (closing || deltaSyncInFlight) return;
+              if (!fsSync.existsSync(path.join(paseoHomeDir, "agents"))) return;
+              const storeNow = runtime.getCodingStore?.();
+              if (!storeNow) return;
+              deltaSyncInFlight = true;
+              const sinceIso = new Date(Math.max(0, lastDeltaSyncMs - 5 * 60_000)).toISOString();
+              const startedMs = Date.now();
+              try {
+                const localId = localIdentity?.nodeId ?? "local";
+                const job = await runCodingImport({
+                  store: storeNow,
+                  hostNodeId: localId,
+                  sources: ["paseo"],
+                  selection: { since: sinceIso }
+                });
+                lastDeltaSyncMs = startedMs;
+                if ((job?.counts?.newChats ?? 0) > 0) {
+                  const hasTransferred = storeNow.listChats?.({ includeArchived: true, limit: 500 })
+                    ?.some((c) => c?.executionState === "direct_owned" && c?.executionBinding?.transferredFrom === "paseo");
+                  if (hasTransferred) {
+                    batchPaseoTakeover({
+                      store: storeNow,
+                      directRunner: getCodingDirectRunner(),
+                      chatQueue: getCodingChatQueue(),
+                      fleetSupervisor: runtime.fleetSupervisor ?? null,
+                      paseoHome: paseoHomeDir,
+                      cronJobsPath: path.join(dataDir, "cron", "jobs.json"),
+                      hostNodeId: localId,
+                      localHostNodeId: localId,
+                      includeSchedules: false,
+                      enableDirectRunner: true
+                    });
+                  }
+                }
+              } catch { /* non-fatal background sync */ } finally {
+                deltaSyncInFlight = false;
+              }
+            };
+            const deltaIntervalMs = Math.max(30_000, Number(options.codingPaseoDeltaSyncIntervalMs) || 90_000);
+            paseoDeltaSyncHandle = setInterval(() => { runPaseoDeltaSync().catch(() => {}); }, deltaIntervalMs);
+            paseoDeltaSyncHandle.unref?.();
+          }
           // Resume durable coding chat queues persisted prior to restart (marking
           // previously in-flight items interrupted_by_restart without replaying,
           // preserving interruption blocks, and draining safely unstarted queued items).
@@ -5653,6 +5708,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         approvalContinuationTimers.clear();
         if (tickerHandle) clearInterval(tickerHandle);
         if (heartbeatHandle) clearInterval(heartbeatHandle);
+        if (paseoDeltaSyncHandle) clearInterval(paseoDeltaSyncHandle);
         for (const client of sseClients) try { client.end(); } catch { /* ignore */ }
         sseClients.clear();
         const channelsStopped = channels?.stop?.();
