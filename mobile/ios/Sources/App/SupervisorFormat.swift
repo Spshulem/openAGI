@@ -625,6 +625,57 @@ enum SupervisorFormat {
         guard let first = text.first else { return text }
         return first.uppercased() + text.dropFirst()
     }
+
+    /// Merges canonical `/coding/api/search` transcript hits (Antigravity, Codex,
+    /// Claude, Conductor, Paseo, OpenCode) into `/fleet/api/search` results,
+    /// deduplicating by thread key (`coding:<chatId>`) and chatId suffix so mobile
+    /// search has full parity with desktop Command-K.
+    static func mergeCodingSearchHits(
+        _ codingHits: [CodingSearchHit],
+        into fleetHits: [FleetSearchHit]
+    ) -> [FleetSearchHit] {
+        guard !codingHits.isEmpty else { return fleetHits }
+        var out = fleetHits
+        var seenKeys = Set(fleetHits.map { $0.key.lowercased() })
+        var seenChatIDs = Set<String>()
+
+        for hit in codingHits {
+            let trimmedChatID = hit.chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedChatID.isEmpty, seenChatIDs.insert(trimmedChatID.lowercased()).inserted else { continue }
+            let syntheticKey = "coding:\(trimmedChatID)"
+            let lowerKey = syntheticKey.lowercased()
+            let lowerChatID = trimmedChatID.lowercased()
+            if seenKeys.contains(lowerKey)
+                || seenKeys.contains(lowerChatID)
+                || seenKeys.contains(where: { $0.hasSuffix(":" + lowerChatID) }) {
+                continue
+            }
+            seenKeys.insert(lowerKey)
+            let cleanedSnippet = hit.snippet
+                .replacingOccurrences(of: "<mark>", with: "")
+                .replacingOccurrences(of: "</mark>", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceDisplay = MobileSearchRanking.sourceBadge(forKey: trimmedChatID, sourceKind: hit.sourceKind)
+                ?? (hit.sourceKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Imported" : hit.sourceKind.capitalized)
+            let title = cleanedSnippet.isEmpty
+                ? "Imported \(sourceDisplay) chat"
+                : String(cleanedSnippet.prefix(72))
+            out.append(FleetSearchHit(
+                key: syntheticKey,
+                title: title,
+                workspace: sourceDisplay,
+                repo: nil,
+                branch: nil,
+                state: hit.archived ? "archived" : "idle",
+                health: nil,
+                snippet: cleanedSnippet.isEmpty ? nil : cleanedSnippet,
+                prRef: nil,
+                score: nil,
+                live: false
+            ))
+        }
+        return out
+    }
 }
 
 /// The two ways to put a decision card away. Later snoozes it and the hub

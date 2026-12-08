@@ -135,4 +135,104 @@ final class NeedsYouListDetailTests: XCTestCase {
         XCTAssertTrue(actions.canReply)
         XCTAssertTrue(actions.decisions.isEmpty, "never sent as an answer without the typed reply")
     }
+
+    func testCardActionDecodesOptionalInputHintsAndDetectsInputSeekingPlaceholders() throws {
+        let withHints = try JSONDecoder().decode(SupervisorCardAction.self, from: Data("""
+            {
+                "op": "answer",
+                "label": "Choose a domain",
+                "value": "choose_domain",
+                "requiresInput": true,
+                "inputPrompt": "Which domain should we configure?",
+                "inputPlaceholder": "share.buildbetter.app"
+            }
+            """.utf8))
+        XCTAssertEqual(withHints.requiresInput, true)
+        XCTAssertEqual(withHints.inputPrompt, "Which domain should we configure?")
+        XCTAssertEqual(withHints.inputPlaceholder, "share.buildbetter.app")
+        XCTAssertTrue(withHints.needsCustomInput)
+
+        let legacyApprove = try JSONDecoder().decode(SupervisorCardAction.self, from: Data("""
+            { "op": "answer", "label": "Approve", "value": "approve" }
+            """.utf8))
+        XCTAssertNil(legacyApprove.requiresInput)
+        XCTAssertFalse(legacyApprove.needsCustomInput)
+
+        let heuristicOwner = SupervisorCardAction(op: "answer", label: "Identify TikTok owner", value: "Identify TikTok owner")
+        XCTAssertTrue(heuristicOwner.needsCustomInput)
+
+        let card = SupervisorCard(id: "domain-card", headline: "Configure share domain", summary: "Pick a custom domain before deploy.")
+        let request = NeedsYouAnswerComposerRequest(card: card, action: withHints)
+        XCTAssertEqual(request.prompt, "Which domain should we configure?")
+        XCTAssertEqual(request.placeholder, "share.buildbetter.app")
+        XCTAssertEqual(request.contextSummary, "Pick a custom domain before deploy.")
+
+        let domainDefaultRequest = NeedsYouAnswerComposerRequest(card: card, action: nil)
+        XCTAssertEqual(domainDefaultRequest.prompt, "Provide your custom answer")
+        XCTAssertEqual(domainDefaultRequest.placeholder, "Type domain (e.g. share.buildbetter.app)…")
+
+        let genericCard = SupervisorCard(id: "generic-card", headline: "Approve rollout timing")
+        let genericRequest = NeedsYouAnswerComposerRequest(card: genericCard, action: nil)
+        XCTAssertEqual(genericRequest.prompt, "Provide your custom answer")
+        XCTAssertEqual(genericRequest.placeholder, "Type your answer…")
+    }
+
+    func testMergeCodingSearchHitsAddsImportedChatsAndDeduplicatesByThreadKey() {
+        let fleetHits = [
+            FleetSearchHit(key: "paseo:live-1", title: "Live Paseo thread", workspace: "openAGI", live: true),
+            FleetSearchHit(key: "coding:chat-already-present", title: "Already listed", workspace: "Codex", live: false),
+        ]
+        let codingHits = [
+            CodingSearchHit(
+                eventId: "ev-1",
+                chatId: "live-1",
+                projectId: "proj-1",
+                hostNodeId: "mac",
+                sourceKind: "paseo",
+                archived: false,
+                ts: "2026-12-08T12:00:00Z",
+                role: "assistant",
+                snippet: "Duplicate of live paseo thread"
+            ),
+            CodingSearchHit(
+                eventId: "ev-2",
+                chatId: "chat-already-present",
+                projectId: "proj-1",
+                hostNodeId: "mac",
+                sourceKind: "codex",
+                archived: false,
+                ts: "2026-12-08T11:00:00Z",
+                role: "assistant",
+                snippet: "Duplicate coding key"
+            ),
+            CodingSearchHit(
+                eventId: "ev-3",
+                chatId: "ag-99",
+                projectId: "proj-2",
+                hostNodeId: "mac",
+                sourceKind: "antigravity",
+                archived: true,
+                ts: "2026-12-08T10:00:00Z",
+                role: "assistant",
+                snippet: "Fixed <mark>OAuth</mark> callback in Antigravity session"
+            ),
+            CodingSearchHit(
+                eventId: "ev-4",
+                chatId: "ag-99",
+                projectId: "proj-2",
+                hostNodeId: "mac",
+                sourceKind: "antigravity",
+                archived: true,
+                ts: "2026-12-08T09:00:00Z",
+                role: "user",
+                snippet: "Second hit in same chat should dedupe"
+            ),
+        ]
+
+        let merged = SupervisorFormat.mergeCodingSearchHits(codingHits, into: fleetHits)
+        XCTAssertEqual(merged.map(\.key), ["paseo:live-1", "coding:chat-already-present", "coding:ag-99"])
+        XCTAssertEqual(merged.last?.workspace, "Antigravity")
+        XCTAssertEqual(merged.last?.state, "archived")
+        XCTAssertEqual(merged.last?.snippet, "Fixed OAuth callback in Antigravity session")
+    }
 }

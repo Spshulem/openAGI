@@ -324,6 +324,28 @@ public struct CodingSearchHit: Codable, Hashable, Identifiable, Sendable {
     public let snippet: String
 
     public var id: String { "\(chatId):\(eventId)" }
+
+    public init(
+        eventId: String,
+        chatId: String,
+        projectId: String = "",
+        hostNodeId: String = "local",
+        sourceKind: String = "paseo",
+        archived: Bool = false,
+        ts: String? = nil,
+        role: String = "assistant",
+        snippet: String = ""
+    ) {
+        self.eventId = eventId
+        self.chatId = chatId
+        self.projectId = projectId
+        self.hostNodeId = hostNodeId
+        self.sourceKind = sourceKind
+        self.archived = archived
+        self.ts = ts
+        self.role = role
+        self.snippet = snippet
+    }
 }
 
 public struct CodingImportCounts: Codable, Hashable, Sendable {

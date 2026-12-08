@@ -22,7 +22,14 @@ struct FleetDecisionButton: Equatable, Identifiable {
   let label: String
   let recommended: Bool
   let adminBypass: Bool
+  var requiresInput: Bool? = nil
+  var inputPrompt: String? = nil
+  var inputPlaceholder: String? = nil
   var id: String { value }
+
+  var needsCustomInput: Bool {
+    NeedsYouInputDetector.requiresCustomInput(label: label, explicitFlag: requiresInput)
+  }
 }
 
 /// What one decision card shows: its four parts, its answer buttons, and the
@@ -73,7 +80,10 @@ struct FleetDecisionPresentation: Equatable {
           value: option.value,
           label: buttonLabel(action?.label ?? option.label, adminBypass: bypass),
           recommended: recommended,
-          adminBypass: bypass
+          adminBypass: bypass,
+          requiresInput: action?.requiresInput ?? option.requiresInput,
+          inputPrompt: action?.inputPrompt ?? option.inputPrompt,
+          inputPlaceholder: action?.inputPlaceholder ?? option.inputPlaceholder
         ))
       }
     } else {
@@ -84,7 +94,10 @@ struct FleetDecisionPresentation: Equatable {
           value: value,
           label: buttonLabel(action.label ?? value, adminBypass: action.adminBypass),
           recommended: recommended,
-          adminBypass: action.adminBypass
+          adminBypass: action.adminBypass,
+          requiresInput: action.requiresInput,
+          inputPrompt: action.inputPrompt,
+          inputPlaceholder: action.inputPlaceholder
         ))
       }
     }
@@ -97,7 +110,15 @@ struct FleetDecisionPresentation: Equatable {
         // Exact spelling first; a case-only match counts when it is the only one.
         let loose = accepted.filter { normalized($0) == normalized(button.value) }
         guard let exact = accepted.first(where: { identity($0) == identity(button.value) }) ?? (loose.count == 1 ? loose[0] : nil) else { return nil }
-        return FleetDecisionButton(value: exact, label: button.label, recommended: button.recommended, adminBypass: button.adminBypass)
+        return FleetDecisionButton(
+          value: exact,
+          label: button.label,
+          recommended: button.recommended,
+          adminBypass: button.adminBypass,
+          requiresInput: button.requiresInput,
+          inputPrompt: button.inputPrompt,
+          inputPlaceholder: button.inputPlaceholder
+        )
       }
       for option in accepted where !candidates.contains(where: { identity($0.value) == identity(option) }) {
         candidates.append(FleetDecisionButton(value: option, label: question.label(for: option), recommended: false, adminBypass: false))
@@ -121,7 +142,15 @@ struct FleetDecisionPresentation: Equatable {
       guard button.recommended else { return button }
       defer { sawRecommended = true }
       return sawRecommended
-        ? FleetDecisionButton(value: button.value, label: button.label, recommended: false, adminBypass: button.adminBypass)
+        ? FleetDecisionButton(
+            value: button.value,
+            label: button.label,
+            recommended: false,
+            adminBypass: button.adminBypass,
+            requiresInput: button.requiresInput,
+            inputPrompt: button.inputPrompt,
+            inputPlaceholder: button.inputPlaceholder
+          )
         : button
     }
     let rest = marked.filter { !$0.recommended }
@@ -570,9 +599,16 @@ struct NeedsYouDecisionButtons: View {
               Text("Sending…")
             }
           } else {
-            Text(button.label)
-              .lineLimit(2)
-              .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 4) {
+              Text(button.label)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+              if button.needsCustomInput {
+                Image(systemName: "pencil.line")
+                  .font(.caption2.weight(.semibold))
+                  .accessibilityHidden(true)
+              }
+            }
           }
         }
         .accessibilityHint(hint)
@@ -580,6 +616,112 @@ struct NeedsYouDecisionButtons: View {
         if button.adminBypass { NeedsYouAdminBypassCaption() }
       }
     }
+  }
+}
+
+/// Prompt + placeholder metadata for an inline Needs You Answer Composer on macOS.
+struct NeedsYouInlineAnswerDraft: Equatable {
+  let prompt: String
+  let placeholder: String
+
+  static func forButton(_ button: FleetDecisionButton, headline: String? = nil) -> NeedsYouInlineAnswerDraft {
+    let prompt = NeedsYouInputDetector.suggestedPrompt(for: button.label, explicitPrompt: button.inputPrompt)
+    let explicitPlaceholder = button.inputPlaceholder?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let placeholder = (explicitPlaceholder?.isEmpty == false)
+      ? explicitPlaceholder!
+      : NeedsYouInputDetector.suggestedPlaceholder(for: button.label, headline: headline)
+    return NeedsYouInlineAnswerDraft(prompt: prompt, placeholder: placeholder)
+  }
+
+  static func forOption(label: String?, action: FleetCardAction? = nil, headline: String? = nil) -> NeedsYouInlineAnswerDraft {
+    let prompt = NeedsYouInputDetector.suggestedPrompt(for: label, explicitPrompt: action?.inputPrompt)
+    let explicitPlaceholder = action?.inputPlaceholder?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let placeholder = (explicitPlaceholder?.isEmpty == false)
+      ? explicitPlaceholder!
+      : NeedsYouInputDetector.suggestedPlaceholder(for: label ?? "", headline: headline)
+    return NeedsYouInlineAnswerDraft(prompt: prompt, placeholder: placeholder)
+  }
+}
+
+/// Inline Answer Composer shown inside a macOS Needs You card when tapping an
+/// input-seeking button (e.g. "Choose a domain") or "Custom answer…".
+struct NeedsYouInlineAnswerComposer: View {
+  let draftConfig: NeedsYouInlineAnswerDraft
+  var isBusy: Bool = false
+  let onSubmit: (String) -> Void
+  let onCancel: () -> Void
+
+  @State private var text: String = ""
+  @FocusState private var isFocused: Bool
+
+  private var trimmed: String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(draftConfig.prompt)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(WorkspaceTheme.ink)
+        .fixedSize(horizontal: false, vertical: true)
+
+      TextField(draftConfig.placeholder, text: $text, axis: .vertical)
+        .textFieldStyle(.plain)
+        .font(WorkspaceTheme.Typography.secondary)
+        .lineLimit(2...5)
+        .focused($isFocused)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(WorkspaceTheme.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .stroke(WorkspaceTheme.edge, lineWidth: 1)
+        )
+        .onSubmit {
+          submitIfReady()
+        }
+
+      HStack(spacing: 8) {
+        WorkspaceActionButton(prominent: true, small: true) {
+          submitIfReady()
+        } label: {
+          if isBusy {
+            HStack(spacing: 4) {
+              ProgressView().controlSize(.mini)
+              Text("Sending…")
+            }
+          } else {
+            Text("Send Answer")
+          }
+        }
+        .disabled(trimmed.isEmpty || isBusy)
+
+        Button("Cancel", action: onCancel)
+          .buttonStyle(.borderless)
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+          .disabled(isBusy)
+
+        Spacer(minLength: 0)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(WorkspaceTheme.surfaceFill.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 9, style: .continuous)
+        .stroke(WorkspaceTheme.live.opacity(0.35), lineWidth: 1)
+    )
+    .onAppear {
+      isFocused = true
+    }
+  }
+
+  private func submitIfReady() {
+    guard !trimmed.isEmpty, !isBusy else { return }
+    let value = trimmed
+    text = ""
+    onSubmit(value)
   }
 }
 

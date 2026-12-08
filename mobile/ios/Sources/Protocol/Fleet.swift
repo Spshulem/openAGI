@@ -939,18 +939,29 @@ public struct SupervisorCardAction: Codable, Sendable, Equatable {
     public var recommended: Bool
     /// Choosing this skips a required review using admin rights.
     public var adminBypass: Bool
+    /// Optional explicit hub hints for input-seeking actions (e.g. "Choose a domain").
+    public var requiresInput: Bool?
+    public var inputPrompt: String?
+    public var inputPlaceholder: String?
 
     public init(op: String, label: String, value: String? = nil, destructive: Bool = false,
-                recommended: Bool = false, adminBypass: Bool = false) {
+                recommended: Bool = false, adminBypass: Bool = false,
+                requiresInput: Bool? = nil, inputPrompt: String? = nil, inputPlaceholder: String? = nil) {
         self.op = op
         self.label = label
         self.value = value
         self.destructive = destructive
         self.recommended = recommended
         self.adminBypass = adminBypass
+        self.requiresInput = requiresInput
+        self.inputPrompt = inputPrompt
+        self.inputPlaceholder = inputPlaceholder
     }
 
-    private enum CodingKeys: String, CodingKey { case op, label, value, destructive, recommended, adminBypass }
+    private enum CodingKeys: String, CodingKey {
+        case op, label, value, destructive, recommended, adminBypass
+        case requiresInput, inputPrompt, inputPlaceholder
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -960,6 +971,9 @@ public struct SupervisorCardAction: Codable, Sendable, Equatable {
         destructive = c.lenient(Bool.self, .destructive) ?? false
         recommended = c.lenient(Bool.self, .recommended) ?? false
         adminBypass = c.lenient(Bool.self, .adminBypass) ?? false
+        requiresInput = c.lenient(Bool.self, .requiresInput)
+        inputPrompt = c.lenient(String.self, .inputPrompt)
+        inputPlaceholder = c.lenient(String.self, .inputPlaceholder)
     }
 }
 
@@ -1049,19 +1063,29 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
         public var consequence: String?
         public var adminBypass: Bool
         public var recommended: Bool
+        public var requiresInput: Bool?
+        public var inputPrompt: String?
+        public var inputPlaceholder: String?
 
         public var id: String { value.isEmpty ? label : value }
 
         public init(value: String, label: String, consequence: String? = nil,
-                    adminBypass: Bool = false, recommended: Bool = false) {
+                    adminBypass: Bool = false, recommended: Bool = false,
+                    requiresInput: Bool? = nil, inputPrompt: String? = nil, inputPlaceholder: String? = nil) {
             self.value = value
             self.label = label
             self.consequence = consequence
             self.adminBypass = adminBypass
             self.recommended = recommended
+            self.requiresInput = requiresInput
+            self.inputPrompt = inputPrompt
+            self.inputPlaceholder = inputPlaceholder
         }
 
-        private enum CodingKeys: String, CodingKey { case value, label, consequence, adminBypass, recommended }
+        private enum CodingKeys: String, CodingKey {
+            case value, label, consequence, adminBypass, recommended
+            case requiresInput, inputPrompt, inputPlaceholder
+        }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1072,6 +1096,9 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
             consequence = c.lenient(String.self, .consequence)
             adminBypass = c.lenient(Bool.self, .adminBypass) ?? false
             recommended = c.lenient(Bool.self, .recommended) ?? false
+            requiresInput = c.lenient(Bool.self, .requiresInput)
+            inputPrompt = c.lenient(String.self, .inputPrompt)
+            inputPlaceholder = c.lenient(String.self, .inputPlaceholder)
         }
     }
 

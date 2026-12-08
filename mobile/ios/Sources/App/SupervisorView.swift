@@ -2770,6 +2770,7 @@ private struct SupervisorCardDeckView: View {
     private let collapsedDetailsHeight: CGFloat = 66
     @State private var walkthrough: QuestionWalkthroughStart?
     @State private var draftsVersion = 0
+    @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
 
     private var card: SupervisorCard { cards[index] }
     private var isBusy: Bool { busyCardID == card.id }
@@ -3045,6 +3046,20 @@ private struct SupervisorCardDeckView: View {
         .sheet(item: $walkthrough, onDismiss: { draftsVersion += 1 }) { start in
             QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID)
         }
+        .sheet(item: $pendingAnswerRequest) { request in
+            NeedsYouAnswerComposerSheet(
+                request: request,
+                isBusy: isBusy,
+                onSend: { answer in
+                    let customAction = SupervisorCardAction(op: "answer", label: answer, value: answer)
+                    pendingAnswerRequest = nil
+                    onAct(request.card, customAction)
+                },
+                onCancel: {
+                    pendingAnswerRequest = nil
+                }
+            )
+        }
     }
 
     /// The body fits its content: about three lines, or up to 235 pt after
@@ -3296,7 +3311,11 @@ private struct SupervisorCardDeckView: View {
                 FlowLayout(spacing: 8) {
                     ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                         DecisionChoiceButton(choice: choice, enabled: !isBusy) {
-                            onAct(card, choice.action)
+                            if choice.action.needsCustomInput {
+                                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: choice.action)
+                            } else {
+                                onAct(card, choice.action)
+                            }
                         }
                         .accessibilityIdentifier("supervisor-card-choice-\(index)")
                     }
@@ -3419,6 +3438,9 @@ private struct SupervisorCardDeckView: View {
                             } else {
                                 revealedPlanCardIDs.insert(card.id)
                             }
+                        } else if NeedsYouInputDetector.requiresCustomInput(label: option) {
+                            let action = SupervisorCardAction(op: "answer", label: option, value: option)
+                            pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: action)
                         } else {
                             onAct(card, SupervisorCardAction(op: "answer", label: option, value: option))
                         }
@@ -3714,6 +3736,9 @@ private struct ActiveSessionsSheet: View {
     @State private var browseMode: BoardBrowseMode
     @State private var query = ""
     @State private var searchHits: [FleetSearchHit] = []
+    @State private var codingEventIDsByKey: [String: String] = [:]
+    @State private var openedCodingRoute: CodingChatRoute?
+    @State private var loadingCodingChatKey: String?
     @State private var isSearching = false
     @State private var searchError: String?
     @State private var hierarchy: FleetHierarchyResponse?
@@ -3861,6 +3886,9 @@ private struct ActiveSessionsSheet: View {
             }
         }
         .searchable(text: $query, prompt: "Search repos, PRs, branches, transcripts")
+        .navigationDestination(item: $openedCodingRoute) { route in
+            CodingChatDetailView(initialChat: route.chat, targetEventId: route.targetEventId)
+        }
         .onChange(of: initialMode) { _, next in
             browseMode = next
         }
@@ -3879,6 +3907,7 @@ private struct ActiveSessionsSheet: View {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 searchHits = []
+                codingEventIDsByKey = [:]
                 searchError = nil
                 return
             }
@@ -3886,16 +3915,68 @@ private struct ActiveSessionsSheet: View {
             guard !Task.isCancelled else { return }
             isSearching = true
             defer { isSearching = false }
-            do {
-                let response = try await model.client.fleetSearch(query: trimmed, limit: 20)
-                searchHits = response.results
-                searchError = nil
-            } catch DaemonError.notFound {
-                // Fallback to local thread filtering against an older daemon
-                searchHits = SupervisorFormat.fallbackSearchHits(threads, query: trimmed)
-                searchError = nil
-            } catch {
+
+            // Parity with desktop Command-K (FleetConsumer.deepSearch) and MobileSearchSheet:
+            // query BOTH /fleet/api/search AND /coding/api/search in parallel, non-fatal if one fails.
+            let localThreads = threads
+            let client = model.client
+            async let fleetCall: (hits: [FleetSearchHit], failed: Bool) = {
+                do {
+                    let response = try await client.fleetSearch(query: trimmed, limit: 20)
+                    return (response.results, false)
+                } catch DaemonError.notFound {
+                    return (SupervisorFormat.fallbackSearchHits(localThreads, query: trimmed), false)
+                } catch {
+                    return ([], true)
+                }
+            }()
+            async let codingCall: (hits: [CodingSearchHit], failed: Bool) = {
+                do {
+                    let hits = try await client.codingSearch(query: trimmed, includeArchived: true)
+                    return (hits, false)
+                } catch {
+                    return ([], true)
+                }
+            }()
+
+            let (fleetOutcome, codingOutcome) = await (fleetCall, codingCall)
+            guard !Task.isCancelled else { return }
+
+            if fleetOutcome.failed && codingOutcome.failed {
+                searchHits = []
+                codingEventIDsByKey = [:]
                 searchError = "Couldn't search sessions right now."
+                return
+            }
+
+            var eventMap: [String: String] = [:]
+            for hit in codingOutcome.hits {
+                let key = "coding:\(hit.chatId.trimmingCharacters(in: .whitespacesAndNewlines))"
+                if eventMap[key] == nil {
+                    eventMap[key] = hit.eventId
+                }
+            }
+            codingEventIDsByKey = eventMap
+            searchHits = SupervisorFormat.mergeCodingSearchHits(codingOutcome.hits, into: fleetOutcome.hits)
+            searchError = nil
+        }
+    }
+
+    private func openCodingSearchHit(key: String, fallbackThread: FleetThread, isWide: Bool) {
+        let chatId = String(key.dropFirst("coding:".count))
+        guard !chatId.isEmpty else {
+            selectThread(fallbackThread, isWide: isWide)
+            return
+        }
+        guard loadingCodingChatKey == nil else { return }
+        loadingCodingChatKey = key
+        let eventId = codingEventIDsByKey[key]
+        Task {
+            defer { loadingCodingChatKey = nil }
+            if let chat = try? await model.client.codingChat(chatId: chatId) {
+                openedCodingRoute = CodingChatRoute(chat: chat, targetEventId: eventId)
+            } else {
+                selectThread(fallbackThread, isWide: isWide)
             }
         }
     }
@@ -3995,7 +4076,11 @@ private struct ActiveSessionsSheet: View {
                             let isSelected = isWide && inspectedThread?.key == resolvedHit.key
                             HStack(spacing: 6) {
                                 Button {
-                                    selectThread(resolvedHit, isWide: isWide)
+                                    if hit.key.hasPrefix("coding:") {
+                                        openCodingSearchHit(key: hit.key, fallbackThread: resolvedHit, isWide: isWide)
+                                    } else {
+                                        selectThread(resolvedHit, isWide: isWide)
+                                    }
                                 } label: {
                                     let presentation = CompactThreadRowPresentation.make(thread: resolvedHit)
                                     let hitSubtitle = [
@@ -5218,6 +5303,7 @@ private struct ThreadDetailSheet: View {
     @State private var replyAttachmentError: String?
     @State private var directSendBusy = false
     @State private var directSendNote: SupervisorFormat.Note?
+    @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
 
     private static let redundantMergeOptions: Set<String> = [
         "approved", "approve", "merge", "merged", "merge pr", "yes", "fix ci", "later", "dismiss", "hold", "open thread", "opened"
@@ -5747,6 +5833,19 @@ private struct ThreadDetailSheet: View {
                 Text("Archiving hides “\(headerTitle)” from your active Paseo coding sessions. To only clear this notification message, choose Just Dismiss Notification.")
             }
         }
+        .sheet(item: $pendingAnswerRequest) { request in
+            NeedsYouAnswerComposerSheet(
+                request: request,
+                isBusy: questionBusy,
+                onSend: { answer in
+                    pendingAnswerRequest = nil
+                    onAnswer(answer)
+                },
+                onCancel: {
+                    pendingAnswerRequest = nil
+                }
+            )
+        }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
@@ -5898,6 +5997,9 @@ private struct ThreadDetailSheet: View {
                         DeckPillButton(title: option, filled: !isMergeOrCiCard && idx == 0, enabled: !questionBusy) {
                             if option == "Answer question" {
                                 replyOpen = true
+                            } else if let card, NeedsYouInputDetector.requiresCustomInput(label: option) {
+                                let action = SupervisorCardAction(op: "answer", label: option, value: option)
+                                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: action)
                             } else {
                                 onAnswer(option)
                             }
@@ -5947,7 +6049,9 @@ private struct ThreadDetailSheet: View {
         return VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                 DecisionChoiceButton(choice: choice, enabled: !questionBusy, fullWidth: true) {
-                    if choice.action.op == "answer" {
+                    if choice.action.needsCustomInput {
+                        pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: choice.action)
+                    } else if choice.action.op == "answer" {
                         onAnswer(choice.action.value ?? choice.label)
                     } else {
                         onCardPrimary(card, choice.action)

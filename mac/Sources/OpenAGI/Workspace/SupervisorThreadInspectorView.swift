@@ -210,6 +210,7 @@ struct SupervisorThreadInspectorView: View {
   @State private var showConversation = false
   @State private var showPlanDetails = false
   @State private var expandedDecision = false
+  @State private var inlineAnswerDraft: NeedsYouInlineAnswerDraft? = nil
   @State private var isPreviewingAdminMerge = false
   @State private var pendingAdminMerge: (question: FleetQuestion, consent: FleetAdminMergeConsent, detail: String)? = nil
   @FocusState private var replyFocused: Bool
@@ -342,6 +343,7 @@ struct SupervisorThreadInspectorView: View {
       showConversation = false
       showPlanDetails = false
       expandedDecision = false
+      inlineAnswerDraft = nil
       pendingAdminMerge = nil
     }
     .alert(
@@ -813,7 +815,37 @@ struct SupervisorThreadInspectorView: View {
               .lineLimit(1)
           }
         }
-        HStack(spacing: 6) {
+        if let draftConfig = inlineAnswerDraft {
+          NeedsYouInlineAnswerComposer(
+            draftConfig: draftConfig,
+            isBusy: busy,
+            onSubmit: { answer in
+              inlineAnswerDraft = nil
+              Task { await fleet.answer(q, option: answer) }
+            },
+            onCancel: {
+              inlineAnswerDraft = nil
+            }
+          )
+        }
+        HStack(spacing: 10) {
+          Button {
+            if inlineAnswerDraft != nil {
+              inlineAnswerDraft = nil
+            } else {
+              inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+                label: nil,
+                headline: q.decisionHeadline ?? q.title
+              )
+            }
+          } label: {
+            Label(inlineAnswerDraft == nil ? "Custom answer…" : "Hide custom answer", systemImage: "square.and.pencil")
+          }
+          .buttonStyle(.borderless)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .disabled(busy)
+
           Button("Ask Supervisor") {
             onOpenQuestionInChat(q)
           }
@@ -898,7 +930,12 @@ struct SupervisorThreadInspectorView: View {
     } else if let decision = q.decisionPresentation(card: fleet.cardBriefs[q.id]) {
       // One button per option, the recommended one prominent.
       NeedsYouDecisionButtons(buttons: decision.buttons, inFlightOption: fleet.inFlightOption[q.id]) { button in
-        Task { await fleet.answer(q, option: button.value) }
+        if button.needsCustomInput {
+          inlineAnswerDraft = NeedsYouInlineAnswerDraft.forButton(button, headline: q.decisionHeadline ?? q.title)
+        } else {
+          inlineAnswerDraft = nil
+          Task { await fleet.answer(q, option: button.value) }
+        }
       }
       .disabled(busy)
     } else {
@@ -908,18 +945,36 @@ struct SupervisorThreadInspectorView: View {
 
   @ViewBuilder
   private func legacyOptionButtons(_ q: FleetQuestion, busy: Bool) -> some View {
+    let cardActions = fleet.cardBriefs[q.id]?.allActions ?? []
     ForEach(Array(q.tappableOptions.prefix(4).enumerated()), id: \.offset) { idx, opt in
-      let handlesLocally = opt == "Answer question" || (opt == "Review plan" && q.plan != nil)
+      let label = q.label(for: opt)
+      let matchingAction = cardActions.first {
+        FleetDecisionPresentation.normalized($0.value ?? "") == FleetDecisionPresentation.normalized(opt)
+          || FleetDecisionPresentation.normalized($0.label ?? "") == FleetDecisionPresentation.normalized(label)
+      }
+      let requiresInput = NeedsYouInputDetector.requiresCustomInput(label: label, explicitFlag: matchingAction?.requiresInput)
+      let handlesLocally = opt == "Answer question" || (opt == "Review plan" && q.plan != nil) || requiresInput
       let isSendingThis = fleet.inFlightOption[q.id] == opt
       WorkspaceActionButton(prominent: idx == 0 && !q.risky, small: true) {
         if opt == "Answer question" {
-          replyFocused = true
+          inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+            label: label,
+            action: matchingAction,
+            headline: q.decisionHeadline ?? q.title
+          )
         } else if opt == "Review plan", q.plan != nil {
           showPlanDetails.toggle()
+        } else if requiresInput {
+          inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+            label: label,
+            action: matchingAction,
+            headline: q.decisionHeadline ?? q.title
+          )
         } else if let op = Self.mergeOp(option: opt, card: fleet.cardBriefs[q.id]) {
           // "merge" on a PR's merge card is its guarded Merge, never an answer.
           Task { await fleet.mergeCard(q, op: op, optionKey: opt) }
         } else {
+          inlineAnswerDraft = nil
           Task { await fleet.answer(q, option: opt) }
         }
       } label: {
@@ -930,8 +985,15 @@ struct SupervisorThreadInspectorView: View {
             Text("Sending…")
           }
         } else {
-          Text(q.label(for: opt))
-            .fixedSize()
+          HStack(spacing: 4) {
+            Text(label)
+              .fixedSize()
+            if requiresInput {
+              Image(systemName: "pencil.line")
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            }
+          }
         }
       }
       .disabled(busy && !handlesLocally)

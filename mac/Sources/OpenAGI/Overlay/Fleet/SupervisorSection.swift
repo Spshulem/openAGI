@@ -11,6 +11,7 @@ struct SupervisorSection: View {
   @ObservedObject var overlay = OverlayState.shared
   @ObservedObject var app = AppState.shared
   @ObservedObject var voice = VoiceSession.shared
+  @State private var inlineAnswerDraft: NeedsYouInlineAnswerDraft? = nil
 
   private var offline: Bool { app.status == .down }
   private var scanRunning: Bool { fleet.scanning || fleet.status?.running == true }
@@ -331,9 +332,23 @@ struct SupervisorSection: View {
 
       HStack(spacing: 6) {
         if !options.isEmpty || fleet.questionItemsCard(for: question) != nil {
-          FleetOptionButtons(question: question, options: options)
+          FleetOptionButtons(question: question, options: options, inlineAnswerDraft: $inlineAnswerDraft)
             .disabled(busy || offline)
         }
+        Button(inlineAnswerDraft == nil ? "Custom answer…" : "Hide custom") {
+          if inlineAnswerDraft != nil {
+            inlineAnswerDraft = nil
+          } else {
+            inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+              label: nil,
+              headline: question.decisionHeadline ?? question.title
+            )
+          }
+        }
+        .buttonStyle(.borderless)
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(WorkspaceTheme.ink)
+        .disabled(busy || offline)
         Spacer(minLength: 4)
         if busy {
           ProgressView().controlSize(.small)
@@ -358,6 +373,23 @@ struct SupervisorSection: View {
           .help(chat.link == nil ? (chat.note ?? chat.label) : "Open \(chat.label)")
         }
       }
+
+      if let draftConfig = inlineAnswerDraft {
+        NeedsYouInlineAnswerComposer(
+          draftConfig: draftConfig,
+          isBusy: busy,
+          onSubmit: { answer in
+            inlineAnswerDraft = nil
+            Task { await fleet.answer(question, option: answer) }
+          },
+          onCancel: {
+            inlineAnswerDraft = nil
+          }
+        )
+      }
+    }
+    .onChange(of: question.id) { _, _ in
+      inlineAnswerDraft = nil
     }
     .padding(10)
     .background(

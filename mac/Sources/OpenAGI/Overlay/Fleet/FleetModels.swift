@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // Wire shapes for the local daemon's /fleet/api/* routes (src/fleet/routes.js).
 //
@@ -198,16 +199,40 @@ struct FleetCardAction: Decodable, Equatable {
   /// Merges over a required review with admin rights. False from a hub before it.
   var adminBypass: Bool = false
   var destructive: Bool = false
+  /// Optional explicit hub hints for input-seeking actions (e.g. "Choose a domain").
+  var requiresInput: Bool? = nil
+  var inputPrompt: String? = nil
+  var inputPlaceholder: String? = nil
 
-  enum CodingKeys: String, CodingKey { case op, label, value, recommended, adminBypass, destructive }
+  var needsCustomInput: Bool {
+    NeedsYouInputDetector.requiresCustomInput(label: label ?? value ?? "", explicitFlag: requiresInput)
+  }
 
-  init(op: String?, label: String?, value: String?, recommended: Bool = false, adminBypass: Bool = false, destructive: Bool = false) {
+  enum CodingKeys: String, CodingKey {
+    case op, label, value, recommended, adminBypass, destructive
+    case requiresInput, inputPrompt, inputPlaceholder
+  }
+
+  init(
+    op: String?,
+    label: String?,
+    value: String?,
+    recommended: Bool = false,
+    adminBypass: Bool = false,
+    destructive: Bool = false,
+    requiresInput: Bool? = nil,
+    inputPrompt: String? = nil,
+    inputPlaceholder: String? = nil
+  ) {
     self.op = op
     self.label = label
     self.value = value
     self.recommended = recommended
     self.adminBypass = adminBypass
     self.destructive = destructive
+    self.requiresInput = requiresInput
+    self.inputPrompt = inputPrompt
+    self.inputPlaceholder = inputPlaceholder
   }
 
   init(from decoder: Decoder) throws {
@@ -218,6 +243,9 @@ struct FleetCardAction: Decodable, Equatable {
     recommended = (try? c.decodeIfPresent(Bool.self, forKey: .recommended)) ?? false
     adminBypass = (try? c.decodeIfPresent(Bool.self, forKey: .adminBypass)) ?? false
     destructive = (try? c.decodeIfPresent(Bool.self, forKey: .destructive)) ?? false
+    requiresInput = try? c.decodeIfPresent(Bool.self, forKey: .requiresInput)
+    inputPrompt = try? c.decodeIfPresent(String.self, forKey: .inputPrompt)
+    inputPlaceholder = try? c.decodeIfPresent(String.self, forKey: .inputPlaceholder)
   }
 }
 
@@ -1164,14 +1192,32 @@ struct FleetDecisionView: Decodable, Equatable {
     var consequence: String? = nil
     var adminBypass: Bool = false
     var recommended: Bool = false
+    var requiresInput: Bool? = nil
+    var inputPrompt: String? = nil
+    var inputPlaceholder: String? = nil
 
-    enum CodingKeys: String, CodingKey { case value, label, consequence, adminBypass, recommended }
-    init(value: String, label: String, consequence: String? = nil, adminBypass: Bool = false, recommended: Bool = false) {
+    enum CodingKeys: String, CodingKey {
+      case value, label, consequence, adminBypass, recommended
+      case requiresInput, inputPrompt, inputPlaceholder
+    }
+    init(
+      value: String,
+      label: String,
+      consequence: String? = nil,
+      adminBypass: Bool = false,
+      recommended: Bool = false,
+      requiresInput: Bool? = nil,
+      inputPrompt: String? = nil,
+      inputPlaceholder: String? = nil
+    ) {
       self.value = value
       self.label = label
       self.consequence = consequence
       self.adminBypass = adminBypass
       self.recommended = recommended
+      self.requiresInput = requiresInput
+      self.inputPrompt = inputPrompt
+      self.inputPlaceholder = inputPlaceholder
     }
     /// Needs a value or a label; each stands in for the other.
     init(from decoder: Decoder) throws {
@@ -1186,6 +1232,9 @@ struct FleetDecisionView: Decodable, Equatable {
       consequence = FleetDecisionView.text(c, .consequence)
       adminBypass = (try? c.decodeIfPresent(Bool.self, forKey: .adminBypass)) ?? false
       recommended = (try? c.decodeIfPresent(Bool.self, forKey: .recommended)) ?? false
+      requiresInput = try? c.decodeIfPresent(Bool.self, forKey: .requiresInput)
+      inputPrompt = FleetDecisionView.text(c, .inputPrompt)
+      inputPlaceholder = FleetDecisionView.text(c, .inputPlaceholder)
     }
   }
 

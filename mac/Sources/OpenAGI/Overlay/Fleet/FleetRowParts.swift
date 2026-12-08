@@ -1,3 +1,4 @@
+import SupervisorChannelsKit
 import SwiftUI
 
 // Pieces shared by the Supervisor tab's question cards and its opened
@@ -44,6 +45,8 @@ struct FleetQuestionAnswer: View {
   @ObservedObject var app = AppState.shared
   let question: FleetQuestion
 
+  @State private var inlineAnswerDraft: NeedsYouInlineAnswerDraft? = nil
+
   private var busy: Bool { fleet.inFlight.contains(question.id) || fleet.stillSending.contains(question.id) }
   private var offline: Bool { app.status == .down }
 
@@ -78,9 +81,21 @@ struct FleetQuestionAnswer: View {
       }
       HStack(spacing: 6) {
         if !options.isEmpty || fleet.questionItemsCard(for: question) != nil {
-          FleetOptionButtons(question: question, options: options)
+          FleetOptionButtons(question: question, options: options, inlineAnswerDraft: $inlineAnswerDraft)
             .disabled(busy || offline)
         }
+        Button(inlineAnswerDraft == nil ? "Custom answer…" : "Hide custom") {
+          if inlineAnswerDraft != nil {
+            inlineAnswerDraft = nil
+          } else {
+            inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+              label: nil,
+              headline: question.decisionHeadline ?? question.title
+            )
+          }
+        }
+        .buttonStyle(.borderless).font(.system(size: 10))
+        .disabled(busy || offline)
         Button("Dismiss") { Task { await fleet.dismiss(question) } }
           .buttonStyle(.borderless).font(.system(size: 10))
           .disabled(busy || offline)
@@ -88,9 +103,25 @@ struct FleetQuestionAnswer: View {
         Spacer(minLength: 0)
         if busy { ProgressView().controlSize(.small) }
       }
+      if let draftConfig = inlineAnswerDraft {
+        NeedsYouInlineAnswerComposer(
+          draftConfig: draftConfig,
+          isBusy: busy,
+          onSubmit: { answer in
+            inlineAnswerDraft = nil
+            Task { await fleet.answer(question, option: answer) }
+          },
+          onCancel: {
+            inlineAnswerDraft = nil
+          }
+        )
+      }
       if let note = fleet.notes[question.id] {
         FleetNoteRow(note: note) { fleet.clearNote(question.id) }
       }
+    }
+    .onChange(of: question.id) { _, _ in
+      inlineAnswerDraft = nil
     }
   }
 
@@ -103,39 +134,96 @@ struct FleetQuestionAnswer: View {
 
 /// The options as buttons, side by side when they fit, else stacked. Shows
 /// a capitalized label; the daemon gets the option exactly as offered.
+/// Input-seeking options (e.g. "Choose a domain") open the inline Answer
+/// Composer instead of blindly firing the placeholder text.
 struct FleetOptionButtons: View {
   @ObservedObject var fleet = FleetConsumer.shared
   let question: FleetQuestion
   let options: [String]
+  var inlineAnswerDraft: Binding<NeedsYouInlineAnswerDraft?>? = nil
+
+  @State private var localInlineDraft: NeedsYouInlineAnswerDraft? = nil
+
+  private var activeDraft: NeedsYouInlineAnswerDraft? {
+    inlineAnswerDraft?.wrappedValue ?? localInlineDraft
+  }
+
+  private func setDraft(_ draft: NeedsYouInlineAnswerDraft?) {
+    if let binding = inlineAnswerDraft {
+      binding.wrappedValue = draft
+    } else {
+      localInlineDraft = draft
+    }
+  }
 
   var body: some View {
-    if let itemsCard = fleet.questionItemsCard(for: question) {
-      // Several separate questions: one button opens them one at a time on
-      // the detail screen. Nothing answers the group as a whole.
-      if fleet.walkthroughs[question.id] == nil {
-        NeedsYouReviewQuestionsButton(question: question, card: itemsCard, opensDetail: fleet.openItem != .question(question.id))
+    VStack(alignment: .leading, spacing: 6) {
+      if let itemsCard = fleet.questionItemsCard(for: question) {
+        // Several separate questions: one button opens them one at a time on
+        // the detail screen. Nothing answers the group as a whole.
+        if fleet.walkthroughs[question.id] == nil {
+          NeedsYouReviewQuestionsButton(question: question, card: itemsCard, opensDetail: fleet.openItem != .question(question.id))
+        }
+      } else if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
+        // A four-part decision card: one button per option, the recommended
+        // one prominent, an admin bypass captioned.
+        NeedsYouDecisionButtons(buttons: decision.buttons, inFlightOption: fleet.inFlightOption[question.id]) { button in
+          if button.needsCustomInput {
+            setDraft(NeedsYouInlineAnswerDraft.forButton(button, headline: question.decisionHeadline ?? question.title))
+          } else {
+            setDraft(nil)
+            Task { await fleet.answer(question, option: button.value) }
+          }
+        }
+      } else {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 6) { buttons }
+          VStack(alignment: .leading, spacing: 4) { buttons }
+        }
       }
-    } else if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
-      // A four-part decision card: one button per option, the recommended
-      // one prominent, an admin bypass captioned.
-      NeedsYouDecisionButtons(buttons: decision.buttons, inFlightOption: fleet.inFlightOption[question.id]) { button in
-        Task { await fleet.answer(question, option: button.value) }
+
+      if inlineAnswerDraft == nil, let draftConfig = localInlineDraft {
+        NeedsYouInlineAnswerComposer(
+          draftConfig: draftConfig,
+          isBusy: fleet.inFlight.contains(question.id) || fleet.stillSending.contains(question.id),
+          onSubmit: { answer in
+            localInlineDraft = nil
+            Task { await fleet.answer(question, option: answer) }
+          },
+          onCancel: {
+            localInlineDraft = nil
+          }
+        )
       }
-    } else {
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 6) { buttons }
-        VStack(alignment: .leading, spacing: 4) { buttons }
-      }
+    }
+    .onChange(of: question.id) { _, _ in
+      localInlineDraft = nil
     }
   }
 
   @ViewBuilder private var buttons: some View {
+    let cardActions = fleet.cardBriefs[question.id]?.allActions ?? []
     ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+      let label = question.label(for: option)
+      let matchingAction = cardActions.first {
+        FleetDecisionPresentation.normalized($0.value ?? "") == FleetDecisionPresentation.normalized(option)
+          || FleetDecisionPresentation.normalized($0.label ?? "") == FleetDecisionPresentation.normalized(label)
+      }
+      let requiresInput = NeedsYouInputDetector.requiresCustomInput(label: label, explicitFlag: matchingAction?.requiresInput)
       WorkspaceActionButton(
         prominent: index == 0 && !question.risky,
         small: true
       ) {
-        Task { await fleet.answer(question, option: option) }
+        if requiresInput {
+          setDraft(NeedsYouInlineAnswerDraft.forOption(
+            label: label,
+            action: matchingAction,
+            headline: question.decisionHeadline ?? question.title
+          ))
+        } else {
+          setDraft(nil)
+          Task { await fleet.answer(question, option: option) }
+        }
       } label: {
         if fleet.inFlightOption[question.id] == option {
           HStack(spacing: 4) {
@@ -143,7 +231,14 @@ struct FleetOptionButtons: View {
             Text("Sending…")
           }
         } else {
-          Text(question.label(for: option)).lineLimit(1)
+          HStack(spacing: 4) {
+            Text(label).lineLimit(1)
+            if requiresInput {
+              Image(systemName: "pencil.line")
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            }
+          }
         }
       }
     }
