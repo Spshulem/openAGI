@@ -12,11 +12,11 @@ import os from "node:os";
 import path from "node:path";
 import { redactCodingText } from "../redact.js";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
-import { scanPaseoSource } from "./paseo.js";
-import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
-import { classifyClaudeExecutability, claudeSessionExistsSync, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
+import { scanPaseoSource, unwrapAntigravityPluginSessionId } from "./paseo.js";
+import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, findCodexRolloutPathSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
+import { classifyClaudeExecutability, claudeSessionExistsSync, findClaudeTranscriptPathSync, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
 import { scanConductorSource } from "./conductor.js";
-import { scanAntigravitySource } from "./antigravity.js";
+import { findAntigravityTranscriptPathSync, parseAntigravityTranscriptChunk, scanAntigravitySource } from "./antigravity.js";
 import { scanOpencodeSource } from "./opencode.js";
 export { discoverCodingHarnesses } from "./discover.js";
 
@@ -57,6 +57,169 @@ function sortCandidatesForDedup(candidates) {
                 : 6
   );
   return [...candidates].sort((a, b) => rank(a.sourceKind) - rank(b.sourceKind));
+}
+
+function expandLocalCandidateKeys(c, { fallbackLocalHost = true } = {}) {
+  const keys = [];
+  const seen = new Set();
+  const add = (kind, host, extId) => {
+    if (!kind || !host || !extId) return;
+    const k = provenanceKey(kind, host, extId);
+    if (!seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  };
+  const hostIds = fallbackLocalHost && c.hostNodeId && c.hostNodeId !== "local"
+    ? [c.hostNodeId, "local"]
+    : [c.hostNodeId];
+  for (const host of hostIds) {
+    add(c.sourceKind, host, c.externalId);
+    if (c.sourceKind === "paseo" && c.rawAgentId) {
+      add("paseo", host, `${host}.${c.rawAgentId}`);
+      add("paseo", host, `local.${c.rawAgentId}`);
+    }
+    for (const a of c.aliases ?? []) {
+      add(a.sourceKind, host, a.externalId);
+    }
+  }
+  return keys;
+}
+
+export async function syncChatFromLocalTranscript(store, chatId, {
+  roots = {},
+  includeThinking = false
+} = {}) {
+  if (!store || !chatId) return { synced: false, eventsAppended: 0 };
+  const chat = store.getChat?.(chatId);
+  if (!chat) return { synced: false, eventsAppended: 0 };
+
+  const home = os.homedir();
+  const codexHome = roots.codexHome ?? (process.env.CODEX_HOME || path.join(home, ".codex"));
+  const claudeHome = roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"));
+  const antigravityDir = roots.antigravityDir ?? (process.env.ANTIGRAVITY_DIR || process.env.ANTIGRAVITY_HOME || path.join(home, ".gemini", "antigravity-cli"));
+
+  // Build ordered candidate native handles from binding + provenance.
+  const handles = [];
+  const seenHandle = new Set();
+  const pushHandle = (rawKind, rawId, host) => {
+    const kind = String(rawKind ?? "").trim().toLowerCase() === "agy"
+      ? "antigravity"
+      : String(rawKind ?? "").trim().toLowerCase() === "claude-code"
+        ? "claude"
+        : String(rawKind ?? "").trim().toLowerCase();
+    const rawStr = String(rawId ?? "").trim();
+    const id = rawStr.startsWith("plugin:") ? (unwrapAntigravityPluginSessionId(rawStr) ?? rawStr) : rawStr;
+    if (!["antigravity", "claude", "codex"].includes(kind) || !id) return;
+    const key = `${kind}:${id}`;
+    if (seenHandle.has(key)) return;
+    seenHandle.add(key);
+    handles.push({ kind, id, host: host || chat.hostNodeId || "local" });
+  };
+  if (chat.executionBinding?.nativeSessionId) {
+    pushHandle(chat.executionBinding?.provider ?? chat.provider, chat.executionBinding.nativeSessionId, chat.executionBinding.hostNodeId ?? chat.hostNodeId);
+  }
+  if (chat.metadata?.nativeSessionId) {
+    pushHandle(chat.metadata?.provider ?? chat.provider, chat.metadata.nativeSessionId, chat.hostNodeId);
+  }
+  if (chat.metadata?.nativeHandle) {
+    pushHandle(chat.metadata?.provider ?? chat.provider, chat.metadata.nativeHandle, chat.hostNodeId);
+  }
+  for (const prov of Array.isArray(chat.provenance) ? chat.provenance : []) {
+    if (prov?.sourceKind && prov?.externalId) {
+      pushHandle(prov.sourceKind, prov.externalId, prov.hostNodeId ?? chat.hostNodeId);
+    }
+  }
+
+  let target = null;
+  for (const h of handles) {
+    let filePath = null;
+    if (h.kind === "antigravity") filePath = findAntigravityTranscriptPathSync(antigravityDir, h.id);
+    else if (h.kind === "claude") filePath = findClaudeTranscriptPathSync(claudeHome, h.id);
+    else if (h.kind === "codex") filePath = findCodexRolloutPathSync(codexHome, h.id);
+    if (filePath) {
+      target = { ...h, filePath };
+      break;
+    }
+  }
+  if (!target) return { synced: false, eventsAppended: 0 };
+
+  let stat;
+  try {
+    stat = fs.statSync(target.filePath);
+  } catch {
+    return { synced: false, eventsAppended: 0 };
+  }
+
+  const wmKey = provenanceKey(target.kind, target.host, target.id);
+  const altWmKey = target.host !== "local" ? provenanceKey(target.kind, "local", target.id) : null;
+  const paseoProv = (chat.provenance ?? []).find((p) => p?.sourceKind === "paseo" && p?.externalId);
+  const paseoWmKey = paseoProv ? provenanceKey("paseo", paseoProv.hostNodeId ?? chat.hostNodeId ?? "local", paseoProv.externalId) : null;
+  const prevWm = store.getWatermark?.(wmKey)
+    ?? (altWmKey ? store.getWatermark?.(altWmKey) : null)
+    ?? (paseoWmKey ? store.getWatermark?.(paseoWmKey) : null)
+    ?? null;
+  const prevOffset = Number(prevWm?.byteOffset ?? 0) || 0;
+  const prevInode = prevWm?.inode ?? null;
+  if (prevWm && prevInode && Number(prevInode) === Number(stat.ino) && stat.size === prevOffset) {
+    return { synced: true, eventsAppended: 0, unchanged: true };
+  }
+
+  let parsed = null;
+  if (target.kind === "antigravity") {
+    parsed = parseAntigravityTranscriptChunk(target.filePath, {
+      startByteOffset: prevOffset,
+      expectedInode: prevInode,
+      sessionId: target.id,
+      includeThinking
+    });
+  } else if (target.kind === "claude") {
+    parsed = parseClaudeTranscriptChunk(target.filePath, {
+      startByteOffset: prevOffset,
+      expectedInode: prevInode,
+      sessionId: target.id,
+      includeThinking
+    });
+  } else if (target.kind === "codex") {
+    parsed = parseCodexRolloutChunk(target.filePath, {
+      startByteOffset: prevOffset,
+      expectedInode: prevInode,
+      sessionId: target.id
+    });
+  }
+
+  const loadedEvents = parsed?.events ?? [];
+  let eventsAppended = 0;
+  if (loadedEvents.length > 0) {
+    const provId = provenanceKey(target.kind, target.host, target.id);
+    const appendLoop = async () => {
+      for (const ev of loadedEvents) {
+        const res = await store.appendEvent(chatId, {
+          ...ev,
+          provenanceId: ev.provenanceId ?? provId
+        }, { dedupe: true });
+        if (res?.appended) eventsAppended += 1;
+      }
+    };
+    if (typeof store.runInBatch === "function") {
+      await store.runInBatch(appendLoop);
+    } else {
+      await appendLoop();
+    }
+  }
+
+  if (typeof parsed?.nextByteOffset === "number" && typeof store.saveWatermark === "function") {
+    store.saveWatermark(wmKey, {
+      hostNodeId: target.host,
+      sourceKind: target.kind,
+      externalId: target.id,
+      filePath: target.filePath,
+      inode: parsed.inode ?? Number(stat.ino) ?? 0,
+      byteOffset: parsed.nextByteOffset
+    });
+  }
+
+  return { synced: true, eventsAppended, nextByteOffset: parsed?.nextByteOffset ?? prevOffset };
 }
 
 function heuristicKeyFor(candidate) {
@@ -273,10 +436,7 @@ export async function previewImport({ store = null, ...options } = {}) {
     estimatedBytes += c.estimatedBytes ?? 0;
 
     const primaryKey = provenanceKey(c.sourceKind, c.hostNodeId, c.externalId);
-    const allAliasKeys = [
-      primaryKey,
-      ...(c.aliases ?? []).map((a) => provenanceKey(a.sourceKind, c.hostNodeId, a.externalId))
-    ];
+    const allAliasKeys = expandLocalCandidateKeys(c, { fallbackLocalHost: true });
 
     let matchedLogicalId = null;
     for (const k of allAliasKeys) {
@@ -517,13 +677,18 @@ export async function runImport({
 
   const hadDeferFlag = Boolean(store._deferProvenanceSave);
   if (typeof store.flushProvenanceMap === "function") store._deferProvenanceSave = true;
+  const hadDeferWatermarks = Boolean(store._deferWatermarksSave);
+  if (typeof store.flushWatermarks === "function") store._deferWatermarksSave = true;
   try {
+  let yieldCounter = 0;
   for (const c of scanned.candidates) {
+    // Yield cooperatively between candidates so large imports never block /health or live UI requests.
+    if (yieldCounter > 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    yieldCounter += 1;
     const primaryKey = provenanceKey(c.sourceKind, c.hostNodeId, c.externalId);
-    const aliasKeys = [
-      primaryKey,
-      ...(c.aliases ?? []).map((a) => provenanceKey(a.sourceKind, c.hostNodeId, a.externalId))
-    ];
+    const aliasKeys = expandLocalCandidateKeys(c, { fallbackLocalHost: true });
 
     // Tier-1 lookup: exact external provenance match in CodingStore.
     let chatId = null;
@@ -794,6 +959,9 @@ export async function runImport({
   } finally {
     if (!hadDeferFlag && typeof store.flushProvenanceMap === "function") {
       store.flushProvenanceMap();
+    }
+    if (!hadDeferWatermarks && typeof store.flushWatermarks === "function") {
+      store.flushWatermarks();
     }
   }
 
