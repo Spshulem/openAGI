@@ -13,6 +13,12 @@ struct ConversationBrowser: View {
     @State private var newProjectName = ""
     @State private var newProjectTheme = ""
     @State private var utilitySheet: SidebarUtilitySheet?
+    @State private var showingGlobalSearch = false
+    @AppStorage("workspace.iosSidebarGroupMode") private var sidebarGroupModeRaw = "status"
+    @AppStorage("workspace.iosShowEmptyProjects") private var showEmptyProjects = false
+    @State private var expandedStatusBuckets: Set<SupervisorWorkspaceStatusBucket> = []
+    @State private var collapsedStatusProjects: Set<String> = []
+    @State private var expandedStatusProjectCaps: Set<String> = []
 
     private enum SidebarUtilitySheet: String, Identifiable {
         case importHistory, hosts, schedules, appearance, settings
@@ -139,7 +145,8 @@ struct ConversationBrowser: View {
         for proj in hierarchyProjects {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
-            guard key != "general", seen.insert(key).inserted else { continue }
+            let hasSessions = proj.counts.total > 0 || proj.counts.running > 0 || proj.needsYouCount > 0 || proj.themes.contains(where: { !$0.sessions.isEmpty })
+            guard key != "general", (showEmptyProjects || hasSessions), seen.insert(key).inserted else { continue }
             let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
                 id: "project:\(key)",
@@ -151,7 +158,10 @@ struct ConversationBrowser: View {
                 isPinned: proj.pinned || pinnedKeys.contains(key)
             ))
         }
-        return base.sorted { lhs, rhs in
+        let filtered = showEmptyProjects
+            ? base
+            : base.filter { $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
+        return filtered.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
             if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
@@ -273,6 +283,10 @@ struct ConversationBrowser: View {
         }
         .navigationTitle(showsWorkspaceChannels ? "Workspace" : "Conversations")
         .searchable(text: $search, prompt: showsWorkspaceChannels ? "Search channels & threads" : "Search conversations")
+        .sheet(isPresented: $showingGlobalSearch) {
+            MobileSearchSheet()
+                .environment(model)
+        }
         .sheet(item: $utilitySheet) { sheet in
             switch sheet {
             case .importHistory:
@@ -423,62 +437,172 @@ struct ConversationBrowser: View {
         .accessibilityIdentifier(identifier)
     }
 
+    private var openQuestionThreadKeys: Set<String> {
+        var keys = Set<String>()
+        for card in fleetCards {
+            if let k = card.threadKey, !k.isEmpty { keys.insert(k) }
+            for k in card.threadKeys where !k.isEmpty { keys.insert(k) }
+        }
+        return keys
+    }
+
+    private var readyReviewThreadKeys: Set<String> {
+        var keys = Set<String>()
+        for t in fleetThreads {
+            if let pr = t.pr, (pr.state ?? "OPEN").uppercased() == "OPEN" {
+                keys.insert(t.key)
+            }
+        }
+        return keys
+    }
+
+    private var failedThreadKeys: Set<String> {
+        var keys = Set<String>()
+        for t in fleetThreads {
+            let st = (t.state ?? "").lowercased()
+            if ["error", "failed", "infra-blocked", "stalled", "aborted"].contains(st) {
+                keys.insert(t.key)
+            }
+        }
+        return keys
+    }
+
     private var workspaceChannelsSection: some View {
         Section {
-            channelButton(.general, title: "#general", systemImage: "bubble.left", badge: nil)
+            Button {
+                showingGlobalSearch = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: Theme.iconSize, weight: .regular))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 18)
+                    Text("Search")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Text("⌘K")
+                        .font(.caption2.weight(.medium).monospaced())
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("k", modifiers: .command)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+            .accessibilityIdentifier("sidebar-command-k-search")
+
+            channelButton(.general, title: "Supervisor", systemImage: "binoculars", badge: nil)
             channelButton(
                 .needsYou,
-                title: "#needs-you",
+                title: "Needs You",
                 systemImage: "exclamationmark.circle",
                 badge: fleetCards.isEmpty ? nil : "\(fleetCards.count)",
                 badgeTint: Theme.caution
             )
-            channelButton(
-                .projects,
-                title: "Projects",
-                systemImage: "folder",
-                badge: projectChannels.isEmpty ? nil : "\(projectChannels.count)"
-            )
-            channelButton(.tasks, title: "#tasks", systemImage: "checklist", badge: nil)
+            channelButton(.tasks, title: "Tasks", systemImage: "checklist", badge: nil)
             channelButton(
                 .sessions,
-                title: "#sessions",
+                title: "Sessions",
                 systemImage: "terminal",
                 badge: fleetThreads.isEmpty ? nil : "\(fleetThreads.count)"
             )
             channelButton(
                 .activity,
-                title: "#activity",
+                title: "Activity",
                 systemImage: "waveform.path.ecg",
                 badge: (model.latestFleetState?.activityEvents.isEmpty ?? true) ? nil : "\(model.latestFleetState?.activityEvents.count ?? 0)"
             )
         } header: {
-            Text("Channels")
+            Text("Workspace")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Theme.muted)
         }
     }
 
+    private func statusBucketColor(_ bucket: SupervisorWorkspaceStatusBucket) -> Color {
+        switch bucket {
+        case .needsInput: return Theme.caution
+        case .failed: return Theme.alert
+        case .readyToReview: return accentPalette.color
+        case .working: return Color(red: 0.34, green: 0.65, blue: 1.0)
+        case .done: return Theme.muted
+        }
+    }
+
+    private func statusBucketSymbol(_ bucket: SupervisorWorkspaceStatusBucket) -> String {
+        switch bucket {
+        case .needsInput: return "exclamationmark.circle"
+        case .failed: return "xmark.circle"
+        case .readyToReview: return "checkmark.circle"
+        case .working: return "record.circle"
+        case .done: return "checkmark.circle"
+        }
+    }
+
     private var projectsSection: some View {
-        Section {
-            if projectChannels.isEmpty {
-                Text("No projects yet — tap + to create one.")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.muted)
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 14))
+        let displayMap = SupervisorChannelGrouping.canonicalProjectDisplayNames(
+            preferred: preferredProjectDisplayNames,
+            items: decisionItems,
+            sessions: sessionBriefs
+        )
+        let statusBuckets = SupervisorChannelGrouping.statusBucketGroups(
+            from: sessionBriefs,
+            openQuestionThreadKeys: openQuestionThreadKeys,
+            readyReviewThreadKeys: readyReviewThreadKeys,
+            failedThreadKeys: failedThreadKeys,
+            displayMap: displayMap,
+            pinnedProjects: pinnedProjectKeys
+        )
+        return Section {
+            if sidebarGroupModeRaw == "status" {
+                ForEach(statusBuckets) { group in
+                    statusBucketRows(group)
+                }
             } else {
-                ForEach(projectChannels) { ch in
-                    projectChannelRows(ch)
+                if projectChannels.isEmpty {
+                    Text("No active projects yet — tap + to create one.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 14))
+                } else {
+                    ForEach(projectChannels) { ch in
+                        projectChannelRows(ch)
+                    }
                 }
             }
         } header: {
-            HStack {
-                Text("Projects")
+            HStack(spacing: 4) {
+                Text(sidebarGroupModeRaw == "status" ? "Workspaces" : "Projects")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.muted)
                 Spacer()
+                Menu {
+                    Picker("Group by", selection: $sidebarGroupModeRaw) {
+                        Label("By status (Paseo)", systemImage: "checklist").tag("status")
+                        Label("By project", systemImage: "folder").tag("project")
+                    }
+                    Divider()
+                    Toggle("Show empty projects", isOn: $showEmptyProjects)
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: Theme.iconSize, weight: .regular))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(.rect)
+                }
+                .accessibilityLabel("Workspace grouping")
+                .accessibilityIdentifier("ios-workspaces-filter")
+
                 Button {
                     showingNewProjectAlert = true
                 } label: {
@@ -491,6 +615,204 @@ struct ConversationBrowser: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("New project")
                 .accessibilityIdentifier("new-openagi-project")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func statusBucketRows(_ group: SupervisorStatusBucketGroup) -> some View {
+        let isExpanded = expandedStatusBuckets.contains(group.bucket)
+        let color = statusBucketColor(group.bucket)
+        let symbol = statusBucketSymbol(group.bucket)
+
+        Button {
+            withAnimation(.easeOut(duration: 0.14)) {
+                if isExpanded {
+                    expandedStatusBuckets.remove(group.bucket)
+                } else {
+                    expandedStatusBuckets.insert(group.bucket)
+                }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isExpanded ? "chevron.down" : symbol)
+                    .font(.system(size: isExpanded ? 11 : 14, weight: isExpanded ? .semibold : .regular))
+                    .foregroundStyle(isExpanded ? Theme.muted : color)
+                    .frame(width: 18)
+                Text(group.bucket.title)
+                    .font(.subheadline.weight(isExpanded ? .medium : .regular))
+                    .foregroundStyle(isExpanded || group.sessionCount > 0 ? Theme.ink : Theme.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if group.sessionCount > 0 {
+                    Text("\(group.sessionCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (group.bucket == .needsInput || group.bucket == .failed ? color.opacity(0.16) : Theme.surface),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(group.bucket == .needsInput || group.bucket == .failed ? color : Theme.muted)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isExpanded ? Theme.surface : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+            )
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+        .accessibilityIdentifier("ios-workspace-bucket-\(group.bucket.id)")
+
+        if isExpanded {
+            if group.projects.isEmpty {
+                Text("None right now")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.leading, 30)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 4, trailing: 8))
+            } else {
+                ForEach(group.projects) { projGroup in
+                    let projCollapsed = collapsedStatusProjects.contains(projGroup.id)
+                    let cap = group.bucket == .done ? 5 : 10
+                    let showAll = expandedStatusProjectCaps.contains(projGroup.id)
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            if projCollapsed {
+                                collapsedStatusProjects.remove(projGroup.id)
+                            } else {
+                                collapsedStatusProjects.insert(projGroup.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "tag")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.muted)
+                            Text(projGroup.project)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.ink.opacity(0.85))
+                                .lineLimit(1)
+                            Text("\(projGroup.sessionCount)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Theme.muted)
+                            Spacer(minLength: 4)
+                            Image(systemName: projCollapsed ? "chevron.right" : "chevron.down")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .padding(.leading, 20)
+                        .padding(.trailing, 10)
+                        .padding(.vertical, 4)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 1, trailing: 8))
+
+                    if !projCollapsed {
+                        let visibleThemes: [SupervisorStatusThemeGroup] = {
+                            if showAll { return projGroup.themes }
+                            var remaining = cap
+                            var out: [SupervisorStatusThemeGroup] = []
+                            for tg in projGroup.themes {
+                                guard remaining > 0 else { break }
+                                let slice = Array(tg.sessions.prefix(remaining))
+                                remaining -= slice.count
+                                if !slice.isEmpty {
+                                    out.append(SupervisorStatusThemeGroup(id: tg.id, name: tg.name, sessions: slice))
+                                }
+                            }
+                            return out
+                        }()
+                        ForEach(visibleThemes) { themeGroup in
+                            if let themeName = themeGroup.name {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "tag")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(Theme.muted.opacity(0.8))
+                                    Text(themeName)
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.muted)
+                                        .lineLimit(1)
+                                }
+                                .padding(.leading, 30)
+                                .padding(.trailing, 10)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 1, trailing: 8))
+                            }
+                            ForEach(themeGroup.sessions) { session in
+                                Button {
+                                    model.requestedDirectConversationThreadKey = session.id
+                                    thread = .supervisor
+                                    onSelect(nil)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(color)
+                                            .frame(width: 7, height: 7)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(session.title)
+                                                .font(.footnote.weight(.medium))
+                                                .foregroundStyle(Theme.ink)
+                                                .lineLimit(1)
+                                            let subtitle = [
+                                                session.host,
+                                                themeGroup.name ?? (projGroup.project == "General" ? nil : projGroup.project)
+                                            ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                                            if !subtitle.isEmpty {
+                                                Text(subtitle)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Theme.muted)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(Theme.muted)
+                                    }
+                                    .padding(.leading, themeGroup.name != nil ? 34 : 26)
+                                    .padding(.trailing, 10)
+                                    .padding(.vertical, 6)
+                                    .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+                                .accessibilityIdentifier("ios-status-session-\(session.id)")
+                            }
+                        }
+                        if !showAll && projGroup.sessionCount > cap {
+                            Button {
+                                expandedStatusProjectCaps.insert(projGroup.id)
+                            } label: {
+                                Text("Show all \(projGroup.sessionCount) in \(projGroup.project)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.muted)
+                                    .padding(.leading, 30)
+                                    .padding(.vertical, 3)
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 2, trailing: 8))
+                        }
+                    }
+                }
             }
         }
     }
