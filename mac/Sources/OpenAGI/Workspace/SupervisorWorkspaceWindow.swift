@@ -964,8 +964,19 @@ struct SupervisorWorkspaceView: View {
       .frame(height: 40)
       .background(WorkspaceWindowDragArea())
 
+      let cachedBriefs = sessionBriefs
+      let cachedOpenKeys = openQuestionThreadKeys
+      let cachedProjects = projectChannels
+      let cachedPinnedProjects = cachedProjects.filter(\.isPinned)
+      let cachedPinnedSessions = SupervisorChannelGrouping.pinnedAndActiveSessions(
+        from: cachedBriefs,
+        pinnedKeys: pinnedAgentKeys,
+        openQuestionThreadKeys: cachedOpenKeys,
+        limit: 8
+      )
+
       ScrollView(.vertical, showsIndicators: false) {
-        VStack(alignment: .leading, spacing: 0) {
+        LazyVStack(alignment: .leading, spacing: 0) {
           // Primary Navigation
           VStack(alignment: .leading, spacing: 3) {
             sidebarNavRow(
@@ -1011,7 +1022,7 @@ struct SupervisorWorkspaceView: View {
             sidebarNavRow(
               title: "Sessions",
               systemImage: "terminal",
-              trailingText: sessionBriefs.count > 0 ? "\(sessionBriefs.count)" : nil,
+              trailingText: cachedBriefs.count > 0 ? "\(cachedBriefs.count)" : nil,
               isActive: activeSidebarRowID == "nav:sessions"
             ) {
               nav.selectedChannel = .sessions
@@ -1066,7 +1077,7 @@ struct SupervisorWorkspaceView: View {
 
           // Pinned & Active Section (spacing: 3 guarantees rows never touch;
           // activeSidebarRowID guarantees only the single active row is filled)
-          if !pinnedSidebarProjects.isEmpty || !pinnedAndActiveSidebarSessions.isEmpty {
+          if !cachedPinnedProjects.isEmpty || !cachedPinnedSessions.isEmpty {
             Rectangle()
               .fill(appearance.edge)
               .frame(height: 0.5)
@@ -1074,7 +1085,7 @@ struct SupervisorWorkspaceView: View {
               .padding(.top, 10)
               .padding(.bottom, 6)
 
-            let pinnedTotal = pinnedSidebarProjects.count + pinnedAndActiveSidebarSessions.count
+            let pinnedTotal = cachedPinnedProjects.count + cachedPinnedSessions.count
             HStack {
               Text("Pinned")
                 .font(.system(size: 11, weight: .medium))
@@ -1087,8 +1098,8 @@ struct SupervisorWorkspaceView: View {
             .padding(.horizontal, 8)
             .padding(.bottom, 5)
 
-            VStack(alignment: .leading, spacing: 3) {
-              ForEach(pinnedSidebarProjects) { summary in
+            LazyVStack(alignment: .leading, spacing: 3) {
+              ForEach(cachedPinnedProjects) { summary in
                 let projName = projectName(for: summary)
                 let isSelected = activeSidebarRowID == "pinned-project:\(projName.lowercased())"
                 WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
@@ -1103,7 +1114,7 @@ struct SupervisorWorkspaceView: View {
                 }
               }
 
-              ForEach(pinnedAndActiveSidebarSessions) { session in
+              ForEach(cachedPinnedSessions) { session in
                 let isSelected = activeSidebarRowID == "pinned-session:\(session.id)"
                 WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
                   nav.selectedChannel = .agentChat(session.id)
@@ -1185,11 +1196,11 @@ struct SupervisorWorkspaceView: View {
           .padding(.horizontal, 8)
           .padding(.bottom, 5)
 
-          VStack(alignment: .leading, spacing: 3) {
-            ForEach(projectChannels) { summary in
-              projectSidebarRows(summary)
+          LazyVStack(alignment: .leading, spacing: 3) {
+            ForEach(cachedProjects) { summary in
+              projectSidebarRows(summary, briefs: cachedBriefs, openKeys: cachedOpenKeys)
             }
-            if projectChannels.isEmpty {
+            if cachedProjects.isEmpty {
               Text("No projects yet — click + to organize.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(appearance.muted)
@@ -1248,18 +1259,25 @@ struct SupervisorWorkspaceView: View {
   }
 
   @ViewBuilder
-  private func projectSidebarRows(_ summary: SupervisorChannelSummary) -> some View {
+  private func projectSidebarRows(
+    _ summary: SupervisorChannelSummary,
+    briefs: [SupervisorSessionBrief],
+    openKeys: Set<String>
+  ) -> some View {
     let projName = projectName(for: summary)
-    let subs = mergedSubchannels(forProject: projName)
-    let agentChats = SupervisorChannelGrouping.projectAgentSessions(
-      forProject: projName,
-      from: sessionBriefs,
-      pinnedKeys: pinnedAgentKeys,
-      openQuestionThreadKeys: openQuestionThreadKeys,
-      limit: 5
-    )
-    let hasChildren = !subs.isEmpty || !agentChats.isEmpty
     let expandedBinding = projectExpansion(projName, waiting: summary.waitingCount)
+    let isExpanded = expandedBinding.wrappedValue
+    let subs = isExpanded ? mergedSubchannels(forProject: projName) : []
+    let agentChats = isExpanded
+      ? SupervisorChannelGrouping.projectAgentSessions(
+          forProject: projName,
+          from: briefs,
+          pinnedKeys: pinnedAgentKeys,
+          openQuestionThreadKeys: openKeys,
+          limit: 5
+        )
+      : []
+    let hasChildren = summary.totalCount > 0 || !subs.isEmpty || !agentChats.isEmpty
     let isSelected = activeSidebarRowID == "project:\(projName.lowercased())"
 
     VStack(alignment: .leading, spacing: 3) {
@@ -1758,16 +1776,6 @@ struct SupervisorWorkspaceView: View {
       organizeProjectDraft = session.project == "general" ? "" : session.project
       organizeThemeDraft = session.theme == "General" ? "" : session.theme
       organizingSessionKey = session.id
-    }
-    if !projectChannels.isEmpty {
-      Menu("Quick Move to Project") {
-        ForEach(projectChannels) { ch in
-          let targetProj = projectName(for: ch)
-          Button("# \(targetProj)") {
-            Task { _ = await fleet.organizeThread(key: session.id, project: targetProj, theme: nil) }
-          }
-        }
-      }
     }
     if let chat = openChat, let btnTitle = FleetChatOpener.buttonTitle(chat) {
       Button("\(btnTitle) ↗", systemImage: "arrow.up.right.square") {
@@ -4605,7 +4613,7 @@ struct SupervisorWorkspaceView: View {
   @ViewBuilder
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
-    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+    LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
       ForEach(messages) { msg in
         let isHighlighted = highlightedMessageID == msg.id
         Group {
@@ -5602,26 +5610,6 @@ struct SupervisorWorkspaceView: View {
           return .handled
         }
 
-      HStack(spacing: 2) {
-        ForEach(WorkspaceComposerMode.allCases) { mode in
-          let active = composerMode == mode
-          Button {
-            composerMode = mode
-          } label: {
-            Text(mode.label)
-              .font(.caption2.weight(.semibold))
-              .padding(.horizontal, 8)
-              .padding(.vertical, 4)
-              .background(active ? appearance.accent : Color.clear, in: Capsule())
-              .foregroundStyle(active ? appearance.accentForeground : appearance.muted)
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(2)
-      .background(WorkspaceTheme.surfaceFill, in: Capsule())
-
-      if composerMode == .chat {
         Button {
           parallelDefault.toggle()
         } label: {
@@ -5643,7 +5631,6 @@ struct SupervisorWorkspaceView: View {
         .help(parallelDefault
           ? "Parallel mode (default): messages sent while busy run in a parallel lane alongside the active turn. Click to switch to Queue."
           : "Queue mode: messages sent while busy wait in line behind the active turn. Click to switch to Parallel.")
-      }
 
       if composerMode == .startTask {
         Button {
