@@ -1,3 +1,4 @@
+import ActivityKit
 import SwiftUI
 import SupervisorChannelsKit
 
@@ -27,6 +28,7 @@ struct SettingsView: View {
                         Label("Appearance", systemImage: "paintpalette")
                     }
                 }
+                if !model.isOnPhone { LiveActivitySection() }
                 Section {
                     LabeledContent("Runs on", value: model.isOnPhone ? "This iPhone" : "Server")
                     if !model.isOnPhone {
@@ -237,5 +239,30 @@ struct SettingsView: View {
         defer { isWorking = false }
         await model.revoke()
         onRevoked()
+    }
+}
+
+/// "OpenAGI Live": the Supervisor Live Activity on the Lock Screen and in
+/// the Dynamic Island. The hub starts it while agents are active and ends it
+/// when they are idle; this switch says whether it may at all.
+private struct LiveActivitySection: View {
+    @AppStorage(PushRegistrar.liveActivityKey) private var enabled = true
+    private let systemAllows = ActivityAuthorizationInfo().areActivitiesEnabled
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(get: { enabled && systemAllows }, set: { on in
+                enabled = on
+                Task { await PushRegistrar.shared.setLiveActivity(on) }
+            })) {
+                Label("OpenAGI Live", systemImage: "dot.radiowaves.left.and.right")
+            }
+            .disabled(!systemAllows)
+            .accessibilityIdentifier("settings-live-activity")
+        } footer: {
+            Text(systemAllows
+                 ? "While agents are active: what needs you, what's running and what's in CI, on the Lock Screen and in the Dynamic Island."
+                 : "Live Activities are off for OpenAGI. Turn them on in Settings › OpenAGI › Live Activities.")
+        }
     }
 }

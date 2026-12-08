@@ -104,7 +104,7 @@ test("activity rows: active groups only, you → working → waiting, newest fir
   const activity = buildActivity(state, new Date(T0));
   assert.deepEqual(Object.keys(activity), ["at", "counts", "rows", "observedAt", "partial"]);
   assert.equal(activity.at, "2026-10-15T12:00:00.000Z");
-  assert.deepEqual(activity.counts, { you: 1, working: 3, waiting: 2, blocked: 0 });
+  assert.deepEqual(activity.counts, { you: 1, working: 3, waiting: 2, blocked: 0, ci: 0 });
   assert.deepEqual(activity.rows.map((r) => r.key), ["codex:y", "codex:k2", "codex:k1"]);
   assert.deepEqual(activity.rows[0], { key: "codex:y", title: "T codex:y", group: "you", waitingOn: "your answer", since: "2026-10-15T11:58:00.000Z" });
 
@@ -116,8 +116,17 @@ test("activity rows: active groups only, you → working → waiting, newest fir
   assert.equal(long.since, null);
   assert.equal(all.rows.find((r) => r.key === "codex:w2").waitingOn, null);
 
-  assert.deepEqual(buildActivity(null, new Date(T0)).counts, { you: 0, working: 0, waiting: 0, blocked: 0 });
+  assert.deepEqual(buildActivity(null, new Date(T0)).counts, { you: 0, working: 0, waiting: 0, blocked: 0, ci: 0 });
   assert.deepEqual(buildActivity({ snapshot: null }, new Date(T0)).rows, []);
+});
+
+test("activity counts: sessions waiting on CI are counted within waiting, never as extra activity", () => {
+  const ci = { key: "codex:ci", title: "Rate limits", state: "waiting-ci", watch: { group: "waiting" } };
+  const pending = { key: "codex:pr", title: "Webhooks", state: "idle", pr: { ci: { state: "pending" } }, watch: { group: "waiting" } };
+  const other = { key: "codex:wait", title: "Docs", state: "idle", watch: { group: "waiting" } };
+  const notWaiting = { key: "codex:run", title: "Search", state: "waiting-ci", watch: { group: "working" } };
+  const activity = buildActivity({ snapshot: { threads: [ci, pending, other, notWaiting] } }, new Date(T0));
+  assert.deepEqual(activity.counts, { you: 0, working: 1, waiting: 3, blocked: 0, ci: 2 });
 });
 
 test("alert plaintext: the Android option filter, caps, and a fallback title", () => {
@@ -147,7 +156,7 @@ test("a fleet event starts the activity once, 2 s later, with a 30 min stale dat
   assert.equal(start.pass, "p1.pass-one");
   assert.equal(start.staleAt, Math.floor((T0 + 30 * MIN) / 1000));
   assert.equal(start.priority, undefined);
-  assert.deepEqual(h.open(start).counts, { you: 0, working: 1, waiting: 0, blocked: 0 });
+  assert.deepEqual(h.open(start).counts, { you: 0, working: 1, waiting: 0, blocked: 0, ci: 0 });
   // No change, no send.
   h.events.emit("fleet", {});
   await h.advance(5 * SEC);
@@ -177,7 +186,7 @@ test("updates are throttled to one per 20 s; the trailing send carries the lates
   assert.deepEqual(h.types(), ["activity-start", "activity-update"]);
   const update = h.sent[1];
   assert.equal(h.now - T0, 20 * SEC);
-  assert.deepEqual(h.open(update).counts, { you: 0, working: 2, waiting: 1, blocked: 0 });
+  assert.deepEqual(h.open(update).counts, { you: 0, working: 2, waiting: 1, blocked: 0, ci: 0 });
   assert.equal(update.priority, undefined, "you did not rise");
   assert.equal(update.staleAt, Math.floor((T0 + 20 * SEC) / 1000), "unknown source age is immediately stale");
 });
@@ -211,7 +220,7 @@ test("two idle minutes end the activity with a 15 min dismissal; activity again 
   assert.deepEqual(h.types(), ["activity-start", "activity-update", "activity-end"]);
   const end = h.sent[2];
   assert.equal(end.dismissAt, Math.floor((idleAt + 2 * MIN + 15 * MIN) / 1000));
-  assert.deepEqual(h.open(end).counts, { you: 0, working: 0, waiting: 0, blocked: 0 });
+  assert.deepEqual(h.open(end).counts, { you: 0, working: 0, waiting: 0, blocked: 0, ci: 0 });
 
   h.state.snapshot.threads = [thread("codex:b", "you")];
   await h.push.flush();
@@ -361,7 +370,7 @@ test("a daemon restart updates the activity it started instead of starting a sec
   await after.push.flush();
   assert.deepEqual(h.types(), ["activity-start", "activity-update"]);
   assert.equal(h.sent[1].priority, undefined);
-  assert.deepEqual(h.open(h.sent[1]).counts, { you: 0, working: 1, waiting: 0, blocked: 0 });
+  assert.deepEqual(h.open(h.sent[1]).counts, { you: 0, working: 1, waiting: 0, blocked: 0, ci: 0 });
   await after.push.flush();
   assert.equal(h.sent.length, 2, "unchanged content is not resent");
 });
@@ -753,7 +762,7 @@ test("blocked sessions stay visible, needs-you takes priority, and duplicate ses
   const blocked = { ...thread("codex:blocked", "blocked"), reason: "Provider sign-in required" };
   const activity = buildActivity({ snapshot: { threads: [thread("codex:run", "working"), blocked,
     thread("codex:answer", "you"), blocked, thread("", "working"), thread("quiet", "quiet")] } });
-  assert.deepEqual(activity.counts, { you: 1, working: 1, waiting: 0, blocked: 1 });
+  assert.deepEqual(activity.counts, { you: 1, working: 1, waiting: 0, blocked: 1, ci: 0 });
   assert.deepEqual(activity.rows.map(r => r.key), ["codex:answer", "codex:blocked", "codex:run"]);
   assert.equal(activity.rows[1].waitingOn, "Provider sign-in required");
 });

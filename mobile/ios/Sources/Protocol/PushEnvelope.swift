@@ -81,15 +81,18 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
         public var working: Int
         public var waiting: Int
         public var blocked: Int
+        /// Of `waiting`, the sessions waiting on CI. Absent from an older hub.
+        public var ci: Int
 
-        public init(you: Int = 0, working: Int = 0, waiting: Int = 0, blocked: Int = 0) {
+        public init(you: Int = 0, working: Int = 0, waiting: Int = 0, blocked: Int = 0, ci: Int = 0) {
             self.you = you
             self.working = working
             self.waiting = waiting
             self.blocked = blocked
+            self.ci = ci
         }
 
-        private enum CodingKeys: String, CodingKey { case you, working, waiting, blocked }
+        private enum CodingKeys: String, CodingKey { case you, working, waiting, blocked, ci }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -97,6 +100,7 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
             working = (try? c.decodeIfPresent(Int.self, forKey: .working)) ?? 0
             waiting = (try? c.decodeIfPresent(Int.self, forKey: .waiting)) ?? 0
             blocked = (try? c.decodeIfPresent(Int.self, forKey: .blocked)) ?? 0
+            ci = min(waiting, max(0, (try? c.decodeIfPresent(Int.self, forKey: .ci)) ?? 0))
         }
     }
 
@@ -167,7 +171,8 @@ extension SupervisorActivityPlaintext {
             counts.you > 0 ? "\(counts.you) needs you" : nil,
             counts.blocked > 0 ? "\(counts.blocked) blocked" : nil,
             counts.working > 0 ? "\(counts.working) working" : nil,
-            counts.waiting > 0 ? "\(counts.waiting) waiting" : nil
+            counts.ci > 0 ? "\(counts.ci) in CI" : nil,
+            counts.waiting - counts.ci > 0 ? "\(counts.waiting - counts.ci) waiting" : nil
         ].compactMap { $0 }
         return parts.isEmpty ? "Nothing running" : parts.joined(separator: " · ")
     }
