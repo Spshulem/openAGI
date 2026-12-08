@@ -28,7 +28,9 @@ struct SupervisorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
     @Environment(\.themeAccentPalette) private var accentPalette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
+    @State private var navPath = NavigationPath()
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
@@ -404,7 +406,7 @@ struct SupervisorView: View {
     }
 
     private var duetNavigation: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ZStack(alignment: .top) {
                 workspaceMainContent
                 if let toast = toastBanner {
@@ -438,6 +440,7 @@ struct SupervisorView: View {
                         Button("Search", systemImage: "magnifyingglass") {
                             activeSheet = .search
                         }
+                        .keyboardShortcut("k", modifiers: .command)
                         .accessibilityIdentifier("open-mobile-search")
                     }
                     activeSessionsPill
@@ -466,6 +469,21 @@ struct SupervisorView: View {
                         openThread = ThreadPresentation(thread: liveThread)
                         actionNote = nil
                     }
+                )
+            }
+            .navigationDestination(for: NeedsYouRoute.self) { route in
+                let card = (activeCards + updateCards).first { $0.id == route.cardID }
+                NeedsYouDetailView(
+                    card: card,
+                    isBusy: inFlightCardIDs.contains(route.cardID),
+                    showsTitle: true,
+                    onAct: { target, action in handleOrConfirmCardAction(target, action: action) },
+                    onReplyInChat: { target in
+                        focusCard(target.id)
+                        conversation.requestComposerFocus()
+                    },
+                    onOpenContext: { target in openContext(for: target) },
+                    onOpenAgentChat: { target in openAgentChat(for: target) }
                 )
             }
             .navigationDestination(for: CodingChatRoute.self) { route in
@@ -805,6 +823,7 @@ struct SupervisorView: View {
                     onScan: { Task { await scan() } },
                     onMergeGreen: { Task { await batchAct(op: "merge_green", filter: "green_prs") } },
                     onOpenContext: { card in openContext(for: card) },
+                    onOpenAgentChat: { card in openAgentChat(for: card) },
                     onReplyInChat: { card in
                         // The chosen card stays the target after the next
                         // refresh, wherever it sits in the deck.
@@ -1012,6 +1031,9 @@ struct SupervisorView: View {
     }
 
     private func applyWorkspaceChannelSelection(_ channel: iOSWorkspaceChannel) {
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
         directConversationRoute = nil
         switch channel {
         case .general:
@@ -1029,8 +1051,34 @@ struct SupervisorView: View {
     }
 
     private func openDirectConversation(_ thread: FleetThread) {
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
         directConversationRoute = DirectThreadRoute(thread: thread)
         actionNote = nil
+    }
+
+    private func openAgentChat(for card: SupervisorCard) {
+        guard let key = card.threadKey ?? card.threadKeys.first, !key.isEmpty else {
+            openContext(for: card)
+            return
+        }
+        var resolved = resolveDirectThread(forKey: key)
+        if resolved.title == nil || resolved.title?.isEmpty == true {
+            resolved = FleetThread(
+                key: resolved.key,
+                title: card.decisionHeadline ?? card.headline,
+                workspace: resolved.workspace ?? card.workspace ?? card.project,
+                repo: resolved.repo ?? card.repo,
+                state: resolved.state,
+                pr: resolved.pr,
+                lastAgentText: resolved.lastAgentText ?? card.agentSummary ?? card.summary,
+                live: resolved.live
+            )
+        }
+        openThread = nil
+        activeSheet = nil
+        openDirectConversation(resolved)
     }
 
     private func resolveDirectThread(forKey key: String) -> FleetThread {
@@ -1127,6 +1175,9 @@ struct SupervisorView: View {
     }
 
     private func focusCard(_ id: String) {
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
         directConversationRoute = nil
         model.workspaceChannel = .general
         selectedProjectChannel = nil
@@ -1139,6 +1190,9 @@ struct SupervisorView: View {
     // Ask Supervisor from a coding thread: its open card when it has one,
     // otherwise the thread itself. The chat opens with the composer ready.
     private func askSupervisor(about thread: FleetThread, card: SupervisorCard?) {
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
         openThread = nil
         activeSheet = nil
         directConversationRoute = nil
@@ -1165,6 +1219,9 @@ struct SupervisorView: View {
     }
 
     private func replyToDispatchedAgent(_ ref: DispatchedAgentRef) {
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
         if let title = ref.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             dispatchedAgentTitles[ref.threadKey] = title
         }
@@ -1405,26 +1462,33 @@ struct SupervisorView: View {
     private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if !composerFocused, !compactForNeedsYou, showsBanner(.catchUp), let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Button { showingCatchUp = true } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "sparkles.rectangle.stack").foregroundStyle(Theme.live)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Since you last looked").font(.caption.weight(.semibold)).foregroundStyle(Theme.ink)
-                                Text(catchUp.summary).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
-                            }
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles.rectangle.stack")
+                                .font(.caption)
+                                .foregroundStyle(Theme.live)
+                            Text("Since you last looked · \(catchUp.summary)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
                             Spacer(minLength: 4)
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
                         }
-                        .frame(minHeight: 40)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                     Button { dismissCatchUp(catchUp) } label: {
                         Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(Theme.muted)
-                            .frame(width: 36, height: 40)
+                            .frame(width: 28, height: 28)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
@@ -1613,7 +1677,11 @@ struct SupervisorView: View {
                 .padding(.horizontal, Theme.gutter)
                 .accessibilityIdentifier("supervisor-banner-details")
             }
-            if !composerFocused, (state != nil || modelSettings != nil) {
+            // On regular-width iPad split views, the Workspace sidebar already shows all
+            // channels and projects, so hide the duplicate horizontal chip rail to keep
+            // the Supervisor chat uncluttered.
+            let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
+            if !composerFocused, showsHorizontalChannelRail, (state != nil || modelSettings != nil) {
                 VStack(alignment: .leading, spacing: 4) {
                     SafeAreaChipRow {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1940,7 +2008,7 @@ struct SupervisorView: View {
                 SupervisorRecipientLine(
                     recipient: recipient,
                     droppedTitle: droppedCardTitle,
-                    showsGeneral: !composerFocused && currentCard != nil,
+                    showsGeneral: false,
                     onClear: {
                         deckFocus.clearFocus()
                         applyFocus()
@@ -3405,6 +3473,7 @@ private struct BoardNeedsYouStage: View {
     let onScan: () -> Void
     let onMergeGreen: () -> Void
     let onOpenContext: (SupervisorCard) -> Void
+    var onOpenAgentChat: ((SupervisorCard) -> Void)? = nil
     let onReplyInChat: (SupervisorCard) -> Void
     let onAct: (SupervisorCard, SupervisorCardAction) -> Void
     let onBackToGeneral: () -> Void
@@ -3460,9 +3529,6 @@ private struct BoardNeedsYouStage: View {
                 }
                 .listStyle(.plain)
             }
-        }
-        .navigationDestination(for: NeedsYouRoute.self) { route in
-            detail(for: route.cardID, showsTitle: true)
         }
     }
 
@@ -3608,7 +3674,8 @@ private struct BoardNeedsYouStage: View {
             showsTitle: showsTitle,
             onAct: onAct,
             onReplyInChat: onReplyInChat,
-            onOpenContext: onOpenContext
+            onOpenContext: onOpenContext,
+            onOpenAgentChat: onOpenAgentChat
         )
     }
 

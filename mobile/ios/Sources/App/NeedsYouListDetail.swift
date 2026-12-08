@@ -223,6 +223,7 @@ struct NeedsYouDetailView: View {
     let onAct: (SupervisorCard, SupervisorCardAction) -> Void
     let onReplyInChat: (SupervisorCard) -> Void
     let onOpenContext: (SupervisorCard) -> Void
+    var onOpenAgentChat: ((SupervisorCard) -> Void)? = nil
 
     @State private var showsPlan = false
 
@@ -345,6 +346,16 @@ struct NeedsYouDetailView: View {
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("needs-you-action-\(index)")
             }
+            if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
+                Button {
+                    onOpenAgentChat(card)
+                } label: {
+                    Label("Open Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+                        .fontWeight(.semibold)
+                }
+                .tint(Theme.live)
+                .accessibilityIdentifier("needs-you-open-agent-chat")
+            }
             if actions.canReply {
                 Button {
                     onReplyInChat(card)
@@ -395,6 +406,16 @@ struct NeedsYouDetailView: View {
         }
 
         Section {
+            if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
+                Button {
+                    onOpenAgentChat(card)
+                } label: {
+                    Label("Open Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+                        .fontWeight(.semibold)
+                }
+                .tint(Theme.live)
+                .accessibilityIdentifier("needs-you-open-agent-chat")
+            }
             if actions.canReply {
                 Button {
                     onReplyInChat(card)
@@ -439,6 +460,16 @@ struct NeedsYouDetailView: View {
                 }
                 .disabled(isBusy)
                 .accessibilityIdentifier("needs-you-action-\(index)")
+            }
+            if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
+                Button {
+                    onOpenAgentChat(card)
+                } label: {
+                    Label("Open Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+                        .fontWeight(.semibold)
+                }
+                .tint(Theme.live)
+                .accessibilityIdentifier("needs-you-open-agent-chat")
             }
             if actions.canReply {
                 Button {
