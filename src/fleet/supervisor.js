@@ -386,7 +386,7 @@ function isMultiQuestionAsk(question) {
   return questionItemsFor([question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
 }
 
-export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = Date.now() } = {}) {
+export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = null } = {}) {
   const effectiveAskedAt = Date.parse(
     question.agentAskedAt
     ?? thread?.lastAgentAt
@@ -412,7 +412,8 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
       )
     );
     const recentAgentAt = Date.parse(thread?.lastAgentAt ?? question.agentAskedAt ?? "");
-    const staleMergedGhost = Number.isFinite(settledAt)
+    const staleMergedGhost = Number.isFinite(now)
+      && Number.isFinite(settledAt)
       && (now - settledAt) > 48 * 3600_000
       && (!Number.isFinite(recentAgentAt) || (now - recentAgentAt) > 48 * 3600_000);
     const after = question.kind === "ready"
@@ -1701,7 +1702,7 @@ export class FleetSupervisor {
     const prRef = question.prRef ?? blockedThread?.prRefs?.[0] ?? null;
     const pr = prRef && prs ? (prs.get(prRef) ?? null) : null;
     const prMissing = Boolean(parsePrRef(prRef)) && !this.skip.github && Boolean(prs?.size) && !prs.has(prRef) && !unreadPrs?.has(prRef);
-    if (settledAsk(question, { thread: blockedThread, pr, prMissing, threadGone })) {
+    if (settledAsk(question, { thread: blockedThread, pr, prMissing, threadGone, now: this.now() })) {
       return { delegated: false, sentNow: false, steward: null };
     }
     if (checkHardRedLine(question).blocked) {
@@ -12993,6 +12994,7 @@ export class FleetSupervisor {
         const settledReason = settledAsk(openQ, {
           thread: targetThread,
           pr: openPr,
+          now: this.now(),
           prMissing,
           threadGone,
           muted: decided?.reason === "muted by owner",
@@ -13423,7 +13425,7 @@ export class FleetSupervisor {
         const prMissing = Boolean(parsePrRef(ref)) && !this.skip.github && !prs.has(ref) && !unreadPrs.has(ref);
         // A PR this scan could not read keeps its last settled read only.
         const notReady = unreadPrs.has(ref) ? null : notReadyBlocker(prs.get(ref));
-        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady });
+        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady, now: this.now() });
         if (reason) {
           store.resolveQuestion(question.id, reason);
           this.resolveOutreach(question, "resolved", "dismissed");
