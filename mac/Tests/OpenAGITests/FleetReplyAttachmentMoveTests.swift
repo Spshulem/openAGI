@@ -37,8 +37,9 @@ final class FleetReplyAttachmentMoveTests: XCTestCase {
     let overLimit = (1...9).map(make)
     XCTAssertEqual(FleetHandoffFile.adding([make(0)], to: overLimit).count, 9, "the existing nine stay; no room for more")
     XCTAssertEqual(FleetHandoffFile.adding([make(8), make(9)], to: (1...7).map(make)).map(\.name), (1...8).map { "f\($0).md" }, "fills only the room left, no duplicates")
-    let images: [[String: Any]] = (0..<5).map { ["id": "i\($0)", "data": "AAAA"] }
-    XCTAssertEqual(FleetHandoffFile.addingImages([["id": "new", "data": "BBBB"]], to: images).count, 5)
+    let overImageLimit = WorkspaceImageAttachment.maxAttachments + 1
+    let images: [[String: Any]] = (0..<overImageLimit).map { ["id": "i\($0)", "data": "AAAA"] }
+    XCTAssertEqual(FleetHandoffFile.addingImages([["id": "new", "data": "BBBB"]], to: images).count, overImageLimit)
   }
 
   /// Codex review of #418: a question's handoff the hub took but whose

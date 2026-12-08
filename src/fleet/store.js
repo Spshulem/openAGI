@@ -2396,7 +2396,7 @@ export class FleetStore {
         if (!live) this._noteUndeliveredReply(item, "expired");
         return live;
       });
-    const normalizedImages = Array.isArray(images) && images.length > 0 ? images.slice(0, 4) : null;
+    const normalizedImages = Array.isArray(images) && images.length > 0 ? images.slice(0, 20) : null;
     const imageSig = (imgs) => (Array.isArray(imgs) && imgs.length > 0 ? JSON.stringify(imgs) : "");
     const nextImgSig = imageSig(normalizedImages);
     // Handed-off files travel as references (sha256 + name); the same words

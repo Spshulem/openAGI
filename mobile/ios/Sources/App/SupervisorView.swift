@@ -5428,7 +5428,7 @@ private struct ThreadDetailSheet: View {
         guard !preparingReplyImages else { return }
         let remaining = ChatAttachment.maximumCount - replyAttachments.count
         guard remaining > 0 else {
-            replyAttachmentError = "Attach up to four images per message."
+            replyAttachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
             return
         }
         let rawImages: [UIImage] = UIPasteboard.general.images ?? (UIPasteboard.general.image.map { [$0] } ?? [])

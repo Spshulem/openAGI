@@ -67,9 +67,9 @@ struct FleetHandoffFile: Identifiable, Equatable {
     return existing + fresh.prefix(room)
   }
 
-  /// The same for images (at most four go with a send).
+  /// The same for images (up to WorkspaceImageAttachment.maxAttachments go with a send).
   static func addingImages(_ picked: [[String: Any]], to existing: [[String: Any]]) -> [[String: Any]] {
-    existing + picked.prefix(max(0, 4 - existing.count))
+    existing + picked.prefix(max(0, WorkspaceImageAttachment.maxAttachments - existing.count))
   }
 
   /// The reference `/fleet/api/send` takes once the bytes are on the fleet computer.

@@ -4,6 +4,8 @@ import SupervisorChannelsKit
 import UniformTypeIdentifiers
 
 struct WorkspaceImageAttachment: Identifiable, Equatable {
+  static let maxAttachments = 20
+
   let id: String
   let name: String
   let mimeType: String
@@ -111,7 +113,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   @MainActor
-  static func pickImages(limit: Int = 4) -> [WorkspaceImageAttachment] {
+  static func pickImages(limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
@@ -160,7 +162,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   @MainActor
-  static func fromPasteboard(_ pb: NSPasteboard = .general, limit: Int = 4) -> [WorkspaceImageAttachment] {
+  static func fromPasteboard(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
       let fromURLs = urls.prefix(limit).compactMap { url -> WorkspaceImageAttachment? in
         guard let uti = UTType(filenameExtension: url.pathExtension),
@@ -183,7 +185,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   /// Resolves image attachments on `Cmd+V` without hijacking normal prose paste
   /// (e.g. rich-text copies that include a string alongside non-image formatting).
   @MainActor
-  static func pasteboardImagesForCommandV(_ pb: NSPasteboard = .general, limit: Int = 4) -> [WorkspaceImageAttachment] {
+  static func pasteboardImagesForCommandV(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
     guard limit > 0 else { return [] }
     if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
       let fromURLs = urls.prefix(limit).compactMap { url -> WorkspaceImageAttachment? in
@@ -222,7 +224,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
   }
 
   @MainActor
-  static func extractInlineLocalImages(from text: String, limit: Int = 4) -> (cleanedText: String, attachments: [WorkspaceImageAttachment]) {
+  static func extractInlineLocalImages(from text: String, limit: Int = maxAttachments) -> (cleanedText: String, attachments: [WorkspaceImageAttachment]) {
     guard limit > 0, text.contains("/") else { return (text, []) }
     let pattern = #"(?i)(?:(?<=^)|(?<=[\s"'(]))(?:file://)?((?:~|/)[^\n\r]*?\.(?:png|jpe?g|webp|gif|heic))(?=$|[\s"')\]])"#
     guard let regex = try? NSRegularExpression(pattern: pattern) else {
@@ -268,7 +270,7 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
     return (cleaned, attachments)
   }
 
-  static func fromDropProviders(_ providers: [NSItemProvider], limit: Int = 4) async -> [WorkspaceImageAttachment] {
+  static func fromDropProviders(_ providers: [NSItemProvider], limit: Int = maxAttachments) async -> [WorkspaceImageAttachment] {
     var result: [WorkspaceImageAttachment] = []
     for provider in providers.prefix(limit) {
       if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {

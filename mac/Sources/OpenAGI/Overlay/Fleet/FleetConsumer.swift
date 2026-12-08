@@ -722,8 +722,8 @@ final class FleetConsumer: ObservableObject {
     let attachedFiles = pendingReplyFiles[slot] ?? []
     // A selection over the limits (two drafts merged) is never cut: the owner
     // removes what should not go, and nothing is sent until then.
-    if attachedFiles.count > FleetHandoffFile.maxFiles || attachedImages.count > 4 {
-      replyNotes[slot] = FleetNote(text: "Too many attachments: \(attachedFiles.count) files and \(attachedImages.count) images; the limit is \(FleetHandoffFile.maxFiles) files and 4 images. Clear some and send again. Nothing was sent.", isError: true)
+    if attachedFiles.count > FleetHandoffFile.maxFiles || attachedImages.count > WorkspaceImageAttachment.maxAttachments {
+      replyNotes[slot] = FleetNote(text: "Too many attachments: \(attachedFiles.count) files and \(attachedImages.count) images; the limit is \(FleetHandoffFile.maxFiles) files and \(WorkspaceImageAttachment.maxAttachments) images. Clear some and send again. Nothing was sent.", isError: true)
       return
     }
     var target = replyTarget(item)

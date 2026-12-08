@@ -368,7 +368,7 @@ struct FleetReplyBox: View {
           Menu {
             Button("Attach Image…", systemImage: "photo.on.rectangle") {
               let existing = fleet.pendingReplyImages[item.key] ?? []
-              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - existing.count))
+              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - existing.count))
               if !picked.isEmpty {
                 fleet.pendingReplyImages[item.key] = FleetHandoffFile.addingImages(picked.map(\.fleetPayload), to: existing)
               }
@@ -388,7 +388,7 @@ struct FleetReplyBox: View {
             }
             Button("Paste Image from Clipboard", systemImage: "doc.on.clipboard") {
               let existing = fleet.pendingReplyImages[item.key] ?? []
-              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - existing.count))
+              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - existing.count))
               if !pasted.isEmpty {
                 fleet.pendingReplyImages[item.key] = FleetHandoffFile.addingImages(pasted.map(\.fleetPayload), to: existing)
               }
@@ -401,7 +401,7 @@ struct FleetReplyBox: View {
           .menuStyle(.borderlessButton)
           .menuIndicator(.hidden)
           .fixedSize()
-          .disabled(sending || (attachedCount >= 4 && (!isThread || attachedFiles.count >= FleetHandoffFile.maxFiles)))
+          .disabled(sending || (attachedCount >= WorkspaceImageAttachment.maxAttachments && (!isThread || attachedFiles.count >= FleetHandoffFile.maxFiles)))
           .help(isThread ? "Attach files or images" : "Attach or paste images")
           if risky {
             Text("Typed into the chat as you").font(.system(size: 10)).foregroundStyle(.orange)

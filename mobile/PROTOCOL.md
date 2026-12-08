@@ -364,7 +364,7 @@ Supervisor chat is the ordinary `POST /message` with `"thread": "supervisor"`
 `POST /message` also accepts `attachments` in both `agent` and `supervisor`
 threads. Each item is `{id, name, mimeType, data, thumbnail?}`: `data` is base64
 JPEG, PNG or WebP, and `thumbnail` is an optional base64 JPEG preview. No URLs
-or filesystem paths are accepted. Up to four images, 1 MiB each and 3 MiB total,
+or filesystem paths are accepted. Up to 20 images, 1 MiB each and 16 MiB total,
 fit within the 5 MiB JSON request limit. An empty text plus images is a valid turn.
 
 The iOS Photos and Files pickers downsample images off the main thread, normalize

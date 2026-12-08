@@ -75,7 +75,7 @@ function receiptTurnIds(receipt, turnId = null) {
 }
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
-const MAX_PASEO_IMAGES = 4;
+const MAX_PASEO_IMAGES = 20;
 const MAX_PASEO_IMAGE_BASE64_LEN = 7 * 1024 * 1024;
 
 export function normalizePaseoImages(rawImages) {

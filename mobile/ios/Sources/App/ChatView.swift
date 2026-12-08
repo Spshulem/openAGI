@@ -1109,7 +1109,7 @@ struct ChatConversationView: View {
 
     private func appendImages(_ images: [ChatAttachment]) {
         guard conversation.draftAttachments.count + images.count <= ChatAttachment.maximumCount else {
-            attachmentError = "Attach up to four images per message."
+            attachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
             return
         }
         conversation.draftAttachments.append(contentsOf: images)
@@ -1138,7 +1138,7 @@ struct ChatConversationView: View {
         do {
             let urls = try result.get()
             guard urls.count + conversation.draftAttachments.count <= ChatAttachment.maximumCount else {
-                attachmentError = "Attach up to four images per message."
+                attachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
                 return
             }
             var prepared: [ChatAttachment] = []
@@ -1151,7 +1151,7 @@ struct ChatConversationView: View {
         guard !isPreparingImages else { return }
         let remaining = ChatAttachment.maximumCount - conversation.draftAttachments.count
         guard remaining > 0 else {
-            attachmentError = "Attach up to four images per message."
+            attachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
             return
         }
         let rawImages: [UIImage] = UIPasteboard.general.images ?? (UIPasteboard.general.image.map { [$0] } ?? [])
