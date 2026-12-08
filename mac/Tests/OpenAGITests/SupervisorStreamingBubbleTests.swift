@@ -41,4 +41,36 @@ final class SupervisorStreamingBubbleTests: XCTestCase {
     // This turn's question not in the transcript yet: keep streaming.
     XCTAssertEqual(live("Two threads", [message("a5", "assistant", "Other.")], [], "What needs me?"), "Two threads")
   }
+
+  /// The owner's screenshot: the saved reply and the still-streaming copy of
+  /// it both on screen. Main stamps the turn id on the reply it saves, so
+  /// that id finds it even when a parallel send sits between the question
+  /// and its answer, or the stored question does not read as typed.
+  func testTheSavedReplyWithThisTurnsIdEndsTheStreamedCopy() {
+    func stamped(_ id: String, _ role: String, _ text: String, _ requestId: String?, parallel: Bool = false) -> SyncedSupervisorMessage {
+      SyncedSupervisorMessage(id: id, role: role, text: text, at: nil, sourceName: nil, sourceNodeId: nil, attachments: nil,
+                              requestId: requestId, parallelLane: parallel ? true : nil)
+    }
+    let question = stamped("u1", "user", "Should I sell a hosted Supervisor?", "mac-turn-1")
+    let parallel = stamped("u2", "user", "Also check the Distiller", "mac-turn-2", parallel: true)
+    let saved = stamped("a1", "assistant", "Yes. I'd start by selling the Supervisor that stays on.", "mac-turn-1")
+    let transcript = [question, parallel, saved]
+    let streaming = "Yes. I'd start by selling"
+    // The old text-and-order rule alone misses it: a user message comes
+    // between the question and the reply.
+    XCTAssertEqual(SharedSupervisorClient.liveReplyText(streaming: streaming, messages: transcript, baseline: [],
+                                                        prompt: "Should I sell a hosted Supervisor?"), streaming)
+    // With this turn's id, the saved reply ends the streamed copy.
+    XCTAssertNil(SharedSupervisorClient.liveReplyText(streaming: streaming, messages: transcript, baseline: [],
+                                                      prompt: "Should I sell a hosted Supervisor?", requestId: "mac-turn-1"))
+    // The stored question reads differently (trimmed, an attachment note):
+    // the id still finds the reply.
+    let reworded = [stamped("u1", "user", "Should I sell a hosted Supervisor? [2 images]", "mac-turn-1"), saved]
+    XCTAssertNil(SharedSupervisorClient.liveReplyText(streaming: streaming, messages: reworded, baseline: [],
+                                                      prompt: "Should I sell a hosted Supervisor?", requestId: "mac-turn-1"))
+    // Another turn's reply never hides this stream.
+    let otherReply = stamped("a2", "assistant", "The Distiller is healthy.", "mac-turn-2")
+    XCTAssertEqual(SharedSupervisorClient.liveReplyText(streaming: streaming, messages: [question, parallel, otherReply], baseline: [],
+                                                        prompt: "Should I sell a hosted Supervisor?", requestId: "mac-turn-1"), streaming)
+  }
 }

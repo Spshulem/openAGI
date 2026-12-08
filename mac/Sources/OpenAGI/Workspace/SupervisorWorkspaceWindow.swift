@@ -295,6 +295,15 @@ struct SupervisorWorkspaceView: View {
   @State private var expandedMessageTraces: Set<String> = []
   @State private var newProjectName: String = ""
   @State private var isSupervisorScrollAtBottom: Bool = true
+  /// Bumped when a history read replaces the conversation: the transcript
+  /// gets a fresh scroll view, anchored at the latest message, instead of
+  /// keeping an offset and a lazy content estimate from the old one.
+  @State private var transcriptGeneration = 0
+  /// Which messages are on screen (rows report appear / disappear). A plain
+  /// holder, so scrolling never re-renders this view; read only by the
+  /// blank-pane check.
+  @State private var transcriptVisibility = TranscriptVisibility()
+  @State private var blankCheck = 0
   @State private var isAgentScrollAtBottom: Bool = true
   @State private var newProjectTheme: String = ""
   @State private var newProjectAlias: String = ""
@@ -2013,6 +2022,8 @@ struct SupervisorWorkspaceView: View {
                 .frame(maxWidth: activeChannel == .general ? 780 : 880, alignment: .leading)
                 .frame(maxWidth: .infinity)
               }
+              .defaultScrollAnchor(activeChannel == .general ? .bottom : .top)
+              .id(transcriptGeneration)
 
               if activeChannel == .general && !isSupervisorScrollAtBottom {
                 Button {
@@ -2044,6 +2055,26 @@ struct SupervisorWorkspaceView: View {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
               }
             }
+            .onChange(of: supervisor.messages.map(\.id)) { old, new in
+              guard SupervisorTranscriptState.replacesConversation(old: old, new: new) else {
+                scheduleBlankCheck(proxy: proxy)
+                return
+              }
+              // A different conversation: start over at its latest message.
+              transcriptVisibility.ids.removeAll()
+              transcriptGeneration += 1
+              isSupervisorScrollAtBottom = true
+              Task { @MainActor in
+                await Task.yield()
+                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+              }
+              scheduleBlankCheck(proxy: proxy)
+            }
+            // The end of the conversation went off screen: if no message is
+            // on screen either, the pane is blank, not scrolled up.
+            .onChange(of: isSupervisorScrollAtBottom) { _, atBottom in
+              if !atBottom { scheduleBlankCheck(proxy: proxy) }
+            }
             .onChange(of: supervisor.streamingReplyText) { _, text in
               if activeChannel == .general && isSupervisorScrollAtBottom, text != nil {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
@@ -2067,6 +2098,7 @@ struct SupervisorWorkspaceView: View {
                     proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
                   }
                 }
+                scheduleBlankCheck(proxy: proxy)
               }
             }
             // Keyboard selection keeps the selected row in view.
@@ -2735,7 +2767,23 @@ struct SupervisorWorkspaceView: View {
     }
 
     if supervisor.messages.isEmpty {
-      generalEmptyHero
+      switch SupervisorTranscriptState.make(messageCount: 0, link: supervisor.hubLink) {
+      case .loading:
+        transcriptNotice(
+          title: "Loading the Supervisor conversation…",
+          detail: nil,
+          showsProgress: true
+        )
+      case .unreachable:
+        transcriptNotice(
+          title: "Can't reach OpenAGI main",
+          detail: "The conversation will appear once main answers. Your draft stays here.",
+          showsProgress: false,
+          retry: { Task { await supervisor.refreshMessages() } }
+        )
+      case .empty, .messages:
+        generalEmptyHero
+      }
     } else if visibleMessages.isEmpty {
       Text("No messages matching \"\(trimmedQuery)\".")
         .font(WorkspaceTheme.Typography.secondary)
@@ -2745,6 +2793,41 @@ struct SupervisorWorkspaceView: View {
     } else {
       supervisorMessagesView(visibleMessages)
     }
+  }
+
+  /// The conversation is loading, or main is out of reach: said in the
+  /// pane, so neither looks like a blank conversation or the welcome.
+  private func transcriptNotice(title: String, detail: String?, showsProgress: Bool,
+                                retry: (() -> Void)? = nil) -> some View {
+    VStack(spacing: WorkspaceTheme.Spacing.x3) {
+      if showsProgress {
+        ProgressView()
+          .controlSize(.small)
+      } else {
+        Image(systemName: "wifi.exclamationmark")
+          .font(.title2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      Text(title)
+        .font(WorkspaceTheme.Typography.body.weight(.semibold))
+        .foregroundStyle(WorkspaceTheme.ink)
+      if let detail {
+        Text(detail)
+          .font(WorkspaceTheme.Typography.secondary)
+          .foregroundStyle(WorkspaceTheme.muted)
+          .multilineTextAlignment(.center)
+          .frame(maxWidth: 420)
+      }
+      if let retry {
+        WorkspaceActionButton(small: true, action: retry) {
+          Text("Try again")
+        }
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, WorkspaceTheme.Spacing.x8)
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("supervisor-transcript-notice")
   }
 
   private var generalEmptyHero: some View {
@@ -4822,6 +4905,8 @@ struct SupervisorWorkspaceView: View {
             .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
         )
         .id(SupervisorChatPulseCalculator.messageScrollAnchorID(for: msg.id))
+        .onAppear { transcriptVisibility.ids.insert(msg.id) }
+        .onDisappear { transcriptVisibility.ids.remove(msg.id) }
       }
 
       // Where the current turn stands, from main's own record of it
@@ -6371,6 +6456,30 @@ struct SupervisorWorkspaceView: View {
       Task { @MainActor in
         requestedScrollMessageID = messageId
       }
+    }
+  }
+
+  /// A blank Supervisor pane heals itself: shortly after the end of the
+  /// conversation leaves the screen (or the conversation changes), if there
+  /// are messages but none of them is on screen, the viewport is somewhere
+  /// the lazy transcript has nothing laid out. Go back to the latest
+  /// message. Scrolled up reading history, a message is on screen, and
+  /// nothing happens.
+  private func scheduleBlankCheck(proxy: ScrollViewProxy) {
+    blankCheck += 1
+    let check = blankCheck
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 350_000_000)
+      guard check == blankCheck, activeChannel == .general, requestedScrollMessageID == nil,
+            SupervisorTranscriptState.isBlank(messageIDs: supervisor.messages.map(\.id),
+                                              visibleMessageIDs: transcriptVisibility.ids,
+                                              bottomVisible: isSupervisorScrollAtBottom)
+      else { return }
+      isSupervisorScrollAtBottom = true
+      proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+      // A second pass once the rows near the end have laid out.
+      try? await Task.sleep(nanoseconds: 150_000_000)
+      proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
     }
   }
 

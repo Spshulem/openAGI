@@ -1295,6 +1295,9 @@ final class SharedSupervisorClient: ObservableObject {
   /// transcript sync before the stream ended.
   @Published private(set) var replyBaselineIds: Set<String> = []
   @Published private(set) var replyPromptText: String? = nil
+  /// The turn id of the reply streaming here: main stamps it on the saved
+  /// reply, which is how that reply is recognized (never by its text).
+  @Published private(set) var replyRequestId: String? = nil
   @Published private(set) var progressStage: String? = nil
   @Published private(set) var liveTurnSteps: [SupervisorLiveStep] = []
   @Published private(set) var activeModelId: String? = nil
@@ -2075,19 +2078,31 @@ final class SharedSupervisorClient: ObservableObject {
   /// The reply's newest streamed text to draw, or nil once the transcript
   /// already holds this reply (one bubble, never two).
   var liveReplyText: String? {
-    Self.liveReplyText(streaming: streamingReplyText, messages: messages, baseline: replyBaselineIds, prompt: replyPromptText)
+    Self.liveReplyText(streaming: streamingReplyText, messages: messages, baseline: replyBaselineIds, prompt: replyPromptText,
+                       requestId: replyRequestId)
   }
 
-  nonisolated static func liveReplyText(streaming: String?, messages: [SyncedSupervisorMessage], baseline: Set<String>, prompt: String?) -> String? {
+  nonisolated static func liveReplyText(streaming: String?, messages: [SyncedSupervisorMessage], baseline: Set<String>, prompt: String?,
+                                        requestId: String? = nil) -> String? {
     guard let text = streaming, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-    if replyAlreadyShown(messages: messages, baseline: baseline, prompt: prompt) { return nil }
+    if replyAlreadyShown(messages: messages, baseline: baseline, prompt: prompt, requestId: requestId) { return nil }
     return text
   }
 
-  /// True only for a new assistant message that directly follows this turn's
-  /// own question. A Quick Ask mirrored in meanwhile, or older history a
-  /// sync brings back, answers something else and leaves the stream showing.
-  nonisolated static func replyAlreadyShown(messages: [SyncedSupervisorMessage], baseline: Set<String>, prompt: String?) -> Bool {
+  /// True once the transcript holds this turn's reply. Main stamps the
+  /// turn id on the reply it saves: a reply with this turn's id is this
+  /// reply, wherever it sits (a parallel send or a mirrored message may come
+  /// between the question and its answer, and the stored question may not
+  /// read exactly as typed). A main too old to stamp ids is matched the old
+  /// way: a new assistant message directly after this turn's own question.
+  /// A Quick Ask mirrored in meanwhile, or older history a sync brings back,
+  /// answers something else and leaves the stream showing.
+  nonisolated static func replyAlreadyShown(messages: [SyncedSupervisorMessage], baseline: Set<String>, prompt: String?,
+                                            requestId: String? = nil) -> Bool {
+    if let requestId, !requestId.isEmpty,
+       messages.contains(where: { $0.role == "assistant" && $0.requestId == requestId }) {
+      return true
+    }
     let asked = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !asked.isEmpty,
           let question = messages.lastIndex(where: { $0.role == "user" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == asked })
@@ -2404,6 +2419,7 @@ final class SharedSupervisorClient: ObservableObject {
 
     let displayText = Self.wireText(text)
     replyPromptText = displayText
+    replyRequestId = requestId
     let localId = "local_\(UUID().uuidString)"
     let optimistic = SyncedSupervisorMessage(
       id: localId,
