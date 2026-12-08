@@ -1924,9 +1924,13 @@ struct SupervisorWorkspaceView: View {
             }
             .onChange(of: activeChannel) { _, next in
               if next == .general {
-                isSupervisorScrollAtBottom = true
-                Task { @MainActor in
-                  proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+                if let pendingId = requestedScrollMessageID {
+                  performSupervisorMessageJump(pendingId, proxy: proxy)
+                } else {
+                  isSupervisorScrollAtBottom = true
+                  Task { @MainActor in
+                    proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+                  }
                 }
               }
             }
@@ -1939,20 +1943,8 @@ struct SupervisorWorkspaceView: View {
               }
             }
             .onChange(of: requestedScrollMessageID) { _, messageId in
-              guard let messageId else { return }
-              withAnimation(.easeOut(duration: 0.2)) {
-                proxy.scrollTo("supervisor-msg-\(messageId)", anchor: .center)
-              }
-              highlightedMessageID = messageId
-              requestedScrollMessageID = nil
-              Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if highlightedMessageID == messageId {
-                  withAnimation(.easeOut(duration: 0.25)) {
-                    highlightedMessageID = nil
-                  }
-                }
-              }
+              guard let messageId, activeChannel == .general else { return }
+              performSupervisorMessageJump(messageId, proxy: proxy)
             }
           }
         }
@@ -4632,7 +4624,7 @@ struct SupervisorWorkspaceView: View {
           RoundedRectangle(cornerRadius: 10, style: .continuous)
             .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
         )
-        .id("supervisor-msg-\(msg.id)")
+        .id(SupervisorChatPulseCalculator.messageScrollAnchorID(for: msg.id))
       }
 
       // Where the current turn stands, from main's own record of it
@@ -5385,20 +5377,42 @@ struct SupervisorWorkspaceView: View {
 
   private var floatingBottomDock: some View {
     VStack(spacing: WorkspaceTheme.Spacing.x2) {
-      if activeChannel == .general {
-        SupervisorOnCallControls()
-          .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
-            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
-          }
-          .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
-            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
-          }
-          .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
-            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
-          }
-      }
+      SupervisorActiveOnCallTray()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+          if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
+          if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+          if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+        }
       if activeChannel != .general && inlineChatOpen {
         inlineSupervisorSheet
+      }
+
+      if let micErr = dictation.statusError {
+        HStack(alignment: .center, spacing: 8) {
+          Image(systemName: "mic.slash.fill")
+            .font(.caption)
+            .foregroundStyle(WorkspaceTheme.alert)
+          Text(micErr)
+            .font(.caption)
+            .foregroundStyle(WorkspaceTheme.alert)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          Button {
+            dictation.clearError()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.caption2)
+              .foregroundStyle(WorkspaceTheme.muted)
+          }
+          .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .workspaceCardSurface(cornerRadius: 12)
       }
 
       if let err = supervisor.lastError {
@@ -5674,6 +5688,33 @@ struct SupervisorWorkspaceView: View {
         .help(inlineChatOpen ? "Minimize Supervisor chat drawer" : "Show Supervisor chat history")
       }
 
+      let isDictatingSupervisor = dictation.isListening && dictation.activeSlotKey == "supervisor-composer"
+      Button {
+        if !isDictatingSupervisor && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
+          SupervisorOnCall.shared.pause("Paused while dictating to chat.")
+        }
+        dictation.toggle(slotKey: "supervisor-composer", currentText: composerText) { updated in
+          composerText = updated
+        }
+      } label: {
+        Image(systemName: isDictatingSupervisor ? "mic.fill" : "mic")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(isDictatingSupervisor ? WorkspaceTheme.alert : appearance.inkSecondary)
+          .frame(width: 30, height: 30)
+          .background(
+            isDictatingSupervisor ? WorkspaceTheme.alert.opacity(0.16) : appearance.surfaceActive.opacity(0.55),
+            in: Circle()
+          )
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .help(isDictatingSupervisor ? "Stop voice dictation" : "Dictate straight to Supervisor")
+      .accessibilityLabel(isDictatingSupervisor ? "Stop dictation" : "Dictate message")
+
+      SupervisorOnCallComposerButton {
+        if dictation.isListening { dictation.stop() }
+      }
+
       Button {
         sendFromWorkspace()
       } label: {
@@ -5893,11 +5934,33 @@ struct SupervisorWorkspaceView: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 8) {
           ForEach(items) { item in
-            VStack(alignment: .leading, spacing: 5) {
-              Text(item.label ?? "Pending confirmation #\(item.code)")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(appearance.ink)
-                .lineLimit(2)
+            VStack(alignment: .leading, spacing: 6) {
+              Button {
+                jumpToSupervisorMessage(item.messageId)
+              } label: {
+                HStack(alignment: .top, spacing: 6) {
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(item.label ?? "Pending confirmation #\(item.code)")
+                      .font(.system(size: 12, weight: .medium))
+                      .foregroundStyle(appearance.ink)
+                      .lineLimit(2)
+                      .multilineTextAlignment(.leading)
+                    Text("Click to jump to this message")
+                      .font(.system(size: 10.5))
+                      .foregroundStyle(appearance.muted)
+                  }
+                  Spacer(minLength: 4)
+                  Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(appearance.muted)
+                    .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help("Scroll directly to the message waiting for you")
+
               HStack(spacing: 6) {
                 WorkspaceActionButton(prominent: true, small: true) {
                   showPulseApprovalsPopover = false
@@ -5906,9 +5969,7 @@ struct SupervisorWorkspaceView: View {
                   Text("Approve \(item.code)")
                 }
                 Button {
-                  showPulseApprovalsPopover = false
-                  if activeChannel != .general { nav.selectedChannel = .general }
-                  requestedScrollMessageID = item.messageId
+                  jumpToSupervisorMessage(item.messageId)
                 } label: {
                   Text("Jump ↑")
                     .font(.system(size: 11, weight: .medium))
@@ -5974,9 +6035,7 @@ struct SupervisorWorkspaceView: View {
               }
               Spacer(minLength: 4)
               Button("Jump ↑") {
-                showPulseAgentsPopover = false
-                if activeChannel != .general { nav.selectedChannel = .general }
-                requestedScrollMessageID = entry.messageId
+                jumpToSupervisorMessage(entry.messageId)
               }
               .buttonStyle(.borderless)
               .font(.caption2.weight(.medium))
@@ -6084,9 +6143,56 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  private func jumpToSupervisorMessage(_ messageId: String) {
+    showPulseApprovalsPopover = false
+    showPulseAgentsPopover = false
+    let targetMsg = supervisor.messages.first(where: { $0.id == messageId })
+    if SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: searchQuery, message: targetMsg) {
+      searchQuery = ""
+    }
+    isSupervisorScrollAtBottom = false
+    if activeChannel != .general {
+      requestedScrollMessageID = messageId
+      nav.selectedChannel = .general
+    } else {
+      // Reset before setting so repeated jumps to the same message always re-trigger.
+      requestedScrollMessageID = nil
+      Task { @MainActor in
+        requestedScrollMessageID = messageId
+      }
+    }
+  }
+
+  private func performSupervisorMessageJump(_ messageId: String, proxy: ScrollViewProxy) {
+    isSupervisorScrollAtBottom = false
+    highlightedMessageID = messageId
+    requestedScrollMessageID = nil
+    let anchor = SupervisorChatPulseCalculator.messageScrollAnchorID(for: messageId)
+    Task { @MainActor in
+      await Task.yield()
+      withAnimation(.easeOut(duration: 0.22)) {
+        proxy.scrollTo(anchor, anchor: .center)
+      }
+      // Second settle pass ensures LazyVStack + popover dismissal land dead-center.
+      try? await Task.sleep(nanoseconds: 140_000_000)
+      withAnimation(.easeOut(duration: 0.18)) {
+        proxy.scrollTo(anchor, anchor: .center)
+      }
+      try? await Task.sleep(nanoseconds: 2_800_000_000)
+      if highlightedMessageID == messageId {
+        withAnimation(.easeOut(duration: 0.25)) {
+          highlightedMessageID = nil
+        }
+      }
+    }
+  }
+
   /// `override`: the one-message choice against the "while a reply is
   /// running" preference ("Send anyway" / "Queue instead"; also ⌥↩).
   private func sendFromWorkspace(override: BusySendBehavior? = nil) {
+    if dictation.isListening && dictation.activeSlotKey == "supervisor-composer" {
+      dictation.stop()
+    }
     var rawDraft = composerText
     var imgs = composerImages
     let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawDraft, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))

@@ -282,4 +282,42 @@ final class OnboardingAndChatPulseTests: XCTestCase {
     XCTAssertEqual(FleetSearchRanking.sourceLabel(kind: "opencode", key: "coding:chat_oc_1"), "OpenCode")
     XCTAssertTrue(FleetSearchQuickAction.allCases.contains(.runOnboarding))
   }
+
+  // MARK: - 5. Chat Pulse Jump-to-Message & Composer On Call Controls
+
+  func testChatPulseJumpAnchorAndSearchFilterClearing() {
+    XCTAssertEqual(
+      SupervisorChatPulseCalculator.messageScrollAnchorID(for: "msg_42"),
+      "supervisor-msg-msg_42"
+    )
+    let msg = SyncedSupervisorMessage(
+      id: "msg_42",
+      role: "assistant",
+      text: "Say 'yes 20' to Start new Paseo session in BuildBetter.",
+      at: "2026-12-08T01:00:00Z",
+      sourceName: "Supervisor",
+      sourceNodeId: nil,
+      attachments: []
+    )
+    XCTAssertFalse(SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: "", message: msg))
+    XCTAssertFalse(SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: "   ", message: msg))
+    XCTAssertFalse(SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: "BuildBetter", message: msg))
+    XCTAssertTrue(SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: "unrelated-query", message: msg))
+    XCTAssertTrue(SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: "anything", message: nil))
+  }
+
+  func testOnCallTrayStaysHiddenWhenIdleAndComposerButtonHelpReflectsState() {
+    XCTAssertFalse(SupervisorActiveOnCallTray.shouldShowTray(enabled: false, voiceActive: false))
+    XCTAssertTrue(SupervisorActiveOnCallTray.shouldShowTray(enabled: true, voiceActive: false))
+    XCTAssertTrue(SupervisorActiveOnCallTray.shouldShowTray(enabled: false, voiceActive: true))
+
+    XCTAssertTrue(
+      SupervisorOnCallComposerButton.helpText(enabled: false, status: "Off")
+        .contains("Start On Call")
+    )
+    XCTAssertTrue(
+      SupervisorOnCallComposerButton.helpText(enabled: true, status: "Standby")
+        .contains("Standby")
+    )
+  }
 }
