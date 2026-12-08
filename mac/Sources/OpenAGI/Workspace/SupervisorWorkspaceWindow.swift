@@ -2086,6 +2086,7 @@ struct SupervisorWorkspaceView: View {
         .font(WorkspaceTheme.Typography.secondary)
 
       TextField("What should this agent work on?", text: $newSessionPrompt, axis: .vertical)
+        .shiftReturnInsertsNewline()
         .textFieldStyle(.roundedBorder)
         .font(WorkspaceTheme.Typography.secondary)
         .lineLimit(3...6)
@@ -3832,6 +3833,7 @@ struct SupervisorWorkspaceView: View {
             .font(WorkspaceTheme.Typography.secondary)
 
           TextField("What should the Paseo coding session work on?", text: $newSessionPrompt, axis: .vertical)
+            .shiftReturnInsertsNewline()
             .textFieldStyle(.roundedBorder)
             .font(WorkspaceTheme.Typography.secondary)
             .lineLimit(2...6)
@@ -5192,6 +5194,7 @@ struct SupervisorWorkspaceView: View {
         }
 
         TextField(placeholder, text: draft, axis: .vertical)
+          .shiftReturnInsertsNewline()
           .textFieldStyle(.plain)
           .font(WorkspaceTheme.Typography.secondary)
           .lineLimit(1...4)
@@ -6433,6 +6436,7 @@ struct SupervisorWorkspaceView: View {
       }
 
       TextField(composerPlaceholder, text: $composerText, axis: .vertical)
+        .shiftReturnInsertsNewline()
         .textFieldStyle(.plain)
         .font(WorkspaceTheme.Typography.chatBody)
         .lineLimit(1...6)
