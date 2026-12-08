@@ -128,9 +128,18 @@ export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin
         json(res, 200, runtime.google.begin(`${getOrigin()}/integrations/google/callback`)); return true;
       }
       if (pathname === "/integrations/google/disconnect" && method === "POST") {
-        saveEnv({ dataDir, values: {}, clear: ["GOOGLE_REFRESH_TOKEN"] });
-        if (runtime.google) { delete runtime.google.env.GOOGLE_REFRESH_TOKEN; runtime.google.credentialsChanged(); }
-        json(res, 200, { disconnected: true, note: "Local credentials removed. Revoke the app in your Google account to revoke the server-side grant." }); return true;
+        const revokeResult = runtime.google
+          ? await runtime.google.revoke({ clearCredentials: () => saveEnv({ dataDir, values: {}, clear: ["GOOGLE_REFRESH_TOKEN"] }) })
+          : (saveEnv({ dataDir, values: {}, clear: ["GOOGLE_REFRESH_TOKEN"] }), { disconnected: true, revoked: false });
+        runtime.codingAuthBroker?.onGoogleDisconnected?.({ actor: "owner", revoked: Boolean(revokeResult?.revoked) });
+        json(res, 200, {
+          disconnected: true,
+          revoked: Boolean(revokeResult?.revoked),
+          note: revokeResult?.revoked
+            ? "Google OAuth grant revoked and local credentials removed."
+            : "Local credentials removed. Remote Google revocation could not be confirmed; verify in your Google account if needed."
+        });
+        return true;
       }
       if (method === "POST" && ["/sharing/contacts", "/sharing/groups", "/sharing/revoke"].includes(pathname)) {
         if (!channels?.sharing) { json(res, 503, { error: "sharing_unavailable" }); return true; }

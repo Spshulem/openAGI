@@ -164,7 +164,13 @@ const EXACT = new Set([
   "GET /coding/api/search",
   "GET /coding/api/import/jobs",
   "POST /coding/api/import/preview",
-  "POST /coding/api/import/run"
+  "POST /coding/api/import/run",
+  // Unified Coding Workspace Slice 5: Browser sessions, takeover, Private Login, profile vault & audit.
+  "GET /coding/api/browser/sessions",
+  "POST /coding/api/browser/sessions",
+  "GET /coding/api/browser/profiles",
+  "POST /coding/api/browser/profiles",
+  "GET /coding/api/browser/audit"
 ]);
 
 const PATTERNS = [
@@ -203,7 +209,12 @@ const PATTERNS = [
   { method: "PATCH", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
   { method: "DELETE", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
   { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}\/send-now$/i },
-  { method: "POST", re: /^\/coding\/api\/approvals\/[A-Za-z0-9_-]{4,128}\/resolve$/i }
+  { method: "POST", re: /^\/coding\/api\/approvals\/[A-Za-z0-9_-]{4,128}\/resolve$/i },
+  // Coding Browser live takeover, Private Login, handback, input, save-profile, close, profile revoke/logout, and loopback preview proxy.
+  { method: "GET", re: /^\/coding\/api\/browser\/sessions\/bsess_[A-Za-z0-9_-]{4,80}$/ },
+  { method: "POST", re: /^\/coding\/api\/browser\/sessions\/bsess_[A-Za-z0-9_-]{4,80}\/(?:takeover|private-login|handback|input|save-profile|close)$/ },
+  { method: "POST", re: /^\/coding\/api\/browser\/profiles\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/(?:revoke|logout)$/ },
+  { method: "GET", re: /^\/coding\/api\/browser\/preview\/bsess_[A-Za-z0-9_-]{4,80}(?:\/.*)?$/ }
 ];
 
 export function isMobileRouteAllowed(method, pathname) {

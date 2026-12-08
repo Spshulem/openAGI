@@ -1,6 +1,14 @@
 import { randomBytes, createHash } from "node:crypto";
 
-const SCOPES = ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose", "https://www.googleapis.com/auth/gmail.send", "https://www.googleapis.com/auth/calendar.events"];
+export const GMAIL_SCOPES = Object.freeze([
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.compose",
+  "https://www.googleapis.com/auth/gmail.send"
+]);
+export const CALENDAR_SCOPES = Object.freeze([
+  "https://www.googleapis.com/auth/calendar.events"
+]);
+const SCOPES = [...GMAIL_SCOPES, ...CALENDAR_SCOPES];
 const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
 const string = description => ({ type: "string", description });
 const email = value => typeof value === "string" && /^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/.test(value) && !/[\r\n\0]/.test(value);
@@ -19,18 +27,22 @@ export class GoogleClient {
     this.flows.clear();
   }
 
-  begin(redirectUri) {
+  begin(redirectUri, { scopes = SCOPES } = {}) {
     if (!this.status().clientConfigured) throw new Error("Save a Google OAuth client ID and secret first.");
     const uri = new URL(redirectUri);
     if (uri.protocol !== "https:" && !(uri.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(uri.hostname))) throw new Error("Google redirect must use HTTPS or loopback HTTP.");
     if (uri.username || uri.password || uri.search || uri.hash || uri.pathname !== "/integrations/google/callback") throw new Error("Invalid Google redirect URI.");
+    const requestedScopes = Array.isArray(scopes) && scopes.length
+      ? scopes.filter(s => SCOPES.includes(s))
+      : SCOPES;
+    if (!requestedScopes.length) throw new Error("Select at least one valid Google OAuth scope.");
     for (const [state, flow] of this.flows) if (flow.expires < this.now()) this.flows.delete(state);
     if (this.flows.size >= 10) throw new Error("Too many outstanding sign-ins. Wait ten minutes and try again.");
     const state = randomBytes(32).toString("base64url"), verifier = randomBytes(32).toString("base64url");
-    this.flows.set(state, { verifier, redirectUri, credentials: this.credentialKey(), expires: this.now() + 600000 });
+    this.flows.set(state, { verifier, redirectUri, scopes: requestedScopes, credentials: this.credentialKey(), expires: this.now() + 600000 });
     const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-    url.search = new URLSearchParams({ client_id: this.env.GOOGLE_CLIENT_ID, redirect_uri: redirectUri, response_type: "code", scope: SCOPES.join(" "), access_type: "offline", prompt: "consent", state, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" }).toString();
-    return { url: url.href, redirectUri };
+    url.search = new URLSearchParams({ client_id: this.env.GOOGLE_CLIENT_ID, redirect_uri: redirectUri, response_type: "code", scope: requestedScopes.join(" "), access_type: "offline", prompt: "consent", state, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" }).toString();
+    return { url: url.href, redirectUri, scopes: requestedScopes };
   }
 
   async finish({ state, code, error }) {
@@ -42,13 +54,40 @@ export class GoogleClient {
     const token = await this.tokenRequest({ code, redirect_uri: flow.redirectUri, code_verifier: flow.verifier, grant_type: "authorization_code" });
     if (flow.credentials !== this.credentialKey()) throw new Error("Google credentials changed. Start sign-in again from Connections.");
     if (!token.refresh_token) throw new Error("Google did not return an offline token. Revoke the app grant in Google and connect again.");
-    if (token.scope && SCOPES.some(scope => !token.scope.split(" ").includes(scope))) throw new Error("Approve all requested Gmail and Calendar scopes, then reconnect.");
+    const requiredScopes = Array.isArray(flow.scopes) && flow.scopes.length ? flow.scopes : SCOPES;
+    if (token.scope && requiredScopes.some(scope => !token.scope.split(" ").includes(scope))) throw new Error("Approve all requested Gmail and Calendar scopes, then reconnect.");
     if (!this.saveCredentials) throw new Error("Google credential storage is not configured.");
     await this.saveCredentials({ GOOGLE_REFRESH_TOKEN: token.refresh_token });
     this.env.GOOGLE_REFRESH_TOKEN = token.refresh_token;
     this.credentialsChanged();
     this.cacheToken(token);
     return { connected: true };
+  }
+
+  async revoke({ clearCredentials = null } = {}) {
+    const tokenToRevoke = this.env.GOOGLE_REFRESH_TOKEN || this.access?.value || null;
+    // Clear local credentials immediately so no subsequent calls can reuse them.
+    delete this.env.GOOGLE_REFRESH_TOKEN;
+    this.credentialsChanged();
+    if (typeof clearCredentials === "function") {
+      await clearCredentials();
+    }
+    if (!tokenToRevoke) {
+      return { disconnected: true, revoked: false, reason: "no_token" };
+    }
+    try {
+      const response = await this.fetchImpl("https://oauth2.googleapis.com/revoke", {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: tokenToRevoke })
+      });
+      return { disconnected: true, revoked: Boolean(response?.ok), revokeStatus: response?.status ?? null };
+    } catch {
+      // Never leak tokens or block local disconnect if remote revoke fails offline.
+      return { disconnected: true, revoked: false, revokeStatus: null };
+    }
   }
 
   cacheToken(token, credentials = this.credentialKey()) {
