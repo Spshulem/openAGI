@@ -1,0 +1,44 @@
+name: Windows native client
+
+on:
+  pull_request:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-native-client.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Restore
+        run: dotnet restore windows/OpenAGI.Windows.sln
+      - name: Build native client
+        run: dotnet build windows/OpenAGI.Windows.sln --configuration Release --no-restore
+      - name: Run focused client tests
+        run: dotnet test windows/OpenAGI.Windows.Tests.csproj --configuration Release --no-build --logger "trx;LogFileName=windows-native-client.trx"
+      - name: Launch smoke check
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'windows/OpenAGI.Windows/bin/Release/net8.0-windows/OpenAGI.Windows.exe'
+          if (-not (Test-Path $exe)) { throw "Built client not found: $exe" }
+          $process = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 3
+          if ($process.HasExited) { throw "Native client exited during smoke check with code $($process.ExitCode)" }
+          Stop-Process -Id $process.Id -Force
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-client-test-results
+          path: '**/*.trx'
+          if-no-files-found: ignore
