@@ -228,6 +228,8 @@ struct SupervisorWorkspaceView: View {
   @State private var expandedLiveTrace: Bool = false
   @State private var expandedMessageTraces: Set<String> = []
   @State private var newProjectName: String = ""
+  @State private var isSupervisorScrollAtBottom: Bool = true
+  @State private var isAgentScrollAtBottom: Bool = true
   @State private var newProjectTheme: String = ""
   @State private var newProjectAlias: String = ""
   @State private var organizingSessionKey: String? = nil
@@ -1830,52 +1832,83 @@ struct SupervisorWorkspaceView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
           ScrollViewReader { proxy in
-            ScrollView {
-              VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-                switch activeChannel {
-                case .general:
-                  generalStage
-                case .needsYou:
-                  needsYouStage
-                case .tasks:
-                  tasksStage
-                case .sessions:
-                  sessionsStage
-                case .codingWorkspace, .agentChat:
-                  EmptyView()
-                case .activity:
-                  activityStage
-                case .hosts:
-                  WorkspaceHostsView(store: infraStore, fleet: fleet)
-                case .schedules:
-                  WorkspaceSchedulesView(store: infraStore, fleet: fleet)
-                case let .project(projName):
-                  projectStage(projName)
-                case let .subchannel(projName, subName):
-                  projectStage(projName, subchannel: subName)
+            ZStack(alignment: .bottomTrailing) {
+              ScrollView {
+                LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+                  switch activeChannel {
+                  case .general:
+                    generalStage
+                  case .needsYou:
+                    needsYouStage
+                  case .tasks:
+                    tasksStage
+                  case .sessions:
+                    sessionsStage
+                  case .codingWorkspace, .agentChat:
+                    EmptyView()
+                  case .activity:
+                    activityStage
+                  case .hosts:
+                    WorkspaceHostsView(store: infraStore, fleet: fleet)
+                  case .schedules:
+                    WorkspaceSchedulesView(store: infraStore, fleet: fleet)
+                  case let .project(projName):
+                    projectStage(projName)
+                  case let .subchannel(projName, subName):
+                    projectStage(projName, subchannel: subName)
+                  }
+                  Color.clear
+                    .frame(height: 1)
+                    .id("workspace-bottom-anchor")
+                    .onAppear { isSupervisorScrollAtBottom = true }
+                    .onDisappear { isSupervisorScrollAtBottom = false }
                 }
-                Color.clear
-                  .frame(height: 1)
-                  .id("workspace-bottom-anchor")
+                .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+                .padding(.top, WorkspaceTheme.Spacing.x4)
+                .padding(.bottom, WorkspaceTheme.Spacing.x5)
+                .frame(maxWidth: activeChannel == .general ? 780 : 880, alignment: .leading)
+                .frame(maxWidth: .infinity)
               }
-              .padding(.horizontal, WorkspaceTheme.Spacing.x6)
-              .padding(.top, WorkspaceTheme.Spacing.x4)
-              .padding(.bottom, WorkspaceTheme.Spacing.x5)
-              .frame(maxWidth: activeChannel == .general ? 780 : 880, alignment: .leading)
-              .frame(maxWidth: .infinity)
+
+              if activeChannel == .general && !isSupervisorScrollAtBottom {
+                Button {
+                  isSupervisorScrollAtBottom = true
+                  withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+                  }
+                } label: {
+                  HStack(spacing: 5) {
+                    Image(systemName: "arrow.down")
+                      .font(.system(size: 11, weight: .semibold))
+                    Text("Latest")
+                      .font(.system(size: 11.5, weight: .medium))
+                  }
+                  .foregroundStyle(appearance.ink)
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 6)
+                  .background(appearance.elevated, in: Capsule())
+                  .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.75))
+                  .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 18)
+                .padding(.bottom, 12)
+                .help("Jump to latest messages")
+              }
             }
             .onChange(of: supervisor.messages.count) { _, _ in
-              if activeChannel == .general {
+              if activeChannel == .general && isSupervisorScrollAtBottom {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
               }
             }
             .onChange(of: supervisor.streamingReplyText) { _, text in
-              if activeChannel == .general, text != nil {
+              if activeChannel == .general && isSupervisorScrollAtBottom, text != nil {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
               }
             }
             .onAppear {
               if activeChannel == .general {
+                isSupervisorScrollAtBottom = true
                 Task { @MainActor in
                   proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
                 }
@@ -1883,6 +1916,7 @@ struct SupervisorWorkspaceView: View {
             }
             .onChange(of: activeChannel) { _, next in
               if next == .general {
+                isSupervisorScrollAtBottom = true
                 Task { @MainActor in
                   proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
                 }
@@ -3663,104 +3697,137 @@ struct SupervisorWorkspaceView: View {
 
       // Full-Bleed Readable Document Transcript
       ScrollViewReader { proxy in
-        ScrollView {
-          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-            if hasFullMessages {
-              ForEach(messages) { msg in
-                agentChatMessageRow(
-                  speaker: msg.displaySpeaker,
-                  isOwner: msg.isOwner,
-                  atISO: msg.at,
-                  text: SupervisorThreadInspectorView.sanitizeTranscriptText(msg.text)
-                )
-              }
-            } else if let excerpt = fallbackExcerpt, !excerpt.isEmpty {
-              VStack(alignment: .leading, spacing: 6) {
-                Text("Preview from last scan")
-                  .font(.system(size: 11, weight: .medium))
-                  .foregroundStyle(appearance.muted)
-                agentChatMessageRow(
-                  speaker: actor ?? "Agent",
-                  isOwner: false,
-                  atISO: detail?.lastAgentAt ?? thread?.lastAgentAt,
-                  text: SupervisorThreadInspectorView.sanitizeTranscriptText(excerpt)
-                )
-              }
-            }
-
-            if isRefreshing && !hasFullMessages {
-              HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Loading full conversation…")
-                  .font(WorkspaceTheme.Typography.secondary)
-                  .foregroundStyle(appearance.muted)
-              }
-              .padding(.horizontal, 12)
-              .padding(.vertical, 9)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-              .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                  .strokeBorder(appearance.edge, lineWidth: 0.5)
-              )
-            } else if let detailError {
-              HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle")
-                  .font(.system(size: 13))
-                  .foregroundStyle(appearance.caution)
-                Text(detailError)
-                  .font(WorkspaceTheme.Typography.secondary)
-                  .foregroundStyle(appearance.inkSecondary)
-                  .lineLimit(2)
-                Spacer(minLength: 8)
-                Button {
-                  Task { await fleet.retryLoadDetail(threadKey) }
-                } label: {
-                  Text("Retry")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(appearance.ink)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                      RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
-                    )
+        ZStack(alignment: .bottomTrailing) {
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+              if hasFullMessages {
+                ForEach(messages) { msg in
+                  agentChatMessageRow(
+                    speaker: msg.displaySpeaker,
+                    isOwner: msg.isOwner,
+                    atISO: msg.at,
+                    text: SupervisorThreadInspectorView.sanitizeTranscriptText(msg.text)
+                  )
                 }
-                .buttonStyle(.plain)
+              } else if let excerpt = fallbackExcerpt, !excerpt.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                  Text("Preview from last scan")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(appearance.muted)
+                  agentChatMessageRow(
+                    speaker: actor ?? "Agent",
+                    isOwner: false,
+                    atISO: detail?.lastAgentAt ?? thread?.lastAgentAt,
+                    text: SupervisorThreadInspectorView.sanitizeTranscriptText(excerpt)
+                  )
+                }
               }
-              .padding(.horizontal, 12)
-              .padding(.vertical, 9)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-              .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                  .strokeBorder(appearance.caution.opacity(0.32), lineWidth: 0.75)
-              )
-            } else if !hasFullMessages && (fallbackExcerpt ?? "").isEmpty {
-              Text("No transcript turns loaded yet. Send a message below to wake or reply to \(displayName).")
-                .font(WorkspaceTheme.Typography.secondary)
-                .foregroundStyle(appearance.muted)
-                .padding(.top, WorkspaceTheme.Spacing.x4)
-            }
 
-            Color.clear
-              .frame(height: 1)
-              .id("agent-chat-bottom-\(threadKey)")
+              if isRefreshing && !hasFullMessages {
+                HStack(spacing: 8) {
+                  ProgressView().controlSize(.small)
+                  Text("Loading full conversation…")
+                    .font(WorkspaceTheme.Typography.secondary)
+                    .foregroundStyle(appearance.muted)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(appearance.edge, lineWidth: 0.5)
+                )
+              } else if let detailError {
+                HStack(spacing: 10) {
+                  Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(appearance.caution)
+                  Text(detailError)
+                    .font(WorkspaceTheme.Typography.secondary)
+                    .foregroundStyle(appearance.inkSecondary)
+                    .lineLimit(2)
+                  Spacer(minLength: 8)
+                  Button {
+                    Task { await fleet.retryLoadDetail(threadKey) }
+                  } label: {
+                    Text("Retry")
+                      .font(.system(size: 12, weight: .medium))
+                      .foregroundStyle(appearance.ink)
+                      .padding(.horizontal, 10)
+                      .padding(.vertical, 4)
+                      .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                      .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                          .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+                      )
+                  }
+                  .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(appearance.caution.opacity(0.32), lineWidth: 0.75)
+                )
+              } else if !hasFullMessages && (fallbackExcerpt ?? "").isEmpty {
+                Text("No transcript turns loaded yet. Send a message below to wake or reply to \(displayName).")
+                  .font(WorkspaceTheme.Typography.secondary)
+                  .foregroundStyle(appearance.muted)
+                  .padding(.top, WorkspaceTheme.Spacing.x4)
+              }
+
+              Color.clear
+                .frame(height: 1)
+                .id("agent-chat-bottom-\(threadKey)")
+                .onAppear { isAgentScrollAtBottom = true }
+                .onDisappear { isAgentScrollAtBottom = false }
+            }
+            .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+            .padding(.vertical, WorkspaceTheme.Spacing.x4)
+            .frame(maxWidth: 780, alignment: .leading)
+            .frame(maxWidth: .infinity)
           }
-          .padding(.horizontal, WorkspaceTheme.Spacing.x6)
-          .padding(.vertical, WorkspaceTheme.Spacing.x4)
-          .frame(maxWidth: 780, alignment: .leading)
-          .frame(maxWidth: .infinity)
+
+          if !isAgentScrollAtBottom && hasFullMessages {
+            Button {
+              isAgentScrollAtBottom = true
+              withAnimation(.easeOut(duration: 0.18)) {
+                proxy.scrollTo("agent-chat-bottom-\(threadKey)", anchor: .bottom)
+              }
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: "arrow.down")
+                  .font(.system(size: 11, weight: .semibold))
+                Text("Latest")
+                  .font(.system(size: 11.5, weight: .medium))
+              }
+              .foregroundStyle(appearance.ink)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 6)
+              .background(appearance.elevated, in: Capsule())
+              .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.75))
+              .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 18)
+            .padding(.bottom, 12)
+          }
         }
         .onAppear {
+          isAgentScrollAtBottom = true
           proxy.scrollTo("agent-chat-bottom-\(threadKey)", anchor: .bottom)
         }
         .onChange(of: threadKey) { _, nextKey in
+          isAgentScrollAtBottom = true
           proxy.scrollTo("agent-chat-bottom-\(nextKey)", anchor: .bottom)
         }
         .onChange(of: detail?.conversation?.messages.last?.id) { _, _ in
-          proxy.scrollTo("agent-chat-bottom-\(threadKey)", anchor: .bottom)
+          if isAgentScrollAtBottom {
+            proxy.scrollTo("agent-chat-bottom-\(threadKey)", anchor: .bottom)
+          }
         }
       }
     }
