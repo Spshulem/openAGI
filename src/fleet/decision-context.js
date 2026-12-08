@@ -141,19 +141,19 @@ export function parseAgentSuppliedContext(text) {
     .map((entry) => {
       const parts = /^(.{1,80}?)(?:\s+(?:—|–|-|→|=>)|\s*:)\s+(.+)$/.exec(entry);
       return parts
-        ? { label: prose(parts[1], 80), consequence: prose(parts[2], 220) }
+        ? { label: prose(parts[1], 80), consequence: prose(parts[2], 400) }
         : { label: prose(entry, 80), consequence: null };
     })
     .filter((opt) => opt.label);
   const result = {
-    goal: prose(out.goal, 360),
-    assignment: prose(out.assignment, 360),
-    verified: prose(out.verified, 360),
-    changed: prose(out.changed, 360),
-    blocked: prose(out.blocked, 300),
-    decision: prose(out.decision, 300),
+    goal: prose(out.goal, 600),
+    assignment: prose(out.assignment, 600),
+    verified: prose(out.verified, 600),
+    changed: prose(out.changed, 600),
+    blocked: prose(out.blocked, 600),
+    decision: prose(out.decision, 600),
     options,
-    recommendation: prose(out.recommendation, 240)
+    recommendation: prose(out.recommendation, 600)
   };
   return Object.values(result).some((v) => (Array.isArray(v) ? v.length : Boolean(v))) ? result : null;
 }
@@ -183,7 +183,7 @@ function sourceRequest(messages) {
   if (!userMsgs.length) return { first: null, latest: null };
   const first = userMsgs.find((text) => text.length >= 28) ?? userMsgs[0];
   const latest = userMsgs[userMsgs.length - 1];
-  return { first: prose(first, 360), latest: latest !== first ? prose(latest, 300) : null };
+  return { first: prose(first, 600), latest: latest !== first ? prose(latest, 600) : null };
 }
 
 // The agent's own words for why it stopped, e.g. "Single owner action: run
@@ -334,7 +334,7 @@ function latestAgentText(agentSummary, messages) {
 
 function agentBlockerSentence(agentSummary, messages) {
   const hit = splitSentences(latestAgentText(agentSummary, messages)).reverse().find((t) => BLOCKER_SENTENCE_RE.test(t) && t.length >= 12);
-  return hit ? prose(hit, 260) : null;
+  return hit ? prose(hit, 600) : null;
 }
 
 // The decision an agent names without asking a question, e.g. "Blocked on:
@@ -425,13 +425,13 @@ function agentOwnerAction(agentSummary, messages) {
 // The agent's own question, e.g. "Rotate the key, or hold?".
 function agentQuestionSentence(agentSummary, messages) {
   const hit = splitSentences(latestAgentText(agentSummary, messages)).reverse().find((t) => /\?$/.test(t) && t.length >= 8 && !GENERIC_ASK_RE.test(t));
-  return hit ? prose(hit.replace(/^[-*•]\s*/, ""), 260) : null;
+  return hit ? prose(hit.replace(/^[-*•]\s*/, ""), 600) : null;
 }
 
 function prUserStory(body) {
   const raw = String(body ?? "");
   const m = /(?:^|\n)##+\s*(?:User\s+story|Why|Goal|Problem|Context|Summary)\s*\n+([\s\S]*?)(?=\n##+\s|$)/i.exec(raw);
-  return m?.[1] ? prose(m[1], 300) : null;
+  return m?.[1] ? prose(m[1], 600) : null;
 }
 
 export function realDecisionOptions(options) {
@@ -695,7 +695,7 @@ function humanOption(label) {
 // all optional; the result says which parts are still missing.
 // Internal Supervisor review triage notes that should never be presented to
 // the owner as "Verified / Done" work bullets.
-const INTERNAL_REVIEW_REASON_RE = /^(?:guarded:|pinned by the owner|no related thread names|close without a reason|still needs you$|no verdict from the review$|unclear duplicate$)/i;
+const INTERNAL_REVIEW_REASON_RE = /^(?:guarded:|pinned by the owner|no related thread names|close without a reason|still needs you$|no verdict from the review$|unclear duplicate$|kept:\s*separate thread)/i;
 
 // Slices the tail of a long transcript without starting mid-word or mid-sentence
 // (prevents chopped fragments like "Eal can be tested..." or "...he previewed").
@@ -731,9 +731,9 @@ function agentOfferOrWaitSentence(agentSummary, recentMessages = []) {
   const cleaned = cleanTailSlice(latest, 1200);
   const sentences = splitSentences(cleaned);
   const offer = sentences.find((s) => /\b(?:i['’]?ll|we\s+can|want\s+me\s+to|should\s+(?:i|we))\b[^.!?\n]{4,180}\b(?:if\s+you\s+want|if\s+you['’]?d\s+like|follow[- ]?up|pr\b|retry|run\b|proceed)/i.test(s));
-  if (offer) return prose(offer, 280);
+  if (offer) return prose(offer, 600);
   const waiting = sentences.find((s) => /\b(?:still\s+waiting\s+on|waiting\s+(?:on|for)\s+(?:you|the\s+owner|[A-Z][a-z]{2,20})\s+for)\b[^.!?\n]{8,220}/i.test(s));
-  if (waiting) return prose(waiting, 280);
+  if (waiting) return prose(waiting, 600);
   return null;
 }
 
@@ -773,11 +773,11 @@ export function buildDecisionContext({
     || null;
 
   // 1. Goal + what this is.
-  const goalFromTracked = activeGoal?.goal ? prose(activeGoal.goal, 300) : null;
+  const goalFromTracked = activeGoal?.goal ? prose(activeGoal.goal, 600) : null;
   const goal = supplied?.goal
     || goalFromTracked
     || prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary)
-    || (reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) ? prose(reviewBrief.context, 300) : null)
+    || (reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) ? prose(reviewBrief.context, 600) : null)
     || req.first
     || (prName && prTitle ? `${prName}: ${prTitle}` : null)
     || null;
@@ -818,8 +818,8 @@ export function buildDecisionContext({
     const stat = Number.isFinite(prMeta?.additions) && Number.isFinite(prMeta?.deletions) ? ` (+${prMeta.additions}/-${prMeta.deletions})` : "";
     changedParts.push(`${prName} "${prTitle}"${stat}.`);
   }
-  if (reviewBrief?.whatChanged) changedParts.push(prose(reviewBrief.whatChanged, 300));
-  else if (followUp?.lastMeaningfulProgress?.summary) changedParts.push(`Last progress: ${prose(followUp.lastMeaningfulProgress.summary, 240)}`);
+  if (reviewBrief?.whatChanged) changedParts.push(prose(reviewBrief.whatChanged, 600));
+  else if (followUp?.lastMeaningfulProgress?.summary) changedParts.push(`Last progress: ${prose(followUp.lastMeaningfulProgress.summary, 600)}`);
   else if (agentSummary && !supplied) {
     const cleanUpdate = cleanTailSlice(agentSummary, 800);
     if (cleanUpdate) changedParts.push({ agentUpdate: cleanUpdate });
@@ -828,7 +828,7 @@ export function buildDecisionContext({
   let blocked = supplied?.blocked ?? null;
   if (!blocked) {
     const kind = String(question?.kind ?? "");
-    if (followUp?.whySurfaced) blocked = prose(followUp.whySurfaced, 260);
+    if (followUp?.whySurfaced) blocked = prose(followUp.whySurfaced, 600);
     else if (kind === "prompt") {
       const permDesc = permission?.description ? prose(permission.description, 220) : null;
       const permScope = permission?.command ? classifyPermissionScope(permission.command, permission?.cwd ?? null) : null;
@@ -848,23 +848,23 @@ export function buildDecisionContext({
       }
     } else if (kind === "ready" || question?.mergeAsk) {
       blocked = `Merging needs your approval because you review every merge${ci && ci !== "SUCCESS" ? `, and CI is ${String(ci).toLowerCase()}` : ""}.`;
-    } else if (reviewBrief?.currentState) blocked = prose(reviewBrief.currentState, 240);
+    } else if (reviewBrief?.currentState) blocked = prose(reviewBrief.currentState, 600);
     else if (agentBlockerSentence(agentSummary, recentMessages)) blocked = agentBlockerSentence(agentSummary, recentMessages);
-    else if (currentState && !GENERIC_STATE_RE.test(currentState)) blocked = prose(currentState, 240);
+    else if (currentState && !GENERIC_STATE_RE.test(currentState)) blocked = prose(currentState, 600);
   }
 
   // 4. Decision, options with consequences, recommendation.
   const items = Array.isArray(question?.meta?.items) ? question.meta.items : [];
   const activeItem = items.find((it) => String(it?.itemId ?? "") === String(question?.meta?.itemId ?? "")) ?? items[0] ?? null;
-  const askedLine = prose(String(question?.card || question?.body || "").split(/\n/).find((l) => /\?\s*$/.test(l.trim())), 280);
+  const askedLine = prose(String(question?.card || question?.body || "").split(/\n/).find((l) => /\?\s*$/.test(l.trim())), 600);
   const titleLine = prose(question?.title, 200);
   const hasGenericOrNoOptions = !(Array.isArray(question?.options) && question.options.some(
     (opt) => !/^(?:yes|no|approve|decline|confirm|cancel|proceed|continue|hold|wait|dismiss|later|skip|open\s+thread|view\s+chat)$/i.test(String(opt ?? "").trim())
   ));
   const decision = supplied?.decision
-    || (activeItem?.question ? prose(activeItem.question, 280) : null)
-    || (followUp?.verificationQuestion ? prose(followUp.verificationQuestion, 280) : null)
-    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.decision ? prose(reviewBrief.decision, 280) : null)
+    || (activeItem?.question ? prose(activeItem.question, 600) : null)
+    || (followUp?.verificationQuestion ? prose(followUp.verificationQuestion, 600) : null)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.decision ? prose(reviewBrief.decision, 600) : null)
     || (askedLine && !GENERIC_ASK_RE.test(askedLine) ? askedLine : null)
     || agentQuestionSentence(agentSummary, recentMessages)
     // A clear, non-generic question title outranks a recovered phrase.
@@ -883,7 +883,7 @@ export function buildDecisionContext({
       .filter((sentence) => !used.some((u) => prose(sentence, 400)?.toLowerCase().startsWith(u.slice(0, 30))))
       .filter((sentence) => !/\?\s*$/.test(sentence))
       .join(" ");
-    return rest ? `Agent's latest update: ${prose(rest, 280)}` : null;
+    return rest ? `Agent's latest update: ${prose(rest, 600)}` : null;
   }).filter(Boolean).join(" ") || null;
 
   // One short "where it stands": the newest evidence, without repeating the
@@ -937,8 +937,8 @@ export function buildDecisionContext({
     ];
   }
   const rec = supplied?.recommendation
-    || prose(recommendation, 240)
-    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 240) : null)
+    || prose(recommendation, 600)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 600) : null)
     || null;
 
   const sources = [];

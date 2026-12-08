@@ -176,13 +176,13 @@ test("questions dedupe by key, clamp text, and answer once", (t) => {
   const store = new FleetStore({ dir: tempDir(t), now });
   const first = store.upsertQuestion({
     dedupeKey: "model-limit:codex:a", threadKey: "codex:a", prRef: "o/r#5",
-    title: `madrid: Fable capped. Switch model? ${"x".repeat(200)}`, body: "b".repeat(400),
+    title: `madrid: Fable capped. Switch model? ${"x".repeat(200)}`, body: "b".repeat(1200),
     options: ["yes", "no"], playbook: "resume"
   });
   assert.match(first.id, /^fq_/);
   assert.equal(first.status, "open");
   assert.ok(first.title.length <= 100);
-  assert.ok(first.body.length <= 220);
+  assert.ok(first.body.length <= 900);
   assert.deepEqual(first.options, ["yes", "no"]);
 
   now.advance(5 * 60 * 1000);
