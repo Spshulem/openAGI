@@ -620,7 +620,7 @@ export function spokenSummary(summary) {
   // Strip parenthesized opaque internal IDs (e.g. "(paseo:srv_...)", "(card_...)")
   // so spoken/chat confirmation prompts stay human-readable instead of clipping mid-ID.
   const cleaned = rawLine
-    .replace(/\s*\((?:(?:paseo|codex|claude|conductor|antigravity|card|pref|tw|prop|q|fq):[^)\s]+|(?:card|tw|prop|fq|act)_[A-Za-z0-9_-]{4,})\)/gi, "")
+    .replace(/\s*\((?:(?:paseo|workbench|codex|claude|conductor|antigravity|card|pref|tw|prop|q|fq):[^)\s]+|(?:card|tw|prop|fq|act)_[A-Za-z0-9_-]{4,})\)/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim()
     .replace(/[:;.\s]+$/, "");

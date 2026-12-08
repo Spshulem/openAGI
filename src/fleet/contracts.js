@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo"]);
+export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo", "workbench"]);
 // The one list every thread-key matcher is built from (server routes, the
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
@@ -39,7 +39,7 @@ export function isSelfThread(thread, config) {
 }
 
 // What the owner calls each kind's app in questions and labels.
-export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo" });
+export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo", workbench: "Workbench" });
 
 export function kindName(kind) {
   return KIND_NAMES[kind] ?? "Agent";
@@ -62,7 +62,7 @@ export const STATES = Object.freeze([
 export const ACTIONS = Object.freeze(["none", "wait", "nudge", "escalate-manager", "ask-user"]);
 export const MODES = Object.freeze(["observe", "propose", "auto"]);
 // antigravity-send: agentapi send-message, the Antigravity app's own API.
-export const ROUTES = Object.freeze(["codex-exec", "peer-relay", "claude-resume", "computer-use", "antigravity-send", "paseo-send"]);
+export const ROUTES = Object.freeze(["codex-exec", "peer-relay", "claude-resume", "computer-use", "antigravity-send", "paseo-send", "workbench-send"]);
 // How supervisor text reaches a thread. "cli" is the original set of routes;
 // "computer-use" types into the app that shows the thread and never runs a
 // CLI; "computer-use-first" types when computer use is ready, else falls back.
@@ -583,6 +583,15 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     antigravity: {
       enabled: overrides.antigravity?.enabled ?? !envOff(env.OPENAGI_FLEET_ANTIGRAVITY)
     },
+    workbench: {
+      enabled: overrides.workbench?.enabled ?? !envOff(env.OPENAGI_FLEET_WORKBENCH),
+      url: env.OPENAGI_WORKBENCH_SUPABASE_URL || env.WORKBENCH_SUPABASE_URL || null,
+      anonKey: env.OPENAGI_WORKBENCH_SUPABASE_ANON_KEY || env.WORKBENCH_SUPABASE_ANON_KEY || null,
+      authFile: env.OPENAGI_WORKBENCH_AUTH_FILE || null,
+      liveAuthFile: env.OPENAGI_WORKBENCH_LIVE_AUTH_FILE || null,
+      timeoutMs: Math.max(5000, envNumber(env.OPENAGI_WORKBENCH_TIMEOUT_MS, 15000)),
+      ...(overrides.workbench ?? {})
+    },
     historyMiner: {
       enabled: overrides.historyMiner?.enabled ?? !envOff(env.OPENAGI_FLEET_HISTORY_MINER),
       intervalMs: Number.isFinite(Number(overrides.historyMiner?.intervalMs)) && Number(overrides.historyMiner.intervalMs) > 0
@@ -787,6 +796,20 @@ export function openChatFor(thread) {
       serverId: thread.meta?.serverId ?? parsed?.serverId,
       agentId: thread.id ?? parsed?.agentId,
       note: "Open this existing chat on its Paseo host."
+    };
+  }
+  if (thread.kind === "workbench") {
+    const parsed = parseWorkbenchThreadKey(thread.key);
+    const wbPath = thread.openChat?.workbenchPath ?? thread.meta?.workbenchPath ?? null;
+    return {
+      app: "workbench",
+      url: wbPath ? `workbench://${wbPath.replace(/^\//, "")}` : (thread.openChat?.url ?? null),
+      workbenchPath: wbPath,
+      label: `${title || "Workbench session"} (Workbench)`,
+      sessionId: thread.meta?.workbenchSessionId ?? thread.id ?? parsed?.sessionId ?? null,
+      itemId: thread.meta?.workbenchItemId ?? null,
+      benchSlug: thread.meta?.workbenchBenchSlug ?? null,
+      note: "Open this session in Workbench."
     };
   }
   const folder = name(String(thread.cwd ?? "").split("/").filter(Boolean).at(-1) ?? "");
@@ -1012,6 +1035,14 @@ export function parsePaseoThreadKey(key) {
   const dot = rest.indexOf(".");
   if (dot <= 0 || dot >= rest.length - 1) return null;
   return { serverId: rest.slice(0, dot), agentId: rest.slice(dot + 1) };
+}
+
+export function parseWorkbenchThreadKey(key) {
+  const raw = String(key ?? "").trim();
+  if (!raw.startsWith("workbench:")) return null;
+  const sessionId = raw.slice("workbench:".length).trim();
+  if (!sessionId || !/^[A-Za-z0-9_.-]{1,120}$/.test(sessionId)) return null;
+  return { sessionId };
 }
 
 export function prRefKey(repo, number) {

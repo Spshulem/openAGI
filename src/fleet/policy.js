@@ -85,6 +85,7 @@ export function chooseRoute(thread, mode, delivery = null) {
   // every delivery mode may use it.
   if (thread.excluded === "paseo-migrated") return null;
   if (thread.kind === "paseo") return "paseo-send";
+  if (thread.kind === "workbench") return "workbench-send";
   if (thread.kind === "antigravity") return "antigravity-send";
   const ui = deliveryOf(delivery);
   if (ui.mode !== "cli") {
