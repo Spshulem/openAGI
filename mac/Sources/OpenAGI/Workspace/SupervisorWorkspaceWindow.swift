@@ -92,6 +92,7 @@ final class SupervisorWindowController {
     win.titleVisibility = .hidden
     win.isMovableByWindowBackground = false
     win.backgroundColor = WorkspaceAppearanceStore.shared.canvasNSColor
+    win.appearance = WorkspaceAppearanceStore.shared.nsAppearance
     win.setContentSize(NSSize(width: 1220, height: 760))
     win.center()
     win.setFrameAutosaveName("OpenAGISupervisorWorkspace")
@@ -749,11 +750,18 @@ struct SupervisorWorkspaceView: View {
       await infraStore.refreshCron()
       AppDelegate.updateDockBadge(count: waitingTotal)
     }
+    .preferredColorScheme(appearance.resolvedColorScheme)
     .onChange(of: appearance.surfaceScheme) { _, _ in
       hostWindow?.backgroundColor = appearance.canvasNSColor
+      hostWindow?.appearance = appearance.nsAppearance
+    }
+    .onChange(of: appearance.colorMode) { _, _ in
+      hostWindow?.backgroundColor = appearance.canvasNSColor
+      hostWindow?.appearance = appearance.nsAppearance
     }
     .onChange(of: hostWindow) { _, win in
       win?.backgroundColor = appearance.canvasNSColor
+      win?.appearance = appearance.nsAppearance
     }
     .onChange(of: waitingTotal) { _, count in
       AppDelegate.updateDockBadge(count: count)

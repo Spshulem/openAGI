@@ -1,20 +1,26 @@
 import AppKit
 import SwiftUI
 
-/// Surface palette presets for the Pure OLED Focus macOS workspace.
-/// Defaults to Pure OLED Black (`#000000`) in dark mode while degrading
-/// gracefully when system appearance is light.
+/// Surface palette presets for the Pure OLED Focus & Pure White macOS workspace.
+/// Supports Pure OLED Black (`#000000`), Pure White (`#FFFFFF`), Obsidian,
+/// Graphite, and Midnight.
 enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   case oled
+  case pureWhite
   case obsidian
   case graphite
   case midnight
 
   var id: String { rawValue }
 
+  var isLightSurface: Bool {
+    self == .pureWhite
+  }
+
   var displayName: String {
     switch self {
     case .oled: return "Pure OLED"
+    case .pureWhite: return "Pure White"
     case .obsidian: return "Obsidian"
     case .graphite: return "Graphite"
     case .midnight: return "Midnight"
@@ -24,6 +30,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkCanvasHex: UInt32 {
     switch self {
     case .oled: return 0x000000
+    case .pureWhite: return 0xFFFFFF
     case .obsidian: return 0x0A0B0E
     case .graphite: return 0x111214
     case .midnight: return 0x070A12
@@ -33,6 +40,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkSidebarHex: UInt32 {
     switch self {
     case .oled: return 0x000000
+    case .pureWhite: return 0xFAFAFB
     case .obsidian: return 0x0D0E12
     case .graphite: return 0x151619
     case .midnight: return 0x0B101C
@@ -42,6 +50,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkSurfaceHex: UInt32 {
     switch self {
     case .oled: return 0x080809
+    case .pureWhite: return 0xF4F5F7
     case .obsidian: return 0x12141A
     case .graphite: return 0x1B1C20
     case .midnight: return 0x111727
@@ -51,6 +60,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkSurfaceHoverHex: UInt32 {
     switch self {
     case .oled: return 0x101012
+    case .pureWhite: return 0xECEEF1
     case .obsidian: return 0x181B23
     case .graphite: return 0x22242A
     case .midnight: return 0x161E32
@@ -60,6 +70,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkSurfaceActiveHex: UInt32 {
     switch self {
     case .oled: return 0x161619
+    case .pureWhite: return 0xE7E9EE
     case .obsidian: return 0x1F222D
     case .graphite: return 0x292B32
     case .midnight: return 0x1C263E
@@ -69,6 +80,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkElevatedHex: UInt32 {
     switch self {
     case .oled: return 0x0A0A0C
+    case .pureWhite: return 0xFFFFFF
     case .obsidian: return 0x15171F
     case .graphite: return 0x1E2025
     case .midnight: return 0x141B2D
@@ -78,6 +90,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkEdgeAlpha: CGFloat {
     switch self {
     case .oled: return 0.055
+    case .pureWhite: return 0.07
     case .obsidian, .graphite, .midnight: return 0.08
     }
   }
@@ -85,6 +98,7 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
   var darkEdgeStrongAlpha: CGFloat {
     switch self {
     case .oled: return 0.11
+    case .pureWhite: return 0.13
     case .obsidian, .graphite: return 0.14
     case .midnight: return 0.15
     }
@@ -97,6 +111,23 @@ enum WorkspaceSurfaceScheme: String, CaseIterable, Identifiable, Equatable {
       blue: CGFloat(darkCanvasHex & 0xFF) / 255.0,
       alpha: 1.0
     ))
+  }
+}
+
+/// Top-level Light/Dark/System override for the macOS workspace window.
+enum WorkspaceAppearanceMode: String, CaseIterable, Identifiable, Equatable {
+  case system
+  case dark
+  case light
+
+  var id: String { rawValue }
+
+  var displayName: String {
+    switch self {
+    case .system: return "System"
+    case .dark: return "Dark"
+    case .light: return "Light"
+    }
   }
 }
 
@@ -179,17 +210,34 @@ private final class WorkspaceAppearanceSnapshot: @unchecked Sendable {
 final class WorkspaceAppearanceStore: ObservableObject {
   static let surfaceDefaultsKey = "workspace.appearance.surfaceScheme"
   static let accentDefaultsKey = "workspace.appearance.accentTheme"
+  static let modeDefaultsKey = "workspace.appearance.colorMode"
 
   static let shared = WorkspaceAppearanceStore(defaults: .standard, syncGlobal: true)
 
   private let defaults: UserDefaults
   private let syncGlobal: Bool
 
+  @Published var colorMode: WorkspaceAppearanceMode {
+    didSet {
+      defaults.set(colorMode.rawValue, forKey: Self.modeDefaultsKey)
+      if colorMode == .light && !surfaceScheme.isLightSurface {
+        surfaceScheme = .pureWhite
+      } else if colorMode == .dark && surfaceScheme.isLightSurface {
+        surfaceScheme = .oled
+      }
+    }
+  }
+
   @Published var surfaceScheme: WorkspaceSurfaceScheme {
     didSet {
       defaults.set(surfaceScheme.rawValue, forKey: Self.surfaceDefaultsKey)
       if syncGlobal {
         WorkspaceAppearanceSnapshot.shared.update(surface: surfaceScheme, accent: accentTheme)
+      }
+      if surfaceScheme.isLightSurface && colorMode != .light {
+        colorMode = .light
+      } else if !surfaceScheme.isLightSurface && colorMode == .light {
+        colorMode = .dark
       }
     }
   }
@@ -210,11 +258,38 @@ final class WorkspaceAppearanceStore: ObservableObject {
       .flatMap(WorkspaceSurfaceScheme.init(rawValue:)) ?? .oled
     let savedAccent = defaults.string(forKey: Self.accentDefaultsKey)
       .flatMap(WorkspaceAccentTheme.init(rawValue:)) ?? .emerald
+    let savedMode = defaults.string(forKey: Self.modeDefaultsKey)
+      .flatMap(WorkspaceAppearanceMode.init(rawValue:))
+      ?? (savedSurface.isLightSurface ? .light : .system)
+    self.colorMode = savedMode
     self.surfaceScheme = savedSurface
     self.accentTheme = savedAccent
     if syncGlobal {
       WorkspaceAppearanceSnapshot.shared.update(surface: savedSurface, accent: savedAccent)
     }
+  }
+
+  var resolvedColorScheme: ColorScheme? {
+    if surfaceScheme.isLightSurface { return .light }
+    switch colorMode {
+    case .system: return nil
+    case .dark: return .dark
+    case .light: return .light
+    }
+  }
+
+  var nsAppearance: NSAppearance? {
+    switch resolvedColorScheme {
+    case .light: return NSAppearance(named: .aqua)
+    case .dark: return NSAppearance(named: .darkAqua)
+    case nil: return nil
+    }
+  }
+
+  func resetDefaults() {
+    colorMode = .system
+    surfaceScheme = .oled
+    accentTheme = .emerald
   }
 
   var canvas: Color { WorkspaceTheme.canvas(for: surfaceScheme) }
@@ -244,10 +319,13 @@ final class WorkspaceAppearanceStore: ObservableObject {
   var caution: Color { WorkspaceTheme.caution }
 
   var canvasNSColor: NSColor {
+    if surfaceScheme.isLightSurface {
+      return NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    }
     let hex = surfaceScheme.darkCanvasHex
     return NSColor(name: nil) { appearance in
       let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
-      let chosen = (isDark == .darkAqua || isDark == .vibrantDark) ? hex : 0xF4F5F6
+      let chosen = (isDark == .darkAqua || isDark == .vibrantDark) ? hex : 0xFFFFFF
       return NSColor(
         srgbRed: CGFloat((chosen >> 16) & 0xFF) / 255.0,
         green: CGFloat((chosen >> 8) & 0xFF) / 255.0,
@@ -271,9 +349,9 @@ enum WorkspaceTheme {
   static var edge: Color { edge(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
   static var edgeStrong: Color { edgeStrong(for: WorkspaceAppearanceSnapshot.shared.current().surface) }
 
-  static let ink = Color.dynamic(light: 0x13171A, dark: 0xEDEDEF)
+  static let ink = Color.dynamic(light: 0x0B0C0E, dark: 0xEDEDEF)
   static let inkSecondary = Color.dynamic(light: 0x4B5563, dark: 0xA1A1AA)
-  static let muted = Color.dynamic(light: 0x6B7280, dark: 0x71717A)
+  static let muted = Color.dynamic(light: 0x6E737D, dark: 0x71717A)
   static let dim = Color.dynamic(light: 0x9CA3AF, dark: 0x46464F)
 
   static var live: Color { accent(for: WorkspaceAppearanceSnapshot.shared.current().accent) }
@@ -286,35 +364,41 @@ enum WorkspaceTheme {
   static let caution = Color.dynamic(light: 0xB8620A, dark: 0xE5A040)
 
   static func canvas(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamic(light: 0xF4F5F6, dark: scheme.darkCanvasHex)
+    scheme.isLightSurface ? Color.dynamic(light: 0xFFFFFF, dark: 0xFFFFFF) : Color.dynamic(light: 0xFFFFFF, dark: scheme.darkCanvasHex)
   }
 
   static func sidebarBg(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamic(light: 0xECEEEF, dark: scheme.darkSidebarHex)
+    scheme.isLightSurface ? Color.dynamic(light: 0xFAFAFB, dark: 0xFAFAFB) : Color.dynamic(light: 0xFAFAFB, dark: scheme.darkSidebarHex)
   }
 
   static func surface(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamic(light: 0xFFFFFF, dark: scheme.darkSurfaceHex)
+    scheme.isLightSurface ? Color.dynamic(light: 0xF4F5F7, dark: 0xF4F5F7) : Color.dynamic(light: 0xF4F5F7, dark: scheme.darkSurfaceHex)
   }
 
   static func surfaceHover(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamic(light: 0xE5E7EB, dark: scheme.darkSurfaceHoverHex)
+    scheme.isLightSurface ? Color.dynamic(light: 0xECEEF1, dark: 0xECEEF1) : Color.dynamic(light: 0xECEEF1, dark: scheme.darkSurfaceHoverHex)
   }
 
   static func surfaceActive(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamic(light: 0xDCE0E5, dark: scheme.darkSurfaceActiveHex)
+    scheme.isLightSurface ? Color.dynamic(light: 0xE7E9EE, dark: 0xE7E9EE) : Color.dynamic(light: 0xE7E9EE, dark: scheme.darkSurfaceActiveHex)
   }
 
   static func elevated(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamic(light: 0xFFFFFF, dark: scheme.darkElevatedHex)
+    scheme.isLightSurface ? Color.dynamic(light: 0xFFFFFF, dark: 0xFFFFFF) : Color.dynamic(light: 0xFFFFFF, dark: scheme.darkElevatedHex)
   }
 
   static func edge(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.085, darkHex: 0xFFFFFF, darkAlpha: scheme.darkEdgeAlpha)
+    if scheme.isLightSurface {
+      return Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.07, darkHex: 0x000000, darkAlpha: 0.07)
+    }
+    return Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.07, darkHex: 0xFFFFFF, darkAlpha: scheme.darkEdgeAlpha)
   }
 
   static func edgeStrong(for scheme: WorkspaceSurfaceScheme) -> Color {
-    Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.14, darkHex: 0xFFFFFF, darkAlpha: scheme.darkEdgeStrongAlpha)
+    if scheme.isLightSurface {
+      return Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.13, darkHex: 0x000000, darkAlpha: 0.13)
+    }
+    return Color.dynamicAlpha(lightHex: 0x000000, lightAlpha: 0.13, darkHex: 0xFFFFFF, darkAlpha: scheme.darkEdgeStrongAlpha)
   }
 
   static func accent(for theme: WorkspaceAccentTheme) -> Color {
@@ -355,6 +439,36 @@ struct WorkspaceAppearanceSwitcherView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       VStack(alignment: .leading, spacing: 6) {
+        Text("Mode")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(store.muted)
+        HStack(spacing: 4) {
+          ForEach(WorkspaceAppearanceMode.allCases) { mode in
+            let selected = store.colorMode == mode
+            Button {
+              store.colorMode = mode
+            } label: {
+              Text(mode.displayName)
+                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? store.ink : store.inkSecondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(
+                  selected ? store.surfaceActive : store.surface,
+                  in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                  RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(selected ? store.accent.opacity(0.55) : store.edge, lineWidth: selected ? 1 : 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
         Text("Surface")
           .font(.system(size: 11, weight: .semibold))
           .foregroundStyle(store.muted)
@@ -368,7 +482,7 @@ struct WorkspaceAppearanceSwitcherView: View {
                 Circle()
                   .fill(scheme.swatchColor)
                   .frame(width: 10, height: 10)
-                  .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+                  .overlay(Circle().strokeBorder(scheme.isLightSurface ? Color.black.opacity(0.24) : Color.white.opacity(0.24), lineWidth: 0.75))
                 Text(scheme.displayName)
                   .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
                   .foregroundStyle(selected ? store.ink : store.inkSecondary)
@@ -405,21 +519,32 @@ struct WorkspaceAppearanceSwitcherView: View {
         HStack(spacing: 8) {
           ForEach(WorkspaceAccentTheme.allCases) { theme in
             let selected = store.accentTheme == theme
+            let swatchFill = store.surfaceScheme.isLightSurface
+              ? Color(nsColor: NSColor(
+                srgbRed: CGFloat((theme.lightHex >> 16) & 0xFF) / 255.0,
+                green: CGFloat((theme.lightHex >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(theme.lightHex & 0xFF) / 255.0,
+                alpha: 1.0
+              ))
+              : theme.swatchColor
             Button {
               store.accentTheme = theme
             } label: {
               ZStack {
                 Circle()
-                  .fill(theme.swatchColor)
+                  .fill(swatchFill)
                   .frame(width: 20, height: 20)
                   .overlay(
                     Circle()
-                      .strokeBorder(selected ? Color.white : Color.white.opacity(0.22), lineWidth: selected ? 1.8 : 0.75)
+                      .strokeBorder(
+                        selected ? store.ink : store.edgeStrong,
+                        lineWidth: selected ? 1.8 : 0.75
+                      )
                   )
                 if selected {
                   Image(systemName: "checkmark")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(Color(nsColor: NSColor(srgbRed: 0.02, green: 0.03, blue: 0.02, alpha: 1)))
+                    .foregroundStyle(store.surfaceScheme.isLightSurface ? Color.white : Color(nsColor: NSColor(srgbRed: 0.02, green: 0.03, blue: 0.02, alpha: 1)))
                 }
               }
               .frame(width: 26, height: 26)
@@ -431,6 +556,16 @@ struct WorkspaceAppearanceSwitcherView: View {
           }
           Spacer(minLength: 0)
         }
+      }
+
+      HStack {
+        Spacer()
+        Button("Reset to Pure OLED") {
+          store.resetDefaults()
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11))
+        .foregroundStyle(store.muted)
       }
     }
   }

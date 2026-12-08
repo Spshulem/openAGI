@@ -30,10 +30,22 @@ final class PureOLEDDesignTests: XCTestCase {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
 
-    XCTAssertEqual(WorkspaceSurfaceScheme.allCases, [.oled, .obsidian, .graphite, .midnight])
+    XCTAssertEqual(WorkspaceSurfaceScheme.allCases, [.oled, .pureWhite, .obsidian, .graphite, .midnight])
     XCTAssertEqual(WorkspaceAccentTheme.allCases, [.emerald, .mono, .violet, .ice, .amber])
+    XCTAssertTrue(WorkspaceSurfaceScheme.pureWhite.isLightSurface)
+    XCTAssertFalse(WorkspaceSurfaceScheme.oled.isLightSurface)
 
     let store = WorkspaceAppearanceStore(defaults: defaults, syncGlobal: false)
+    store.surfaceScheme = .pureWhite
+    XCTAssertEqual(store.colorMode, .light)
+    XCTAssertEqual(store.resolvedColorScheme, .light)
+    store.surfaceScheme = .oled
+    XCTAssertEqual(store.colorMode, .dark)
+    XCTAssertEqual(store.resolvedColorScheme, .dark)
+    store.resetDefaults()
+    XCTAssertEqual(store.colorMode, .system)
+    XCTAssertEqual(store.surfaceScheme, .oled)
+    XCTAssertEqual(store.accentTheme, .emerald)
 
     for surface in WorkspaceSurfaceScheme.allCases {
       store.surfaceScheme = surface
