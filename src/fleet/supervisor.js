@@ -10288,6 +10288,35 @@ export class FleetSupervisor {
           });
         }
       }
+      if (!options?.before && thread.kind === "coding") {
+        const chatQueue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.() ?? null;
+        const cid = thread.meta?.chatId
+          ?? thread.id
+          ?? (String(threadKey ?? "").startsWith("coding:") ? String(threadKey).slice("coding:".length).trim() : null);
+        if (cid && typeof chatQueue?.list === "function") {
+          const items = chatQueue.list(cid) ?? [];
+          const recentNorm = new Set(
+            cleaned.slice(-15).map((m) => String(m.text ?? "").replace(/\s+/g, " ").trim().toLowerCase())
+          );
+          for (const item of items) {
+            if (!["queued", "dispatching", "held", "failed_recoverable", "failed_terminal"].includes(item?.status)) continue;
+            const iText = String(item?.text ?? "").trim();
+            if (!iText) continue;
+            const norm = iText.replace(/\s+/g, " ").trim().toLowerCase();
+            if (recentNorm.has(norm)) continue;
+            recentNorm.add(norm);
+            const isFailed = item.status === "failed_recoverable" || item.status === "failed_terminal";
+            const errSuffix = isFailed && item.error ? `: ${clampText(redactSecrets(String(item.error)), 120)}` : "";
+            cleaned.push({
+              id: `coding-queue:${item.requestId ?? shortHash(iText)}`,
+              role: "user",
+              text: iText,
+              at: item.updatedAt ?? item.createdAt ?? new Date(this.now()).toISOString(),
+              actor: isFailed ? `You · Send failed${errSuffix}` : (item.status === "dispatching" ? "You · Sending" : "You · Queued")
+            });
+          }
+        }
+      }
       return { ...conv, messages: cleaned };
     };
     const liveRead = thread.kind === "paseo" && this.config.paseo?.enabled && typeof this.readChatTranscript === "function"

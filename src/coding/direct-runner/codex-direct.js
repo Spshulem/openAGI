@@ -11,6 +11,7 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { StreamingSecretRedactor, redactCodingText } from "../redact.js";
+import { augmentChildPath, resolveHarnessBinary } from "./resolve-binary.js";
 
 export { StreamingSecretRedactor };
 
@@ -54,12 +55,16 @@ export function buildSafeChildEnv(baseEnv = process.env, extra = {}) {
       out[key] = val;
     }
   }
+  if (out.PATH) {
+    out.PATH = augmentChildPath(out.PATH, baseEnv);
+  }
   return out;
 }
 
 function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
   const useProcessGroup = process.platform !== "win32";
-  const child = spawn(binary, ["app-server"], {
+  const resolvedBinary = resolveHarnessBinary(binary, env);
+  const child = spawn(resolvedBinary, ["app-server"], {
     cwd,
     env: buildSafeChildEnv(env),
     stdio: ["pipe", "pipe", "pipe"],
