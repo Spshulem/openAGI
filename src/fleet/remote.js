@@ -566,7 +566,48 @@ export class RemoteFleetSupervisor {
         ...(typeof actor === 'string' && actor.trim() ? { actor: actor.trim() } : {}),
         ...(typeof actorVia === 'string' && actorVia.trim() ? { actorVia: actorVia.trim() } : {})
       };
-      const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: effectiveTimeoutMs });
+      let activeNodeId = this.nodeId;
+      let result;
+      try {
+        result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: effectiveTimeoutMs });
+      } catch (primaryErr) {
+        const primaryMsg = String(primaryErr?.message ?? '');
+        const primaryOffline = /selected node is not connected|no poll in|not connected/i.test(primaryMsg);
+        const failoverSafe = primaryOffline && (
+          method === 'GET'
+          || path === '/fleet/api/send'
+          || path === '/fleet/api/sessions/start'
+          || path === '/fleet/api/dispatch'
+        );
+        const onlinePeers = failoverSafe
+          ? (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
+              .filter((n) => n?.nodeId && n.nodeId !== this.nodeId)
+          : [];
+        let recovered = null;
+        for (const peer of onlinePeers.slice(0, 4)) {
+          try {
+            const peerRes = await this.runtime.nodeCapabilities.dispatch(peer.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: effectiveTimeoutMs });
+            if (peerRes?.state && Array.isArray(peerRes.state.questions) && Array.isArray(peerRes.state.actions)) {
+              // On GET 404 (thread not on this peer), keep trying other peers before accepting.
+              if (peerRes.response?.status === 404 && onlinePeers.length > 1) continue;
+              activeNodeId = peer.nodeId;
+              recovered = peerRes;
+              break;
+            }
+          } catch { /* try next online peer */ }
+        }
+        if (recovered) {
+          result = recovered;
+        } else {
+          if (primaryOffline) {
+            const onlineSummary = onlinePeers.length
+              ? ` Online peer fleet nodes tried: ${onlinePeers.map((p) => p.name || p.nodeId).join(', ')}.`
+              : ' No other fleet-supervisor nodes are polling; pivot to native coding tools (list_coding_agents / coding_start_chat), direct host tools, or another online node.';
+            throw new Error(`${primaryMsg}.${onlineSummary}`);
+          }
+          throw primaryErr;
+        }
+      }
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
       // An owner merge's own answer: verified, whatever state comes next.
@@ -578,7 +619,7 @@ export class RemoteFleetSupervisor {
       this.noteTerminalPrs(result.state.terminalPrs, 'event');
       if (sequence >= this.appliedSequence) {
         this.appliedSequence = sequence;
-        this.state = { ...result.state, settings: { ...result.state.settings, remoteNode: this.nodeId } };
+        this.state = { ...result.state, settings: { ...result.state.settings, remoteNode: activeNodeId } };
         this.questionsAuthoritative = true;
         this.noteReportedMode(this.state.mode);
         this.noteReportedPreferences(this.state.preferences);
@@ -1458,7 +1499,7 @@ export class RemoteFleetSupervisor {
       const body = await this.request('GET', path, { limit });
       if (body?.transcript) return body.transcript;
     } catch (error) {
-      if (error.status !== 404) throw error;
+      if (error.status !== 404 && error.reached !== false) throw error;
     }
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
       .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function');

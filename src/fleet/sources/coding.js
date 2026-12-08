@@ -236,7 +236,17 @@ export function listCodingFleetThreads(
     }
 
     const isRunning = activeSet.has(chat.chatId) || chat.status === "running";
-    const lastActivityAt = chat.updatedAt ?? lastAgentAt ?? lastUserAt ?? chat.createdAt ?? null;
+    const latestMessageAt = [lastAgentAt, lastUserAt]
+      .filter((ts) => typeof ts === "string" && ts && Number.isFinite(Date.parse(ts)))
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
+    // Prefer real conversation activity timestamps over chat.updatedAt, because
+    // importing historical Paseo sessions updates chat.updatedAt to import time
+    // and would otherwise make months-old chats look freshly active.
+    const lastActivityAt = latestMessageAt
+      ?? chat.lastEventAt
+      ?? chat.metadata?.lastActivityAt
+      ?? (chat.executionBinding?.transferredFrom ? (chat.createdAt ?? chat.updatedAt) : (chat.updatedAt ?? chat.createdAt))
+      ?? null;
 
     threads.push({
       key: `coding:${chat.chatId}`,
@@ -258,6 +268,8 @@ export function listCodingFleetThreads(
       lastAgentAt,
       lastActivityAt,
       meta: {
+        transferredFrom: chat.executionBinding?.transferredFrom ?? null,
+        transferredAt: chat.executionBinding?.transferredAt ?? null,
         chatId: chat.chatId,
         provider: chat.executionBinding?.provider ?? chat.provider ?? null,
         cwd,

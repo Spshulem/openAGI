@@ -386,7 +386,7 @@ function isMultiQuestionAsk(question) {
   return questionItemsFor([question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
 }
 
-export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null } = {}) {
+export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = Date.now() } = {}) {
   const effectiveAskedAt = Date.parse(
     question.agentAskedAt
     ?? thread?.lastAgentAt
@@ -399,7 +399,8 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   if (question.kind === "ready" && prMissing) return "PR not found";
   if (pr && SETTLED_PR_STATES.has(pr.state)) {
     // An ask made after the merge (a release, QA on it) is not about it —
-    // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk).
+    // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
+    // OR the PR settled >48h ago with no fresh agent activity in the last 48h (merged-PR ghost).
     const settledAt = Date.parse(pr.mergedAt ?? pr.closedAt ?? "");
     const prNum = parsePrRef(pr.ref)?.number;
     const textHay = `${question.title ?? ""} ${question.body ?? ""}`;
@@ -410,8 +411,13 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
         || (prNum && new RegExp(`#${prNum}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(textHay))
       )
     );
+    const recentAgentAt = Date.parse(thread?.lastAgentAt ?? question.agentAskedAt ?? "");
+    const staleMergedGhost = Number.isFinite(settledAt)
+      && (now - settledAt) > 48 * 3600_000
+      && (!Number.isFinite(recentAgentAt) || (now - recentAgentAt) > 48 * 3600_000);
     const after = question.kind === "ready"
       || treatsPrAsOpen
+      || staleMergedGhost
       || !Number.isFinite(settledAt)
       || !Number.isFinite(askedAt)
       || settledAt >= askedAt;

@@ -1123,3 +1123,26 @@ test('the card and batch routes keep a numeric Later value as hours', async t =>
   assert.equal(batch.status, 200);
   assert.equal(sup.store.question(b.id).snoozedUntil, new Date(NOW + 12 * 3600_000).toISOString());
 });
+
+test('when primary fleet node is disconnected, request automatically fails over to an online peer fleet node instead of giving up', async t => {
+  const { remote, runtime } = sendFixture(t);
+  const dispatchedNodes = [];
+  runtime.nodeCapabilities.list = (cap) => cap === 'fleet-supervisor'
+    ? [{ nodeId: 'macbook-peer', name: 'Spencers-MacBook-Pro', online: true }]
+    : [];
+  runtime.nodeCapabilities.dispatch = async (nodeId, _cap, _op, payload) => {
+    dispatchedNodes.push(nodeId);
+    if (nodeId === 'fleet-box') {
+      throw new Error('selected node is not connected (no poll in 90 s)');
+    }
+    return {
+      state: { mode: 'auto', questions: [], actions: [], snapshot: { threads: [] }, settings: {} },
+      response: { status: 200, body: { delivery: { status: 'sent', route: 'paseo-send', detail: `Delivered via ${nodeId}: ${payload.path}` } } }
+    };
+  };
+
+  const res = await remote.sendOwnerMessage('paseo:mac.session-1', 'Check buildbot3 crash logs');
+  assert.equal(res.delivery.status, 'sent');
+  assert.deepEqual(dispatchedNodes, ['fleet-box', 'macbook-peer']);
+  assert.match(res.delivery.detail, /macbook-peer/);
+});
