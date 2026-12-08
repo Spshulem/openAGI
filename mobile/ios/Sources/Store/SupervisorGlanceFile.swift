@@ -9,7 +9,7 @@ public enum SupervisorGlanceKind {
 /// The latest glance, in the App Group container the widget extension can
 /// read. The app writes it; widgets only read it.
 public enum SupervisorGlanceFile {
-    static var url: URL { SharedContainer.url.appending(path: "supervisor-glance.json") }
+    public static var url: URL { SharedContainer.url.appending(path: "supervisor-glance.json") }
 
     public static func load(from url: URL = SupervisorGlanceFile.url) -> SupervisorGlance? {
         guard let data = try? Data(contentsOf: url) else { return nil }
