@@ -120,9 +120,11 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace
+        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules
         var id: String { rawValue }
     }
+
+    @AppStorage("supervisor.composerDispatchMode") private var supervisorDispatchMode = "parallel"
 
     @State private var openThread: ThreadPresentation?
     @State private var directConversationRoute: DirectThreadRoute?
@@ -441,6 +443,10 @@ struct SupervisorView: View {
                 FleetConversationView(
                     thread: liveThread,
                     fallbackSummary: liveThread.lastAgentText,
+                    siblingThreads: state?.snapshot?.threads ?? [],
+                    onSelectSibling: { sibling in
+                        directConversationRoute = DirectThreadRoute(thread: sibling)
+                    },
                     onShowDetails: {
                         openThread = ThreadPresentation(thread: liveThread)
                         actionNote = nil
@@ -625,6 +631,21 @@ struct SupervisorView: View {
                     CodingProjectsView()
                         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { activeSheet = nil } } }
                 }
+            case .importHistory:
+                NavigationStack {
+                    CodingImportSheet {
+                        activeSheet = nil
+                    }
+                }
+            case .hosts:
+                ServerDiscoverySheet(server: model.credentials.server) { _ in
+                    activeSheet = nil
+                }
+            case .schedules:
+                NavigationStack {
+                    ScheduledJobsView()
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
+                }
             }
         }
         .alert("Turn on Auto?", isPresented: $confirmAuto) {
@@ -807,10 +828,12 @@ struct SupervisorView: View {
                     Text("Coding Archive").tag(1)
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
                 .background(Theme.surface)
-                Divider()
+                Rectangle()
+                    .fill(Theme.edge)
+                    .frame(height: Theme.hairlineWidth)
                 if projectsSegment == 0 {
                     ActiveSessionsSheet(
                         state: state,
@@ -1152,6 +1175,21 @@ struct SupervisorView: View {
                 activeSheet = .codingWorkspace
             }
             .accessibilityIdentifier("supervisor-coding-projects-button")
+
+            Button("Import / Migrate", systemImage: "square.and.arrow.down") {
+                activeSheet = .importHistory
+            }
+            .accessibilityIdentifier("supervisor-import-button")
+
+            Button("Hosts", systemImage: "server.rack") {
+                activeSheet = .hosts
+            }
+            .accessibilityIdentifier("supervisor-hosts-button")
+
+            Button("Schedules", systemImage: "calendar.badge.clock") {
+                activeSheet = .schedules
+            }
+            .accessibilityIdentifier("supervisor-schedules-button")
 
             Button("Board", systemImage: "square.grid.2x2") {
                 initialBrowseMode = .themes
@@ -1820,19 +1858,64 @@ struct SupervisorView: View {
                         .padding(.horizontal, 12)
                 }
             }
-            SupervisorRecipientLine(
-                recipient: recipient,
-                droppedTitle: droppedCardTitle,
-                showsGeneral: !composerFocused && currentCard != nil,
-                onClear: {
-                    deckFocus.clearFocus()
-                    applyFocus()
-                },
-                onDismissDropped: { deckFocus.acknowledgeDropped() }
-            )
+            HStack(spacing: 8) {
+                SupervisorRecipientLine(
+                    recipient: recipient,
+                    droppedTitle: droppedCardTitle,
+                    showsGeneral: !composerFocused && currentCard != nil,
+                    onClear: {
+                        deckFocus.clearFocus()
+                        applyFocus()
+                    },
+                    onDismissDropped: { deckFocus.acknowledgeDropped() }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                supervisorDispatchModePill
+            }
             .padding(.horizontal, 12)
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
+    }
+
+    private var supervisorDispatchModePill: some View {
+        let isParallel = supervisorDispatchMode != "queue"
+        return Menu {
+            Button {
+                supervisorDispatchMode = "parallel"
+                BusySendBehavior.sendNow.store()
+            } label: {
+                if isParallel {
+                    Label("Parallel (default)", systemImage: "checkmark")
+                } else {
+                    Text("Parallel (default)")
+                }
+            }
+            Button {
+                supervisorDispatchMode = "queue"
+                BusySendBehavior.queue.store()
+            } label: {
+                if !isParallel {
+                    Label("Queue", systemImage: "checkmark")
+                } else {
+                    Text("Queue")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isParallel ? "arrow.triangle.branch" : "clock")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(isParallel ? "Parallel" : "Queue")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(isParallel ? Theme.live : Theme.muted)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Theme.surfaceFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+        }
+        .accessibilityLabel(isParallel ? "Dispatch mode: Parallel (default)" : "Dispatch mode: Queue")
+        .accessibilityIdentifier("supervisor-dispatch-mode")
     }
 
     private func collapsedDeckBar(card: SupervisorCard, count: Int) -> some View {
@@ -3493,6 +3576,7 @@ private struct ActiveSessionsSheet: View {
     @State private var claimingTaskID: String?
     @State private var boardTaskNote: String?
     @State private var inspectedThread: FleetThread?
+    @State private var sidebarCollapsed = false
 
     init(
         state: FleetState?,
@@ -3588,17 +3672,24 @@ private struct ActiveSessionsSheet: View {
             Group {
                 if isWide {
                     HStack(spacing: 0) {
-                        sessionsList(isWide: true)
-                            .frame(width: min(390, max(300, geo.size.width * 0.43)))
-                        Divider()
+                        if !sidebarCollapsed {
+                            sessionsList(isWide: true)
+                                .frame(width: min(350, max(270, geo.size.width * 0.36)))
+                                .transition(.move(edge: .leading).combined(with: .opacity))
+                            Rectangle()
+                                .fill(Theme.edge)
+                                .frame(width: Theme.hairlineWidth)
+                        }
                         BoardThreadInspectorPane(
                             orderedThreads: threads,
                             selectedThread: $inspectedThread,
+                            sidebarCollapsed: $sidebarCollapsed,
                             onExpand: onSelectThread,
                             onAcceptState: onAcceptState
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .animation(.easeInOut(duration: 0.2), value: sidebarCollapsed)
                     .onAppear {
                         if inspectedThread == nil, let first = threads.first {
                             inspectedThread = first
@@ -3729,26 +3820,21 @@ private struct ActiveSessionsSheet: View {
                                 Button {
                                     selectThread(resolvedHit, isWide: isWide)
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        let hitTitle = SupervisorFormat.cleanWorkspace(hit.workspace)
-                                            ?? hit.title.flatMap({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 })
-                                            ?? SupervisorFormat.formatOpaqueKey(hit.key)
-                                        Text(hitTitle)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(Theme.ink)
-                                        if let meta = [hit.repo, hit.branch, SupervisorFormat.prNumber(hit.prRef)].compactMap({ $0 }).joined(separator: " · ") as String?, !meta.isEmpty {
-                                            Text(meta).font(.caption).foregroundStyle(Theme.muted)
-                                        }
-                                        if let snippet = hit.snippet, !snippet.isEmpty {
-                                            Text(snippet)
-                                                .font(.caption)
-                                                .foregroundStyle(Theme.muted)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 2)
-                                    .contentShape(.rect)
+                                    let presentation = CompactThreadRowPresentation.make(thread: resolvedHit)
+                                    let hitSubtitle = [
+                                        SupervisorFormat.cleanWorkspace(hit.workspace) ?? hit.repo,
+                                        hit.snippet?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    ]
+                                        .compactMap { $0 }
+                                        .filter { !$0.isEmpty }
+                                        .joined(separator: " · ")
+                                    CompactSessionRowView(
+                                        title: presentation.title,
+                                        health: presentation.health,
+                                        relativeTime: presentation.relativeTime,
+                                        subtitle: hitSubtitle.isEmpty ? presentation.subtitle : hitSubtitle,
+                                        attentionPill: presentation.attentionPill
+                                    )
                                 }
                                 .buttonStyle(.borderless)
 
@@ -3822,6 +3908,8 @@ private struct ActiveSessionsSheet: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(Theme.canvas)
     }
 
     @ViewBuilder
@@ -3943,28 +4031,17 @@ private struct ActiveSessionsSheet: View {
                             Button {
                                 selectThread(mapped, isWide: isWide)
                             } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    let nonEmptyTitle = item.title.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-                                    HStack {
-                                        Text(nonEmptyTitle ?? SupervisorFormat.formatOpaqueKey(item.key))
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(Theme.ink)
-                                        Spacer()
-                                        Text((item.state ?? "idle").capitalized)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(item.state == "running" ? Theme.live : Theme.muted)
-                                    }
-                                    let sub = [item.host, item.prRefs.first.flatMap(SupervisorFormat.prNumber)].compactMap { $0 }.joined(separator: " · ")
-                                    if !sub.isEmpty {
-                                        Text(sub).font(.caption).foregroundStyle(Theme.muted)
-                                    }
-                                    if let snippet = item.snippet, !snippet.isEmpty {
-                                        Text(snippet).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 2)
-                                .contentShape(.rect)
+                                let row = CompactThreadRowPresentation.makeFromHierarchy(
+                                    session: item,
+                                    projectName: project.name
+                                )
+                                CompactSessionRowView(
+                                    title: row.title,
+                                    health: row.health,
+                                    relativeTime: row.relativeTime,
+                                    subtitle: row.subtitle,
+                                    attentionPill: row.attentionPill
+                                )
                             }
                             .buttonStyle(.borderless)
 
@@ -4366,144 +4443,62 @@ private struct ActiveSessionsSheet: View {
 }
 
 private struct BoardThreadInspectorPane: View {
-    @Environment(AppModel.self) private var model
     let orderedThreads: [FleetThread]
     @Binding var selectedThread: FleetThread?
+    @Binding var sidebarCollapsed: Bool
     let onExpand: (FleetThread) -> Void
     var onAcceptState: ((FleetState) -> Void)? = nil
 
-    @State private var replyDraft = ""
-    @State private var sendingReply = false
-    @State private var replyStatus: String?
-
-    private var activeIndex: Int? {
-        guard let selectedThread else { return nil }
-        return orderedThreads.firstIndex(where: { $0.key == selectedThread.key })
-    }
-
     var body: some View {
         if let thread = selectedThread {
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text(SupervisorFormat.name(thread))
-                            .font(.headline)
-                            .lineLimit(1)
-                        Spacer()
-                        if orderedThreads.count > 1, let idx = activeIndex {
-                            Text("\(idx + 1)/\(orderedThreads.count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(Theme.muted)
-                            Button {
-                                step(-1, from: idx)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                            }
-                            .disabled(idx <= 0)
-                            Button {
-                                step(1, from: idx)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                            }
-                            .disabled(idx >= orderedThreads.count - 1)
-                        }
-                        Button {
-                            onExpand(thread)
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        }
-                        .accessibilityLabel("Expand thread")
+            FleetConversationView(
+                thread: thread,
+                fallbackSummary: thread.lastAgentText,
+                showsReplyBar: true,
+                siblingThreads: orderedThreads,
+                onSelectSibling: { sibling in
+                    selectedThread = sibling
+                },
+                isSidebarCollapsed: sidebarCollapsed,
+                onToggleSidebar: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        sidebarCollapsed.toggle()
                     }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            HealthAndState(thread: thread, font: Theme.Typography.caption)
-                            if let actor = thread.actorLabel, !actor.isEmpty {
-                                BoardActorPill(actor: actor)
-                            }
-                            if let wd = thread.watchdog, let wdText = wd.badgeText {
-                                Chip(text: wdText, color: wd.isAlert ? Theme.alert : Theme.muted)
-                            } else if let check = SupervisorQuietCheckFormatter.badge(nextCheckDate: thread.nextCheckAt) {
-                                BoardQuietCheckPill(label: check)
-                            }
-                            if let prChip = SupervisorFormat.prChip(thread.pr) {
-                                Chip(text: prChip, color: SupervisorFormat.ciFailing(thread.pr?.ci) ? Theme.alert : Theme.ink)
-                            }
-                        }
-                    }
-
-                    if let line = thread.reason.flatMap({ $0.isEmpty ? nil : $0 }) ?? thread.blockers.first {
-                        Text(line)
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(2)
-                    }
+                },
+                onShowDetails: {
+                    onExpand(thread)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Theme.surface)
-
-                Divider()
-
-                FleetConversationView(thread: thread, fallbackSummary: thread.lastAgentText, showsReplyBar: false)
-                    .padding(.horizontal, 16)
-                    .id(thread.key)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    if let replyStatus {
-                        Text(replyStatus)
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
-                    }
-                    HStack(alignment: .bottom, spacing: 8) {
-                        TextField("Send follow-up to \(SupervisorFormat.name(thread))…", text: $replyDraft, axis: .vertical)
-                            .lineLimit(1...4)
-                            .textFieldStyle(.roundedBorder)
-                        Button {
-                            Task { await sendReply(to: thread) }
-                        } label: {
-                            Image(systemName: sendingReply ? "hourglass" : "arrow.up.circle.fill")
-                                .font(.title2)
-                        }
-                        .disabled(sendingReply || replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                .padding(12)
-                .background(Theme.surface)
-            }
-        } else {
-            ContentUnavailableView(
-                "Select a Thread",
-                systemImage: "sidebar.right",
-                description: Text("Pick a session, task, or activity item on the left to inspect its live conversation.")
             )
-        }
-    }
+            .id(thread.key)
+        } else {
+            VStack(spacing: 0) {
+                HStack {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            sidebarCollapsed.toggle()
+                        }
+                    } label: {
+                        Image(systemName: sidebarCollapsed ? "sidebar.left" : "sidebar.leading")
+                            .font(.system(size: Theme.iconSize, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Theme.surface)
 
-    private func step(_ delta: Int, from idx: Int) {
-        let next = idx + delta
-        guard orderedThreads.indices.contains(next) else { return }
-        selectedThread = orderedThreads[next]
-        replyStatus = nil
-    }
-
-    private func sendReply(to thread: FleetThread) async {
-        let trimmed = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !sendingReply else { return }
-        sendingReply = true
-        replyStatus = nil
-        defer { sendingReply = false }
-        do {
-            let res = try await model.client.fleetSendMessage(threadKey: thread.key, message: trimmed)
-            replyDraft = ""
-            if let fresh = res.state {
-                onAcceptState?(fresh)
+                ContentUnavailableView(
+                    "Select a Session",
+                    systemImage: "sidebar.left",
+                    description: Text("Choose a coding agent session to open its conversation canvas.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.canvas)
             }
-            replyStatus = res.delivery?.detail ?? res.delivery?.status ?? "Delivered to session."
-        } catch {
-            replyStatus = "Couldn't send right now."
         }
     }
 }
@@ -4683,7 +4678,7 @@ private struct HealthDot: View {
     let health: FleetHealth
 
     var body: some View {
-        Circle().fill(health.color).frame(width: 8, height: 8)
+        Circle().fill(health.color).frame(width: 7, height: 7)
             .accessibilityHidden(true)
     }
 }
@@ -4715,75 +4710,72 @@ private struct NoteLine: View {
     }
 }
 
+private struct CompactSessionRowView: View {
+    let title: String
+    let health: FleetHealth
+    let relativeTime: String?
+    let subtitle: String
+    let attentionPill: CompactThreadRowPresentation.AttentionPill?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                HealthDot(health: health)
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let relativeTime {
+                    Text(relativeTime)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            HStack(spacing: 6) {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let pill = attentionPill {
+                    let tint: Color = {
+                        switch pill.tone {
+                        case .alert: return Theme.alert
+                        case .caution: return Theme.caution
+                        case .live: return Theme.live
+                        }
+                    }()
+                    Text(pill.label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tint.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                }
+            }
+            .padding(.leading, 15)
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+}
+
 private struct ThreadRow: View {
     let thread: FleetThread
     let hasProposal: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 10) {
-                HealthDot(health: FleetHealth.of(thread))
-                Text(SupervisorFormat.name(thread))
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let at = thread.lastActivityAt {
-                    Text(RelativeTime.compact(minutes: Int(Date().timeIntervalSince(at) / 60)))
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.muted)
-                }
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                HealthAndState(thread: thread, font: Theme.Typography.caption)
-                if let line = thread.reason.flatMap({ $0.isEmpty ? nil : $0 }) ?? thread.blockers.first {
-                    Text(line)
-                        .font(Theme.Typography.secondary)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                }
-                let chip = SupervisorFormat.prChip(thread.pr)
-                let watchdogChip = thread.watchdog?.badgeText
-                let checkBadge = watchdogChip == nil ? SupervisorQuietCheckFormatter.badge(nextCheckDate: thread.nextCheckAt) : nil
-                let threadLabels = Array(SupervisorBoardLabel.extract(from: thread.labels).prefix(3))
-                let subSlug = thread.subchannel.flatMap { raw -> String? in
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return nil }
-                    let clean = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
-                    return clean.split(separator: "/").last.map(String.init) ?? clean
-                }
-                if chip != nil || hasProposal || thread.actorLabel != nil || watchdogChip != nil || checkBadge != nil || subSlug != nil {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: Theme.Spacing.x2) {
-                            if let actor = thread.actorLabel, !actor.isEmpty {
-                                BoardActorPill(actor: actor)
-                            }
-                            if let subSlug {
-                                Chip(text: "/\(subSlug)", color: Theme.muted)
-                            }
-                            if let chip {
-                                Chip(text: chip, color: SupervisorFormat.ciFailing(thread.pr?.ci) ? Theme.alert : Theme.ink)
-                            }
-                            if let watchdogChip {
-                                Chip(text: watchdogChip, color: thread.watchdog?.isAlert == true ? Theme.alert : Theme.muted)
-                            } else if let checkBadge {
-                                BoardQuietCheckPill(label: checkBadge)
-                            }
-                            if hasProposal { Chip(text: "Nudge ready to send", color: Theme.live) }
-                        }
-                    }
-                    .padding(.top, Theme.Spacing.x1)
-                }
-                if !threadLabels.isEmpty {
-                    BoardReadOnlyLabelsRow(labels: threadLabels)
-                        .padding(.top, 2)
-                }
-            }
-            .padding(.leading, 18)
-        }
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+        let row = CompactThreadRowPresentation.make(thread: thread, hasProposal: hasProposal)
+        CompactSessionRowView(
+            title: row.title,
+            health: row.health,
+            relativeTime: row.relativeTime,
+            subtitle: row.subtitle,
+            attentionPill: row.attentionPill
+        )
     }
 }
 

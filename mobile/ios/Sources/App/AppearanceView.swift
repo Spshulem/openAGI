@@ -64,7 +64,7 @@ struct AppAppearanceModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let dark = (theme.colorScheme ?? systemScheme) == .dark
-        let canvas = dark ? (theme == .pureBlack ? Color.black : Color(white: 0.045)) : Color(uiColor: .systemGroupedBackground)
+        let canvas = dark ? (theme == .pureBlack ? Color.black : Theme.canvas) : Theme.canvas
         content
             .preferredColorScheme(theme.colorScheme)
             .environment(\.appCanvas, canvas)

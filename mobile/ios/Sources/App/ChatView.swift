@@ -96,11 +96,17 @@ struct ChatView: View {
                 ConversationBrowser(thread: $thread) { message in
                     selectedMessage = message
                     compactColumn = .detail
+                    if model.requestedDirectConversationThreadKey != nil {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            columns = .detailOnly
+                        }
+                    }
                 }
-                .navigationSplitViewColumnWidth(min: page ?? 220, ideal: page ?? 270, max: page ?? 320)
+                .navigationSplitViewColumnWidth(min: page ?? 220, ideal: page ?? 260, max: page ?? 300)
             } detail: {
                 chatDetailView
             }
+            .navigationSplitViewStyle(.balanced)
         }
     }
 
@@ -744,7 +750,7 @@ struct ChatConversationView: View {
     // the microphone and Send. Glass belongs to the pill, not each button.
     @ViewBuilder
     private var composerBar: some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.composerRadius + 4, style: .continuous)
         let pill = composerLayout {
             attachmentMenu.buttonStyle(.plain).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
             composerField
@@ -760,8 +766,8 @@ struct ChatConversationView: View {
             if #available(iOS 26, *) {
                 pill.glassEffect(.regular, in: shape)
             } else {
-                pill.background(.background.secondary, in: shape)
-                    .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: 1))
+                pill.background(Theme.surface, in: shape)
+                    .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: Theme.hairlineWidth))
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)

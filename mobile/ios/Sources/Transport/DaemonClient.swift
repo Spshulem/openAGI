@@ -700,7 +700,7 @@ public actor DaemonClient {
     // closed elsewhere -- `.notFound` / `.conflict`, as everywhere else.
     public func fleetThreadDetail(key: String) async throws -> FleetThreadDetail {
         // One identity segment, never an arbitrary caller-supplied path.
-        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
+        guard Self.isValidFleetThreadKey(key) else {
             throw DaemonError.malformedResponse
         }
         let request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET")
@@ -708,6 +708,42 @@ public actor DaemonClient {
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }
         return detail
+    }
+
+    public func fleetThreadSettings(key: String) async throws -> FleetSessionSettings {
+        guard Self.isValidFleetThreadKey(key) else {
+            throw DaemonError.malformedResponse
+        }
+        let request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "GET")
+        let (data, _) = try await perform(request)
+        let decoded = try Self.decodeJSON(FleetSessionSettingsResponse.self, from: data)
+        guard let settings = decoded.settings else { throw DaemonError.malformedResponse }
+        return settings
+    }
+
+    public func fleetUpdateThreadSettings(
+        key: String,
+        update: FleetSessionSettingsUpdate
+    ) async throws -> FleetSessionSettingsResponse {
+        guard Self.isValidFleetThreadKey(key), !update.isEmpty else {
+            throw DaemonError.malformedResponse
+        }
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "POST")
+        var body: [String: Any] = ["confirmed": true]
+        if let fp = update.targetFingerprint, !fp.isEmpty { body["targetFingerprint"] = fp }
+        if let model = update.model, !model.isEmpty { body["model"] = model }
+        if let effort = update.reasoningEffort, !effort.isEmpty { body["reasoningEffort"] = effort }
+        if let permissions = update.permissions, !permissions.isEmpty { body["permissions"] = permissions }
+        if let tier = update.serviceTier, !tier.isEmpty { body["serviceTier"] = tier }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetSessionSettingsResponse.self, from: data)
+    }
+
+    private static func isValidFleetThreadKey(_ key: String) -> Bool {
+        key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil
     }
 
     public func fleetState() async throws -> FleetState {
