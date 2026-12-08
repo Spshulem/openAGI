@@ -17,8 +17,9 @@ import { parseAutoSlicesEnv } from "./fleet/preferences.js";
 
 const WIZARD_FIELDS = [
   "OPENAGI_PROVIDER",
+  "OPENAGI_FALLBACK_PROVIDERS", "OPENAGI_PROXY_UNMETERED",
   "OPENAGI_LOCAL_BASE_URL", "OPENAGI_LOCAL_MODEL", "OPENAGI_LOCAL_API_KEY",
-  "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODEL_TASK_CHAT",
+  "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODEL_TASK_CHAT", "ANTHROPIC_BASE_URL",
   "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_MODEL_TASK_CHAT", "OPENAI_REASONING_EFFORT", "OPENAI_REASONING_EFFORT_TASK_CHAT", "OPENAI_BASE_URL",
   "CHATGPT_MODEL", "CLAUDE_CLI_MODEL", "CODEX_CLI_MODEL",
   "OPENAGI_AUTH_TOKEN",
@@ -290,6 +291,8 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
       <input type="password" name="ANTHROPIC_API_KEY" placeholder="sk-ant-…" autocomplete="off">
       <label style="margin-top:8px;">Model</label>
       <input type="text" name="ANTHROPIC_MODEL" value="${val("ANTHROPIC_MODEL", "claude-sonnet-5-5")}">
+      <label style="margin-top:8px;">Messages-compatible base URL</label>
+      <input type="url" name="ANTHROPIC_BASE_URL" value="${val("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")}">
 
       <h3 style="margin-top:14px;">OpenAI API key</h3>
       <p>Get one at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">platform.openai.com</a>. Works with Zero Data Retention orgs.</p>

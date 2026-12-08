@@ -13,8 +13,9 @@ import { createHubProactiveGuard, ownerCommandAwaitingAnswer } from "../src/flee
 
 test("transient provider failures are told apart from auth, limits, timeouts and the owner's stop", () => {
   const status = (code) => Object.assign(new Error(`OpenAI request failed with ${code}`), { status: code });
-  for (const code of [500, 502, 503, 504, 529]) assert.equal(isTransientProviderError(status(code)), true, String(code));
-  for (const code of [400, 401, 403, 404, 429]) assert.equal(isTransientProviderError(status(code)), false, String(code));
+  for (const code of [429, 500, 502, 503, 504, 529]) assert.equal(isTransientProviderError(status(code)), true, String(code));
+  for (const code of [400, 401, 403, 404]) assert.equal(isTransientProviderError(status(code)), false, String(code));
+  assert.equal(isTransientProviderError(Object.assign(new Error("insufficient_quota"), { status: 429, upstreamType: "insufficient_quota" })), false);
   assert.equal(isTransientProviderError(new Error("OpenAI response stream ended before a terminal response.")), true);
   assert.equal(isTransientProviderError(Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } })), true);
   assert.equal(isTransientProviderError(Object.assign(new Error("boom"), { upstreamType: "overloaded_error" })), true);
@@ -54,11 +55,16 @@ test("providerRequest retries a transient failure at most three times, then give
   assert.equal(calls, 4);
 });
 
-test("providerRequest never retries auth, rate limits, bad requests or a stopped turn", async () => {
-  for (const status of [400, 401, 429]) {
+test("providerRequest never retries auth, quota, bad requests or a stopped turn", async () => {
+  for (const status of [400, 401, 403, 404]) {
     let calls = 0;
     await assert.rejects(providerRequest(async () => { calls += 1; throw providerHttpError("OpenAI", status, {}); }, { delays: [0, 0, 0] }));
     assert.equal(calls, 1, `status ${status}`);
+  }
+  {
+    let calls = 0;
+    await assert.rejects(providerRequest(async () => { calls += 1; throw providerHttpError("OpenAI", 429, { error: { code: "insufficient_quota", message: "You exceeded your current quota" } }); }, { delays: [0, 0, 0] }));
+    assert.equal(calls, 1, "429 insufficient_quota is not retried");
   }
   const controller = new AbortController();
   let calls = 0;

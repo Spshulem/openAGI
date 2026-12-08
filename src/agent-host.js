@@ -905,7 +905,12 @@ export class AgentHost {
       failure.openagiSessionId = sessionId;
       failure.openagiRequestId = requestId || null;
       const publicFailure = classifyAgentFailure(failure);
-      logAgentFailure(failure, { sessionId, requestId });
+      logAgentFailure(failure, {
+        sessionId,
+        requestId,
+        provider: friendlyProviderLabel(this.modelProvider),
+        model: this.modelProvider?.model ?? null
+      });
 
       // Once the user turn is on disk, its history must not remain an eternal
       // one-sided "pending" row when a provider or tool fails. Persist a
@@ -1952,9 +1957,11 @@ export function formatBriefContextBlock(context) {
 // dashboard header.
 function friendlyProviderLabel(provider) {
   if (!provider) return "—";
-  const cls = provider.constructor?.name ?? "";
+  let current = provider;
+  for (let depth = 0; depth < 6 && current?.primary; depth += 1) current = current.primary;
+  const cls = current.constructor?.name ?? "";
   if (cls === "AnthropicProvider") return "Anthropic";
   if (cls === "OpenAIResponsesProvider") return "OpenAI";
-  if (cls === "DeterministicModelProvider") return provider.name ?? "deterministic";
+  if (cls === "DeterministicModelProvider") return current.name ?? "deterministic";
   return cls.replace(/Provider$/, "") || "—";
 }

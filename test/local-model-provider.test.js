@@ -25,7 +25,8 @@ test("automatic selection keeps a desktop with only a local model able to chat",
   const provider = createModelProvider(options);
   assert.ok(provider instanceof LocalModelProvider);
   assert.equal((await provider.generate({ input: "hi" })).text, "Still connected");
-  assert.equal(createModelProvider({ ...options, anthropic: { apiKey: "configured" } }).constructor.name, "AnthropicProvider");
+  const withAnthropic = createModelProvider({ ...options, anthropic: { apiKey: "configured" } });
+  assert.equal((withAnthropic.primary ?? withAnthropic).constructor.name, "AnthropicProvider");
   assert.equal(createModelProvider({ ...options, local: { model: "" } }).constructor.name, "DeterministicModelProvider");
 });
 
