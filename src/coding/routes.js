@@ -16,7 +16,7 @@ import { DirectWorktreeError } from "./direct-runner/worktree.js";
 import { exportCodingBundle } from "./export.js";
 import { FailoverError, failoverCodingChat } from "./failover.js";
 import { CODING_DIFF_CAPABILITY_ID, readWorktreeDiff } from "./git-diff.js";
-import { previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
+import { SUPPORTED_SOURCES, previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
 import { LeaseConflictError } from "./leases.js";
 import { CodingQueueError } from "./queue.js";
 import { CODING_IMPORT_CAPABILITY_ID, pullRemoteImport } from "./remote-import.js";
@@ -433,10 +433,11 @@ export function createCodingRoute({
         const opts = importerOptions();
 
         if (parts[1] === "preview") {
+          const requestedSources = Array.isArray(body.sources) && body.sources.length ? body.sources : [...SUPPORTED_SOURCES];
           if (isRemote) {
             if (typeof nodeDispatch !== "function") return fail(503, "Remote node dispatch is unavailable.");
             const rawPreview = await nodeDispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "preview", {
-              sources: body.sources,
+              sources: requestedSources,
               selection: body.selection
             });
             const preview = reconcileRemotePreviewWithStore(rawPreview, { store, hostNodeId });
@@ -453,13 +454,14 @@ export function createCodingRoute({
         }
 
         if (parts[1] === "run") {
+          const requestedSources = Array.isArray(body.sources) && body.sources.length ? body.sources : [...SUPPORTED_SOURCES];
           if (isRemote) {
             if (typeof nodeDispatch !== "function") return fail(503, "Remote node dispatch is unavailable.");
             const job = await pullRemoteImport({
               store,
               dispatch: nodeDispatch,
               hostNodeId,
-              sources: body.sources,
+              sources: requestedSources,
               selection: body.selection,
               jobId: body.jobId ?? null
             });

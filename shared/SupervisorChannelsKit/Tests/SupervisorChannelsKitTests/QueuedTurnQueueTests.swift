@@ -190,6 +190,10 @@ final class HubQueueMirrorTests: XCTestCase {
         XCTAssertEqual(QueuedSendNowState.answered(.nothingRunning).label, "Nothing was running. This sends next.")
         XCTAssertTrue(HubQueueRefusal.message(code: "conflict", fallback: nil).contains("changed on another device"))
         XCTAssertEqual(HubQueueRefusal.message(code: "held", fallback: "Mac is editing that message."), "Mac is editing that message.")
+        XCTAssertEqual(HubQueueRefusal.message(code: "queue_item_not_found", fallback: nil), "That queued message was not found.")
+        XCTAssertEqual(HubQueueRefusal.message(code: "already_running", fallback: nil), "This message is already running.")
+        XCTAssertTrue(HubQueueRefusal.message(code: "parallel_limit_reached", fallback: nil).contains("parallel"))
+        XCTAssertTrue(HubQueueRefusal.message(code: "parallel_not_supported", fallback: nil).contains("Supervisor"))
     }
 
     func testAnOlderSnapshotNeverUndoesANewerOne() {

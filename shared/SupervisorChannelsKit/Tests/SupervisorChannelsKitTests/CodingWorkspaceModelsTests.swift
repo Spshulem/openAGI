@@ -236,4 +236,110 @@ final class CodingWorkspaceModelsTests: XCTestCase {
         XCTAssertEqual(channels.map(\.displayName), ["# SEO", "# BuildBetter", "# openAGI"])
         XCTAssertEqual(channels.map(\.isPinned), [true, false, false])
     }
+
+    func testPinnedAndActiveSessionsNeverCapsPinnedSessions() {
+        var sessions: [SupervisorSessionBrief] = []
+        var pinnedKeys: Set<String> = []
+        for i in 1...12 {
+            let id = String(format: "pinned-%02d", i)
+            pinnedKeys.insert(id)
+            sessions.append(
+                SupervisorSessionBrief(
+                    id: id,
+                    project: "openAGI",
+                    title: "Pinned \(i)",
+                    state: "idle",
+                    lastActivityISO: String(format: "2026-12-07T01:%02d:00Z", i)
+                )
+            )
+        }
+        for i in 1...10 {
+            sessions.append(
+                SupervisorSessionBrief(
+                    id: String(format: "running-%02d", i),
+                    project: "openAGI",
+                    title: "Running \(i)",
+                    state: "running",
+                    lastActivityISO: String(format: "2026-12-07T02:%02d:00Z", i)
+                )
+            )
+        }
+
+        // Default limit (8) caps ONLY unpinned active sessions; all 12 pinned sessions remain visible.
+        let result = SupervisorChannelGrouping.pinnedAndActiveSessions(
+            from: sessions,
+            pinnedKeys: pinnedKeys
+        )
+        let returnedPinned = result.filter { pinnedKeys.contains($0.id) }
+        let returnedUnpinned = result.filter { !pinnedKeys.contains($0.id) }
+        XCTAssertEqual(returnedPinned.count, 12, "all 12 pinned sessions must be returned with zero cap")
+        XCTAssertEqual(returnedUnpinned.count, 8, "limit applies only to remaining unpinned running/waiting sessions")
+        XCTAssertEqual(result.count, 20)
+        XCTAssertTrue(result.prefix(12).allSatisfy { pinnedKeys.contains($0.id) }, "pinned sessions sort first")
+    }
+
+    func testProjectAgentSessionsAlwaysIncludesAllPinnedAndRunningAndDefaultsLimitTo20() {
+        // 1. Default limit for remaining recent idle sessions is 20 (raised from 6).
+        let manyIdle = (1...25).map { i in
+            SupervisorSessionBrief(
+                id: String(format: "idle-%02d", i),
+                project: "openAGI",
+                title: "Idle \(i)",
+                state: "idle",
+                lastActivityISO: String(format: "2026-12-07T03:%02d:00Z", i)
+            )
+        }
+        let defaultSlice = SupervisorChannelGrouping.projectAgentSessions(
+            forProject: "openAGI",
+            from: manyIdle
+        )
+        XCTAssertEqual(defaultSlice.count, 20, "default limit should be 20, not 6")
+
+        // 2. All pinned and actively running sessions are ALWAYS included even when exceeding limit.
+        var mixed: [SupervisorSessionBrief] = []
+        var pinnedKeys: Set<String> = []
+        for i in 1...14 {
+            let id = String(format: "p-%02d", i)
+            pinnedKeys.insert(id)
+            mixed.append(
+                SupervisorSessionBrief(
+                    id: id,
+                    project: "openAGI",
+                    title: "Pinned \(i)",
+                    state: "idle",
+                    lastActivityISO: String(format: "2026-12-07T01:%02d:00Z", i)
+                )
+            )
+        }
+        for i in 1...10 {
+            mixed.append(
+                SupervisorSessionBrief(
+                    id: String(format: "r-%02d", i),
+                    project: "openAGI",
+                    title: "Running \(i)",
+                    state: "running",
+                    lastActivityISO: String(format: "2026-12-07T02:%02d:00Z", i)
+                )
+            )
+        }
+        for i in 1...5 {
+            mixed.append(
+                SupervisorSessionBrief(
+                    id: String(format: "i-%02d", i),
+                    project: "openAGI",
+                    title: "Idle \(i)",
+                    state: "idle",
+                    lastActivityISO: String(format: "2026-12-07T00:%02d:00Z", i)
+                )
+            )
+        }
+
+        let uncapped = SupervisorChannelGrouping.projectAgentSessions(
+            forProject: "openAGI",
+            from: mixed,
+            pinnedKeys: pinnedKeys
+        )
+        XCTAssertEqual(uncapped.count, 24, "all 14 pinned + 10 running sessions must be returned even above limit 20")
+        XCTAssertTrue(uncapped.allSatisfy { pinnedKeys.contains($0.id) || $0.state == "running" })
+    }
 }

@@ -675,26 +675,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     isParallelSession: (sessionId) => sharedThreadForSession(sessionId) === "supervisor",
     classifyParallel: typeof options.classifyParallel === "function"
       ? options.classifyParallel
-      : async ({ candidate, running }) => {
-          if (process.env.OPENAGI_PARALLEL_LANES === "0" || process.env.NODE_TEST_CONTEXT) {
-            return { parallel: false, reason: null };
-          }
-          const fleetDecisions = runtime.fleetSupervisor?.config?.decisions;
-          if (!fleetDecisions || fleetDecisions.enabled !== true) {
-            return { parallel: false, reason: null };
-          }
-          const apiKey = String(fleetDecisions.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
-          const url = String(fleetDecisions.url ?? process.env.OPENAGI_DECISIONS_URL ?? "").trim() || undefined;
-          const model = String(fleetDecisions.model ?? process.env.OPENAGI_DECISIONS_MODEL ?? "").trim() || undefined;
-          const res = await classifyParallelTurnWithDecisions({
-            candidate,
-            running,
-            apiKey,
-            ...(url ? { url } : {}),
-            ...(model ? { model } : {})
-          });
-          return { parallel: res.parallel === true, reason: res.reason ?? null };
-        },
+      : createDefaultParallelClassifier({ runtime }),
     // The sender's authority is checked again when the message runs, not
     // only when it was queued: a device unpaired (or an owner proxy revoked)
     // while its message waited, or across a restart, never runs it.
@@ -2856,12 +2837,30 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
           if (method === "POST" && queueRoute.runParallel) {
             const sessionId = sharedSessionId(queueRoute.thread, conversationId);
-            const item = conversationQueue.runInParallel(sessionId, queueRoute.requestId, actor);
-            return sendJson(res, 200, { status: "running", lane: item.lane ?? "parallel", item, queue: conversationQueue.snapshot(sessionId, actorKey) });
+            const alreadySent = Boolean(storedTurn(store, sessionId, queueRoute.requestId));
+            const item = conversationQueue.runInParallel(sessionId, queueRoute.requestId, actor, { alreadySent });
+            const lane = item.lane ?? "parallel";
+            return sendJson(res, 200, {
+              status: "running",
+              parallel: lane === "parallel",
+              lane,
+              requestId: queueRoute.requestId,
+              item,
+              queue: conversationQueue.snapshot(sessionId, actorKey)
+            });
           }
           return sendJson(res, 405, { error: "method_not_allowed" });
         } catch (error) {
-          if (error instanceof QueueError) return sendJson(res, error.status, { error: error.code, message: error.message, ...(error.item ? { item: error.item } : {}) });
+          if (error instanceof QueueError) {
+            return sendJson(res, error.status, {
+              error: error.code,
+              message: error.message,
+              ...(error.requestId ? { requestId: error.requestId } : {}),
+              ...(error.item ? { item: error.item } : {}),
+              ...(Number.isFinite(error.maxParallel) ? { maxParallel: error.maxParallel } : {}),
+              ...(Number.isFinite(error.activeParallel) ? { activeParallel: error.activeParallel } : {})
+            });
+          }
           if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
           throw error;
         }
@@ -3093,6 +3092,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           runtime.budget?.adoptClientTimeZone?.(req.headers["x-openagi-timezone"]);
         }
         let body = await readJsonLimited(req, MAX_IMAGE_MESSAGE_BODY);
+        let parallelPreference = null;
+        if (body && typeof body === "object" && !Array.isArray(body)) {
+          if (body.parallel !== undefined && typeof body.parallel !== "boolean") {
+            return sendJson(res, 400, { error: "invalid_parallel_option", message: "parallel must be true or false." });
+          }
+          if (body.busyBehavior !== undefined
+              && (typeof body.busyBehavior !== "string" || !["parallel", "queue", "auto"].includes(body.busyBehavior))) {
+            return sendJson(res, 400, { error: "invalid_busy_behavior", message: 'busyBehavior must be "parallel", "queue", or "auto".' });
+          }
+          if (body.parallel === true) parallelPreference = true;
+          else if (body.parallel === false) parallelPreference = false;
+          else if (body.busyBehavior === "parallel") parallelPreference = true;
+          else if (body.busyBehavior === "queue") parallelPreference = false;
+          delete body.parallel;
+          delete body.busyBehavior;
+        }
         if (enqueueRoute) {
           if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "message must be an object" });
           if (typeof body.requestId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.requestId)) {
@@ -3212,6 +3227,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (body && typeof body === "object") delete body.ephemeral;
         if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "message must be an object" });
         req.openagiRequestId = validRequestId(body.metadata?.requestId) ?? req.openagiRequestId;
+        if (!enqueueRoute && !clientTurnId && parallelPreference !== null
+            && typeof body.sessionId === "string" && sharedThreadForSession(body.sessionId) === "supervisor") {
+          const generatedId = /^[A-Za-z0-9_-]{8,128}$/.test(String(req.openagiRequestId ?? ""))
+            ? String(req.openagiRequestId)
+            : `turn_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          clientTurnId = generatedId;
+          req.openagiRequestId = generatedId;
+        }
         body.metadata = { ...body.metadata, requestId: req.openagiRequestId };
         res.setHeader("x-request-id", req.openagiRequestId);
         // Who is speaking, proven by the transport auth above, never by the
@@ -3262,17 +3285,32 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             if (live || stored) {
               const again = sendNext && queued?.state === "queued"
                 ? await sendQueuedNext(sessionId, clientTurnId, queueActor).catch(() => null) : null;
-              return sendJson(res, 202, { requestId: clientTurnId, duplicate: true, ...(stored ? { outcome: stored.status === "complete" ? "complete" : stored.code ?? stored.status } : {}),
-                ...(again ? { sendNow: again.outcome } : {}), queue: conversationQueue.snapshot(sessionId, actorKey) });
+              let promoted = null;
+              if (!again && parallelPreference === true && queued?.state === "queued" && sharedThreadForSession(sessionId) === "supervisor") {
+                try { promoted = conversationQueue.runInParallel(sessionId, clientTurnId, queueActor); } catch { /* leave queued if at capacity */ }
+              }
+              const currentItem = promoted ?? (queued ? conversationQueue.project(sessionId, queued, actorKey) : null);
+              const launchedParallel = currentItem?.state === "running" && currentItem?.lane === "parallel";
+              return sendJson(res, 202, {
+                requestId: clientTurnId,
+                duplicate: true,
+                parallel: launchedParallel,
+                ...(launchedParallel ? { status: "running", lane: "parallel", item: currentItem } : {}),
+                ...(stored ? { outcome: stored.status === "complete" ? "complete" : stored.code ?? stored.status } : {}),
+                ...(again ? { sendNow: again.outcome } : {}),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
             }
           }
           if (shared && !live && !stored) {
             let submitted;
+            const threadName = sharedThreadForSession(sessionId);
             try {
               submitted = conversationQueue.submit({
-                sessionId, requestId: clientTurnId, thread: sharedThreadForSession(sessionId),
+                sessionId, requestId: clientTurnId, thread: threadName,
                 conversationId: sharedConversationForSession(sessionId) ?? "main",
                 text: body.text, body, digest,
+                parallel: threadName === "supervisor" ? parallelPreference : null,
                 source: requestNodeId
                   ? { device: ownerProxyRoute ? "owner" : "phone", key: actorKey, nodeId: requestNodeId, name: String(body.metadata?.sourceName ?? (ownerProxyRoute ? "Mac" : "Phone")).slice(0, 80) }
                   : { device: "owner", key: actorKey, nodeId: null, name: rawFrom === "mac-supervisor" ? "Mac" : "Owner" },
@@ -3282,10 +3320,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               if (error instanceof QueueError) return sendJson(res, error.status, { error: error.code, message: error.message });
               throw error;
             }
+            const launchedParallel = submitted.parallel === true;
             if (enqueueRoute) {
               const next = sendNext ? await sendQueuedNext(sessionId, clientTurnId, queueActor).catch(() => null) : null;
-              return sendJson(res, 202, { requestId: clientTurnId, duplicate: false, ...(next ? { sendNow: next.outcome } : {}),
-                queue: conversationQueue.snapshot(sessionId, actorKey) });
+              return sendJson(res, 202, {
+                requestId: clientTurnId,
+                duplicate: false,
+                parallel: launchedParallel,
+                ...(launchedParallel ? { status: "running", lane: "parallel", item: conversationQueue.project(sessionId, submitted.item, actorKey) } : {}),
+                ...(next ? { sendNow: next.outcome } : {}),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
+            }
+            if (launchedParallel && !acceptsEventStream(req)) {
+              return sendJson(res, 202, {
+                ok: true,
+                status: "running",
+                parallel: true,
+                lane: "parallel",
+                requestId: clientTurnId,
+                item: conversationQueue.project(sessionId, submitted.item, actorKey),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
             }
             const turn = submitted.turn;
             runTurn = (hooks) => {
@@ -3294,10 +3350,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 else hooks.onTextDelta?.(data);
               });
               // Durably queued on the hub: accepted, even before it runs.
-              hooks.onProgress?.({ stage: "queued", session: { id: sessionId } });
-              return turn.promise.finally(off);
+              hooks.onProgress?.({ stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
+              return turn.promise
+                .then((result) => (launchedParallel && result && typeof result === "object"
+                  ? { ...result, parallel: true, lane: "parallel", requestId: clientTurnId, queue: conversationQueue.snapshot(sessionId, actorKey) }
+                  : result))
+                .finally(off);
             };
           } else if (live) {
+            if (parallelPreference === true && queued?.state === "running" && queued?.lane === "parallel" && !acceptsEventStream(req)) {
+              return sendJson(res, 202, {
+                ok: true,
+                status: "running",
+                parallel: true,
+                lane: "parallel",
+                duplicate: true,
+                requestId: clientTurnId,
+                item: conversationQueue.project(sessionId, queued, actorKey),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
+            }
             // A turn still waiting in the queue has sent no text yet, so a
             // client attaching now can follow its text from the start.
             const fromStart = live.stage === "queued";
@@ -5682,6 +5754,30 @@ export function mcpHostContext({ pairing = null, nodeRegistry = null } = {}) {
   let pairedNodes = 0;
   try { pairedNodes = nodeRegistry?.list?.().length ?? 0; } catch { pairedNodes = 0; }
   return pairedNodes > 0 ? { role: "main", pairedNodes } : { role: "standalone" };
+}
+
+export function createDefaultParallelClassifier({ runtime = null, env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  return async ({ candidate, running }) => {
+    if (env?.OPENAGI_PARALLEL_LANES === "0" || env?.NODE_TEST_CONTEXT) {
+      return { parallel: false, reason: null };
+    }
+    const fleetDecisions = runtime?.fleetSupervisor?.config?.decisions ?? null;
+    const apiKey = String(fleetDecisions?.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+    if (!apiKey) {
+      return { parallel: false, reason: null };
+    }
+    const url = String(fleetDecisions?.url ?? env?.OPENAGI_DECISIONS_URL ?? "").trim() || undefined;
+    const model = String(fleetDecisions?.model ?? env?.OPENAGI_DECISIONS_MODEL ?? "").trim() || undefined;
+    const res = await classifyParallelTurnWithDecisions({
+      candidate,
+      running,
+      apiKey,
+      ...(url ? { url } : {}),
+      ...(model ? { model } : {}),
+      fetchImpl
+    });
+    return { parallel: res.parallel === true, reason: res.reason ?? null };
+  };
 }
 
 export function relayedSender(from) {

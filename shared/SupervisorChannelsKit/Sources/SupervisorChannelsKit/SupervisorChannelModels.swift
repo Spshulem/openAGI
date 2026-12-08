@@ -566,43 +566,57 @@ public enum SupervisorChannelGrouping {
         return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
     }
 
-    /// Paseo-style Pinned & Active sidebar slice: pinned chats first, then
-    /// running chats, then chats currently waiting on an owner decision.
+    /// Paseo-style Pinned & Active sidebar slice: ALL pinned chats (uncapped) first,
+    /// then up to `limit` remaining unpinned running chats or chats currently waiting
+    /// on an owner decision.
     public static func pinnedAndActiveSessions(
         from sessions: [SupervisorSessionBrief],
         pinnedKeys: Set<String> = [],
         openQuestionThreadKeys: Set<String> = [],
         limit: Int = 8
     ) -> [SupervisorSessionBrief] {
-        guard limit > 0 else { return [] }
-        let eligible = sessions.filter { s in
-            pinnedKeys.contains(s.id)
-                || isRunningState(s.state)
-                || openQuestionThreadKeys.contains(s.id)
-        }
-        return Array(
-            eligible
-                .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
-                .prefix(limit)
-        )
+        let pinned = sessions
+            .filter { pinnedKeys.contains($0.id) }
+            .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
+        let unpinnedCap = max(0, limit)
+        let unpinnedActive = unpinnedCap > 0
+            ? Array(
+                sessions
+                    .filter { s in
+                        !pinnedKeys.contains(s.id)
+                            && (isRunningState(s.state) || openQuestionThreadKeys.contains(s.id))
+                    }
+                    .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
+                    .prefix(unpinnedCap)
+            )
+            : []
+        return pinned + unpinnedActive
     }
 
     /// Live and recent agent chats nested directly under a project in the
-    /// sidebar, ordered with running and waiting-on-you chats at the top.
+    /// sidebar, always including all pinned and actively running sessions with
+    /// zero cap, plus remaining recent sessions up to `limit` (default 20).
     public static func projectAgentSessions(
         forProject project: String,
         from sessions: [SupervisorSessionBrief],
         pinnedKeys: Set<String> = [],
         openQuestionThreadKeys: Set<String> = [],
-        limit: Int = 6
+        limit: Int = 20
     ) -> [SupervisorSessionBrief] {
-        guard limit > 0 else { return [] }
         let matching = filterSessions(sessions, project: project)
-        return Array(
-            matching
-                .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
-                .prefix(limit)
-        )
+        let alwaysIncluded = matching
+            .filter { pinnedKeys.contains($0.id) || isRunningState($0.state) }
+            .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
+        let remainingCap = max(0, limit - alwaysIncluded.count)
+        let remaining = remainingCap > 0
+            ? Array(
+                matching
+                    .filter { !pinnedKeys.contains($0.id) && !isRunningState($0.state) }
+                    .sorted { compareSidebarSessions($0, $1, pinnedKeys: pinnedKeys, openQuestionThreadKeys: openQuestionThreadKeys) }
+                    .prefix(remainingCap)
+            )
+            : []
+        return alwaysIncluded + remaining
     }
 
     /// Calm overlap detection: emits only when >= 2 actively RUNNING sessions target

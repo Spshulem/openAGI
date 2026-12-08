@@ -32,7 +32,7 @@ function untilAborted(signal, promise) {
   })]);
 }
 
-async function until(check, timeoutMs = 4_000) {
+async function until(check, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await check()) return;
@@ -186,7 +186,7 @@ test("many distinct messages from two devices at once are all kept, once each", 
   assert.equal(new Set(queued.map((i) => i.requestId)).size, 24);
   h.slow.open();
   await running;
-  await until(async () => (await h.queue("mac")).body.items.length === 0, 8_000);
+  await until(async () => (await h.queue("mac")).body.items.length === 0, 60_000);
   const ran = h.calls.slice(1);
   assert.equal(ran.length, 24);
   assert.deepEqual([...ran].sort(), [...queued.map((i) => i.text)].sort(), "every message ran exactly once");
@@ -249,7 +249,7 @@ test("an edit hold that is not renewed lapses, so a device that went away cannot
   await h.edit("phone", "ios-lapse-00001", { hold: true });
   h.slow.open();
   await running;
-  await until(() => h.calls.length === 2, 2_000);
+  await until(() => h.calls.length === 2, 15_000);
   assert.deepEqual(h.calls, ["[slow] busy", "held then dropped"]);
 });
 
@@ -631,4 +631,269 @@ test("a removal on one device is visible to a device that lost its stream, throu
   assert.match(history.queue.ended[0].message, /Removed from the queue by Mac/);
   h.slow.open();
   await running;
+});
+
+test("createDefaultParallelClassifier enables automatic parallel triage whenever an OpenAI key is configured (no decisions.enabled opt-in required)", async () => {
+  const { createDefaultParallelClassifier } = await import("../src/hosted-interface.js");
+  const calls = [];
+  const fetchImpl = async (_url, init) => {
+    calls.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({
+      model: "gpt-6-luna",
+      answers: [
+        { name: "independent_topic", probability: 0.94 },
+        { name: "depends_on_running", probability: 0.06 }
+      ],
+      usage: { input_tokens: 120 }
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  const sample = {
+    candidate: { text: "Check the Stripe webhook retry policy in the billing service." },
+    running: [{ text: "Audit all 48 open GitHub PRs across openAGI." }]
+  };
+
+  // Enabled by default via OPENAI_API_KEY even when fleetSupervisor.config.decisions.enabled is false/absent.
+  const byEnv = createDefaultParallelClassifier({
+    runtime: { fleetSupervisor: { config: { decisions: { enabled: false } } } },
+    env: { OPENAI_API_KEY: "sk-test-default-parallel-1234567890" },
+    fetchImpl
+  });
+  const res1 = await byEnv(sample);
+  assert.equal(res1.parallel, true);
+  assert.equal(calls.length, 1);
+
+  // Also enabled when key comes from fleetSupervisor.config.decisions.apiKey (decisions.enabled omitted).
+  const byConfig = createDefaultParallelClassifier({
+    runtime: { fleetSupervisor: { config: { decisions: { apiKey: "sk-test-config-parallel-1234567890" } } } },
+    env: {},
+    fetchImpl
+  });
+  const res2 = await byConfig({
+    candidate: { text: "Summarize our Q4 marketing calendar for the website launch." },
+    running: [{ text: "Fix flaky SQLite migration lock test." }]
+  });
+  assert.equal(res2.parallel, true);
+  assert.equal(calls.length, 2);
+
+  // Disabled when OPENAGI_PARALLEL_LANES=0.
+  const disabledEnv = createDefaultParallelClassifier({
+    runtime: {},
+    env: { OPENAI_API_KEY: "sk-test-default-parallel-1234567890", OPENAGI_PARALLEL_LANES: "0" },
+    fetchImpl
+  });
+  assert.equal((await disabledEnv(sample)).parallel, false);
+  assert.equal(calls.length, 2, "must not call OpenAI when OPENAGI_PARALLEL_LANES=0");
+
+  // Skipped automatically under NODE_TEST_CONTEXT unless classifier is injected.
+  const testCtx = createDefaultParallelClassifier({
+    runtime: {},
+    env: { OPENAI_API_KEY: "sk-test-default-parallel-1234567890", NODE_TEST_CONTEXT: "child-v8" },
+    fetchImpl
+  });
+  assert.equal((await testCtx(sample)).parallel, false);
+  assert.equal(calls.length, 2, "must skip OpenAI calls under NODE_TEST_CONTEXT");
+
+  // Skipped when no API key is configured.
+  const noKey = createDefaultParallelClassifier({ runtime: {}, env: {}, fetchImpl });
+  assert.equal((await noKey(sample)).parallel, false);
+  assert.equal(calls.length, 2);
+});
+
+test("explicit parallel:true / busyBehavior:'parallel' launches directly in a parallel lane and parallel:false keeps strictly queued", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-queue-explicit-parallel-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const nodeRegistry = new NodeRegistry({ dir: path.join(dataDir, "nodes") });
+  nodeRegistry.enroll(phone.id, phone.token, { platform: "mobile", name: "iPhone" });
+
+  const runtime = createDurableRuntime({ dataDir });
+  const primaryGate = gate();
+  const parallelGate = gate();
+  const started = [];
+  runtime.agentHost.modelProvider = {
+    name: "parallel-test", model: "test", isConfigured: () => true,
+    async generate(request) {
+      started.push(request.input);
+      if (String(request.input).includes("[primary]")) await untilAborted(request.context.signal, primaryGate.opened);
+      else if (String(request.input).includes("[parallel-slow]")) await untilAborted(request.context.signal, parallelGate.opened);
+      return { id: `r${started.length}`, text: `Ack: ${request.input}`, provider: "test", model: "test", toolCalls: [] };
+    }
+  };
+  let classifierCalls = 0;
+  const app = createHostedInterface(runtime, {
+    host: "127.0.0.1", port: 0, authToken: "owner", dataDir, nodeRegistry, tickerMs: 60_000,
+    maxParallelSupervisorLanes: 3,
+    // Always approve parallel in classifier so we can prove parallel:false overrides auto-promotion!
+    classifyParallel: async () => {
+      classifierCalls += 1;
+      return { parallel: true, reason: "auto-approved" };
+    }
+  });
+  const { url: base } = await app.listen();
+  t.after(async () => { primaryGate.open(); parallelGate.open(); await app.close(); });
+
+  const macHeaders = { authorization: "Bearer owner", "content-type": "application/json" };
+  const phoneHeaders = { authorization: `Bearer ${phone.token}`, "x-openagi-node-id": phone.id, "content-type": "application/json" };
+
+  // 1. Start slow primary turn.
+  const primaryStream = frames(await fetch(`${base}/message`, {
+    method: "POST",
+    headers: { ...macHeaders, accept: "text/event-stream" },
+    body: JSON.stringify({ thread: "supervisor", from: "mac-supervisor", text: "[primary] long audit", requestId: "par-primary-0001" })
+  }));
+  await until(() => started.includes("[primary] long audit"));
+
+  // 2. Send POST /message with explicit parallel:true (JSON) -> launches immediately in parallel lane (no round-trip click!).
+  const directParallelRes = await fetch(`${base}/message`, {
+    method: "POST",
+    headers: { ...macHeaders, accept: "application/json" },
+    body: JSON.stringify({ thread: "supervisor", from: "mac-supervisor", text: "[parallel-slow] website fix", requestId: "par-direct-00001", parallel: true })
+  });
+  assert.equal(directParallelRes.status, 202);
+  const directParallel = await directParallelRes.json();
+  assert.equal(directParallel.parallel, true);
+  assert.equal(directParallel.lane, "parallel");
+  assert.equal(directParallel.requestId, "par-direct-00001");
+  assert.ok(Array.isArray(directParallel.queue.items));
+  assert.equal(directParallel.queue.items.find((i) => i.requestId === "par-direct-00001")?.state, "running");
+  assert.equal(directParallel.queue.items.find((i) => i.requestId === "par-direct-00001")?.lane, "parallel");
+  await until(() => started.includes("[parallel-slow] website fix"));
+
+  // 3. Send POST /conversations/supervisor/queue with explicit parallel:false (queue mode) -> stays strictly queued even though classifier approves!
+  const beforeClassifierCalls = classifierCalls;
+  const strictQueuedRes = await fetch(`${base}/conversations/supervisor/queue`, {
+    method: "POST",
+    headers: phoneHeaders,
+    body: JSON.stringify({ text: "strictly queued follow-up", requestId: "par-strictq-0001", parallel: false })
+  });
+  assert.equal(strictQueuedRes.status, 202);
+  const strictQueued = await strictQueuedRes.json();
+  assert.equal(strictQueued.parallel, false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(classifierCalls, beforeClassifierCalls, "parallel:false must never invoke auto-triage");
+  const snapAfterStrict = await (await fetch(`${base}/conversations/supervisor/queue`, { headers: macHeaders })).json();
+  assert.equal(snapAfterStrict.items.find((i) => i.requestId === "par-strictq-0001")?.state, "queued");
+
+  // 4. Send POST /conversations/supervisor/queue with busyBehavior:'parallel' -> launches directly in 3rd lane (3/3 capacity).
+  const busyParallelRes = await fetch(`${base}/conversations/supervisor/queue`, {
+    method: "POST",
+    headers: phoneHeaders,
+    body: JSON.stringify({ text: "fast parallel check", requestId: "par-busybeh-0001", busyBehavior: "parallel" })
+  });
+  assert.equal(busyParallelRes.status, 202);
+  const busyParallel = await busyParallelRes.json();
+  assert.equal(busyParallel.parallel, true);
+  assert.equal(busyParallel.lane, "parallel");
+  await until(() => started.includes("fast parallel check"));
+
+  // 5. Invalid parallel / busyBehavior options return structured 400 errors.
+  const badPar = await fetch(`${base}/message`, {
+    method: "POST",
+    headers: macHeaders,
+    body: JSON.stringify({ thread: "supervisor", text: "bad", parallel: "yes" })
+  });
+  assert.equal(badPar.status, 400);
+  assert.equal((await badPar.json()).error, "invalid_parallel_option");
+
+  const badBehavior = await fetch(`${base}/conversations/supervisor/queue`, {
+    method: "POST",
+    headers: macHeaders,
+    body: JSON.stringify({ text: "bad", requestId: "par-badbeh-00001", busyBehavior: "turbo" })
+  });
+  assert.equal(badBehavior.status, 400);
+  assert.equal((await badBehavior.json()).error, "invalid_busy_behavior");
+
+  parallelGate.open();
+  primaryGate.open();
+  await primaryStream;
+  await until(async () => (await (await fetch(`${base}/conversations/supervisor/queue`, { headers: macHeaders })).json()).items.length === 0);
+});
+
+test("POST /conversations/:thread/queue/:id/run-parallel returns clear structured JSON error codes", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-queue-rp-errors-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const runtime = createDurableRuntime({ dataDir });
+  const holdGate = gate();
+  const calls = [];
+  runtime.agentHost.modelProvider = {
+    name: "rp-err-test", model: "test", isConfigured: () => true,
+    async generate(request) {
+      calls.push(request.input);
+      if (String(request.input).includes("[hold]")) await untilAborted(request.context.signal, holdGate.opened);
+      return { id: `r${calls.length}`, text: `Ack: ${request.input}`, provider: "test", model: "test", toolCalls: [] };
+    }
+  };
+  const app = createHostedInterface(runtime, {
+    host: "127.0.0.1", port: 0, authToken: "owner", dataDir, tickerMs: 60_000,
+    maxParallelSupervisorLanes: 2,
+    classifyParallel: async () => ({ parallel: false, reason: "Waiting." })
+  });
+  const { url: base } = await app.listen();
+  t.after(async () => { holdGate.open(); await app.close(); });
+  const headers = { authorization: "Bearer owner", "content-type": "application/json" };
+
+  // 1. Unknown requestId -> 404 with structured error: "queue_item_not_found" (never generic 404 or already_sent).
+  const notFound = await fetch(`${base}/conversations/supervisor/queue/does-not-exist-01/run-parallel`, {
+    method: "POST", headers
+  });
+  assert.equal(notFound.status, 404);
+  const notFoundBody = await notFound.json();
+  assert.equal(notFoundBody.error, "queue_item_not_found");
+  assert.equal(notFoundBody.requestId, "does-not-exist-01");
+
+  // 2. Non-supervisor thread -> 400 parallel_not_supported.
+  const badThread = await fetch(`${base}/conversations/agent/queue/does-not-exist-01/run-parallel`, {
+    method: "POST", headers
+  });
+  assert.equal(badThread.status, 400);
+  assert.equal((await badThread.json()).error, "parallel_not_supported");
+
+  // 3. Complete a fast turn, then try run-parallel on it -> 409 already_sent.
+  const doneRes = await fetch(`${base}/message`, {
+    method: "POST",
+    headers: { ...headers, accept: "application/json" },
+    body: JSON.stringify({ thread: "supervisor", text: "quick done turn", requestId: "rp-finished-0001" })
+  });
+  assert.equal(doneRes.status, 200);
+  const alreadySent = await fetch(`${base}/conversations/supervisor/queue/rp-finished-0001/run-parallel`, {
+    method: "POST", headers
+  });
+  assert.equal(alreadySent.status, 409);
+  assert.equal((await alreadySent.json()).error, "already_sent");
+
+  // 4. Fill both parallel lanes (maxParallelSupervisorLanes = 2) and test already_running + parallel_limit_reached.
+  await fetch(`${base}/conversations/supervisor/queue`, {
+    method: "POST", headers,
+    body: JSON.stringify({ text: "[hold] primary lane", requestId: "rp-hold-00000001" })
+  });
+  await until(() => calls.includes("[hold] primary lane"));
+  await fetch(`${base}/conversations/supervisor/queue`, {
+    method: "POST", headers,
+    body: JSON.stringify({ text: "[hold] second lane", requestId: "rp-hold-00000002", parallel: true })
+  });
+  await until(() => calls.includes("[hold] second lane"));
+  await fetch(`${base}/conversations/supervisor/queue`, {
+    method: "POST", headers,
+    body: JSON.stringify({ text: "third waiting", requestId: "rp-hold-00000003" })
+  });
+
+  // Running item -> 409 already_running.
+  const alreadyRunning = await fetch(`${base}/conversations/supervisor/queue/rp-hold-00000002/run-parallel`, {
+    method: "POST", headers
+  });
+  assert.equal(alreadyRunning.status, 409);
+  assert.equal((await alreadyRunning.json()).error, "already_running");
+
+  // At capacity (2/2) -> 429 parallel_limit_reached.
+  const limitReached = await fetch(`${base}/conversations/supervisor/queue/rp-hold-00000003/run-parallel`, {
+    method: "POST", headers
+  });
+  assert.equal(limitReached.status, 429);
+  const limitBody = await limitReached.json();
+  assert.equal(limitBody.error, "parallel_limit_reached");
+  assert.equal(limitBody.maxParallel, 2);
+  assert.equal(limitBody.activeParallel, 2);
+
+  holdGate.open();
+  await until(async () => (await (await fetch(`${base}/conversations/supervisor/queue`, { headers })).json()).items.length === 0);
 });

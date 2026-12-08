@@ -155,7 +155,12 @@ export class ConversationQueue {
     const existing = this.find(sessionId, requestId);
     if (existing) {
       if (existing.digest !== item.digest) throw fail("request_conflict", 409, "This message id already belongs to a different message.");
-      return { turn: this.liveTurns.get(sessionId, requestId), item: existing, duplicate: true };
+      return {
+        turn: this.liveTurns.get(sessionId, requestId),
+        item: existing,
+        duplicate: true,
+        parallel: existing.state === "running" && existing.lane === "parallel"
+      };
     }
     if (state.items.length >= QUEUE_LIMIT) throw fail("queue_full", 429, `This conversation already has ${QUEUE_LIMIT} waiting messages.`);
     const at = new Date(this.now()).toISOString();
@@ -163,6 +168,8 @@ export class ConversationQueue {
       requestId, sessionId, thread: item.thread, conversationId: item.conversationId ?? "main",
       text: String(item.text), body: item.body, digest: item.digest, source: item.source,
       principal: item.principalSpec ?? null,
+      forceParallel: item.parallel === true,
+      disableParallel: item.parallel === false,
       state: "queued", hold: null, revision: 1, createdAt: at, updatedAt: at
     };
     // Acknowledged only once it is on disk: if it can't be saved, it is not
@@ -179,7 +186,16 @@ export class ConversationQueue {
     this.notify(sessionId);
     const turn = this.track(sessionId, entry);
     this.dispatch(sessionId);
-    return { turn, item: entry, duplicate: false };
+    if (entry.forceParallel && entry.state === "queued" && this.parallelLimitFor(sessionId) > 1 && !entry.waitReason) {
+      entry.waitReason = "Waiting for an open parallel lane.";
+      this.changed(sessionId);
+    }
+    return {
+      turn,
+      item: entry,
+      duplicate: false,
+      parallel: entry.state === "running" && entry.lane === "parallel"
+    };
   }
 
   // Registers the item's turn. It waits for its slot, then runs the item's
@@ -269,6 +285,7 @@ export class ConversationQueue {
         this.startItem(sessionId, state, candidate, "parallel");
         continue;
       }
+      if (candidate.disableParallel === true) continue;
       if (!this.classifyParallel) continue;
       if (state.evaluatingIds.has(candidate.requestId)) continue;
       if (candidate.parallelDecision?.evaluatedFor === runningSig) {
@@ -431,14 +448,45 @@ export class ConversationQueue {
 
   // Starts one queued item immediately in a parallel lane without interrupting
   // the currently running turn.
-  runInParallel(sessionId, requestId, actor) {
-    const item = this.editable(sessionId, requestId, actor);
+  runInParallel(sessionId, requestId, actor, { alreadySent = false } = {}) {
+    if (this.isParallelSession && !this.isParallelSession(sessionId)) {
+      throw fail("parallel_not_supported", 400, "Parallel lanes are only supported on Supervisor conversations.", { requestId });
+    }
+    const item = this.find(sessionId, requestId);
+    if (!item) {
+      const gone = this.tombstoneFor(sessionId, requestId);
+      if (gone) {
+        throw fail("already_removed", 409, "That message was already removed.", { requestId });
+      }
+      if (alreadySent) {
+        throw fail("already_sent", 409, "That message was already sent.", { requestId });
+      }
+      throw fail("queue_item_not_found", 404, "That queued message was not found.", { requestId });
+    }
+    if (item.state === "running") {
+      throw fail("already_running", 409, "That message is already running.", {
+        requestId,
+        item: this.project(sessionId, item, actor?.key ?? null)
+      });
+    }
+    if (this.isHeld(item) && item.hold.key !== actor?.key) {
+      throw fail("held", 409, `${item.hold.name} is editing that message.`, {
+        requestId,
+        item: this.project(sessionId, item, actor?.key ?? null)
+      });
+    }
     const state = this.session(sessionId);
-    const maxAllowed = Math.max(this.parallelLimitFor(sessionId), 4);
+    const maxAllowed = this.parallelLimitFor(sessionId);
     if (state.runningIds.size >= maxAllowed) {
-      throw fail("parallel_limit", 429, `Up to ${maxAllowed} turns can run in parallel. Wait for one to finish or use Send now.`);
+      throw fail(
+        "parallel_limit_reached",
+        429,
+        `Up to ${maxAllowed} turns can run in parallel. Wait for one to finish or use Send now.`,
+        { requestId, maxParallel: maxAllowed, activeParallel: state.runningIds.size }
+      );
     }
     item.forceParallel = true;
+    item.disableParallel = false;
     item.hold = null;
     item.waitReason = null;
     const lane = state.running ? "parallel" : "primary";
