@@ -3,7 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
-import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, redactSecrets } from "./contracts.js";
+import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
@@ -1146,7 +1146,7 @@ export function buildSupervisorCard(
     ?? snapPr?.head
     ?? question.askedHead
     ?? null);
-  const prUrl = hideSettledPr ? null : (livePr?.url ?? rowPr?.url ?? snapPr?.url ?? (parsedPr ? `https://github.com/${parsedPr.repo}/pull/${parsedPr.number}` : null));
+  const prUrl = hideSettledPr ? null : (livePr?.url ?? rowPr?.url ?? snapPr?.url ?? prUrlForRef(prRef));
   const isDraft = hideSettledPr ? null : (typeof livePr?.isDraft === "boolean"
     ? livePr.isDraft
     : (typeof rowPr?.isDraft === "boolean"
@@ -1154,6 +1154,7 @@ export function buildSupervisorCard(
         : (typeof snapPr?.isDraft === "boolean" ? snapPr.isDraft : null)));
   const prMeta = prRef ? {
     ref: prRef,
+    url: prUrl,
     title: prTitle,
     rawBody: rawPrBody ? redactSecrets(String(rawPrBody)) : null,
     bodySummary: prBodySummary,
