@@ -76,9 +76,12 @@ export function findCliBinary(name, { env = process.env, homeDir = os.homedir() 
 
 export function claudeCliStatus({ env = process.env, homeDir = os.homedir() } = {}) {
   const bin = findCliBinary("claude", { env, homeDir });
+  const configDir = typeof env?.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()
+    ? env.CLAUDE_CONFIG_DIR.trim()
+    : path.join(homeDir, ".claude");
   let hasAuthDir = false;
   try {
-    hasAuthDir = fs.statSync(path.join(homeDir, ".claude")).isDirectory();
+    hasAuthDir = fs.statSync(configDir).isDirectory();
   } catch {
     hasAuthDir = false;
   }
@@ -167,7 +170,7 @@ export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIM
   });
 }
 
-function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
+export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
   const allowed = {};
   for (const key of ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE"]) {
     if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
@@ -176,8 +179,13 @@ function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
   if (!allowed.PATH) {
     allowed.PATH = `${path.join(homeDir, ".local", "bin")}:${path.join(homeDir, ".ccodex", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
   }
+  if (kind === "claude") {
+    for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
+      if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
+    }
+  }
   if (kind === "codex") {
-    for (const key of ["CODEX_HOME", "CCODEX_HOME", "CODEX_LB_API_KEY"]) {
+    for (const key of ["CODEX_HOME", "CCODEX_HOME", "CODEX_LB_API_KEY", "OPENAI_BASE_URL"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
     }
   }

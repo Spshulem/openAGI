@@ -4,7 +4,7 @@ import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_REASONING_EFFORT
 import { resolveLatestDefaultModel } from "./model-upgrades.js";
 import { AnthropicToolLoopContext, ToolLoopContext, clipToolOutput, maxInputTokensFromEnv } from "./context-trim.js";
 import { OnDeviceModelProvider } from "./on-device-provider.js";
-import { OfflineFallbackProvider } from "./offline-fallback-provider.js";
+import { OfflineFallbackProvider, isNetworkError } from "./offline-fallback-provider.js";
 import { ChatGPTPlanProvider } from "./chatgpt-provider.js";
 import { ClaudeCliProvider, CodexCliProvider } from "./cli-subscription-providers.js";
 import { isMobileProfile } from "./mobile-profile.js";
@@ -83,28 +83,32 @@ export class DeterministicModelProvider {
 
 export class OpenAIResponsesProvider {
   constructor(options = {}) {
-    this.apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
+    const env = options.env ?? process.env;
+    this.apiKey = options.apiKey ?? env.OPENAI_API_KEY;
     const autoOpenAIDefault = resolveLatestDefaultModel("openai", DEFAULT_OPENAI_MODEL, {
-      dataDir: options.dataDir ?? process.env.OPENAGI_DATA_DIR ?? null
+      dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
-    this.model = options.model ?? process.env.OPENAI_MODEL ?? autoOpenAIDefault;
+    this.model = options.model ?? env.OPENAI_MODEL ?? autoOpenAIDefault;
     // Reasoning depth for models that support it. Live installs default to
     // "medium" when the active model accepts it and no explicit override was set;
     // explicit `options.reasoningEffort: null` (e.g. unit tests) stays unset.
     const explicitEffort = options.reasoningEffort !== undefined
       ? options.reasoningEffort
-      : (process.env.OPENAI_REASONING_EFFORT || undefined);
-    const defaultLiveEffort = process.env.NODE_ENV !== "test" && reasoningEffortsForModel(this.model).includes(DEFAULT_REASONING_EFFORT)
+      : (env.OPENAI_REASONING_EFFORT || undefined);
+    const defaultLiveEffort = env.NODE_ENV !== "test" && reasoningEffortsForModel(this.model).includes(DEFAULT_REASONING_EFFORT)
       ? DEFAULT_REASONING_EFFORT
       : null;
     this.reasoningEffort = explicitEffort !== undefined ? explicitEffort : defaultLiveEffort;
-    this.baseUrl = String(options.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    this.baseUrl = String(options.baseUrl ?? env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 120000;
     // Waits before each retry of a transient provider failure (providerRequest).
-    this.providerRetryDelaysMs = Array.isArray(options.providerRetryDelaysMs) ? options.providerRetryDelaysMs : PROVIDER_RETRY_DELAYS_MS;
-    this.maxToolHops = options.maxToolHops ?? (Number(process.env.OPENAGI_MAX_TOOL_HOPS) || 6);
-    this.budgetGuard = options.budgetGuard ?? null;
-    this.turnUsdLimit = turnUsdLimit(options.turnUsdLimit);
+    this.providerRetryDelaysMs = Array.isArray(options.retryDelaysMs)
+      ? options.retryDelaysMs
+      : (Array.isArray(options.providerRetryDelaysMs) ? options.providerRetryDelaysMs : PROVIDER_RETRY_DELAYS_MS);
+    this.maxToolHops = options.maxToolHops ?? (Number(env.OPENAGI_MAX_TOOL_HOPS) || 6);
+    this.unmeteredProxy = options.unmeteredProxy ?? isUnmeteredProxy({ baseUrl: this.baseUrl, env });
+    this.budgetGuard = this.unmeteredProxy ? null : (options.budgetGuard ?? null);
+    this.turnUsdLimit = this.unmeteredProxy && options.turnUsdLimit === undefined ? 0 : turnUsdLimit(options.turnUsdLimit);
     this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv();
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.streamLimits = normalizeSseLimits(options.streamLimits);
@@ -380,8 +384,11 @@ export class OpenAIResponsesProvider {
         },
         body: JSON.stringify(body)
       });
+      if (!response.ok) {
+        const { json, rawText, retryAfterMs } = await readProviderErrorPayload(response);
+        throw providerHttpError("OpenAI", response.status, json, { rawText, retryAfterMs });
+      }
       const json = await response.json().catch(() => ({}));
-      if (!response.ok) throw providerHttpError("OpenAI", response.status, json);
       const callTools = (json.output ?? []).filter((item) => item.type === "function_call").map((item) => item.name);
       this.budgetGuard?.record(json.usage, body.model, {
         channel: context.channel,
@@ -410,8 +417,8 @@ export class OpenAIResponsesProvider {
         body: JSON.stringify({ ...body, stream: true })
       });
       if (!response.ok) {
-        const json = await response.json().catch(() => ({}));
-        throw providerHttpError("OpenAI", response.status, json);
+        const { json, rawText, retryAfterMs } = await readProviderErrorPayload(response);
+        throw providerHttpError("OpenAI", response.status, json, { rawText, retryAfterMs });
       }
       if (!isEventStream(response)) {
         const json = await response.json().catch(() => ({}));
@@ -465,20 +472,24 @@ export class OpenAIResponsesProvider {
 
 export class AnthropicProvider {
   constructor(options = {}) {
-    this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY;
+    const env = options.env ?? process.env;
+    this.apiKey = options.apiKey ?? env.ANTHROPIC_API_KEY;
     const autoAnthropicDefault = resolveLatestDefaultModel("anthropic", DEFAULT_ANTHROPIC_MODEL, {
-      dataDir: options.dataDir ?? process.env.OPENAGI_DATA_DIR ?? null
+      dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
-    this.model = options.model ?? process.env.ANTHROPIC_MODEL ?? autoAnthropicDefault;
-    this.baseUrl = options.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1";
+    this.model = options.model ?? env.ANTHROPIC_MODEL ?? autoAnthropicDefault;
+    this.baseUrl = String(options.baseUrl ?? env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
     this.version = options.version ?? "2023-06-01";
     this.maxTokens = options.maxTokens ?? 4096;
     this.timeoutMs = options.timeoutMs ?? 120000;
     // Waits before each retry of a transient provider failure (providerRequest).
-    this.providerRetryDelaysMs = Array.isArray(options.providerRetryDelaysMs) ? options.providerRetryDelaysMs : PROVIDER_RETRY_DELAYS_MS;
-    this.maxToolHops = options.maxToolHops ?? (Number(process.env.OPENAGI_MAX_TOOL_HOPS) || 6);
-    this.budgetGuard = options.budgetGuard ?? null;
-    this.turnUsdLimit = turnUsdLimit(options.turnUsdLimit);
+    this.providerRetryDelaysMs = Array.isArray(options.retryDelaysMs)
+      ? options.retryDelaysMs
+      : (Array.isArray(options.providerRetryDelaysMs) ? options.providerRetryDelaysMs : PROVIDER_RETRY_DELAYS_MS);
+    this.maxToolHops = options.maxToolHops ?? (Number(env.OPENAGI_MAX_TOOL_HOPS) || 6);
+    this.unmeteredProxy = options.unmeteredProxy ?? isUnmeteredProxy({ baseUrl: this.baseUrl, env });
+    this.budgetGuard = this.unmeteredProxy ? null : (options.budgetGuard ?? null);
+    this.turnUsdLimit = this.unmeteredProxy && options.turnUsdLimit === undefined ? 0 : turnUsdLimit(options.turnUsdLimit);
     this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv();
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.streamLimits = normalizeSseLimits(options.streamLimits);
@@ -705,8 +716,11 @@ export class AnthropicProvider {
         },
         body: JSON.stringify(body)
       });
+      if (!response.ok) {
+        const { json, rawText, retryAfterMs } = await readProviderErrorPayload(response);
+        throw providerHttpError("Anthropic", response.status, json, { rawText, retryAfterMs });
+      }
       const json = await response.json().catch(() => ({}));
-      if (!response.ok) throw providerHttpError("Anthropic", response.status, json);
       const callTools = (json.content ?? []).filter((b) => b.type === "tool_use").map((b) => b.name);
       this.budgetGuard?.record(json.usage, body.model, {
         channel: context.channel,
@@ -736,8 +750,8 @@ export class AnthropicProvider {
         body: JSON.stringify({ ...body, stream: true })
       });
       if (!response.ok) {
-        const json = await response.json().catch(() => ({}));
-        throw providerHttpError("Anthropic", response.status, json);
+        const { json, rawText, retryAfterMs } = await readProviderErrorPayload(response);
+        throw providerHttpError("Anthropic", response.status, json, { rawText, retryAfterMs });
       }
       if (!isEventStream(response)) {
         const json = await response.json().catch(() => ({}));
@@ -838,44 +852,324 @@ export class AnthropicProvider {
   }
 }
 
+function isPrivateOrTailscaleIpv4(host) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const octets = match.slice(1).map(Number);
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  return false;
+}
+
+// True when a provider base URL points at a local/private/Tailscale proxy
+// (such as cli-proxy-api on 127.0.0.1 or 100.64.0.0/10) rather than a metered
+// public vendor API endpoint.
+export function isUnmeteredProxyBaseUrl(baseUrl) {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) return false;
+  let parsed;
+  try {
+    parsed = new URL(baseUrl.trim());
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  if (host.startsWith("::ffff:") && isPrivateOrTailscaleIpv4(host.slice(7))) return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  return isPrivateOrTailscaleIpv4(host);
+}
+
+export function isUnmeteredProxy({ baseUrl, env = process.env } = {}) {
+  const flag = String(env?.OPENAGI_PROXY_UNMETERED ?? "").trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(flag)) return true;
+  if (["0", "false", "no", "off"].includes(flag)) return false;
+  const rawLimit = String(env?.OPENAGI_DAILY_USD_LIMIT ?? "").trim();
+  if (rawLimit !== "" && Number(rawLimit) === 0) return true;
+  return isUnmeteredProxyBaseUrl(baseUrl);
+}
+
+function isZeroApiCostProvider(provider) {
+  return Boolean(provider && !provider.budgetGuard);
+}
+
+function shouldFailoverOnError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.name === "AbortError") return false;
+  if (["OWNER_INTERRUPTED", "SENDER_UNPAIRED", "QUEUE_REMOVED", "INPUT_CONTEXT_TOO_LARGE", "IMAGE_INPUT_UNSUPPORTED", "PROVIDER_CONFIG_MISMATCH"].includes(error.code)) {
+    return false;
+  }
+  if (isTransientProviderError(error) || isNetworkError(error)) return true;
+  const failure = classifyAgentFailure(error);
+  return ["provider-unavailable", "provider-transient", "provider-rate-limit", "provider-timeout"].includes(failure.code);
+}
+
+function isBudgetFailure(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.code === "BUDGET_EXCEEDED") return true;
+  return classifyAgentFailure(error).code === "budget";
+}
+
+function providerTag(provider) {
+  if (!provider) return "provider";
+  if (typeof provider.name === "string" && provider.name) return provider.name;
+  const cls = provider.constructor?.name ?? "";
+  if (cls === "AnthropicProvider") return "anthropic";
+  if (cls === "OpenAIResponsesProvider") return "openai";
+  if (cls === "ChatGPTPlanProvider") return "chatgpt";
+  if (cls === "ClaudeCliProvider") return "claude-cli";
+  if (cls === "CodexCliProvider") return "codex-cli";
+  if (cls === "LocalModelProvider") return "local";
+  return cls || "provider";
+}
+
+export class FailoverModelProvider {
+  constructor(primary, fallbacks = []) {
+    this.primary = primary;
+    this.fallbacks = Array.isArray(fallbacks) ? fallbacks.filter(Boolean) : [];
+    this.providers = [primary, ...this.fallbacks];
+  }
+
+  get name() {
+    return this.primary?.name ?? this.primary?.constructor?.name ?? "provider";
+  }
+
+  get model() {
+    return this.primary?.model;
+  }
+
+  set model(value) {
+    if (this.primary) this.primary.model = value;
+  }
+
+  get reasoningEffort() {
+    return this.primary?.reasoningEffort ?? null;
+  }
+
+  set reasoningEffort(value) {
+    if (this.primary) this.primary.reasoningEffort = value;
+  }
+
+  setReasoningEffort(effort) {
+    if (typeof this.primary?.setReasoningEffort === "function") {
+      return this.primary.setReasoningEffort(effort);
+    }
+    if (this.primary) this.primary.reasoningEffort = effort;
+    return effort;
+  }
+
+  get supportedReasoningEfforts() {
+    return this.primary?.supportedReasoningEfforts;
+  }
+
+  get budgetGuard() {
+    // When a zero-API-cost fallback (CLI subscription, ChatGPT plan, local model,
+    // or unmetered proxy) is available, do not let AgentHost preflight abort the
+    // turn before FailoverModelProvider can fail over on BUDGET_EXCEEDED.
+    if (this.fallbacks.some((provider) => isZeroApiCostProvider(provider) && (provider.isConfigured?.() ?? true))) {
+      return null;
+    }
+    return this.primary?.budgetGuard ?? null;
+  }
+
+  get router() {
+    return this.primary?.router ?? null;
+  }
+
+  get maxToolHops() {
+    return this.primary?.maxToolHops;
+  }
+
+  isConfigured() {
+    return this.providers.some((provider) => provider?.isConfigured?.() ?? true);
+  }
+
+  resolveModel(args) {
+    return this.primary?.resolveModel?.(args) ?? this.primary?.model;
+  }
+
+  reasoningEffortSupport(args) {
+    return typeof this.primary?.reasoningEffortSupport === "function"
+      ? this.primary.reasoningEffortSupport(args)
+      : { supported: false, reason: `The active model provider (${this.name}) does not expose a per-request reasoning-effort setting.` };
+  }
+
+  async generate(args = {}) {
+    let lastError = null;
+    let sawStreamedDelta = false;
+    let budgetOnly = false;
+
+    for (let index = 0; index < this.providers.length; index += 1) {
+      const candidate = this.providers[index];
+      if (!candidate || candidate.isConfigured?.() === false) continue;
+      if (budgetOnly && !isZeroApiCostProvider(candidate)) continue;
+
+      let invokedTool = false;
+      const toolRegistry = args.toolRegistry && new Proxy(args.toolRegistry, {
+        get(target, property) {
+          if (property === "invoke") return (...values) => {
+            // Never replay side-effecting tools on a second provider if a
+            // failure happens after a tool already executed.
+            invokedTool = true;
+            return target.invoke(...values);
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+
+      let firstDeltaForCandidate = true;
+      const onTextDelta = typeof args.onTextDelta === "function"
+        ? (delta) => {
+            const reset = (sawStreamedDelta && firstDeltaForCandidate) || delta?.reset === true;
+            firstDeltaForCandidate = false;
+            sawStreamedDelta = true;
+            args.onTextDelta({ ...delta, reset });
+          }
+        : undefined;
+
+      try {
+        const result = await candidate.generate({
+          ...args,
+          ...(args.toolRegistry ? { toolRegistry } : {}),
+          ...(onTextDelta ? { onTextDelta } : {})
+        });
+        if (index > 0 && result && typeof result === "object") {
+          return { ...result, failoverFrom: providerTag(this.primary) };
+        }
+        return result;
+      } catch (error) {
+        lastError = error;
+        if (invokedTool || args.context?.signal?.aborted) throw error;
+        const remaining = this.providers.slice(index + 1).filter((p) => p && p.isConfigured?.() !== false);
+        if (remaining.length === 0) throw error;
+
+        if (isBudgetFailure(error)) {
+          const nextZeroCost = remaining.find((p) => isZeroApiCostProvider(p));
+          if (!nextZeroCost) throw error;
+          budgetOnly = true;
+          notifyProgress(args.onProgress, {
+            stage: "model-failover",
+            fromProvider: providerTag(candidate),
+            toProvider: providerTag(nextZeroCost),
+            model: nextZeroCost.model ?? null,
+            reason: "budget"
+          });
+          continue;
+        }
+
+        if (!shouldFailoverOnError(error)) throw error;
+        const nextProvider = budgetOnly ? remaining.find((p) => isZeroApiCostProvider(p)) : remaining[0];
+        if (!nextProvider) throw error;
+        notifyProgress(args.onProgress, {
+          stage: "model-failover",
+          fromProvider: providerTag(candidate),
+          toProvider: providerTag(nextProvider),
+          model: nextProvider.model ?? null,
+          reason: classifyAgentFailure(error).code
+        });
+      }
+    }
+
+    throw lastError ?? new Error("No configured model provider available.");
+  }
+}
+
+const DEFAULT_FALLBACK_ORDER = Object.freeze(["anthropic", "openai", "chatgpt", "claude-cli", "codex-cli", "local"]);
+
+function parseFallbackProviderOrder(raw, primaryKey) {
+  if (raw === false) return [];
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map((entry) => String(entry ?? "").trim().toLowerCase()).filter((entry) => entry && entry !== primaryKey))];
+  }
+  const text = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (["none", "off", "false", "0"].includes(text)) return [];
+  if (text) {
+    return [...new Set(text.split(/[\s,]+/).map((entry) => entry.trim()).filter((entry) => entry && entry !== primaryKey))];
+  }
+  if (["local", "on-device", "deterministic"].includes(primaryKey)) return [];
+  return DEFAULT_FALLBACK_ORDER.filter((key) => key !== primaryKey);
+}
+
 export function createModelProvider(options = {}) {
   if (options.forceDeterministic === true) return new DeterministicModelProvider();
+  const env = options.env ?? process.env;
   const budgetGuard = options.budgetGuard ?? null;
-  const anthropic = new AnthropicProvider({ ...(options.anthropic ?? {}), budgetGuard });
-  const openai = new OpenAIResponsesProvider({ ...(options.openai ?? {}), budgetGuard });
+  const anthropic = new AnthropicProvider({ ...(options.anthropic ?? {}), env, budgetGuard });
+  const openai = new OpenAIResponsesProvider({ ...(options.openai ?? {}), env, budgetGuard });
 
   // Explicit preference wins. anthropic | claude-cli | openai | chatgpt | codex-cli | local | on-device | auto (default).
-  const preference = (options.preferred ?? process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase();
+  const preference = (options.preferred ?? env.OPENAGI_PROVIDER ?? "auto").toLowerCase();
   // Phone-only mode (the daemon inside the phone app): with nothing
   // configured the agent thinks with the phone's own model, and a cloud model
   // falls back to it when the network is gone.
   const mobile = options.mobile ?? isMobileProfile();
   const onDevice = () => new OnDeviceModelProvider(options.onDevice ?? {});
-  const cloud = (provider) => (mobile ? new OfflineFallbackProvider(provider, onDevice()) : provider);
+  const instances = new Map([
+    ["anthropic", anthropic],
+    ["openai", openai]
+  ]);
+  const getProvider = (key) => {
+    if (instances.has(key)) return instances.get(key);
+    let created = null;
+    if (key === "claude-cli") created = new ClaudeCliProvider({ ...(options.claudeCli ?? {}) });
+    else if (key === "codex-cli") created = new CodexCliProvider({ ...(options.codexCli ?? {}) });
+    else if (key === "chatgpt") created = new ChatGPTPlanProvider({ ...(options.chatgpt ?? {}) });
+    else if (key === "local") created = new LocalModelProvider(options.local ?? {});
+    if (created) instances.set(key, created);
+    return created;
+  };
+
+  const withFailover = (primary, primaryKey) => {
+    if (options.failover === false) return primary;
+    const rawOrder = options.fallbackProviders !== undefined ? options.fallbackProviders : env.OPENAGI_FALLBACK_PROVIDERS;
+    const order = parseFallbackProviderOrder(rawOrder, primaryKey);
+    const fallbacks = [];
+    for (const key of order) {
+      const candidate = getProvider(key);
+      if (candidate && candidate !== primary && candidate.isConfigured?.()) {
+        fallbacks.push(candidate);
+      }
+    }
+    return fallbacks.length > 0 ? new FailoverModelProvider(primary, fallbacks) : primary;
+  };
+
+  const cloud = (provider, key) => {
+    const resilient = withFailover(provider, key);
+    return mobile ? new OfflineFallbackProvider(resilient, onDevice()) : resilient;
+  };
+
   // An explicit local choice must never silently send the prompt to a cloud model.
-  if (preference === "local") return new LocalModelProvider(options.local ?? {});
+  if (preference === "local") return getProvider("local");
   if (preference === "on-device") return onDevice();
-  if (preference === "openai" && openai.isConfigured()) return cloud(openai);
-  if (preference === "anthropic" && anthropic.isConfigured()) return cloud(anthropic);
+  if (preference === "openai" && openai.isConfigured()) return cloud(openai, "openai");
+  if (preference === "anthropic" && anthropic.isConfigured()) return cloud(anthropic, "anthropic");
   if (preference === "claude-cli") {
-    const claudeCli = new ClaudeCliProvider({ ...(options.claudeCli ?? {}) });
-    if (claudeCli.isConfigured()) return cloud(claudeCli);
+    const claudeCli = getProvider("claude-cli");
+    if (claudeCli.isConfigured()) return cloud(claudeCli, "claude-cli");
   }
   if (preference === "codex-cli") {
-    const codexCli = new CodexCliProvider({ ...(options.codexCli ?? {}) });
-    if (codexCli.isConfigured()) return cloud(codexCli);
+    const codexCli = getProvider("codex-cli");
+    if (codexCli.isConfigured()) return cloud(codexCli, "codex-cli");
   }
   // Sign in with ChatGPT: billed to the owner's plan, so no budget guard.
-  const chatgpt = new ChatGPTPlanProvider({ ...(options.chatgpt ?? {}) });
-  if (preference === "chatgpt" && chatgpt.isConfigured()) return cloud(chatgpt);
+  const chatgpt = getProvider("chatgpt");
+  if (preference === "chatgpt" && chatgpt.isConfigured()) return cloud(chatgpt, "chatgpt");
 
   // auto: anthropic first if configured, then openai, then ChatGPT sign-in,
   // then on-device on a phone, then a configured local server, then deterministic.
-  if (anthropic.isConfigured()) return cloud(anthropic);
-  if (openai.isConfigured()) return cloud(openai);
-  if (chatgpt.isConfigured()) return cloud(chatgpt);
+  if (anthropic.isConfigured()) return cloud(anthropic, "anthropic");
+  if (openai.isConfigured()) return cloud(openai, "openai");
+  if (chatgpt.isConfigured()) return cloud(chatgpt, "chatgpt");
   if (mobile) return onDevice();
-  const local = new LocalModelProvider(options.local ?? {});
+  const local = getProvider("local");
   if (local.isConfigured()) return local;
   return new DeterministicModelProvider();
 }
@@ -1011,21 +1305,76 @@ function shareTurnSpend(context) {
 }
 
 // Bounded retry for a transient model-provider failure (isTransientProviderError):
-// at most three more tries, about 30 s in all, unless the owner stops the
+// fast-first delays (~15.5 s across three retries), unless the owner stops the
 // turn. A model request has no side effects (tools run only after a response
 // comes back), so retrying it never repeats a tool call.
-export const PROVIDER_RETRY_DELAYS_MS = Object.freeze([2_000, 8_000, 20_000]);
+export const PROVIDER_RETRY_DELAYS_MS = Object.freeze([1_500, 4_000, 10_000]);
+export const MAX_RETRY_AFTER_MS = 15_000;
 
-export function providerHttpError(provider, status, json) {
-  const error = new Error(json?.error?.message ?? `${provider} request failed with ${status}`);
+export function parseRetryAfterMs(headerValue, { now = Date.now, maxMs = MAX_RETRY_AFTER_MS } = {}) {
+  if (headerValue == null) return null;
+  const raw = String(headerValue).trim();
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.round(seconds * 1000), maxMs);
+  }
+  const timestamp = Date.parse(raw);
+  if (Number.isFinite(timestamp)) {
+    return Math.min(Math.max(0, timestamp - now()), maxMs);
+  }
+  return null;
+}
+
+async function readProviderErrorPayload(response) {
+  const retryAfterMs = parseRetryAfterMs(response?.headers?.get?.("retry-after"));
+  if (typeof response?.text === "function") {
+    const raw = await response.text().catch(() => "");
+    const trimmed = String(raw ?? "").trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") return { json: parsed, rawText: "", retryAfterMs };
+      } catch { /* non-JSON body such as an HTML 502/503 gateway page */ }
+      const snippet = trimmed
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 240);
+      return { json: {}, rawText: snippet, retryAfterMs };
+    }
+    return { json: {}, rawText: "", retryAfterMs };
+  }
+  const json = typeof response?.json === "function" ? await response.json().catch(() => ({})) : {};
+  return { json: json && typeof json === "object" ? json : {}, rawText: "", retryAfterMs };
+}
+
+export function providerHttpError(provider, status, json, extra = {}) {
+  const rawText = typeof extra?.rawText === "string" ? extra.rawText.trim().slice(0, 240) : "";
+  const message = json?.error?.message
+    ?? (typeof json?.message === "string" && json.message.trim() ? json.message.trim() : null)
+    ?? `${provider} request failed with ${status}${rawText ? `: ${rawText}` : ""}`;
+  const error = new Error(message);
   error.status = status;
+  if (typeof provider === "string" && provider.trim()) {
+    error.openagiProvider = provider.trim().toLowerCase();
+  }
   const type = json?.error?.type ?? json?.error?.code;
   if (typeof type === "string") error.upstreamType = type;
+  if (Number.isFinite(extra?.retryAfterMs) && extra.retryAfterMs >= 0) {
+    error.retryAfterMs = extra.retryAfterMs;
+  }
+  if (rawText) error.rawBodySnippet = rawText;
   return error;
 }
 
 export function providerStreamError(provider, payloadError) {
   const error = new Error(payloadError?.message ?? `${provider} streaming response failed.`);
+  if (typeof provider === "string" && provider.trim()) {
+    error.openagiProvider = provider.trim().toLowerCase();
+  }
   const type = payloadError?.type ?? payloadError?.code;
   if (typeof type === "string") error.upstreamType = type;
   return error;
@@ -1040,18 +1389,26 @@ function abortableSleep(ms, signal) {
   });
 }
 
-export async function providerRequest(send, { signal = null, delays = PROVIDER_RETRY_DELAYS_MS, sleep = abortableSleep, onProgress = null, provider = null, model = null, beforeRetry = null } = {}) {
+export async function providerRequest(send, { signal = null, delays = PROVIDER_RETRY_DELAYS_MS, maxRetryAfterMs = MAX_RETRY_AFTER_MS, sleep = abortableSleep, onProgress = null, provider = null, model = null, beforeRetry = null } = {}) {
   const waits = Array.isArray(delays) ? delays : PROVIDER_RETRY_DELAYS_MS;
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await send();
     } catch (error) {
       if (error && typeof error === "object") {
-        try { error.openagiProviderAttempts = attempt + 1; } catch { /* frozen error */ }
+        try {
+          error.openagiProviderAttempts = attempt + 1;
+          if (provider && !error.openagiProvider) error.openagiProvider = String(provider).toLowerCase();
+        } catch { /* frozen error */ }
       }
       if (signal?.aborted || attempt >= waits.length || !isTransientProviderError(error)) throw error;
+      const baseDelay = waits[attempt];
+      const retryAfterMs = Number(error?.retryAfterMs);
+      const waitMs = Number.isFinite(retryAfterMs) && retryAfterMs >= 0
+        ? Math.min(Math.max(baseDelay, retryAfterMs), maxRetryAfterMs)
+        : baseDelay;
       notifyProgress(onProgress, { stage: "model-retry", provider, model, attempt: attempt + 1, retries: waits.length });
-      await sleep(waits[attempt], signal);
+      await sleep(waitMs, signal);
       if (signal?.aborted) throw error;
       beforeRetry?.();
     }

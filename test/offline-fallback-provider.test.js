@@ -65,7 +65,7 @@ test("mobile: auto with nothing configured is on-device; a key gets the offline 
   assert.ok(createModelProvider({ mobile: true, preferred: "auto", anthropic: { apiKey: "" }, openai: { apiKey: "" } }) instanceof OnDeviceModelProvider);
   const cloud = createModelProvider({ mobile: true, preferred: "auto", anthropic: { apiKey: "k" } });
   assert.ok(cloud instanceof OfflineFallbackProvider);
-  assert.equal(cloud.primary.constructor.name, "AnthropicProvider");
+  assert.equal((cloud.primary?.primary ?? cloud.primary).constructor.name, "AnthropicProvider");
   const desktop = createModelProvider({ mobile: false, preferred: "auto", anthropic: { apiKey: "k" } });
-  assert.equal(desktop.constructor.name, "AnthropicProvider");
+  assert.equal((desktop.primary ?? desktop).constructor.name, "AnthropicProvider");
 });

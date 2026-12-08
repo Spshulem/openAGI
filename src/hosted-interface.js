@@ -182,13 +182,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const stopSignedOutListener = onChatGPTSignedOut(() => { rebuildModelProvider().catch(() => {}); });
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
-    const inner = active?.primary ?? active;
+    const inner = unwrapProvider(active);
     return {
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
       active: {
         provider: providerKind(inner),
         model: inner?.model ?? null,
-        offlineFallback: Boolean(active?.primary)
+        offlineFallback: active?.constructor?.name === "OfflineFallbackProvider"
       },
       providers: {
         anthropic: { configured: Boolean(process.env.ANTHROPIC_API_KEY), model: process.env.ANTHROPIC_MODEL ?? null },
@@ -1707,7 +1707,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             }
           }
           const { createModelProvider } = await import("./model-provider.js");
-          if (runtime.agentHost && Object.keys(body).some(key => /^(OPENAGI_PROVIDER|ANTHROPIC_|OPENAI_|CLAUDE_CLI_|CODEX_CLI_|OPENAGI_LOCAL_)/.test(key))) {
+          if (runtime.agentHost && Object.keys(body).some(key => /^(OPENAGI_PROVIDER|OPENAGI_FALLBACK_PROVIDERS|OPENAGI_PROXY_UNMETERED|OPENAGI_DAILY_USD_LIMIT|ANTHROPIC_|OPENAI_|CLAUDE_CLI_|CODEX_CLI_|OPENAGI_LOCAL_)/.test(key))) {
             runtime.agentHost.modelProvider = createModelProvider({ budgetGuard: runtime.budget });
           }
         } catch { /* swallow */ }
@@ -1738,13 +1738,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           const { createModelProvider } = await import("./model-provider.js");
           // Verify a candidate without changing live credentials or the provider
           // used by existing chats and background jobs. Mobile fallback is off.
-          provider = createModelProvider({ preferred: preference, mobile: false, budgetGuard: runtime.budget,
-            anthropic: { apiKey: value("ANTHROPIC_API_KEY"), model: value("ANTHROPIC_MODEL") },
+          provider = createModelProvider({ preferred: preference, mobile: false, failover: false, budgetGuard: runtime.budget,
+            anthropic: { apiKey: value("ANTHROPIC_API_KEY"), model: value("ANTHROPIC_MODEL"), baseUrl: value("ANTHROPIC_BASE_URL") },
             openai: { apiKey: value("OPENAI_API_KEY"), model: value("OPENAI_MODEL"), baseUrl: value("OPENAI_BASE_URL") },
             local: { apiKey: value("OPENAGI_LOCAL_API_KEY"), model: value("OPENAGI_LOCAL_MODEL"), baseUrl: value("OPENAGI_LOCAL_BASE_URL") }
           });
         }
-        const kind = providerKind(provider?.primary ?? provider);
+        const kind = providerKind(unwrapProvider(provider));
         if (!provider || kind === "none" || !provider.isConfigured?.() || (preference !== "auto" && kind !== preference)) {
           return sendJson(res, 400, { ok: false, error: "Connect the selected model before continuing. A fallback response is not a model connection." });
         }
@@ -3835,11 +3835,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/admin/provider") {
         const provider = runtime.agentHost?.modelProvider;
+        const inner = unwrapProvider(provider);
         return sendJson(res, 200, {
-          current: provider?.constructor?.name ?? null,
+          current: inner?.constructor?.name ?? null,
           model: provider?.model ?? null,
-          configured: Boolean(provider?.isConfigured?.() && providerKind(provider?.primary ?? provider) !== "none"
-            && (providerKind(provider?.primary ?? provider) !== "on-device" || deviceModelHub.connected && deviceModelHub.info?.model !== "unavailable")),
+          configured: Boolean(provider?.isConfigured?.() && providerKind(inner) !== "none"
+            && (providerKind(inner) !== "on-device" || deviceModelHub.connected && deviceModelHub.info?.model !== "unavailable")),
           preference: process.env.OPENAGI_PROVIDER ?? "auto",
           available: {
             anthropic: Boolean(process.env.ANTHROPIC_API_KEY),
@@ -3869,7 +3870,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         } catch { /* fall back to runtime-only */ }
         return sendJson(res, 200, {
           preference: choice,
-          current: runtime.agentHost?.modelProvider?.constructor?.name ?? null,
+          current: unwrapProvider(runtime.agentHost?.modelProvider)?.constructor?.name ?? null,
           model: runtime.agentHost?.modelProvider?.model ?? null
         });
       }
@@ -6394,8 +6395,15 @@ function readJson(req) {
 const MODEL_PREFERENCES = ["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "on-device", "local"];
 const MIRROR_BODY_LIMIT = 28 * 1024 * 1024;
 
+function unwrapProvider(provider) {
+  let current = provider;
+  for (let depth = 0; depth < 6 && current?.primary; depth += 1) current = current.primary;
+  return current;
+}
+
 function providerKind(provider) {
-  const name = provider?.constructor?.name ?? "";
+  const inner = unwrapProvider(provider);
+  const name = inner?.constructor?.name ?? "";
   if (name === "AnthropicProvider") return "anthropic";
   if (name === "ClaudeCliProvider") return "claude-cli";
   if (name === "OpenAIResponsesProvider") return "openai";
