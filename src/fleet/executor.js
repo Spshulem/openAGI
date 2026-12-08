@@ -5,6 +5,7 @@
 // other processes, so it re-checks every precondition instead of trusting policy.
 
 import { deliverPaseo, paseoImagesHash } from "./paseo-delivery.js";
+import { deliverWorkbench } from "./sources/workbench.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -287,8 +288,9 @@ function antigravityBusy(thread) {
 
 function checkPreconditions(thread, route, message, config, fallback = false, playbook = null) {
   if (!thread?.key) return "no thread";
-  if (["paseo-migrated", "paseo-discovery-unavailable"].includes(thread.excluded) || (config?.paseo?.enabled && config.paseo.only && thread.kind !== "paseo")) return "chat is supervised through Paseo only";
+  if (["paseo-migrated", "paseo-discovery-unavailable"].includes(thread.excluded) || (config?.paseo?.enabled && config.paseo.only && thread.kind !== "paseo" && thread.kind !== "workbench")) return "chat is supervised through Paseo only";
   if (thread.kind === "paseo" && route !== "paseo-send") return "Paseo chats must use their native host and agent";
+  if (thread.kind === "workbench" && route !== "workbench-send") return "Workbench sessions must use their native Workbench route";
   if (!ROUTES.includes(route)) return "no delivery route";
   if (!String(message ?? "").trim()) return "empty message";
   const self = selfBlock(thread, config, playbook);
@@ -297,7 +299,7 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
   // On a computer-use-only Mac no send ever runs a CLI, whatever an older
   // proposal or caller asked for.
   // agentapi is the Antigravity app's own API: it neither forks nor types.
-  if (config?.delivery === "computer-use" && route !== "computer-use" && route !== "antigravity-send" && route !== "paseo-send" && !(fallback && config.backgroundRoutes?.includes(route))) return "computer-use delivery only: CLI routes are off";
+  if (config?.delivery === "computer-use" && route !== "computer-use" && route !== "antigravity-send" && route !== "paseo-send" && route !== "workbench-send" && !(fallback && config.backgroundRoutes?.includes(route))) return "computer-use delivery only: CLI routes are off";
   if (route === "computer-use") {
     // A Codex writer lock held by the desktop app is expected here; a running
     // turn is not. The UI re-checks for a Stop button before typing.
@@ -339,7 +341,7 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
 // Antigravity server ({ address } and its csrf token) agentapi talks to.
 // onModelCall({ stage, ok, model }): told of each model request a delivery
 // makes itself (the SendMessage relay's claude -p), for the usage meter.
-export function createExecutor({ config, run, paseoDelivery = deliverPaseo, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
+export function createExecutor({ config, run, paseoDelivery = deliverPaseo, workbenchDelivery = deliverWorkbench, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
   const runner = run ?? runCommand;
   // An injected run (tests, dry harnesses) also serves the background routes.
   const background = spawnBackground ?? (run ? run : spawnWithTail);
@@ -391,6 +393,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
 
   const plan = (thread, route, text) => {
     if (route === "paseo-send") return { paseo: true, describe: "send to the existing Paseo chat" };
+    if (route === "workbench-send") return { workbench: true, describe: "send to the Workbench session" };
     if (route === "computer-use") {
       const target = uiTargetFor(thread);
       const where = target.app === "conductor" ? (target.workspace ?? thread.workspace ?? thread.id) : clampText(target.title ?? thread.id, 60);
@@ -783,6 +786,15 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
       active.add(thread.key);
       try {
         const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
+        const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
+        return { ...result, actionId: id };
+      }
+      finally { active.delete(thread.key); }
+    }
+    if (step.workbench) {
+      active.add(thread.key);
+      try {
+        const result = await workbenchDelivery({ config, thread, text, ownerChoice });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
       }

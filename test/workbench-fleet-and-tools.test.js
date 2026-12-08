@@ -1,0 +1,271 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import { createDefaultRuntime } from "../src/abi-runtime.js";
+import { WorkbenchClient } from "../src/integrations/workbench-client.js";
+import { listWorkbenchThreads, deliverWorkbench } from "../src/fleet/sources/workbench.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { createHostedInterface } from "../src/hosted-interface.js";
+import { NodeRegistry } from "../src/node-registry.js";
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "openagi-wb-fleet-"));
+}
+
+function makeFakeJwt(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${header}.${body}.sig`;
+}
+
+function jsonResponse(data, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async text() { return JSON.stringify(data); }
+  };
+}
+
+function buildMockWorkbenchClient(dir, { onPostMessage, onPatchInbox } = {}) {
+  const jwt = makeFakeJwt({ sub: "user-spencer", email: "spencer@buildbetter.app", exp: Math.floor(Date.now() / 1000) + 3600 });
+  const client = new WorkbenchClient({
+    dataDir: dir,
+    authFile: path.join(dir, "no-runner.json"),
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(String(url));
+      const table = u.pathname.replace("/rest/v1/", "");
+      const method = init.method || "GET";
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (table === "benches") {
+        return jsonResponse([{ id: "b1", slug: "bb", name: "BuildBetter", repo_url: "https://github.com/buildbetter-app/app", archived_at: null }]);
+      }
+      if (table === "profiles") {
+        return jsonResponse([{ id: "user-spencer", display_name: "Spencer", email: "spencer@buildbetter.app" }]);
+      }
+      if (table === "items") {
+        return jsonResponse([{ id: "it-1", bench_id: "b1", number: 17, title: "Improve search", stage: "building", branch: "feat/search", archived_at: null, updated_at: "2026-12-08T01:00:00Z" }]);
+      }
+      if (table === "artifacts") {
+        return jsonResponse([{ id: "art-1", item_id: "it-1", kind: "pr", title: "PR #99", url: "https://github.com/buildbetter-app/app/pull/99", meta: { number: 99 } }]);
+      }
+      if (table === "sessions") {
+        return jsonResponse([{
+          id: "sess-wb-1",
+          item_id: "it-1",
+          scope: "item",
+          owner_id: "user-spencer",
+          title: "Search indexing",
+          status: "waiting",
+          agent_role: "builder",
+          branch: "feat/search",
+          status_note: "Waiting on schema choice",
+          updated_at: "2026-12-08T02:00:00Z"
+        }]);
+      }
+      if (table === "inbox_items" && method === "GET") {
+        return jsonResponse([{
+          id: "inb-42",
+          user_id: "user-spencer",
+          session_id: "sess-wb-1",
+          item_id: "it-1",
+          kind: "decision",
+          title: "Use pgvector or FTS?",
+          status: "open",
+          body: { context: "FTS is zero-dependency; pgvector adds semantic recall.", options: ["Use FTS", "Use pgvector"] },
+          created_at: "2026-12-08T02:00:00Z"
+        }]);
+      }
+      if (table === "inbox_items" && method === "PATCH") {
+        onPatchInbox?.(body);
+        return jsonResponse([{ id: "inb-42", ...body }]);
+      }
+      if (table === "messages" && method === "GET") {
+        return jsonResponse([
+          { id: "m2", session_id: "sess-wb-1", author_type: "agent", author_id: null, kind: "text", body: { text: "Should we use FTS or pgvector?" }, created_at: "2026-12-08T01:59:00Z" },
+          { id: "m1", session_id: "sess-wb-1", author_type: "human", author_id: "user-spencer", kind: "text", body: { text: "Build fast search" }, created_at: "2026-12-08T01:50:00Z" }
+        ]);
+      }
+      if (table === "messages" && method === "POST") {
+        onPostMessage?.(body);
+        return jsonResponse([{ id: "m3", ...body }]);
+      }
+      return jsonResponse([]);
+    }
+  });
+  client.saveLiveAuth({ url: "https://example.supabase.co", anonKey: "anon-k", accessToken: jwt });
+  return client;
+}
+
+test("createDefaultRuntime dynamically registers the 4 consolidated workbench_* tools within the 128-tool cap", () => {
+  const dir = tmpDir();
+  const unconfigured = createDefaultRuntime({ dataDir: dir });
+  assert.deepEqual(unconfigured.tools.list().map((t) => t.name).filter((n) => n.startsWith("workbench_")), []);
+
+  const wbClient = buildMockWorkbenchClient(dir);
+  const configured = createDefaultRuntime({ dataDir: dir, workbenchClient: wbClient });
+  const wbTools = configured.tools.list().map((t) => t.name).filter((n) => n.startsWith("workbench_")).sort();
+  assert.deepEqual(wbTools, ["workbench_manage", "workbench_read", "workbench_runner", "workbench_session"]);
+  assert.ok(configured.tools.list().length <= 126, `expected <= 126 tools to leave room for MCP, got ${configured.tools.list().length}`);
+});
+
+test("Workbench fleet source discovers sessions, pendingCard, and delivers replies even under paseo.only", async () => {
+  const dir = tmpDir();
+  const posted = [];
+  const patched = [];
+  const wbClient = buildMockWorkbenchClient(dir, {
+    onPostMessage: (b) => posted.push(b),
+    onPatchInbox: (b) => patched.push(b)
+  });
+
+  const threads = await listWorkbenchThreads({ workbench: { enabled: true } }, { client: wbClient });
+  assert.equal(threads.length, 1);
+  const t = threads[0];
+  assert.equal(t.key, "workbench:sess-wb-1");
+  assert.equal(t.kind, "workbench");
+  assert.equal(t.workspace, "BuildBetter");
+  assert.deepEqual(t.prRefs, ["buildbetter-app/app#99"]);
+  assert.equal(t.openChat.workbenchPath, "/b/bb/17/s/sess-wb-1");
+  assert.equal(t.meta.pendingCard.app, "workbench");
+  assert.equal(t.meta.pendingCard.inboxId, "inb-42");
+  assert.match(t.meta.pendingCard.items[0].question, /Use pgvector or FTS\?/);
+  assert.deepEqual(t.meta.pendingCard.items[0].options, ["Use FTS", "Use pgvector"]);
+
+  // Supervisor tick with paseo.only = true MUST keep Workbench threads in scope (not excluded as paseo-migrated).
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { workbench: wbClient },
+    config: {
+      enabled: true,
+      mode: "observe",
+      paseo: { enabled: true, only: true },
+      workbench: { enabled: true },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true },
+    deps: {
+      listPaseoThreads: async () => [],
+      listWorkbenchThreads: async (cfg, opts) => listWorkbenchThreads(cfg, opts),
+      workbenchDelivery: (opts) => deliverWorkbench({ ...opts, client: wbClient })
+    }
+  });
+
+  const snap = await sup.tick("test");
+  const wbRow = snap.threads.find((row) => row.key === "workbench:sess-wb-1");
+  assert.ok(wbRow, "Workbench thread should appear in supervisor snapshot under paseo.only");
+  assert.equal(wbRow.excluded ?? null, null);
+  assert.equal(snap.workbench.discovered, 1);
+
+  // Sending a direct owner message routes via workbench-send.
+  const sent = await sup.sendOwnerMessage("workbench:sess-wb-1", "Go ahead with FTS first.");
+  assert.equal(sent.delivery.status, "sent");
+  assert.equal(sent.delivery.route, "workbench-send");
+  assert.ok(posted.some((m) => m.session_id === "sess-wb-1" && String(m.body?.text ?? "").includes("Go ahead with FTS first.")));
+
+  // Delivering an explicit decision choice resolves the inbox item.
+  const decisionDelivery = await deliverWorkbench({ thread: t, ownerChoice: "Use FTS", client: wbClient });
+  assert.equal(decisionDelivery.status, "sent");
+  assert.ok(patched.some((p) => p.status === "done"));
+
+  // Reading conversation transcript works cleanly.
+  const conv = await sup.threadConversation("workbench:sess-wb-1");
+  assert.ok(conv && Array.isArray(conv.messages) && conv.messages.length >= 2);
+});
+
+test("/integrations/workbench/* enforces inbound trust boundary (rejects unauth & mobile, allows owner & desktop owner-proxy)", async () => {
+  const dir = tmpDir();
+  const prevToken = process.env.OPENAGI_AUTH_TOKEN;
+  process.env.OPENAGI_AUTH_TOKEN = "owner-secret-token-123";
+  const runtime = createDefaultRuntime({ dataDir: dir });
+  const registry = new NodeRegistry({ dir: path.join(dir, "nodes") });
+  const desktopNodeToken = randomBytes(32).toString("base64url");
+  const desktopOwnerProxy = randomBytes(32).toString("base64url");
+  const mobileNodeToken = randomBytes(32).toString("base64url");
+  const mobileOwnerProxy = randomBytes(32).toString("base64url");
+  registry.enroll("desktop-mac-1", desktopNodeToken, { name: "Mac", platform: "darwin", ownerProxyToken: desktopOwnerProxy });
+  registry.enroll("iphone-1", mobileNodeToken, { name: "iPhone", platform: "mobile", ownerProxyToken: mobileOwnerProxy });
+
+  const app = createHostedInterface(runtime, {
+    dataDir: dir,
+    host: "127.0.0.1",
+    port: 0,
+    authToken: "owner-secret-token-123",
+    tickerMs: 0,
+    nodeControlEnabled: false,
+    nodeRegistry: registry
+  });
+  const { url: base } = await app.listen();
+  const validJwt = makeFakeJwt({ sub: "user-spencer", email: "spencer@buildbetter.app", exp: Math.floor(Date.now() / 1000) + 3600 });
+
+  try {
+    // 1. Unauthenticated -> 401
+    const rUnauth = await fetch(`${base}/integrations/workbench/status`);
+    assert.equal(rUnauth.status, 401);
+
+    // 2. Mobile token -> 401
+    const rMobile = await fetch(`${base}/integrations/workbench/auth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-openagi-node-id": "iphone-1",
+        authorization: `Bearer ${mobileOwnerProxy}`
+      },
+      body: JSON.stringify({ url: "https://example.supabase.co", anonKey: "anon", accessToken: validJwt })
+    });
+    assert.equal(rMobile.status, 401);
+
+    // 3. Desktop node with regular nodeToken (NOT ownerProxyToken) -> 401
+    const rRegularNode = await fetch(`${base}/integrations/workbench/auth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-openagi-node-id": "desktop-mac-1",
+        authorization: `Bearer ${desktopNodeToken}`
+      },
+      body: JSON.stringify({ url: "https://example.supabase.co", anonKey: "anon", accessToken: validJwt })
+    });
+    assert.equal(rRegularNode.status, 401);
+
+    // 4. Desktop node with ownerProxyToken -> 200
+    const rDesktopProxy = await fetch(`${base}/integrations/workbench/auth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-openagi-node-id": "desktop-mac-1",
+        authorization: `Bearer ${desktopOwnerProxy}`
+      },
+      body: JSON.stringify({ url: "https://example.supabase.co", anonKey: "anon-key", accessToken: validJwt })
+    });
+    assert.equal(rDesktopProxy.status, 200);
+    const proxyJson = await rDesktopProxy.json();
+    assert.equal(proxyJson.configured, true);
+    assert.equal(proxyJson.email, "spencer@buildbetter.app");
+    assert.equal(runtime.tools.has("workbench_read"), true);
+    assert.equal(runtime.tools.has("workbench_session"), true);
+    assert.equal(runtime.tools.has("workbench_manage"), true);
+    assert.equal(runtime.tools.has("workbench_runner"), true);
+
+    // 5. Owner bearer token -> 200 on status + disconnect
+    const rStatus = await fetch(`${base}/integrations/workbench/status`, {
+      headers: { authorization: "Bearer owner-secret-token-123" }
+    });
+    assert.equal(rStatus.status, 200);
+    const statusJson = await rStatus.json();
+    assert.equal(statusJson.configured, true);
+
+    const rDisc = await fetch(`${base}/integrations/workbench/disconnect`, {
+      method: "POST",
+      headers: { authorization: "Bearer owner-secret-token-123" }
+    });
+    assert.equal(rDisc.status, 200);
+    const discJson = await rDisc.json();
+    assert.equal(discJson.configured, false);
+  } finally {
+    await app.close();
+    if (prevToken === undefined) delete process.env.OPENAGI_AUTH_TOKEN;
+    else process.env.OPENAGI_AUTH_TOKEN = prevToken;
+  }
+});

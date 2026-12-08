@@ -28,6 +28,7 @@ import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
 import { ownerStandingRules } from "../owner-guidance.js";
 import { collectArchiveThreads } from "./search.js";
 import { hostApi, isLocalPaseoUrl, paseoThread, withPaseo } from "./sources/paseo.js";
+import { readWorkbenchTranscript } from "./sources/workbench.js";
 
 const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
 const REPO_SLUG_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/;
@@ -827,9 +828,16 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
 
 export async function readChatTranscript(supervisor, { key, limit = 20, requireLive = false, factory } = {}) {
   const cleanKey = typeof key === "string" ? key.trim() : "";
-  if (!cleanKey) throw new Error("Pass a session key (e.g. paseo:<serverId>.<agentId>).");
+  if (!cleanKey) throw new Error("Pass a session key (e.g. paseo:<serverId>.<agentId> or workbench:<sessionId>).");
   const maxMessages = Math.min(60, Math.max(1, Number(limit) || 20));
   let paseoLiveFallback = false;
+
+  if (cleanKey.startsWith("workbench:")) {
+    return await readWorkbenchTranscript(supervisor?.config, cleanKey, {
+      limit: maxMessages,
+      client: supervisor?.runtime?.workbench ?? null
+    });
+  }
 
   if (cleanKey.startsWith("paseo:")) {
     if (!supervisor?.config?.paseo?.enabled) {

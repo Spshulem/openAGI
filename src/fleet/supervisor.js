@@ -19,7 +19,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
+import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
@@ -56,6 +56,7 @@ import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchive
 import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
+import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -952,10 +953,15 @@ export function riskyQuestion(question) {
 }
 
 export function canReplyTo(question) {
-  const isPaseoInline = ["agent-card", "prompt"].includes(question?.kind)
-    && (question?.meta?.app === "paseo" || String(question?.threadKey ?? "").startsWith("paseo:"));
+  const isInlineCard = ["agent-card", "prompt"].includes(question?.kind)
+    && (
+      question?.meta?.app === "paseo"
+      || String(question?.threadKey ?? "").startsWith("paseo:")
+      || question?.meta?.app === "workbench"
+      || String(question?.threadKey ?? "").startsWith("workbench:")
+    );
   return typeof question?.threadKey === "string" && Boolean(question.threadKey)
-    && (REPLY_KINDS.has(question.kind) || isPaseoInline)
+    && (REPLY_KINDS.has(question.kind) || isInlineCard)
     && !((question.threadKeys ?? []).length > 1);
 }
 
@@ -1253,6 +1259,7 @@ export class FleetSupervisor {
     if (!this._executor) {
       const executor = this.deps.executor ?? createExecutor({
         config: this.config, run: this.deps.run, store: this.store, handoffBlobs: this.handoffBlobs, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
+        workbenchDelivery: this.deps.workbenchDelivery ?? ((opts) => deliverWorkbench({ ...opts, client: this.runtime?.workbench ?? null })),
         refreshThread: (thread) => this.refreshThread(thread),
         ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()],
         // A relay delivery's own model request is metered (never paused: it
@@ -4706,12 +4713,16 @@ export class FleetSupervisor {
       return result ? { question: this.store.question(id), delivery: null, fix: result.fix,
         ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}) } : null;
     }
-    // A question card is answered in the app itself unless Paseo exposed
-    // inline choices that can steer the Paseo agent directly.
+    // A question card is answered in the app itself unless Paseo or Workbench
+    // exposed inline choices that can steer the agent or resolve the inbox item directly.
     const paseoCardAnswer = question.kind === "agent-card"
       && (question.meta?.app === "paseo" || String(question.threadKey ?? "").startsWith("paseo:"))
       && answer !== "open thread";
-    if (question.kind === "agent-card" && answer !== "open thread" && !paseoCardAnswer) return null;
+    const workbenchCardAnswer = question.kind === "agent-card"
+      && (question.meta?.app === "workbench" || String(question.threadKey ?? "").startsWith("workbench:"))
+      && answer !== "open thread";
+    const inlineCardAnswer = paseoCardAnswer || workbenchCardAnswer;
+    if (question.kind === "agent-card" && answer !== "open thread" && !inlineCardAnswer) return null;
     this.answering.add(id);
     if (question.threadKey) this.ownerAnsweredAt.set(question.threadKey, this.now());
     // What the send got to before anything threw (deliverToAsker fills it).
@@ -4750,7 +4761,11 @@ export class FleetSupervisor {
       // A tap on one of a permission card's buttons clicks that button in
       // the thread (the card the question was raised for: its stateId).
       if (question.kind === "prompt" && question.threadKey && !["later", "opened"].includes(answer)) {
-        if (String(question.threadKey).startsWith("paseo:")) {
+        if (String(question.threadKey).startsWith("workbench:")) {
+          const sent = await this.deliverToAsker(question, answer, ownerDelivery(answer), { deadlineAt, startedAt, settling, ownerChoice: answer, progress });
+          delivery = sent.delivery;
+          if (delivery.status !== "sent") return { question: this.noteUndeliveredAnswer(id, answer, delivery), delivery };
+        } else if (String(question.threadKey).startsWith("paseo:")) {
           const isAllowAndFullAccess = /^allow\s*&\s*full\s+access$/i.test(String(answer).trim());
           const permChoice = isAllowAndFullAccess ? "Allow" : answer;
           const sent = await this.deliverToAsker(question, permChoice, ownerDelivery(permChoice), { deadlineAt, startedAt, settling, ownerChoice: permChoice, progress });
@@ -4868,9 +4883,9 @@ export class FleetSupervisor {
       // An owner answer to the agent's own question, or "retry" after the owner
       // fixed a login/disk/access blocker, is an explicit instruction: every mode.
       const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier) || Boolean(switchedModel);
-      if ((question.kind === "agent-ask" || paseoCardAnswer || retry) && question.threadKey && answer !== "open thread") {
+      if ((question.kind === "agent-ask" || inlineCardAnswer || retry) && question.threadKey && answer !== "open thread") {
         let deliveredChoice = answer;
-        if (paseoCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
+        if (inlineCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
           if (question.meta.labels.includes(answer)) {
             deliveredChoice = answer;
           } else {
@@ -4923,7 +4938,7 @@ export class FleetSupervisor {
       // A failed or unreachable delivery remains actionable on every surface.
       if (delivery && delivery.status !== "sent") {
         this.reopenIfUndelivered(id, settling, answer);
-        const agentBound = question.kind === "agent-ask" || paseoCardAnswer || retry;
+        const agentBound = question.kind === "agent-ask" || inlineCardAnswer || retry;
         return { question: agentBound ? this.noteUndeliveredAnswer(id, answer, delivery) : this.store.question(id), delivery };
       }
       if (answer === "open thread") return { question, delivery: { status: "blocked", route: null, detail: "Answer in the original thread, then scan again." } };
@@ -5074,6 +5089,40 @@ export class FleetSupervisor {
     };
   }
 
+  syntheticWorkbenchThread(threadKey, question = null) {
+    if (this.config.workbench?.enabled === false) return null;
+    const parsed = parseWorkbenchThreadKey(threadKey);
+    if (!parsed) return null;
+    const snap = question?.contextSnapshot ?? null;
+    return {
+      key: threadKey,
+      kind: "workbench",
+      id: parsed.sessionId,
+      title: snap?.threadTitle || "Workbench session",
+      workspace: snap?.workspace ?? "Workbench",
+      project: snap?.workspace ?? "Workbench",
+      repo: snap?.repo ?? null,
+      branch: snap?.branch ?? null,
+      agentStatus: "idle",
+      archived: false,
+      excluded: null,
+      lastActivityAt: snap?.lastAgentAt ?? question?.createdAt ?? null,
+      lastUserAt: snap?.lastUserAt ?? null,
+      lastUserText: snap?.lastUserText ?? "",
+      lastAgentAt: snap?.lastAgentAt ?? null,
+      lastAgentText: (snap?.agentSummary ?? "").slice(-600),
+      lastAgentFull: snap?.agentSummary ?? "",
+      meta: {
+        app: "workbench",
+        workbenchSessionId: parsed.sessionId,
+        ...(question?.meta?.cardId?.startsWith("wb-")
+          ? { pendingCard: { app: "workbench", cardId: question.meta.cardId, inboxId: question.meta.cardId.slice(3) } }
+          : {}),
+        conversation: Array.isArray(snap?.recentMessages) ? snap.recentMessages : []
+      }
+    };
+  }
+
   // progress: filled in for the caller's error handling. dispatching while
   // the executor has the message (a throw then may have sent it), delivery
   // once it reports.
@@ -5089,11 +5138,12 @@ export class FleetSupervisor {
     }
     const thread = this.lastThreads.get(question.threadKey)
       ?? this.knownThreads.get(question.threadKey)
-      ?? this.syntheticPaseoThread(question.threadKey, question);
+      ?? this.syntheticPaseoThread(question.threadKey, question)
+      ?? this.syntheticWorkbenchThread(question.threadKey, question);
     const deliveryState = thread ? await this.probeDelivery({ deadlineAt }) : null;
     const risky = riskyQuestion(question);
     const chosen = thread ? chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState) : null;
-    const route = risky && !["computer-use", "paseo-send"].includes(chosen) ? null : chosen;
+    const route = risky && !["computer-use", "paseo-send", "workbench-send"].includes(chosen) ? null : chosen;
     const expectedPermissionId = question?.meta?.paseoPermissionId
       ?? (question?.meta?.app === "paseo" && String(question?.meta?.cardId ?? "").startsWith("permission-") ? question.meta.cardId : null);
     // queueIfBusy (an answer to the agent's own ask): a Paseo agent mid-turn
@@ -5542,7 +5592,8 @@ export class FleetSupervisor {
     const matchingOpen = this.store.openQuestions().find(onThread) ?? null;
     let thread = this.lastThreads.get(effectiveKey)
       ?? this.knownThreads.get(effectiveKey)
-      ?? this.syntheticPaseoThread(effectiveKey, matchingOpen);
+      ?? this.syntheticPaseoThread(effectiveKey, matchingOpen)
+      ?? this.syntheticWorkbenchThread(effectiveKey, matchingOpen);
     // Record latest owner send sequence and immediately supersede any waiting
     // offline handoffs for this thread (keyed or unkeyed, e.g. fleet page
     // replyTarget) BEFORE any await or early return (permissionPending,
@@ -5622,7 +5673,7 @@ export class FleetSupervisor {
       return { delivery: { status: "blocked", route: null, detail, actionId: action.id, permissionRequired: true } };
     }
     const chosen = thread ? chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState) : null;
-    const route = risky && !["computer-use", "paseo-send"].includes(chosen) ? null : chosen;
+    const route = risky && !["computer-use", "paseo-send", "workbench-send"].includes(chosen) ? null : chosen;
     if (!thread || !route) {
       const detail = !thread || !risky ? this.noRouteDetail(thread, deliveryState)
         : typesLater(thread, deliveryState) ? `${RISKY_WAITS}; send it again once the Mac can type, or approve it in the chat` : RISKY_NO_ROUTE;
@@ -9809,7 +9860,7 @@ export class FleetSupervisor {
       ?? state.snapshot?.threads?.find((row) => row.key === threadKey)
       ?? this.knownRows.get(threadKey)
       ?? this._threadFromIndexRecord(persistedIndexRec)
-      ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? {
+      ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? this.syntheticWorkbenchThread(threadKey, matchingQ) ?? {
         key: threadKey,
         kind: String(threadKey ?? "").split(":")[0] || "unknown",
         id: String(threadKey ?? "").split(":").slice(1).join(":"),
@@ -10202,6 +10253,7 @@ export class FleetSupervisor {
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
       ...(this.config.paseo?.enabled ? ["paseo"] : []),
+      ...(this.config.workbench?.enabled !== false && this.runtime?.workbench?.configured ? ["workbench"] : []),
       // As the scan reads them: codex-lb whenever not Paseo-only; BuildBot3
       // unless it is skipped as well.
       ...(paseoOnly || this.skip.bb3 ? [] : ["bb3"]),
@@ -10236,7 +10288,7 @@ export class FleetSupervisor {
     // not a stale source.
     const scanned = new Set(asked);
     for (const key of health.keys()) {
-      const scanSource = ["codex", "claude", "conductor", "antigravity", "paseo", "bb3", "lb", "storage"].includes(key);
+      const scanSource = ["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "bb3", "lb", "storage"].includes(key);
       if ((scanSource && !scanned.has(key)) || (key === "github" && this.skip.github)
           || (key.startsWith("paseo-host:") && !this.config.paseo?.enabled)) health.forget(key);
     }
@@ -10307,12 +10359,13 @@ export class FleetSupervisor {
     // The Codex keys whose open card this tick's scan settled (see act).
     const cardScanned = new Set();
     const storageOn = Boolean(this.config.storage?.enabled);
-    const [codexThreads, claudeThreads, conductorThreads, antigravityThreads, paseoThreads, lbErrors, localVerify, bb3, lb] = await Promise.all([
+    const [codexThreads, claudeThreads, conductorThreads, antigravityThreads, paseoThreads, workbenchThreads, lbErrors, localVerify, bb3, lb] = await Promise.all([
       paseoOnly ? [] : guard("codex", () => (d.listCodexThreads ?? codex.listCodexThreads)(config, { now: started, run, cardScanned }), []),
       paseoOnly ? [] : guard("claude", () => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: started, peers }), []),
       paseoOnly ? [] : guard("conductor", () => (d.listConductorThreads ?? conductor.listConductorThreads)(config, { now: started, peers }), []),
       paseoOnly ? [] : guard("antigravity", () => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: started, run, fetchImpl: d.fetchImpl }), []),
       guard("paseo", () => (d.listPaseoThreads ?? (this.paseoSource ??= createPaseoSource({ factory: d.paseoFactory })))(config), []),
+      guard("workbench", () => (d.listWorkbenchThreads ?? listWorkbenchThreads)(config, { client: this.runtime?.workbench ?? null, now: started }), []),
       paseoOnly ? [] : guard("lbErrors", () => (d.readCodexLbErrors ?? codex.readCodexLbErrors)(config, { now: started }), []),
       paseoOnly ? [] : guard("processes", () => (d.findLocalHeavyVerification ?? processes.findLocalHeavyVerification)(config, { run }), []),
       paseoOnly || this.skip.bb3 ? null : guard("bb3", () => (d.probeBuildBot3 ?? buildbot3.probeBuildBot3)(config, { run, now: started, previous: previous?.infra?.bb3 ?? null }), null),
@@ -10327,7 +10380,7 @@ export class FleetSupervisor {
     // Each source's freshness, on its own: one that failed or paused never
     // holds the others back (freshness.js).
     try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, readHosts: paseoThreads?.readHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
-    const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [] }));
+    const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [], workbench: workbenchThreads ?? [] }));
     // Keep a full discovered-session inventory (including older sleeping Paseo
     // sessions outside the 7-day active window) so lifecycle auditing accounts
     // for every unarchived session with zero purgatory.
@@ -10340,10 +10393,10 @@ export class FleetSupervisor {
     }
     this.allDiscoveredThreads = nextDiscovered;
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
-    if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo") t.excluded = "paseo-migrated";
+    if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo" && t.kind !== "workbench") t.excluded = "paseo-migrated";
     // With migration discovery unavailable, legacy identities are not safe to resume.
     if (config.paseo?.enabled && sourceErrors.paseo) {
-      for (const thread of threads) if (thread.kind !== "paseo") thread.excluded = "paseo-discovery-unavailable";
+      for (const thread of threads) if (thread.kind !== "paseo" && thread.kind !== "workbench") thread.excluded = "paseo-discovery-unavailable";
     }
     const ownPaths = this.store.fixes().map((fix) => fix.worktree).filter(Boolean);
     for (const thread of threads) {
@@ -13560,6 +13613,7 @@ export class FleetSupervisor {
       infraDecisions,
       storage,
       paseo: this.config.paseo?.enabled ? { discovered: threads.filter(t => t.kind === "paseo").length, historyPending: threads.filter(t => t.kind === "paseo" && t.excluded === "history-unavailable").length, deliveryReady: null } : null,
+      workbench: this.config.workbench?.enabled !== false ? { discovered: threads.filter(t => t.kind === "workbench").length, connected: Boolean(this.runtime?.workbench?.configured) } : null,
       sourceErrors,
       ...(unknownPrefixes.length ? { unknownPrefixes: [...unknownPrefixes] } : {})
     };

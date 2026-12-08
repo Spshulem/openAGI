@@ -28,6 +28,8 @@ import { getStartedUi } from "./get-started-ui.js";
 import { VocaleoClient } from "./integrations/vocaleo.js";
 import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
+import { WorkbenchClient } from "./integrations/workbench-client.js";
+import { createWorkbenchRoute } from "./workbench-routes.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { CodingStore } from "./coding/store.js";
@@ -201,6 +203,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     };
   };
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
+  const workbenchClient = options.workbenchClient ?? runtime.workbench ?? new WorkbenchClient({ dataDir });
+  const workbenchRoute = createWorkbenchRoute({ runtime, client: workbenchClient });
   const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, pendingActions: runtime.pendingActions, dataDir });
   let codingStore = options.codingStore ?? null;
   let codingLeases = null;
@@ -1463,6 +1467,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const g2CodeIssuer = g2CodeRequest && Boolean(requestNodeId)
         && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform)
         && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
+      const workbenchSyncRequest = pathname === "/integrations/workbench/status"
+        || (method === "POST" && (pathname === "/integrations/workbench/auth" || pathname === "/integrations/workbench/disconnect"));
+      const workbenchOwnerProxy = workbenchSyncRequest && Boolean(requestNodeId)
+        && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform)
+        && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
       // On an authenticated main, operational node routes accept ONLY the
       // credential enrolled for this stable node id. A main-wide dashboard
       // token must never let one paired node poll another node's control queue.
@@ -1542,6 +1551,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: "missing or invalid scoped node credential" }
           : g2CodeRequest && requestNodeId
             ? { ok: g2CodeIssuer, reason: "this computer is not authorized by the main owner to request glasses codes" }
+          : workbenchSyncRequest && requestNodeId
+            ? { ok: workbenchOwnerProxy, reason: "this computer is not authorized by the main owner to sync Workbench auth" }
           : (nodeClientRoute || mobileNodeRoute || ownerProxyRoute) && requestNodeId
             ? { ok: nodeScopedAuth, reason: "missing or invalid scoped node credential" }
             : checkAuth(req, url, getAuthToken());
@@ -4169,6 +4180,50 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         res.setHeader("Cache-Control", "no-store");
         const result = await vocaleoRoute(method, pathname, () => readJsonLimited(req, 4 * 1024));
         return sendJson(res, result.status, result.body);
+      }
+      if (pathname.startsWith("/integrations/workbench/")) {
+        res.setHeader("Cache-Control", "no-store");
+        let parsedBody = null;
+        const readBodyOnce = async () => {
+          if (parsedBody === null) parsedBody = await readJsonLimited(req, 16 * 1024);
+          return parsedBody;
+        };
+        const result = await workbenchRoute(method, pathname, readBodyOnce);
+        if (!result) return sendJson(res, 404, { error: "Unknown Workbench route." });
+        let body = result.body;
+        // When a paired desktop worker (e.g. spencer-mac) receives fresh Workbench
+        // desktop auth from its local Workbench plugin, best-effort forward it to
+        // the paired main hub using the desktop owner-proxy grant so the main
+        // OpenAGI hub stays authenticated to Workbench too.
+        if (
+          method === "POST"
+          && (pathname === "/integrations/workbench/auth" || pathname === "/integrations/workbench/disconnect")
+          && result.status === 200
+          && !mobileProfile
+          && !req.headers["x-openagi-main-hop"]
+        ) {
+          const pairing = readNodeConfig(dataDir);
+          if (pairing?.remote && pairing.nodeEnrollmentConfirmed === true && pairing.ownerProxyToken && localIdentity?.nodeId) {
+            try {
+              const origin = pinnedRemoteOrigin(pairing.remote, { allowInsecureRemote: allowInsecureNodeRelay });
+              const fwd = await fetch(`${origin}${pathname}`, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  authorization: `Bearer ${pairing.ownerProxyToken}`,
+                  "x-openagi-node-id": localIdentity.nodeId,
+                  "x-openagi-main-hop": "1"
+                },
+                body: JSON.stringify(parsedBody ?? {}),
+                signal: AbortSignal.timeout(8000)
+              });
+              body = { ...body, forwardedToMain: { ok: fwd.ok, status: fwd.status } };
+            } catch (err) {
+              body = { ...body, forwardedToMain: { ok: false, error: err?.message || "forward failed" } };
+            }
+          }
+        }
+        return sendJson(res, result.status, body);
       }
       if (method === "GET" && pathname === "/outreach/feed") {
         const since = Number(url.searchParams.get("since") ?? 0);

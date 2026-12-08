@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { SUPERVISOR_PREFIX, openReadOnlyDb, parseJsonLines, readTail, redactSecrets, toIso } from "./contracts.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 import { isOwnerText } from "./sources/claude.js";
+import { readWorkbenchTranscript } from "./sources/workbench.js";
 
 const READ_BYTES = 1024 * 1024;
 const MAX_MESSAGES = 80;
@@ -160,6 +161,21 @@ function findLinkedTranscript(thread, config) {
 }
 
 export async function readThreadConversation(thread, config) {
+  if (thread.kind === "workbench") {
+    const conv = thread.meta?.conversation ?? [];
+    if (conv.length) return boundConversation(conv, false);
+    try {
+      const live = await readWorkbenchTranscript(config, thread.id ?? thread.key, { limit: 40 });
+      if (live?.messages?.length) {
+        return boundConversation(live.messages.map((m) => ({
+          role: m.role === "assistant" ? "assistant" : "user",
+          text: m.text,
+          at: m.at
+        })), false);
+      }
+    } catch { /* fall back to lastExchange */ }
+    return lastExchange(thread, "Workbench transcript not yet loaded.");
+  }
   if (thread.kind === "paseo") {
     const conv = thread.meta?.conversation ?? [];
     if (conv.length) return boundConversation(conv, true);
