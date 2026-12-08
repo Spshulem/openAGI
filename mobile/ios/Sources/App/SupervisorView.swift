@@ -2765,9 +2765,12 @@ private struct SupervisorCardDeckView: View {
 
     @State private var revealedPlanCardIDs: Set<String> = []
     @State private var detailsContentHeight: CGFloat = 0
-    // The body shows about three lines until "More" is tapped.
+    // The body shows about three lines until "More" is tapped. Both sizes
+    // follow Dynamic Type: a fixed 66 pt cut the text mid-line at larger
+    // sizes, under a fade shorter than one line.
     @State private var detailsExpanded = false
-    private let collapsedDetailsHeight: CGFloat = 66
+    @ScaledMetric(relativeTo: .subheadline) private var collapsedDetailsHeight: CGFloat = 66
+    @ScaledMetric(relativeTo: .subheadline) private var previewFadeHeight: CGFloat = 26
     @State private var walkthrough: QuestionWalkthroughStart?
     @State private var draftsVersion = 0
 
@@ -2958,7 +2961,7 @@ private struct SupervisorCardDeckView: View {
                 if !detailsExpanded && detailsContentHeight > collapsedDetailsHeight + 2 {
                     LinearGradient(colors: [Theme.surface.opacity(0), Theme.surface],
                                    startPoint: .top, endPoint: .bottom)
-                        .frame(height: 18)
+                        .frame(height: previewFadeHeight)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
