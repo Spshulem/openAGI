@@ -109,6 +109,10 @@ final class FleetConsumer: ObservableObject {
   /// if nothing newer started or landed meanwhile, so a slow GET can never
   /// overwrite the state an answer or a scan just returned.
   private var generation: UInt64 = 0
+  /// Monotonic revisions & fetch timestamp for O(1) SwiftUI derived-state cache invalidation.
+  private(set) var stateRevision: UInt64 = 0
+  private(set) var hierarchyRevision: UInt64 = 0
+  private(set) var lastFetchedAt: Date? = nil
   /// Depth counter, not a Bool: overlapping refreshes each own one decrement.
   private var loadingDepth = 0
   /// True when `lastError` came from a refresh, so the next good refresh may
@@ -546,6 +550,7 @@ final class FleetConsumer: ObservableObject {
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       guard (200..<300).contains(code) else { return }
       if let decoded = try? JSONDecoder().decode(FleetHierarchyResponse.self, from: data) {
+        hierarchyRevision &+= 1
         hierarchyProjects = decoded.projects
       }
     } catch {
@@ -1555,6 +1560,8 @@ final class FleetConsumer: ObservableObject {
 
   func apply(_ state: FleetState) {
     generation &+= 1
+    stateRevision &+= 1
+    lastFetchedAt = Date()
     let open = Set(state.questions.map(\.id))
     // A timed-out answer whose question has since closed: say so, since its
     // row (and the "may still be sending" note in it) is about to go.
@@ -1638,6 +1645,8 @@ final class FleetConsumer: ObservableObject {
   /// No supervisor on this daemon at all: no tab, even mid-visit.
   private func clearState() {
     generation &+= 1
+    stateRevision &+= 1
+    lastFetchedAt = nil
     questions = []
     openQuestionIDs = []
     cardBriefs = [:]

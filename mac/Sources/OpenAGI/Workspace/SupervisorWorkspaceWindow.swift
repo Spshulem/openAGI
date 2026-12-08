@@ -314,6 +314,27 @@ struct SupervisorWorkspaceView: View {
   @State private var showPulseAgentsPopover: Bool = false
   @State private var requestedScrollMessageID: String? = nil
   @State private var highlightedMessageID: String? = nil
+  @State private var cachedChatPulse: SupervisorChatPulseSnapshot = .init(pendingApprovals: [], workingAgents: [])
+  @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
+  @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
+  @State private var cachedThreadsByKey: [String: FleetThread] = [:]
+
+  private var pulseCacheKey: String {
+    SupervisorChatPulseCalculator.cacheKey(
+      messages: supervisor.messages,
+      threads: fleet.threads,
+      fleetRevision: fleet.stateRevision,
+      lastFetchedAt: fleet.lastFetchedAt
+    )
+  }
+
+  private var fleetWatchesCacheKey: String {
+    "\(fleet.stateRevision):\(fleet.threads.count):\(fleet.questions.count):\(fleet.lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0)"
+  }
+
+  private var sessionBriefsCacheKey: String {
+    "\(fleet.stateRevision):\(fleet.hierarchyRevision):\(fleet.threads.count):\(fleet.hierarchyProjects.count):\(fleet.lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0)"
+  }
 
   private var activeChannel: WorkspaceChannel {
     nav.selectedChannel ?? .general
@@ -440,6 +461,10 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var sessionBriefs: [SupervisorSessionBrief] {
+    cachedSessionBriefs
+  }
+
+  private func computeSessionBriefs() -> [SupervisorSessionBrief] {
     var hierarchyMetaByKey: [String: (project: String, theme: String?)] = [:]
     for proj in fleet.hierarchyProjects {
       for th in proj.themes {
@@ -879,6 +904,19 @@ struct SupervisorWorkspaceView: View {
     .onChange(of: hostWindow) { _, win in
       win?.backgroundColor = appearance.canvasNSColor
       win?.appearance = appearance.nsAppearance
+    }
+    .onChange(of: pulseCacheKey, initial: true) { _, _ in
+      cachedChatPulse = SupervisorChatPulseCalculator.compute(
+        messages: supervisor.messages,
+        threads: fleet.threads
+      )
+    }
+    .onChange(of: fleetWatchesCacheKey, initial: true) { _, _ in
+      cachedThreadsByKey = SupervisorDispatchedAgentResolver.indexThreads(fleet.threads)
+      cachedBackgroundWatches = computeBackgroundWatches()
+    }
+    .onChange(of: sessionBriefsCacheKey, initial: true) { _, _ in
+      cachedSessionBriefs = computeSessionBriefs()
     }
     .onChange(of: waitingTotal) { _, count in
       AppDelegate.updateDockBadge(count: count)
@@ -1993,8 +2031,7 @@ struct SupervisorWorkspaceView: View {
                   .padding(.horizontal, 10)
                   .padding(.vertical, 6)
                   .background(appearance.elevated, in: Capsule())
-                  .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.75))
-                  .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+                  .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 18)
@@ -3969,8 +4006,7 @@ struct SupervisorWorkspaceView: View {
               .padding(.horizontal, 10)
               .padding(.vertical, 6)
               .background(appearance.elevated, in: Capsule())
-              .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.75))
-              .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+              .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .padding(.trailing, 18)
@@ -4791,32 +4827,38 @@ struct SupervisorWorkspaceView: View {
       // Where the current turn stands, from main's own record of it
       // (whichever device sent it, streaming here or not) and this Mac's
       // send: working / slow / stalled / waiting / reconnecting / offline.
-      // Ticks each second so its time stays current.
-      TimelineView(.periodic(from: .now, by: 1)) { context in
-        let status = supervisor.turnStatus(now: context.date)
-        if supervisor.isSending || status.isActive {
-          // The transcript may already hold this reply (a sync mid-stream):
-          // then only the status line shows, never a second copy.
-          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
-            if supervisor.isSending, let liveText = supervisor.liveReplyText {
-              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
-            }
-            if status.isActive {
-              SupervisorTurnStatusRow(status: status)
-            } else {
-              HStack(spacing: 8) {
-                ProgressView()
-                  .controlSize(.small)
-                Text(sendingStageLabel)
-                  .font(WorkspaceTheme.Typography.caption)
-                  .foregroundStyle(WorkspaceTheme.muted)
+      // Only mount the 1 Hz TimelineView when a send or hub turn is active so
+      // idle sessions incur zero per-second SwiftUI layout wakeups.
+      if SupervisorTimelineGating.shouldTickTurnStatus(
+        isSending: supervisor.isSending,
+        turnStatusActive: supervisor.turnStatus(now: Date()).isActive
+      ) {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          let status = supervisor.turnStatus(now: context.date)
+          if supervisor.isSending || status.isActive {
+            // The transcript may already hold this reply (a sync mid-stream):
+            // then only the status line shows, never a second copy.
+            VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+              if supervisor.isSending, let liveText = supervisor.liveReplyText {
+                WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+              }
+              if status.isActive {
+                SupervisorTurnStatusRow(status: status)
+              } else {
+                HStack(spacing: 8) {
+                  ProgressView()
+                    .controlSize(.small)
+                  Text(sendingStageLabel)
+                    .font(WorkspaceTheme.Typography.caption)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                }
+              }
+              if !supervisor.liveTurnSteps.isEmpty {
+                liveWorkTracePill(steps: supervisor.liveTurnSteps, now: context.date)
               }
             }
-            if !supervisor.liveTurnSteps.isEmpty {
-              liveWorkTracePill(steps: supervisor.liveTurnSteps, now: context.date)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
       Color.clear.frame(height: 20)
@@ -4873,7 +4915,11 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func assistantDocumentRow(_ msg: SyncedSupervisorMessage, showsActions: Bool) -> some View {
-    let dispatchedAgents = SupervisorDispatchedAgentResolver.resolve(for: msg, threads: fleet.threads)
+    let dispatchedAgents = SupervisorDispatchedAgentResolver.resolve(
+      for: msg,
+      threads: fleet.threads,
+      threadsByKey: cachedThreadsByKey
+    )
     let messagePreview = Self.compactReplyPreview(msg.text)
 
     return VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
@@ -5114,6 +5160,10 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var backgroundWatches: [SupervisorBackgroundWatch] {
+    cachedBackgroundWatches
+  }
+
+  private func computeBackgroundWatches() -> [SupervisorBackgroundWatch] {
     var out: [SupervisorBackgroundWatch] = []
     var seenThreads = Set<String>()
 
@@ -6011,7 +6061,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var chatPulseSnapshot: SupervisorChatPulseSnapshot {
-    SupervisorChatPulseCalculator.compute(messages: supervisor.messages, threads: fleet.threads)
+    cachedChatPulse
   }
 
   @ViewBuilder

@@ -72,14 +72,19 @@ struct SupervisorQueueTray: View {
             }
           }
           // What these wait behind, and how long it has been running (main's
-          // own record, so it holds whichever device sent it).
-          TimelineView(.periodic(from: .now, by: 1)) { context in
-            if let behind = supervisor.waitingBehindLine(now: context.date) {
-              Text(behind)
-                .font(WorkspaceTheme.Typography.caption)
-                .foregroundStyle(appearance.muted)
-                .lineLimit(2)
-                .accessibilityIdentifier("supervisor-queue-waiting-behind")
+          // own record, so it holds whichever device sent it). Only mount a 1 Hz
+          // TimelineView while a running turn is actually shown so idle queues never tick.
+          if SupervisorTimelineGating.shouldTickQueueWaitingBehind(
+            hasWaitingBehind: supervisor.waitingBehindLine(now: Date()) != nil
+          ) {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+              if let behind = supervisor.waitingBehindLine(now: context.date) {
+                Text(behind)
+                  .font(WorkspaceTheme.Typography.caption)
+                  .foregroundStyle(appearance.muted)
+                  .lineLimit(2)
+                  .accessibilityIdentifier("supervisor-queue-waiting-behind")
+              }
             }
           }
           if let running = supervisor.hubRunning, running.mine != true {
@@ -195,61 +200,63 @@ struct SupervisorQueueTray: View {
       }
       .accessibilityAddTraits(.isHeader)
 
-      TimelineView(.periodic(from: .now, by: 1)) { context in
-        VStack(alignment: .leading, spacing: 4) {
-          ForEach(parallelItems) { item in
-            let expanded = expandedParallelIds.contains(item.requestId)
-            VStack(alignment: .leading, spacing: 4) {
-              HStack(spacing: 8) {
-                ProgressView()
-                  .controlSize(.mini)
-                  .tint(WorkspaceTheme.live)
-                VStack(alignment: .leading, spacing: 1) {
-                  Text(item.text)
-                    .font(WorkspaceTheme.Typography.caption)
-                    .foregroundStyle(WorkspaceTheme.ink)
-                    .lineLimit(expanded ? 8 : 1)
-                  Text(supervisor.progressLine(for: item.requestId, now: context.date))
-                    .font(.caption2)
-                    .foregroundStyle(WorkspaceTheme.live)
+      if SupervisorTimelineGating.shouldTickParallelLanes(parallelCount: parallelItems.count) {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          VStack(alignment: .leading, spacing: 4) {
+            ForEach(parallelItems) { item in
+              let expanded = expandedParallelIds.contains(item.requestId)
+              VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                  ProgressView()
+                    .controlSize(.mini)
+                    .tint(WorkspaceTheme.live)
+                  VStack(alignment: .leading, spacing: 1) {
+                    Text(item.text)
+                      .font(WorkspaceTheme.Typography.caption)
+                      .foregroundStyle(WorkspaceTheme.ink)
+                      .lineLimit(expanded ? 8 : 1)
+                    Text(supervisor.progressLine(for: item.requestId, now: context.date))
+                      .font(.caption2)
+                      .foregroundStyle(WorkspaceTheme.live)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  if let count = item.attachmentCount, count > 0 {
+                    Text("\(count) img")
+                      .font(.caption2)
+                      .foregroundStyle(WorkspaceTheme.muted)
+                  }
+                  Button(expanded ? "Less" : "Details") {
+                    if expanded {
+                      expandedParallelIds.remove(item.requestId)
+                    } else {
+                      expandedParallelIds.insert(item.requestId)
+                    }
+                  }
+                  .buttonStyle(.borderless)
+                  .font(.caption2.weight(.medium))
+                  .foregroundStyle(WorkspaceTheme.muted)
+                  Button("Stop") {
+                    Task { await supervisor.stopParallelTurn(requestId: item.requestId) }
+                  }
+                  .buttonStyle(.borderless)
+                  .font(.caption2.weight(.medium))
+                  .foregroundStyle(WorkspaceTheme.caution)
+                  .help("Stop only this parallel worker without interrupting the primary turn.")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if let count = item.attachmentCount, count > 0 {
-                  Text("\(count) img")
+                if expanded {
+                  Text("Merges back into General automatically once finished.")
                     .font(.caption2)
                     .foregroundStyle(WorkspaceTheme.muted)
                 }
-                Button(expanded ? "Less" : "Details") {
-                  if expanded {
-                    expandedParallelIds.remove(item.requestId)
-                  } else {
-                    expandedParallelIds.insert(item.requestId)
-                  }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(WorkspaceTheme.muted)
-                Button("Stop") {
-                  Task { await supervisor.stopParallelTurn(requestId: item.requestId) }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(WorkspaceTheme.caution)
-                .help("Stop only this parallel worker without interrupting the primary turn.")
               }
-              if expanded {
-                Text("Merges back into General automatically once finished.")
-                  .font(.caption2)
-                  .foregroundStyle(WorkspaceTheme.muted)
-              }
+              .padding(.horizontal, 10)
+              .padding(.vertical, 6)
+              .background(WorkspaceTheme.live.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+              .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                  .strokeBorder(WorkspaceTheme.live.opacity(0.28), lineWidth: 1)
+              )
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(WorkspaceTheme.live.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-              RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(WorkspaceTheme.live.opacity(0.28), lineWidth: 1)
-            )
           }
         }
       }

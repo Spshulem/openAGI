@@ -43,7 +43,7 @@ final class ScreenCapturer {
   /// Last fail-closed skip reason, so the log records a change of state rather
   /// than the same line every 5 seconds.
   private var lastSkipReason: String?
-  private let ocrQueue = DispatchQueue(label: "openagi.capture.ocr")
+  private let ocrQueue = DispatchQueue(label: "openagi.capture.ocr", qos: .background)
   private var thumbnailsDir: URL {
     let dir = CaptureSettings.captureDir.appendingPathComponent("thumbnails", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -294,7 +294,7 @@ final class ScreenCapturer {
       let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
       let ocrImage = Self.ownedCopyForOCR(cgImage)
       let text: String = await withCheckedContinuation { cont in
-        ocrQueue.async {
+        ocrQueue.async(qos: .userInitiated) {
           Self.runOcr(image: ocrImage) { ocrText, _ in cont.resume(returning: ocrText) }
         }
       }
@@ -346,32 +346,34 @@ final class ScreenCapturer {
   // nonisolated: OCR deliberately runs on ocrQueue, off the main actor —
   // it touches no actor state (Vision request + completion callback only).
   nonisolated private static func runOcr(image: CGImage, completion: @escaping (String, Double) -> Void) {
-    let req = VNRecognizeTextRequest { request, error in
-      if let error { OCRErrorLog.shared.note("text recognition failed: \(error.localizedDescription)") }
-      let observations = request.results as? [VNRecognizedTextObservation] ?? []
-      var pieces: [String] = []
-      var confSum = 0.0
-      var n = 0
-      for o in observations {
-        if let cand = o.topCandidates(1).first {
-          pieces.append(cand.string)
-          confSum += Double(cand.confidence)
-          n += 1
+    autoreleasepool {
+      let req = VNRecognizeTextRequest { request, error in
+        if let error { OCRErrorLog.shared.note("text recognition failed: \(error.localizedDescription)") }
+        let observations = request.results as? [VNRecognizedTextObservation] ?? []
+        var pieces: [String] = []
+        var confSum = 0.0
+        var n = 0
+        for o in observations {
+          if let cand = o.topCandidates(1).first {
+            pieces.append(cand.string)
+            confSum += Double(cand.confidence)
+            n += 1
+          }
         }
+        let text = pieces.joined(separator: "\n")
+        let avg = n > 0 ? confSum / Double(n) : 0
+        OCRErrorLog.shared.noteResult(empty: n == 0)
+        completion(text, avg)
       }
-      let text = pieces.joined(separator: "\n")
-      let avg = n > 0 ? confSum / Double(n) : 0
-      OCRErrorLog.shared.noteResult(empty: n == 0)
-      completion(text, avg)
-    }
-    req.recognitionLevel = .accurate
-    req.usesLanguageCorrection = true
-    let handler = VNImageRequestHandler(cgImage: image, options: [:])
-    do {
-      try handler.perform([req])
-    } catch {
-      OCRErrorLog.shared.note("text recognition could not run: \(error.localizedDescription)")
-      completion("", 0)
+      req.recognitionLevel = .accurate
+      req.usesLanguageCorrection = true
+      let handler = VNImageRequestHandler(cgImage: image, options: [:])
+      do {
+        try handler.perform([req])
+      } catch {
+        OCRErrorLog.shared.note("text recognition could not run: \(error.localizedDescription)")
+        completion("", 0)
+      }
     }
   }
 
@@ -388,21 +390,23 @@ final class ScreenCapturer {
   }
 
   private func saveThumbnail(image: NSImage, to path: String, maxWidth: CGFloat, quality: Double) -> Bool {
-    guard let tiff = image.tiffRepresentation,
-          let rep = NSBitmapImageRep(data: tiff) else { return false }
-    let size = rep.size
-    let scale = min(1, maxWidth / size.width)
-    let newSize = NSSize(width: size.width * scale, height: size.height * scale)
+    autoreleasepool {
+      guard let tiff = image.tiffRepresentation,
+            let rep = NSBitmapImageRep(data: tiff) else { return false }
+      let size = rep.size
+      let scale = min(1, maxWidth / size.width)
+      let newSize = NSSize(width: size.width * scale, height: size.height * scale)
 
-    let resized = NSImage(size: newSize)
-    resized.lockFocus()
-    image.draw(in: NSRect(origin: .zero, size: newSize), from: .zero, operation: .copy, fraction: 1.0)
-    resized.unlockFocus()
+      let resized = NSImage(size: newSize)
+      resized.lockFocus()
+      image.draw(in: NSRect(origin: .zero, size: newSize), from: .zero, operation: .copy, fraction: 1.0)
+      resized.unlockFocus()
 
-    guard let resizedTiff = resized.tiffRepresentation,
-          let resizedRep = NSBitmapImageRep(data: resizedTiff) else { return false }
-    guard let data = resizedRep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else { return false }
-    return (try? data.write(to: URL(fileURLWithPath: path))) != nil
+      guard let resizedTiff = resized.tiffRepresentation,
+            let resizedRep = NSBitmapImageRep(data: resizedTiff) else { return false }
+      guard let data = resizedRep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else { return false }
+      return (try? data.write(to: URL(fileURLWithPath: path))) != nil
+    }
   }
 
   static func frontmostWindowTitle() -> String? {

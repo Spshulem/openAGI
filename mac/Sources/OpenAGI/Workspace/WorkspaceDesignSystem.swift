@@ -702,6 +702,11 @@ private final class ParsedMarkdownBox: NSObject {
   init(_ blocks: [WorkspaceMarkdownBlock]) { self.blocks = blocks }
 }
 
+private final class ParsedInlineMarkdownBox: NSObject {
+  let attributed: AttributedString
+  init(_ attributed: AttributedString) { self.attributed = attributed }
+}
+
 enum WorkspaceMarkdownParser {
   private static let cache: NSCache<NSString, ParsedMarkdownBox> = {
     let c = NSCache<NSString, ParsedMarkdownBox>()
@@ -947,9 +952,29 @@ enum WorkspaceMarkdownParser {
     return String(line[line.index(after: afterDot)...])
   }
 
+  private static let inlineOptions = AttributedString.MarkdownParsingOptions(
+    interpretedSyntax: .inlineOnlyPreservingWhitespace
+  )
+
+  private static let inlineCache: NSCache<NSString, ParsedInlineMarkdownBox> = {
+    let c = NSCache<NSString, ParsedInlineMarkdownBox>()
+    c.countLimit = 800
+    c.totalCostLimit = 4 * 1024 * 1024
+    return c
+  }()
+
   static func inline(_ raw: String) -> AttributedString {
-    let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    return (try? AttributedString(markdown: raw, options: options)) ?? AttributedString(raw)
+    if raw.isEmpty { return AttributedString() }
+    let cacheable = raw.utf8.count <= 16_384
+    let key = cacheable ? (raw as NSString) : nil
+    if let key, let cached = inlineCache.object(forKey: key) {
+      return cached.attributed
+    }
+    let parsed = (try? AttributedString(markdown: raw, options: inlineOptions)) ?? AttributedString(raw)
+    if let key {
+      inlineCache.setObject(ParsedInlineMarkdownBox(parsed), forKey: key, cost: max(1, raw.utf8.count))
+    }
+    return parsed
   }
 }
 
