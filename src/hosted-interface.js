@@ -446,6 +446,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
     }),
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+    nodeRegistry,
+    supervisorStore: () => runtime.agentHost?.store ?? channels?.agentHost?.store ?? null,
+    fleetSupervisor: () => runtime.fleetSupervisor ?? null,
     localHostNodeId: () => localIdentity.nodeId,
     importerOptions: () => options.codingImporterOptions ?? {},
     failoverCallbacks: () => {

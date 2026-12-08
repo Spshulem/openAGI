@@ -8,11 +8,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createCanonicalId, provenanceKey } from "./store.js";
-import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
+import { SUPPORTED_SOURCES, candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
 import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, scanCodexSource } from "./importers/codex.js";
 import { classifyClaudeExecutability, claudeSessionExistsSync, readLiveClaudePeers, scanClaudeSource } from "./importers/claude.js";
 import { scanConductorSource } from "./importers/conductor.js";
+import { scanAntigravitySource } from "./importers/antigravity.js";
+import { scanOpencodeSource } from "./importers/opencode.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const CODING_IMPORT_CAPABILITY_ID = "coding-import";
@@ -208,7 +210,7 @@ export function createCodingImportCapability({
   const resolveClaudeBin = () => (claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable));
 
   async function buildSession({ jobId, sources, selection, watermarks = {}, maxRecordBytes = MAX_REMOTE_CHUNK_BYTES }) {
-    const activeSources = Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude", "conductor"];
+    const activeSources = Array.isArray(sources) && sources.length ? sources : [...SUPPORTED_SOURCES];
     const sinceMs = selection?.since ? (Date.parse(selection.since) || 0) : 0;
     const includeArchived = selection?.includeArchived !== false;
     const scans = [];
@@ -249,7 +251,7 @@ export function createCodingImportCapability({
       }));
     }
     if (activeSources.includes("conductor")) {
-      const hasExplicitOtherRoots = Boolean(roots.paseoHome || roots.codexHome || roots.claudeHome);
+      const hasExplicitOtherRoots = Boolean(roots.paseoHome || roots.codexHome || roots.claudeHome || roots.antigravityDir || roots.opencodeDir);
       const hasConductorRoot = roots.conductorDir !== undefined || roots.conductorWorkspacesDir !== undefined || roots.conductorDb !== undefined;
       const conductorExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("conductor");
       const isolateConductor = hasExplicitOtherRoots && !hasConductorRoot && !conductorExplicitlyRequested;
@@ -263,6 +265,44 @@ export function createCodingImportCapability({
             }),
         codexHome: roots.codexHome,
         claudeHome: roots.claudeHome,
+        hostNodeId,
+        includeArchived,
+        includeThinking: selection?.includeThinking === true,
+        sinceMs
+      }));
+    }
+    if (activeSources.includes("antigravity")) {
+      const hasExplicitOtherRoots = Boolean(
+        roots.paseoHome || roots.codexHome || roots.claudeHome
+        || roots.conductorDir || roots.conductorWorkspacesDir || roots.conductorDb
+        || roots.opencodeDir
+      );
+      const hasAntigravityRoot = roots.antigravityDir !== undefined;
+      const antigravityExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("antigravity");
+      const isolateAntigravity = hasExplicitOtherRoots && !hasAntigravityRoot && !antigravityExplicitlyRequested;
+      scans.push(await scanAntigravitySource({
+        ...(isolateAntigravity
+          ? { antigravityDir: null }
+          : (roots.antigravityDir !== undefined ? { antigravityDir: roots.antigravityDir } : {})),
+        hostNodeId,
+        includeArchived,
+        includeThinking: selection?.includeThinking === true,
+        sinceMs
+      }));
+    }
+    if (activeSources.includes("opencode")) {
+      const hasExplicitOtherRoots = Boolean(
+        roots.paseoHome || roots.codexHome || roots.claudeHome
+        || roots.conductorDir || roots.conductorWorkspacesDir || roots.conductorDb
+        || roots.antigravityDir
+      );
+      const hasOpencodeRoot = roots.opencodeDir !== undefined;
+      const opencodeExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("opencode");
+      const isolateOpencode = hasExplicitOtherRoots && !hasOpencodeRoot && !opencodeExplicitlyRequested;
+      scans.push(await scanOpencodeSource({
+        ...(isolateOpencode
+          ? { opencodeDir: null }
+          : (roots.opencodeDir !== undefined ? { opencodeDir: roots.opencodeDir } : {})),
         hostNodeId,
         includeArchived,
         includeThinking: selection?.includeThinking === true,
@@ -494,6 +534,18 @@ export function createCodingImportCapability({
               historyOnlyReason: archived ? "archived" : "conductor_hosted"
             };
           }
+          if (runner === "antigravity") {
+            return {
+              executionState: "history_only",
+              historyOnlyReason: archived ? "archived" : "antigravity_hosted"
+            };
+          }
+          if (runner === "opencode") {
+            return {
+              executionState: "history_only",
+              historyOnlyReason: archived ? "archived" : "opencode_hosted"
+            };
+          }
           if (runner === "paseo") {
             return archived
               ? { executionState: "history_only", historyOnlyReason: "paseo_archived" }
@@ -590,7 +642,7 @@ export async function pullRemoteImport({
   store,
   dispatch,
   hostNodeId,
-  sources = ["paseo", "codex", "claude"],
+  sources = [...SUPPORTED_SOURCES],
   selection = {},
   maxChunkBytes = MAX_REMOTE_CHUNK_BYTES,
   jobId = null,
@@ -602,7 +654,7 @@ export async function pullRemoteImport({
 
   // Gather compact watermarks scoped to the requested sources so outbound node
   // commands stay strictly beneath the 256 KiB NodeControlBroker transport cap.
-  const activeSourceSet = new Set(Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"]);
+  const activeSourceSet = new Set(Array.isArray(sources) && sources.length ? sources : [...SUPPORTED_SOURCES]);
   const includeThinking = selection?.includeThinking === true;
   const MAX_WATERMARK_BATCH_BYTES = 64_000;
   const buildFilteredWatermarks = () => {

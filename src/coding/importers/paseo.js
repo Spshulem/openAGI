@@ -61,7 +61,7 @@ export function extractPaseoAliases(record) {
       const unwrapped = unwrapAntigravityPluginSessionId(rawId);
       if (unwrapped) push("antigravity", unwrapped);
       else if (rawProvider === "antigravity" || rawProvider === "agy") push("antigravity", rawId);
-    } else if (["codex", "claude"].includes(rawProvider)) {
+    } else if (["codex", "claude", "opencode"].includes(rawProvider)) {
       push(rawProvider, rawId);
     }
   }
@@ -69,7 +69,7 @@ export function extractPaseoAliases(record) {
   const labels = record?.labels && typeof record.labels === "object" ? record.labels : {};
   const migSrc = labels["migration.source"];
   const migId = labels["migration.sourceId"];
-  if (["codex", "claude", "conductor", "antigravity"].includes(String(migSrc ?? "").toLowerCase()) && migId) {
+  if (["codex", "claude", "conductor", "antigravity", "opencode"].includes(String(migSrc ?? "").toLowerCase()) && migId) {
     push(migSrc, migId);
   }
   return aliases;

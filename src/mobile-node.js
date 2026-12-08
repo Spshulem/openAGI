@@ -154,6 +154,7 @@ const EXACT = new Set([
   "POST /auth/chatgpt/signout",
   // Unified Coding Workspace (Phase 1: Projects -> Chats, search, history, import preview/run).
   // POST /coding/api/export stays owner-only and is deliberately absent here.
+  "GET /coding/api/discover",
   "GET /coding/api/projects",
   "GET /coding/api/workspaces",
   "GET /coding/api/chats",

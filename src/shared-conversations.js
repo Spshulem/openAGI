@@ -1,6 +1,7 @@
 import { imageHistoryPreview } from "./message-attachments.js";
 import { createHash, randomUUID } from "node:crypto";
 import { lifelogState, moments } from "./conversation-lifelog.js";
+import { sanitizeDispatchedAgents } from "./dispatched-agents.js";
 
 // One conversation per thread for every paired device (phones and G2s). The
 // session ids are fixed and never derived from anything a client sends, so a
@@ -184,7 +185,8 @@ export function appendSharedThreadMessages(
           ...(item.proactiveMeta.agentReviewed === true ? { agentReviewed: true } : {})
         }
       : null;
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta });
+    const dispatchedAgents = role === "assistant" ? sanitizeDispatchedAgents(item.dispatchedAgents) : [];
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, dispatchedAgents });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -204,6 +206,7 @@ export function appendSharedThreadMessages(
       metadata: {
         thread,
         ...(entry.proactive ? { proactive: true, ...(entry.proactiveMeta ? { proactiveMeta: entry.proactiveMeta } : {}) } : {}),
+        ...(entry.role === "assistant" && entry.dispatchedAgents?.length ? { dispatchedAgents: entry.dispatchedAgents } : {}),
         ...(entry.role === "user" && typeof entry.sourceName === "string" && entry.sourceName.trim()
           ? { sourceName: entry.sourceName.trim().slice(0, 80) }
           : {}),
@@ -235,8 +238,14 @@ function projectMessage(m) {
     ...(!user && typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
       ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
     ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
-    ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {})
+    ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {}),
+    ...(!user ? projectDispatchedAgents(m.metadata?.dispatchedAgents ?? m.dispatchedAgents) : {})
   };
+}
+
+function projectDispatchedAgents(rawList) {
+  const agents = sanitizeDispatchedAgents(rawList);
+  return agents.length ? { dispatchedAgents: agents } : {};
 }
 
 // A reply's tool use, names and outcome only: never arguments or results.
