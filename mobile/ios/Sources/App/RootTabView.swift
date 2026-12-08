@@ -7,6 +7,7 @@ import SupervisorChannelsKit
 // besides the tab names themselves.
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.themeAccentPalette) private var accentPalette
     @State private var model: AppModel
     @AppStorage("workspace.chatPaneOpen") private var chatPaneOpen = false
     // A verified-outcome alert's catch-up, once loaded.
@@ -68,7 +69,7 @@ struct RootTabView: View {
 
     var body: some View {
         nativeTabs
-        .tint(Theme.live)
+        .tint(accentPalette.color)
         .environment(model)
         .alert("Switch to another OpenAGI?", isPresented: switchAlertShown) {
             Button("Switch", role: .destructive) {

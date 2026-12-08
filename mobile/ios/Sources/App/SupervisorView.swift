@@ -26,6 +26,8 @@ struct SupervisorView: View {
     var onOpenModel: (() -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
     @Environment(AppModel.self) private var model
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
 
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
@@ -372,6 +374,8 @@ struct SupervisorView: View {
     }
 
     var body: some View {
+        let _ = surfaceSchema
+        let _ = accentPalette
         // The supervisor watches coding agents, CI and builds on a Mac. The
         // agent on this iPhone has none of those to watch.
         if model.isOnPhone {
@@ -415,7 +419,9 @@ struct SupervisorView: View {
                         Button {
                             model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
                         } label: {
-                            Label("Projects", systemImage: model.workspaceChannel == .projects ? "folder.fill" : "folder")
+                            Image(systemName: "folder")
+                                .font(.system(size: Theme.iconSize, weight: .regular))
+                                .foregroundStyle(model.workspaceChannel == .projects ? Theme.ink : Theme.muted)
                         }
                         .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
                         .accessibilityIdentifier("supervisor-projects-toolbar-button")
@@ -1171,7 +1177,7 @@ struct SupervisorView: View {
                 .disabled(batchBusy || busyCardID != nil)
             }
 
-            Button("Projects", systemImage: "folder.badge.gearshape") {
+            Button("Projects", systemImage: "folder") {
                 activeSheet = .codingWorkspace
             }
             .accessibilityIdentifier("supervisor-coding-projects-button")
@@ -1691,8 +1697,8 @@ struct SupervisorView: View {
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(isSelected ? Color.accentColor : Theme.surface, in: Capsule())
-                            .foregroundStyle(isSelected ? Color.white : Theme.ink)
+                            .background(isSelected ? Theme.ink : Theme.surface, in: Capsule())
+                            .foregroundStyle(isSelected ? Theme.canvas : Theme.ink)
                     }
                     .buttonStyle(.plain)
                 }
@@ -3557,6 +3563,8 @@ private struct ActiveSessionsSheet: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
     @State private var browseMode: BoardBrowseMode
     @State private var query = ""
     @State private var searchHits: [FleetSearchHit] = []
@@ -3775,7 +3783,9 @@ private struct ActiveSessionsSheet: View {
     }
 
     private func sessionsList(isWide: Bool) -> some View {
-        List {
+        let _ = surfaceSchema
+        let _ = accentPalette
+        return List {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     if let state {
@@ -3785,7 +3795,9 @@ private struct ActiveSessionsSheet: View {
                                 .foregroundStyle(Theme.muted)
                             Spacer()
                             Button(scanning ? "Scanning…" : "Scan now") { onScan() }
-                                .font(Theme.Typography.caption.weight(.semibold))
+                                .font(Theme.Typography.caption.weight(.medium))
+                                .foregroundStyle(Theme.muted)
+                                .buttonStyle(.plain)
                                 .disabled(scanning)
                         }
                     }
@@ -3793,16 +3805,25 @@ private struct ActiveSessionsSheet: View {
                     // #activity, projects) are the one switcher, and Tasks
                     // has its own tab.
                 }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 2, leading: 14, bottom: 2, trailing: 14))
             }
 
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Section("Search across all sessions") {
                     if isSearching && searchHits.isEmpty {
                         ProgressView("Searching transcripts…")
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     } else if let searchError {
                         Text(searchError).font(.footnote).foregroundStyle(Theme.muted)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     } else if searchHits.isEmpty {
                         Text("No matching sessions found.").font(.footnote).foregroundStyle(Theme.muted)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     } else {
                         ForEach(searchHits) { hit in
                             let resolvedHit = resolveThread(
@@ -3816,7 +3837,8 @@ private struct ActiveSessionsSheet: View {
                                 prRef: hit.prRef,
                                 live: hit.live
                             )
-                            HStack(spacing: 8) {
+                            let isSelected = isWide && inspectedThread?.key == resolvedHit.key
+                            HStack(spacing: 6) {
                                 Button {
                                     selectThread(resolvedHit, isWide: isWide)
                                 } label: {
@@ -3833,24 +3855,29 @@ private struct ActiveSessionsSheet: View {
                                         health: presentation.health,
                                         relativeTime: presentation.relativeTime,
                                         subtitle: hitSubtitle.isEmpty ? presentation.subtitle : hitSubtitle,
-                                        attentionPill: presentation.attentionPill
+                                        attentionPill: presentation.attentionPill,
+                                        isSelected: isSelected
                                     )
                                 }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.plain)
 
                                 if !isWide && onOpenConversation != nil {
                                     Button {
                                         onSelectThread(resolvedHit)
                                     } label: {
                                         Image(systemName: "info.circle")
+                                            .font(.system(size: Theme.iconSize, weight: .regular))
                                             .foregroundStyle(Theme.muted)
-                                            .frame(width: 44, height: 44)
+                                            .frame(width: 40, height: 40)
                                             .contentShape(.rect)
                                     }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.plain)
                                     .accessibilityLabel("Session details")
                                 }
                             }
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                         }
                     }
                 }
@@ -3864,39 +3891,49 @@ private struct ActiveSessionsSheet: View {
                             Text("No scan yet. Tap Scan now.")
                                 .font(.footnote)
                                 .foregroundStyle(Theme.muted)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
                         } else if threads.isEmpty {
                             Text("No recent coding threads.")
                                 .font(.footnote)
                                 .foregroundStyle(Theme.muted)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
                         } else {
                             let proposing = state?.mode == FleetMode.propose.rawValue
                             ForEach(threads) { thread in
-                                HStack(spacing: 8) {
+                                let isSelected = isWide && inspectedThread?.key == thread.key
+                                HStack(spacing: 6) {
                                     Button {
                                         selectThread(thread, isWide: isWide)
                                     } label: {
                                         ThreadRow(
                                             thread: thread,
-                                            hasProposal: proposing && !SupervisorFormat.proposed(for: thread, in: state?.actions ?? []).isEmpty
+                                            hasProposal: proposing && !SupervisorFormat.proposed(for: thread, in: state?.actions ?? []).isEmpty,
+                                            isSelected: isSelected
                                         )
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .contentShape(.rect)
                                     }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.plain)
 
                                     if !isWide && onOpenConversation != nil {
                                         Button {
                                             onSelectThread(thread)
                                         } label: {
                                             Image(systemName: "info.circle")
+                                                .font(.system(size: Theme.iconSize, weight: .regular))
                                                 .foregroundStyle(Theme.muted)
-                                                .frame(width: 44, height: 44)
+                                                .frame(width: 40, height: 40)
                                                 .contentShape(.rect)
                                         }
-                                        .buttonStyle(.borderless)
+                                        .buttonStyle(.plain)
                                         .accessibilityLabel("Session details")
                                     }
                                 }
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                             }
                         }
                     }
@@ -3907,9 +3944,10 @@ private struct ActiveSessionsSheet: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.grouped)
+        .listSectionSpacing(10)
         .scrollContentBackground(.hidden)
-        .background(Theme.canvas)
+        .background(isWide ? Theme.sidebar : Theme.canvas)
     }
 
     @ViewBuilder
@@ -3917,6 +3955,8 @@ private struct ActiveSessionsSheet: View {
         if loadingHierarchy && hierarchy == nil {
             Section {
                 ProgressView("Loading projects & themes…")
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
         } else if let project = activeProject {
             if embeddedInWorkspace {
@@ -3926,33 +3966,47 @@ private struct ActiveSessionsSheet: View {
                         dispatchOutcomeNote = nil
                     } label: {
                         Label("All Projects", systemImage: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.live)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.ink)
                     }
+                    .buttonStyle(.plain)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                     .accessibilityIdentifier("projects-back-all-projects")
                 }
             }
             Section("Direct \(project.supervisorTitle)") {
-                TextField("e.g. Go work on the citation pipeline…", text: $goalDraft, axis: .vertical)
-                    .lineLimit(2...4)
-                HStack(spacing: 10) {
-                    Button(dispatchingGoal ? "Routing…" : "Auto-Route & Work") {
-                        Task { await runGoalDispatch(project: project.name, mode: "auto") }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(dispatchingGoal || goalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("e.g. Go work on the citation pipeline…", text: $goalDraft, axis: .vertical)
+                        .lineLimit(2...4)
+                    HStack(spacing: 10) {
+                        Button(dispatchingGoal ? "Routing…" : "Auto-Route & Work") {
+                            Task { await runGoalDispatch(project: project.name, mode: "auto") }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(dispatchingGoal || goalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button("Preview") {
-                        Task { await runGoalDispatch(project: project.name, mode: "preview") }
+                        Button("Preview") {
+                            Task { await runGoalDispatch(project: project.name, mode: "preview") }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(dispatchingGoal || goalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(dispatchingGoal || goalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let dispatchOutcomeNote {
+                        Text(dispatchOutcomeNote)
+                            .font(.caption)
+                            .foregroundStyle(Theme.ink)
+                    }
                 }
-                if let dispatchOutcomeNote {
-                    Text(dispatchOutcomeNote)
-                        .font(.caption)
-                        .foregroundStyle(Theme.ink)
-                }
+                .padding(10)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
             }
 
             if let work = project.activeWork, !work.items.isEmpty {
@@ -3987,7 +4041,11 @@ private struct ActiveSessionsSheet: View {
                                     .lineLimit(2)
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     }
                 }
             }
@@ -4009,8 +4067,13 @@ private struct ActiveSessionsSheet: View {
                             Spacer()
                             Text(sched.enabled ? "Active" : "Paused")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(sched.enabled ? Theme.live : Theme.muted)
+                                .foregroundStyle(sched.enabled ? accentPalette.color : Theme.muted)
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     }
                 }
             }
@@ -4027,7 +4090,8 @@ private struct ActiveSessionsSheet: View {
                             prRef: item.prRefs.first,
                             live: item.state == "running"
                         )
-                        HStack(spacing: 8) {
+                        let isSelected = isWide && inspectedThread?.key == mapped.key
+                        HStack(spacing: 6) {
                             Button {
                                 selectThread(mapped, isWide: isWide)
                             } label: {
@@ -4040,44 +4104,55 @@ private struct ActiveSessionsSheet: View {
                                     health: row.health,
                                     relativeTime: row.relativeTime,
                                     subtitle: row.subtitle,
-                                    attentionPill: row.attentionPill
+                                    attentionPill: row.attentionPill,
+                                    isSelected: isSelected
                                 )
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
 
                             if !isWide && onOpenConversation != nil {
                                 Button {
                                     onSelectThread(mapped)
                                 } label: {
                                     Image(systemName: "info.circle")
+                                        .font(.system(size: Theme.iconSize, weight: .regular))
                                         .foregroundStyle(Theme.muted)
-                                        .frame(width: 44, height: 44)
+                                        .frame(width: 40, height: 40)
                                         .contentShape(.rect)
                                 }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.plain)
                                 .accessibilityLabel("Session details")
                             }
                         }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     }
                 }
             }
         } else if let hierarchy, !hierarchy.projects.isEmpty {
             Section("Active Projects (\(hierarchy.projects.count))") {
                 ForEach(hierarchy.projects) { project in
+                    let isSelected = selectedProjectId == project.id
                     Button {
                         selectedProjectId = project.id
                         dispatchOutcomeNote = nil
                     } label: {
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                if project.pinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(Theme.caution)
-                                }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text("#")
+                                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(isSelected ? Theme.ink : Theme.muted)
+                                    .frame(width: 14, alignment: .center)
                                 Text(project.name)
-                                    .font(.subheadline.weight(.semibold))
+                                    .font(.subheadline.weight(.medium))
                                     .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                if project.pinned {
+                                    Image(systemName: "pin")
+                                        .font(.system(size: 10.5, weight: .regular))
+                                        .foregroundStyle(Theme.muted.opacity(0.75))
+                                }
                                 if project.priority == "asap" {
                                     Text("ASAP")
                                         .font(.caption2.weight(.bold))
@@ -4086,11 +4161,11 @@ private struct ActiveSessionsSheet: View {
                                 Spacer()
                                 if project.counts.running > 0 {
                                     Text("\(project.counts.running) active")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Theme.live)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(accentPalette.color)
                                 } else if let prOpen = project.prSummary?.open, prOpen > 0 {
                                     Text("\(prOpen) PR\(prOpen == 1 ? "" : "s")")
-                                        .font(.caption.weight(.semibold))
+                                        .font(.caption.weight(.medium))
                                         .foregroundStyle(Theme.ink)
                                 } else {
                                     Text("\(project.counts.total) chats")
@@ -4103,16 +4178,28 @@ private struct ActiveSessionsSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                                     .lineLimit(1)
+                                    .padding(.leading, 22)
                             } else if !project.themes.isEmpty {
                                 Text(project.themes.prefix(3).map(\.name).joined(separator: " · "))
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                                     .lineLimit(1)
+                                    .padding(.leading, 22)
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            isSelected ? Theme.surfaceActive : Color.clear,
+                            in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+                        )
+                        .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                 }
             }
         } else {
@@ -4120,10 +4207,16 @@ private struct ActiveSessionsSheet: View {
                 Text("Switch to Sessions or tap Reload Projects to populate project themes.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 Button(loadingHierarchy ? "Loading…" : "Reload Projects") {
                     Task { await loadHierarchy() }
                 }
+                .foregroundStyle(accentPalette.color)
+                .buttonStyle(.plain)
                 .disabled(loadingHierarchy)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
         }
     }
@@ -4131,43 +4224,54 @@ private struct ActiveSessionsSheet: View {
     @ViewBuilder
     private func boardTasksContent(isWide: Bool) -> some View {
         Section("Start Task in Paseo") {
-            HStack(spacing: 8) {
-                TextField("New task title — start coding session…", text: $newTaskTitle)
-                Button(creatingBoardTask ? "Starting…" : "Start") {
-                    Task { await startNewBoardTask(isWide: isWide) }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField("New task title — start coding session…", text: $newTaskTitle)
+                    Button(creatingBoardTask ? "Starting…" : "Start") {
+                        Task { await startNewBoardTask(isWide: isWide) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(creatingBoardTask || newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(creatingBoardTask || newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(SupervisorBoardTaskState.allCases) { item in
-                        let selected = taskStateFilter == item
-                        Button {
-                            taskStateFilter = item
-                        } label: {
-                            Label(item.label, systemImage: item.systemImage)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(selected ? Theme.live : Theme.surface, in: Capsule())
-                                .foregroundStyle(selected ? Color.white : Theme.ink)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(SupervisorBoardTaskState.allCases) { item in
+                            let selected = taskStateFilter == item
+                            Button {
+                                taskStateFilter = item
+                            } label: {
+                                Label(item.label, systemImage: item.systemImage)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(selected ? Theme.live : Theme.surface, in: Capsule())
+                                    .foregroundStyle(selected ? Theme.onAccent : Theme.ink)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-            }
 
-            if !availableBoardTaskLabels.isEmpty {
-                BoardLabelChipsRow(labels: availableBoardTaskLabels, activeFilters: $taskLabelFilters)
-            }
+                if !availableBoardTaskLabels.isEmpty {
+                    BoardLabelChipsRow(labels: availableBoardTaskLabels, activeFilters: $taskLabelFilters)
+                }
 
-            if let boardTaskNote {
-                Text(boardTaskNote)
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
+                if let boardTaskNote {
+                    Text(boardTaskNote)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                }
             }
+            .padding(10)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
         }
 
         Section("Board Tasks (\(filteredBoardTasks.count))") {
@@ -4175,6 +4279,8 @@ private struct ActiveSessionsSheet: View {
                 Text("No tasks match the current Board filter.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             } else {
                 ForEach(filteredBoardTasks) { task in
                     let taskState = SupervisorBoardTaskClassifier.classify(
@@ -4241,7 +4347,16 @@ private struct ActiveSessionsSheet: View {
                             }
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
                 }
             }
         }
@@ -4255,6 +4370,8 @@ private struct ActiveSessionsSheet: View {
                 Text("No recent board activity recorded yet.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             } else {
                 ForEach(events) { event in
                     let rowLabels = SupervisorBoardLabel.extract(from: event.labels)
@@ -4297,24 +4414,31 @@ private struct ActiveSessionsSheet: View {
                             BoardReadOnlyLabelsRow(labels: rowLabels)
                         }
                     }
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if let threadKey = event.threadKey, !threadKey.isEmpty {
-                        Button {
-                            let resolved = resolveThread(
-                                key: threadKey,
-                                title: event.title,
-                                workspace: event.project,
-                                prRef: event.prRef
-                            )
-                            selectThread(resolved, isWide: isWide)
-                        } label: {
+                    Group {
+                        if let threadKey = event.threadKey, !threadKey.isEmpty {
+                            Button {
+                                let resolved = resolveThread(
+                                    key: threadKey,
+                                    title: event.title,
+                                    workspace: event.project,
+                                    prRef: event.prRef
+                                )
+                                selectThread(resolved, isWide: isWide)
+                            } label: {
+                                content
+                            }
+                            .buttonStyle(.plain)
+                        } else {
                             content
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        content
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                 }
             }
         }
@@ -4716,13 +4840,14 @@ private struct CompactSessionRowView: View {
     let relativeTime: String?
     let subtitle: String
     let attentionPill: CompactThreadRowPresentation.AttentionPill?
+    var isSelected: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 HealthDot(health: health)
                 Text(title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -4758,7 +4883,12 @@ private struct CompactSessionRowView: View {
             .padding(.leading, 15)
         }
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            isSelected ? Theme.surfaceActive : Color.clear,
+            in: RoundedRectangle(cornerRadius: Theme.sidebarRowRadius, style: .continuous)
+        )
         .contentShape(Rectangle())
     }
 }
@@ -4766,6 +4896,7 @@ private struct CompactSessionRowView: View {
 private struct ThreadRow: View {
     let thread: FleetThread
     let hasProposal: Bool
+    var isSelected: Bool = false
 
     var body: some View {
         let row = CompactThreadRowPresentation.make(thread: thread, hasProposal: hasProposal)
@@ -4774,7 +4905,8 @@ private struct ThreadRow: View {
             health: row.health,
             relativeTime: row.relativeTime,
             subtitle: row.subtitle,
-            attentionPill: row.attentionPill
+            attentionPill: row.attentionPill,
+            isSelected: isSelected
         )
     }
 }
@@ -4816,6 +4948,8 @@ private struct ThreadDetailSheet: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
     @Environment(\.openURL) private var openURL
     @State private var activity: FleetThreadDetail?
     @State private var activityError: String?
