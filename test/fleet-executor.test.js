@@ -1248,3 +1248,37 @@ test("a typed-only send blocked by the owner's presence never takes a background
   assert.equal(requests.length, 1);
   assert.equal(calls.length, 0, "no codex exec or relay");
 });
+
+test("coding-send delivers through codingDelivery and never falls through to undefined relay spawn", async (t) => {
+  const { config, store, calls, run } = setup(t);
+  const thread = { key: "coding:chat_test_123", kind: "coding", id: "chat_test_123", archived: false, agentStatus: "idle" };
+
+  // Without codingDelivery configured: blocks cleanly instead of spawning undefined cmd.
+  const withoutRunner = createExecutor({ config, store, run });
+  const blocked = await withoutRunner.deliver({ thread, message: "nudge", route: "coding-send" });
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.detail, /native coding runner is unavailable/i);
+  assert.equal(calls.length, 0);
+
+  // With codingDelivery configured: dispatches cleanly and journals completion.
+  const delivered = [];
+  const withRunner = createExecutor({
+    config,
+    store,
+    run,
+    codingDelivery: async (opts) => {
+      delivered.push(opts);
+      return { status: "sent", detail: "queued via OpenAGI native coding queue" };
+    }
+  });
+  const action = store.recordAction({ threadKey: thread.key, route: "coding-send", status: "proposed" });
+  const res = await withRunner.deliver({ thread, message: "check CI status", route: "coding-send", actionId: action.id });
+  assert.equal(res.status, "sent");
+  assert.equal(res.route, "coding-send");
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, thread.key);
+  assert.equal(calls.length, 0, "must never invoke CLI relay runner");
+  const saved = store.actions().find((a) => a.id === action.id);
+  assert.equal(saved.status, "sent");
+  assert.equal(saved.detail, "queued via OpenAGI native coding queue");
+});
