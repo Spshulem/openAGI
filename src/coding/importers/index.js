@@ -1,4 +1,4 @@
-// Unified coding importer orchestrator for Paseo, Codex, and Claude Code.
+// Unified coding importer orchestrator for Paseo, Codex, Claude Code, and Conductor.
 // Provides:
 //   - discoverLocalSources(): zero-content source availability & counts
 //   - previewImport(): dry-run inventory with dedup, classification & privacy report
@@ -14,8 +14,9 @@ import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store
 import { scanPaseoSource } from "./paseo.js";
 import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
 import { classifyClaudeExecutability, claudeSessionExistsSync, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
+import { scanConductorSource } from "./conductor.js";
 
-const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
+export const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude", "conductor"]);
 
 function normalizeSources(sources) {
   if (!Array.isArray(sources) || sources.length === 0) return [...SUPPORTED_SOURCES];
@@ -40,9 +41,9 @@ export function candidateMatchesSelection(candidate, selection = {}) {
 }
 
 // Order Paseo first so Tier-1 alias matching establishes Paseo as primary writer
-// before standalone Codex/Claude records backfill transcripts into the same chat.
+// before standalone Codex/Claude/Conductor records backfill transcripts into the same chat.
 function sortCandidatesForDedup(candidates) {
-  const rank = (kind) => (kind === "paseo" ? 0 : kind === "codex" ? 1 : kind === "claude" ? 2 : 3);
+  const rank = (kind) => (kind === "paseo" ? 0 : kind === "conductor" ? 1 : kind === "codex" ? 2 : kind === "claude" ? 3 : 4);
   return [...candidates].sort((a, b) => rank(a.sourceKind) - rank(b.sourceKind));
 }
 
@@ -57,7 +58,7 @@ function heuristicKeyFor(candidate) {
 
 async function scanSelectedSources({
   hostNodeId = "local",
-  sources = SUPPORTED_SOURCES,
+  sources = undefined,
   selection = {},
   roots = {},
   timelineFetcher = null,
@@ -110,6 +111,27 @@ async function scanSelectedSources({
       claudeBinaryAvailable,
       isPidAlive,
       isDirectory
+    }));
+  }
+  if (activeSources.includes("conductor")) {
+    const hasExplicitOtherRoots = Boolean(roots.paseoHome || roots.codexHome || roots.claudeHome);
+    const hasConductorRoot = roots.conductorDir !== undefined || roots.conductorWorkspacesDir !== undefined || roots.conductorDb !== undefined;
+    const conductorExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("conductor");
+    const isolateConductor = hasExplicitOtherRoots && !hasConductorRoot && !conductorExplicitlyRequested;
+    scans.push(await scanConductorSource({
+      ...(isolateConductor
+        ? { conductorDir: null, conductorWorkspacesDir: null, conductorDb: null }
+        : {
+            ...(roots.conductorDir !== undefined ? { conductorDir: roots.conductorDir } : {}),
+            ...(roots.conductorWorkspacesDir !== undefined ? { conductorWorkspacesDir: roots.conductorWorkspacesDir } : {}),
+            ...(roots.conductorDb !== undefined ? { conductorDb: roots.conductorDb } : {})
+          }),
+      codexHome: roots.codexHome ?? (process.env.CODEX_HOME || path.join(home, ".codex")),
+      claudeHome: roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")),
+      hostNodeId,
+      includeArchived,
+      includeThinking,
+      sinceMs
     }));
   }
 
@@ -390,7 +412,7 @@ export function reconcileRemotePreviewWithStore(preview, { store, hostNodeId } =
 export async function runImport({
   store,
   hostNodeId = "local",
-  sources = SUPPORTED_SOURCES,
+  sources = undefined,
   selection = {},
   roots = {},
   timelineFetcher = null,
@@ -652,7 +674,7 @@ export async function runImport({
       : (prevWm?.includeThinking === true ? prevByteOffset : 0);
     const tracksThinkingBefore = c.sourceKind === "claude"
       || prevWm?.thinkingCoveredByteOffset != null
-      || (c.sourceKind === "paseo" && (c.aliases ?? []).some((a) => a.sourceKind === "claude"));
+      || ((c.sourceKind === "paseo" || c.sourceKind === "conductor") && (c.aliases ?? []).some((a) => a.sourceKind === "claude"));
     const needsThinkingBackfill = tracksThinkingBefore
       && includeThinking
       && prevThinkingCovered < prevByteOffset;
@@ -760,6 +782,14 @@ export function verifyChatResumable({
   const cwd = workspace?.cwd ?? null;
   const runner = chat.executionBinding?.runner ?? chat.provider;
 
+  if (runner === "conductor") {
+    return store.updateChat(chatId, {
+      executionState: "history_only",
+      historyOnlyReason: chat.archivedAt ? "archived" : "conductor_hosted",
+      executionBinding: { ...(chat.executionBinding ?? {}), mode: "history_only", runner: "conductor" },
+      metadata: { ...(chat.metadata ?? {}), conductorHosted: true }
+    }, { preserveUpdatedAt: true });
+  }
   if (runner === "paseo") {
     if (chat.archivedAt) {
       return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "paseo_archived" }, { preserveUpdatedAt: true });

@@ -470,9 +470,12 @@ public enum HubQueueRefusal {
         case "held": return fallback ?? "Someone else is editing this message."
         case "conflict": return "This message changed on another device. Review it and try again."
         case "already_sent": return "This message was already sent, so it can't be changed."
+        case "already_running": return fallback ?? "This message is already running."
         case "already_removed": return "This message was already removed."
+        case "queue_item_not_found": return fallback ?? "That queued message was not found."
         case "queue_full": return "The queue is full. Wait for some messages to send."
-        case "parallel_limit": return fallback ?? "Too many parallel lanes are already running. Wait for one to finish or use Send now."
+        case "parallel_limit", "parallel_limit_reached": return fallback ?? "Too many parallel lanes are already running. Wait for one to finish or use Send now."
+        case "parallel_not_supported": return fallback ?? "Parallel lanes are only supported in Supervisor chat."
         default: return fallback ?? "Couldn't update the queue. Try again."
         }
     }

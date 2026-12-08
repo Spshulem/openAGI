@@ -12,6 +12,7 @@ import { candidateMatchesSelection, discoverLocalSources, previewImport } from "
 import { scanPaseoSource } from "./importers/paseo.js";
 import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, scanCodexSource } from "./importers/codex.js";
 import { classifyClaudeExecutability, claudeSessionExistsSync, readLiveClaudePeers, scanClaudeSource } from "./importers/claude.js";
+import { scanConductorSource } from "./importers/conductor.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const CODING_IMPORT_CAPABILITY_ID = "coding-import";
@@ -207,7 +208,7 @@ export function createCodingImportCapability({
   const resolveClaudeBin = () => (claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable));
 
   async function buildSession({ jobId, sources, selection, watermarks = {}, maxRecordBytes = MAX_REMOTE_CHUNK_BYTES }) {
-    const activeSources = Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"];
+    const activeSources = Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude", "conductor"];
     const sinceMs = selection?.since ? (Date.parse(selection.since) || 0) : 0;
     const includeArchived = selection?.includeArchived !== false;
     const scans = [];
@@ -245,6 +246,27 @@ export function createCodingImportCapability({
         claudeBinaryAvailable,
         isPidAlive,
         isDirectory
+      }));
+    }
+    if (activeSources.includes("conductor")) {
+      const hasExplicitOtherRoots = Boolean(roots.paseoHome || roots.codexHome || roots.claudeHome);
+      const hasConductorRoot = roots.conductorDir !== undefined || roots.conductorWorkspacesDir !== undefined || roots.conductorDb !== undefined;
+      const conductorExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("conductor");
+      const isolateConductor = hasExplicitOtherRoots && !hasConductorRoot && !conductorExplicitlyRequested;
+      scans.push(await scanConductorSource({
+        ...(isolateConductor
+          ? { conductorDir: null, conductorWorkspacesDir: null, conductorDb: null }
+          : {
+              ...(roots.conductorDir !== undefined ? { conductorDir: roots.conductorDir } : {}),
+              ...(roots.conductorWorkspacesDir !== undefined ? { conductorWorkspacesDir: roots.conductorWorkspacesDir } : {}),
+              ...(roots.conductorDb !== undefined ? { conductorDb: roots.conductorDb } : {})
+            }),
+        codexHome: roots.codexHome,
+        claudeHome: roots.claudeHome,
+        hostNodeId,
+        includeArchived,
+        includeThinking: selection?.includeThinking === true,
+        sinceMs
       }));
     }
 
@@ -466,6 +488,12 @@ export function createCodingImportCapability({
           const archived = Boolean(target?.archived);
           const extId = target?.externalId ?? target?.externalRef ?? null;
           const meta = target?.metadata ?? {};
+          if (runner === "conductor") {
+            return {
+              executionState: "history_only",
+              historyOnlyReason: archived ? "archived" : "conductor_hosted"
+            };
+          }
           if (runner === "paseo") {
             return archived
               ? { executionState: "history_only", historyOnlyReason: "paseo_archived" }
