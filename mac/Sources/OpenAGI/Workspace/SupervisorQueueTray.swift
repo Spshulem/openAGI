@@ -9,50 +9,177 @@ import SwiftUI
 /// Keyboard: ⌘⇧↩ sends the first queued message now; in the editor ⌘↩
 /// saves and Esc cancels (Return adds a line, so editing can never send).
 struct SupervisorQueueTray: View {
+  /// Queues of 3+ messages auto-collapse into a 1-line summary bar that expands
+  /// into a bounded scrollable drawer so long queues never consume the chat viewport.
+  static let autoCollapseThreshold = 3
+  static let expandedDrawerMaxHeight: CGFloat = 220
+
+  static func shouldDefaultCollapsed(queuedCount: Int) -> Bool {
+    queuedCount >= autoCollapseThreshold
+  }
+
   @ObservedObject var supervisor: SharedSupervisorClient
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
   @FocusState private var editorFocused: Bool
   @State private var expandedParallelIds: Set<String> = []
+  @State private var userExpandedOverride: Bool? = nil
 
   var body: some View {
     let items = supervisor.queuedMessages
     let parallelItems = supervisor.hubParallelRunning
+    let autoCollapse = Self.shouldDefaultCollapsed(queuedCount: items.count)
+    let isEditing = supervisor.queue.editingID != nil
+    let isCollapsed = !isEditing && (userExpandedOverride.map { !$0 } ?? autoCollapse)
+    let hasRunnableParallel = supervisor.hubQueueAvailable && items.contains { supervisor.canRunQueuedInParallel(id: $0.id) }
+
     VStack(alignment: .leading, spacing: 6) {
       if !parallelItems.isEmpty {
         parallelSection(parallelItems)
       }
       if !items.isEmpty {
-        Text(supervisor.queue.isWaitingOnEdit ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
-          .font(.caption2.weight(.semibold))
-          .foregroundStyle(WorkspaceTheme.muted)
-          .accessibilityAddTraits(.isHeader)
-        // What these wait behind, and how long it has been running (main's
-        // own record, so it holds whichever device sent it).
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-          if let behind = supervisor.waitingBehindLine(now: context.date) {
-            Text(behind)
-              .font(WorkspaceTheme.Typography.caption)
-              .foregroundStyle(WorkspaceTheme.muted)
-              .lineLimit(2)
-              .accessibilityIdentifier("supervisor-queue-waiting-behind")
+        if autoCollapse && isCollapsed {
+          collapsedSummaryBar(items: items, hasRunnableParallel: hasRunnableParallel)
+        } else {
+          HStack(spacing: 8) {
+            Text(supervisor.queue.isWaitingOnEdit ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(appearance.muted)
+              .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 4)
+            if autoCollapse && hasRunnableParallel {
+              Button("Run all parallel") {
+                Task { await supervisor.runAllQueuedInParallel() }
+              }
+              .buttonStyle(.borderless)
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(appearance.accent)
+            }
+            if autoCollapse && !isEditing {
+              Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                  userExpandedOverride = false
+                }
+              } label: {
+                HStack(spacing: 3) {
+                  Text("Collapse")
+                  Image(systemName: "chevron.up")
+                    .font(.system(size: 9, weight: .semibold))
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(appearance.muted)
+              }
+              .buttonStyle(.plain)
+            }
           }
-        }
-        if let running = supervisor.hubRunning, running.mine != true {
-          Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
-            .font(.caption2)
-            .foregroundStyle(WorkspaceTheme.muted)
-            .lineLimit(2)
-        }
-        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-          if supervisor.queue.editingID == item.id {
-            editor(item)
+          // What these wait behind, and how long it has been running (main's
+          // own record, so it holds whichever device sent it).
+          TimelineView(.periodic(from: .now, by: 1)) { context in
+            if let behind = supervisor.waitingBehindLine(now: context.date) {
+              Text(behind)
+                .font(WorkspaceTheme.Typography.caption)
+                .foregroundStyle(appearance.muted)
+                .lineLimit(2)
+                .accessibilityIdentifier("supervisor-queue-waiting-behind")
+            }
+          }
+          if let running = supervisor.hubRunning, running.mine != true {
+            Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
+              .font(.caption2)
+              .foregroundStyle(appearance.muted)
+              .lineLimit(2)
+          }
+          if autoCollapse {
+            ScrollView {
+              VStack(alignment: .leading, spacing: 6) {
+                queuedRows(items)
+              }
+            }
+            .frame(maxHeight: Self.expandedDrawerMaxHeight)
           } else {
-            row(item, position: index + 1, of: items.count, isFirst: index == 0)
+            queuedRows(items)
           }
         }
       }
     }
+    .onChange(of: items.count) { _, newCount in
+      if newCount < Self.autoCollapseThreshold {
+        userExpandedOverride = nil
+      }
+    }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Queued messages")
+  }
+
+  @ViewBuilder
+  private func queuedRows(_ items: [QueuedSupervisorTurn]) -> some View {
+    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+      if supervisor.queue.editingID == item.id {
+        editor(item)
+      } else {
+        row(item, position: index + 1, of: items.count, isFirst: index == 0)
+      }
+    }
+  }
+
+  private func collapsedSummaryBar(items: [QueuedSupervisorTurn], hasRunnableParallel: Bool) -> some View {
+    let nextPreview = items.first?.text
+      .replacingOccurrences(of: "\n", with: " ")
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return HStack(spacing: 8) {
+      Image(systemName: "clock")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(appearance.accent)
+      Text("Queued (\(items.count))")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(appearance.ink)
+        .fixedSize()
+      if !nextPreview.isEmpty {
+        Text("· Next: \"\(nextPreview)\"")
+          .font(.caption)
+          .foregroundStyle(appearance.muted)
+          .lineLimit(1)
+          .truncationMode(.tail)
+      }
+      Spacer(minLength: 4)
+      if hasRunnableParallel {
+        Button {
+          Task { await supervisor.runAllQueuedInParallel() }
+        } label: {
+          Text("Run all parallel")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(appearance.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(appearance.accentSoft, in: Capsule())
+        }
+        .buttonStyle(.plain)
+      }
+      Button {
+        withAnimation(.easeInOut(duration: 0.15)) {
+          userExpandedOverride = true
+        }
+      } label: {
+        HStack(spacing: 3) {
+          Text("Expand")
+          Image(systemName: "chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(appearance.inkSecondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(appearance.surfaceActive, in: Capsule())
+      }
+      .buttonStyle(.plain)
+      .accessibilityIdentifier("supervisor-queue-expand")
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(appearance.edge, lineWidth: 0.5)
+    )
   }
 
   @ViewBuilder

@@ -428,6 +428,72 @@ struct SupervisorLiveStep: Identifiable, Equatable, Sendable {
   }
 }
 
+/// Leniently decoded agent dispatch reference attached to a Supervisor assistant
+/// message (or extracted as a fallback for older hub messages).
+struct SyncedDispatchedAgent: Identifiable, Decodable, Equatable, Sendable {
+  let threadKey: String
+  let title: String?
+  let project: String?
+  let host: String?
+  let action: String?
+  let state: String?
+  let at: String?
+
+  var id: String { threadKey }
+
+  private enum CodingKeys: String, CodingKey {
+    case threadKey, key, sessionKey, title, name, project, workspace, host, action, state, status, at, dispatchedAt
+  }
+
+  init(
+    threadKey: String,
+    title: String? = nil,
+    project: String? = nil,
+    host: String? = nil,
+    action: String? = nil,
+    state: String? = nil,
+    at: String? = nil
+  ) {
+    self.threadKey = threadKey
+    self.title = title
+    self.project = project
+    self.host = host
+    self.action = action
+    self.state = state
+    self.at = at
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawKey = (try? c.decodeIfPresent(String.self, forKey: .threadKey))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .key))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .sessionKey))
+      ?? ""
+    let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .threadKey, in: c, debugDescription: "missing threadKey")
+    }
+    threadKey = trimmed
+    title = (try? c.decodeIfPresent(String.self, forKey: .title))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .name))
+    project = (try? c.decodeIfPresent(String.self, forKey: .project))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .workspace))
+    host = try? c.decodeIfPresent(String.self, forKey: .host)
+    action = try? c.decodeIfPresent(String.self, forKey: .action)
+    state = (try? c.decodeIfPresent(String.self, forKey: .state))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .status))
+    at = (try? c.decodeIfPresent(String.self, forKey: .at))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .dispatchedAt))
+  }
+}
+
+private struct LossySyncedItem<T: Decodable>: Decodable {
+  let value: T?
+  init(from decoder: Decoder) throws {
+    value = try? T(from: decoder)
+  }
+}
+
 struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   let id: String
   let role: String
@@ -445,6 +511,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var replyToText: String? = nil
   /// Tools executed during this assistant reply (names & outcomes only).
   var tools: [SyncedSupervisorToolCall]? = nil
+  /// Agents dispatched or referenced by this assistant reply.
+  var dispatchedAgents: [SyncedDispatchedAgent]? = nil
 
   var thumbnailImageData: [Data] {
     if !localThumbnailData.isEmpty { return localThumbnailData }
@@ -455,7 +523,329 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents
+  }
+
+  init(
+    id: String,
+    role: String,
+    text: String,
+    at: String?,
+    sourceName: String?,
+    sourceNodeId: String?,
+    attachments: [SyncedAttachmentPreview]?,
+    localThumbnailData: [Data] = [],
+    requestId: String? = nil,
+    parallelLane: Bool? = nil,
+    replyToText: String? = nil,
+    tools: [SyncedSupervisorToolCall]? = nil,
+    dispatchedAgents: [SyncedDispatchedAgent]? = nil
+  ) {
+    self.id = id
+    self.role = role
+    self.text = text
+    self.at = at
+    self.sourceName = sourceName
+    self.sourceNodeId = sourceNodeId
+    self.attachments = attachments
+    self.localThumbnailData = localThumbnailData
+    self.requestId = requestId
+    self.parallelLane = parallelLane
+    self.replyToText = replyToText
+    self.tools = tools
+    self.dispatchedAgents = dispatchedAgents
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    role = try c.decode(String.self, forKey: .role)
+    text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+    at = try? c.decodeIfPresent(String.self, forKey: .at)
+    sourceName = try? c.decodeIfPresent(String.self, forKey: .sourceName)
+    sourceNodeId = try? c.decodeIfPresent(String.self, forKey: .sourceNodeId)
+    attachments = try? c.decodeIfPresent([SyncedAttachmentPreview].self, forKey: .attachments)
+    localThumbnailData = []
+    requestId = try? c.decodeIfPresent(String.self, forKey: .requestId)
+    parallelLane = try? c.decodeIfPresent(Bool.self, forKey: .parallelLane)
+    replyToText = try? c.decodeIfPresent(String.self, forKey: .replyToText)
+    tools = try? c.decodeIfPresent([SyncedSupervisorToolCall].self, forKey: .tools)
+    if let raw = try? c.decodeIfPresent([LossySyncedItem<SyncedDispatchedAgent>].self, forKey: .dispatchedAgents) {
+      let parsed = raw.compactMap(\.value)
+      dispatchedAgents = parsed.isEmpty ? nil : parsed
+    } else {
+      dispatchedAgents = nil
+    }
+  }
+}
+
+/// Live visual state for an inline dispatched agent card joined against `fleet.threads`.
+enum DispatchedAgentLiveStatus: Equatable, Sendable {
+  case running
+  case needsYou
+  case done
+  case failed
+
+  var label: String {
+    switch self {
+    case .running: return "Running"
+    case .needsYou: return "Needs you"
+    case .done: return "Done"
+    case .failed: return "Failed"
+    }
+  }
+
+  var isWorking: Bool {
+    self == .running || self == .needsYou
+  }
+}
+
+/// One dispatched agent resolved and joined live against `fleet.threads`.
+struct ResolvedDispatchedAgent: Identifiable, Equatable, Sendable {
+  let threadKey: String
+  let title: String
+  let project: String?
+  let host: String?
+  let status: DispatchedAgentLiveStatus
+  let ageText: String?
+
+  var id: String { threadKey }
+
+  var statusLine: String {
+    if status == .running, let ageText, !ageText.isEmpty {
+      return "\(status.label) · \(ageText)"
+    }
+    return status.label
+  }
+}
+
+/// Resolves dispatched agents on a Supervisor message (using explicit `dispatchedAgents`,
+/// plus fallback extraction from `tools` / text for older hub messages) and joins live
+/// status against `fleet.threads`.
+enum SupervisorDispatchedAgentResolver {
+  private static let threadKeyRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"\b((?:paseo|codex|claude|conductor|antigravity|opencode):[A-Za-z0-9._:/-]+)"#,
+    options: [.caseInsensitive]
+  )
+
+  static func resolve(
+    for message: SyncedSupervisorMessage,
+    threads: [FleetThread],
+    now: Date = Date()
+  ) -> [ResolvedDispatchedAgent] {
+    guard message.role != "user" else { return [] }
+    let threadsByKey = Dictionary(threads.map { ($0.key.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+    var rawAgents: [SyncedDispatchedAgent] = message.dispatchedAgents ?? []
+    var seenKeys = Set(rawAgents.map { $0.threadKey.lowercased() })
+
+    // Fallback 1: extract canonical fleet thread keys mentioned in assistant text.
+    if let rx = threadKeyRegex {
+      let ns = message.text as NSString
+      let matches = rx.matches(in: message.text, range: NSRange(location: 0, length: ns.length))
+      for m in matches where m.numberOfRanges > 1 {
+        var key = ns.substring(with: m.range(at: 1))
+        while let last = key.last, [".", ",", ";", ")", "]", "`", "'", "\""].contains(last) {
+          key.removeLast()
+        }
+        let lower = key.lowercased()
+        guard !lower.isEmpty, seenKeys.insert(lower).inserted else { continue }
+        rawAgents.append(SyncedDispatchedAgent(threadKey: key))
+      }
+    }
+
+    // Fallback 2: if an older hub message executed an agent handoff tool without
+    // returning `dispatchedAgents` or printing the raw key, match named fleet threads.
+    let didHandoff = (message.tools ?? []).contains { $0.isAgentHandoff && $0.ok && !$0.isWaitingApproval }
+    if rawAgents.isEmpty && didHandoff {
+      let loweredText = message.text.lowercased()
+      for thread in threads {
+        let candidateTitle = thread.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard candidateTitle.count >= 4 else { continue }
+        if loweredText.contains(candidateTitle.lowercased()),
+           seenKeys.insert(thread.key.lowercased()).inserted {
+          rawAgents.append(SyncedDispatchedAgent(
+            threadKey: thread.key,
+            title: candidateTitle,
+            project: thread.project ?? thread.workspace,
+            host: thread.host,
+            state: thread.state,
+            at: thread.lastActivityAt
+          ))
+        }
+      }
+    }
+
+    return rawAgents.map { item in
+      let live = threadsByKey[item.threadKey.lowercased()]
+      let title: String = {
+        if let t = live?.name.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        if let t = item.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        return item.threadKey
+      }()
+      let rawProject = live?.project ?? live?.workspace ?? item.project
+      let normalizedProject: String? = {
+        guard let rawProject else { return nil }
+        let clean = SupervisorChannelGrouping.normalizeProject(explicit: rawProject, repo: live?.repo, workspace: live?.workspace, cwd: live?.cwd)
+        return clean.lowercased() == "general" ? nil : clean
+      }()
+      let host = live?.host ?? item.host
+      let rawState = live?.state ?? item.state
+      let status = classifyStatus(rawState)
+      let ageISO = live?.lastActivityAt ?? item.at ?? message.at
+      let ageText = ageISO.flatMap(FleetWatching.parseDate).map { compactAge(from: $0, now: now) }
+      return ResolvedDispatchedAgent(
+        threadKey: live?.key ?? item.threadKey,
+        title: title,
+        project: normalizedProject,
+        host: host,
+        status: status,
+        ageText: ageText
+      )
+    }
+  }
+
+  static func classifyStatus(_ rawState: String?) -> DispatchedAgentLiveStatus {
+    let s = (rawState ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if ["running", "initializing", "working", "active", "starting", "in_progress"].contains(s) {
+      return .running
+    }
+    if ["needs-human", "ready-needs-human", "waiting", "waiting-human", "approval", "needs_you"].contains(s) {
+      return .needsYou
+    }
+    if ["failed", "error", "crashed", "errored"].contains(s) {
+      return .failed
+    }
+    return .done
+  }
+
+  private static func compactAge(from date: Date, now: Date) -> String {
+    let secs = max(0, Int(now.timeIntervalSince(date)))
+    if secs < 60 { return "now" }
+    if secs < 3600 { return "\(secs / 60)m" }
+    if secs < 86400 { return "\(secs / 3600)h" }
+    return "\(secs / 86400)d"
+  }
+}
+
+/// One unresponded `"yes NN"` approval prompt still open in the Supervisor transcript.
+struct PendingChatApproval: Identifiable, Equatable, Sendable {
+  let code: String
+  let label: String?
+  let messageId: String
+
+  var id: String { "\(messageId):\(code)" }
+
+  var approveTitle: String {
+    ApprovalCodePromptItem(code: code, label: label).approveTitle
+  }
+
+  var promptItem: ApprovalCodePromptItem {
+    ApprovalCodePromptItem(code: code, label: label)
+  }
+}
+
+/// One currently active/waiting agent dispatched from the Supervisor transcript.
+struct WorkingChatAgentEntry: Identifiable, Equatable, Sendable {
+  let agent: ResolvedDispatchedAgent
+  let messageId: String
+
+  var id: String { agent.threadKey }
+}
+
+/// Snapshot powering the sticky 1-line Chat Pulse bar above the Supervisor composer.
+struct SupervisorChatPulseSnapshot: Equatable, Sendable {
+  let pendingApprovals: [PendingChatApproval]
+  let workingAgents: [WorkingChatAgentEntry]
+
+  var isEmpty: Bool {
+    pendingApprovals.isEmpty && workingAgents.isEmpty
+  }
+}
+
+/// Pure calculator for the Chat Pulse bar:
+/// - Tracks all unresponded `"yes NN"` approval prompts across the transcript,
+///   clearing codes answered by later owner messages (`yes 12`, `no 12`, `yes 12, 14`,
+///   `approve all`, `cancel all`, etc.).
+/// - Aggregates all agents dispatched from this chat that are currently running or waiting.
+enum SupervisorChatPulseCalculator {
+  private static let bulkClearRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?i)\b(?:approve|yes|confirm|cancel|no|deny)\s+all\b"#
+  )
+  private static let codeGroupRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?i)\b(?:yes|y|approve|approved|confirm|ok|no|n|cancel|deny|skip)\s+(\d{2,3}(?:\s*(?:,|and|&|\s)\s*\d{2,3})*)"#
+  )
+  private static let digitsRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"\b(\d{2,3})\b"#
+  )
+
+  static func compute(
+    messages: [SyncedSupervisorMessage],
+    threads: [FleetThread],
+    now: Date = Date()
+  ) -> SupervisorChatPulseSnapshot {
+    let pendingApprovals = unrespondedApprovals(in: messages)
+
+    // Collect latest dispatch message per active/waiting thread key across visible transcript.
+    var latestByKey: [String: WorkingChatAgentEntry] = [:]
+    var order: [String] = []
+    for msg in messages where msg.role != "user" {
+      let resolved = SupervisorDispatchedAgentResolver.resolve(for: msg, threads: threads, now: now)
+      for agent in resolved where agent.status.isWorking {
+        let lower = agent.threadKey.lowercased()
+        if latestByKey[lower] == nil {
+          order.append(lower)
+        }
+        latestByKey[lower] = WorkingChatAgentEntry(agent: agent, messageId: msg.id)
+      }
+    }
+    let workingAgents = order.compactMap { latestByKey[$0] }
+    return SupervisorChatPulseSnapshot(pendingApprovals: pendingApprovals, workingAgents: workingAgents)
+  }
+
+  static func unrespondedApprovals(in messages: [SyncedSupervisorMessage]) -> [PendingChatApproval] {
+    var openOrder: [String] = []
+    var openByCode: [String: PendingChatApproval] = [:]
+
+    for msg in messages {
+      if msg.role == "user" {
+        let text = msg.text
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let bulkRx = bulkClearRegex,
+           bulkRx.firstMatch(in: text, range: fullRange) != nil {
+          openOrder.removeAll()
+          openByCode.removeAll()
+          continue
+        }
+        if let groupRx = codeGroupRegex, let numRx = digitsRegex {
+          let groups = groupRx.matches(in: text, range: fullRange)
+          for match in groups where match.numberOfRanges > 1 {
+            let groupStr = ns.substring(with: match.range(at: 1))
+            let gns = groupStr as NSString
+            let nums = numRx.matches(in: groupStr, range: NSRange(location: 0, length: gns.length))
+            for n in nums where n.numberOfRanges > 1 {
+              let code = gns.substring(with: n.range(at: 1))
+              openByCode.removeValue(forKey: code)
+              openOrder.removeAll { $0 == code }
+            }
+          }
+        }
+      } else {
+        let extracted = ApprovalCodeParser.extractAll(from: msg.text)
+        for item in extracted {
+          if openByCode[item.code] == nil {
+            openOrder.append(item.code)
+          }
+          openByCode[item.code] = PendingChatApproval(
+            code: item.code,
+            label: item.label,
+            messageId: msg.id
+          )
+        }
+      }
+    }
+
+    return openOrder.compactMap { openByCode[$0] }
   }
 }
 
@@ -1137,6 +1527,15 @@ final class SharedSupervisorClient: ObservableObject {
       await refreshMessages()
     } catch {
       queue.setOrigin(id) { $0.error = "Couldn't start parallel lane right now." }
+    }
+  }
+
+  /// Launches every eligible queued message in parallel lanes without
+  /// interrupting the currently running primary turn.
+  func runAllQueuedInParallel() async {
+    let eligible = queuedMessages.filter { canRunQueuedInParallel(id: $0.id) }.map(\.id)
+    for id in eligible {
+      await runQueuedInParallel(id: id)
     }
   }
 

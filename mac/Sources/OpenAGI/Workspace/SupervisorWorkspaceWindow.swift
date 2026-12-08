@@ -45,8 +45,10 @@ final class SupervisorWorkspaceNavigation: ObservableObject {
   /// A thread to open in the inspector by its fleet key (a Command-K
   /// result); the workspace clears it once opened.
   @Published var requestedSessionKey: String? = nil
-  /// A quick action chosen from Command-K (e.g. 1-click Import wizard).
+  /// A quick action chosen from Command-K (e.g. 1-click Import wizard or Onboarding).
   @Published var requestedQuickAction: FleetSearchQuickAction? = nil
+  /// Triggers the native 4-step In-App Mac Onboarding sheet (first run or replay).
+  @Published var requestedOnboarding: Bool = false
   /// The Command-K palette over this window.
   let search: FleetSearchPaletteModel
 
@@ -63,6 +65,11 @@ final class SupervisorWindowController {
 
   func showQuestion(_ id: String) {
     navigation.requestedQuestionID = id
+  }
+
+  func showOnboarding() {
+    navigation.requestedOnboarding = true
+    show(channel: .general)
   }
 
   func show(channel: WorkspaceChannel? = nil) {
@@ -226,8 +233,19 @@ struct SupervisorWorkspaceView: View {
   @State private var organizingSessionKey: String? = nil
   @State private var organizeProjectDraft: String = ""
   @State private var organizeThemeDraft: String = ""
+  private enum SupervisorReplyTarget: Equatable {
+    case agent(threadKey: String, title: String, project: String?)
+    case message(id: String, preview: String)
+  }
+
   @State private var showImportMigrationSheet: Bool = false
+  @State private var showOnboardingSheet: Bool = false
   @State private var showQuickNewAgentSheet: Bool = false
+  @State private var composerReplyTarget: SupervisorReplyTarget? = nil
+  @State private var showPulseApprovalsPopover: Bool = false
+  @State private var showPulseAgentsPopover: Bool = false
+  @State private var requestedScrollMessageID: String? = nil
+  @State private var highlightedMessageID: String? = nil
 
   private var activeChannel: WorkspaceChannel {
     nav.selectedChannel ?? .general
@@ -784,9 +802,16 @@ struct SupervisorWorkspaceView: View {
       openInspector(.session(key))
       nav.requestedSessionKey = nil
     }
+    .onChange(of: nav.requestedOnboarding, initial: true) { _, shouldShow in
+      guard shouldShow else { return }
+      showOnboardingSheet = true
+      nav.requestedOnboarding = false
+    }
     .onChange(of: nav.requestedQuickAction, initial: true) { _, action in
       guard let action else { return }
       switch action {
+      case .runOnboarding:
+        showOnboardingSheet = true
       case .importHistory:
         showImportMigrationSheet = true
       case .openHosts:
@@ -795,6 +820,24 @@ struct SupervisorWorkspaceView: View {
         nav.selectedChannel = .schedules
       }
       nav.requestedQuickAction = nil
+    }
+    .sheet(isPresented: $showOnboardingSheet) {
+      WorkspaceOnboardingView(
+        appearance: appearance,
+        codingClient: codingClient,
+        supervisor: supervisor,
+        infraStore: infraStore,
+        app: app,
+        onComplete: {
+          showOnboardingSheet = false
+          Task {
+            await supervisor.refreshAll()
+            await fleet.refresh()
+            await fleet.loadHierarchy()
+            await codingClient.refresh()
+          }
+        }
+      )
     }
     .sheet(isPresented: $showImportMigrationSheet) {
       WorkspaceImportMigrationSheet(client: codingClient, onClose: { showImportMigrationSheet = false })
@@ -1389,6 +1432,10 @@ struct SupervisorWorkspaceView: View {
               .frame(height: 0.5)
 
             VStack(alignment: .leading, spacing: 3) {
+              settingsPopoverAction(title: "Run Onboarding & Import…", systemImage: "wand.and.stars") {
+                showSettingsPopover = false
+                showOnboardingSheet = true
+              }
               settingsPopoverAction(title: "Permissions & Privacy…", systemImage: "lock.shield") {
                 showSettingsPopover = false
                 PrivacyWindowController.shared.show()
@@ -1846,6 +1893,22 @@ struct SupervisorWorkspaceView: View {
               if case let .question(id)? = selection {
                 withAnimation(.easeOut(duration: 0.15)) {
                   proxy.scrollTo("needs-you-\(id)")
+                }
+              }
+            }
+            .onChange(of: requestedScrollMessageID) { _, messageId in
+              guard let messageId else { return }
+              withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo("supervisor-msg-\(messageId)", anchor: .center)
+              }
+              highlightedMessageID = messageId
+              requestedScrollMessageID = nil
+              Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if highlightedMessageID == messageId {
+                  withAnimation(.easeOut(duration: 0.25)) {
+                    highlightedMessageID = nil
+                  }
                 }
               }
             }
@@ -2381,6 +2444,7 @@ struct SupervisorWorkspaceView: View {
       }
       Button("Quick Ask  ⌥Space") { OverlayController.shared.toggle() }
       Divider()
+      Button("Run Onboarding & Import…") { showOnboardingSheet = true }
       Button("Connect Phone…") { PhonePairingWindowController.shared.show(state: app) }
       Button("Permissions & Privacy…") { PrivacyWindowController.shared.show() }
       Button("Open Web Dashboard ↗") { app.openDashboard() }
@@ -4476,11 +4540,24 @@ struct SupervisorWorkspaceView: View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
     VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
       ForEach(messages) { msg in
-        if msg.role == "user" {
-          userBubbleRow(msg)
-        } else {
-          assistantDocumentRow(msg, showsActions: msg.id == lastAssistantId && !supervisor.isSending)
+        let isHighlighted = highlightedMessageID == msg.id
+        Group {
+          if msg.role == "user" {
+            userBubbleRow(msg)
+          } else {
+            assistantDocumentRow(msg, showsActions: msg.id == lastAssistantId && !supervisor.isSending)
+          }
         }
+        .padding(isHighlighted ? 6 : 0)
+        .background(
+          isHighlighted ? appearance.accentSoft : Color.clear,
+          in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
+        )
+        .id("supervisor-msg-\(msg.id)")
       }
 
       // Where the current turn stands, from main's own record of it
@@ -4568,7 +4645,10 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func assistantDocumentRow(_ msg: SyncedSupervisorMessage, showsActions: Bool) -> some View {
-    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+    let dispatchedAgents = SupervisorDispatchedAgentResolver.resolve(for: msg, threads: fleet.threads)
+    let messagePreview = Self.compactReplyPreview(msg.text)
+
+    return VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
       if msg.parallelLane == true, let quoted = msg.replyToText, !quoted.isEmpty {
         HStack(spacing: 5) {
           Image(systemName: "arrow.triangle.branch")
@@ -4586,6 +4666,16 @@ struct SupervisorWorkspaceView: View {
         persistedWorkTracePill(messageId: msg.id, tools: tools)
       }
       WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
+
+      if !dispatchedAgents.isEmpty {
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(dispatchedAgents) { agent in
+            inlineDispatchedAgentStrip(agent)
+          }
+        }
+        .padding(.top, 2)
+      }
+
       if showsActions {
         let approvalItems = ApprovalCodeParser.extractAll(from: msg.text)
         if !approvalItems.isEmpty {
@@ -4622,22 +4712,152 @@ struct SupervisorWorkspaceView: View {
           }
           .padding(.top, 2)
         }
-        HStack(spacing: 8) {
+      }
+
+      HStack(spacing: 12) {
+        Button {
+          composerReplyTarget = .message(id: msg.id, preview: messagePreview)
+          composerMode = .chat
+          composerFocused = true
+        } label: {
+          Label("Reply", systemImage: "arrowshape.turn.up.left")
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(appearance.muted)
+        }
+        .buttonStyle(.plain)
+        .help("Reply targeting this Supervisor message")
+
+        if showsActions {
           Button {
             copyText(msg.text)
           } label: {
             Label("Copy", systemImage: "doc.on.doc")
               .font(WorkspaceTheme.Typography.caption)
-              .foregroundStyle(WorkspaceTheme.muted)
+              .foregroundStyle(appearance.muted)
           }
           .buttonStyle(.plain)
         }
-        .padding(.top, 2)
       }
+      .padding(.top, 2)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .contextMenu {
+      Button("Reply to this message") {
+        composerReplyTarget = .message(id: msg.id, preview: messagePreview)
+        composerMode = .chat
+        composerFocused = true
+      }
       Button("Copy") { copyText(msg.text) }
+    }
+  }
+
+  private static func compactReplyPreview(_ text: String) -> String {
+    let singleLine = text
+      .replacingOccurrences(of: "\n", with: " ")
+      .split(whereSeparator: { $0.isWhitespace })
+      .joined(separator: " ")
+    if singleLine.count > 72 {
+      return String(singleLine.prefix(71)) + "…"
+    }
+    return singleLine.isEmpty ? "Supervisor message" : singleLine
+  }
+
+  private func inlineDispatchedAgentStrip(_ agent: ResolvedDispatchedAgent) -> some View {
+    HStack(spacing: 8) {
+      dispatchedAgentStatusIndicator(agent.status)
+
+      Text(agent.title)
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(appearance.ink)
+        .lineLimit(1)
+
+      if let project = agent.project, !project.isEmpty {
+        Text("#\(project)")
+          .font(.system(size: 10.5, weight: .medium))
+          .foregroundStyle(appearance.muted)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(appearance.surfaceActive, in: Capsule())
+          .lineLimit(1)
+      }
+
+      Text(agent.statusLine)
+        .font(WorkspaceTheme.Typography.dataMono)
+        .foregroundStyle(dispatchedAgentStatusColor(agent.status))
+        .lineLimit(1)
+
+      Spacer(minLength: 6)
+
+      Button {
+        composerReplyTarget = .agent(threadKey: agent.threadKey, title: agent.title, project: agent.project)
+        composerMode = .chat
+        composerFocused = true
+      } label: {
+        Text("Reply")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(appearance.inkSecondary)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3)
+          .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+      }
+      .buttonStyle(.plain)
+      .help("Set composer target to reply directly to \(agent.title)")
+
+      Button {
+        fleet.keepThread(agent.threadKey)
+        nav.selectedChannel = .agentChat(agent.threadKey)
+        Task { await fleet.loadDetail(agent.threadKey) }
+      } label: {
+        HStack(spacing: 3) {
+          Text("Open")
+          Text("→")
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(appearance.accent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+      }
+      .buttonStyle(.plain)
+      .help("Open live agent chat for \(agent.title)")
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(appearance.edge, lineWidth: 0.5)
+    )
+  }
+
+  @ViewBuilder
+  private func dispatchedAgentStatusIndicator(_ status: DispatchedAgentLiveStatus) -> some View {
+    switch status {
+    case .running:
+      Circle()
+        .fill(appearance.accent)
+        .frame(width: 7, height: 7)
+    case .needsYou:
+      Circle()
+        .fill(appearance.caution)
+        .frame(width: 7, height: 7)
+    case .done:
+      Image(systemName: "checkmark.circle.fill")
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(appearance.muted)
+    case .failed:
+      Circle()
+        .fill(appearance.alert)
+        .frame(width: 7, height: 7)
+    }
+  }
+
+  private func dispatchedAgentStatusColor(_ status: DispatchedAgentLiveStatus) -> Color {
+    switch status {
+    case .running: return appearance.accent
+    case .needsYou: return appearance.caution
+    case .done: return appearance.muted
+    case .failed: return appearance.alert
     }
   }
 
@@ -5145,6 +5365,12 @@ struct SupervisorWorkspaceView: View {
         SupervisorQueueTray(supervisor: supervisor)
       }
 
+      chatPulseBar
+
+      if let target = composerReplyTarget {
+        replyTargetPillBar(target)
+      }
+
       if supervisor.isBusy && composerMode != .startTask {
         if parallelDefault {
           HStack(spacing: 8) {
@@ -5528,6 +5754,250 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  private var chatPulseSnapshot: SupervisorChatPulseSnapshot {
+    SupervisorChatPulseCalculator.compute(messages: supervisor.messages, threads: fleet.threads)
+  }
+
+  @ViewBuilder
+  private var chatPulseBar: some View {
+    let pulse = chatPulseSnapshot
+    if !pulse.isEmpty {
+      HStack(spacing: 8) {
+        if !pulse.pendingApprovals.isEmpty {
+          let count = pulse.pendingApprovals.count
+          Button {
+            showPulseApprovalsPopover.toggle()
+          } label: {
+            HStack(spacing: 6) {
+              Circle()
+                .fill(appearance.caution)
+                .frame(width: 6, height: 6)
+              Text("\(count) waiting for you")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(appearance.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+          }
+          .buttonStyle(.plain)
+          .popover(isPresented: $showPulseApprovalsPopover, arrowEdge: .top) {
+            chatPulseApprovalsPopover(pulse.pendingApprovals)
+          }
+        }
+
+        if !pulse.workingAgents.isEmpty {
+          let count = pulse.workingAgents.count
+          Button {
+            showPulseAgentsPopover.toggle()
+          } label: {
+            HStack(spacing: 6) {
+              Image(systemName: "record.circle")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(appearance.accent)
+              Text(count == 1 ? "1 agent working" : "\(count) agents working")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(appearance.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+          }
+          .buttonStyle(.plain)
+          .popover(isPresented: $showPulseAgentsPopover, arrowEdge: .top) {
+            chatPulseWorkingAgentsPopover(pulse.workingAgents)
+          }
+        }
+
+        Spacer(minLength: 0)
+      }
+    }
+  }
+
+  private func chatPulseApprovalsPopover(_ items: [PendingChatApproval]) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("Waiting for you (\(items.count))")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+        Spacer()
+        if items.count > 1 {
+          WorkspaceActionButton(prominent: true, small: true) {
+            let cmd = ApprovalCodeParser.approveAllCommand(for: items.map(\.promptItem))
+            showPulseApprovalsPopover = false
+            Task { _ = await supervisor.sendMessage(cmd) }
+          } label: {
+            Text("Approve all (\(items.count))")
+          }
+        }
+      }
+
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(items) { item in
+            VStack(alignment: .leading, spacing: 5) {
+              Text(item.label ?? "Pending confirmation #\(item.code)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(appearance.ink)
+                .lineLimit(2)
+              HStack(spacing: 6) {
+                WorkspaceActionButton(prominent: true, small: true) {
+                  showPulseApprovalsPopover = false
+                  Task { _ = await supervisor.sendMessage("yes \(item.code)") }
+                } label: {
+                  Text("Approve \(item.code)")
+                }
+                Button {
+                  showPulseApprovalsPopover = false
+                  if activeChannel != .general { nav.selectedChannel = .general }
+                  requestedScrollMessageID = item.messageId
+                } label: {
+                  Text("Jump ↑")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(appearance.inkSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                Button {
+                  showPulseApprovalsPopover = false
+                  Task { _ = await supervisor.sendMessage("no \(item.code)") }
+                } label: {
+                  Text("Cancel")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(appearance.muted)
+                }
+                .buttonStyle(.borderless)
+              }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+          }
+        }
+      }
+      .frame(maxHeight: 280)
+    }
+    .padding(12)
+    .frame(width: 340)
+    .background(appearance.elevated)
+  }
+
+  private func chatPulseWorkingAgentsPopover(_ entries: [WorkingChatAgentEntry]) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Agents dispatched from this chat (\(entries.count))")
+        .font(.system(size: 12.5, weight: .semibold))
+        .foregroundStyle(appearance.ink)
+
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(entries) { entry in
+            HStack(spacing: 8) {
+              dispatchedAgentStatusIndicator(entry.agent.status)
+              VStack(alignment: .leading, spacing: 1) {
+                Text(entry.agent.title)
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(appearance.ink)
+                  .lineLimit(1)
+                HStack(spacing: 5) {
+                  if let proj = entry.agent.project {
+                    Text("#\(proj)")
+                      .font(.caption2)
+                      .foregroundStyle(appearance.muted)
+                  }
+                  Text(entry.agent.statusLine)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(dispatchedAgentStatusColor(entry.agent.status))
+                }
+              }
+              Spacer(minLength: 4)
+              Button("Jump ↑") {
+                showPulseAgentsPopover = false
+                if activeChannel != .general { nav.selectedChannel = .general }
+                requestedScrollMessageID = entry.messageId
+              }
+              .buttonStyle(.borderless)
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(appearance.inkSecondary)
+
+              Button("Open →") {
+                showPulseAgentsPopover = false
+                fleet.keepThread(entry.agent.threadKey)
+                nav.selectedChannel = .agentChat(entry.agent.threadKey)
+                Task { await fleet.loadDetail(entry.agent.threadKey) }
+              }
+              .buttonStyle(.borderless)
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(appearance.accent)
+            }
+            .padding(8)
+            .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+          }
+        }
+      }
+      .frame(maxHeight: 260)
+    }
+    .padding(12)
+    .frame(width: 340)
+    .background(appearance.elevated)
+  }
+
+  private func replyTargetPillBar(_ target: SupervisorReplyTarget) -> some View {
+    HStack(spacing: 8) {
+      Image(systemName: "arrowshape.turn.up.left.fill")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(appearance.accent)
+      switch target {
+      case let .agent(_, title, project):
+        Text("Replying to: \(title)\(project.map { " (#\($0))" } ?? "")")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+          .lineLimit(1)
+        Text("Direct to agent")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(appearance.accent)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(appearance.accentSoft, in: Capsule())
+      case let .message(_, preview):
+        Text("Replying to: \"\(preview)\"")
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(appearance.ink)
+          .lineLimit(1)
+          .truncationMode(.tail)
+      }
+      Spacer(minLength: 4)
+      Button {
+        composerReplyTarget = nil
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+          .frame(width: 18, height: 18)
+          .background(appearance.surfaceActive, in: Circle())
+      }
+      .buttonStyle(.plain)
+      .help("Clear reply target")
+      .accessibilityLabel("Clear reply target")
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 6)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(appearance.accent.opacity(0.45), lineWidth: 0.75)
+    )
+  }
+
   private var composerPlaceholder: String {
     if composerMode == .startTask {
       if let proj = activeProjectAndSubchannel.project {
@@ -5538,6 +6008,14 @@ struct SupervisorWorkspaceView: View {
       return composerClaimInPaseo
         ? "Describe a Board task to claim & run in Paseo…"
         : "Describe a new Board task…"
+    }
+    if let target = composerReplyTarget {
+      switch target {
+      case let .agent(_, title, _):
+        return "Reply directly to \(title)…"
+      case .message:
+        return "Reply to Supervisor message…"
+      }
     }
     switch activeChannel {
     case .general:
@@ -5588,6 +6066,58 @@ struct SupervisorWorkspaceView: View {
         }
       }
       return
+    }
+
+    if let target = composerReplyTarget {
+      switch target {
+      case let .agent(threadKey, title, _):
+        composerText = ""
+        composerImages = []
+        composerReplyTarget = nil
+        composerStatusNote = "Sending directly to \(title)…"
+        let payloadImages = imgs.map(\.fleetPayload)
+        Task {
+          let note = await fleet.sendWorkspaceThreadReply(
+            threadKey: threadKey,
+            message: raw,
+            images: payloadImages
+          )
+          if note.isError {
+            composerStatusNote = note.text
+            if composerText.isEmpty { composerText = rawDraft }
+            if composerImages.isEmpty && !imgs.isEmpty { composerImages = imgs }
+          } else {
+            composerStatusNote = "Sent to \(title)."
+            await fleet.loadDetail(threadKey)
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if composerStatusNote == "Sent to \(title)." {
+              composerStatusNote = nil
+            }
+          }
+        }
+        return
+      case let .message(_, preview):
+        let targeted = raw.isEmpty
+          ? "[Replying to: \"\(preview)\"] Please inspect the attached screenshot(s)."
+          : "[Replying to: \"\(preview)\"]\n\(raw)"
+        composerText = ""
+        composerImages = []
+        composerReplyTarget = nil
+        composerStatusNote = nil
+        Task {
+          let ok = await supervisor.sendMessage(
+            targeted,
+            attachments: imgs,
+            override: override,
+            parallel: override == nil ? parallelDefault : nil
+          )
+          if !ok {
+            if composerText.isEmpty { composerText = rawDraft }
+            if composerImages.isEmpty && !imgs.isEmpty { composerImages = imgs }
+          }
+        }
+        return
+      }
     }
 
     let textToSend: String

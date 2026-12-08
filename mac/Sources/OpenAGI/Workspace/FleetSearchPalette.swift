@@ -35,7 +35,7 @@ final class FleetSearchPaletteModel: ObservableObject {
   private let searcher: @MainActor (String) async -> FleetSearchOutcome
   private let debounceNanoseconds: UInt64
 
-  init(searcher: @escaping @MainActor (String) async -> FleetSearchOutcome = { await FleetConsumer.shared.search(query: $0) },
+  init(searcher: @escaping @MainActor (String) async -> FleetSearchOutcome = { await FleetConsumer.shared.deepSearch(query: $0) },
        debounceNanoseconds: UInt64 = 220_000_000) {
     self.searcher = searcher
     self.debounceNanoseconds = debounceNanoseconds
@@ -167,10 +167,18 @@ extension SupervisorWorkspaceNavigation {
     case let .project(name):
       selectedChannel = .project(name)
     case let .thread(key):
-      fleet.keepThread(key)
-      requestedSessionKey = key
+      if key.hasPrefix("coding:") {
+        let chatId = String(key.dropFirst("coding:".count))
+        CodingWorkspaceClient.shared.requestedChatId = chatId
+        selectedChannel = .codingWorkspace
+      } else {
+        fleet.keepThread(key)
+        requestedSessionKey = key
+      }
     case let .action(action):
       switch action {
+      case .runOnboarding:
+        requestedQuickAction = .runOnboarding
       case .importHistory:
         requestedQuickAction = .importHistory
       case .openHosts:

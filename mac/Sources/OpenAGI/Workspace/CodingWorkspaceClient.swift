@@ -1,6 +1,213 @@
 import Foundation
 import SupervisorChannelsKit
 
+/// Canonical coding-agent harness metadata shared across Onboarding, 1-Click Import,
+/// and Coding Workspace views.
+struct CodingHarnessSource: Identifiable, Equatable, Hashable, Sendable {
+  let id: String
+  let label: String
+  let icon: String
+  let subtitle: String
+}
+
+/// Discovery state for a single local harness (from `GET /coding/api/discover`
+/// or graceful local filesystem fallback when talking to an older hub).
+struct CodingDiscoveredHarness: Identifiable, Equatable, Sendable {
+  let id: String
+  let name: String
+  let detected: Bool
+  let sessionCount: Int?
+  let workspaceCount: Int?
+  let path: String?
+  let note: String?
+}
+
+/// Remote OpenAGI/Paseo daemon surfaced during onboarding discovery.
+struct CodingDiscoveredRemoteDaemon: Identifiable, Equatable, Sendable {
+  let id: String
+  let name: String
+  let url: String?
+  let status: String?
+  let platform: String?
+
+  var isOnline: Bool {
+    let s = (status ?? "").lowercased()
+    return s == "online" || s == "connected" || s == "ok" || s.isEmpty
+  }
+}
+
+enum CodingHarnessCatalog {
+  static let allSources: [CodingHarnessSource] = [
+    CodingHarnessSource(id: "paseo", label: "Paseo", icon: "terminal", subtitle: "Local & remote agent daemon"),
+    CodingHarnessSource(id: "codex", label: "Codex", icon: "cpu", subtitle: "OpenAI Codex CLI & desktop"),
+    CodingHarnessSource(id: "claude", label: "Claude Code", icon: "sparkles", subtitle: "Anthropic Claude Code sessions"),
+    CodingHarnessSource(id: "conductor", label: "Conductor", icon: "bolt.fill", subtitle: "Conductor workspaces & runs"),
+    CodingHarnessSource(id: "antigravity", label: "Antigravity", icon: "atom", subtitle: "Antigravity agent transcripts"),
+    CodingHarnessSource(id: "opencode", label: "OpenCode", icon: "chevron.left.forwardslash.chevron.right", subtitle: "OpenCode local sessions")
+  ]
+
+  static var allSourceIDs: [String] {
+    allSources.map(\.id)
+  }
+
+  static func source(for id: String) -> CodingHarnessSource? {
+    let normalized = canonicalId(id)
+    return allSources.first { $0.id == normalized }
+  }
+
+  static func canonicalId(_ raw: String) -> String {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "claude-code", "claude_code", "claudecode": return "claude"
+    case "codex-cli", "codex_cli": return "codex"
+    case "open-code", "open_code": return "opencode"
+    case "anti-gravity", "agy": return "antigravity"
+    default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+  }
+
+  /// Graceful local fallback when the hub doesn't expose `GET /coding/api/discover` yet.
+  static func detectLocal(
+    fileManager: FileManager = .default,
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> [String: CodingDiscoveredHarness] {
+    let pathsBySource: [String: [String]] = [
+      "paseo": [
+        homeDirectory.appendingPathComponent(".paseo").path,
+        "/opt/homebrew/bin/paseo",
+        "/usr/local/bin/paseo",
+        homeDirectory.appendingPathComponent(".local/bin/paseo").path
+      ],
+      "codex": [
+        homeDirectory.appendingPathComponent(".codex").path,
+        homeDirectory.appendingPathComponent("Library/Application Support/Codex").path
+      ],
+      "claude": [
+        homeDirectory.appendingPathComponent(".claude").path,
+        homeDirectory.appendingPathComponent(".claude.json").path
+      ],
+      "conductor": [
+        homeDirectory.appendingPathComponent("Library/Application Support/Conductor").path,
+        homeDirectory.appendingPathComponent("conductor").path,
+        homeDirectory.appendingPathComponent(".conductor").path
+      ],
+      "antigravity": [
+        homeDirectory.appendingPathComponent(".gemini/antigravity").path,
+        homeDirectory.appendingPathComponent(".gemini/antigravity-cli").path,
+        homeDirectory.appendingPathComponent("Library/Application Support/Antigravity").path
+      ],
+      "opencode": [
+        homeDirectory.appendingPathComponent(".local/share/opencode").path,
+        homeDirectory.appendingPathComponent(".opencode").path,
+        homeDirectory.appendingPathComponent(".config/opencode").path
+      ]
+    ]
+
+    var out: [String: CodingDiscoveredHarness] = [:]
+    for src in allSources {
+      let candidates = pathsBySource[src.id] ?? []
+      let hit = candidates.first { fileManager.fileExists(atPath: $0) }
+      out[src.id] = CodingDiscoveredHarness(
+        id: src.id,
+        name: src.label,
+        detected: hit != nil,
+        sessionCount: nil,
+        workspaceCount: nil,
+        path: hit,
+        note: hit != nil ? "Detected locally" : nil
+      )
+    }
+    return out
+  }
+
+  /// Lenient parser for `GET /coding/api/discover` accepting array or dictionary shapes.
+  static func parseDiscoverResponse(_ data: Data) -> (harnesses: [String: CodingDiscoveredHarness], remoteDaemons: [CodingDiscoveredRemoteDaemon]) {
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return ([:], [])
+    }
+
+    var harnesses: [String: CodingDiscoveredHarness] = [:]
+    func ingestHarnessDict(_ dict: [String: Any], fallbackId: String? = nil) {
+      let rawId = (dict["id"] as? String)
+        ?? (dict["source"] as? String)
+        ?? (dict["kind"] as? String)
+        ?? (dict["harness"] as? String)
+        ?? fallbackId
+        ?? ""
+      let id = canonicalId(rawId)
+      guard !id.isEmpty else { return }
+      let detected = (dict["detected"] as? Bool)
+        ?? (dict["installed"] as? Bool)
+        ?? (dict["available"] as? Bool)
+        ?? (dict["found"] as? Bool)
+        ?? (dict["exists"] as? Bool)
+        ?? (((dict["sessionCount"] as? Int) ?? (dict["sessions"] as? Int) ?? 0) > 0)
+      let sessionCount = (dict["sessionCount"] as? Int)
+        ?? (dict["sessions"] as? Int)
+        ?? (dict["chatCount"] as? Int)
+        ?? (dict["chats"] as? Int)
+      let workspaceCount = (dict["workspaceCount"] as? Int)
+        ?? (dict["workspaces"] as? Int)
+        ?? (dict["projectCount"] as? Int)
+      let name = (dict["name"] as? String)
+        ?? (dict["label"] as? String)
+        ?? source(for: id)?.label
+        ?? id.capitalized
+      let path = (dict["path"] as? String) ?? (dict["dataDir"] as? String)
+      let note = (dict["note"] as? String) ?? (dict["detail"] as? String)
+      harnesses[id] = CodingDiscoveredHarness(
+        id: id,
+        name: name,
+        detected: detected,
+        sessionCount: sessionCount,
+        workspaceCount: workspaceCount,
+        path: path,
+        note: note
+      )
+    }
+
+    for key in ["harnesses", "sources", "discovered", "providers"] {
+      if let arr = root[key] as? [[String: Any]] {
+        for item in arr { ingestHarnessDict(item) }
+      } else if let map = root[key] as? [String: Any] {
+        for (k, v) in map {
+          if let dict = v as? [String: Any] {
+            ingestHarnessDict(dict, fallbackId: k)
+          } else if let flag = v as? Bool {
+            let id = canonicalId(k)
+            harnesses[id] = CodingDiscoveredHarness(
+              id: id,
+              name: source(for: id)?.label ?? id.capitalized,
+              detected: flag,
+              sessionCount: nil,
+              workspaceCount: nil,
+              path: nil,
+              note: nil
+            )
+          }
+        }
+      }
+    }
+
+    var remotes: [CodingDiscoveredRemoteDaemon] = []
+    for key in ["remoteDaemons", "daemons", "remotes", "nodes"] {
+      if let arr = root[key] as? [[String: Any]] {
+        for (idx, item) in arr.enumerated() {
+          let isSelf = (item["self"] as? Bool) ?? false
+          if isSelf { continue }
+          let id = (item["id"] as? String) ?? (item["nodeId"] as? String) ?? (item["serverId"] as? String) ?? "remote-\(idx)"
+          let name = (item["name"] as? String) ?? (item["label"] as? String) ?? (item["host"] as? String) ?? id
+          let url = (item["url"] as? String) ?? (item["endpoint"] as? String)
+          let status = (item["status"] as? String) ?? ((item["online"] as? Bool) == true ? "online" : nil)
+          let platform = item["platform"] as? String
+          remotes.append(CodingDiscoveredRemoteDaemon(id: id, name: name, url: url, status: status, platform: platform))
+        }
+      }
+    }
+
+    return (harnesses, remotes)
+  }
+}
+
 @MainActor
 final class CodingWorkspaceClient: ObservableObject {
   static let shared = CodingWorkspaceClient()
@@ -13,6 +220,10 @@ final class CodingWorkspaceClient: ObservableObject {
   @Published var searchHits: [CodingSearchHit] = []
   @Published var importPreview: CodingImportPreview? = nil
   @Published var lastImportJob: CodingImportJob? = nil
+  @Published var discoveredHarnesses: [String: CodingDiscoveredHarness] = [:]
+  @Published var discoveredRemoteDaemons: [CodingDiscoveredRemoteDaemon] = []
+  @Published var isDiscovering = false
+  @Published var requestedChatId: String? = nil
   @Published var isLoading = false
   @Published var isImporting = false
   @Published var sendingReplyChatIds: Set<String> = []
@@ -277,6 +488,70 @@ final class CodingWorkspaceClient: ObservableObject {
         errorMessage = error.localizedDescription
       }
     }
+  }
+
+  /// Non-mutating search over `/coding/api/search` for Command-K Deep Search
+  /// so palette queries never clobber the Coding Workspace sidebar's search results.
+  func searchRaw(query: String, projectId: String? = nil, includeArchived: Bool = true, limit: Int = 25) async -> [CodingSearchHit] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    do {
+      var comps = URLComponents()
+      comps.queryItems = [
+        URLQueryItem(name: "query", value: trimmed),
+        URLQueryItem(name: "includeArchived", value: includeArchived ? "1" : "0"),
+        URLQueryItem(name: "limit", value: String(max(1, min(50, limit))))
+      ]
+      if let projectId {
+        comps.queryItems?.append(URLQueryItem(name: "projectId", value: projectId))
+      }
+      let q = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+      let res = try await request(CodingSearchResponse.self, path: "/coding/api/search?\(q)", timeout: 20)
+      return res.hits
+    } catch {
+      return []
+    }
+  }
+
+  /// Queries `GET /coding/api/discover` and falls back gracefully to local
+  /// filesystem detection when the hub is older or unavailable.
+  func discoverHarnesses() async {
+    isDiscovering = true
+    defer { isDiscovering = false }
+    let localFallback = CodingHarnessCatalog.detectLocal()
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/coding/api/discover"))
+    req.httpMethod = "GET"
+    req.timeoutInterval = 12
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if (200..<300).contains(code) {
+        let parsed = CodingHarnessCatalog.parseDiscoverResponse(data)
+        var merged = localFallback
+        for (id, item) in parsed.harnesses {
+          if let local = merged[id] {
+            merged[id] = CodingDiscoveredHarness(
+              id: id,
+              name: item.name,
+              detected: item.detected || local.detected,
+              sessionCount: item.sessionCount ?? local.sessionCount,
+              workspaceCount: item.workspaceCount ?? local.workspaceCount,
+              path: item.path ?? local.path,
+              note: item.note ?? local.note
+            )
+          } else {
+            merged[id] = item
+          }
+        }
+        discoveredHarnesses = merged
+        discoveredRemoteDaemons = parsed.remoteDaemons
+        return
+      }
+    } catch {
+      // Older hub or offline: gracefully keep local discovery.
+    }
+    discoveredHarnesses = localFallback
   }
 
   func verifyResumable(chatId: String) async {
