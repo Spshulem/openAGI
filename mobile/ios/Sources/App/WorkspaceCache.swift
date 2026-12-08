@@ -9,6 +9,46 @@ struct WorkspaceSnapshot: Codable, Sendable, Equatable {
     var pendingActions: [PendingAction]?
     var clarifications: [Clarification]?
     var inboxFetchedAt: Date?
+    var fleetState: FleetState?
+    var fleetHierarchy: FleetHierarchyResponse?
+    var fleetFetchedAt: Date?
+
+    init(
+        tasks: [String: [TaskRecord]] = [:],
+        tasksFetchedAt: [String: Date] = [:],
+        pendingActions: [PendingAction]? = nil,
+        clarifications: [Clarification]? = nil,
+        inboxFetchedAt: Date? = nil,
+        fleetState: FleetState? = nil,
+        fleetHierarchy: FleetHierarchyResponse? = nil,
+        fleetFetchedAt: Date? = nil
+    ) {
+        self.tasks = tasks
+        self.tasksFetchedAt = tasksFetchedAt
+        self.pendingActions = pendingActions
+        self.clarifications = clarifications
+        self.inboxFetchedAt = inboxFetchedAt
+        self.fleetState = fleetState
+        self.fleetHierarchy = fleetHierarchy
+        self.fleetFetchedAt = fleetFetchedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tasks, tasksFetchedAt, pendingActions, clarifications, inboxFetchedAt
+        case fleetState, fleetHierarchy, fleetFetchedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tasks = try c.decodeIfPresent([String: [TaskRecord]].self, forKey: .tasks) ?? [:]
+        tasksFetchedAt = try c.decodeIfPresent([String: Date].self, forKey: .tasksFetchedAt) ?? [:]
+        pendingActions = try c.decodeIfPresent([PendingAction].self, forKey: .pendingActions)
+        clarifications = try c.decodeIfPresent([Clarification].self, forKey: .clarifications)
+        inboxFetchedAt = try c.decodeIfPresent(Date.self, forKey: .inboxFetchedAt)
+        fleetState = try c.decodeIfPresent(FleetState.self, forKey: .fleetState)
+        fleetHierarchy = try c.decodeIfPresent(FleetHierarchyResponse.self, forKey: .fleetHierarchy)
+        fleetFetchedAt = try c.decodeIfPresent(Date.self, forKey: .fleetFetchedAt)
+    }
 }
 
 struct WorkspaceCache: Sendable {
