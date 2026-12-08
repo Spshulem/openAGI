@@ -121,6 +121,49 @@ final class StoreScreenshotTests: XCTestCase {
         add(attachment)
     }
 
+    // The App Preview tour: real navigation through the shipping Supervisor
+    // views with the fictional fleet, paced for a screen recording
+    // (`simctl io recordVideo`). Navigation only: nothing is sent or merged.
+    // Skipped unless STORE_TOUR=1 so ordinary test runs stay fast.
+    func testRecordAppPreviewTour() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["STORE_TOUR"] == "1", "App Preview recording tour")
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--store-screenshots", "--store-paired-mac",
+                               "--store-screen", "supervisor", "-AppleInterfaceStyle", "Light"]
+        app.launch()
+        func hold(_ seconds: TimeInterval) { _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: seconds) }
+        func midpoint(_ el: XCUIElement) -> CGVector { CGVector(dx: el.frame.midX, dy: el.frame.midY) }
+        func visible(_ el: XCUIElement, in area: CGRect) -> Bool {
+            el.exists && !el.frame.isEmpty && area.insetBy(dx: 4, dy: 4).contains(CGPoint(x: el.frame.midX, y: el.frame.midY))
+        }
+        func tapAt(_ el: XCUIElement) { app.coordinate(withNormalizedOffset: .zero).withOffset(midpoint(el)).tap() }
+        func pill(_ prefix: String) {
+            let button = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch
+            guard button.waitForExistence(timeout: 5) else { return }
+            let strip = app.descendants(matching: .any).matching(identifier: "supervisor-project-channels").firstMatch
+            let area = strip.exists ? strip.frame.intersection(app.frame) : app.frame
+            for attempt in 0..<8 where !visible(button, in: area) {
+                strip.coordinate(withNormalizedOffset: CGVector(dx: attempt < 4 ? 0.8 : 0.2, dy: 0.5))
+                    .press(forDuration: 0.05, thenDragTo: strip.coordinate(withNormalizedOffset: CGVector(dx: attempt < 4 ? 0.3 : 0.7, dy: 0.5)))
+            }
+            if visible(button, in: area) { tapAt(button) }
+        }
+        XCTAssertTrue(app.staticTexts["What needs me across my projects?"].waitForExistence(timeout: 20))
+        hold(3.5)                                   // the decision card under the summary
+        pill("#needs-you"); hold(3)                 // three decisions, grouped by project
+        let review = app.descendants(matching: .any).matching(identifier: "supervisor-card-review-card-dark-mode").firstMatch
+        if review.waitForExistence(timeout: 4) && visible(review, in: app.frame) {
+            tapAt(review); hold(2.5)                // the decision: goal, evidence, choices
+            app.swipeUp(velocity: .slow); hold(2.5)
+            let done = app.buttons["Done"].firstMatch
+            if done.exists && visible(done, in: app.frame) { tapAt(done) } else { app.swipeDown(velocity: .fast) }
+            hold(1.5)
+        }
+        pill("#sessions"); hold(3)                  // live status: red, yellow, green
+        pill("#activity"); hold(2.5)                // what the agents just did
+        pill("#general"); hold(2)
+    }
+
     func testCaptureNativeLocalAgentScreens() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["STORE_LEGACY"] == "1", "legacy planner captures")
         continueAfterFailure = false
