@@ -14,15 +14,21 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
         EmbeddedLoopback.port = 19999
         let directory = FileManager.default.temporaryDirectory.appending(path: "store-capture-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let credentials = Credentials(server: URL(string: "http://127.0.0.1:19999")!,
+        // --store-paired-mac: the phone paired with a Mac that runs the coding
+        // agents, so the Supervisor workspace (deck, channels, board) shows.
+        // Requests are still intercepted below; nothing connects to that host.
+        let paired = ProcessInfo.processInfo.arguments.contains("--store-paired-mac")
+        let credentials = Credentials(server: URL(string: paired ? "http://studio-mac.local:43210" : "http://127.0.0.1:19999")!,
                                       nodeID: "mobile:store-fixture", token: "fictional-store-fixture")
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StoreScreenshotProtocol.self]
         let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID,
                                   token: credentials.token, session: URLSession(configuration: configuration))
-        return AppModel(credentials: credentials, client: client,
-                        store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
-                        chatDirectory: directory)
+        let model = AppModel(credentials: credentials, client: client,
+                             store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
+                             chatDirectory: directory)
+        StoreScreenshotFleet.applyRoute(to: model)
+        return model
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -41,6 +47,10 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
             "sources": [], "status": "pending", "createdAt": Self.date
         ]
         let object: Any
+        if let fleet = StoreScreenshotFleet.object(for: url.path) {
+            deliver(fleet, url: url)
+            return
+        }
         switch url.path {
         case "/mobile/summary":
             object = ["generatedAt": Self.date,
@@ -68,12 +78,18 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
         // The iPad layout shows the conversation list beside the chat; without
         // this it read "Conversation list unavailable" in the store image.
         case "/conversations":
+            let paired = ProcessInfo.processInfo.arguments.contains("--store-paired-mac")
+            let agentChat: [String: Any] = ["id": "main", "thread": "agent",
+                                             "title": paired ? "Release checklist" : "Plan my morning",
+                                             "preview": paired ? "Draft the 2.4 release notes" : "Let's keep it simple",
+                                             "updatedAt": Self.date, "messageCount": 2, "readOnly": false]
             object = ["conversations": [
-                ["id": "main", "thread": "agent", "title": "Plan my morning",
-                 "preview": "Let's keep it simple", "updatedAt": Self.date, "messageCount": 2, "readOnly": false],
+                agentChat,
                 ["id": "main", "thread": "supervisor", "title": "Supervisor",
-                 "preview": "Start a conversation", "updatedAt": Self.date, "messageCount": 0, "readOnly": false]
+                 "preview": "Three decisions need you", "updatedAt": Self.date, "messageCount": 2, "readOnly": false]
             ]]
+        case let path where path.hasPrefix("/conversations/supervisor"):
+            object = ["thread": "supervisor", "messages": StoreScreenshotFleet.supervisorMessages()]
         case let path where path.hasPrefix("/conversations/"):
             object = ["thread": "agent", "messages": [
                 ["id": "morning-question", "role": "user", "at": Self.date,
@@ -83,6 +99,10 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
             ]]
         default: object = [:]
         }
+        deliver(object, url: url)
+    }
+
+    private func deliver(_ object: Any, url: URL) {
         do {
             let data = try JSONSerialization.data(withJSONObject: object)
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
