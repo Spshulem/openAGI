@@ -549,7 +549,7 @@ export class CodexCliProvider {
 
           const imageArgs = [];
           if (Array.isArray(attachments) && attachments.length > 0) {
-            attachments.slice(0, 4).forEach((att, idx) => {
+            attachments.slice(0, 20).forEach((att, idx) => {
               if (typeof att?.data === "string" && att.data) {
                 const ext = att.mimeType === "image/png" ? "png" : att.mimeType === "image/webp" ? "webp" : "jpg";
                 const imgPath = path.join(dir, `img-${idx}.${ext}`);

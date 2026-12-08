@@ -1028,8 +1028,8 @@ struct SupervisorThreadInspectorView: View {
           VStack(alignment: .leading, spacing: 4) {
             Button("Photo or Screenshot…") {
               showAttachMenu = false
-              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - attachedImages.count))
-              for item in picked where !attachedImages.contains(item) && attachedImages.count < 4 {
+              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - attachedImages.count))
+              for item in picked where !attachedImages.contains(item) && attachedImages.count < WorkspaceImageAttachment.maxAttachments {
                 attachedImages.append(item)
               }
             }
@@ -1038,8 +1038,8 @@ struct SupervisorThreadInspectorView: View {
 
             Button("Paste Image") {
               showAttachMenu = false
-              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - attachedImages.count))
-              for item in pasted where !attachedImages.contains(item) && attachedImages.count < 4 {
+              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - attachedImages.count))
+              for item in pasted where !attachedImages.contains(item) && attachedImages.count < WorkspaceImageAttachment.maxAttachments {
                 attachedImages.append(item)
               }
             }

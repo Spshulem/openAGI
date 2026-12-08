@@ -2283,17 +2283,17 @@ struct SupervisorWorkspaceView: View {
 
           HStack(spacing: WorkspaceTheme.Spacing.x2) {
             Button {
-              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - newSessionImages.count))
+              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - newSessionImages.count))
               appendAttachments(picked, to: &newSessionImages)
             } label: {
               Label("Attach Photo", systemImage: "photo.on.rectangle")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isStartingSession || newSessionImages.count >= 4)
+            .disabled(isStartingSession || newSessionImages.count >= WorkspaceImageAttachment.maxAttachments)
 
             Button {
-              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - newSessionImages.count))
+              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - newSessionImages.count))
               if pasted.isEmpty {
                 newSessionNote = FleetNote(text: "Clipboard doesn't have an image.", isError: true)
               } else {
@@ -2304,7 +2304,7 @@ struct SupervisorWorkspaceView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isStartingSession || newSessionImages.count >= 4)
+            .disabled(isStartingSession || newSessionImages.count >= WorkspaceImageAttachment.maxAttachments)
 
             Spacer()
 
@@ -2964,13 +2964,13 @@ struct SupervisorWorkspaceView: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(attached.count >= 4)
-        .help("Attach or paste up to 4 images")
+        .disabled(attached.count >= WorkspaceImageAttachment.maxAttachments)
+        .help("Attach or paste up to \(WorkspaceImageAttachment.maxAttachments) images")
         .popover(isPresented: attachPopoverBinding, arrowEdge: .top) {
           VStack(alignment: .leading, spacing: 4) {
             Button {
               threadAttachPopoverSlot = nil
-              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - attached.count))
+              let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - attached.count))
               appendAttachments(picked, to: &threadReplyImages[slotKey, default: []])
             } label: {
               Label("Photo or Screenshot…", systemImage: "photo.on.rectangle")
@@ -2982,7 +2982,7 @@ struct SupervisorWorkspaceView: View {
 
             Button {
               threadAttachPopoverSlot = nil
-              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - attached.count))
+              let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - attached.count))
               if pasted.isEmpty {
                 threadReplyFeedback[slotKey] = FleetNote(text: "Clipboard doesn't have an image.", isError: true)
               } else {
@@ -3007,7 +3007,7 @@ struct SupervisorWorkspaceView: View {
           .lineLimit(1...4)
           .focused($focusedThreadSlot, equals: slotKey)
           .onChange(of: draft.wrappedValue) { _, newValue in
-            let remaining = max(0, 4 - (threadReplyImages[slotKey]?.count ?? 0))
+            let remaining = max(0, WorkspaceImageAttachment.maxAttachments - (threadReplyImages[slotKey]?.count ?? 0))
             guard remaining > 0 else { return }
             let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: newValue, limit: remaining)
             if !extracted.attachments.isEmpty {
@@ -3061,7 +3061,7 @@ struct SupervisorWorkspaceView: View {
           let currentCount = await MainActor.run { threadReplyImages[slotKey]?.count ?? 0 }
           let dropped = await WorkspaceImageAttachment.fromDropProviders(
             providers,
-            limit: max(1, 4 - currentCount)
+            limit: max(1, WorkspaceImageAttachment.maxAttachments - currentCount)
           )
           await MainActor.run {
             if !dropped.isEmpty {
@@ -3081,7 +3081,7 @@ struct SupervisorWorkspaceView: View {
   ) {
     var rawText = threadReplyText[slotKey] ?? ""
     var imgs = threadReplyImages[slotKey] ?? []
-    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, 4 - imgs.count))
+    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
     if !extracted.attachments.isEmpty {
       rawText = extracted.cleanedText
       appendAttachments(extracted.attachments, to: &imgs)
@@ -3447,14 +3447,14 @@ struct SupervisorWorkspaceView: View {
           .contentShape(Circle())
       }
       .buttonStyle(.plain)
-      .disabled(composerImages.count >= 4)
-      .help("Attach or paste up to 4 images")
+      .disabled(composerImages.count >= WorkspaceImageAttachment.maxAttachments)
+      .help("Attach or paste up to \(WorkspaceImageAttachment.maxAttachments) images")
       .popover(isPresented: $showAttachPopover, arrowEdge: .top) {
         VStack(alignment: .leading, spacing: 4) {
           Button {
             showAttachPopover = false
             composerStatusNote = nil
-            let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - composerImages.count))
+            let picked = WorkspaceImageAttachment.pickImages(limit: max(1, WorkspaceImageAttachment.maxAttachments - composerImages.count))
             appendAttachments(picked, to: &composerImages)
           } label: {
             Label("Photo or Screenshot…", systemImage: "photo.on.rectangle")
@@ -3466,7 +3466,7 @@ struct SupervisorWorkspaceView: View {
 
           Button {
             showAttachPopover = false
-            let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - composerImages.count))
+            let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, WorkspaceImageAttachment.maxAttachments - composerImages.count))
             if pasted.isEmpty {
               composerStatusNote = "Clipboard has no image to attach."
             } else {
@@ -3492,7 +3492,7 @@ struct SupervisorWorkspaceView: View {
         .focused($composerFocused)
         .padding(.vertical, 7)
         .onChange(of: composerText) { _, newValue in
-          let remaining = max(0, 4 - composerImages.count)
+          let remaining = max(0, WorkspaceImageAttachment.maxAttachments - composerImages.count)
           guard remaining > 0 else { return }
           let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: newValue, limit: remaining)
           if !extracted.attachments.isEmpty {
@@ -3615,7 +3615,7 @@ struct SupervisorWorkspaceView: View {
       Task {
         let dropped = await WorkspaceImageAttachment.fromDropProviders(
           providers,
-          limit: max(1, 4 - composerImages.count)
+          limit: max(1, WorkspaceImageAttachment.maxAttachments - composerImages.count)
         )
         await MainActor.run {
           composerStatusNote = nil
@@ -3699,7 +3699,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func appendAttachments(_ incoming: [WorkspaceImageAttachment], to target: inout [WorkspaceImageAttachment]) {
-    for item in incoming where target.count < 4 {
+    for item in incoming where target.count < WorkspaceImageAttachment.maxAttachments {
       if !target.contains(item) {
         target.append(item)
       }
@@ -3735,7 +3735,7 @@ struct SupervisorWorkspaceView: View {
   private func sendFromWorkspace(override: BusySendBehavior? = nil) {
     var rawDraft = composerText
     var imgs = composerImages
-    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawDraft, limit: max(0, 4 - imgs.count))
+    let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawDraft, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
     if !extracted.attachments.isEmpty {
       rawDraft = extracted.cleanedText
       appendAttachments(extracted.attachments, to: &imgs)
@@ -3826,8 +3826,8 @@ struct SupervisorWorkspaceView: View {
     }
     if let slot = focusedThreadSlot {
       let current = threadReplyImages[slot] ?? []
-      guard current.count < 4 else { return event }
-      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: 4 - current.count)
+      guard current.count < WorkspaceImageAttachment.maxAttachments else { return event }
+      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: WorkspaceImageAttachment.maxAttachments - current.count)
       guard !pasted.isEmpty else { return event }
       appendAttachments(pasted, to: &threadReplyImages[slot, default: []])
       threadReplyFeedback[slot] = nil
@@ -3836,8 +3836,8 @@ struct SupervisorWorkspaceView: View {
     if case let .agentChat(threadKey) = activeChannel {
       let slot = "agent:\(threadKey)"
       let current = threadReplyImages[slot] ?? []
-      guard current.count < 4 else { return event }
-      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: 4 - current.count)
+      guard current.count < WorkspaceImageAttachment.maxAttachments else { return event }
+      let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: WorkspaceImageAttachment.maxAttachments - current.count)
       guard !pasted.isEmpty else { return event }
       appendAttachments(pasted, to: &threadReplyImages[slot, default: []])
       threadReplyFeedback[slot] = nil
@@ -3845,8 +3845,8 @@ struct SupervisorWorkspaceView: View {
       return nil
     }
     guard activeChannel.showsSupervisorBottomDock else { return event }
-    guard composerImages.count < 4 else { return event }
-    let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: 4 - composerImages.count)
+    guard composerImages.count < WorkspaceImageAttachment.maxAttachments else { return event }
+    let pasted = WorkspaceImageAttachment.pasteboardImagesForCommandV(limit: WorkspaceImageAttachment.maxAttachments - composerImages.count)
     guard !pasted.isEmpty else { return event }
     appendAttachments(pasted, to: &composerImages)
     composerStatusNote = nil

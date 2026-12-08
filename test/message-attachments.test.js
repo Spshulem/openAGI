@@ -19,11 +19,12 @@ test("image validation bounds bytes, formats, fields and attachment count before
   assert.throws(() => normalizeMessageImages([image({ url: "http://localhost/private" })]), /inline/);
   assert.throws(() => normalizeMessageImages([image({ data: "not base64" })]), /invalid/);
   assert.throws(() => normalizeMessageImages([image({ mimeType: "image/jpeg" })]), /format/);
-  assert.throws(() => normalizeMessageImages(Array.from({ length: 5 }, () => image())), /four/);
+  assert.equal(normalizeMessageImages(Array.from({ length: 12 }, () => image())).length, 12);
+  assert.throws(() => normalizeMessageImages(Array.from({ length: 21 }, () => image())), /20/);
   const bytes = Buffer.alloc(1024 * 1024, 0);
   Buffer.from(PNG, "base64").copy(bytes);
-  assert.throws(() => normalizeMessageImages(Array.from({ length: 4 }, () => image({ data: bytes.toString("base64") }))), /3 MB/);
-  assert.equal(MAX_MESSAGE_IMAGE_BYTES, 3 * 1024 * 1024);
+  assert.throws(() => normalizeMessageImages(Array.from({ length: 17 }, () => image({ data: bytes.toString("base64") }))), /16 MB/);
+  assert.equal(MAX_MESSAGE_IMAGE_BYTES, 16 * 1024 * 1024);
   const secret = image();
   assert.equal(JSON.stringify(imageHistoryPreview([secret])).includes(PNG), false);
 });
