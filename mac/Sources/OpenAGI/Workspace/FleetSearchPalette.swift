@@ -203,8 +203,26 @@ final class FleetSearchKeyMonitor {
     monitor = nil
   }
 
+  /// Returns true when the key event is an unmodified Command-K (`⌘K`).
+  static func isCommandK(modifiers: NSEvent.ModifierFlags, characters: String?) -> Bool {
+    let mods = modifiers.intersection([.command, .option, .control, .shift])
+    return mods == .command && characters?.lowercased() == "k"
+  }
+
   /// The palette key for a key-down, or nil to let it through.
-  static func key(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, characters: String?) -> FleetSearchPaletteState.Key? {
+  /// `⌘K` is intercepted regardless of `isOpen` so pressing it while closed
+  /// opens the palette immediately; arrows, Return and Escape only apply when open.
+  static func key(
+    keyCode: UInt16,
+    modifiers: NSEvent.ModifierFlags,
+    characters: String?,
+    isOpen: Bool = true,
+    fieldFocused: Bool = false
+  ) -> FleetSearchPaletteState.Key? {
+    if isCommandK(modifiers: modifiers, characters: characters) {
+      return .commandK(fieldFocused: fieldFocused)
+    }
+    guard isOpen else { return nil }
     let mods = modifiers.intersection([.command, .option, .control, .shift])
     if mods == .control {
       switch characters?.lowercased() {
@@ -229,6 +247,7 @@ final class FleetSearchKeyMonitor {
 struct FleetSearchPaletteHost: View {
   @ObservedObject var model: FleetSearchPaletteModel
   @ObservedObject var fleet: FleetConsumer
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
   let window: NSWindow?
   /// The workspace's projects, threads, and quick actions, read when the palette opens and
   /// when the scan changes.
@@ -242,23 +261,25 @@ struct FleetSearchPaletteHost: View {
     ZStack(alignment: .top) {
       Color.clear.allowsHitTesting(false)
       if model.isOpen {
-        Color.black.opacity(0.18)
+        Color.black.opacity(0.55)
           .ignoresSafeArea()
           .contentShape(Rectangle())
           .onTapGesture { model.dismiss() }
           .accessibilityHidden(true)
         card
-          .padding(.top, 72)
+          .padding(.top, 76)
           .transition(.opacity)
       }
+    }
+    .onAppear {
+      keyMonitor.window = window
+      installKeys()
     }
     .onChange(of: model.isOpen, initial: true) { _, open in
       if open {
         loadCandidates()
-        installKeys()
         focusSoon()
       } else {
-        keyMonitor.remove()
         fieldFocused = false
       }
     }
@@ -274,14 +295,15 @@ struct FleetSearchPaletteHost: View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
         Image(systemName: "magnifyingglass")
-          .font(.system(size: 15, weight: .medium))
-          .foregroundStyle(WorkspaceTheme.muted)
+          .font(.system(size: 14, weight: .regular))
+          .foregroundStyle(appearance.muted)
         TextField(
-          model.searchMode == .deep ? "Deep search projects, chats & transcripts" : "Quick filter projects & threads",
+          model.searchMode == .deep ? "Search projects, chats & transcripts…" : "Quick filter projects & threads…",
           text: $model.query
         )
           .textFieldStyle(.plain)
-          .font(.system(size: 15))
+          .font(.system(size: 14))
+          .foregroundStyle(appearance.ink)
           .focused($fieldFocused)
           .accessibilityLabel("Search projects, chats and agent threads")
         if model.searching {
@@ -294,41 +316,42 @@ struct FleetSearchPaletteHost: View {
               model.searchMode = mode
             } label: {
               Text(mode.label)
-                .font(.caption2.weight(.semibold))
+                .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(active ? WorkspaceTheme.live.opacity(0.18) : Color.clear, in: Capsule())
-                .foregroundStyle(active ? WorkspaceTheme.live : WorkspaceTheme.muted)
+                .background(active ? appearance.surfaceActive : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .foregroundStyle(active ? appearance.ink : appearance.muted)
             }
             .buttonStyle(.plain)
           }
         }
         .padding(2)
-        .background(WorkspaceTheme.surfaceFill, in: Capsule())
-        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
         .help("Simple filters local projects & sessions instantly; Deep Search queries hub FTS5 transcripts")
         Text("\u{2318}K")
-          .font(.caption.monospaced())
-          .foregroundStyle(WorkspaceTheme.muted)
-          .padding(.horizontal, 6)
+          .font(.system(size: 10.5, design: .monospaced))
+          .foregroundStyle(appearance.muted)
+          .padding(.horizontal, 5)
           .padding(.vertical, 2)
-          .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+          .background(appearance.surface, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
       }
       .padding(.horizontal, WorkspaceTheme.Spacing.x4)
       .padding(.vertical, 12)
 
-      WorkspaceHairline(leadingInset: 0)
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
       resultList
-      WorkspaceHairline(leadingInset: 0)
+      Rectangle().fill(appearance.edge).frame(height: 0.5)
       footer
     }
-    .frame(width: 640)
-    .background(WorkspaceTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .frame(width: 600)
+    .background(appearance.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .strokeBorder(WorkspaceTheme.edge, lineWidth: 1)
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(appearance.edgeStrong, lineWidth: 1)
     )
-    .shadow(color: .black.opacity(0.28), radius: 28, y: 12)
+    .shadow(color: .black.opacity(0.65), radius: 32, y: 14)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Search")
   }
@@ -434,11 +457,28 @@ struct FleetSearchPaletteHost: View {
     let model = self.model
     let monitor = keyMonitor
     let open = self.onOpen
+    let refreshCandidates = self.candidates
     keyMonitor.install { event in
-      guard model.isOpen, let window = monitor.window, event.window === window else { return event }
-      if let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return event }
-      guard let key = FleetSearchKeyMonitor.key(keyCode: event.keyCode, modifiers: event.modifierFlags,
-                                                characters: event.charactersIgnoringModifiers) else { return event }
+      guard let window = monitor.window, event.window === window else { return event }
+      let isCmdK = FleetSearchKeyMonitor.isCommandK(
+        modifiers: event.modifierFlags,
+        characters: event.charactersIgnoringModifiers
+      )
+      if !isCmdK {
+        guard model.isOpen else { return event }
+        if let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return event }
+      }
+      guard let key = FleetSearchKeyMonitor.key(
+        keyCode: event.keyCode,
+        modifiers: event.modifierFlags,
+        characters: event.charactersIgnoringModifiers,
+        isOpen: model.isOpen,
+        fieldFocused: model.fieldFocused
+      ) else { return event }
+      if isCmdK && !model.isOpen {
+        let c = refreshCandidates()
+        model.setCandidates(projects: c.projects, threads: c.threads, quickActions: c.quickActions, projectOf: c.projectOf)
+      }
       if case let .activate(id) = model.handle(key), let destination = model.destination(for: id) {
         open(destination)
       }
@@ -507,8 +547,8 @@ struct FleetSearchResultRow: View {
     .padding(.vertical, 7)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      selected ? WorkspaceTheme.live.opacity(0.13) : Color.clear,
-      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+      selected ? WorkspaceTheme.surfaceActive : Color.clear,
+      in: RoundedRectangle(cornerRadius: 7, style: .continuous)
     )
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)

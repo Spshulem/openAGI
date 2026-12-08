@@ -62,6 +62,9 @@ final class FleetConsumer: ObservableObject {
   /// accumulate unbounded transcript memory.
   @Published private(set) var details: [String: FleetThreadDetail] = [:]
   @Published private(set) var detailLoading: Set<String> = []
+  /// Per-thread detail fetch error message (timeout, offline, HTTP failure), cleared on reload/success.
+  @Published private(set) var detailErrors: [String: String] = [:]
+  nonisolated static let detailTimeoutSeconds: TimeInterval = 25
   /// Per-thread Paseo/agent session settings (`GET/POST /fleet/api/threads/:key/settings`).
   @Published private(set) var sessionSettings: [String: FleetSessionSettings] = [:]
   @Published private(set) var sessionSettingsLoading: Set<String> = []
@@ -967,12 +970,14 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
-  /// A failed read keeps what the row already shows from the scan.
+  /// A failed read keeps what the row already shows from the scan while
+  /// recording a retryable error in `detailErrors[key]`.
   func loadDetail(_ key: String) async {
     guard !detailLoading.contains(key) else {
       pendingDetails.insert(key)
       return
     }
+    detailErrors[key] = nil
     detailLoading.insert(key)
     defer { detailLoading.remove(key) }
     repeat {
@@ -981,20 +986,48 @@ final class FleetConsumer: ObservableObject {
     } while pendingDetails.contains(key)
   }
 
+  func clearDetailError(_ key: String) {
+    detailErrors[key] = nil
+  }
+
+  func retryLoadDetail(_ key: String) async {
+    detailErrors[key] = nil
+    await loadDetail(key)
+  }
+
   private func readDetail(_ key: String) async {
-    let req = request(path: Self.threadPath(key), method: "GET", timeout: 8)
-    guard let (data, response) = try? await fetchDetail(req) else { return }
-    switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
-    case 200..<300:
-      if let detail = FleetThreadDetail.decodeResponse(data) {
-        storeDetail(detail, for: key)
+    let req = request(path: Self.threadPath(key), method: "GET", timeout: Self.detailTimeoutSeconds)
+    do {
+      let (data, response) = try await fetchDetail(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      switch code {
+      case 200..<300:
+        if let detail = FleetThreadDetail.decodeResponse(data) {
+          detailErrors[key] = nil
+          storeDetail(detail, for: key)
+        } else {
+          detailErrors[key] = "Couldn't read transcript response from the hub."
+        }
+      case 401:
+        detailErrors[key] = "Daemon sign-in failed while loading transcript."
+      case 404:
+        // Not in the last scan any more.
+        details[key] = nil
+        detailAccessOrder.removeAll { $0 == key }
+        detailErrors[key] = nil
+      case 503:
+        detailErrors[key] = Self.serverError(data) ?? "Hub or agent host is currently unreachable."
+      default:
+        detailErrors[key] = Self.serverError(data) ?? "Couldn't load full conversation (HTTP \(code))."
       }
-    case 404:
-      // Not in the last scan any more.
-      details[key] = nil
-      detailAccessOrder.removeAll { $0 == key }
-    default:
+    } catch is CancellationError {
       return
+    } catch let error as URLError where error.code == .cancelled {
+      return
+    } catch let error as URLError where error.code == .timedOut {
+      detailErrors[key] = "Timed out loading full conversation from the hub."
+    } catch {
+      detailErrors[key] = "Couldn't reach the hub to load this conversation."
     }
   }
 
@@ -1526,6 +1559,7 @@ final class FleetConsumer: ObservableObject {
     pendingReplyImages = [:]
     replyNotes = [:]
     details = [:]
+    detailErrors = [:]
     detailAccessOrder = []
     sessionSettings = [:]
     sessionSettingsNotes = [:]
