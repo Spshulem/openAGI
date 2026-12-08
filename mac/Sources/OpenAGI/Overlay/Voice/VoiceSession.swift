@@ -420,6 +420,16 @@ final class VoiceSession: ObservableObject {
     }
   }
 
+  static let errorEndCodes: Set<String> = [
+    "budget", "voice_cap", "no_key", "upstream", "unavailable", "gesture", "revoked"
+  ]
+
+  static func isErrorEndCode(_ code: String?) -> Bool {
+    guard let normalized = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !normalized.isEmpty else { return false }
+    return errorEndCodes.contains(normalized)
+  }
+
   private func receive(_ ws: any VoiceSocket, generation mine: UInt) async {
     do {
       while !Task.isCancelled {
@@ -506,10 +516,17 @@ final class VoiceSession: ObservableObject {
           case "error":
             let message = event["message"] as? String ?? "The hub reported a voice error."
             lastServerError = message
-            notice = message
+            notice = nil
+            error = message
           case "end":
             let reason = event["reason"] as? String ?? "Voice ended."
-            stop(sendControl: false); notice = reason
+            let code = event["code"] as? String
+            if Self.isErrorEndCode(code) {
+              fail(reason)
+            } else {
+              stop(sendControl: false)
+              notice = reason
+            }
             return
           default: break
           }
@@ -679,6 +696,7 @@ final class VoiceSession: ObservableObject {
 
   private func fail(_ message: String, hubVoiceDisabled: Bool = false) {
     stop(sendControl: false)
+    notice = nil
     error = message
     self.hubVoiceDisabled = hubVoiceDisabled
   }

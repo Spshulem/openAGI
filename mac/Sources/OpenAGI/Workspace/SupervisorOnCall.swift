@@ -76,7 +76,10 @@ final class SupervisorOnCall: ObservableObject {
       },
       focusAllowsSpeech: {
         let center = INFocusStatusCenter.default
-        return center.authorizationStatus == .authorized && center.focusStatus.isFocused == false
+        return SupervisorOnCall.focusStatusAllowsSpeech(
+          authorizationStatus: center.authorizationStatus,
+          isFocused: center.focusStatus.isFocused
+        )
       },
       isOtherAppUsingMic: { selfCapturing in
         CallAudioActivity.isAnotherAppUsingMicrophone(selfCapturing: selfCapturing)
@@ -89,6 +92,20 @@ final class SupervisorOnCall: ObservableObject {
       persistPreferences: true,
       onTurnSaved: { Task { await SharedSupervisorClient.shared.refreshMessages() } })
   }()
+
+  nonisolated static func focusStatusAllowsSpeech(
+    authorizationStatus: INFocusStatusAuthorizationStatus,
+    isFocused: Bool?
+  ) -> Bool {
+    switch authorizationStatus {
+    case .notDetermined:
+      return true
+    case .authorized:
+      return isFocused != true
+    default:
+      return false
+    }
+  }
 
   private enum PrefKey {
     static let stayOnAllDay = "openagi.oncall.stayOnAllDay"

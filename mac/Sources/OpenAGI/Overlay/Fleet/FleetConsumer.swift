@@ -30,6 +30,8 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var scanning = false
   /// Question ids with an answer or dismissal in flight.
   @Published private(set) var inFlight: Set<String> = []
+  /// Option value currently in flight per question id (for immediate spinner feedback).
+  @Published private(set) var inFlightOption: [String: String] = [:]
   /// Answers that timed out here while the daemon may still be delivering
   /// them. Their buttons stay off until the question closes or the wait ends:
   /// a second tap would only hit the daemon's in-progress guard.
@@ -132,6 +134,7 @@ final class FleetConsumer: ObservableObject {
   private static let stillSendingWait: TimeInterval = 300
   /// The scan the opened row's detail was last read for.
   private var lastDetailTick: String?
+  private var activeDetailReads: Set<String> = []
   private var pendingDetails: Set<String> = []
   private let fetchDetail: (URLRequest) async throws -> (Data, URLResponse)
   /// Replies' POSTs; tests stand in for the hub.
@@ -161,14 +164,18 @@ final class FleetConsumer: ObservableObject {
       loadingDepth = max(0, loadingDepth - 1)
       isLoading = loadingDepth > 0
     }
-    let req = request(path: "/fleet/api/state", method: "GET", timeout: 6)
+    let req = request(path: "/fleet/api/state", method: "GET", timeout: 15)
     do {
       let (data, response) = try await fetchState(req)
       guard mine == generation else { return }
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       switch code {
       case 200..<300:
-        guard let state = try? JSONDecoder().decode(FleetState.self, from: data) else {
+        let state = await Task.detached(priority: .userInitiated) {
+          try? JSONDecoder().decode(FleetState.self, from: data)
+        }.value
+        guard mine == generation else { return }
+        guard let state else {
           refreshFailed()
           return
         }
@@ -196,11 +203,11 @@ final class FleetConsumer: ObservableObject {
       notes[question.id] = FleetNote(text: "Answer each question on its own; a blanket answer is not sent.", isError: true)
       return
     }
-    await decide(question, body: ["answer": option], dismissed: false)
+    await decide(question, body: ["answer": option], option: option, dismissed: false)
   }
 
   func dismiss(_ question: FleetQuestion) async {
-    await decide(question, body: ["dismiss": true], dismissed: true)
+    await decide(question, body: ["dismiss": true], option: "dismiss", dismissed: true)
   }
 
   /// Step 1 of owner-only Admin Merge: runs live GitHub preflight on the hub
@@ -292,7 +299,7 @@ final class FleetConsumer: ObservableObject {
   /// The card's own Merge (op "merge" or "merge_and_deploy"): the hub's
   /// guarded merge, one attempt per PR across every card. Never sent as an
   /// answer, which would merge nothing.
-  func mergeCard(_ question: FleetQuestion, op: String = "merge") async {
+  func mergeCard(_ question: FleetQuestion, op: String = "merge", optionKey: String? = nil) async {
     let id = question.id
     if let pending = pendingMergeNote(id) {
       report(question, pending.text, isError: pending.isError)
@@ -300,7 +307,11 @@ final class FleetConsumer: ObservableObject {
     }
     guard !inFlight.contains(id), !stillSending.contains(id) else { return }
     inFlight.insert(id)
-    defer { inFlight.remove(id) }
+    inFlightOption[id] = optionKey ?? op
+    defer {
+      inFlight.remove(id)
+      inFlightOption[id] = nil
+    }
     notes[id] = FleetNote(text: "Merge running: checking the PR live on GitHub first…", isError: false)
 
     let cardId = cardBriefs[id]?.id ?? id
@@ -348,21 +359,30 @@ final class FleetConsumer: ObservableObject {
     return Self.mergeAttemptNote(attempt)
   }
 
-  private func decide(_ question: FleetQuestion, body: [String: Any], dismissed: Bool) async {
+  private func decide(_ question: FleetQuestion, body: [String: Any], option: String, dismissed: Bool) async {
     let id = question.id
     guard !inFlight.contains(id), !stillSending.contains(id) else { return }
     inFlight.insert(id)
-    defer { inFlight.remove(id) }
+    inFlightOption[id] = option
+    defer {
+      inFlight.remove(id)
+      inFlightOption[id] = nil
+    }
     notes[id] = nil
 
-    var req = request(path: "/fleet/api/questions/\(id)", method: "POST", timeout: 150)
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-_.")
+    let encodedId = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+    var req = request(path: "/fleet/api/questions/\(encodedId)", method: "POST", timeout: 150)
     req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     do {
-      let (data, response) = try await URLSession.shared.data(for: req)
+      let (data, response) = try await self.send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       switch code {
       case 200..<300:
-        let decoded = try? JSONDecoder().decode(FleetQuestionResponse.self, from: data)
+        let decoded = await Task.detached(priority: .userInitiated) {
+          try? JSONDecoder().decode(FleetQuestionResponse.self, from: data)
+        }.value
         if let state = decoded?.state { apply(state) } else { await refresh() }
         let result = Self.outcome(decoded, dismissed: dismissed)
         report(question, result.text, isError: result.isError)
@@ -549,7 +569,10 @@ final class FleetConsumer: ObservableObject {
       let (data, response) = try await fetchDetail(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       guard (200..<300).contains(code) else { return }
-      if let decoded = try? JSONDecoder().decode(FleetHierarchyResponse.self, from: data) {
+      let decoded = await Task.detached(priority: .userInitiated) {
+        try? JSONDecoder().decode(FleetHierarchyResponse.self, from: data)
+      }.value
+      if let decoded {
         hierarchyRevision &+= 1
         hierarchyProjects = decoded.projects
       }
@@ -1020,14 +1043,28 @@ final class FleetConsumer: ObservableObject {
 
   /// A failed read keeps what the row already shows from the scan while
   /// recording a retryable error in `detailErrors[key]`.
-  func loadDetail(_ key: String) async {
-    guard !detailLoading.contains(key) else {
+  /// When `silent` is true and the thread already has loaded messages, background
+  /// polls avoid toggling `@Published detailLoading` so SwiftUI does not churn.
+  func loadDetail(_ key: String, silent: Bool = false) async {
+    guard !activeDetailReads.contains(key) else {
       pendingDetails.insert(key)
       return
     }
-    detailErrors[key] = nil
-    detailLoading.insert(key)
-    defer { detailLoading.remove(key) }
+    let hasLoadedMessages = !(details[key]?.conversation?.messages.isEmpty ?? true)
+    let showLoadingIndicator = !silent || !hasLoadedMessages
+    if detailErrors[key] != nil {
+      detailErrors[key] = nil
+    }
+    activeDetailReads.insert(key)
+    if showLoadingIndicator {
+      detailLoading.insert(key)
+    }
+    defer {
+      activeDetailReads.remove(key)
+      if showLoadingIndicator {
+        detailLoading.remove(key)
+      }
+    }
     repeat {
       pendingDetails.remove(key)
       await readDetail(key)
@@ -1044,14 +1081,19 @@ final class FleetConsumer: ObservableObject {
   }
 
   private func readDetail(_ key: String) async {
-    let req = request(path: Self.threadPath(key, limit: 30, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
+    let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
     do {
       let (data, response) = try await fetchDetail(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       switch code {
       case 200..<300:
-        if let detail = FleetThreadDetail.decodeResponse(data) {
-          detailErrors[key] = nil
+        let detail = await Task.detached(priority: .userInitiated) {
+          FleetThreadDetail.decodeResponse(data)
+        }.value
+        if let detail {
+          if detailErrors[key] != nil {
+            detailErrors[key] = nil
+          }
           storeDetail(detail, for: key)
         } else {
           detailErrors[key] = "Couldn't read transcript response from the hub."
@@ -1101,9 +1143,11 @@ final class FleetConsumer: ObservableObject {
     do {
       let (data, response) = try await fetchDetail(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-      guard (200..<300).contains(code),
-            let page = FleetThreadDetail.decodeResponse(data),
-            let olderConv = page.conversation else { return }
+      guard (200..<300).contains(code) else { return }
+      let page = await Task.detached(priority: .userInitiated) {
+        FleetThreadDetail.decodeResponse(data)
+      }.value
+      guard let olderConv = page?.conversation else { return }
       guard var current = details[key], let currentConv = current.conversation else { return }
       current.conversation = currentConv.prepending(olderConv)
       storeDetail(current, for: key, preserveLoadedPrefix: false)
@@ -1126,7 +1170,9 @@ final class FleetConsumer: ObservableObject {
        let incomingConv = detail.conversation {
       next.conversation = existingConv.mergingRefresh(incomingConv)
     }
-    details[key] = next
+    if details[key] != next {
+      details[key] = next
+    }
     detailAccessOrder.removeAll { $0 == key }
     detailAccessOrder.append(key)
     evictDetailsIfNeeded()
@@ -1859,10 +1905,7 @@ final class FleetConsumer: ObservableObject {
   }
 
   private static func parseDate(_ value: String) -> Date? {
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: value) { return date }
-    return ISO8601DateFormatter().date(from: value)
+    FleetWatching.parseDate(value)
   }
 
   /// What a card Merge's reply says, for its note: the hub's own detail

@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // "Watching": what the supervisor watches each coding thread for, and for how
 // long (snapshot.threads[].watch, src/fleet/classify.js watchOf). Same groups,
@@ -348,9 +349,6 @@ enum FleetWatching {
   }
 
   static func parseDate(_ value: String) -> Date? {
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: value) { return date }
-    return ISO8601DateFormatter().date(from: value)
+    CachedISO8601Parser.parse(value)
   }
 }

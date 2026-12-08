@@ -86,43 +86,49 @@ struct SupervisorOnCallControls: View {
           Button {
             VoiceSession.shared.stop(sendControl: false)
             call.start()
+            call.startHandsFreeReply(for: call.target, gesture: "mic")
           } label: {
             Label("Start On Call", systemImage: "waveform")
           }
-          .help("Keep Supervisor voice available while OpenAGI runs. The microphone stays off until you talk.")
+          .help("Start a live Hands-Free voice call with Supervisor.")
         }
       }
       .controlSize(.small)
-      if call.enabled {
-        if let question = call.target {
-          HStack {
-            Text("Voice reply to: \(question.title)").lineLimit(1)
-            Button("Clear") { call.clearTarget() }.controlSize(.small)
-          }
-          .font(.caption)
+      if call.enabled, let question = call.target {
+        HStack {
+          Text("Voice reply to: \(question.title)").lineLimit(1)
+          Button("Clear") { call.clearTarget() }.controlSize(.small)
         }
-        if let note = voice.error ?? call.interruption ?? voice.notice {
+        .font(.caption)
+      }
+      if let err = voice.error, !err.isEmpty {
+        Label(err, systemImage: "exclamationmark.triangle.fill")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(WorkspaceTheme.alert)
+          .textSelection(.enabled)
+      } else if call.enabled {
+        if let note = call.interruption ?? voice.notice {
           Text(note).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         } else {
           Text(HotkeyManager.shared.voiceShortcutHelp)
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        if voice.hubVoiceDisabled {
-          Button {
-            Task {
-              if await voice.enableVoiceOnHub() {
-                call.clearInterruption()
-              }
+      }
+      if voice.hubVoiceDisabled {
+        Button {
+          Task {
+            if await voice.enableVoiceOnHub() {
+              call.clearInterruption()
             }
-          } label: {
-            Label(voice.enablingHubVoice ? "Enabling Voice on Hub…" : "Enable Voice on Hub", systemImage: "waveform")
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
-          .disabled(voice.enablingHubVoice)
-          .help("Turns Hub Voice on for this hub and all paired Macs, phones, and glasses without restarting.")
+        } label: {
+          Label(voice.enablingHubVoice ? "Enabling Voice on Hub…" : "Enable Voice on Hub", systemImage: "waveform")
         }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(voice.enablingHubVoice)
+        .help("Turns Hub Voice on for this hub and all paired Macs, phones, and glasses without restarting.")
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -140,19 +146,19 @@ struct SupervisorActiveOnCallTray: View {
   @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
 
   var body: some View {
-    if Self.shouldShowTray(enabled: call.enabled, voiceActive: voice.active) {
+    if Self.shouldShowTray(enabled: call.enabled, voiceActive: voice.active, hasError: voice.error != nil) {
       SupervisorOnCallControls()
         .padding(.vertical, 6)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
           RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(appearance.accent.opacity(0.35), lineWidth: 0.75)
+            .strokeBorder((voice.error != nil ? WorkspaceTheme.alert : appearance.accent).opacity(0.35), lineWidth: 0.75)
         )
     }
   }
 
-  static func shouldShowTray(enabled: Bool, voiceActive: Bool) -> Bool {
-    enabled || voiceActive
+  static func shouldShowTray(enabled: Bool, voiceActive: Bool, hasError: Bool = false) -> Bool {
+    enabled || voiceActive || hasError
   }
 }
 
@@ -173,6 +179,7 @@ struct SupervisorOnCallComposerButton: View {
         onBeforeStart()
         VoiceSession.shared.stop(sendControl: false)
         call.start()
+        call.startHandsFreeReply(for: call.target, gesture: "mic")
       }
     } label: {
       Image(systemName: active ? "phone.fill" : "phone")
