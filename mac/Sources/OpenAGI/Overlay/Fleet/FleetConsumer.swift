@@ -62,6 +62,8 @@ final class FleetConsumer: ObservableObject {
   /// accumulate unbounded transcript memory.
   @Published private(set) var details: [String: FleetThreadDetail] = [:]
   @Published private(set) var detailLoading: Set<String> = []
+  /// Thread keys currently paginating older messages (`?limit=40&before=<oldestId>`).
+  @Published var loadingOlderDetail: Set<String> = []
   /// Per-thread detail fetch error message (timeout, offline, HTTP failure), cleared on reload/success.
   @Published private(set) var detailErrors: [String: String] = [:]
   nonisolated static let detailTimeoutSeconds: TimeInterval = 25
@@ -1037,7 +1039,7 @@ final class FleetConsumer: ObservableObject {
   }
 
   private func readDetail(_ key: String) async {
-    let req = request(path: Self.threadPath(key), method: "GET", timeout: Self.detailTimeoutSeconds)
+    let req = request(path: Self.threadPath(key, limit: 30, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
     do {
       let (data, response) = try await fetchDetail(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -1056,6 +1058,7 @@ final class FleetConsumer: ObservableObject {
         details[key] = nil
         detailAccessOrder.removeAll { $0 == key }
         detailErrors[key] = nil
+        loadingOlderDetail.remove(key)
       case 503:
         detailErrors[key] = Self.serverError(data) ?? "Hub or agent host is currently unreachable."
       default:
@@ -1072,6 +1075,38 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
+  /// Fetches an earlier page of messages (`?limit=40&before=<oldestId>`) and
+  /// prepends them (deduplicated by `id`) onto the cached `FleetThreadDetail`.
+  func loadOlderMessages(_ key: String) async {
+    guard !loadingOlderDetail.contains(key),
+          let existing = details[key],
+          let existingConv = existing.conversation,
+          !existingConv.messages.isEmpty else { return }
+    let beforeId = existingConv.oldestMessageId ?? existingConv.messages.first?.id
+    guard let beforeId, !beforeId.isEmpty else { return }
+
+    loadingOlderDetail.insert(key)
+    defer { loadingOlderDetail.remove(key) }
+
+    let req = request(
+      path: Self.threadPath(key, limit: 40, before: beforeId),
+      method: "GET",
+      timeout: Self.detailTimeoutSeconds
+    )
+    do {
+      let (data, response) = try await fetchDetail(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      guard (200..<300).contains(code),
+            let page = FleetThreadDetail.decodeResponse(data),
+            let olderConv = page.conversation else { return }
+      guard var current = details[key], let currentConv = current.conversation else { return }
+      current.conversation = currentConv.prepending(olderConv)
+      storeDetail(current, for: key, preserveLoadedPrefix: false)
+    } catch {
+      // Non-fatal: keep currently loaded messages intact.
+    }
+  }
+
   /// Marks a cached thread detail as recently viewed so LRU eviction keeps hot threads.
   func touchDetail(_ key: String) {
     guard details[key] != nil else { return }
@@ -1079,8 +1114,14 @@ final class FleetConsumer: ObservableObject {
     detailAccessOrder.append(key)
   }
 
-  private func storeDetail(_ detail: FleetThreadDetail, for key: String) {
-    details[key] = detail
+  private func storeDetail(_ detail: FleetThreadDetail, for key: String, preserveLoadedPrefix: Bool = true) {
+    var next = detail
+    if preserveLoadedPrefix,
+       let existingConv = details[key]?.conversation,
+       let incomingConv = detail.conversation {
+      next.conversation = existingConv.mergingRefresh(incomingConv)
+    }
+    details[key] = next
     detailAccessOrder.removeAll { $0 == key }
     detailAccessOrder.append(key)
     evictDetailsIfNeeded()
@@ -1260,9 +1301,21 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
-  /// "conductor:abc" -> "/fleet/api/threads/conductor%3Aabc".
-  static func threadPath(_ key: String) -> String {
-    "/fleet/api/threads/" + key.replacingOccurrences(of: ":", with: "%3A")
+  /// "conductor:abc" -> "/fleet/api/threads/conductor%3Aabc", with optional pagination query params.
+  static func threadPath(_ key: String, limit: Int? = nil, before: String? = nil) -> String {
+    let base = "/fleet/api/threads/" + key.replacingOccurrences(of: ":", with: "%3A")
+    var queryParts: [String] = []
+    if let limit, limit > 0 {
+      queryParts.append("limit=\(limit)")
+    }
+    if let before = before?.trimmingCharacters(in: .whitespacesAndNewlines), !before.isEmpty {
+      var allowed = CharacterSet.urlQueryAllowed
+      allowed.remove(charactersIn: "&+=#?/")
+      let encoded = before.addingPercentEncoding(withAllowedCharacters: allowed) ?? before
+      queryParts.append("before=\(encoded)")
+    }
+    guard !queryParts.isEmpty else { return base }
+    return base + "?" + queryParts.joined(separator: "&")
   }
 
   /// Opens or closes a Watching group that starts collapsed.
@@ -1601,6 +1654,7 @@ final class FleetConsumer: ObservableObject {
     replyNotes = [:]
     details = [:]
     detailErrors = [:]
+    loadingOlderDetail = []
     detailAccessOrder = []
     sessionSettings = [:]
     sessionSettingsNotes = [:]

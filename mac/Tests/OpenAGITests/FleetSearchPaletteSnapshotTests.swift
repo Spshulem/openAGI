@@ -86,12 +86,12 @@ final class FleetSearchPaletteSnapshotTests: XCTestCase {
       return XCTFail("Return should open the selected thread")
     }
     nav.open(destination)
-    XCTAssertEqual(nav.requestedSessionKey, "paseo:build-box.agent-7f2c")
+    XCTAssertEqual(nav.selectedChannel, .agentChat("paseo:build-box.agent-7f2c"))
     XCTAssertTrue(FleetConsumer.shared.keptThreadKeys.contains("paseo:build-box.agent-7f2c"))
     XCTAssertFalse(nav.search.isOpen)
   }
 
-  func testRenderReturnOnALiveThreadOpensItsInspector() async throws {
+  func testRenderReturnOnALiveThreadOpensAgentChat() async throws {
     let nav = try await openPalette()
     nav.search.setCandidates(projects: [FleetSearchProjectCandidate(name: "harbor")], threads: [], projectOf: { $0.workspace })
     while nav.search.selectedID != "thread:codex:ny-region", nav.search.keys.selectedIndex.map({ $0 + 1 < nav.search.results.count }) ?? false {
@@ -102,10 +102,10 @@ final class FleetSearchPaletteSnapshotTests: XCTestCase {
     }
     XCTAssertEqual(destination, .thread(key: "codex:ny-region"))
     nav.open(destination)
-    // The workspace takes the request and opens the inspector on it.
+    // The workspace navigates straight to the full agent chat canvas.
     try render(SupervisorWorkspaceView(nav: nav), appearance: .darkAqua, file: "mac-cmdk-thread-opened-dark")
-    XCTAssertNil(nav.requestedSessionKey, "the workspace consumed the request")
-    XCTAssertEqual(nav.selectedChannel, .needsYou)
+    XCTAssertNil(nav.requestedSessionKey)
+    XCTAssertEqual(nav.selectedChannel, .agentChat("codex:ny-region"))
   }
 
   private func render<V: View>(_ view: V, appearance: NSAppearance.Name, file: String) throws {

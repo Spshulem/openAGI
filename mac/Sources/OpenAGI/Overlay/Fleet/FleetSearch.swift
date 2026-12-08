@@ -223,8 +223,24 @@ struct FleetSearchResult: Identifiable, Equatable {
   /// The matching line of the chat, from the hub's content search.
   let snippet: String?
   let activity: FleetSearchActivity?
-  /// Ranking only; higher first within a section.
+  /// ISO-8601 timestamp of last activity for recency sorting & relative time display.
+  let lastActivityAt: String?
+  /// Relevance tier used before recency tie-breaking; higher first within a section.
+  let relevanceTier: Int
+  /// Ranking only; higher first within a section/tier.
   let score: Double
+
+  init(destination: FleetSearchDestination, title: String, context: String, snippet: String?,
+       activity: FleetSearchActivity?, lastActivityAt: String? = nil, relevanceTier: Int = 0, score: Double) {
+    self.destination = destination
+    self.title = title
+    self.context = context
+    self.snippet = snippet
+    self.activity = activity
+    self.lastActivityAt = lastActivityAt
+    self.relevanceTier = relevanceTier
+    self.score = score
+  }
 
   var section: Section {
     switch destination {
@@ -425,6 +441,8 @@ enum FleetSearchRanking {
         context: projectContext(p),
         snippet: nil,
         activity: nil,
+        lastActivityAt: nil,
+        relevanceTier: relevanceTier(titleScore: score, termCount: terms.count),
         score: score + (p.waiting > 0 ? 0.5 : 0) + (p.running > 0 ? 0.25 : 0)
       ))
     }
@@ -436,12 +454,15 @@ enum FleetSearchRanking {
       let source = sourceLabel(kind: nil, key: t.key)
       let other = [t.project, t.host, t.cwd.map(lastPathComponent), source, t.key].compactMap { $0 }
       guard let score = FleetSearchQuery.score(title: t.title, other: other, terms: terms) else { continue }
+      let titleOnlyScore = FleetSearchQuery.score(title: t.title, other: [], terms: terms) ?? 0
       threadRows[t.key] = FleetSearchResult(
         destination: .thread(key: t.key),
         title: t.title,
         context: context(project: t.project, host: t.host, source: source),
         snippet: nil,
         activity: FleetSearchActivity.classify(state: t.state, live: false, inScan: t.inScan),
+        lastActivityAt: t.lastActivityAt,
+        relevanceTier: relevanceTier(titleScore: titleOnlyScore, termCount: terms.count),
         score: score + (t.inScan ? 0.3 : 0)
       )
       order.append(t.key)
@@ -458,6 +479,7 @@ enum FleetSearchRanking {
       let snippet = cleanSnippet(hit.snippet, title: title)
       let hitState = hit.state?.trimmingCharacters(in: .whitespacesAndNewlines)
       let resolvedState = (hitState?.isEmpty == false ? hitState : nil) ?? known?.state
+      let resolvedLastActivity = newerTimestamp(hit.lastActivityAt, known?.lastActivityAt)
       if let existing = threadRows[hit.key] {
         threadRows[hit.key] = FleetSearchResult(
           destination: existing.destination,
@@ -465,6 +487,8 @@ enum FleetSearchRanking {
           context: existing.context.isEmpty ? context(project: projectOf(hit), host: hit.host, source: source) : existing.context,
           snippet: snippet,
           activity: FleetSearchActivity.classify(state: resolvedState, live: hit.live, inScan: known?.inScan ?? false),
+          lastActivityAt: newerTimestamp(existing.lastActivityAt, resolvedLastActivity),
+          relevanceTier: existing.relevanceTier,
           score: existing.score + hubScore
         )
       } else {
@@ -475,6 +499,8 @@ enum FleetSearchRanking {
           context: context(project: known?.project ?? projectOf(hit), host: known?.host ?? hit.host, source: source),
           snippet: snippet,
           activity: FleetSearchActivity.classify(state: resolvedState, live: hit.live, inScan: known?.inScan ?? false),
+          lastActivityAt: resolvedLastActivity,
+          relevanceTier: relevanceTier(titleScore: titleScore, termCount: terms.count),
           score: titleScore + hubScore
         )
         order.append(hit.key)
@@ -484,12 +510,15 @@ enum FleetSearchRanking {
     var actionRows: [FleetSearchResult] = []
     for action in actions {
       guard let score = FleetSearchQuery.score(title: action.title, other: action.keywords + [action.context], terms: terms) else { continue }
+      let titleScore = FleetSearchQuery.score(title: action.title, other: [], terms: terms) ?? 0
       actionRows.append(FleetSearchResult(
         destination: .action(action),
         title: action.title,
         context: action.context,
         snippet: nil,
         activity: nil,
+        lastActivityAt: nil,
+        relevanceTier: relevanceTier(titleScore: titleScore, termCount: terms.count),
         score: score
       ))
     }
@@ -501,7 +530,7 @@ enum FleetSearchRanking {
   }
 
   /// No query yet: projects waiting on the owner or running, then the
-  /// most recently active threads the workspace lists, then quick actions.
+  /// most recently active threads (active/waiting first, then recency), then quick actions.
   static func idleResults(projects: [FleetSearchProjectCandidate],
                           threads: [FleetSearchThreadCandidate],
                           actions: [FleetSearchQuickAction] = []) -> [FleetSearchResult] {
@@ -518,26 +547,47 @@ enum FleetSearchRanking {
       .map(\.element)
       .prefix(idleProjects)
       .map { p in
-        FleetSearchResult(destination: .project(p.name), title: p.name, context: projectContext(p), snippet: nil, activity: nil, score: 0)
+        FleetSearchResult(destination: .project(p.name), title: p.name, context: projectContext(p), snippet: nil, activity: nil, lastActivityAt: nil, score: 0)
       }
     var seenKeys = Set<String>()
-    let recent = threads
+    let scannedThreads = threads
       .filter { $0.inScan && seenKeys.insert($0.key).inserted }
       .enumerated()
+      .map { idx, t -> (offset: Int, thread: FleetSearchThreadCandidate, activity: FleetSearchActivity, date: Date?) in
+        let act = FleetSearchActivity.classify(state: t.state, live: false, inScan: t.inScan)
+        return (idx, t, act, t.lastActivityAt.flatMap(parseDate))
+      }
+    let recent = scannedThreads
       .sorted { a, b in
-        let la = a.element.lastActivityAt ?? "", lb = b.element.lastActivityAt ?? ""
+        let activeA = (a.activity == .needsYou || a.activity == .running) ? 1 : 0
+        let activeB = (b.activity == .needsYou || b.activity == .running) ? 1 : 0
+        if activeA != activeB { return activeA > activeB }
+        if a.date != b.date {
+          switch (a.date, b.date) {
+          case let (da?, db?): return da > db
+          case (.some, nil): return true
+          case (nil, .some): return false
+          case (nil, nil): break
+          }
+        }
+        let la = a.thread.lastActivityAt ?? "", lb = b.thread.lastActivityAt ?? ""
         if la != lb { return la > lb }
+        if a.activity != b.activity {
+          if a.activity == .needsYou { return true }
+          if b.activity == .needsYou { return false }
+        }
         return a.offset < b.offset
       }
-      .map(\.element)
       .prefix(idleThreads)
-      .map { t in
-        FleetSearchResult(
+      .map { entry in
+        let t = entry.thread
+        return FleetSearchResult(
           destination: .thread(key: t.key),
           title: t.title,
           context: context(project: t.project, host: t.host, source: sourceLabel(kind: nil, key: t.key)),
           snippet: nil,
-          activity: FleetSearchActivity.classify(state: t.state, live: false, inScan: t.inScan),
+          activity: entry.activity,
+          lastActivityAt: t.lastActivityAt,
           score: 0
         )
       }
@@ -548,10 +598,54 @@ enum FleetSearchRanking {
         context: action.context,
         snippet: nil,
         activity: nil,
+        lastActivityAt: nil,
         score: 0
       )
     }
     return Array(busy) + Array(recent) + actionRows
+  }
+
+  /// Compact relative time for a search row: "now", "2m", "1h", "3d".
+  static func compactRelativeTime(_ iso: String?, now: Date = Date()) -> String? {
+    guard let date = iso.flatMap(parseDate) else { return nil }
+    let seconds = max(0, Int(now.timeIntervalSince(date)))
+    if seconds < 60 { return "now" }
+    if seconds < 3_600 { return "\(seconds / 60)m" }
+    if seconds < 86_400 { return "\(seconds / 3_600)h" }
+    return "\(seconds / 86_400)d"
+  }
+
+  static func parseDate(_ value: String) -> Date? {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = fractional.date(from: trimmed) { return date }
+    return ISO8601DateFormatter().date(from: trimmed)
+  }
+
+  private static func newerTimestamp(_ a: String?, _ b: String?) -> String? {
+    let cleanA = a?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanB = b?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nonEmptyA = (cleanA?.isEmpty == false) ? cleanA : nil
+    let nonEmptyB = (cleanB?.isEmpty == false) ? cleanB : nil
+    guard let sa = nonEmptyA else { return nonEmptyB }
+    guard let sb = nonEmptyB else { return sa }
+    switch (parseDate(sa), parseDate(sb)) {
+    case let (da?, db?): return da >= db ? sa : sb
+    case (.some, nil): return sa
+    case (nil, .some): return sb
+    case (nil, nil): return sa >= sb ? sa : sb
+    }
+  }
+
+  private static func relevanceTier(titleScore: Double, termCount: Int) -> Int {
+    let n = Double(max(1, termCount))
+    if titleScore >= 6.0 * n + 5.0 { return 5 } // Exact title match
+    if titleScore >= 6.0 * n { return 4 }       // Title prefix match
+    if titleScore >= 4.0 * n { return 3 }       // Title word-start match
+    if titleScore >= 2.5 * n { return 2 }       // Title substring match
+    return 1                                    // Metadata or content-only match
   }
 
   private static func projectContext(_ p: FleetSearchProjectCandidate) -> String {
@@ -575,12 +669,28 @@ enum FleetSearchRanking {
     path.split(separator: "/").last.map(String.init) ?? path
   }
 
-  /// Higher score first; ties keep their incoming order.
+  /// Relevance tier first, then recency (`lastActivityAt` descending), then score, then incoming order.
   private static func stableSorted(_ rows: [FleetSearchResult]) -> [FleetSearchResult] {
-    rows.enumerated().sorted { a, b in
-      if a.element.score != b.element.score { return a.element.score > b.element.score }
+    let keyed = rows.enumerated().map { idx, row in
+      (offset: idx, row: row, date: row.lastActivityAt.flatMap(parseDate))
+    }
+    return keyed.sorted { a, b in
+      if a.row.relevanceTier != b.row.relevanceTier {
+        return a.row.relevanceTier > b.row.relevanceTier
+      }
+      if a.date != b.date {
+        switch (a.date, b.date) {
+        case let (da?, db?): return da > db
+        case (.some, nil): return true
+        case (nil, .some): return false
+        case (nil, nil): break
+        }
+      }
+      if a.row.score != b.row.score {
+        return a.row.score > b.row.score
+      }
       return a.offset < b.offset
-    }.map(\.element)
+    }.map(\.row)
   }
 }
 
@@ -653,7 +763,7 @@ struct FleetSearchPaletteState: Equatable {
       moved = true
       return .nothing
     case .enter:
-      guard isOpen, let id = selectedID, ids.contains(id) else { return .nothing }
+      guard isOpen, let id = selectedID ?? ids.first, ids.contains(id) else { return .nothing }
       isOpen = false
       return .activate(id)
     case .escape:

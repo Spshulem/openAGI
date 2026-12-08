@@ -74,16 +74,24 @@ final class FleetSearchPaletteTests: XCTestCase {
     XCTAssertEqual(palette.note, "Chat search isn't available on this computer.")
   }
 
-  func testKeyboardOpensTheSelectedLiveAndSleepingThreadsByTheirExactKeys() async {
+  func testKeyboardOpensTheSelectedLiveAndSleepingThreadsDirectlyInAgentChat() async {
+    var loadedPaths: [String] = []
+    let firstLoaded = expectation(description: "first detail load triggered")
+    let secondLoaded = expectation(description: "second detail load triggered")
     let consumer = FleetConsumer(fetchDetail: { request in
-      (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+      if let path = request.url?.path {
+        loadedPaths.append(path)
+        if path.contains("agent-live") { firstLoaded.fulfill() }
+        if path.contains("harbor-sleepy") { secondLoaded.fulfill() }
+      }
+      return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
     })
     let palette = model(hits: [liveHit, sleepingHit])
     let nav = SupervisorWorkspaceNavigation(search: palette)
     nav.selectedChannel = .needsYou
     palette.setCandidates(projects: projects, threads: threads, projectOf: { $0.workspace })
 
-    // Live thread: ⌘K, type, ↓ once (past the project), Return.
+    // Live thread: ⌘K, type, ↓ once (past the project), Return -> opens full .agentChat directly.
     palette.handle(.commandK(fieldFocused: false))
     palette.query = "harbor"
     await settle(palette)
@@ -93,11 +101,10 @@ final class FleetSearchPaletteTests: XCTestCase {
     }
     XCTAssertFalse(palette.isOpen)
     nav.open(live, fleet: consumer)
-    XCTAssertEqual(nav.requestedSessionKey, "paseo:studio.agent-live")
-    XCTAssertEqual(nav.selectedChannel, .needsYou, "a thread opens in the inspector over the current view")
+    XCTAssertEqual(nav.selectedChannel, .agentChat("paseo:studio.agent-live"), "a thread opens directly in the full agent chat canvas")
+    XCTAssertNil(nav.requestedSessionKey)
 
-    // Sleeping thread: ⌘K, type, ↓↓, Return.
-    nav.requestedSessionKey = nil
+    // Sleeping thread: ⌘K, type, ↓↓, Return -> opens full .agentChat directly and keeps the thread.
     palette.handle(.commandK(fieldFocused: false))
     XCTAssertEqual(palette.query, "", "the palette opens empty")
     palette.query = "harbor"
@@ -109,8 +116,11 @@ final class FleetSearchPaletteTests: XCTestCase {
     }
     nav.open(sleeping, fleet: consumer)
     XCTAssertEqual(sleeping, .thread(key: "codex:harbor-sleepy"))
-    XCTAssertEqual(nav.requestedSessionKey, "codex:harbor-sleepy")
+    XCTAssertEqual(nav.selectedChannel, .agentChat("codex:harbor-sleepy"))
     XCTAssertEqual(consumer.keptThreadKeys, ["paseo:studio.agent-live", "codex:harbor-sleepy"])
+    await fulfillment(of: [firstLoaded, secondLoaded], timeout: 2)
+    XCTAssertTrue(loadedPaths.contains { $0.contains("agent-live") })
+    XCTAssertTrue(loadedPaths.contains { $0.contains("harbor-sleepy") })
   }
 
   func testProjectResultOpensItsSidebarChannelAndEscapeCloses() async {

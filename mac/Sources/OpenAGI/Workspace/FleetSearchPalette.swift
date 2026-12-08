@@ -36,7 +36,7 @@ final class FleetSearchPaletteModel: ObservableObject {
   private let debounceNanoseconds: UInt64
 
   init(searcher: @escaping @MainActor (String) async -> FleetSearchOutcome = { await FleetConsumer.shared.deepSearch(query: $0) },
-       debounceNanoseconds: UInt64 = 220_000_000) {
+       debounceNanoseconds: UInt64 = 110_000_000) {
     self.searcher = searcher
     self.debounceNanoseconds = debounceNanoseconds
   }
@@ -158,10 +158,9 @@ final class FleetSearchPaletteModel: ObservableObject {
 }
 
 extension SupervisorWorkspaceNavigation {
-  /// Opens a search result the way the workspace already does: a project is
-  /// its sidebar channel; a thread is the Thread Inspector on that exact
-  /// key (`openInspector(.session(key))`, as the Sessions rows' Inspect
-  /// button does), kept across refreshes when the scan doesn't list it.
+  /// Opens a search result directly in the workspace: a project switches to its
+  /// sidebar channel; an agent thread navigates straight to the full agent chat
+  /// canvas (`.agentChat(key)`) and immediately starts loading its transcript.
   func open(_ destination: FleetSearchDestination, fleet: FleetConsumer = .shared) {
     switch destination {
     case let .project(name):
@@ -173,7 +172,8 @@ extension SupervisorWorkspaceNavigation {
         selectedChannel = .codingWorkspace
       } else {
         fleet.keepThread(key)
-        requestedSessionKey = key
+        selectedChannel = .agentChat(key)
+        Task { await fleet.loadDetail(key) }
       }
     case let .action(action):
       switch action {
@@ -313,6 +313,11 @@ struct FleetSearchPaletteHost: View {
           .font(.system(size: 14))
           .foregroundStyle(appearance.ink)
           .focused($fieldFocused)
+          .onSubmit {
+            if let id = model.selectedID ?? model.results.first?.id {
+              activate(id)
+            }
+          }
           .accessibilityLabel("Search projects, chats and agent threads")
         if model.searching {
           ProgressView().controlSize(.small)
@@ -456,7 +461,7 @@ struct FleetSearchPaletteHost: View {
   }
 
   private func activate(_ id: String) {
-    guard let destination = model.destination(for: id) else { return }
+    guard model.isOpen, let destination = model.destination(for: id) else { return }
     model.dismiss()
     onOpen(destination)
   }
@@ -467,7 +472,13 @@ struct FleetSearchPaletteHost: View {
     let open = self.onOpen
     let refreshCandidates = self.candidates
     keyMonitor.install { event in
-      guard let window = monitor.window, event.window === window else { return event }
+      let matchesWindow: Bool
+      if let window = monitor.window {
+        matchesWindow = event.window === window
+      } else {
+        matchesWindow = event.window?.isKeyWindow == true
+      }
+      guard matchesWindow else { return event }
       let isCmdK = FleetSearchKeyMonitor.isCommandK(
         modifiers: event.modifierFlags,
         characters: event.charactersIgnoringModifiers
@@ -545,10 +556,17 @@ struct FleetSearchResultRow: View {
             .truncationMode(.tail)
         }
       }
-      if selected {
-        Text("\u{21A9}")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(WorkspaceTheme.muted)
+      HStack(spacing: 6) {
+        if let age = FleetSearchRanking.compactRelativeTime(result.lastActivityAt) {
+          Text(age)
+            .font(.system(size: 11, weight: .regular).monospacedDigit())
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+        if selected {
+          Text("\u{21A9}")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
       }
     }
     .padding(.horizontal, WorkspaceTheme.Spacing.x3)
