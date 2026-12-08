@@ -2,20 +2,26 @@ name: Android mobile
 
 on:
   pull_request:
-    paths:
-      - "mobile/**"
-      - "src/**"
-      - "package*.json"
-      - "relay/**"
-      - ".github/workflows/mobile-*.yml"
-      - ".github/workflows/push-relay.yml"
+    # Opt-in only: add the `run-android-ci` label to a PR (or trigger manually
+    # via workflow_dispatch) when cutting or testing an Android release.
+    types: [labeled, synchronize, reopened]
   workflow_dispatch:
+
+concurrency:
+  group: android-mobile-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   android:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && (
+        (github.event.action == 'labeled' && github.event.label.name == 'run-android-ci') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-android-ci'))
+      ))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -60,6 +66,12 @@ jobs:
           retention-days: 7
 
   foldable-layout:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && (
+        (github.event.action == 'labeled' && github.event.label.name == 'run-android-ci') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-android-ci'))
+      ))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

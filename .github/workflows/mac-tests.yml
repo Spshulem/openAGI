@@ -5,16 +5,16 @@ on:
     paths:
       - "mac/**"
       - "shared/SupervisorChannelsKit/**"
-      - "src/phone-pairing-page.js"
-      - "src/hosted-interface.js"
-      - "src/voice/**"
+      - "mobile/ios/Sources/Embedded/DeviceModel*.swift"
+      - "mobile/ios/Sources/Embedded/OnDeviceModel.swift"
+      - "mobile/ios/Sources/Protocol/JSONValue.swift"
       - "qa/supervisor-on-call/**"
-      - "src/chatgpt-auth.js"
-      - "src/model-setup-ui.js"
-      - "test/phone-pairing-page.test.js"
-      - "test/chatgpt-auth.test.js"
-      - "test/model-setup.test.js"
       - ".github/workflows/mac-tests.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: mac-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -26,13 +26,6 @@ on:
         description: Compile and test the Mac app without signing or packaging
         type: boolean
         default: false
-  pull_request:
-    paths:
-      - 'mac/**'
-      - 'mobile/ios/Sources/Embedded/DeviceModel*.swift'
-      - 'mobile/ios/Sources/Embedded/OnDeviceModel.swift'
-      - 'mobile/ios/Sources/Protocol/JSONValue.swift'
-      - '.github/workflows/release-mac.yml'
 
 permissions:
   contents: write   # so we can upload release assets

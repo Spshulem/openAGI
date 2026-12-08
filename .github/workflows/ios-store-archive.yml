@@ -7,9 +7,6 @@ on:
         description: Optional CURRENT_PROJECT_VERSION override (defaults to mobile/ios/project.yml)
         required: false
         type: string
-  pull_request:
-    paths:
-      - .github/workflows/ios-store-archive.yml
 
 permissions:
   contents: read

@@ -2,28 +2,10 @@ name: iOS mobile
 
 on:
   pull_request:
-    # Everything the iOS app builds in or talks to: its sources, the shared
-    # Swift package, the embedded daemon (src/, the mobile entry, built-in
-    # skills, package*.json) and the push relay. Changes that cannot reach
-    # the iOS build or its tests are left out below: the Android app, its
-    # workflow, and the mobile docs (no app target bundles them). Skill
-    # Markdown under examples/skills is runtime data and stays covered.
-    paths:
-      - "mobile/**"
-      - "shared/**"
-      - "src/**"
-      - "bin/mobile-entry.mjs"
-      - "examples/skills/**"
-      - "package*.json"
-      - "relay/**"
-      - ".github/workflows/mobile-*.yml"
-      - ".github/workflows/push-relay.yml"
-      - "scripts/ios-ui-scope.mjs"
-      - "scripts/ios-retried-tests.mjs"
-      - "!mobile/android/**"
-      - "!.github/workflows/mobile-android.yml"
-      - "!mobile/*.md"
-      - "!mobile/**/*.md"
+    # Opt-in only: add the `run-ios-ci` label to a PR (or trigger manually via
+    # workflow_dispatch) when cutting or testing an iOS release. This avoids
+    # burning 1-3 h xcode-27 macOS runner minutes on routine PRs.
+    types: [labeled, synchronize, reopened]
   workflow_dispatch:
 
 # A new push to the same PR replaces the run still testing the old head: one
@@ -38,6 +20,12 @@ permissions:
 
 jobs:
   test:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && (
+        (github.event.action == 'labeled' && github.event.label.name == 'run-ios-ci') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-ios-ci'))
+      ))
     runs-on: xcode-27
     # A full run with every UI suite takes about 110-135 minutes (expanded
     # ~20-25, build + unit + Duo UI ~55, native iPhone ~40-52), and each UI suite

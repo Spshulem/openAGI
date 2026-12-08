@@ -16,6 +16,9 @@ on:
       - 'test/node-control.test.js'
       - 'test/g2-cancellation.test.js'
       - '.github/workflows/ocu-compatibility.yml'
+concurrency:
+  group: ocu-compatibility-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
