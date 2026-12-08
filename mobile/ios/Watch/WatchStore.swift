@@ -41,6 +41,22 @@ final class WatchStore: NSObject {
     /// The latest recording not discarded: the Talk screen shows its
     /// transcript whenever it opens, even after leaving it mid-transcription.
     private(set) var lastRecording: String?
+    /// The Supervisor's latest answer to a message from this Watch.
+    private(set) var lastReply: WatchReply?
+    /// Read answers aloud (Talk with Supervisor). On unless turned off.
+    var speakReplies: Bool = UserDefaults.standard.object(forKey: "watch.speakReplies") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(speakReplies, forKey: "watch.speakReplies") }
+    }
+    @ObservationIgnored private let speech = AVSpeechSynthesizer()
+
+    func speak(_ text: String) {
+        if speech.isSpeaking { speech.stopSpeaking(at: .immediate) }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        speech.speak(utterance)
+    }
+
+    func stopSpeaking() { speech.stopSpeaking(at: .immediate) }
     private(set) var phoneReachable = false
     /// A notification button tapped on the Watch, waiting for confirmation.
     var pendingNotificationAction: SupervisorAnswerAction?
@@ -165,6 +181,11 @@ final class WatchStore: NSObject {
         case let .transcriptFailed(id, reason):
             if transcripts[id] != nil { transcripts[id] = .failed(reason) }
             saveRecording()
+        case let .reply(id, text):
+            // Only for a message sent from this Watch, and once.
+            guard outbox.entry(id) != nil, lastReply?.actionID != id else { break }
+            lastReply = WatchReply(actionID: id, text: text)
+            if speakReplies { speak(text) }
         }
         save()
     }
@@ -330,6 +351,7 @@ extension WatchStore {
         case let .action(id, state): return "action \(id) \(stateName(state))"
         case let .transcript(id, _): return "transcript \(id)"
         case let .transcriptFailed(id, _): return "transcript failed \(id)"
+        case let .reply(id, _): return "reply \(id)"
         }
     }
 
@@ -384,4 +406,9 @@ extension WatchStore: WCSessionDelegate {
         guard let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: userInfo) else { return }
         Task { @MainActor in self.apply(report) }
     }
+}
+
+struct WatchReply: Equatable, Sendable {
+    let actionID: String
+    let text: String
 }
