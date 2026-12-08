@@ -101,6 +101,8 @@ final class FleetSupervisorPaneTests: XCTestCase {
     var isBlank: Bool { ink < Self.blankInk }
     /// The viewport sits past the end of the content.
     var isPastContent: Bool { scrollViewFound && visibleMinY > documentHeight - 1 && documentHeight > 0 }
+    /// How far the end of the conversation is below the viewport.
+    var gapBelow: Double { documentHeight - visibleMinY - visibleHeight }
   }
 
   override func setUp() async throws {
@@ -222,6 +224,11 @@ final class FleetSupervisorPaneTests: XCTestCase {
     for s in samples {
       XCTAssertFalse(s.isBlank, "\(s.step): the Supervisor pane is blank (ink \(s.ink), visible \(s.visibleMinY)+\(s.visibleHeight) of \(s.documentHeight))")
       XCTAssertFalse(s.isPastContent, "\(s.step): scrolled past the end of the content")
+    }
+    // Back after a replaced conversation, and after new messages slid the
+    // full window while at the end: at the latest message.
+    for s in samples where ["history-back", "window-slid", "conversation-replaced"].contains(s.step) {
+      XCTAssertLessThan(s.gapBelow, 120, "\(s.step): at the latest message (\(s.gapBelow) pt below)")
     }
     for s in samples where s.step != "cold" && s.draft != nil {
       XCTAssertEqual(s.draft, "draft kept across navigation", "\(s.step): the draft survives navigation")

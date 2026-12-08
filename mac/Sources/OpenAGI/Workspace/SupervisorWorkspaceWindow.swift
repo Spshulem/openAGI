@@ -2043,7 +2043,11 @@ struct SupervisorWorkspaceView: View {
                 .help("Jump to latest messages")
               }
             }
-            .onChange(of: supervisor.messages.count) { _, _ in
+            // Follow new messages while at the end. Keyed on the newest
+            // message, not the count: history is a 50-message window, so
+            // once it is full a new reply keeps the count and the view
+            // stopped following.
+            .onChange(of: supervisor.messages.last?.id) { _, _ in
               if activeChannel == .general && isSupervisorScrollAtBottom {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
               }
