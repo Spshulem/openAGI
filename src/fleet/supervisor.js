@@ -9851,7 +9851,7 @@ export class FleetSupervisor {
     };
   }
 
-  async threadConversation(threadKey) {
+  async threadConversation(threadKey, options = {}) {
     const state = this.getState();
     const matchingQ = state.questions.find((q) => q.threadKey === threadKey || (q.threadKeys ?? []).includes(threadKey)) ?? null;
     const persistedIndexRec = this.sessionIndex ? await this.sessionIndex.getSession(threadKey) : null;
@@ -9889,8 +9889,25 @@ export class FleetSupervisor {
         }))
       };
     };
-    try { return annotate(await readThreadConversation(thread, this.config)); }
-    catch { return annotate(unavailableConversation(thread)); }
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const liveRead = thread.kind === "paseo" && this.config.paseo?.enabled && typeof this.readChatTranscript === "function"
+      ? async () => {
+        const live = await this.readChatTranscript({ key: threadKey, limit: 60 });
+        return (live?.messages ?? [])
+          .filter((m) => m && (m.role === "user" || m.role === "assistant"))
+          .map((m) => ({ role: m.role, text: m.text, at: m.at }));
+      }
+      : null;
+    const readOpts = {
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options?.before !== undefined ? { before: options.before } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(codingStore ? { codingStore } : {}),
+      ...(this.runtime?.workbench ? { workbenchClient: this.runtime.workbench } : {}),
+      ...(liveRead ? { liveRead } : {})
+    };
+    try { return annotate(await readThreadConversation(thread, this.config, readOpts)); }
+    catch { return annotate(unavailableConversation(thread, readOpts)); }
   }
 
   threadDetail(threadKey) {
@@ -10248,12 +10265,23 @@ export class FleetSupervisor {
     }
   }
 
+  _isWorkbenchConnected() {
+    if (this.config.workbench?.enabled === false) return false;
+    const wb = this.runtime?.workbench ?? null;
+    if (!wb?.configured) return false;
+    if (typeof wb.status === "function") {
+      const st = wb.status();
+      if (!st?.configured || !st?.connected || st?.expired) return false;
+    }
+    return true;
+  }
+
   noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, readHosts = null, probes = {}, at }) {
     const health = this.sourceHealth;
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
       ...(this.config.paseo?.enabled ? ["paseo"] : []),
-      ...(this.config.workbench?.enabled !== false && this.runtime?.workbench?.configured ? ["workbench"] : []),
+      ...(this._isWorkbenchConnected() ? ["workbench"] : []),
       // As the scan reads them: codex-lb whenever not Paseo-only; BuildBot3
       // unless it is skipped as well.
       ...(paseoOnly || this.skip.bb3 ? [] : ["bb3"]),
@@ -13613,7 +13641,7 @@ export class FleetSupervisor {
       infraDecisions,
       storage,
       paseo: this.config.paseo?.enabled ? { discovered: threads.filter(t => t.kind === "paseo").length, historyPending: threads.filter(t => t.kind === "paseo" && t.excluded === "history-unavailable").length, deliveryReady: null } : null,
-      workbench: this.config.workbench?.enabled !== false ? { discovered: threads.filter(t => t.kind === "workbench").length, connected: Boolean(this.runtime?.workbench?.configured) } : null,
+      workbench: this.config.workbench?.enabled !== false ? { discovered: threads.filter(t => t.kind === "workbench").length, connected: this._isWorkbenchConnected() } : null,
       sourceErrors,
       ...(unknownPrefixes.length ? { unknownPrefixes: [...unknownPrefixes] } : {})
     };

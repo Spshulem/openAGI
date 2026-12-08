@@ -1421,9 +1421,26 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (parts.length === 2) {
           if (method !== "GET") return fail(405, "Use GET.");
           if (typeof supervisor.threadDetail !== "function") return fail(503, "Thread details are not available.");
-          const thread = await supervisor.threadDetail(threadKey);
+          const convOptions = {};
+          const rawLimit = url?.searchParams?.get("limit");
+          if (rawLimit !== null && rawLimit !== undefined && rawLimit !== "") {
+            const parsedLimit = Number(rawLimit);
+            if (Number.isInteger(parsedLimit)) {
+              convOptions.limit = Math.min(200, Math.max(1, parsedLimit));
+            }
+          }
+          const rawBefore = url?.searchParams?.get("before");
+          if (typeof rawBefore === "string" && rawBefore.trim()) {
+            convOptions.before = rawBefore.trim().slice(0, 128);
+          }
+          const hasConvOpts = Object.keys(convOptions).length > 0;
+          const thread = await (hasConvOpts
+            ? supervisor.threadDetail(threadKey, convOptions)
+            : supervisor.threadDetail(threadKey));
           if (!thread) return fail(404, "No thread with that key in the last scan.");
-          const conversation = await supervisor.threadConversation?.(threadKey);
+          const conversation = await (hasConvOpts
+            ? supervisor.threadConversation?.(threadKey, convOptions)
+            : supervisor.threadConversation?.(threadKey));
           return ok({ thread: conversation ? { ...thread, conversation } : thread });
         }
         if (parts[2] === "settings") {

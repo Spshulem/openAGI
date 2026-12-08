@@ -394,6 +394,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return typeof value === "function" ? value.bind(target) : value;
     }
   });
+  if (runtime && typeof runtime.getCodingStore !== "function") {
+    runtime.getCodingStore = () => (
+      codingStore || fsSync.existsSync(path.join(dataDir, "coding", "indexes", "provenance-map.json"))
+        ? getCodingStore()
+        : null
+    );
+  }
   const codingRoute = createCodingRoute({
     store: lazyCodingStore,
     dataDir,
