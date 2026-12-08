@@ -272,19 +272,6 @@ struct WatchTalkView: View {
                     .accessibilityIdentifier("watch-hold-to-talk")
                 Text(holding ? "Release to stop" : "Hold to talk").font(.caption2)
                 if denied { Text("Allow the microphone for OpenAGI in Settings.").font(.caption2).foregroundStyle(.red) }
-                if let id = store.lastRecording {
-                    switch store.transcripts[id] {
-                    case .waiting?: ProgressView("Turning it into text on your iPhone…").font(.caption2)
-                    case let .ready(text)?:
-                        Text("“\(text)”").font(.footnote).accessibilityIdentifier("watch-transcript")
-                        Button("Review and send") { confirming = store.prepared(chat(text)) }
-                            .accessibilityIdentifier("watch-transcript-send")
-                        Button("Discard", role: .destructive) { store.discardTranscript(id) }
-                    case let .failed(reason)?:
-                        Text(reason).font(.caption2).foregroundStyle(.red)
-                    default: EmptyView()
-                    }
-                }
                 if let reply = store.lastReply {
                     VStack(alignment: .leading, spacing: 4) {
                         Label("Supervisor", systemImage: "binoculars.fill").font(.caption2).foregroundStyle(.secondary)
@@ -297,6 +284,19 @@ struct WatchTalkView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let id = store.lastRecording {
+                    switch store.transcripts[id] {
+                    case .waiting?: ProgressView("Turning it into text on your iPhone…").font(.caption2)
+                    case let .ready(text)?:
+                        Text("“\(text)”").font(.footnote).accessibilityIdentifier("watch-transcript")
+                        Button("Review and send") { confirming = store.prepared(chat(text)) }
+                            .accessibilityIdentifier("watch-transcript-send")
+                        Button("Discard", role: .destructive) { store.discardTranscript(id) }
+                    case let .failed(reason)?:
+                        Text(reason).font(.caption2).foregroundStyle(.red)
+                    default: EmptyView()
+                    }
                 }
                 Toggle("Speak answers", isOn: Binding(get: { store.speakReplies }, set: { store.speakReplies = $0 }))
                     .font(.caption2)
