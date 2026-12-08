@@ -187,6 +187,19 @@ struct ChatConversationView: View {
     var composerAccessory: ((Bool) -> AnyView)? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
+    var onOpenAgentThread: ((FleetThread) -> Void)? = nil
+    var onReplyToAgent: ((DispatchedAgentRef) -> Void)? = nil
+
+    private struct DirectAgentRoute: Identifiable, Hashable {
+        let thread: FleetThread
+        var id: String { thread.key }
+        static func == (lhs: DirectAgentRoute, rhs: DirectAgentRoute) -> Bool {
+            lhs.thread.key == rhs.thread.key
+        }
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(thread.key)
+        }
+    }
 
     @State private var scrollPosition = ScrollPosition(idType: UUID.self)
     @State private var isPinnedToBottom = true
@@ -202,6 +215,9 @@ struct ChatConversationView: View {
     @State private var selectedAttachment: ChatAttachment?
     @State private var reviewingApproval: PendingAction?
     @State private var showingBudgetSheet = false
+    @State private var showingWaitingPulseSheet = false
+    @State private var showingAgentsPulseSheet = false
+    @State private var directAgentRoute: DirectAgentRoute?
     // Cards put away in this chat. The approval stays in the Inbox.
     @State private var hiddenApprovals: Set<String> = []
     @State private var dictation = ChatDictation()
@@ -270,6 +286,56 @@ struct ChatConversationView: View {
                 BudgetSettingsView()
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingBudgetSheet = false } } }
             }
+        }
+        .sheet(isPresented: $showingWaitingPulseSheet) {
+            PendingApprovalsPulseSheet(
+                items: pendingPulseApprovals,
+                onApproveAll: {
+                    let promptItems = pendingPulseApprovals.map { ApprovalCodePromptItem(code: $0.code, label: $0.label) }
+                    guard !promptItems.isEmpty else { return }
+                    Task { await conversation.send(ApprovalCodeParser.approveAllCommand(for: promptItems)) }
+                },
+                onCancelAll: {
+                    let promptItems = pendingPulseApprovals.map { ApprovalCodePromptItem(code: $0.code, label: $0.label) }
+                    guard !promptItems.isEmpty else { return }
+                    Task { await conversation.send(ApprovalCodeParser.cancelAllCommand(for: promptItems)) }
+                },
+                onApprove: { item in
+                    Task { await conversation.send("yes \(item.code)") }
+                },
+                onCancel: { item in
+                    Task { await conversation.send("no \(item.code)") }
+                },
+                onJump: { item in
+                    isPinnedToBottom = false
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollPosition.scrollTo(id: item.messageID, anchor: .center)
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showingAgentsPulseSheet) {
+            DispatchedAgentsPulseSheet(
+                entries: dispatchedAgentEntries,
+                liveThreads: liveFleetThreads,
+                hierarchy: model.latestFleetHierarchy,
+                onOpen: { thread in openDispatchedAgent(thread) },
+                onReply: { ref in replyToDispatchedAgent(ref) }
+            )
+        }
+        .navigationDestination(item: $directAgentRoute) { route in
+            let liveThread = liveFleetThreads.first(where: { $0.key == route.thread.key }) ?? route.thread
+            FleetConversationView(
+                thread: liveThread,
+                fallbackSummary: liveThread.lastAgentText,
+                siblingThreads: liveFleetThreads,
+                onSelectSibling: { sibling in
+                    directAgentRoute = DirectAgentRoute(thread: sibling)
+                }
+            )
+        }
+        .onChange(of: conversation.queuedSubmissions.isEmpty) { _, isEmpty in
+            if isEmpty { queueOpen = nil }
         }
         .navigationTitle(showsTitle ? title : "")
         .navigationBarTitleDisplayMode(.inline)
@@ -577,6 +643,18 @@ struct ChatConversationView: View {
             }
             let isLatestReply = item.message.id == latestFinishedReplyID
             MessageBubbleRow(message: item.message, maxContainerWidth: width, showsActions: isLatestReply)
+            if conversation.thread == .supervisor,
+               item.message.role == .assistant,
+               let agents = item.message.dispatchedAgents,
+               !agents.isEmpty {
+                DispatchedAgentCardsList(
+                    agents: agents,
+                    liveThreads: liveFleetThreads,
+                    hierarchy: model.latestFleetHierarchy,
+                    onOpen: { openDispatchedAgent($0) },
+                    onReply: { replyToDispatchedAgent($0) }
+                )
+            }
             let approvalItems = ApprovalCodeParser.extractAll(from: item.message.text)
             if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty {
                 ChatConfirmationCodeBar(items: approvalItems, conversation: conversation)
@@ -730,6 +808,25 @@ struct ChatConversationView: View {
                     ChatTurnStatusLine(status: status)
                         .padding(.horizontal, 14)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if conversation.thread == .supervisor && !conversation.isReadOnly {
+                SupervisorChatPulseBar(
+                    waitingCount: pendingPulseApprovals.count,
+                    workingAgentsCount: workingDispatchedAgentsCount,
+                    onTapWaiting: { showingWaitingPulseSheet = true },
+                    onTapAgents: { showingAgentsPulseSheet = true }
+                )
+                if composerAccessory == nil,
+                   conversation.focusedCardID == nil,
+                   let focusedKey = conversation.focusedThreadKey {
+                    StandaloneAgentReplyChip(
+                        agentTitle: standaloneReplyAgentTitle(forKey: focusedKey),
+                        onClear: {
+                            conversation.focusedThreadKey = nil
+                            conversation.saveComposerState()
+                        }
+                    )
                 }
             }
             if !conversation.queuedSubmissions.isEmpty { queuedSubmissionsTray }
@@ -895,6 +992,8 @@ struct ChatConversationView: View {
         let items = conversation.queuedSubmissions
         let editing = conversation.editingQueuedID != nil
         let open = ChatQueueTray.isOpen(choice: queueOpen, count: items.count, editing: editing)
+        let collapsedHint = ChatQueueTray.collapsedHint(count: items.count, open: open, editing: editing)
+        let boundedMaxHeight = min(queueMaxHeight, 200)
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(.snappy(duration: 0.2)) { queueOpen = !open }
@@ -904,7 +1003,12 @@ struct ChatConversationView: View {
                     Text(ChatQueueTray.title(count: items.count, editing: editing && items.first?.id == conversation.editingQueuedID))
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(Theme.ink)
-                    if !open, let next = items.first {
+                    if let collapsedHint {
+                        Text("· \(collapsedHint)")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    } else if !open, let next = items.first {
                         Text(next.text)
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
@@ -916,7 +1020,20 @@ struct ChatConversationView: View {
                         .foregroundStyle(Theme.muted)
                         .rotationEffect(.degrees(open ? 0 : 180))
                 }
-                .frame(minHeight: 44)
+                .padding(.horizontal, open ? 2 : 12)
+                .frame(minHeight: open ? 36 : 40)
+                .background {
+                    if !open {
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .fill(Theme.surface)
+                    }
+                }
+                .overlay {
+                    if !open {
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    }
+                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -948,7 +1065,7 @@ struct ChatConversationView: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { queueContentHeight = $0 }
                 }
                 .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(max(queueContentHeight, 1), queueMaxHeight))
+                .frame(height: min(max(queueContentHeight, 1), boundedMaxHeight))
             }
         }
         .padding(.horizontal, 14)
@@ -1269,6 +1386,67 @@ struct ChatConversationView: View {
 
     private var canSend: Bool {
         conversation.canSubmitDraft && !isPreparingImages
+    }
+
+    // MARK: - Supervisor Chat Pulse & Dispatched Agents
+
+    private var liveFleetThreads: [FleetThread] {
+        model.latestFleetState?.snapshot?.threads ?? []
+    }
+
+    private var pendingPulseApprovals: [PendingApprovalPulseItem] {
+        guard conversation.thread == .supervisor, !conversation.isReadOnly else { return [] }
+        return SupervisorChatPulseParser.unrespondedApprovals(
+            in: messages,
+            queuedTexts: conversation.queuedSubmissions.map(\.text)
+        )
+    }
+
+    private var dispatchedAgentEntries: [DispatchedAgentEntry] {
+        guard conversation.thread == .supervisor else { return [] }
+        return SupervisorChatPulseParser.dispatchedAgents(in: messages)
+    }
+
+    private var workingDispatchedAgentsCount: Int {
+        dispatchedAgentEntries.reduce(0) { count, entry in
+            let presentation = DispatchedAgentPresentation.resolve(
+                ref: entry.ref,
+                threads: liveFleetThreads,
+                hierarchy: model.latestFleetHierarchy
+            )
+            return count + (presentation.isWorking ? 1 : 0)
+        }
+    }
+
+    private func openDispatchedAgent(_ thread: FleetThread) {
+        if let onOpenAgentThread {
+            onOpenAgentThread(thread)
+        } else {
+            directAgentRoute = DirectAgentRoute(thread: thread)
+        }
+    }
+
+    private func replyToDispatchedAgent(_ ref: DispatchedAgentRef) {
+        if let onReplyToAgent {
+            onReplyToAgent(ref)
+        } else {
+            conversation.focusedCardID = nil
+            conversation.focusedThreadKey = ref.threadKey
+            conversation.saveComposerState()
+            conversation.requestComposerFocus()
+        }
+    }
+
+    private func standaloneReplyAgentTitle(forKey key: String) -> String {
+        if let live = liveFleetThreads.first(where: { $0.key == key }) {
+            return SupervisorFormat.name(live)
+        }
+        if let entry = dispatchedAgentEntries.first(where: { $0.ref.threadKey == key }),
+           let title = entry.ref.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            return title
+        }
+        return SupervisorFormat.formatOpaqueKey(key)
     }
 }
 

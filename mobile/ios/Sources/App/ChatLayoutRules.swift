@@ -20,4 +20,9 @@ enum ChatQueueTray {
     static func title(count: Int, editing: Bool) -> String {
         editing ? "Queued (\(count)) · waiting for your edit" : "Queued (\(count))"
     }
+
+    static func collapsedHint(count: Int, open: Bool, editing: Bool) -> String? {
+        guard !open, !editing, count >= 3 else { return nil }
+        return "Tap to expand"
+    }
 }

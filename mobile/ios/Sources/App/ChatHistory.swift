@@ -38,6 +38,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     // status frames, then replaced by main's stored record (which says
     // whether each worked).
     var tools: [ChatToolStep] = []
+    // Agents dispatched or nudged during this Supervisor reply.
+    var dispatchedAgents: [DispatchedAgentRef]? = nil
     // Turn recovery (mobile/PROTOCOL.md §3.1). The client's id for the turn,
     // on the user line and on the reply placeholder.
     var requestID: String?
@@ -66,7 +68,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var awaitsReceipt: Bool { deliveryUnknown || (isFailed && (autoRetry || receiptCheck)) }
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false, isFailed: Bool = false,
-         timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment] = []) {
+         timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil,
+         attachments: [ChatAttachment] = [], dispatchedAgents: [DispatchedAgentRef]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -77,6 +80,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         self.sourceNodeId = sourceNodeId
         self.sourceName = sourceName
         self.attachments = attachments
+        self.dispatchedAgents = dispatchedAgents
     }
 }
 
@@ -123,7 +127,8 @@ enum ChatHistoryCodec {
             autoRetry: message.autoRetry ? true : nil,
             newRequestOnRetry: message.newRequestOnRetry ? true : nil,
             receiptCheck: message.receiptCheck ? true : nil,
-            tools: savedTools(message)
+            tools: savedTools(message),
+            dispatchedAgents: (message.dispatchedAgents?.isEmpty == false) ? message.dispatchedAgents : nil
         )
     }
 
@@ -149,6 +154,7 @@ enum ChatHistoryCodec {
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
         message.receiptCheck = entry.receiptCheck ?? false
         message.tools = (entry.tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok, approval: $0.approval == true) }
+        message.dispatchedAgents = (entry.dispatchedAgents?.isEmpty == false) ? entry.dispatchedAgents : nil
         if entry.deliveryUnknown == true, entry.requestID != nil {
             message.deliveryUnknown = true
             message.isFailed = false
@@ -216,7 +222,9 @@ enum ChatHistoryMerge {
             }) {
                 result[index] = ChatMessage(id: result[index].id, role: role(item.role), text: item.text,
                                             timestamp: item.at, serverID: item.id,
-                                            sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? [])
+                                            sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
+                                            attachments: item.attachments ?? [],
+                                            dispatchedAgents: item.dispatchedAgents)
                 result[index].requestID = item.requestId
                 result[index].tools = ChatToolStep.from(item.tools)
                 continue
@@ -227,7 +235,9 @@ enum ChatHistoryMerge {
             let boundary = result.firstIndex(where: { $0.serverID == cursor }) ?? result.endIndex
             let index = result[..<boundary].firstIndex(where: { $0.timestamp > item.at }) ?? boundary
             var older = ChatMessage(role: role(item.role), text: item.text, timestamp: item.at,
-                                    serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? [])
+                                    serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
+                                    attachments: item.attachments ?? [],
+                                    dispatchedAgents: item.dispatchedAgents)
             older.requestID = item.requestId
             older.tools = ChatToolStep.from(item.tools)
             result.insert(older, at: index)
@@ -296,7 +306,8 @@ enum ChatHistoryMerge {
                 sourceName: item.sourceName,
                 attachments: (item.attachments ?? []).map { preview in
                     local.first(where: { $0.id == uuidForServerID[item.id] })?.attachments.first(where: { $0.id == preview.id && $0.data != nil }) ?? preview
-                }
+                },
+                dispatchedAgents: item.dispatchedAgents
             )
             message.requestID = item.requestId
             message.tools = ChatToolStep.from(item.tools)

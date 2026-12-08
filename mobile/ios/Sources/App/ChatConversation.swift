@@ -913,6 +913,9 @@ final class ChatConversation {
                     } else if messages[index].text.isEmpty {
                         messages[index].text = "(no reply)"
                     }
+                    if let agents = frame.dispatchedAgents, !agents.isEmpty {
+                        messages[index].dispatchedAgents = agents
+                    }
                     messages[index].isStreaming = false
                     messages[index].activity = nil
                 case .failure(let frame):

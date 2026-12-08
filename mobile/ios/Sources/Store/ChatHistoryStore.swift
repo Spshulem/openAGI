@@ -32,11 +32,14 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
     // The tools a reply used, by name, and whether each worked (nil: seen
     // while it streamed, outcome not reported). Optional: older caches decode.
     public var tools: [SavedChatTool]?
+    // Agents dispatched or nudged by a Supervisor reply. Optional: older caches decode.
+    public var dispatchedAgents: [DispatchedAgentRef]?
 
     public init(id: UUID, serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
                 sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil,
                 requestID: String? = nil, detached: Bool? = nil, autoRetry: Bool? = nil, newRequestOnRetry: Bool? = nil,
-                deliveryUnknown: Bool? = nil, receiptCheck: Bool? = nil, tools: [SavedChatTool]? = nil) {
+                deliveryUnknown: Bool? = nil, receiptCheck: Bool? = nil, tools: [SavedChatTool]? = nil,
+                dispatchedAgents: [DispatchedAgentRef]? = nil) {
         self.id = id
         self.serverID = serverID
         self.role = role
@@ -54,6 +57,7 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
         self.deliveryUnknown = deliveryUnknown
         self.receiptCheck = receiptCheck
         self.tools = tools
+        self.dispatchedAgents = dispatchedAgents
     }
 }
 
