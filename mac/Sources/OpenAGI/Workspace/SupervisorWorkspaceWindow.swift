@@ -5426,9 +5426,16 @@ struct SupervisorWorkspaceView: View {
   // MARK: - Shared Supervisor Messages (DESIGN.md Alignment + Markdown)
 
   @ViewBuilder
+  /// The conversation as one block of exact height. Not lazy: the history
+  /// is a 50-message window, and a lazy stack nested in the stage's lazy
+  /// stack estimated row heights, so scrolling to the end (on returning,
+  /// on a new reply) could land where no row was laid out, a blank pane
+  /// with Latest showing (reproduced on CI). As one child of the stage's
+  /// lazy stack, this block is laid out whenever any of it is on screen,
+  /// and the end-of-chat anchor after it still reports when it is visible.
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
-    LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
       ForEach(messages) { msg in
         let isHighlighted = highlightedMessageID == msg.id
         Group {
