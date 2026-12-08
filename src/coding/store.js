@@ -599,11 +599,23 @@ export class CodingStore {
   }
 
   _saveWatermarks() {
+    if (this._deferWatermarksSave) {
+      this._watermarksDirty = true;
+      return;
+    }
     writeJsonAtomic(this.watermarksPath, {
       version: 1,
       updatedAt: nowIso(),
       entries: Object.fromEntries(this.watermarks.entries())
     }, 0o600);
+    this._watermarksDirty = false;
+  }
+
+  flushWatermarks() {
+    this._deferWatermarksSave = false;
+    if (this._watermarksDirty) {
+      this._saveWatermarks();
+    }
   }
 
   // ---------- Projects & Workspaces ----------

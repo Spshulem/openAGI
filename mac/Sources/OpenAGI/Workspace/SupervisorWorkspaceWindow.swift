@@ -269,6 +269,8 @@ struct SupervisorWorkspaceView: View {
   @State private var threadReplyQueues: [String: [QueuedSupervisorMessage]] = [:]
   @State private var threadReplyBusy: Set<String> = []
   @State private var threadReplyFeedback: [String: FleetNote] = [:]
+  @State private var optimisticAgentMessages: [String: [OptimisticAgentMessage]] = [:]
+  @State private var lastAgentSendAt: [String: Date] = [:]
   @State private var threadAttachPopoverSlot: String? = nil
   @FocusState private var focusedThreadSlot: String?
 
@@ -3691,7 +3693,8 @@ struct SupervisorWorkspaceView: View {
     let detail = fleet.details[threadKey]
     let summary = FleetThreadSummary(thread: thread, detail: detail)
     let displayName = agentDisplayName(for: threadKey)
-    let state = thread?.state ?? brief?.state ?? "idle"
+    let settings = fleet.sessionSettings[threadKey]
+    let state = detail?.agentStatus ?? thread?.state ?? brief?.state ?? "idle"
     let isRunning = isActiveAgentState(state)
     let isPinned = pinnedAgentKeys.contains(threadKey)
     let openChat = thread?.openChat ?? detail?.openChat
@@ -3703,10 +3706,13 @@ struct SupervisorWorkspaceView: View {
     })
     let slotKey = "agent:\(threadKey)"
     let siblings = siblingWorkspaceSessions(for: threadKey)
-    let settings = fleet.sessionSettings[threadKey]
     let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [])
+    let visibleOptimistic = AgentChatOptimisticReconciler.reconcile(
+      optimisticAgentMessages[slotKey] ?? [],
+      against: messages
+    )
     let fallbackExcerpt = detail?.lastAgentText ?? thread?.lastAgentText
-    let hasFullMessages = !messages.isEmpty
+    let hasFullMessages = !messages.isEmpty || !visibleOptimistic.isEmpty
     let canLoadOlder = hasFullMessages && (detail?.conversation?.hasOlder == true || detail?.conversation?.truncated == true)
     let isLoadingOlder = fleet.loadingOlderDetail.contains(threadKey)
     let isRefreshing = fleet.detailLoading.contains(threadKey)
@@ -3907,6 +3913,9 @@ struct SupervisorWorkspaceView: View {
                     text: SupervisorThreadInspectorView.sanitizeTranscriptText(msg.text)
                   )
                 }
+                ForEach(visibleOptimistic) { opt in
+                  optimisticAgentMessageRow(opt, slotKey: slotKey)
+                }
               } else if let excerpt = fallbackExcerpt, !excerpt.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                   Text("Preview from last scan")
@@ -4022,7 +4031,19 @@ struct SupervisorWorkspaceView: View {
           proxy.scrollTo("agent-chat-bottom-\(nextKey)", anchor: .bottom)
         }
         .onChange(of: detail?.conversation?.messages.last?.id) { _, _ in
+          if let current = optimisticAgentMessages[slotKey], !current.isEmpty {
+            let reconciled = AgentChatOptimisticReconciler.reconcile(current, against: messages)
+            if reconciled != current {
+              optimisticAgentMessages[slotKey] = reconciled.isEmpty ? nil : reconciled
+            }
+          }
           if isAgentScrollAtBottom {
+            proxy.scrollTo("agent-chat-bottom-\(threadKey)", anchor: .bottom)
+          }
+        }
+        .onChange(of: visibleOptimistic.last?.id) { _, _ in
+          isAgentScrollAtBottom = true
+          withAnimation(.easeOut(duration: 0.16)) {
             proxy.scrollTo("agent-chat-bottom-\(threadKey)", anchor: .bottom)
           }
         }
@@ -4092,6 +4113,27 @@ struct SupervisorWorkspaceView: View {
       async let detailLoad: Void = fleet.loadDetail(threadKey)
       async let settingsLoad: FleetSessionSettings? = fleet.loadSessionSettings(threadKey)
       _ = await (detailLoad, settingsLoad)
+      var tickCount = 0
+      while !Task.isCancelled {
+        let curDetail = fleet.details[threadKey]
+        let curThread = fleet.thread(threadKey)
+        let curState = curDetail?.agentStatus ?? curThread?.state ?? "idle"
+        let curRunning = isActiveAgentState(curState)
+        let hasOpt = !(optimisticAgentMessages[slotKey]?.isEmpty ?? true)
+        let interval = AgentChatOptimisticReconciler.pollIntervalSeconds(
+          isRunning: curRunning,
+          hasPendingOptimistic: hasOpt,
+          isSendBusy: threadReplyBusy.contains(slotKey),
+          lastSendAt: lastAgentSendAt[slotKey]
+        )
+        try? await Task.sleep(for: .seconds(interval))
+        guard !Task.isCancelled else { break }
+        await fleet.loadDetail(threadKey)
+        tickCount += 1
+        if (curRunning || hasOpt) && tickCount % 5 == 0 {
+          await fleet.refresh()
+        }
+      }
     }
   }
 
@@ -4270,6 +4312,89 @@ struct SupervisorWorkspaceView: View {
         .font(.caption2.weight(.semibold))
         .foregroundStyle(isRunning ? WorkspaceTheme.live : WorkspaceTheme.muted)
     }
+  }
+
+  private func optimisticAgentMessageRow(_ opt: OptimisticAgentMessage, slotKey: String) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 6) {
+        WorkspaceActorPill(actor: "You", isOwner: true)
+        HStack(spacing: 4) {
+          switch opt.status {
+          case .sending:
+            ProgressView().controlSize(.mini)
+          case .queued:
+            Image(systemName: "clock")
+              .font(.system(size: 9.5, weight: .semibold))
+          case .sent:
+            Image(systemName: "checkmark")
+              .font(.system(size: 9.5, weight: .semibold))
+          case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+              .font(.system(size: 9.5, weight: .semibold))
+          }
+          Text(opt.status.badgeLabel)
+            .font(.system(size: 10.5, weight: .medium))
+        }
+        .foregroundStyle({
+          switch opt.status {
+          case .failed: return WorkspaceTheme.alert
+          case .queued: return WorkspaceTheme.caution
+          case .sending: return WorkspaceTheme.live
+          case .sent: return WorkspaceTheme.muted
+          }
+        }())
+        Spacer()
+        if case .failed = opt.status {
+          Button("Dismiss") {
+            optimisticAgentMessages[slotKey]?.removeAll(where: { $0.id == opt.id })
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 10.5, weight: .medium))
+          .foregroundStyle(WorkspaceTheme.muted)
+        } else {
+          Text(FleetThreadSummary.ago(opt.sentAt, now: Date()))
+            .font(WorkspaceTheme.Typography.dataMono)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+      }
+      WorkspaceMarkdownContent(
+        blocks: WorkspaceMarkdownParser.parse(opt.text),
+        bodyFont: WorkspaceTheme.Typography.chatBody,
+        textColor: WorkspaceTheme.ink
+      )
+      .textSelection(.enabled)
+      if opt.imageCount > 0 {
+        Text("\(opt.imageCount) attached image\(opt.imageCount == 1 ? "" : "s")")
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      if case let .failed(reason) = opt.status, !reason.isEmpty {
+        Text(reason)
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.alert)
+      }
+    }
+    .padding(.horizontal, 15)
+    .padding(.vertical, 12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      appearance.surface,
+      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(
+          {
+            switch opt.status {
+            case .failed: return WorkspaceTheme.alert.opacity(0.45)
+            case .queued: return WorkspaceTheme.caution.opacity(0.35)
+            default: return appearance.edge
+            }
+          }(),
+          lineWidth: 0.75
+        )
+    )
+    .opacity(opt.status == .sending ? 0.88 : 1.0)
   }
 
   private func agentChatMessageRow(speaker: String, isOwner: Bool, atISO: String?, text: String) -> some View {
@@ -4548,6 +4673,10 @@ struct SupervisorWorkspaceView: View {
             guard var list = threadReplyQueues[slotKey] else { return }
             list.removeAll { $0.id == id }
             threadReplyQueues[slotKey] = list.isEmpty ? nil : list
+            if var opts = optimisticAgentMessages[slotKey] {
+              opts.removeAll { $0.id == id }
+              optimisticAgentMessages[slotKey] = opts.isEmpty ? nil : opts
+            }
           }
         )
       }
@@ -4723,22 +4852,57 @@ struct SupervisorWorkspaceView: View {
     threadReplyImages[slotKey] = []
     threadReplyFeedback[slotKey] = nil
 
+    let optId = "tq-\(UUID().uuidString)"
+    let now = Date()
+    let nowISO = ISO8601DateFormatter().string(from: now)
+    lastAgentSendAt[slotKey] = now
+
     if threadReplyBusy.contains(slotKey) {
       threadReplyQueues[slotKey, default: []].append(
-        QueuedSupervisorMessage(id: "tq-\(UUID().uuidString)", text: effectiveText, focusedCardId: nil, attachments: imgs)
+        QueuedSupervisorMessage(id: optId, text: effectiveText, focusedCardId: nil, attachments: imgs)
+      )
+      optimisticAgentMessages[slotKey, default: []].append(
+        OptimisticAgentMessage(
+          id: optId,
+          text: effectiveText,
+          atISO: nowISO,
+          sentAt: now,
+          imageCount: imgs.count,
+          status: .queued("Queued behind send in flight")
+        )
       )
       return
     }
 
+    optimisticAgentMessages[slotKey, default: []].append(
+      OptimisticAgentMessage(
+        id: optId,
+        text: effectiveText,
+        atISO: nowISO,
+        sentAt: now,
+        imageCount: imgs.count,
+        status: .sending
+      )
+    )
+
     threadReplyBusy.insert(slotKey)
     Task {
       defer { threadReplyBusy.remove(slotKey) }
+      var currentId = optId
       var currentText = effectiveText
       var currentImgs = imgs
       var isInitial = true
       while true {
+        if let idx = optimisticAgentMessages[slotKey]?.firstIndex(where: { $0.id == currentId }) {
+          optimisticAgentMessages[slotKey]?[idx].status = .sending
+        }
         let note = await onSubmitReply(currentText, currentImgs.map(\.fleetPayload))
         threadReplyFeedback[slotKey] = note
+        lastAgentSendAt[slotKey] = Date()
+        let nextStatus = AgentChatOptimisticReconciler.classifyNote(note)
+        if let idx = optimisticAgentMessages[slotKey]?.firstIndex(where: { $0.id == currentId }) {
+          optimisticAgentMessages[slotKey]?[idx].status = nextStatus
+        }
         if isInitial, note.isError {
           if (threadReplyText[slotKey] ?? "").isEmpty { threadReplyText[slotKey] = currentText }
           if (threadReplyImages[slotKey] ?? []).isEmpty && !currentImgs.isEmpty { threadReplyImages[slotKey] = currentImgs }
@@ -4747,6 +4911,7 @@ struct SupervisorWorkspaceView: View {
         guard var queue = threadReplyQueues[slotKey], !queue.isEmpty else { break }
         let next = queue.removeFirst()
         threadReplyQueues[slotKey] = queue.isEmpty ? nil : queue
+        currentId = next.id
         currentText = next.text
         currentImgs = next.attachments
       }

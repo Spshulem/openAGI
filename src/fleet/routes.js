@@ -1434,13 +1434,20 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             convOptions.before = rawBefore.trim().slice(0, 128);
           }
           const hasConvOpts = Object.keys(convOptions).length > 0;
-          const thread = await (hasConvOpts
+          const initialThread = await (hasConvOpts
             ? supervisor.threadDetail(threadKey, convOptions)
             : supervisor.threadDetail(threadKey));
-          if (!thread) return fail(404, "No thread with that key in the last scan.");
+          if (!initialThread) return fail(404, "No thread with that key in the last scan.");
           const conversation = await (hasConvOpts
             ? supervisor.threadConversation?.(threadKey, convOptions)
             : supervisor.threadConversation?.(threadKey));
+          // Live Paseo / coding reads may update knownThreads (e.g. idle -> running or a new reply);
+          // re-read threadDetail so the returned status metadata matches the live conversation.
+          const thread = (initialThread.kind === "paseo" || initialThread.kind === "coding")
+            ? (await (hasConvOpts
+                ? supervisor.threadDetail(threadKey, convOptions)
+                : supervisor.threadDetail(threadKey))) ?? initialThread
+            : initialThread;
           return ok({ thread: conversation ? { ...thread, conversation } : thread });
         }
         if (parts[2] === "settings") {
