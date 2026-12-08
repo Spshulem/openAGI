@@ -67,26 +67,27 @@ struct NeedsYouRow: View {
 
   var body: some View {
     Button(action: action) {
-      HStack(alignment: .firstTextBaseline, spacing: WorkspaceTheme.Spacing.x2 + 2) {
+      HStack(alignment: .firstTextBaseline, spacing: WorkspaceTheme.Spacing.x2) {
         statusMark
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 1) {
           Text(title)
             .font(WorkspaceTheme.Typography.body.weight(isUpdate ? .regular : .medium))
             .foregroundStyle(isUpdate ? WorkspaceTheme.muted : WorkspaceTheme.ink)
-            .lineLimit(2)
+            .lineLimit(1)
+            .truncationMode(.tail)
             .multilineTextAlignment(.leading)
           if let reason, !reason.isEmpty {
             Text(reason)
-              .font(WorkspaceTheme.Typography.secondary)
+              .font(WorkspaceTheme.Typography.caption)
               .foregroundStyle(WorkspaceTheme.muted)
               .lineLimit(1)
               .truncationMode(.tail)
           }
         }
-        Spacer(minLength: WorkspaceTheme.Spacing.x3)
+        Spacer(minLength: WorkspaceTheme.Spacing.x2)
         if let badge {
           Text(badge.text)
-            .font(.caption.weight(.medium))
+            .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(badge.tone.color)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
@@ -95,13 +96,13 @@ struct NeedsYouRow: View {
         }
         if let meta {
           Text(meta)
-            .font(.caption.monospacedDigit())
+            .font(WorkspaceTheme.Typography.dataMono)
             .foregroundStyle(WorkspaceTheme.muted)
             .lineLimit(1)
             .fixedSize()
         }
       }
-      .padding(.vertical, 7)
+      .padding(.vertical, 6)
       .padding(.horizontal, WorkspaceTheme.Spacing.x3)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(rowBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))

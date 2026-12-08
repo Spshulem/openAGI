@@ -9,6 +9,10 @@ final class FleetSearchPaletteModel: ObservableObject {
   @Published var query = "" {
     didSet { if query != oldValue { queryChanged() } }
   }
+  /// Instant local filter (`simple`) vs full hub/FTS5 transcript search (`deep`).
+  @Published var searchMode: FleetSearchMode = .deep {
+    didSet { if searchMode != oldValue { modeChanged() } }
+  }
   @Published private(set) var keys = FleetSearchPaletteState()
   @Published private(set) var results: [FleetSearchResult] = []
   /// A content search is on its way.
@@ -22,6 +26,7 @@ final class FleetSearchPaletteModel: ObservableObject {
 
   private var projects: [FleetSearchProjectCandidate] = []
   private var threads: [FleetSearchThreadCandidate] = []
+  private var quickActions: [FleetSearchQuickAction] = []
   private var projectOf: (FleetSearchHit) -> String? = { $0.project ?? $0.workspace }
   private var hits: [FleetSearchHit] = []
   /// The server query `hits` answer; other queries ignore them.
@@ -39,11 +44,13 @@ final class FleetSearchPaletteModel: ObservableObject {
   var isOpen: Bool { keys.isOpen }
   var selectedID: String? { keys.selectedID }
 
-  /// What the workspace lists now: its sidebar projects and its threads.
+  /// What the workspace lists now: its sidebar projects, threads, and quick actions.
   func setCandidates(projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate],
+                     quickActions: [FleetSearchQuickAction] = [],
                      projectOf: @escaping (FleetSearchHit) -> String?) {
     self.projects = projects
     self.threads = threads
+    self.quickActions = quickActions
     self.projectOf = projectOf
     recompute(resetSelection: false)
   }
@@ -83,9 +90,10 @@ final class FleetSearchPaletteModel: ObservableObject {
     results.first { $0.id == id }?.destination
   }
 
-  /// The hub's answer for `serverQuery`; dropped when the query moved on.
+  /// The hub's answer for `serverQuery`; dropped when the query moved on or
+  /// the user switched to Simple local-only search.
   func receive(_ outcome: FleetSearchOutcome, for serverQuery: String) {
-    guard FleetSearchQuery.serverQuery(query) == serverQuery else { return }
+    guard searchMode == .deep, FleetSearchQuery.serverQuery(query) == serverQuery else { return }
     searching = false
     switch outcome {
     case let .hits(found, partial):
@@ -100,10 +108,20 @@ final class FleetSearchPaletteModel: ObservableObject {
     recompute(resetSelection: false)
   }
 
+  private func modeChanged() {
+    cancelSearch()
+    if searchMode == .simple {
+      note = nil
+      recompute(resetSelection: false)
+    } else {
+      queryChanged()
+    }
+  }
+
   private func queryChanged() {
     recompute(resetSelection: true)
     cancelSearch()
-    guard let words = FleetSearchQuery.serverQuery(query) else {
+    guard searchMode == .deep, let words = FleetSearchQuery.serverQuery(query) else {
       note = nil
       return
     }
@@ -126,8 +144,15 @@ final class FleetSearchPaletteModel: ObservableObject {
 
   private func recompute(resetSelection: Bool) {
     let current = FleetSearchQuery.serverQuery(query)
-    let usable = current != nil && current == hitsQuery ? hits : []
-    results = FleetSearchRanking.results(query: query, projects: projects, threads: threads, hits: usable, projectOf: projectOf)
+    let usable = (searchMode == .deep && current != nil && current == hitsQuery) ? hits : []
+    results = FleetSearchRanking.results(
+      query: query,
+      projects: projects,
+      threads: threads,
+      hits: usable,
+      actions: quickActions,
+      projectOf: projectOf
+    )
     keys.setResults(results.map(\.id), resetSelection: resetSelection)
   }
 }
@@ -144,6 +169,15 @@ extension SupervisorWorkspaceNavigation {
     case let .thread(key):
       fleet.keepThread(key)
       requestedSessionKey = key
+    case let .action(action):
+      switch action {
+      case .importHistory:
+        requestedQuickAction = .importHistory
+      case .openHosts:
+        selectedChannel = .hosts
+      case .openSchedules:
+        selectedChannel = .schedules
+      }
     }
   }
 }
@@ -196,9 +230,9 @@ struct FleetSearchPaletteHost: View {
   @ObservedObject var model: FleetSearchPaletteModel
   @ObservedObject var fleet: FleetConsumer
   let window: NSWindow?
-  /// The workspace's projects and threads, read when the palette opens and
+  /// The workspace's projects, threads, and quick actions, read when the palette opens and
   /// when the scan changes.
-  let candidates: () -> (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], projectOf: (FleetSearchHit) -> String?)
+  let candidates: () -> (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], quickActions: [FleetSearchQuickAction], projectOf: (FleetSearchHit) -> String?)
   let onOpen: (FleetSearchDestination) -> Void
 
   @FocusState private var fieldFocused: Bool
@@ -240,16 +274,39 @@ struct FleetSearchPaletteHost: View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
         Image(systemName: "magnifyingglass")
-          .font(.system(size: 16, weight: .medium))
+          .font(.system(size: 15, weight: .medium))
           .foregroundStyle(WorkspaceTheme.muted)
-        TextField("Search projects, chats and agent threads", text: $model.query)
+        TextField(
+          model.searchMode == .deep ? "Deep search projects, chats & transcripts" : "Quick filter projects & threads",
+          text: $model.query
+        )
           .textFieldStyle(.plain)
-          .font(.system(size: 17))
+          .font(.system(size: 15))
           .focused($fieldFocused)
           .accessibilityLabel("Search projects, chats and agent threads")
         if model.searching {
           ProgressView().controlSize(.small)
         }
+        HStack(spacing: 2) {
+          ForEach(FleetSearchMode.allCases, id: \.self) { mode in
+            let active = model.searchMode == mode
+            Button {
+              model.searchMode = mode
+            } label: {
+              Text(mode.label)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(active ? WorkspaceTheme.live.opacity(0.18) : Color.clear, in: Capsule())
+                .foregroundStyle(active ? WorkspaceTheme.live : WorkspaceTheme.muted)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .padding(2)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .help("Simple filters local projects & sessions instantly; Deep Search queries hub FTS5 transcripts")
         Text("\u{2318}K")
           .font(.caption.monospaced())
           .foregroundStyle(WorkspaceTheme.muted)
@@ -258,7 +315,7 @@ struct FleetSearchPaletteHost: View {
           .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
       }
       .padding(.horizontal, WorkspaceTheme.Spacing.x4)
-      .padding(.vertical, 14)
+      .padding(.vertical, 12)
 
       WorkspaceHairline(leadingInset: 0)
       resultList
@@ -330,7 +387,11 @@ struct FleetSearchPaletteHost: View {
           .lineLimit(1)
           .truncationMode(.tail)
       } else if model.searching {
-        Text("Searching chat content\u{2026}")
+        Text("Deep searching transcripts\u{2026}")
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+      } else if model.searchMode == .simple {
+        Text("Local filter only")
           .font(.caption)
           .foregroundStyle(WorkspaceTheme.muted)
       }
@@ -354,7 +415,7 @@ struct FleetSearchPaletteHost: View {
 
   private func loadCandidates() {
     let c = candidates()
-    model.setCandidates(projects: c.projects, threads: c.threads, projectOf: c.projectOf)
+    model.setCandidates(projects: c.projects, threads: c.threads, quickActions: c.quickActions, projectOf: c.projectOf)
   }
 
   private func focusSoon() {
@@ -392,9 +453,17 @@ struct FleetSearchResultRow: View {
   let result: FleetSearchResult
   let selected: Bool
 
+  private var rowSymbolName: String {
+    switch result.destination {
+    case .project: return "number"
+    case .thread: return "bubble.left.and.text.bubble.right"
+    case let .action(action): return action.symbolName
+    }
+  }
+
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
-      Image(systemName: result.section == .projects ? "number" : "bubble.left.and.text.bubble.right")
+      Image(systemName: rowSymbolName)
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(selected ? WorkspaceTheme.live : WorkspaceTheme.muted)
         .frame(width: 18, height: 18)

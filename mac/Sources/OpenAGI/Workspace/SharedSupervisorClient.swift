@@ -47,8 +47,12 @@ struct WorkspaceImageAttachment: Identifiable, Equatable {
           let thumbData = renderJPEG(image, maxDimension: thumbDim, maxBytes: 18_000),
           mainData.count < 950_000,
           mainData.prefix(3) == Data([0xFF, 0xD8, 0xFF]),
-          let previewImg = NSImage(data: mainData) else {
+          let previewImg = NSImage(data: thumbData) else {
       return nil
+    }
+    if let rep = previewImg.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+      previewImg.size = NSSize(width: min(CGFloat(rep.pixelsWide), thumbDim),
+                               height: min(CGFloat(rep.pixelsHigh), thumbDim))
     }
 
     let cleanedName = String(
@@ -625,9 +629,17 @@ private struct QueueSendNowAnswer: Decodable { let status: String?; let tool: St
 
 /// The hub refused a queue change ("held", "conflict", "already_sent", ...).
 struct HubQueueRefused: Error, Equatable {
+  static let parallelHubOutdatedCode = "parallel_hub_outdated"
+  static let parallelHubOutdatedMessage = "Hub needs v0.0.118+ for parallel lanes — update your main host"
+
   let code: String
   let message: String?
-  var displayMessage: String { HubQueueRefusal.message(code: code, fallback: message) }
+  var displayMessage: String {
+    if code == Self.parallelHubOutdatedCode {
+      return message ?? Self.parallelHubOutdatedMessage
+    }
+    return HubQueueRefusal.message(code: code, fallback: message)
+  }
 }
 
 private struct TasksListResponse: Decodable {
@@ -728,6 +740,10 @@ final class SharedSupervisorClient: ObservableObject {
   private var uploadRetryDelay: UInt64 = 2
   /// Where the "while a reply is running" preference is kept (tray menu).
   private let preferences: UserDefaults
+  static let parallelDefaultKey = "supervisor.parallelDefault"
+  var parallelDefault: Bool {
+    preferences.object(forKey: Self.parallelDefaultKey) as? Bool ?? true
+  }
   var busySendBehavior: BusySendBehavior { BusySendBehavior.stored(in: preferences) }
   var isBusy: Bool { isSending || !queue.isEmpty || hubRunning != nil || !outstandingRequestIds.isEmpty }
   /// Turns main is still running whose reply stream this Mac lost (it
@@ -1044,6 +1060,35 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
+  /// Classifies a non-2xx queue HTTP response into a `HubQueueRefused` error.
+  /// Crucially distinguishes a pre-v0.0.118 hub returning generic 404 on
+  /// `/run-parallel` from a real `queue_item_not_found` 404.
+  nonisolated static func queueRefusal(path: String, status: Int, data: Data) -> HubQueueRefused? {
+    if [400, 409, 429].contains(status) {
+      let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+      return HubQueueRefused(code: refusal?.error ?? "status_\(status)", message: refusal?.message)
+    }
+    if status == 404 {
+      let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+      let rawBody = String(data: data, encoding: .utf8) ?? ""
+      let isMissingQueueItem = refusal?.error == "queue_item_not_found"
+        || rawBody.localizedCaseInsensitiveContains("queue_item_not_found")
+      if path.hasSuffix("/run-parallel") {
+        if isMissingQueueItem {
+          return HubQueueRefused(code: "already_sent", message: refusal?.message)
+        }
+        return HubQueueRefused(
+          code: HubQueueRefused.parallelHubOutdatedCode,
+          message: HubQueueRefused.parallelHubOutdatedMessage
+        )
+      }
+      if isMissingQueueItem {
+        return HubQueueRefused(code: "already_sent", message: refusal?.message)
+      }
+    }
+    return nil
+  }
+
   /// One hub queue request. A refusal is a HubQueueRefused with the hub's
   /// own code, never a generic failure.
   private func queueCall(_ path: String, method: String, body: [String: Any]? = nil, query: String? = nil) async throws -> Data {
@@ -1057,9 +1102,8 @@ final class SharedSupervisorClient: ObservableObject {
     authed(&req)
     let (data, response) = try await session.data(for: req)
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-    if [400, 409, 429].contains(status) {
-      let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
-      throw HubQueueRefused(code: refusal?.error ?? "status_\(status)", message: refusal?.message)
+    if let refused = Self.queueRefusal(path: path, status: status, data: data) {
+      throw refused
     }
     try AppState.ensureOK(response, data)
     return data
@@ -1280,7 +1324,8 @@ final class SharedSupervisorClient: ObservableObject {
     focusedCardId: String? = nil,
     attachments: [WorkspaceImageAttachment] = [],
     includeThread: Bool = true,
-    includeFocusedCard: Bool = true
+    includeFocusedCard: Bool = true,
+    parallel: Bool? = nil
   ) -> [String: Any] {
     var payload: [String: Any] = [
       "text": text,
@@ -1288,6 +1333,9 @@ final class SharedSupervisorClient: ObservableObject {
     ]
     if includeThread {
       payload["thread"] = "supervisor"
+    }
+    if let parallel {
+      payload["parallel"] = parallel
     }
     if includeFocusedCard,
        let rawCard = focusedCardId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1613,13 +1661,18 @@ final class SharedSupervisorClient: ObservableObject {
 
   @discardableResult
   /// Idle, it sends. While a reply runs (here or on the hub, or messages
-  /// still wait), the preference decides -- Queue message (default) or Send
+  /// still wait), `parallel == true` (when `override == nil`) dispatches
+  /// alongside the active turn with `parallel: true` in `POST /message`;
+  /// otherwise the preference decides -- Queue message (default) or Send
   /// immediately -- and `override` is the composer's one-message choice the
   /// other way ("Send anyway" / "Queue instead").
   func sendMessage(_ text: String, focusedCardId: String? = nil, attachments: [WorkspaceImageAttachment] = [],
-                   override: BusySendBehavior? = nil) async -> Bool {
+                   override: BusySendBehavior? = nil, parallel: Bool? = nil) async -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+    if override == nil && isBusy && parallel == true {
+      return await executeParallelMessage(text, focusedCardId: focusedCardId, attachments: attachments, requestId: Self.newRequestId())
+    }
     let decision = SendDecision.resolve(busy: isBusy, preference: busySendBehavior, override: override)
     if decision == .sendNext {
       let id = queue.enqueue(text: text, payload: SupervisorQueuedPayload(focusedCardId: focusedCardId, attachments: attachments),
@@ -1653,6 +1706,93 @@ final class SharedSupervisorClient: ObservableObject {
     let ok = await sendKeepingPending(text, focusedCardId: focusedCardId, attachments: attachments, requestId: Self.newRequestId())
     await drainQueue()
     return ok
+  }
+
+  /// Sends a message alongside an active Supervisor turn with `parallel: true`
+  /// in the `POST /message` payload, falling back cleanly if an older hub
+  /// rejects the `parallel` field with HTTP 400 unsupported fields.
+  private func executeParallelMessage(
+    _ text: String,
+    focusedCardId: String?,
+    attachments: [WorkspaceImageAttachment],
+    requestId: String
+  ) async -> Bool {
+    let displayText = Self.wireText(text)
+    let localId = "local_parallel_\(UUID().uuidString)"
+    let optimistic = SyncedSupervisorMessage(
+      id: localId,
+      role: "user",
+      text: displayText,
+      at: ISO8601DateFormatter().string(from: Date()),
+      sourceName: "Mac",
+      sourceNodeId: nil,
+      attachments: nil,
+      localThumbnailData: attachments.map(\.previewData),
+      requestId: requestId,
+      parallelLane: true
+    )
+    messages.append(optimistic)
+
+    let attempts: [(includeParallel: Bool, includeRequestId: Bool)] = [
+      (true, true),
+      (false, true),
+      (false, false)
+    ]
+
+    for (index, attempt) in attempts.enumerated() {
+      var payload = Self.buildMessagePayload(
+        text: displayText,
+        focusedCardId: focusedCardId,
+        attachments: attachments,
+        includeThread: true,
+        includeFocusedCard: true,
+        parallel: attempt.includeParallel ? true : nil
+      )
+      if attempt.includeRequestId {
+        payload["requestId"] = requestId
+      }
+      do {
+        var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/message"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.timeoutInterval = 180
+        authed(&req)
+        let (bytes, response) = try await session.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else { continue }
+        if !(200..<300).contains(http.statusCode) {
+          var errData = Data()
+          for try await byte in bytes {
+            errData.append(byte)
+            if errData.count >= 4096 { break }
+          }
+          if http.statusCode == 400,
+             AppState.extractErrorMessage(errData).localizedCaseInsensitiveContains("unsupported fields"),
+             index + 1 < attempts.count {
+            continue
+          }
+          try AppState.ensureOK(response, errData)
+        }
+        // Drain stream frames in background without clobbering primary turn state.
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("text/event-stream") {
+          for try await _ in ServerSentEventParser.lines(of: bytes) {}
+        } else {
+          for try await _ in bytes {}
+        }
+        await refreshMessages()
+        await refreshTasks()
+        return true
+      } catch {
+        if index + 1 < attempts.count { continue }
+        messages.removeAll { $0.id == localId }
+        lastError = error.localizedDescription
+        await refreshMessages()
+        return false
+      }
+    }
+    return false
   }
 
   /// The text executeSingleMessage puts on the wire (and shows). A resend

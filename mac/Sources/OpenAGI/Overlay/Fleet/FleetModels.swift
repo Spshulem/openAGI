@@ -1454,3 +1454,268 @@ extension BriefChatContext {
   /// Chat about the supervisor as a whole: the daemon sends an overview.
   static let fleetOverview = BriefChatContext(fleetTitle: "Supervisor")
 }
+
+// MARK: - Paseo / Fleet Per-Session Settings (GET/POST /fleet/api/threads/:key/settings)
+
+/// One selectable option exposed by a Paseo/agent session for model, reasoning
+/// effort, permissions, or speed tier. Decodes both `{ id, label, selectable }`
+/// objects and plain string IDs.
+struct FleetSessionSettingOption: Decodable, Equatable, Identifiable {
+  let id: String
+  let label: String
+  let selectable: Bool
+
+  enum CodingKeys: String, CodingKey { case id, label, name, title, selectable }
+
+  init(id: String, label: String? = nil, selectable: Bool = true) {
+    self.id = id
+    let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.label = trimmed.isEmpty ? id : trimmed
+    self.selectable = selectable
+  }
+
+  init(from decoder: Decoder) throws {
+    if let single = try? decoder.singleValueContainer(),
+       let raw = try? single.decode(String.self) {
+      let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else {
+        throw DecodingError.dataCorruptedError(in: single, debugDescription: "empty option")
+      }
+      self.id = clean
+      self.label = clean
+      self.selectable = true
+      return
+    }
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .name))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .label))
+    guard let id = rawId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "option missing id")
+    }
+    let rawLabel = (try? c.decodeIfPresent(String.self, forKey: .label))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .title))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .name))
+    let cleanLabel = rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.id = id
+    self.label = cleanLabel.isEmpty ? id : cleanLabel
+    self.selectable = (try? c.decodeIfPresent(Bool.self, forKey: .selectable)) ?? true
+  }
+}
+
+/// Context window utilization reported for an agent session (tokens and/or ratio).
+struct FleetContextUsage: Decodable, Equatable {
+  let usedTokens: Int?
+  let maxTokens: Int?
+  let ratio: Double?
+
+  enum CodingKeys: String, CodingKey {
+    case usedTokens, maxTokens, ratio, percent, used, limit, totalTokens, contextTokens, maxContextTokens
+  }
+
+  init(usedTokens: Int? = nil, maxTokens: Int? = nil, ratio: Double? = nil) {
+    self.usedTokens = usedTokens
+    self.maxTokens = maxTokens
+    self.ratio = ratio
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    usedTokens = (try? c.decodeIfPresent(Int.self, forKey: .usedTokens))
+      ?? (try? c.decodeIfPresent(Int.self, forKey: .used))
+      ?? (try? c.decodeIfPresent(Int.self, forKey: .contextTokens))
+      ?? (try? c.decodeIfPresent(Int.self, forKey: .totalTokens))
+    maxTokens = (try? c.decodeIfPresent(Int.self, forKey: .maxTokens))
+      ?? (try? c.decodeIfPresent(Int.self, forKey: .limit))
+      ?? (try? c.decodeIfPresent(Int.self, forKey: .maxContextTokens))
+    if let r = try? c.decodeIfPresent(Double.self, forKey: .ratio) {
+      ratio = r > 1.0 ? min(1.0, max(0.0, r / 100.0)) : min(1.0, max(0.0, r))
+    } else if let p = try? c.decodeIfPresent(Double.self, forKey: .percent) {
+      ratio = min(1.0, max(0.0, p > 1.0 ? p / 100.0 : p))
+    } else {
+      ratio = nil
+    }
+  }
+
+  /// Effective 0.0...1.0 utilization ratio derived from `ratio` or `usedTokens / maxTokens`.
+  var effectiveRatio: Double? {
+    if let ratio {
+      return min(1.0, max(0.0, ratio))
+    }
+    if let used = usedTokens, let limit = maxTokens, limit > 0 {
+      return min(1.0, max(0.0, Double(used) / Double(limit)))
+    }
+    return nil
+  }
+
+  var percentInt: Int? {
+    effectiveRatio.map { Int(($0 * 100.0).rounded()) }
+  }
+
+  var tooltipText: String {
+    var parts: [String] = []
+    if let pct = percentInt {
+      parts.append("\(pct)% context used")
+    }
+    if let used = usedTokens, let max = maxTokens, max > 0 {
+      parts.append("\(Self.compactTokens(used)) / \(Self.compactTokens(max)) tokens")
+    } else if let used = usedTokens {
+      parts.append("\(Self.compactTokens(used)) tokens")
+    }
+    return parts.isEmpty ? "Context window usage" : parts.joined(separator: " · ")
+  }
+
+  private static func compactTokens(_ n: Int) -> String {
+    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
+    if n >= 1_000 { return String(format: "%.0fk", Double(n) / 1_000.0) }
+    return "\(n)"
+  }
+}
+
+/// Live settings & capabilities for one coding-agent thread from
+/// `GET/POST /fleet/api/threads/:key/settings`. Resilient to both nested
+/// (`current` / `supported`) Paseo payloads and flat payloads.
+struct FleetSessionSettings: Decodable, Equatable {
+  let status: String?
+  let provider: String?
+  let serverId: String?
+  let agentId: String?
+  let targetFingerprint: String?
+  let model: String?
+  let reasoningEffort: String?
+  let permissions: String?
+  let serviceTier: String?
+  let availableModels: [FleetSessionSettingOption]
+  let availableEfforts: [FleetSessionSettingOption]
+  let availablePermissions: [FleetSessionSettingOption]
+  let availableServiceTiers: [FleetSessionSettingOption]
+  let takesEffect: String?
+  let contextUsage: FleetContextUsage?
+
+  enum CodingKeys: String, CodingKey {
+    case status, provider, serverId, agentId, targetFingerprint
+    case current, supported
+    case model, reasoningEffort, permissions, serviceTier
+    case availableModels, availableEfforts, availablePermissions
+    case takesEffect
+    case contextUsage, contextWindow, tokenUsage, contextRatio, contextPercent, usedTokens, maxTokens
+  }
+
+  private enum CurrentKeys: String, CodingKey {
+    case model, reasoningEffort, permissions, serviceTier
+  }
+
+  private enum SupportedKeys: String, CodingKey {
+    case model, reasoningEffort, permissions, serviceTier
+  }
+
+  init(
+    status: String? = nil,
+    provider: String? = nil,
+    serverId: String? = nil,
+    agentId: String? = nil,
+    targetFingerprint: String? = nil,
+    model: String? = nil,
+    reasoningEffort: String? = nil,
+    permissions: String? = nil,
+    serviceTier: String? = nil,
+    availableModels: [FleetSessionSettingOption] = [],
+    availableEfforts: [FleetSessionSettingOption] = [],
+    availablePermissions: [FleetSessionSettingOption] = [],
+    availableServiceTiers: [FleetSessionSettingOption] = [],
+    takesEffect: String? = nil,
+    contextUsage: FleetContextUsage? = nil
+  ) {
+    self.status = status
+    self.provider = provider
+    self.serverId = serverId
+    self.agentId = agentId
+    self.targetFingerprint = targetFingerprint
+    self.model = model
+    self.reasoningEffort = reasoningEffort
+    self.permissions = permissions
+    self.serviceTier = serviceTier
+    self.availableModels = availableModels
+    self.availableEfforts = availableEfforts
+    self.availablePermissions = availablePermissions
+    self.availableServiceTiers = availableServiceTiers
+    self.takesEffect = takesEffect
+    self.contextUsage = contextUsage
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
+    provider = try? c.decodeIfPresent(String.self, forKey: .provider)
+    serverId = try? c.decodeIfPresent(String.self, forKey: .serverId)
+    agentId = try? c.decodeIfPresent(String.self, forKey: .agentId)
+    targetFingerprint = try? c.decodeIfPresent(String.self, forKey: .targetFingerprint)
+    takesEffect = try? c.decodeIfPresent(String.self, forKey: .takesEffect)
+
+    let current = try? c.nestedContainer(keyedBy: CurrentKeys.self, forKey: .current)
+    model = Self.clean((try? current?.decodeIfPresent(String.self, forKey: .model)) ?? nil)
+      ?? Self.clean(try? c.decodeIfPresent(String.self, forKey: .model))
+    reasoningEffort = Self.clean((try? current?.decodeIfPresent(String.self, forKey: .reasoningEffort)) ?? nil)
+      ?? Self.clean(try? c.decodeIfPresent(String.self, forKey: .reasoningEffort))
+    permissions = Self.clean((try? current?.decodeIfPresent(String.self, forKey: .permissions)) ?? nil)
+      ?? Self.clean(try? c.decodeIfPresent(String.self, forKey: .permissions))
+    serviceTier = Self.clean((try? current?.decodeIfPresent(String.self, forKey: .serviceTier)) ?? nil)
+      ?? Self.clean(try? c.decodeIfPresent(String.self, forKey: .serviceTier))
+
+    let supported = try? c.nestedContainer(keyedBy: SupportedKeys.self, forKey: .supported)
+    let nestedModels = ((try? supported?.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .model)) ?? nil)?.compactMap(\.value) ?? []
+    let flatModels = ((try? c.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .availableModels)) ?? []).compactMap(\.value)
+    availableModels = nestedModels.isEmpty ? flatModels : nestedModels
+
+    let nestedEfforts = ((try? supported?.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .reasoningEffort)) ?? nil)?.compactMap(\.value) ?? []
+    let flatEfforts = ((try? c.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .availableEfforts)) ?? []).compactMap(\.value)
+    availableEfforts = nestedEfforts.isEmpty ? flatEfforts : nestedEfforts
+
+    let nestedPerms = ((try? supported?.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .permissions)) ?? nil)?.compactMap(\.value) ?? []
+    let flatPerms = ((try? c.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .availablePermissions)) ?? []).compactMap(\.value)
+    availablePermissions = nestedPerms.isEmpty ? flatPerms : nestedPerms
+
+    availableServiceTiers = ((try? supported?.decodeIfPresent([Lossy<FleetSessionSettingOption>].self, forKey: .serviceTier)) ?? nil)?.compactMap(\.value) ?? []
+
+    if let nested = (try? c.decodeIfPresent(FleetContextUsage.self, forKey: .contextUsage))
+      ?? (try? c.decodeIfPresent(FleetContextUsage.self, forKey: .contextWindow))
+      ?? (try? c.decodeIfPresent(FleetContextUsage.self, forKey: .tokenUsage)),
+       nested.effectiveRatio != nil || nested.usedTokens != nil {
+      contextUsage = nested
+    } else {
+      let used = try? c.decodeIfPresent(Int.self, forKey: .usedTokens)
+      let maxTok = try? c.decodeIfPresent(Int.self, forKey: .maxTokens)
+      let rawRatio = try? c.decodeIfPresent(Double.self, forKey: .contextRatio)
+      let rawPct = try? c.decodeIfPresent(Double.self, forKey: .contextPercent)
+      let ratio = rawRatio ?? rawPct.map { $0 > 1.0 ? $0 / 100.0 : $0 }
+      if used != nil || maxTok != nil || ratio != nil {
+        contextUsage = FleetContextUsage(usedTokens: used, maxTokens: maxTok, ratio: ratio)
+      } else {
+        contextUsage = nil
+      }
+    }
+  }
+
+  private static func clean(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.isEmpty ? nil : t
+  }
+
+  static func decodeResponse(_ data: Data) -> FleetSessionSettingsResponse? {
+    if let wrapped = try? JSONDecoder().decode(FleetSessionSettingsResponse.self, from: data),
+       wrapped.settings != nil || wrapped.error != nil || wrapped.detail != nil {
+      return wrapped
+    }
+    if let direct = try? JSONDecoder().decode(FleetSessionSettings.self, from: data) {
+      return FleetSessionSettingsResponse(settings: direct, detail: nil, error: nil)
+    }
+    return nil
+  }
+}
+
+struct FleetSessionSettingsResponse: Decodable, Equatable {
+  let settings: FleetSessionSettings?
+  let detail: String?
+  let error: String?
+}

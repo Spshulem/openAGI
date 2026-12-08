@@ -1,44 +1,65 @@
 import AppKit
 import SwiftUI
 
-/// Native macOS 27 / iOS 27 design tokens aligned with `mobile/DESIGN.md` and
-/// enhanced with macOS 26+ Liquid Glass primitives (`glassEffect`, `.glass`,
-/// `.glassProminent`) while gracefully degrading on macOS 14–15.
+/// Native macOS Workbench / Paseo design tokens with a crisp matte obsidian
+/// dark surface hierarchy, tight radii, and high-density typography.
 enum WorkspaceTheme {
-  static let canvas = Color.dynamic(light: 0xF1F3F2, dark: 0x0E1211)
-  static let surface = Color.dynamic(light: 0xFFFFFF, dark: 0x171C1A)
-  static let surfaceFill = Color.dynamic(light: 0xE6EBE8, dark: 0x202724)
-  static let ink = Color.dynamic(light: 0x13171A, dark: 0xECEFED)
-  static let muted = Color.dynamic(light: 0x5C6763, dark: 0x93A09A)
-  static let live = Color.dynamic(light: 0x0E6F4E, dark: 0x4BC48D)
-  static let alert = Color.dynamic(light: 0xA32C22, dark: 0xF08A7E)
-  static let caution = Color.orange
-  static let edge = Color.dynamic(light: 0xE2E6E4, dark: 0x262D2A)
+  static let canvas = Color.dynamic(light: 0xF1F3F2, dark: 0x0C0D10)
+  static let surface = Color.dynamic(light: 0xFFFFFF, dark: 0x121418)
+  static let surfaceFill = Color.dynamic(light: 0xE6EBE8, dark: 0x1A1D23)
+  static let ink = Color.dynamic(light: 0x13171A, dark: 0xEDEFF2)
+  static let muted = Color.dynamic(light: 0x5C6763, dark: 0x8B93A1)
+  static let live = Color.dynamic(light: 0x0E6F4E, dark: 0x3ECF8E)
+  static let alert = Color.dynamic(light: 0xA32C22, dark: 0xF07167)
+  static let caution = Color.dynamic(light: 0xB8620A, dark: 0xF5A623)
+  static let edge = Color.dynamic(light: 0xE2E6E4, dark: 0x22262E)
 
   enum Spacing {
     static let x1: CGFloat = 4
-    static let x2: CGFloat = 8
-    static let x3: CGFloat = 12
-    static let x4: CGFloat = 16
-    static let x5: CGFloat = 20
-    static let x6: CGFloat = 24
-    static let x8: CGFloat = 32
+    static let x2: CGFloat = 6
+    static let x3: CGFloat = 10
+    static let x4: CGFloat = 14
+    static let x5: CGFloat = 18
+    static let x6: CGFloat = 22
+    static let x8: CGFloat = 28
   }
 
-  static let cardRadius: CGFloat = 16
-  static let groupRadius: CGFloat = 14
-  static let pillRadius: CGFloat = 24
-  static let bubbleRadius: CGFloat = 20
+  static let cardRadius: CGFloat = 10
+  static let groupRadius: CGFloat = 10
+  static let pillRadius: CGFloat = 12
+  static let bubbleRadius: CGFloat = 14
 
   enum Typography {
-    static let screenTitle = Font.largeTitle.bold()
-    static let section = Font.title3.weight(.semibold)
-    static let headline = Font.headline
-    static let body = Font.body
-    static let chatBody = Font.system(size: 14.5)
-    static let secondary = Font.subheadline
-    static let caption = Font.caption
-    static let dataMono = Font.caption.monospaced()
+    static let screenTitle = Font.system(size: 20, weight: .bold)
+    static let section = Font.system(size: 13.5, weight: .semibold)
+    static let headline = Font.system(size: 13.5, weight: .semibold)
+    static let body = Font.system(size: 13)
+    static let chatBody = Font.system(size: 13.5)
+    static let secondary = Font.system(size: 12)
+    static let caption = Font.system(size: 11)
+    static let dataMono = Font.system(size: 11, design: .monospaced)
+  }
+}
+
+/// Bounded in-memory thumbnail cache so scrolling chats with image previews
+/// does not repeatedly decode or retain unbounded Retina NSImage bitmaps.
+final class WorkspaceThumbnailCache {
+  static let shared = WorkspaceThumbnailCache()
+  private let cache: NSCache<NSString, NSImage> = {
+    let c = NSCache<NSString, NSImage>()
+    c.countLimit = 80
+    c.totalCostLimit = 8 * 1024 * 1024 // 8 MB ceiling
+    return c
+  }()
+
+  func image(for data: Data, key: String) -> NSImage? {
+    let nsKey = key as NSString
+    if let existing = cache.object(forKey: nsKey) {
+      return existing
+    }
+    guard let decoded = NSImage(data: data) else { return nil }
+    cache.setObject(decoded, forKey: nsKey, cost: max(1, data.count * 4))
+    return decoded
   }
 }
 
@@ -61,26 +82,21 @@ extension View {
   @ViewBuilder
   func workspaceGlassCapsule(cornerRadius: CGFloat = WorkspaceTheme.pillRadius, focused: Bool = false) -> some View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-    if #available(macOS 26.0, *) {
-      self
-        .glassEffect(.regular, in: shape)
-        .overlay(
-          shape.strokeBorder(focused ? WorkspaceTheme.live.opacity(0.45) : Color.clear, lineWidth: 1)
+    self
+      .background(WorkspaceTheme.surface, in: shape)
+      .overlay(
+        shape.strokeBorder(
+          focused ? WorkspaceTheme.live.opacity(0.65) : WorkspaceTheme.edge,
+          lineWidth: focused ? 1 : 0.75
         )
-    } else {
-      self
-        .background(.ultraThinMaterial, in: shape)
-        .overlay(
-          shape.strokeBorder(focused ? WorkspaceTheme.live.opacity(0.55) : WorkspaceTheme.edge, lineWidth: 1)
-        )
-    }
+      )
   }
 
   func workspaceCardSurface(cornerRadius: CGFloat = WorkspaceTheme.cardRadius) -> some View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     return self
       .background(WorkspaceTheme.surface, in: shape)
-      .overlay(shape.strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+      .overlay(shape.strokeBorder(WorkspaceTheme.edge, lineWidth: 0.75))
   }
 }
 
@@ -92,24 +108,13 @@ struct WorkspaceActionButton<Label: View>: View {
   @ViewBuilder let label: () -> Label
 
   var body: some View {
-    if #available(macOS 26.0, *) {
-      if prominent {
-        sizedButton
-          .buttonStyle(.glassProminent)
-          .tint(tintColor ?? WorkspaceTheme.live)
-      } else {
-        sizedButton
-          .buttonStyle(.glass)
-      }
+    if prominent {
+      sizedButton
+        .buttonStyle(.borderedProminent)
+        .tint(tintColor ?? WorkspaceTheme.live)
     } else {
-      if prominent {
-        sizedButton
-          .buttonStyle(.borderedProminent)
-          .tint(tintColor ?? WorkspaceTheme.live)
-      } else {
-        sizedButton
-          .buttonStyle(.bordered)
-      }
+      sizedButton
+        .buttonStyle(.bordered)
     }
   }
 

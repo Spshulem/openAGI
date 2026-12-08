@@ -35,6 +35,7 @@ final class FleetMergeClickTests: XCTestCase {
     return FleetConsumer(
       fetchDetail: { request in (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!) },
       send: send,
+      fetchState: { _ in throw URLError(.cannotConnectToHost) },
       itemDraftDefaults: defaults)
   }
 

@@ -10,18 +10,20 @@ enum WorkspaceChannel: Hashable {
   case sessions
   case codingWorkspace
   case activity
+  case hosts
+  case schedules
   case project(String)
   case subchannel(project: String, subchannel: String)
   case agentChat(String)
 
   /// Only Supervisor-scoped channels host the floating Supervisor bottom dock;
-  /// dedicated views (Needs You, Tasks, Sessions, Coding, Activity, and direct
-  /// agent chats) keep a clean, single-purpose stage with no competing composer.
+  /// dedicated views (Needs You, Tasks, Sessions, Coding, Activity, Hosts,
+  /// Schedules, and direct agent chats) keep a clean, single-purpose stage.
   var showsSupervisorBottomDock: Bool {
     switch self {
     case .general, .project, .subchannel:
       return true
-    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .agentChat:
+    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
       return false
     }
   }
@@ -43,6 +45,8 @@ final class SupervisorWorkspaceNavigation: ObservableObject {
   /// A thread to open in the inspector by its fleet key (a Command-K
   /// result); the workspace clears it once opened.
   @Published var requestedSessionKey: String? = nil
+  /// A quick action chosen from Command-K (e.g. 1-click Import wizard).
+  @Published var requestedQuickAction: FleetSearchQuickAction? = nil
   /// The Command-K palette over this window.
   let search: FleetSearchPaletteModel
 
@@ -153,10 +157,13 @@ struct SupervisorWorkspaceView: View {
   @ObservedObject private var supervisor = SharedSupervisorClient.shared
   /// Observed so the composer's busy line follows the tray menu at once.
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
+  @AppStorage(SharedSupervisorClient.parallelDefaultKey) private var parallelDefault = true
   @AppStorage("workspace.pinnedAgentKeys") private var pinnedAgentKeysRaw = ""
   @ObservedObject private var fleet = FleetConsumer.shared
   @ObservedObject private var approvals = PendingApprovalConsumer.shared
   @ObservedObject private var codingClient = CodingWorkspaceClient.shared
+  @ObservedObject private var infraStore = WorkspaceInfraStore.shared
+  @StateObject private var dictation = WorkspaceDictationController()
 
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var searchQuery = ""
@@ -213,6 +220,8 @@ struct SupervisorWorkspaceView: View {
   @State private var organizingSessionKey: String? = nil
   @State private var organizeProjectDraft: String = ""
   @State private var organizeThemeDraft: String = ""
+  @State private var showImportMigrationSheet: Bool = false
+  @State private var showQuickNewAgentSheet: Bool = false
 
   private var activeChannel: WorkspaceChannel {
     nav.selectedChannel ?? .general
@@ -500,6 +509,8 @@ struct SupervisorWorkspaceView: View {
     case .sessions: return "Sessions"
     case .codingWorkspace: return "Coding Projects"
     case .activity: return "Activity"
+    case .hosts: return "Hosts & Load Balancer"
+    case .schedules: return "Schedules"
     case let .project(name): return "#\(name)"
     case let .subchannel(project, sub):
       let leaf = sub.split(separator: "/").dropFirst().joined(separator: "/")
@@ -521,9 +532,15 @@ struct SupervisorWorkspaceView: View {
       let checkSuffix = SupervisorQuietCheckFormatter.badge(nextCheckISO: fleet.nextTickAt).map { " · \($0)" } ?? ""
       return "\(runningCount) running · \(sessionBriefs.count) watched\(checkSuffix)"
     case .codingWorkspace:
-      return "Canonical Projects → Chats across Paseo, Codex, Claude, and Direct"
+      return "Canonical Projects → Chats across Paseo, Codex, Claude, Conductor, and Direct"
     case .activity:
       return "\(fleet.activityEvents.count) recent event\(fleet.activityEvents.count == 1 ? "" : "s")"
+    case .hosts:
+      let online = infraStore.nodes.filter(\.isOnline).count
+      return "\(online) online · \(runningCount) active agent\(runningCount == 1 ? "" : "s")"
+    case .schedules:
+      let enabledCount = infraStore.cronJobs.filter(\.enabled).count
+      return "\(enabledCount) enabled · \(infraStore.cronJobs.count) total schedule\(infraStore.cronJobs.count == 1 ? "" : "s")"
     case let .project(name):
       let count = SupervisorChannelGrouping.filterSessions(sessionBriefs, project: name).count
       return "\(count) session\(count == 1 ? "" : "s") in #\(name)"
@@ -553,7 +570,7 @@ struct SupervisorWorkspaceView: View {
         : "Create Synced Task (\(target))"
     }
     switch activeChannel {
-    case .general, .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .agentChat:
+    case .general, .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
       return "Synced Supervisor (Mac · Paseo · Phone · G2)"
     case let .project(name):
       return "Scoped to #\(name) · Synced Supervisor"
@@ -590,7 +607,7 @@ struct SupervisorWorkspaceView: View {
       return (layout.groups.flatMap(\.questions) + updates).map { .question($0.id) }
     case .tasks:
       return filteredBoardTasks.map { .task($0.id) }
-    case .sessions, .general, .codingWorkspace:
+    case .sessions, .general, .codingWorkspace, .hosts, .schedules:
       return sessionBriefs.map { .session($0.id) }
     case .activity:
       return filteredActivityEvents.map { .activity($0.id) }
@@ -702,14 +719,24 @@ struct SupervisorWorkspaceView: View {
     }
     .navigationSplitViewStyle(.balanced)
     .task {
+      syncPinnedDetailKeys()
       await supervisor.refreshAll()
       await fleet.refresh()
       await fleet.loadHierarchy()
       await approvals.refresh()
+      await infraStore.refreshNodes()
+      await infraStore.refreshCron()
       AppDelegate.updateDockBadge(count: waitingTotal)
     }
     .onChange(of: waitingTotal) { _, count in
       AppDelegate.updateDockBadge(count: count)
+    }
+    .onChange(of: pinnedAgentKeysRaw) { _, _ in
+      syncPinnedDetailKeys()
+    }
+    .onChange(of: activeChannel) { _, _ in
+      dictation.stop()
+      syncPinnedDetailKeys()
     }
     .onChange(of: nav.requestedQuestionID, initial: true) { _, id in
       guard let id else { return }
@@ -721,6 +748,24 @@ struct SupervisorWorkspaceView: View {
       guard let key else { return }
       openInspector(.session(key))
       nav.requestedSessionKey = nil
+    }
+    .onChange(of: nav.requestedQuickAction, initial: true) { _, action in
+      guard let action else { return }
+      switch action {
+      case .importHistory:
+        showImportMigrationSheet = true
+      case .openHosts:
+        nav.selectedChannel = .hosts
+      case .openSchedules:
+        nav.selectedChannel = .schedules
+      }
+      nav.requestedQuickAction = nil
+    }
+    .sheet(isPresented: $showImportMigrationSheet) {
+      WorkspaceImportMigrationSheet(client: codingClient, onClose: { showImportMigrationSheet = false })
+    }
+    .sheet(isPresented: $showQuickNewAgentSheet) {
+      quickNewAgentSheet
     }
     .overlay {
       FleetSearchPaletteHost(
@@ -736,14 +781,22 @@ struct SupervisorWorkspaceView: View {
       installPasteMonitor()
     }
     .onDisappear {
+      dictation.stop()
       removePasteMonitor()
     }
   }
 
-  /// What Command-K searches locally: the sidebar's projects and every
-  /// thread the workspace lists (the scan's and the hierarchy's sleeping
-  /// ones), with the project each hub hit is filed under, as here.
-  private var searchCandidates: (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], projectOf: (FleetSearchHit) -> String?) {
+  private func syncPinnedDetailKeys() {
+    var protected = pinnedAgentKeys
+    if case let .agentChat(key) = activeChannel {
+      protected.insert(key)
+    }
+    fleet.pinnedDetailKeys = protected
+  }
+
+  /// What Command-K searches locally: the sidebar's projects, every
+  /// thread the workspace lists, and built-in quick actions.
+  private var searchCandidates: (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], quickActions: [FleetSearchQuickAction], projectOf: (FleetSearchHit) -> String?) {
     let projects = projectChannels.map { summary in
       FleetSearchProjectCandidate(
         name: projectName(for: summary),
@@ -768,7 +821,7 @@ struct SupervisorWorkspaceView: View {
     let projectOf: (FleetSearchHit) -> String? = { hit in
       SupervisorChannelGrouping.normalizeProject(explicit: hit.project, repo: hit.repo, workspace: hit.workspace)
     }
-    return (projects, threads, projectOf)
+    return (projects, threads, FleetSearchQuickAction.allCases, projectOf)
   }
 
   // MARK: - Sidebar (Floating Liquid Glass on macOS 26/27)
@@ -793,6 +846,12 @@ struct SupervisorWorkspaceView: View {
 
         sidebarBadgeRow(title: "Activity", systemImage: "bolt.horizontal.circle", count: fleet.activityEvents.count, highlight: false)
           .tag(WorkspaceChannel.activity)
+
+        sidebarBadgeRow(title: "Hosts", systemImage: "server.rack", count: infraStore.nodes.filter(\.isOnline).count, highlight: false)
+          .tag(WorkspaceChannel.hosts)
+
+        sidebarBadgeRow(title: "Schedules", systemImage: "calendar.badge.clock", count: infraStore.cronJobs.filter(\.enabled).count, highlight: false)
+          .tag(WorkspaceChannel.schedules)
       }
 
       if !pinnedSidebarProjects.isEmpty || !pinnedAndActiveSidebarSessions.isEmpty {
@@ -905,7 +964,10 @@ struct SupervisorWorkspaceView: View {
       }
     }
     .listStyle(.sidebar)
-    .navigationSplitViewColumnWidth(min: 205, ideal: 232, max: 275)
+    .navigationSplitViewColumnWidth(min: 210, ideal: 242, max: 285)
+    .safeAreaInset(edge: .bottom, spacing: 0) {
+      sidebarBottomUtilityBar
+    }
     .sheet(isPresented: Binding(
       get: { organizingSessionKey != nil },
       set: { if !$0 { organizingSessionKey = nil } }
@@ -992,16 +1054,188 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
-  /// Compact pinned-project row inside Pinned & Active so hub-pinned projects
-  /// are always 1 click away above active agent chats.
+  private var sidebarBottomUtilityBar: some View {
+    VStack(spacing: 0) {
+      WorkspaceHairline(leadingInset: 0)
+      HStack(spacing: 2) {
+        utilityBarButton(symbol: "plus.circle.fill", label: "New", tint: WorkspaceTheme.live, help: "Launch a new agent session") {
+          newSessionWorkspace = activeProjectAndSubchannel.project ?? ""
+          newSessionNote = nil
+          showQuickNewAgentSheet = true
+          Task { await fleet.loadWorkspaces() }
+        }
+        utilityBarButton(symbol: "square.and.arrow.down", label: "Import", tint: WorkspaceTheme.ink, help: "1-click Import / Migrate from Paseo, Codex, Claude Code, Conductor") {
+          showImportMigrationSheet = true
+        }
+        utilityBarButton(symbol: "server.rack", label: "Hosts", tint: activeChannel == .hosts ? WorkspaceTheme.live : WorkspaceTheme.muted, help: "Hosts & Load Balancer") {
+          nav.selectedChannel = .hosts
+        }
+        utilityBarButton(symbol: "calendar.badge.clock", label: "Cron", tint: activeChannel == .schedules ? WorkspaceTheme.live : WorkspaceTheme.muted, help: "Schedules & Cron Jobs") {
+          nav.selectedChannel = .schedules
+        }
+        utilityBarButton(symbol: "gearshape", label: "Prefs", tint: WorkspaceTheme.muted, help: "Permissions & Settings") {
+          PrivacyWindowController.shared.show()
+        }
+      }
+      .padding(.horizontal, 6)
+      .padding(.vertical, 6)
+      .background(WorkspaceTheme.surface)
+    }
+  }
+
+  private func utilityBarButton(symbol: String, label: String, tint: Color, help: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      VStack(spacing: 2) {
+        Image(systemName: symbol)
+          .font(.system(size: 12, weight: .semibold))
+        Text(label)
+          .font(.system(size: 9.5, weight: .medium))
+          .lineLimit(1)
+      }
+      .foregroundStyle(tint)
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 4)
+      .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .help(help)
+  }
+
+  private var quickNewAgentSheet: some View {
+    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+      HStack {
+        Text("Launch New Agent")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(WorkspaceTheme.ink)
+        Spacer()
+        Button {
+          showQuickNewAgentSheet = false
+        } label: {
+          Image(systemName: "xmark")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+        .buttonStyle(.plain)
+      }
+
+      if let note = newSessionNote {
+        FleetNoteRow(note: note) { newSessionNote = nil }
+      }
+
+      HStack(spacing: 8) {
+        TextField("Workspace / project (blank = auto)", text: $newSessionWorkspace)
+          .textFieldStyle(.roundedBorder)
+          .font(WorkspaceTheme.Typography.secondary)
+        if !fleet.workspaces.isEmpty {
+          Menu("Pick") {
+            Button("Auto-select") { newSessionWorkspace = "" }
+            Divider()
+            ForEach(fleet.workspaces) { ws in
+              Button(ws.name) { newSessionWorkspace = ws.name }
+            }
+          }
+          .font(WorkspaceTheme.Typography.caption)
+        }
+      }
+
+      HStack(spacing: 10) {
+        Picker("Model", selection: $newSessionModel) {
+          Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
+          Text("GPT-5.4").tag("gpt-5.4")
+          Text("Claude Sonnet 4.6").tag("claude-sonnet-4-6")
+          Text("Claude Opus 4.7").tag("claude-opus-4-7")
+        }
+        .pickerStyle(.menu)
+
+        Picker("Effort", selection: $newSessionEffort) {
+          Text("Low").tag("low")
+          Text("Medium").tag("medium")
+          Text("High").tag("high")
+          Text("Max").tag("max")
+        }
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 210)
+      }
+
+      TextField("Optional session title", text: $newSessionTitle)
+        .textFieldStyle(.roundedBorder)
+        .font(WorkspaceTheme.Typography.secondary)
+
+      TextField("What should this agent work on?", text: $newSessionPrompt, axis: .vertical)
+        .textFieldStyle(.roundedBorder)
+        .font(WorkspaceTheme.Typography.secondary)
+        .lineLimit(3...6)
+
+      HStack {
+        Button("Cancel") { showQuickNewAgentSheet = false }
+        Spacer()
+        let canLaunch = !isStartingSession && !newSessionPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        WorkspaceActionButton(prominent: true, small: false) {
+          Task {
+            isStartingSession = true
+            defer { isStartingSession = false }
+            let rawWs = newSessionWorkspace.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chosenWs = rawWs.isEmpty ? nil : rawWs
+            let matched = chosenWs.flatMap { name in
+              fleet.workspaces.first {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+                  || $0.id.caseInsensitiveCompare(name) == .orderedSame
+              }
+            }
+            let res = await fleet.startWorkspaceSession(
+              workspace: chosenWs,
+              cwd: matched?.defaultTarget?.cwd,
+              serverId: matched?.defaultTarget?.serverId,
+              title: newSessionTitle,
+              model: newSessionModel,
+              effort: newSessionEffort,
+              prompt: newSessionPrompt
+            )
+            newSessionNote = FleetNote(text: res.message, isError: !res.ok)
+            if res.ok {
+              newSessionTitle = ""
+              newSessionPrompt = ""
+              showQuickNewAgentSheet = false
+              if let tk = res.threadKey {
+                nav.selectedChannel = .agentChat(tk)
+              }
+            }
+          }
+        } label: {
+          if isStartingSession {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.small)
+              Text("Starting…")
+            }
+          } else {
+            Label("Launch Agent", systemImage: "play.fill")
+          }
+        }
+        .disabled(!canLaunch)
+      }
+    }
+    .padding(18)
+    .frame(width: 460)
+    .background(WorkspaceTheme.surface)
+  }
+
+  /// Compact 2-line pinned-project row inside Pinned & Active so hub-pinned
+  /// projects are always 1 click away with crisp live status metadata.
   private func sidebarPinnedProjectRow(_ summary: SupervisorChannelSummary, projectName: String) -> some View {
-    HStack(spacing: 6) {
+    HStack(alignment: .center, spacing: 6) {
       Image(systemName: "pin.fill")
         .font(.system(size: 9))
         .foregroundStyle(WorkspaceTheme.muted)
-      Text("#\(projectName)")
-        .font(.callout.weight(.medium))
-        .lineLimit(1)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("#\(projectName)")
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .lineLimit(1)
+        Text("\(summary.runningCount) active · \(summary.totalCount) session\(summary.totalCount == 1 ? "" : "s")")
+          .font(.system(size: 10.5))
+          .foregroundStyle(WorkspaceTheme.muted)
+          .lineLimit(1)
+      }
       Spacer(minLength: 4)
       if summary.runningCount > 0 {
         Circle()
@@ -1021,15 +1255,23 @@ struct SupervisorWorkspaceView: View {
     .help("Pinned project #\(projectName)")
   }
 
-  /// Compact Paseo-style sidebar row that jumps straight into a live agent chat.
+  /// Compact 2-line Paseo-style sidebar row that jumps straight into a live agent chat.
   private func sidebarAgentRow(_ session: SupervisorSessionBrief, showProjectTag: Bool) -> some View {
     let isRunning = isActiveAgentState(session.state)
     let hasQuestion = openQuestionThreadKeys.contains(session.id)
     let isPinned = pinnedAgentKeys.contains(session.id)
     let thread = fleet.thread(session.id)
     let openChat = thread?.openChat ?? fleet.details[session.id]?.openChat
+    let canonicalProject = session.project.lowercased() == "general"
+      ? nil
+      : SupervisorChannelGrouping.canonicalProjectDisplayName(session.project, displayMap: projectDisplayNameMap)
+    let subParts: [String] = [
+      showProjectTag ? canonicalProject.map { "#\($0)" } : nil,
+      isRunning ? "Running" : (hasQuestion ? "Needs you" : session.state.capitalized),
+      displayHostLabel(session.host)
+    ].compactMap { $0 }
 
-    return HStack(spacing: 6) {
+    return HStack(alignment: .center, spacing: 6) {
       Circle()
         .fill(
           isRunning
@@ -1037,9 +1279,18 @@ struct SupervisorWorkspaceView: View {
             : (hasQuestion ? WorkspaceTheme.caution : WorkspaceTheme.muted.opacity(0.45))
         )
         .frame(width: 6, height: 6)
-      Text(session.title)
-        .font(.callout)
-        .lineLimit(1)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(session.title)
+          .font(.system(size: 12.5, weight: isRunning ? .medium : .regular))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .lineLimit(1)
+        if !subParts.isEmpty {
+          Text(subParts.joined(separator: " · "))
+            .font(.system(size: 10.5))
+            .foregroundStyle(WorkspaceTheme.muted)
+            .lineLimit(1)
+        }
+      }
       Spacer(minLength: 4)
       if isPinned {
         Image(systemName: "pin.fill")
@@ -1051,15 +1302,6 @@ struct SupervisorWorkspaceView: View {
           .fill(WorkspaceTheme.caution)
           .frame(width: 5, height: 5)
           .accessibilityLabel("Waiting on you")
-      } else if showProjectTag, session.project.lowercased() != "general" {
-        let canonicalProject = SupervisorChannelGrouping.canonicalProjectDisplayName(
-          session.project,
-          displayMap: projectDisplayNameMap
-        )
-        Text("#\(canonicalProject)")
-          .font(.caption2)
-          .foregroundStyle(WorkspaceTheme.muted)
-          .lineLimit(1)
       }
     }
     .help("\(session.title) · \(session.state)")
@@ -1074,6 +1316,16 @@ struct SupervisorWorkspaceView: View {
         organizeProjectDraft = session.project == "general" ? "" : session.project
         organizeThemeDraft = session.theme == "General" ? "" : session.theme
         organizingSessionKey = session.id
+      }
+      if !projectChannels.isEmpty {
+        Menu("Quick Move to Project") {
+          ForEach(projectChannels) { ch in
+            let targetProj = projectName(for: ch)
+            Button("# \(targetProj)") {
+              Task { _ = await fleet.organizeThread(key: session.id, project: targetProj, theme: nil) }
+            }
+          }
+        }
       }
       if let chat = openChat, let btnTitle = FleetChatOpener.buttonTitle(chat) {
         Button("\(btnTitle) ↗", systemImage: "arrow.up.right.square") {
@@ -1198,6 +1450,10 @@ struct SupervisorWorkspaceView: View {
                 EmptyView()
               case .activity:
                 activityStage
+              case .hosts:
+                WorkspaceHostsView(store: infraStore, fleet: fleet)
+              case .schedules:
+                WorkspaceSchedulesView(store: infraStore, fleet: fleet)
               case let .project(projName):
                 projectStage(projName)
               case let .subchannel(projName, subName):
@@ -2045,97 +2301,97 @@ struct SupervisorWorkspaceView: View {
           let leaseText = SupervisorBoardTaskClassifier.leaseBadgeText(expiresAtISO: task.sourceMeta?.agentLease?.expiresAt)
           let isDone = st == .done
           let isSelected = inspectorSelection == .task(task.id) || (task.sourceMeta?.threadKey != nil && inspectorSelection == .session(task.sourceMeta!.threadKey!))
-          HStack(alignment: .top, spacing: WorkspaceTheme.Spacing.x3) {
-            Button {
-              if !isDone {
-                Task { await supervisor.completeTask(task.id) }
-              }
-            } label: {
-              Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
-                .font(.title3)
-                .foregroundStyle(isDone ? WorkspaceTheme.muted : WorkspaceTheme.live)
-                .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .disabled(isDone)
-            .help(isDone ? "Completed" : "Complete task")
-
-            Button {
-              openInspector(.task(task.id))
-            } label: {
-              VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                  Text(task.title)
-                    .font(WorkspaceTheme.Typography.body.weight(isDone ? .regular : .medium))
-                    .strikethrough(isDone)
-                    .foregroundStyle(isDone ? WorkspaceTheme.muted : WorkspaceTheme.ink)
-                  Spacer(minLength: 4)
-                  Text(leaseText ?? st.label)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(boardStateColor(st).opacity(0.14), in: Capsule())
-                    .foregroundStyle(boardStateColor(st))
-                }
-
-                HStack(spacing: 6) {
-                  if let proj = task.sourceMeta?.project, !proj.isEmpty {
-                    Text("#\(proj)")
-                      .font(.caption2.weight(.semibold))
-                      .foregroundStyle(WorkspaceTheme.muted)
-                  }
-                  if let sub = task.sourceMeta?.subchannel, !sub.isEmpty {
-                    Text("/\(sub.split(separator: "/").last ?? Substring(sub))")
-                      .font(.caption2)
-                      .foregroundStyle(WorkspaceTheme.muted)
-                  }
-                  if let actor = task.sourceMeta?.actor, !actor.isEmpty {
-                    WorkspaceActorPill(actor: actor)
-                  }
-                }
-
-                if let desc = task.description ?? task.notes, !desc.isEmpty {
-                  Text(desc)
-                    .font(WorkspaceTheme.Typography.caption)
-                    .foregroundStyle(WorkspaceTheme.muted)
-                    .lineLimit(2)
-                }
-
-                let tLabels = SupervisorBoardLabel.extract(from: task.tags ?? [])
-                WorkspaceLabelChipsRow(labels: tLabels, activeFilters: $activeLabelFilters)
-              }
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if task.sourceMeta?.threadKey == nil && !isDone {
-              WorkspaceActionButton(small: true) {
-                claimingTaskIDs.insert(task.id)
-                Task {
-                  defer { claimingTaskIDs.remove(task.id) }
-                  if let tk = await supervisor.claimTaskInPaseo(task) {
-                    openInspector(.session(tk))
-                  }
+            HStack(alignment: .top, spacing: WorkspaceTheme.Spacing.x3) {
+              Button {
+                if !isDone {
+                  Task { await supervisor.completeTask(task.id) }
                 }
               } label: {
-                if claimingTaskIDs.contains(task.id) {
-                  ProgressView().controlSize(.mini)
-                } else {
-                  Label("Claim in Paseo", systemImage: "bolt.fill")
+                Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
+                  .font(.system(size: 14, weight: .medium))
+                  .foregroundStyle(isDone ? WorkspaceTheme.muted : WorkspaceTheme.live)
+                  .frame(width: 20, height: 20)
+              }
+              .buttonStyle(.plain)
+              .disabled(isDone)
+              .help(isDone ? "Completed" : "Complete task")
+
+              Button {
+                openInspector(.task(task.id))
+              } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                  HStack(spacing: 6) {
+                    Text(task.title)
+                      .font(WorkspaceTheme.Typography.body.weight(isDone ? .regular : .medium))
+                      .strikethrough(isDone)
+                      .foregroundStyle(isDone ? WorkspaceTheme.muted : WorkspaceTheme.ink)
+                      .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(leaseText ?? st.label)
+                      .font(.system(size: 10.5, weight: .semibold))
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 1)
+                      .background(boardStateColor(st).opacity(0.14), in: Capsule())
+                      .foregroundStyle(boardStateColor(st))
+                  }
+
+                  HStack(spacing: 6) {
+                    if let proj = task.sourceMeta?.project, !proj.isEmpty {
+                      Text("#\(proj)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(WorkspaceTheme.muted)
+                    }
+                    if let sub = task.sourceMeta?.subchannel, !sub.isEmpty {
+                      Text("/\(sub.split(separator: "/").last ?? Substring(sub))")
+                        .font(.caption2)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                    }
+                    if let actor = task.sourceMeta?.actor, !actor.isEmpty {
+                      WorkspaceActorPill(actor: actor)
+                    }
+                    if let desc = task.description ?? task.notes, !desc.isEmpty {
+                      Text("· \(desc)")
+                        .font(WorkspaceTheme.Typography.caption)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                        .lineLimit(1)
+                    }
+                  }
+
+                  let tLabels = SupervisorBoardLabel.extract(from: task.tags ?? [])
+                  WorkspaceLabelChipsRow(labels: tLabels, activeFilters: $activeLabelFilters)
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+
+              if task.sourceMeta?.threadKey == nil && !isDone {
+                WorkspaceActionButton(small: true) {
+                  claimingTaskIDs.insert(task.id)
+                  Task {
+                    defer { claimingTaskIDs.remove(task.id) }
+                    if let tk = await supervisor.claimTaskInPaseo(task) {
+                      openInspector(.session(tk))
+                    }
+                  }
+                } label: {
+                  if claimingTaskIDs.contains(task.id) {
+                    ProgressView().controlSize(.mini)
+                  } else {
+                    Label("Claim", systemImage: "bolt.fill")
+                  }
+                }
+                .disabled(claimingTaskIDs.contains(task.id))
+              } else if let tk = task.sourceMeta?.threadKey {
+                WorkspaceActionButton(small: true) {
+                  openInspector(.session(tk))
+                } label: {
+                  Label("Thread", systemImage: "sidebar.trailing")
                 }
               }
-              .disabled(claimingTaskIDs.contains(task.id))
-            } else if let tk = task.sourceMeta?.threadKey {
-              WorkspaceActionButton(small: true) {
-                openInspector(.session(tk))
-              } label: {
-                Label("Thread", systemImage: "sidebar.trailing")
-              }
             }
-          }
-          .padding(.horizontal, WorkspaceTheme.Spacing.x4)
-          .padding(.vertical, WorkspaceTheme.Spacing.x3)
-          .background(isSelected ? WorkspaceTheme.live.opacity(0.07) : Color.clear)
+            .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+            .padding(.vertical, 8)
+            .background(isSelected ? WorkspaceTheme.live.opacity(0.08) : Color.clear)
         }
       }
     }
@@ -2217,52 +2473,55 @@ struct SupervisorWorkspaceView: View {
               openInspector(.activity(ev.id))
             }
           } label: {
-            HStack(alignment: .top, spacing: WorkspaceTheme.Spacing.x3) {
-              Image(systemName: activityIcon(for: ev.kind))
-                .foregroundStyle(activityTint(for: ev.kind))
-                .frame(width: 24, height: 24)
-              VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                  Text(ev.title)
-                    .font(WorkspaceTheme.Typography.body.weight(.medium))
-                    .foregroundStyle(WorkspaceTheme.ink)
-                  Spacer(minLength: 4)
-                  if let at = ev.at.flatMap(FleetWatching.parseDate) {
-                    Text(FleetThreadSummary.ago(at, now: Date()))
-                      .font(.caption2)
-                      .foregroundStyle(WorkspaceTheme.muted)
+              HStack(alignment: .top, spacing: WorkspaceTheme.Spacing.x2) {
+                Image(systemName: activityIcon(for: ev.kind))
+                  .font(.system(size: 13))
+                  .foregroundStyle(activityTint(for: ev.kind))
+                  .frame(width: 20, height: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                  HStack(spacing: 6) {
+                    Text(ev.title)
+                      .font(WorkspaceTheme.Typography.body.weight(.medium))
+                      .foregroundStyle(WorkspaceTheme.ink)
+                      .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let at = ev.at.flatMap(FleetWatching.parseDate) {
+                      Text(FleetThreadSummary.ago(at, now: Date()))
+                        .font(WorkspaceTheme.Typography.dataMono)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                    }
                   }
-                }
-                HStack(spacing: 6) {
-                  if let actor = ev.actor, !actor.isEmpty {
-                    WorkspaceActorPill(actor: actor)
+                  HStack(spacing: 6) {
+                    if let actor = ev.actor, !actor.isEmpty {
+                      WorkspaceActorPill(actor: actor)
+                    }
+                    if let proj = ev.project, !proj.isEmpty {
+                      Text("#\(proj)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(WorkspaceTheme.muted)
+                    }
+                    if let sub = ev.subchannel, !sub.isEmpty {
+                      Text("/\(sub.split(separator: "/").last ?? Substring(sub))")
+                        .font(.caption2)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                    }
+                    if let pr = ev.prRef, !pr.isEmpty {
+                      Text(pr)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.blue)
+                    }
+                    if let detail = ev.detail, !detail.isEmpty {
+                      Text("· \(detail)")
+                        .font(WorkspaceTheme.Typography.caption)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                        .lineLimit(1)
+                    }
                   }
-                  if let proj = ev.project, !proj.isEmpty {
-                    Text("#\(proj)")
-                      .font(.caption2.weight(.semibold))
-                      .foregroundStyle(WorkspaceTheme.muted)
-                  }
-                  if let sub = ev.subchannel, !sub.isEmpty {
-                    Text("/\(sub.split(separator: "/").last ?? Substring(sub))")
-                      .font(.caption2)
-                      .foregroundStyle(WorkspaceTheme.muted)
-                  }
-                  if let pr = ev.prRef, !pr.isEmpty {
-                    Text(pr)
-                      .font(.caption2.monospaced())
-                      .foregroundStyle(.blue)
-                  }
-                }
-                if let detail = ev.detail, !detail.isEmpty {
-                  Text(detail)
-                    .font(WorkspaceTheme.Typography.caption)
-                    .foregroundStyle(WorkspaceTheme.muted)
-                    .lineLimit(2)
                 }
               }
-            }
-            .padding(WorkspaceTheme.Spacing.x3)
-            .contentShape(Rectangle())
+              .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+              .padding(.vertical, 7)
+              .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
         }
@@ -2553,6 +2812,95 @@ struct SupervisorWorkspaceView: View {
     return nil
   }
 
+  private func agentProviderGlyph(for threadKey: String) -> String {
+    let prefix = threadKey.split(separator: ":").first.map { String($0).lowercased() } ?? ""
+    switch prefix {
+    case "claude": return "sparkles"
+    case "codex": return "cpu"
+    case "conductor": return "bolt.fill"
+    case "antigravity": return "atom"
+    default: return "terminal"
+    }
+  }
+
+  private func siblingWorkspaceSessions(for threadKey: String) -> [SupervisorSessionBrief] {
+    let current = sessionBrief(for: threadKey)
+    let targetProject = current?.project.lowercased()
+    let targetCwd = current?.cwd?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    var siblings = sessionBriefs.filter { s in
+      if s.id == threadKey { return true }
+      if let targetCwd, !targetCwd.isEmpty,
+         let scwd = s.cwd?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         scwd == targetCwd {
+        return true
+      }
+      if let targetProject, !targetProject.isEmpty, targetProject != "general",
+         s.project.lowercased() == targetProject {
+        return true
+      }
+      return false
+    }
+
+    if !siblings.contains(where: { $0.id == threadKey }) {
+      let thread = fleet.thread(threadKey)
+      siblings.insert(SupervisorSessionBrief(
+        id: threadKey,
+        project: current?.project ?? "general",
+        subchannel: current?.subchannel,
+        theme: current?.theme ?? "General",
+        title: agentDisplayName(for: threadKey),
+        host: thread?.host ?? current?.host,
+        cwd: thread?.cwd ?? current?.cwd,
+        state: thread?.state ?? "idle",
+        lastActivityISO: thread?.lastActivityAt
+      ), at: 0)
+    }
+
+    return siblings.sorted { a, b in
+      let ar = isActiveAgentState(a.state) ? 1 : 0
+      let br = isActiveAgentState(b.state) ? 1 : 0
+      if ar != br { return ar > br }
+      let ap = pinnedAgentKeys.contains(a.id) ? 1 : 0
+      let bp = pinnedAgentKeys.contains(b.id) ? 1 : 0
+      if ap != bp { return ap > bp }
+      return (a.lastActivityISO ?? "") > (b.lastActivityISO ?? "")
+    }
+  }
+
+  private func friendlyEffortLabel(_ raw: String?) -> String {
+    guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !id.isEmpty else {
+      return "Effort"
+    }
+    switch id {
+    case "low", "minimal": return "Low"
+    case "medium", "med", "default", "normal": return "Medium"
+    case "high": return "High"
+    case "max", "xhigh", "extra_high", "extra-high": return "Max"
+    default: return id.prefix(1).uppercased() + id.dropFirst()
+    }
+  }
+
+  private func friendlyPermissionLabel(_ raw: String?) -> String {
+    guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !id.isEmpty else {
+      return "Access"
+    }
+    switch id {
+    case "full_access", "full-access", "full", "yolo", "bypass", "danger-full-access", "bypasspermissions":
+      return "Full access"
+    case "auto", "workspace-write", "workspace_write", "acceptedits", "accept_edits":
+      return "Auto"
+    case "ask", "default", "on-request", "on_request":
+      return "Ask"
+    case "plan":
+      return "Plan"
+    case "read_only", "read-only", "readonly":
+      return "Read-only"
+    default:
+      return id.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ").capitalized
+    }
+  }
+
   private func agentChatStage(_ threadKey: String) -> some View {
     let brief = sessionBrief(for: threadKey)
     let thread = fleet.thread(threadKey)
@@ -2570,13 +2918,89 @@ struct SupervisorWorkspaceView: View {
         && ($0.threadKey == threadKey || $0.threadKeys.contains(threadKey))
     })
     let slotKey = "agent:\(threadKey)"
+    let siblings = siblingWorkspaceSessions(for: threadKey)
+    let settings = fleet.sessionSettings[threadKey]
+    let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [])
+    let fallbackExcerpt = detail?.lastAgentText ?? thread?.lastAgentText
+    let hasCachedContent = !messages.isEmpty || !(fallbackExcerpt ?? "").isEmpty
+    let isRefreshing = fleet.detailLoading.contains(threadKey)
 
     return VStack(spacing: 0) {
+      // Workspace Agent Tab Strip (Paseo parity)
+      HStack(spacing: 0) {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 4) {
+            ForEach(siblings) { tab in
+              let isCurrent = tab.id == threadKey
+              let tabRunning = isActiveAgentState(tab.state)
+              let tabNeedsYou = openQuestionThreadKeys.contains(tab.id)
+              Button {
+                nav.selectedChannel = .agentChat(tab.id)
+              } label: {
+                HStack(spacing: 5) {
+                  Image(systemName: agentProviderGlyph(for: tab.id))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isCurrent ? WorkspaceTheme.ink : WorkspaceTheme.muted)
+                  Circle()
+                    .fill(tabRunning ? WorkspaceTheme.live : (tabNeedsYou ? WorkspaceTheme.caution : WorkspaceTheme.muted.opacity(0.45)))
+                    .frame(width: 6, height: 6)
+                  Text(tab.title)
+                    .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? WorkspaceTheme.ink : WorkspaceTheme.muted)
+                    .lineLimit(1)
+                    .frame(maxWidth: 168, alignment: .leading)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                  isCurrent ? WorkspaceTheme.surfaceFill : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .overlay(alignment: .bottom) {
+                  if isCurrent {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                      .fill(WorkspaceTheme.live)
+                      .frame(height: 2)
+                      .padding(.horizontal, 8)
+                  }
+                }
+              }
+              .buttonStyle(.plain)
+              .help("\(tab.title) · \(tab.state)")
+            }
+          }
+          .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+          .padding(.vertical, 5)
+        }
+
+        Divider().frame(height: 18)
+
+        Button {
+          newSessionWorkspace = (brief?.project.lowercased() == "general" ? nil : brief?.project) ?? ""
+          newSessionNote = nil
+          showQuickNewAgentSheet = true
+          Task { await fleet.loadWorkspaces() }
+        } label: {
+          Image(systemName: "plus")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(WorkspaceTheme.muted)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 4)
+        .help("Launch new agent in this workspace")
+      }
+      .background(WorkspaceTheme.surface)
+
+      WorkspaceHairline(leadingInset: 0)
+
+      // Compact Agent Header
       HStack(spacing: WorkspaceTheme.Spacing.x3) {
         Circle()
           .fill(isRunning ? WorkspaceTheme.live : WorkspaceTheme.muted.opacity(0.45))
-          .frame(width: 8, height: 8)
-        VStack(alignment: .leading, spacing: 2) {
+          .frame(width: 7, height: 7)
+        VStack(alignment: .leading, spacing: 1) {
           Text(displayName)
             .font(WorkspaceTheme.Typography.headline)
             .foregroundStyle(WorkspaceTheme.ink)
@@ -2593,8 +3017,9 @@ struct SupervisorWorkspaceView: View {
             if let actor, !actor.isEmpty {
               WorkspaceActorPill(actor: actor)
             }
-            let meta = [state, displayHostLabel(thread?.host ?? brief?.host), thread?.prShortRef]
+            let meta = [state, displayHostLabel(thread?.host ?? brief?.host), detail?.branch, thread?.prShortRef]
               .compactMap { $0 }
+              .filter { !$0.isEmpty }
               .joined(separator: " · ")
             if !meta.isEmpty {
               Text(meta)
@@ -2605,7 +3030,20 @@ struct SupervisorWorkspaceView: View {
           }
         }
         Spacer(minLength: 8)
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
+          if isRefreshing && hasCachedContent {
+            HStack(spacing: 5) {
+              ProgressView().controlSize(.mini)
+              Text("Updating messages")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(WorkspaceTheme.surfaceFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+          }
+
           WorkspaceActionButton(small: true) {
             togglePinAgent(threadKey)
           } label: {
@@ -2646,15 +3084,18 @@ struct SupervisorWorkspaceView: View {
           }
 
           WorkspaceActionButton(small: true) {
-            Task { await fleet.loadDetail(threadKey) }
+            Task {
+              await fleet.loadDetail(threadKey)
+              _ = await fleet.loadSessionSettings(threadKey)
+            }
           } label: {
             Image(systemName: "arrow.clockwise")
           }
-          .help("Reload live transcript")
+          .help("Reload live transcript & settings")
         }
       }
-      .padding(.horizontal, WorkspaceTheme.Spacing.x5)
-      .padding(.vertical, WorkspaceTheme.Spacing.x3)
+      .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+      .padding(.vertical, 8)
       .background(WorkspaceTheme.surface)
 
       WorkspaceHairline(leadingInset: 0)
@@ -2674,16 +3115,17 @@ struct SupervisorWorkspaceView: View {
             Text("Review decision")
           }
         }
-        .padding(.horizontal, WorkspaceTheme.Spacing.x5)
-        .padding(.vertical, WorkspaceTheme.Spacing.x2)
+        .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+        .padding(.vertical, 6)
         .background(WorkspaceTheme.caution.opacity(0.10))
         WorkspaceHairline(leadingInset: 0)
       }
 
+      // Full-Bleed Readable Document Transcript
       ScrollViewReader { proxy in
         ScrollView {
-          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
-            if fleet.detailLoading.contains(threadKey) && detail?.conversation == nil {
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+            if isRefreshing && !hasCachedContent {
               HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading live transcript…")
@@ -2693,7 +3135,6 @@ struct SupervisorWorkspaceView: View {
               .padding(.top, WorkspaceTheme.Spacing.x4)
             }
 
-            let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [])
             if !messages.isEmpty {
               ForEach(messages) { msg in
                 agentChatMessageRow(
@@ -2703,14 +3144,14 @@ struct SupervisorWorkspaceView: View {
                   text: SupervisorThreadInspectorView.sanitizeTranscriptText(msg.text)
                 )
               }
-            } else if let excerpt = detail?.lastAgentText ?? thread?.lastAgentText, !excerpt.isEmpty {
+            } else if let excerpt = fallbackExcerpt, !excerpt.isEmpty {
               agentChatMessageRow(
                 speaker: actor ?? "Agent",
                 isOwner: false,
                 atISO: detail?.lastAgentAt ?? thread?.lastAgentAt,
                 text: SupervisorThreadInspectorView.sanitizeTranscriptText(excerpt)
               )
-            } else if !fleet.detailLoading.contains(threadKey) {
+            } else if !isRefreshing {
               Text("No transcript turns loaded yet. Send a message below to wake or reply to \(displayName).")
                 .font(WorkspaceTheme.Typography.secondary)
                 .foregroundStyle(WorkspaceTheme.muted)
@@ -2723,7 +3164,7 @@ struct SupervisorWorkspaceView: View {
           }
           .padding(.horizontal, WorkspaceTheme.Spacing.x6)
           .padding(.vertical, WorkspaceTheme.Spacing.x4)
-          .frame(maxWidth: 820, alignment: .leading)
+          .frame(maxWidth: 880, alignment: .leading)
           .frame(maxWidth: .infinity)
         }
         .onAppear {
@@ -2741,25 +3182,41 @@ struct SupervisorWorkspaceView: View {
       VStack(spacing: 0) {
         WorkspaceHairline(leadingInset: 0)
         VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
-          HStack(spacing: 6) {
-            Label("To \(displayName)", systemImage: "arrow.turn.down.right")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(WorkspaceTheme.muted)
-              .lineLimit(1)
-            Spacer()
-            Text(isRunning ? "Running" : state.capitalized)
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(isRunning ? WorkspaceTheme.live : WorkspaceTheme.muted)
-          }
-
           if let note = fleet.threadNotes[threadKey] {
             FleetNoteRow(note: note) { fleet.clearThreadNote(threadKey) }
+          }
+          if let settingsNote = fleet.sessionSettingsNotes[threadKey] {
+            FleetNoteRow(note: settingsNote) { fleet.clearSessionSettingsNote(threadKey) }
+          }
+          if let micErr = dictation.statusError {
+            HStack(spacing: 6) {
+              Image(systemName: "mic.slash")
+                .font(.caption2)
+                .foregroundStyle(WorkspaceTheme.caution)
+              Text(micErr)
+                .font(.caption2)
+                .foregroundStyle(WorkspaceTheme.caution)
+              Spacer()
+              Button {
+                dictation.clearError()
+              } label: {
+                Image(systemName: "xmark")
+                  .font(.caption2)
+                  .foregroundStyle(WorkspaceTheme.muted)
+              }
+              .buttonStyle(.plain)
+            }
           }
 
           directThreadComposer(
             slotKey: slotKey,
             placeholder: "Message \(displayName)…",
-            onRefresh: { Task { await fleet.loadDetail(threadKey) } }
+            onRefresh: {
+              Task {
+                await fleet.loadDetail(threadKey)
+                _ = await fleet.loadSessionSettings(threadKey)
+              }
+            }
           ) { text, payloadImages in
             let note = await fleet.sendWorkspaceThreadReply(
               threadKey: threadKey,
@@ -2769,51 +3226,265 @@ struct SupervisorWorkspaceView: View {
             await fleet.loadDetail(threadKey)
             return note
           }
+
+          // Paseo-Grade Agent Composer Controls Bar
+          agentComposerControlsBar(threadKey: threadKey, settings: settings, isRunning: isRunning, state: state)
         }
-        .frame(maxWidth: 820, alignment: .leading)
+        .frame(maxWidth: 880, alignment: .leading)
         .padding(.horizontal, WorkspaceTheme.Spacing.x5)
         .padding(.vertical, WorkspaceTheme.Spacing.x3)
         .frame(maxWidth: .infinity)
-        .background(WorkspaceTheme.surface.opacity(0.92))
+        .background(WorkspaceTheme.surface)
       }
     }
     .task(id: threadKey) {
-      await fleet.loadDetail(threadKey)
+      fleet.touchDetail(threadKey)
+      async let detailLoad: Void = fleet.loadDetail(threadKey)
+      async let settingsLoad: FleetSessionSettings? = fleet.loadSessionSettings(threadKey)
+      _ = await (detailLoad, settingsLoad)
+    }
+  }
+
+  @ViewBuilder
+  private func agentComposerControlsBar(
+    threadKey: String,
+    settings: FleetSessionSettings?,
+    isRunning: Bool,
+    state: String
+  ) -> some View {
+    let isUpdating = fleet.sessionSettingsUpdating.contains(threadKey)
+    let modelChoices: [FleetSessionSettingOption] = {
+      let fromHub = (settings?.availableModels ?? []).filter(\.selectable)
+      if !fromHub.isEmpty { return fromHub }
+      var fallback = (MacModelOption.curatedOpenAI + MacModelOption.curatedClaude).map {
+        FleetSessionSettingOption(id: $0.id, label: $0.label)
+      }
+      if let cur = settings?.model, !cur.isEmpty, !fallback.contains(where: { $0.id == cur }) {
+        fallback.insert(FleetSessionSettingOption(id: cur, label: MacModelOption.displayName(for: cur)), at: 0)
+      }
+      return fallback
+    }()
+    let effortChoices: [FleetSessionSettingOption] = {
+      let fromHub = (settings?.availableEfforts ?? []).filter(\.selectable)
+      if !fromHub.isEmpty { return fromHub }
+      return [
+        FleetSessionSettingOption(id: "low", label: "Low"),
+        FleetSessionSettingOption(id: "medium", label: "Medium"),
+        FleetSessionSettingOption(id: "high", label: "High"),
+        FleetSessionSettingOption(id: "max", label: "Max")
+      ]
+    }()
+    let permissionChoices: [FleetSessionSettingOption] = {
+      let fromHub = (settings?.availablePermissions ?? []).filter(\.selectable)
+      if !fromHub.isEmpty { return fromHub }
+      return [
+        FleetSessionSettingOption(id: "full_access", label: "Full access"),
+        FleetSessionSettingOption(id: "auto", label: "Auto"),
+        FleetSessionSettingOption(id: "ask", label: "Ask"),
+        FleetSessionSettingOption(id: "plan", label: "Plan"),
+        FleetSessionSettingOption(id: "read_only", label: "Read-only")
+      ]
+    }()
+
+    HStack(spacing: 8) {
+      // Model Picker
+      Menu {
+        ForEach(modelChoices) { opt in
+          Button {
+            Task { _ = await fleet.updateSessionSettings(threadKey, model: opt.id) }
+          } label: {
+            if settings?.model == opt.id {
+              Label(opt.label, systemImage: "checkmark")
+            } else {
+              Text(opt.label)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: "cpu")
+            .font(.system(size: 10, weight: .semibold))
+          Text(settings?.model.map { MacModelOption.displayName(for: $0) } ?? "Model")
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .foregroundStyle(WorkspaceTheme.ink)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(isUpdating)
+      .help("Select agent model")
+
+      // Reasoning Effort Picker
+      Menu {
+        ForEach(effortChoices) { opt in
+          Button {
+            Task { _ = await fleet.updateSessionSettings(threadKey, reasoningEffort: opt.id) }
+          } label: {
+            let label = friendlyEffortLabel(opt.label)
+            if settings?.reasoningEffort?.lowercased() == opt.id.lowercased() {
+              Label(label, systemImage: "checkmark")
+            } else {
+              Text(label)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: "brain")
+            .font(.system(size: 10, weight: .semibold))
+          Text(friendlyEffortLabel(settings?.reasoningEffort))
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .foregroundStyle(WorkspaceTheme.ink)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(isUpdating)
+      .help("Reasoning effort (Low / Medium / High / Max)")
+
+      // Access / Permission Mode Picker
+      Menu {
+        ForEach(permissionChoices) { opt in
+          Button {
+            Task { _ = await fleet.updateSessionSettings(threadKey, permissions: opt.id) }
+          } label: {
+            let label = friendlyPermissionLabel(opt.label)
+            if settings?.permissions?.lowercased() == opt.id.lowercased() {
+              Label(label, systemImage: "checkmark")
+            } else {
+              Text(label)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: "lock.shield")
+            .font(.system(size: 10, weight: .semibold))
+          Text(friendlyPermissionLabel(settings?.permissions))
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .foregroundStyle(WorkspaceTheme.ink)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(isUpdating)
+      .help("Access / permission mode (Full access / Auto / Ask / Plan / Read-only)")
+
+      if isUpdating || fleet.sessionSettingsLoading.contains(threadKey) {
+        ProgressView().controlSize(.mini)
+      }
+
+      Spacer(minLength: 4)
+
+      // Context Window Usage Ring
+      if let usage = settings?.contextUsage, let ratio = usage.effectiveRatio {
+        let ringColor: Color = ratio > 0.85 ? WorkspaceTheme.alert : (ratio > 0.65 ? WorkspaceTheme.caution : WorkspaceTheme.live)
+        HStack(spacing: 5) {
+          ZStack {
+            Circle()
+              .stroke(WorkspaceTheme.edge, lineWidth: 2)
+            Circle()
+              .trim(from: 0, to: CGFloat(ratio))
+              .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+              .rotationEffect(.degrees(-90))
+          }
+          .frame(width: 14, height: 14)
+          if let pct = usage.percentInt {
+            Text("\(pct)%")
+              .font(WorkspaceTheme.Typography.dataMono)
+              .foregroundStyle(ringColor)
+          }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .help(usage.tooltipText)
+      }
+
+      Text(isRunning ? "Running" : state.capitalized)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(isRunning ? WorkspaceTheme.live : WorkspaceTheme.muted)
     }
   }
 
   private func agentChatMessageRow(speaker: String, isOwner: Bool, atISO: String?, text: String) -> some View {
     let milestones = SupervisorMilestoneParser.parse(from: text)
-    return VStack(alignment: .leading, spacing: 6) {
-      HStack(spacing: 6) {
-        WorkspaceActorPill(actor: speaker, isOwner: isOwner)
-        Spacer()
-        if let at = atISO.flatMap(FleetWatching.parseDate) {
-          Text(FleetThreadSummary.ago(at, now: Date()))
-            .font(.caption2)
-            .foregroundStyle(WorkspaceTheme.muted)
+    if isOwner {
+      return AnyView(
+        VStack(alignment: .leading, spacing: 5) {
+          HStack(spacing: 6) {
+            WorkspaceActorPill(actor: speaker, isOwner: true)
+            Spacer()
+            if let at = atISO.flatMap(FleetWatching.parseDate) {
+              Text(FleetThreadSummary.ago(at, now: Date()))
+                .font(WorkspaceTheme.Typography.dataMono)
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+          }
+          WorkspaceMarkdownContent(
+            blocks: WorkspaceMarkdownParser.parse(text),
+            bodyFont: WorkspaceTheme.Typography.chatBody,
+            textColor: WorkspaceTheme.ink
+          )
+          .textSelection(.enabled)
         }
-      }
-      WorkspaceMilestoneStrip(milestones: milestones)
-      WorkspaceMarkdownContent(
-        blocks: WorkspaceMarkdownParser.parse(FleetThreadSummary.tail(text, 4000)),
-        bodyFont: WorkspaceTheme.Typography.chatBody,
-        textColor: WorkspaceTheme.ink
+        .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+        .padding(.vertical, WorkspaceTheme.Spacing.x3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+          WorkspaceTheme.surfaceFill,
+          in: RoundedRectangle(cornerRadius: WorkspaceTheme.bubbleRadius, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: WorkspaceTheme.bubbleRadius, style: .continuous)
+            .strokeBorder(WorkspaceTheme.edge, lineWidth: 0.75)
+        )
+        .contextMenu {
+          Button("Copy") { copyText(text) }
+        }
       )
-      .textSelection(.enabled)
-    }
-    .padding(WorkspaceTheme.Spacing.x3)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      isOwner ? WorkspaceTheme.live.opacity(0.08) : WorkspaceTheme.surface,
-      in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5)
-    )
-    .contextMenu {
-      Button("Copy") { copyText(text) }
+    } else {
+      // Full-bleed readable document transcript for agent turns
+      return AnyView(
+        VStack(alignment: .leading, spacing: 6) {
+          HStack(spacing: 6) {
+            WorkspaceActorPill(actor: speaker, isOwner: false)
+            Spacer()
+            if let at = atISO.flatMap(FleetWatching.parseDate) {
+              Text(FleetThreadSummary.ago(at, now: Date()))
+                .font(WorkspaceTheme.Typography.dataMono)
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+          }
+          WorkspaceMilestoneStrip(milestones: milestones)
+          WorkspaceMarkdownContent(
+            blocks: WorkspaceMarkdownParser.parse(text),
+            bodyFont: WorkspaceTheme.Typography.chatBody,
+            textColor: WorkspaceTheme.ink
+          )
+          .textSelection(.enabled)
+        }
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+          Button("Copy") { copyText(text) }
+        }
+      )
     }
   }
 
@@ -2957,7 +3628,8 @@ struct SupervisorWorkspaceView: View {
         }
       }
     }
-    .padding(WorkspaceTheme.Spacing.x4)
+    .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+    .padding(.vertical, 9)
     .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
     .contextMenu {
       Button("Open Live Chat", systemImage: "bubble.left.and.text.bubble.right") {
@@ -2973,7 +3645,7 @@ struct SupervisorWorkspaceView: View {
       }
       if !projectChannels.isEmpty {
         Menu("Quick Move to Project") {
-          ForEach(projectChannels.prefix(12)) { ch in
+          ForEach(projectChannels) { ch in
             let targetProj = projectName(for: ch)
             Button("# \(targetProj)") {
               Task { _ = await fleet.organizeThread(key: session.id, project: targetProj, theme: nil) }
@@ -3121,7 +3793,26 @@ struct SupervisorWorkspaceView: View {
           .help("Reload thread transcript")
         }
 
+        let isDictatingHere = dictation.isListening && dictation.activeSlotKey == slotKey
         Button {
+          dictation.toggle(slotKey: slotKey, currentText: threadReplyText[slotKey] ?? "") { updated in
+            threadReplyText[slotKey] = updated
+          }
+        } label: {
+          Image(systemName: isDictatingHere ? "mic.fill" : "mic")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(isDictatingHere ? WorkspaceTheme.alert : WorkspaceTheme.muted)
+            .frame(width: 24, height: 24)
+            .background(
+              isDictatingHere ? WorkspaceTheme.alert.opacity(0.16) : Color.clear,
+              in: Circle()
+            )
+        }
+        .buttonStyle(.plain)
+        .help(isDictatingHere ? "Stop dictation" : "Dictate message")
+
+        Button {
+          if isDictatingHere { dictation.stop() }
           sendDirectReply(slotKey: slotKey, onSubmitReply: onSubmitReply)
         } label: {
           if isBusy && !hasTextOrPhoto {
@@ -3317,16 +4008,16 @@ struct SupervisorWorkspaceView: View {
       let thumbs = msg.thumbnailImageData
       if !thumbs.isEmpty {
         HStack(spacing: 8) {
-          ForEach(Array(thumbs.enumerated()), id: \.offset) { _, data in
-            if let nsImg = NSImage(data: data) {
+          ForEach(Array(thumbs.enumerated()), id: \.offset) { idx, data in
+            if let nsImg = WorkspaceThumbnailCache.shared.image(for: data, key: "\(msg.id)-\(idx)") {
               Image(nsImage: nsImg)
                 .resizable()
                 .scaledToFill()
-                .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(width: 88, height: 88)
+                .clipShape(RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous))
                 .overlay(
-                  RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5)
+                  RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous)
+                    .strokeBorder(WorkspaceTheme.edge, lineWidth: 0.75)
                 )
             }
           }
@@ -3932,9 +4623,33 @@ struct SupervisorWorkspaceView: View {
         SupervisorQueueTray(supervisor: supervisor)
       }
 
-      if supervisor.isBusy && composerMode != .startTask
-          && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composerImages.isEmpty) {
-        busySendChoice
+      if supervisor.isBusy && composerMode != .startTask {
+        if parallelDefault {
+          HStack(spacing: 8) {
+            Circle()
+              .fill(WorkspaceTheme.live)
+              .frame(width: 6, height: 6)
+            Text("Parallel mode · runs alongside active turn")
+              .font(.caption.weight(.medium))
+              .foregroundStyle(WorkspaceTheme.live)
+            Spacer()
+            Button("Queue instead") {
+              parallelDefault = false
+            }
+            .buttonStyle(.borderless)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(WorkspaceTheme.muted)
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 5)
+          .background(WorkspaceTheme.live.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+              .strokeBorder(WorkspaceTheme.live.opacity(0.24), lineWidth: 0.5)
+          )
+        } else if !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composerImages.isEmpty {
+          busySendChoice
+        }
       }
 
       if !composerImages.isEmpty {
@@ -4089,7 +4804,31 @@ struct SupervisorWorkspaceView: View {
         }
       }
       .padding(2)
-      .background(WorkspaceTheme.muted.opacity(0.12), in: Capsule())
+      .background(WorkspaceTheme.surfaceFill, in: Capsule())
+
+      if composerMode == .chat {
+        Button {
+          parallelDefault.toggle()
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: parallelDefault ? "arrow.triangle.branch" : "clock")
+              .font(.system(size: 10, weight: .semibold))
+            Text(parallelDefault ? "Parallel" : "Queue")
+              .font(.caption2.weight(.semibold))
+          }
+          .padding(.horizontal, 8)
+          .padding(.vertical, 4)
+          .background(
+            (parallelDefault ? WorkspaceTheme.live : WorkspaceTheme.muted).opacity(0.15),
+            in: Capsule()
+          )
+          .foregroundStyle(parallelDefault ? WorkspaceTheme.live : WorkspaceTheme.muted)
+        }
+        .buttonStyle(.plain)
+        .help(parallelDefault
+          ? "Parallel mode (default): messages sent while busy run in a parallel lane alongside the active turn. Click to switch to Queue."
+          : "Queue mode: messages sent while busy wait in line behind the active turn. Click to switch to Parallel.")
+      }
 
       if composerMode == .startTask {
         Button {
@@ -4286,7 +5025,7 @@ struct SupervisorWorkspaceView: View {
     case let .subchannel(project, sub):
       let leaf = sub.split(separator: "/").dropFirst().joined(separator: "/")
       return "Ask Supervisor about #\(project)/\(leaf.isEmpty ? sub : leaf)…"
-    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .agentChat:
+    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
       return "Ask Supervisor…"
     }
   }
@@ -4348,7 +5087,12 @@ struct SupervisorWorkspaceView: View {
     composerImages = []
     composerStatusNote = nil
     Task {
-      let ok = await supervisor.sendMessage(textToSend, attachments: imgs, override: override)
+      let ok = await supervisor.sendMessage(
+        textToSend,
+        attachments: imgs,
+        override: override,
+        parallel: override == nil ? parallelDefault : nil
+      )
       if !ok {
         if composerText.isEmpty {
           composerText = rawDraft
