@@ -82,8 +82,12 @@ final class ThemeSchemaTests: XCTestCase {
     }
 
     func testAllExpectedSchemasAndPalettesExist() {
-        XCTAssertEqual(ThemeSurfaceSchema.allCases, [.pureOLED, .obsidian, .graphite, .midnight])
+        XCTAssertEqual(ThemeSurfaceSchema.allCases, [.pureOLED, .pureWhite, .obsidian, .graphite, .midnight])
         XCTAssertEqual(ThemeAccentPalette.allCases, [.emerald, .monochrome, .violet, .ice, .amber])
+        XCTAssertTrue(ThemeSurfaceSchema.pureWhite.isLightSurface)
+        XCTAssertFalse(ThemeSurfaceSchema.pureOLED.isLightSurface)
+        XCTAssertEqual(ThemeSurfaceSchema.pureWhite.canvasDarkHex, 0xFFFFFF)
+        XCTAssertEqual(ThemeSurfaceSchema.pureWhite.sidebarDarkHex, 0xFAFAFB)
     }
 
     func testLiveDarkThemeColorsFollowStoredStandardDefaults() {

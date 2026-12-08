@@ -1,17 +1,24 @@
 import SwiftUI
 
-// Customizable dark-mode Surface schemas, defaulting to Variant 4 — Pure OLED Focus.
+// Customizable Surface schemas, defaulting to Variant 4 — Pure OLED Focus,
+// with a dedicated crisp Pure White (#FFFFFF) light variant.
 public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     case pureOLED = "pure_oled"
+    case pureWhite = "pure_white"
     case obsidian = "obsidian"
     case graphite = "graphite"
     case midnight = "midnight"
 
     public var id: String { rawValue }
 
+    public var isLightSurface: Bool {
+        self == .pureWhite
+    }
+
     public var title: String {
         switch self {
         case .pureOLED: return "Pure OLED"
+        case .pureWhite: return "Pure White"
         case .obsidian: return "Obsidian"
         case .graphite: return "Graphite"
         case .midnight: return "Midnight"
@@ -21,6 +28,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var subtitle: String {
         switch self {
         case .pureOLED: return "True black canvas with zero-chrome focus"
+        case .pureWhite: return "Crisp pure-white canvas with high-contrast monochrome chrome"
         case .obsidian: return "Deep charcoal slate with subtle elevation"
         case .graphite: return "Soft neutral dark graphite"
         case .midnight: return "Cool indigo-tinted dark canvas"
@@ -30,6 +38,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var canvasDarkHex: UInt32 {
         switch self {
         case .pureOLED: return 0x000000
+        case .pureWhite: return 0xFFFFFF
         case .obsidian: return 0x0A0B0E
         case .graphite: return 0x111214
         case .midnight: return 0x070A12
@@ -39,6 +48,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var sidebarDarkHex: UInt32 {
         switch self {
         case .pureOLED: return 0x000000
+        case .pureWhite: return 0xFAFAFB
         case .obsidian: return 0x0D0E12
         case .graphite: return 0x151619
         case .midnight: return 0x0B101C
@@ -48,6 +58,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var surfaceDarkHex: UInt32 {
         switch self {
         case .pureOLED: return 0x080809
+        case .pureWhite: return 0xF4F5F7
         case .obsidian: return 0x12141A
         case .graphite: return 0x1B1C20
         case .midnight: return 0x111727
@@ -57,6 +68,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var surfaceFillDarkHex: UInt32 {
         switch self {
         case .pureOLED: return 0x101012
+        case .pureWhite: return 0xECEEF1
         case .obsidian: return 0x181B23
         case .graphite: return 0x22242A
         case .midnight: return 0x172035
@@ -66,6 +78,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var surfaceActiveDarkHex: UInt32 {
         switch self {
         case .pureOLED: return 0x161619
+        case .pureWhite: return 0xE7E9EE
         case .obsidian: return 0x1F222D
         case .graphite: return 0x2A2D34
         case .midnight: return 0x1E2942
@@ -75,6 +88,7 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     public var edgeDarkWhiteAlpha: CGFloat {
         switch self {
         case .pureOLED: return 0.06
+        case .pureWhite: return 0.07
         case .obsidian: return 0.08
         case .graphite: return 0.09
         case .midnight: return 0.085
@@ -82,30 +96,31 @@ public enum ThemeSurfaceSchema: String, CaseIterable, Identifiable, Sendable {
     }
 
     public var canvasColor: Color {
-        Color(light: 0xF5F6F8, dark: canvasDarkHex)
+        isLightSurface ? Color(light: 0xFFFFFF, dark: 0xFFFFFF) : Color(light: 0xFFFFFF, dark: canvasDarkHex)
     }
 
     public var sidebarColor: Color {
-        Color(light: 0xF5F6F8, dark: sidebarDarkHex)
+        isLightSurface ? Color(light: 0xFAFAFB, dark: 0xFAFAFB) : Color(light: 0xFAFAFB, dark: sidebarDarkHex)
     }
 
     public var surfaceColor: Color {
-        Color(light: 0xFFFFFF, dark: surfaceDarkHex)
+        isLightSurface ? Color(light: 0xF4F5F7, dark: 0xF4F5F7) : Color(light: 0xF4F5F7, dark: surfaceDarkHex)
     }
 
     public var surfaceFillColor: Color {
-        Color(light: 0xECEEF2, dark: surfaceFillDarkHex)
+        isLightSurface ? Color(light: 0xECEEF1, dark: 0xECEEF1) : Color(light: 0xECEEF1, dark: surfaceFillDarkHex)
     }
 
     public var surfaceActiveColor: Color {
-        Color(light: 0xE4E7EE, dark: surfaceActiveDarkHex)
+        isLightSurface ? Color(light: 0xE7E9EE, dark: 0xE7E9EE) : Color(light: 0xE7E9EE, dark: surfaceActiveDarkHex)
     }
 
     public var edgeColor: Color {
         Color(uiColor: UIColor { trait in
-            trait.userInterfaceStyle == .dark
-                ? UIColor(white: 1, alpha: edgeDarkWhiteAlpha)
-                : UIColor(hex: 0xD8DDE6)
+            if isLightSurface || trait.userInterfaceStyle != .dark {
+                return UIColor(white: 0, alpha: 0.07)
+            }
+            return UIColor(white: 1, alpha: edgeDarkWhiteAlpha)
         })
     }
 

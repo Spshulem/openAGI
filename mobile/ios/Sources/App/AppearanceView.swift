@@ -84,10 +84,11 @@ struct AppAppearanceModifier: ViewModifier {
     func body(content: Content) -> some View {
         let surfaceSchema = ThemeSurfaceSchema(rawValue: surfaceSchemaRaw) ?? Theme.defaultSurfaceSchema
         let accentPalette = ThemeAccentPalette(rawValue: accentPaletteRaw) ?? Theme.defaultAccentPalette
-        let dark = (theme.colorScheme ?? systemScheme) == .dark
+        let effectiveColorScheme: ColorScheme? = surfaceSchema.isLightSurface ? .light : theme.colorScheme
+        let dark = (effectiveColorScheme ?? systemScheme) == .dark
         let canvas = dark ? (theme == .pureBlack ? Color.black : surfaceSchema.canvasColor) : surfaceSchema.canvasColor
         content
-            .preferredColorScheme(theme.colorScheme)
+            .preferredColorScheme(effectiveColorScheme)
             .tint(accentPalette.color)
             .environment(\.appCanvas, canvas)
             .environment(\.themeSurfaceSchema, surfaceSchema)
@@ -131,6 +132,11 @@ struct AppearanceView: View {
                     let isSelected = selectedSurface == schema
                     Button {
                         surfaceSchemaRaw = schema.rawValue
+                        if schema.isLightSurface {
+                            theme = .light
+                        } else if theme == .light {
+                            theme = .dark
+                        }
                     } label: {
                         HStack(spacing: 12) {
                             surfaceSwatch(schema)
@@ -159,7 +165,7 @@ struct AppearanceView: View {
             } header: {
                 Text("Surface")
             } footer: {
-                Text("Dark mode surface tone for the canvas, sidebar, and active rows. Pure OLED uses true #000000 black.")
+                Text("Choose Pure OLED (#000000), Pure White (#FFFFFF), or Obsidian, Graphite, and Midnight for the canvas, sidebar, and active rows.")
             }
 
             Section {
@@ -296,7 +302,7 @@ struct AppearanceView: View {
         .frame(width: 28, height: 24)
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                .strokeBorder(schema.isLightSurface ? Color.black.opacity(0.18) : Color.white.opacity(0.16), lineWidth: 0.75)
         )
     }
 }
