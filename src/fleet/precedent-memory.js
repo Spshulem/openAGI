@@ -276,11 +276,29 @@ function stripSafeReadOnlyInputRedirects(input) {
   return out;
 }
 
+function unwrapTopLevelLoginShell(input) {
+  const m = /^(?:\/bin\/)?(?:bash|sh|zsh)\s+-(?:l?c|cl)\s+(['"])([\s\S]+)\1$/.exec(input.trim());
+  if (!m) return input;
+  const [, quote, body] = m;
+  // Never unwrap if the quote closes early (e.g. `bash -lc 'ls' && rm -rf /`).
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quote === "\"" && ch === "\\" && i + 1 < body.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) return input;
+  }
+  return quote === "\"" ? body.replace(/\\(["\\])/g, "$1") : body;
+}
+
 export function isSafeReadOnlyCommand(rawCommand) {
   const raw = String(rawCommand ?? "").trim();
   if (!raw || raw.length > 3000) return false;
-  // Strip `Run \`...\`` wrapper if formatted from policy.js permWhat before checking backticks.
-  const unwrapped = stripSafeStderrRedirects(/^Run\s+`([^`]+)`$/i.exec(raw)?.[1]?.trim() ?? raw);
+  // Strip `Run \`...\`` wrapper if formatted from policy.js permWhat, and unwrap
+  // a single top-level `/bin/bash -lc '...'` CodexBash wrapper before checking hazards.
+  const withoutRunPrefix = /^Run\s+`([^`]+)`$/i.exec(raw)?.[1]?.trim() ?? raw;
+  const unwrapped = stripSafeStderrRedirects(unwrapTopLevelLoginShell(withoutRunPrefix));
   // Check SENSITIVE_COMMAND_PATHS before stripping safe /proc/<pid>/cmdline reads so
   // /proc/*/environ and credential paths remain unconditionally blocked.
   if (SENSITIVE_COMMAND_PATHS.test(unwrapped)) return false;
@@ -692,18 +710,43 @@ function isAllowedReadOnlySegment(cmd, args) {
     let subIdx = 0;
     while (subIdx < args.length && args[subIdx].startsWith("-")) subIdx += 1;
     const sub = args[subIdx] ?? "";
-    if (!["status", "log", "diff", "show", "rev-parse", "merge-base", "describe", "branch", "ls-files", "ls-tree", "grep", "blame", "tag", "fetch"].includes(sub)) {
+    if (!["status", "log", "diff", "show", "rev-parse", "merge-base", "describe", "branch", "ls-files", "ls-tree", "grep", "blame", "tag", "fetch", "for-each-ref", "ls-remote", "worktree"].includes(sub)) {
       return false;
     }
-    if (sub === "fetch") {
-      // Strictly read-only remote-tracking fetch from `origin` with optional
-      // explicit branch name and quiet/dry-run flags only (no `--force`,
-      // `--upload-pack`, `--exec`, `--all`, `--tags`, `--prune`, refspecs with
-      // `:`, or arbitrary URLs).
+    if (sub === "worktree") {
+      // Strictly read-only `git worktree list` only (never add/remove/prune/move/lock).
+      const rest = args.slice(subIdx + 1);
+      if (rest[0] !== "list") return false;
+      return rest.slice(1).every((a) => ["--porcelain", "-v", "--verbose", "-z"].includes(a));
+    }
+    if (sub === "for-each-ref") {
+      // Strictly read-only ref inspection; reject `--shell`/`--perl`/`--python`/`--tcl` code-quoting helpers just in case.
+      const rest = args.slice(subIdx + 1);
+      if (rest.some((a) => /^--(?:shell|perl|python|tcl)$/.test(a))) return false;
+      return true;
+    }
+    if (sub === "ls-remote") {
+      // Strictly read-only remote ref query against `origin` only (no `--upload-pack`, `--exec`, or arbitrary URLs).
       const rest = args.slice(subIdx + 1);
       const pos = [];
       for (const a of rest) {
-        if (["--quiet", "-q", "--dry-run"].includes(a)) continue;
+        if (["--tags", "-t", "--heads", "-h", "--refs", "-q", "--quiet", "--symref", "--exit-code"].includes(a)) continue;
+        if (/^--sort=/.test(a)) continue;
+        if (a.startsWith("-")) return false;
+        pos.push(a);
+      }
+      if (pos.length < 1 || pos[0] !== "origin") return false;
+      return pos.slice(1).every((ref) => /^[A-Za-z0-9._/*-]{1,160}$/.test(ref) && !ref.includes(".."));
+    }
+    if (sub === "fetch") {
+      // Strictly read-only remote-tracking fetch from `origin` with optional
+      // explicit branch name and quiet/dry-run/tags flags only (no `--force`,
+      // `--upload-pack`, `--exec`, `--all`, `--prune`, refspecs with `:`, or
+      // arbitrary URLs).
+      const rest = args.slice(subIdx + 1);
+      const pos = [];
+      for (const a of rest) {
+        if (["--quiet", "-q", "--dry-run", "--tags", "-t"].includes(a)) continue;
         if (a.startsWith("-")) return false;
         pos.push(a);
       }
@@ -723,10 +766,12 @@ function isAllowedReadOnlySegment(cmd, args) {
       // Optional-value flags (`--color`, `--contains`, `--merged`, `--column`,
       // `--abbrev`) MUST NOT consume a following space-separated token because
       // git interprets a positional argument after `--color` as a new branch name.
+      // Positional glob patterns are permitted ONLY when explicit `--list` is set.
       const branchArgs = args.slice(subIdx + 1);
+      const hasListFlag = branchArgs.includes("--list") || branchArgs.includes("-l");
       for (let i = 0; i < branchArgs.length; i += 1) {
         const a = branchArgs[i];
-        if (["--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--merged", "--no-merged", "--color", "--no-color", "--no-abbrev", "--column", "--no-column", "--ignore-case", "-i"].includes(a)) {
+        if (["--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "-l", "--merged", "--no-merged", "--color", "--no-color", "--no-abbrev", "--column", "--no-column", "--ignore-case", "-i"].includes(a)) {
           continue;
         }
         if (/^--(?:format|sort|color|abbrev|column|contains|no-contains|points-at|merged|no-merged)=/.test(a)) {
@@ -738,6 +783,9 @@ function isAllowedReadOnlySegment(cmd, args) {
           i += 1;
           continue;
         }
+        if (hasListFlag && !a.startsWith("-") && /^[A-Za-z0-9._/*?-]{1,120}$/.test(a)) {
+          continue;
+        }
         return false;
       }
       return true;
@@ -745,23 +793,36 @@ function isAllowedReadOnlySegment(cmd, args) {
     if (sub === "tag") {
       const rest = args.slice(subIdx + 1);
       if (rest.length === 0) return true;
-      // Strict allowlist for read-only listing mode: require explicit `-l`/`--list`,
-      // and allow only known display/filter flags (rejecting `-a`, `-d`, `-f`, `-m`,
-      // `-s`, short-flag clusters, or bare `--sort` tag creation).
+      // Strict allowlist for read-only listing mode: require explicit `-l`/`--list`
+      // OR a strictly read-only filter flag (`--contains`, `--no-contains`,
+      // `--merged`, `--no-merged`, `--points-at`) with zero extra positional args.
       let hasListFlag = false;
+      let hasReadOnlyFilter = false;
+      let positionalCount = 0;
       for (let i = 0; i < rest.length; i += 1) {
         const a = rest[i];
         if (a === "-l" || a === "--list") { hasListFlag = true; continue; }
         if (a === "--") return false;
-        if (["--sort", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "-n"].includes(a)) {
+        if (["--contains", "--no-contains", "--merged", "--no-merged", "--points-at"].includes(a)) {
+          if (i + 1 >= rest.length || rest[i + 1].startsWith("-")) return false;
+          hasReadOnlyFilter = true;
+          i += 1;
+          continue;
+        }
+        if (["--sort", "--format", "-n"].includes(a)) {
           if (i + 1 >= rest.length) return false;
           i += 1;
           continue;
         }
-        if (/^(?:-n\d+|-i|--ignore-case|--(?:sort|contains|no-contains|merged|no-merged|points-at|format|color)(?:=.*)?)$/.test(a)) continue;
+        if (/^--(?:contains|no-contains|merged|no-merged|points-at)=/.test(a)) {
+          hasReadOnlyFilter = true;
+          continue;
+        }
+        if (/^(?:-n\d+|-i|--ignore-case|--(?:sort|format|color)(?:=.*)?)$/.test(a)) continue;
         if (a.startsWith("-")) return false;
+        positionalCount += 1;
       }
-      return hasListFlag;
+      return hasListFlag || (hasReadOnlyFilter && positionalCount === 0);
     }
     return true;
   }
@@ -818,6 +879,7 @@ function isAllowedReadOnlySegment(cmd, args) {
     if (group === "run" && ["view", "list"].includes(action)) return true;
     if (group === "workflow" && ["view", "list"].includes(action)) return true;
     if (group === "issue" && ["view", "list", "status"].includes(action)) return true;
+    if (group === "release" && ["view", "list"].includes(action)) return true;
     if (group === "api") {
       if (rest.some((a) => /^(?:-X|--method|-f|-F|--field|--raw-field|--input)$/i.test(a))) return false;
       if (rest.some((a) => /mutation\b/i.test(a))) return false;

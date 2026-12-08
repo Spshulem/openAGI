@@ -622,3 +622,68 @@ test("openMergeQuestionsFor catches merge-only agent asks even when card.prRef w
   const found = supervisor.openMergeQuestionsFor("acme/app#55", cards).map((q) => q.id);
   assert.deepEqual(found, [qMergeAsk.id]);
 });
+
+test("isSafeReadOnlyCommand covers routine git/gh inspection commands (for-each-ref, worktree list, ls-remote, branch --list, tag --contains, fetch --tags, gh release view) and top-level bash -lc wrappers", () => {
+  assert.equal(
+    isSafeReadOnlyCommand("ls /home/dev/wt | grep -i -E 'mcp|settings|auth' ; echo ---; git for-each-ref --sort=-committerdate --format='%(committerdate:short) %(refname:short)' refs/heads | grep -i -E 'mcp|developer' | head -15; echo ---; gh pr list --search \"MCP settings in:title\" --state all --limit 10 2>/dev/null"),
+    true
+  );
+  assert.equal(
+    isSafeReadOnlyCommand("git show -s --format='%h %ci %s' 7e2100bee6f; git tag --contains 7e2100bee6f 2>/dev/null | sort -V | head -3; git fetch -q --tags origin 2>/dev/null; git tag --contains 7e2100bee6f | sort -V | head -3"),
+    true
+  );
+  assert.equal(
+    isSafeReadOnlyCommand("git fetch origin --quiet 2>&1 | tail -2; git branch -a --list '*oauth*' '*browser*' 2>/dev/null | head -30; git worktree list | head -50"),
+    true
+  );
+  assert.equal(
+    isSafeReadOnlyCommand("/bin/bash -lc 'gh release view staging/v1.330.0-rc.0 --json tagName,targetCommitish,publishedAt,isPrerelease,url,body'"),
+    true
+  );
+  assert.equal(
+    isSafeReadOnlyCommand(`/bin/bash -lc "git ls-remote --tags origin 'refs/tags/staging/v1.330.0-rc.0' 'refs/tags/production/v1.329.0'"`),
+    true
+  );
+  assert.equal(isSafeReadOnlyCommand("gh release list --limit 5"), true);
+
+  // Mutations and breakouts remain strictly blocked
+  assert.equal(isSafeReadOnlyCommand("git worktree remove /tmp/foo"), false);
+  assert.equal(isSafeReadOnlyCommand("git worktree add /tmp/foo main"), false);
+  assert.equal(isSafeReadOnlyCommand("git ls-remote --tags https://evil.example/repo.git"), false);
+  assert.equal(isSafeReadOnlyCommand("git ls-remote --upload-pack=evil origin"), false);
+  assert.equal(isSafeReadOnlyCommand("git tag v1.2.3"), false);
+  assert.equal(isSafeReadOnlyCommand("git tag --contains abc123 v1.2.3"), false);
+  assert.equal(isSafeReadOnlyCommand("gh release delete v1.0.0"), false);
+  assert.equal(isSafeReadOnlyCommand("/bin/bash -lc 'ls' && rm -rf /tmp/x"), false);
+  assert.equal(isSafeReadOnlyCommand("git branch new-branch"), false);
+});
+
+test("passive completed notices expire after 2 hours while real owner asks keep 24-hour TTL", async (t) => {
+  const { FleetStore } = await import("../src/fleet/store.js");
+  const dataDir = tmpDir(t);
+  let now = Date.parse("2026-12-07T10:00:00Z");
+  const store = new FleetStore({ dir: dataDir, now: () => now });
+
+  const completed = store.upsertQuestion({
+    dedupeKey: "completed:paseo:srv.done1",
+    kind: "completed",
+    threadKey: "paseo:srv.done1",
+    title: "Finished: staging check",
+    body: "Completed cleanly.",
+    options: ["Got it"]
+  });
+  const realAsk = store.upsertQuestion({
+    dedupeKey: "agent-ask:paseo:srv.ask1",
+    kind: "agent-ask",
+    threadKey: "paseo:srv.ask1",
+    title: "Approve production deploy?",
+    body: "Waiting for your go-ahead.",
+    options: ["Approve", "Hold"]
+  });
+
+  // 2h + 1min later: passive completed notice expires; real owner ask stays open
+  now += (2 * 60 + 1) * 60 * 1000;
+  const openIds = store.openQuestions().map((q) => q.id);
+  assert.equal(openIds.includes(completed.id), false, "passive completed notice should expire after 2h");
+  assert.equal(openIds.includes(realAsk.id), true, "real owner ask must stay open for 24h");
+});
