@@ -16,9 +16,10 @@ import { DirectWorktreeError } from "./direct-runner/worktree.js";
 import { exportCodingBundle } from "./export.js";
 import { FailoverError, failoverCodingChat } from "./failover.js";
 import { CODING_DIFF_CAPABILITY_ID, readWorktreeDiff } from "./git-diff.js";
-import { SUPPORTED_SOURCES, previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
+import { SUPPORTED_SOURCES, discoverCodingHarnesses, previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
 import { LeaseConflictError } from "./leases.js";
 import { CodingQueueError } from "./queue.js";
+import { redactCodingText } from "./redact.js";
 import { CODING_IMPORT_CAPABILITY_ID, pullRemoteImport } from "./remote-import.js";
 import { isValidChatId } from "./store.js";
 import { WriteRouteRefusedError } from "./write-router.js";
@@ -27,6 +28,113 @@ const PREFIX = "/coding/api/";
 
 const ok = (body, status = 200) => ({ status, body });
 const fail = (status, error, extra = {}) => ({ status, body: { error, ...extra } });
+
+function buildHighlightedSnippet(rawText, terms, maxLen = 200) {
+  const safe = redactCodingText(String(rawText ?? "")).text.replace(/\s+/g, " ").trim();
+  if (!safe) return "";
+  const lower = safe.toLowerCase();
+  let firstIdx = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term);
+    if (idx >= 0 && (firstIdx === -1 || idx < firstIdx)) firstIdx = idx;
+  }
+  if (firstIdx < 0 || safe.length <= maxLen) {
+    return safe.length > maxLen ? `${safe.slice(0, maxLen - 1)}…` : safe;
+  }
+  const start = Math.max(0, firstIdx - 48);
+  const end = Math.min(safe.length, start + maxLen - 2);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < safe.length ? "…" : "";
+  return `${prefix}${safe.slice(start, end)}${suffix}`;
+}
+
+function searchSupervisorAndFleet({ query, supervisorStore, fleetSupervisor, limit = 25 }) {
+  const q = String(query ?? "").trim();
+  if (!q) return [];
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return [];
+  const hits = [];
+
+  // 1. Shared Supervisor conversations in AgentHost SessionStore.
+  const supStore = typeof supervisorStore === "function" ? supervisorStore() : supervisorStore;
+  if (supStore && typeof supStore.listSessions === "function" && typeof supStore.getSession === "function") {
+    try {
+      const sessions = supStore.listSessions({ prefix: "devices:supervisor:" });
+      for (const summary of sessions) {
+        const session = supStore.getSession(summary.id);
+        if (!session || !Array.isArray(session.messages)) continue;
+        const convId = summary.id.replace(/^devices:supervisor:/, "") || "main";
+        const title = (typeof session.metadata?.title === "string" && session.metadata.title.trim())
+          ? session.metadata.title.trim()
+          : (convId === "main" ? "Supervisor" : `Supervisor · ${convId.slice(0, 8)}`);
+        for (const msg of session.messages) {
+          if (!msg || !["user", "assistant"].includes(msg.role) || typeof msg.content !== "string") continue;
+          const lower = msg.content.toLowerCase();
+          if (!terms.every((t) => lower.includes(t))) continue;
+          const at = msg.createdAt ?? session.updatedAt ?? null;
+          hits.push({
+            sourceKind: "supervisor",
+            chatId: null,
+            threadKey: summary.id,
+            conversationId: convId,
+            messageId: msg.id ?? null,
+            title,
+            project: "Supervisor",
+            snippet: buildHighlightedSnippet(msg.content, terms),
+            role: msg.role,
+            at,
+            ts: at
+          });
+        }
+      }
+    } catch { /* non-fatal */ }
+  }
+
+  // 2. Fleet Supervisor snapshot threads & recent transcripts.
+  const fleet = typeof fleetSupervisor === "function" ? fleetSupervisor() : fleetSupervisor;
+  if (fleet) {
+    try {
+      const state = typeof fleet.getState === "function" ? fleet.getState() : fleet.state;
+      const threads = state?.snapshot?.threads ?? [];
+      for (const thread of Array.isArray(threads) ? threads : []) {
+        if (!thread || typeof thread !== "object") continue;
+        const threadKey = String(thread.key ?? thread.threadKey ?? "").trim();
+        if (!threadKey) continue;
+        const title = redactCodingText(String(thread.title ?? thread.name ?? threadKey)).text;
+        const project = redactCodingText(String(thread.project ?? thread.workspace ?? "General")).text;
+        const textPool = [
+          title,
+          thread.summary ?? "",
+          thread.lastMessage ?? "",
+          thread.lastAssistantMessage ?? "",
+          ...(Array.isArray(thread.recentMessages)
+            ? thread.recentMessages.map((m) => (typeof m === "string" ? m : String(m?.text ?? m?.content ?? "")))
+            : [])
+        ].filter(Boolean);
+        const matchedText = textPool.find((chunk) => {
+          const lower = String(chunk).toLowerCase();
+          return terms.every((t) => lower.includes(t));
+        }) ?? (terms.every((t) => textPool.join(" ").toLowerCase().includes(t)) ? textPool.join(" · ") : null);
+        if (!matchedText) continue;
+        const at = thread.updatedAt ?? thread.lastActivityAt ?? state?.snapshot?.at ?? null;
+        hits.push({
+          sourceKind: "fleet",
+          chatId: null,
+          threadKey,
+          title,
+          project,
+          snippet: buildHighlightedSnippet(matchedText, terms),
+          role: "assistant",
+          at,
+          ts: at
+        });
+      }
+    } catch { /* non-fatal */ }
+  }
+
+  hits.sort((a, b) => String(b.at ?? "").localeCompare(String(a.at ?? "")));
+  return hits.slice(0, limit);
+}
 
 export function createCodingRoute({
   store,
@@ -39,6 +147,9 @@ export function createCodingRoute({
   authBroker = null,
   dataDir = null,
   nodeDispatch = null,
+  nodeRegistry = null,
+  supervisorStore = null,
+  fleetSupervisor = null,
   localHostNodeId = () => "local",
   importerOptions = () => ({}),
   failoverCallbacks = () => ({})
@@ -50,6 +161,22 @@ export function createCodingRoute({
     const parts = pathname.slice(PREFIX.length).split("/").filter(Boolean);
 
     try {
+      // GET /coding/api/discover
+      if (parts.length === 1 && parts[0] === "discover") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const opts = importerOptions();
+        const registry = typeof nodeRegistry === "function" ? nodeRegistry() : nodeRegistry;
+        const discovered = await discoverCodingHarnesses({
+          roots: opts.roots ?? {},
+          env: opts.env ?? process.env,
+          homeDir: opts.homeDir,
+          nodeRegistry: registry,
+          remoteNodes: opts.remoteNodes ?? null,
+          isBinaryAvailable: opts.isBinaryAvailable ?? null
+        });
+        return ok(discovered);
+      }
+
       // GET /coding/api/projects
       if (parts.length === 1 && parts[0] === "projects") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -405,15 +532,55 @@ export function createCodingRoute({
       // GET /coding/api/search
       if (parts.length === 1 && parts[0] === "search") {
         if (method !== "GET") return fail(405, "Use GET.");
-        const query = url?.searchParams?.get("query") ?? "";
+        const query = url?.searchParams?.get("query") ?? url?.searchParams?.get("q") ?? "";
         const projectId = url?.searchParams?.get("projectId") || null;
         const hostNodeId = url?.searchParams?.get("hostNodeId") || null;
         const sourceKind = url?.searchParams?.get("sourceKind") || null;
         const includeArchived = url?.searchParams?.get("includeArchived") !== "0"
           && url?.searchParams?.get("includeArchived") !== "false";
-        const limit = Number(url?.searchParams?.get("limit") ?? 25);
-        const hits = await store.search(query, { projectId, hostNodeId, sourceKind, includeArchived, limit });
-        return ok({ query, hits });
+        const includeSupervisorParam = url?.searchParams?.get("includeSupervisor");
+        const includeSupervisor = includeSupervisorParam === null
+          ? (!sourceKind || sourceKind === "supervisor" || sourceKind === "fleet")
+          : (includeSupervisorParam !== "0" && includeSupervisorParam !== "false");
+        const limit = Math.max(1, Math.min(100, Number(url?.searchParams?.get("limit") ?? 25) || 25));
+
+        const projectsById = new Map(
+          (store.listProjects?.({ includeArchived: true }) ?? []).map((p) => [p.projectId, p])
+        );
+
+        let codingHits = [];
+        if (sourceKind !== "supervisor" && sourceKind !== "fleet") {
+          const rawHits = await store.search(query, { projectId, hostNodeId, sourceKind, includeArchived, limit });
+          codingHits = rawHits.map((h) => {
+            const chat = store.getChat?.(h.chatId) ?? null;
+            const proj = (chat?.projectId ? projectsById.get(chat.projectId) : null)
+              ?? (h.projectId ? projectsById.get(h.projectId) : null);
+            return {
+              ...h,
+              title: chat?.title ?? null,
+              project: proj?.name ?? proj?.repoSlug ?? "General",
+              at: h.ts ?? null
+            };
+          });
+        }
+
+        let supervisorHits = [];
+        if (includeSupervisor && !projectId && !hostNodeId) {
+          const rawSup = searchSupervisorAndFleet({
+            query,
+            supervisorStore,
+            fleetSupervisor,
+            limit
+          });
+          supervisorHits = sourceKind === "supervisor" || sourceKind === "fleet"
+            ? rawSup.filter((h) => h.sourceKind === sourceKind)
+            : rawSup;
+        }
+
+        const merged = [...codingHits, ...supervisorHits]
+          .sort((a, b) => String(b.at ?? b.ts ?? "").localeCompare(String(a.at ?? a.ts ?? "")))
+          .slice(0, limit);
+        return ok({ query, hits: merged });
       }
 
       // /coding/api/import/{preview,run,jobs}

@@ -20,6 +20,7 @@ import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
 import { isThreadKey } from "./fleet/contracts.js";
 import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 import { scrubSecretsFromText } from "./fleet/secret-handoff.js";
+import { extractDispatchedAgents } from "./dispatched-agents.js";
 
 // Internal tools every specialist gets regardless of scope: its own memory
 // and the task queue it drains. Everything else comes from the specialist's
@@ -734,6 +735,10 @@ export class AgentHost {
     const recordedToolCalls = (modelResult.toolCalls ?? [])
       .filter(toolCallWasAttempted)
       .map((call) => ({ name: call.name, ok: call.result?.ok === true }));
+    const dispatchedAgents = extractDispatchedAgents(modelResult.toolCalls, {
+      fleetSupervisor: this.runtime.fleetSupervisor ?? null,
+      nowIso
+    });
     // An autonomous pulse that merely lists/reads state (or calls no tools at
     // all) is housekeeping, not an outcome. Recording every "anything to do?"
     // cycle made the quality dashboard mostly measure scheduler frequency:
@@ -810,6 +815,7 @@ export class AgentHost {
             // may count this reply as clean history.
             ...(turnState ? { ownerTurn: { untrusted: turnState.untrusted === true } } : {}),
             ...pendingApprovalsMetadata(modelResult.toolCalls, this.runtime.pendingActions, sessionId),
+            ...(dispatchedAgents.length ? { dispatchedAgents } : {}),
             toolCalls: (modelResult.toolCalls ?? []).map((call) => {
               const durableArgs = durableToolArguments(toolRegistry, call);
               return {
@@ -888,6 +894,7 @@ export class AgentHost {
         configured: this.modelProvider.isConfigured()
       },
       ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
+      ...(dispatchedAgents.length ? { dispatchedAgents } : {}),
       output
     };
     } catch (error) {

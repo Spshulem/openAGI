@@ -13,7 +13,7 @@ import { nowIso } from "../utils.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const EXECUTION_STATES = Object.freeze(["history_only", "linked_live", "verified_resumable", "direct_owned"]);
-export const SOURCE_KINDS = Object.freeze(["paseo", "codex", "claude", "antigravity", "conductor", "direct"]);
+export const SOURCE_KINDS = Object.freeze(["paseo", "codex", "claude", "antigravity", "conductor", "opencode", "direct"]);
 
 const SNIPPET_CAP = 200;
 const CHAT_ID_RE = /^chat_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
