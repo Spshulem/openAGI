@@ -1035,6 +1035,7 @@ const RETRY_DELIVERY = "Owner fixed the blocker (login, provider auth or disk). 
 const SWITCHED_FAST_DELIVERY = "Owner switched Speed from Ultrafast to Fast (priority) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
 const SWITCHED_NORMAL_DELIVERY = "Owner switched Speed from Ultrafast to Normal (default) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
 const STALE_AGENT_ASK_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const STALE_CODING_AGENT_ASK_MAX_AGE_MS = 24 * 60 * 60_000;
 const AUTO_MODEL_FAILOVER_COOLDOWN_MS = 30 * 60_000;
 
 function pickFallbackPaseoModel(supportedModels, failedModel) {
@@ -5645,14 +5646,51 @@ export class FleetSupervisor {
     const approvalStartedAt = new Date(this.now()).toISOString();
     let effectiveKey = String(threadKey ?? "").trim();
     let redirectedFrom = null;
-    // Direct native OpenAGI coding:* chats bypass legacy Paseo/UI routes and
-    // deliver straight into CodingChatQueue / CodingWriteRouter.
+    // Direct native OpenAGI coding:* chats deliver straight into CodingChatQueue /
+    // CodingWriteRouter. While Paseo is still running and holds an active external
+    // writer lock on a transferred session (e.g. Brex or an active Paseo agent),
+    // bridge seamlessly through that live Paseo session instead of refusing the send.
     if (effectiveKey.startsWith("coding:")) {
       const chatId = effectiveKey.slice("coding:".length).trim();
+      const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+      const chat = codingStore?.getChat?.(chatId) ?? null;
       const chatQueue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.() ?? null;
       const writeRouter = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.() ?? null;
       const requestId = key ?? `fleet_${Date.now()}_${randomBytes(4).toString("hex")}`;
-      if (chatQueue && typeof chatQueue.enqueue === "function") {
+      const transferredPaseoRef = this.config.paseo?.enabled
+        && chat?.executionBinding?.transferredFrom === "paseo"
+        && typeof chat?.executionBinding?.transferredExternalRef === "string"
+        && chat.executionBinding.transferredExternalRef.includes(".")
+        ? `paseo:${chat.executionBinding.transferredExternalRef.trim()}`
+        : null;
+
+      // Preflight: if a live Paseo process currently holds the writer lock on this
+      // transferred native session (or holds an active live Antigravity ACP turn),
+      // route through Paseo immediately instead of letting Direct Runner refuse.
+      let bridgeViaPaseo = false;
+      if (transferredPaseoRef && writeRouter) {
+        try {
+          const nativeId = chat.executionBinding?.nativeSessionId ?? chat.metadata?.nativeSessionId ?? chat.executionBinding?.externalRef;
+          const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
+          const directProvider = String(chat.executionBinding?.provider ?? chat.provider ?? "").toLowerCase();
+          if (nativeId && directProvider === "claude" && typeof writeRouter.readClaudeLivePeers === "function") {
+            const peers = await writeRouter.readClaudeLivePeers(hostNodeId);
+            bridgeViaPaseo = peers instanceof Map ? peers.has(nativeId) : (peers instanceof Set ? peers.has(nativeId) : Boolean(peers?.[nativeId]));
+          } else if (nativeId && (directProvider === "codex" || directProvider === "openai") && typeof writeRouter.readCodexWriterLocks === "function") {
+            const locks = await writeRouter.readCodexWriterLocks(hostNodeId);
+            bridgeViaPaseo = locks instanceof Set ? locks.has(nativeId) : Boolean(locks?.[nativeId]);
+          } else if (directProvider === "antigravity" || directProvider === "agy") {
+            // While Paseo is running and owns the live ACP process for a transferred
+            // Antigravity chat, route through Paseo so messages reach the active process.
+            bridgeViaPaseo = true;
+          }
+        } catch { /* fall through to direct runner */ }
+      }
+
+      if (bridgeViaPaseo && transferredPaseoRef) {
+        redirectedFrom = effectiveKey;
+        effectiveKey = transferredPaseoRef;
+      } else if (chatQueue && typeof chatQueue.enqueue === "function") {
         try {
           const enq = chatQueue.enqueue(chatId, {
             requestId,
@@ -5660,34 +5698,53 @@ export class FleetSupervisor {
             senderDevice: "fleet",
             sendNow: queue === false
           });
+          let immediateErr = null;
           if (typeof chatQueue.drain === "function") {
-            chatQueue.drain(chatId).catch(() => {});
+            const drainPromise = Promise.resolve(chatQueue.drain(chatId)).catch((err) => { immediateErr = err; });
+            await Promise.race([drainPromise, new Promise((r) => setTimeout(r, 450))]);
+            if (!immediateErr && typeof chatQueue.list === "function") {
+              const item = (chatQueue.list(chatId) ?? []).find((i) => i.requestId === (enq?.receipt?.requestId ?? requestId));
+              if (item && ["failed_recoverable", "failed_terminal"].includes(item.status) && item.error) {
+                immediateErr = new Error(item.error);
+              }
+            }
           }
-          this.ownerAnsweredAt.set(effectiveKey, this.now());
-          const action = this.store.recordAction({
-            threadKey: effectiveKey,
-            playbook: "owner-message",
-            status: "sent",
-            route: "coding-send",
-            detail: "queued via OpenAGI native coding queue"
-          });
-          return {
-            delivery: {
+          if (immediateErr) {
+            const errMsg = String(immediateErr?.message ?? immediateErr ?? "");
+            if (transferredPaseoRef && /external writer active|writer_locked|enoent/i.test(errMsg)) {
+              redirectedFrom = effectiveKey;
+              effectiveKey = transferredPaseoRef;
+            } else {
+              const detail = clampText(redactSecrets(errMsg || "coding queue error"), 180);
+              const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
+              return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
+            }
+          } else {
+            this.ownerAnsweredAt.set(effectiveKey, this.now());
+            const action = this.store.recordAction({
+              threadKey: effectiveKey,
+              playbook: "owner-message",
               status: "sent",
               route: "coding-send",
-              chatId,
-              requestId: enq?.receipt?.requestId ?? requestId,
-              receipt: enq?.receipt ?? null,
-              actionId: action?.id ?? null
-            }
-          };
+              detail: "queued via OpenAGI native coding queue"
+            });
+            return {
+              delivery: {
+                status: "sent",
+                route: "coding-send",
+                chatId,
+                requestId: enq?.receipt?.requestId ?? requestId,
+                receipt: enq?.receipt ?? null,
+                actionId: action?.id ?? null
+              }
+            };
+          }
         } catch (err) {
           const detail = clampText(redactSecrets(String(err?.message ?? err ?? "coding queue error")), 180);
           const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
           return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
         }
-      }
-      if (writeRouter && typeof writeRouter.sendTurn === "function") {
+      } else if (writeRouter && typeof writeRouter.sendTurn === "function") {
         try {
           const res = await writeRouter.sendTurn({ chatId, requestId, text, senderDevice: "fleet" });
           this.ownerAnsweredAt.set(effectiveKey, this.now());
@@ -5709,14 +5766,21 @@ export class FleetSupervisor {
             }
           };
         } catch (err) {
-          const detail = clampText(redactSecrets(String(err?.message ?? err ?? "coding write router error")), 180);
-          const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
-          return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
+          const errMsg = String(err?.message ?? err ?? "coding write router error");
+          if (transferredPaseoRef && /external writer active|writer_locked|enoent/i.test(errMsg)) {
+            redirectedFrom = effectiveKey;
+            effectiveKey = transferredPaseoRef;
+          } else {
+            const detail = clampText(redactSecrets(errMsg), 180);
+            const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
+            return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
+          }
         }
+      } else {
+        const detail = "OpenAGI native coding runner is unavailable for this chat.";
+        const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
+        return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
       }
-      const detail = "OpenAGI native coding runner is unavailable for this chat.";
-      const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "coding-send", detail });
-      return { delivery: { status: "blocked", route: "coding-send", detail, actionId: action?.id ?? null } };
     }
     // Dead / failed-over session guard: if this session was already failed over
     // to a live replacement and is now closed/archived/errored, redirect cleanly
@@ -12903,7 +12967,10 @@ export class FleetSupervisor {
           const askedMs = Date.parse(String(fields.agentAskedAt));
           const threadAgentMs = Date.parse(String(askThread?.lastAgentAt ?? ""));
           const latestAgentAskMs = Number.isFinite(threadAgentMs) ? Math.max(askedMs, threadAgentMs) : askedMs;
-          if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > STALE_AGENT_ASK_MAX_AGE_MS) {
+          const maxAgeMs = String(fields.threadKey ?? "").startsWith("coding:")
+            ? STALE_CODING_AGENT_ASK_MAX_AGE_MS
+            : STALE_AGENT_ASK_MAX_AGE_MS;
+          if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > maxAgeMs) {
             continue;
           }
         }

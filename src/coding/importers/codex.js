@@ -34,9 +34,32 @@ function sanitizeToolPayloadText(rawPayload) {
   return { text: JSON.stringify(rawPayload ?? {}), strippedCount: 0 };
 }
 
+function scanLinuxProcWriterLocks(dir, wantedSet, { isPidAlive = defaultIsPidAlive } = {}) {
+  const locked = new Set();
+  const dirPrefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+  let entries;
+  try { entries = fs.readdirSync("/proc"); } catch { return null; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isFinite(pid) || pid === process.pid) continue;
+    let fds;
+    try { fds = fs.readdirSync(`/proc/${name}/fd`); } catch { continue; }
+    for (const fd of fds) {
+      let target;
+      try { target = fs.readlinkSync(`/proc/${name}/fd/${fd}`); } catch { continue; }
+      if (!target.startsWith(dirPrefix) || !target.endsWith(".lock")) continue;
+      const id = path.basename(target, ".lock");
+      if (wantedSet && !wantedSet.has(id)) continue;
+      if (isPidAlive(pid)) locked.add(id);
+    }
+  }
+  return locked;
+}
+
 // Synchronously inspect `<codexHome>/thread-writer-locks/<id>.lock` matching
-// `src/fleet/sources/codex.js:readWriterLocks`: if a lock file is present and
-// `lsof` confirms an alive holder (or `lsof` cannot answer), treat it as locked.
+// `src/fleet/sources/codex.js:readWriterLocks`: on Linux uses `/proc/<pid>/fd`
+// directly (zero dependency on `lsof`); on macOS/other platforms uses `lsof`.
 export function discoverCodexWriterLocksSync(
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
   ids = null,
@@ -52,6 +75,11 @@ export function discoverCodexWriterLocksSync(
     .filter((name) => name.endsWith(".lock") && (!wanted || wanted.has(name.slice(0, -5))))
     .map((name) => path.join(dir, name));
   if (files.length === 0) return locked;
+
+  if (process.platform === "linux") {
+    const procLocks = scanLinuxProcWriterLocks(dir, wanted, { isPidAlive });
+    if (procLocks) return procLocks;
+  }
 
   let stdout = null;
   let lsofOk = false;
