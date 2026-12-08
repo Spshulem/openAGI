@@ -13,6 +13,7 @@ struct FleetDetailScreen: View {
   @ObservedObject var overlay = OverlayState.shared
   @ObservedObject var app = AppState.shared
   let item: FleetOpenItem
+  @State private var inlineAnswerDraft: NeedsYouInlineAnswerDraft? = nil
 
   /// The question's words and the thread's lines scroll inside this.
   static let infoHeight: CGFloat = 180
@@ -117,9 +118,21 @@ struct FleetDetailScreen: View {
     }
     HStack(spacing: 6) {
       if !options.isEmpty || itemsCard != nil {
-        FleetOptionButtons(question: question, options: options)
+        FleetOptionButtons(question: question, options: options, inlineAnswerDraft: $inlineAnswerDraft)
           .disabled(busy || offline)
       }
+      Button(inlineAnswerDraft == nil ? "Custom answer…" : "Hide custom") {
+        if inlineAnswerDraft != nil {
+          inlineAnswerDraft = nil
+        } else {
+          inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+            label: nil,
+            headline: question.decisionHeadline ?? question.title
+          )
+        }
+      }
+      .buttonStyle(.borderless).font(.system(size: 10))
+      .disabled(busy || offline)
       Button("Dismiss") { Task { await fleet.dismiss(question) } }
         .buttonStyle(.borderless).font(.system(size: 10))
         .disabled(busy || offline)
@@ -130,11 +143,27 @@ struct FleetDetailScreen: View {
       Spacer(minLength: 0)
       if busy { ProgressView().controlSize(.small) }
     }
+    if let draftConfig = inlineAnswerDraft {
+      NeedsYouInlineAnswerComposer(
+        draftConfig: draftConfig,
+        isBusy: busy,
+        onSubmit: { answer in
+          inlineAnswerDraft = nil
+          Task { await fleet.answer(question, option: answer) }
+        },
+        onCancel: {
+          inlineAnswerDraft = nil
+        }
+      )
+    }
     if let note = fleet.notes[question.id] {
       FleetNoteRow(note: note) { fleet.clearNote(question.id) }
     }
 
     FleetReplyBox(item: item, target: FleetReplyTarget.of(question), risky: question.risky)
+      .onChange(of: question.id) { _, _ in
+        inlineAnswerDraft = nil
+      }
   }
 
   // MARK: - Thread

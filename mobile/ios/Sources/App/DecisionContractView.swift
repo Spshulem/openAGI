@@ -146,9 +146,13 @@ enum DecisionContract {
             seen.formUnion(keys)
             let recommended = action.recommended || option?.recommended == true || isRecommendedKey(keys)
             let bypass = action.adminBypass || option?.adminBypass == true
+            let reqInput = action.requiresInput ?? option?.requiresInput
+            let prompt = action.inputPrompt ?? option?.inputPrompt
+            let placeholder = action.inputPlaceholder ?? option?.inputPlaceholder
             out.append(DecisionChoice(
                 action: SupervisorCardAction(op: action.op, label: label, value: action.value ?? option?.value,
-                                             destructive: action.destructive, recommended: recommended, adminBypass: bypass),
+                                             destructive: action.destructive, recommended: recommended, adminBypass: bypass,
+                                             requiresInput: reqInput, inputPrompt: prompt, inputPlaceholder: placeholder),
                 label: label,
                 consequence: clean(option?.consequence),
                 recommended: recommended,
@@ -163,7 +167,9 @@ enum DecisionContract {
             let recommended = option.recommended || isRecommendedKey(keys)
             out.append(DecisionChoice(
                 action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
-                                             recommended: recommended, adminBypass: option.adminBypass),
+                                             recommended: recommended, adminBypass: option.adminBypass,
+                                             requiresInput: option.requiresInput, inputPrompt: option.inputPrompt,
+                                             inputPlaceholder: option.inputPlaceholder),
                 label: option.label,
                 consequence: clean(option.consequence),
                 recommended: recommended,
@@ -219,7 +225,9 @@ enum DecisionContract {
             let recommended = option.recommended || (!recommendedKey.isEmpty && (recommendedKey == key || recommendedKey == identity(option.label)))
             out.append(DecisionChoice(
                 action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
-                                             recommended: recommended, adminBypass: option.adminBypass),
+                                             recommended: recommended, adminBypass: option.adminBypass,
+                                             requiresInput: option.requiresInput, inputPrompt: option.inputPrompt,
+                                             inputPlaceholder: option.inputPlaceholder),
                 label: option.label,
                 consequence: clean(option.consequence),
                 recommended: recommended,
@@ -375,11 +383,19 @@ struct DecisionChoiceButton: View {
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(choice.label)
-                    .font(.subheadline.weight(choice.recommended ? .semibold : .medium))
-                    .foregroundStyle(choice.recommended ? Color.white : (enabled ? Theme.ink : Theme.muted))
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Text(choice.label)
+                        .font(.subheadline.weight(choice.recommended ? .semibold : .medium))
+                        .foregroundStyle(choice.recommended ? Color.white : (enabled ? Theme.ink : Theme.muted))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if choice.action.needsCustomInput {
+                        Image(systemName: "pencil.line")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(choice.recommended ? Color.white.opacity(0.9) : Theme.muted)
+                            .accessibilityHidden(true)
+                    }
+                }
                 // Said once, in the button's accessibility value.
                 if choice.recommended {
                     DecisionRecommendedTag(onFilled: true)

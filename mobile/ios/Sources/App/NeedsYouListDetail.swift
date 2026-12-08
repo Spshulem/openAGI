@@ -220,6 +220,160 @@ struct NeedsYouRowLabel: View {
     }
 }
 
+extension SupervisorCardAction {
+    /// True when tapping this button should open the guided Answer Composer
+    /// rather than firing the placeholder label verbatim.
+    var needsCustomInput: Bool {
+        NeedsYouInputDetector.requiresCustomInput(label: label, explicitFlag: requiresInput)
+    }
+}
+
+/// Request state for presenting the guided Answer Composer sheet on iOS.
+struct NeedsYouAnswerComposerRequest: Identifiable, Equatable {
+    let id: String
+    let card: SupervisorCard
+    let action: SupervisorCardAction?
+
+    init(card: SupervisorCard, action: SupervisorCardAction? = nil) {
+        self.id = "\(card.id)::\(action?.label ?? "__custom__")"
+        self.card = card
+        self.action = action
+    }
+
+    var prompt: String {
+        NeedsYouInputDetector.suggestedPrompt(for: action?.label, explicitPrompt: action?.inputPrompt)
+    }
+
+    var placeholder: String {
+        if let explicit = action?.inputPlaceholder?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        return NeedsYouInputDetector.suggestedPlaceholder(
+            for: action?.label ?? "",
+            headline: card.decisionHeadline ?? card.headline
+        )
+    }
+
+    var contextSummary: String? {
+        let candidates = [
+            card.decisionView?.decision.question,
+            card.brief?.decision,
+            card.decisionFact,
+            card.summary,
+            card.brief?.currentState,
+            card.agentSummary,
+        ]
+        for raw in candidates {
+            if let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+}
+
+/// Guided Answer Composer sheet shown when the owner taps an input-seeking
+/// decision button (e.g., "Choose a domain") or "Type custom answer…".
+struct NeedsYouAnswerComposerSheet: View {
+    let request: NeedsYouAnswerComposerRequest
+    let isBusy: Bool
+    let onSend: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+
+    private var trimmedDraft: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(request.card.decisionHeadline ?? request.card.headline)
+                            .font(.headline)
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let context = request.contextSummary {
+                            Text(context)
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(request.prompt)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        TextField(request.placeholder, text: $draft, axis: .vertical)
+                            .lineLimit(3...8)
+                            .focused($isFocused)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(false)
+                            .padding(12)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Theme.edge, lineWidth: 1)
+                            )
+                            .accessibilityIdentifier("needs-you-answer-input")
+                    }
+
+                    Button {
+                        guard !trimmedDraft.isEmpty else { return }
+                        onSend(trimmedDraft)
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isBusy {
+                                ProgressView()
+                                    .tint(.white)
+                            } else {
+                                Text("Send Answer")
+                                    .font(.headline)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(trimmedDraft.isEmpty || isBusy ? Theme.muted.opacity(0.35) : Theme.live)
+                        )
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(trimmedDraft.isEmpty || isBusy)
+                    .accessibilityIdentifier("needs-you-answer-send")
+                }
+                .padding(16)
+            }
+            .background(Theme.canvas)
+            .navigationTitle("Your Answer")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                        .accessibilityIdentifier("needs-you-answer-cancel")
+                }
+            }
+            .onAppear {
+                isFocused = true
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .accessibilityIdentifier("needs-you-answer-composer")
+    }
+}
+
 /// The one decision screen: pushed on iPhone, beside the list when wide.
 struct NeedsYouDetailView: View {
     /// Nil once the decision was answered or dismissed elsewhere.
@@ -233,6 +387,7 @@ struct NeedsYouDetailView: View {
     var onOpenAgentChat: ((SupervisorCard) -> Void)? = nil
 
     @State private var showsPlan = false
+    @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
 
     var body: some View {
         Group {
@@ -247,7 +402,32 @@ struct NeedsYouDetailView: View {
             }
         }
         .modifier(DecisionTitle(isShown: showsTitle))
+        .onChange(of: card?.id) { _, _ in
+            pendingAnswerRequest = nil
+        }
+        .sheet(item: $pendingAnswerRequest) { request in
+            NeedsYouAnswerComposerSheet(
+                request: request,
+                isBusy: isBusy,
+                onSend: { answer in
+                    let customAction = SupervisorCardAction(op: "answer", label: answer, value: answer)
+                    pendingAnswerRequest = nil
+                    onAct(request.card, customAction)
+                },
+                onCancel: {
+                    pendingAnswerRequest = nil
+                }
+            )
+        }
         .accessibilityIdentifier("needs-you-detail")
+    }
+
+    private func handleDecisionTap(_ card: SupervisorCard, action: SupervisorCardAction) {
+        if action.needsCustomInput {
+            pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: action)
+        } else {
+            onAct(card, action)
+        }
     }
 
     private func content(_ card: SupervisorCard) -> some View {
@@ -348,11 +528,18 @@ struct NeedsYouDetailView: View {
         Section {
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                 DecisionChoiceButton(choice: choice, enabled: !isBusy, fullWidth: true) {
-                    onAct(card, choice.action)
+                    handleDecisionTap(card, action: choice.action)
                 }
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("needs-you-action-\(index)")
             }
+            Button {
+                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: nil)
+            } label: {
+                Label("Type custom answer…", systemImage: "square.and.pencil")
+            }
+            .disabled(isBusy)
+            .accessibilityIdentifier("needs-you-custom-answer")
             if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
                 Button {
                     onOpenAgentChat(card)
@@ -460,14 +647,30 @@ struct NeedsYouDetailView: View {
         Section {
             ForEach(Array(actions.decisions.enumerated()), id: \.offset) { index, action in
                 Button {
-                    onAct(card, action)
+                    handleDecisionTap(card, action: action)
                 } label: {
-                    Text(action.label)
-                        .fontWeight(index == 0 && !card.risky ? .semibold : .regular)
+                    HStack {
+                        Text(action.label)
+                            .fontWeight(index == 0 && !card.risky ? .semibold : .regular)
+                        if action.needsCustomInput {
+                            Spacer()
+                            Image(systemName: "pencil.line")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 }
                 .disabled(isBusy)
                 .accessibilityIdentifier("needs-you-action-\(index)")
             }
+            Button {
+                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: nil)
+            } label: {
+                Label("Type custom answer…", systemImage: "square.and.pencil")
+            }
+            .disabled(isBusy)
+            .accessibilityIdentifier("needs-you-custom-answer")
             if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
                 Button {
                     onOpenAgentChat(card)
