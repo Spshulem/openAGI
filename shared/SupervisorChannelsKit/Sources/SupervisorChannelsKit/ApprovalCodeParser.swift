@@ -62,6 +62,9 @@ public enum ApprovalCodeParser {
 
     private static func cleanLabel(_ raw: String) -> String? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sentenceBreak = s.range(of: ". ") {
+            s = String(s[..<sentenceBreak.lowerBound])
+        }
         // Drop trailing boilerplate clauses that add noise to button labels.
         let stripPatterns = [
             #"(?i),?\s*queued behind its active turn\.?$"#,
