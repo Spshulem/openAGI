@@ -3,6 +3,7 @@ import Foundation
 /// Finds the Supervisor's answer to a message sent from the Watch. The hub
 /// tags every reply with the turn id it answers, so this matches by that id,
 /// never by text.
+@MainActor
 enum WatchReplyFinder {
     /// The text for the Watch: plain words (no markdown marks to read aloud),
     /// at most `limit` characters.
@@ -19,7 +20,7 @@ enum WatchReplyFinder {
         return plain.count > limit ? String(plain.prefix(limit - 1)) + "…" : plain
     }
 
-    static func plainText(_ markdown: String) -> String {
+    nonisolated static func plainText(_ markdown: String) -> String {
         var text = markdown
         for mark in ["**", "__", "`"] { text = text.replacingOccurrences(of: mark, with: "") }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map { line -> String in
