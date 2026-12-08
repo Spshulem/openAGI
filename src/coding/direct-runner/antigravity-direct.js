@@ -18,12 +18,11 @@ export function buildAntigravitySpawnArgs({
   sessionId = null,
   model = null,
   effort = null,
-  mode = "accept-edits"
+  mode = "accept-edits",
+  text = null
 } = {}) {
   const args = [
-    "--print",
-    "--output-format", "stream-json",
-    "--input-format", "stream-json"
+    "--output-format", "stream-json"
   ];
   if (sessionId) args.push("--conversation", String(sessionId));
   if (model) args.push("--model", String(model));
@@ -31,6 +30,12 @@ export function buildAntigravitySpawnArgs({
   const resolvedMode = mode === undefined ? "accept-edits" : mode;
   if (typeof resolvedMode === "string" && resolvedMode.trim()) {
     args.push("--mode", resolvedMode.trim());
+  }
+  // In real `agy`, `--print` takes the prompt string as its argument (`--print <prompt>`).
+  // Placing `--print` before `--output-format` makes `agy` treat "--output-format" as the
+  // prompt and exit with code 2. Put `--print` last with the prompt text.
+  if (typeof text === "string") {
+    args.push("--print", text);
   }
   return args;
 }
@@ -45,7 +50,13 @@ function defaultSpawnAntigravityTransport({
   effort = null,
   mode = "accept-edits"
 }) {
-  const args = buildAntigravitySpawnArgs({ sessionId, model, effort, mode });
+  const args = buildAntigravitySpawnArgs({
+    sessionId,
+    model,
+    effort,
+    mode,
+    text: String(text ?? "")
+  });
   const useProcessGroup = process.platform !== "win32";
   const resolvedBinary = resolveHarnessBinary(binary, env);
 
@@ -121,11 +132,9 @@ function defaultSpawnAntigravityTransport({
     }
   };
 
-  writeStdinLine({
-    type: "user",
-    message: { role: "user", content: String(text ?? "") },
-    ...(sessionId ? { conversationId: sessionId, session_id: sessionId } : {})
-  });
+  // `agy --output-format stream-json --print <prompt>` receives the prompt via `--print`;
+  // close stdin immediately so it never hangs waiting for interactive input.
+  try { child.stdin?.end?.(); } catch {}
 
   return {
     send(msg) {
@@ -204,6 +213,10 @@ function extractFrameSessionId(msg) {
     ?? msg?.session_id
     ?? msg?.sessionId
     ?? msg?.conversation?.id
+    ?? msg?.step_update?.conversation_id
+    ?? msg?.step_update?.conversationId
+    ?? msg?.result?.conversation_id
+    ?? msg?.result?.conversationId
     ?? msg?.data?.conversationId
     ?? null;
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
@@ -323,6 +336,66 @@ export class AntigravityDirectDriver {
         }
 
         const msgType = String(msg.type ?? "").toLowerCase();
+        const agyEvent = String(msg.event ?? "").toLowerCase();
+
+        // Native `agy --output-format stream-json` frames use top-level `event`:
+        //   {"event":"init","conversation_id":"...","init":{...}}
+        //   {"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"...","state":"ACTIVE"|"DONE"}}
+        //   {"event":"result","result":{"conversation_id":"...","status":"SUCCESS"|"ERROR","response":"...","error":"..."}}
+        if (agyEvent === "init") {
+          markPromptConfirmed();
+          return;
+        }
+        if (agyEvent === "step_update" && msg.step_update && typeof msg.step_update === "object") {
+          markPromptConfirmed();
+          const step = msg.step_update;
+          const stepType = String(step.step_type ?? "").toLowerCase();
+          if (stepType === "agent_response" || stepType === "assistant" || stepType === "planner_response") {
+            const chunk = typeof step.text_delta === "string"
+              ? step.text_delta
+              : (typeof step.text === "string" ? step.text : "");
+            if (chunk) {
+              const safeDelta = redactor.push(chunk);
+              if (safeDelta) {
+                onDelta({ delta: safeDelta, text: redactor.text(), sessionId: activeSessionId });
+              }
+            }
+          }
+          return;
+        }
+        if (agyEvent === "result" && msg.result && typeof msg.result === "object") {
+          markPromptConfirmed();
+          const r = msg.result;
+          const status = String(r.status ?? "").toUpperCase();
+          const finishedReason = String(r.finished_reason ?? "").toLowerCase();
+          const isErr = status === "ERROR" || finishedReason === "error" || (typeof r.error === "string" && r.error.trim().length > 0);
+          if (isErr) {
+            finished = true;
+            const errText = redactCodingText(String(r.error ?? r.message ?? status ?? "antigravity_turn_failed")).text;
+            const err = new Error(errText || "antigravity_turn_failed");
+            err.promptSubmitted = true;
+            rejectTurn(err);
+            return;
+          }
+          if (typeof r.response === "string" && r.response && !redactor.raw) {
+            redactor.push(r.response);
+          }
+          const flushed = redactor.flush();
+          if (flushed.delta) {
+            onDelta({ delta: flushed.delta, text: flushed.text, sessionId: activeSessionId });
+          }
+          finished = true;
+          resolveTurn({
+            text: flushed.text,
+            ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
+            nativeSessionId: activeSessionId,
+            resumeCommand: activeSessionId ? `agy --conversation ${activeSessionId}` : null,
+            interrupted: interrupted || r.interrupted === true,
+            promptSubmitted: true
+          });
+          return;
+        }
+
         if (["assistant", "planner_response", "stream_event", "delta", "content_block_delta", "text_delta", "result", "turn_completed", "done"].includes(msgType)) {
           markPromptConfirmed();
         }
