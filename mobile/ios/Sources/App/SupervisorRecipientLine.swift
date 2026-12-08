@@ -22,24 +22,36 @@ struct SupervisorRecipientLine: View {
                 button: ("Dismiss", "xmark", onDismissDropped, "supervisor-recipient-dismiss")
             )
             .accessibilityIdentifier("supervisor-recipient-dropped")
+        } else if recipient.kind == .thread {
+            let chipText = "Replying to \(recipient.subject ?? "agent")"
+            row(
+                icon: "arrowshape.turn.up.left.fill",
+                text: chipText,
+                tint: Theme.live,
+                button: ("Stop replying about \(recipient.subject ?? "this item")", "xmark.circle.fill", onClear, "supervisor-recipient-clear"),
+                chipStyled: true
+            )
+            .accessibilityIdentifier("supervisor-recipient")
         } else if recipient.kind != .general {
             row(
-                icon: recipient.kind == .card ? "arrowshape.turn.up.left.fill" : "terminal",
+                icon: "arrowshape.turn.up.left.fill",
                 text: recipient.label,
                 tint: Theme.live,
-                button: ("Stop replying about \(recipient.subject ?? "this item")", "xmark.circle.fill", onClear, "supervisor-recipient-clear")
+                button: ("Stop replying about \(recipient.subject ?? "this item")", "xmark.circle.fill", onClear, "supervisor-recipient-clear"),
+                chipStyled: false
             )
             .accessibilityIdentifier("supervisor-recipient")
         } else if showsGeneral {
             // A decision is on screen but not attached: say so, so a general
             // question is never read as an answer to it.
-            row(icon: "binoculars", text: "\(recipient.label) · no decision attached", tint: Theme.muted, button: nil)
+            row(icon: "binoculars", text: "\(recipient.label) · no decision attached", tint: Theme.muted, button: nil, chipStyled: false)
                 .accessibilityIdentifier("supervisor-recipient")
         }
     }
 
     private func row(icon: String, text: String, tint: Color,
-                     button: (label: String, symbol: String, action: () -> Void, id: String)?) -> some View {
+                     button: (label: String, symbol: String, action: () -> Void, id: String)?,
+                     chipStyled: Bool = false) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -69,8 +81,20 @@ struct SupervisorRecipientLine: View {
                 .accessibilityIdentifier(button.id)
             }
         }
-        .padding(.leading, 4)
+        .padding(.leading, chipStyled ? 10 : 4)
         .frame(minHeight: button == nil ? 28 : 44)
+        .background {
+            if chipStyled {
+                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                    .fill(Theme.surfaceFill)
+            }
+        }
+        .overlay {
+            if chipStyled {
+                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            }
+        }
         .accessibilityElement(children: .contain)
     }
 }

@@ -240,17 +240,30 @@ enum WorkspaceSiblingThreads {
 }
 
 enum CodingImportSources {
+    static let all: [String] = [
+        "paseo",
+        "conductor",
+        "codex",
+        "claude",
+        "antigravity",
+        "opencode"
+    ]
+
     static func selected(
         paseo: Bool,
         conductor: Bool,
         codex: Bool,
-        claude: Bool
+        claude: Bool,
+        antigravity: Bool = false,
+        opencode: Bool = false
     ) -> [String] {
         var sources: [String] = []
         if paseo { sources.append("paseo") }
         if conductor { sources.append("conductor") }
         if codex { sources.append("codex") }
         if claude { sources.append("claude") }
+        if antigravity { sources.append("antigravity") }
+        if opencode { sources.append("opencode") }
         return sources
     }
 }

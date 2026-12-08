@@ -59,6 +59,29 @@ public struct ChatDeltaFrame: Codable, Sendable, Equatable {
 public struct ChatFinalFrame: Codable, Sendable, Equatable {
     public let reply: String?
     public let session: ChatSessionFrame?
+    public let dispatchedAgents: [DispatchedAgentRef]?
+
+    public init(reply: String?, session: ChatSessionFrame? = nil, dispatchedAgents: [DispatchedAgentRef]? = nil) {
+        self.reply = reply
+        self.session = session
+        self.dispatchedAgents = dispatchedAgents
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case reply, session, dispatchedAgents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        reply = try? c.decodeIfPresent(String.self, forKey: .reply)
+        session = try? c.decodeIfPresent(ChatSessionFrame.self, forKey: .session)
+        if let rawAgents = (try? c.decodeIfPresent([Lenient<DispatchedAgentRef>].self, forKey: .dispatchedAgents)) ?? nil {
+            let valid = rawAgents.compactMap(\.value)
+            dispatchedAgents = valid.isEmpty ? nil : valid
+        } else {
+            dispatchedAgents = nil
+        }
+    }
 }
 
 public struct ChatFailureFrame: Codable, Sendable, Equatable {

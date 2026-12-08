@@ -73,6 +73,7 @@ struct SupervisorView: View {
     @State private var showsAllBanners = false
     @State private var retriedContextOpenKey: String? = nil
     @State private var droppedTitles: [String: String] = [:]
+    @State private var dispatchedAgentTitles: [String: String] = [:]
     // "Since you last looked" (GET /fleet/api/catch-up), refetched at most
     // every two minutes; nil from a hub without it.
     @State private var catchUp: SupervisorCatchUp?
@@ -763,6 +764,12 @@ struct SupervisorView: View {
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
                     onExternalScrollConsumed()
+                },
+                onOpenAgentThread: { thread in
+                    openDirectConversation(thread)
+                },
+                onReplyToAgent: { ref in
+                    replyToDispatchedAgent(ref)
                 }
             )
             .id(conversation.identity)
@@ -1036,6 +1043,7 @@ struct SupervisorView: View {
             },
             threadTitle: { key in
                 state?.snapshot?.threads.first(where: { $0.key == key }).map(SupervisorFormat.name)
+                    ?? dispatchedAgentTitle(forKey: key)
             }
         )
     }
@@ -1065,9 +1073,18 @@ struct SupervisorView: View {
         if let dropped = deckFocus.droppedCardID, let title = droppedTitles[dropped] { titles[dropped] = title }
         if let focused = deckFocus.focusedCardID, let title = droppedTitles[focused], titles[focused] == nil { titles[focused] = title }
         droppedTitles = titles
+        let liveThreadKeys: Set<String>? = state?.snapshot.map { snapshot in
+            var keys = Set(snapshot.threads.map(\.key))
+            for message in conversation.messages {
+                for ref in message.dispatchedAgents ?? [] {
+                    keys.insert(ref.threadKey)
+                }
+            }
+            return keys
+        }
         deckFocus.reconcile(liveIDs: displayedCards.map(\.id), previousIDs: previousIDs,
                             openIDs: Set(activeCards.map(\.id)),
-                            liveThreadKeys: state?.snapshot.map { Set($0.threads.map(\.key)) })
+                            liveThreadKeys: liveThreadKeys)
         applyFocus()
     }
 
@@ -1102,6 +1119,31 @@ struct SupervisorView: View {
             deckFocus.focus(threadKey: thread.key)
             applyFocus()
         }
+        conversation.requestComposerFocus()
+    }
+
+    private func dispatchedAgentTitle(forKey key: String) -> String? {
+        if let saved = dispatchedAgentTitles[key], !saved.isEmpty { return saved }
+        for message in conversation.messages.reversed() {
+            if let ref = message.dispatchedAgents?.first(where: { $0.threadKey == key }),
+               let title = ref.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty {
+                return title
+            }
+        }
+        return nil
+    }
+
+    private func replyToDispatchedAgent(_ ref: DispatchedAgentRef) {
+        if let title = ref.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            dispatchedAgentTitles[ref.threadKey] = title
+        }
+        openThread = nil
+        activeSheet = nil
+        directConversationRoute = nil
+        model.workspaceChannel = .general
+        deckFocus.focus(threadKey: ref.threadKey)
+        applyFocus()
         conversation.requestComposerFocus()
     }
 

@@ -217,7 +217,7 @@ struct CodingProjectsView: View {
                 Section {
                     Toggle("Show Archived", isOn: $includeArchived)
                     if visibleChats.isEmpty && !loading {
-                        Text("No chats yet. Tap Import to bring in Paseo, Conductor, Codex, or Claude history.")
+                        Text("No chats yet. Tap Import to bring in Paseo, Conductor, Codex, Claude Code, Antigravity, or OpenCode history.")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
                     } else {
@@ -650,6 +650,8 @@ struct CodingImportSheet: View {
     @State private var includeConductor = true
     @State private var includeCodex = true
     @State private var includeClaude = true
+    @State private var includeAntigravity = true
+    @State private var includeOpenCode = true
     @State private var includeArchived = true
     @State private var preview: CodingImportPreview? = nil
     @State private var busy = false
@@ -660,7 +662,9 @@ struct CodingImportSheet: View {
             paseo: includePaseo,
             conductor: includeConductor,
             codex: includeCodex,
-            claude: includeClaude
+            claude: includeClaude,
+            antigravity: includeAntigravity,
+            opencode: includeOpenCode
         )
     }
 
@@ -671,6 +675,8 @@ struct CodingImportSheet: View {
                 Toggle("Conductor", isOn: $includeConductor)
                 Toggle("Codex", isOn: $includeCodex)
                 Toggle("Claude Code", isOn: $includeClaude)
+                Toggle("Antigravity", isOn: $includeAntigravity)
+                Toggle("OpenCode", isOn: $includeOpenCode)
                 Toggle("Include Archived", isOn: $includeArchived)
             }
 
