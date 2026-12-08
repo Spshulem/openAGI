@@ -26,6 +26,8 @@ const MAX_LOCAL_FILES_DEFAULT = 600;
 const LOCAL_SCAN_COOLDOWN_MS = 60_000;
 const REMOTE_EMBED_BACKOFF_MS = 2 * 60_000;
 const SEARCH_EMBED_TIMEOUT_MS = 2_000;
+const INDEX_WRITE_BATCH_SIZE = 16;
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 function raceWithTimeout(promise, timeoutMs) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
@@ -558,24 +560,34 @@ function readBoundedTail(filePath, maxBytes = TRANSCRIPT_WINDOW_BYTES) {
   }
 }
 
-function collectLocalTranscriptFiles(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT) {
+async function collectLocalTranscriptFilesAsync(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT, { isClosed = () => false } = {}) {
   const roots = [
     { dir: path.join(homeDir, ".codex", "sessions"), provider: "codex", archived: false },
     { dir: path.join(homeDir, ".codex", "archived_sessions"), provider: "codex", archived: true },
     { dir: path.join(homeDir, ".claude", "projects"), provider: "claude", archived: false }
   ];
   const files = [];
-  const walk = (dirPath, provider, archived, depth = 0) => {
-    if (depth > 6) return;
+  let opsSinceYield = 0;
+  const maybeYield = async () => {
+    opsSinceYield += 1;
+    if (opsSinceYield >= 32) {
+      opsSinceYield = 0;
+      await yieldToEventLoop();
+    }
+  };
+  const walk = async (dirPath, provider, archived, depth = 0) => {
+    if (depth > 6 || isClosed()) return;
     let entries;
     try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
+      if (isClosed()) return;
       const full = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
         // Match src/fleet/sources/claude.js: only enumerate top-level project transcripts
         // (~/.claude/projects/<slug>/*.jsonl), never nested <session-id>/subagents/*.jsonl workers.
         if (provider === "claude" && (depth >= 1 || entry.name === "subagents")) continue;
-        walk(full, provider, archived, depth + 1);
+        await maybeYield();
+        await walk(full, provider, archived, depth + 1);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         const match = entry.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
         const sessionId = match ? match[1] : entry.name.slice(0, -6);
@@ -585,10 +597,14 @@ function collectLocalTranscriptFiles(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT
             files.push({ filePath: full, sessionId, provider, archived, mtimeMs: st.mtimeMs, size: st.size });
           }
         } catch { /* ignore */ }
+        await maybeYield();
       }
     }
   };
-  for (const r of roots) walk(r.dir, r.provider, r.archived, 0);
+  for (const r of roots) {
+    if (isClosed()) break;
+    await walk(r.dir, r.provider, r.archived, 0);
+  }
   files.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (Number(a.archived) - Number(b.archived)) || (b.size - a.size));
   const deduped = [];
   const seenIds = new Set();
@@ -1097,15 +1113,20 @@ export class FleetSessionIndex {
         vector_json = excluded.vector_json,
         updated_at = excluded.updated_at
     `);
-    this.db.exec("BEGIN");
-    try {
-      for (let i = 0; i < needed.length; i += 1) {
-        stmt.run(needed[i].key, usedEmbedderName, needed[i].hash, JSON.stringify(vectors[i]), ts);
+    for (let offset = 0; offset < needed.length; offset += INDEX_WRITE_BATCH_SIZE) {
+      if (this.closed || !this.db) break;
+      const end = Math.min(needed.length, offset + INDEX_WRITE_BATCH_SIZE);
+      this.db.exec("BEGIN");
+      try {
+        for (let i = offset; i < end; i += 1) {
+          stmt.run(needed[i].key, usedEmbedderName, needed[i].hash, JSON.stringify(vectors[i]), ts);
+        }
+        this.db.exec("COMMIT");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw err;
       }
-      this.db.exec("COMMIT");
-    } catch (err) {
-      try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
-      throw err;
+      if (end < needed.length) await yieldToEventLoop();
     }
     return needed.length;
   }
@@ -1123,7 +1144,9 @@ export class FleetSessionIndex {
       ? this.memoryRows.get(k)
       : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(k)));
     const records = [];
-    for (const thread of list) {
+    for (let i = 0; i < list.length; i += 1) {
+      if (this.closed) return { scanned: records.length, updated: 0, embedded: 0 };
+      const thread = list[i];
       if (!thread?.key) continue;
       const existing = readRow(thread.key);
       const preservedInitialPrompt = existing?.meta?.initialOwnerPrompt
@@ -1133,34 +1156,52 @@ export class FleetSessionIndex {
         ? { ...thread, meta: { ...(thread.meta ?? {}), aliases: existing.meta.aliases } }
         : thread;
       records.push(auditSessionRecord(mergedThread, { cards, activeWork, preservedInitialPrompt }));
+      if ((i + 1) % INDEX_WRITE_BATCH_SIZE === 0 && i + 1 < list.length) {
+        await yieldToEventLoop();
+      }
     }
 
     let updated = 0;
     if (this.fallback || !this.db) {
-      for (const rec of records) {
-        if (this._upsertRowSync(rec)) updated += 1;
-      }
-      if (updated > 0) this._persistFallback();
-    } else if (records.length > 0) {
-      this.db.exec("BEGIN");
-      try {
-        for (const rec of records) {
-          if (this._upsertRowSync(rec)) updated += 1;
+      for (let i = 0; i < records.length; i += 1) {
+        if (this.closed) break;
+        if (this._upsertRowSync(records[i])) updated += 1;
+        if ((i + 1) % INDEX_WRITE_BATCH_SIZE === 0 && i + 1 < records.length) {
+          await yieldToEventLoop();
         }
-        this.db.exec("COMMIT");
-      } catch (err) {
-        try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
-        throw err;
+      }
+      if (updated > 0 && !this.closed) this._persistFallback();
+    } else if (records.length > 0) {
+      // Chunk SQLite + FTS5 writes into small transactions and yield between
+      // batches so large scans never starve /health or HTTP requests.
+      for (let offset = 0; offset < records.length; offset += INDEX_WRITE_BATCH_SIZE) {
+        if (this.closed || !this.db) break;
+        const batch = records.slice(offset, offset + INDEX_WRITE_BATCH_SIZE);
+        this.db.exec("BEGIN");
+        try {
+          for (const rec of batch) {
+            if (this._upsertRowSync(rec)) updated += 1;
+          }
+          this.db.exec("COMMIT");
+        } catch (err) {
+          try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+          throw err;
+        }
+        if (offset + INDEX_WRITE_BATCH_SIZE < records.length) {
+          await yieldToEventLoop();
+        }
       }
     }
 
+    if (this.closed) return { scanned: records.length, updated, embedded: 0 };
     const embedded = await this._ensureEmbeddings(records, { embedBudget });
     return { scanned: records.length, updated, embedded };
   }
 
   // Paseo-inspired mtime-cached local transcript scanner: indexes ~/.codex/sessions,
   // ~/.codex/archived_sessions, and ~/.claude/projects incrementally without
-  // re-reading unchanged files.
+  // re-reading unchanged files, yielding between files and batching FTS5 writes
+  // so Node's event loop stays responsive.
   async refreshLocalTranscripts({ homeDir = os.homedir(), paseoByNativeId = new Map(), maxFiles = MAX_LOCAL_FILES_DEFAULT, force = false, embedBudget = 25 } = {}) {
     await this.ready;
     if (this.closed) return { scanned: 0, updated: 0, skippedCached: 0, embedded: 0 };
@@ -1168,7 +1209,8 @@ export class FleetSessionIndex {
     if (!force && this.lastLocalScanAt && now - this.lastLocalScanAt < LOCAL_SCAN_COOLDOWN_MS) {
       return { scanned: 0, updated: 0, skippedCached: 0, embedded: 0, cached: true };
     }
-    const files = collectLocalTranscriptFiles(homeDir, maxFiles);
+    const files = await collectLocalTranscriptFilesAsync(homeDir, maxFiles, { isClosed: () => this.closed });
+    if (this.closed) return { scanned: 0, updated: 0, skippedCached: 0, embedded: 0 };
     const cachedMeta = new Map();
     const persistedPaseoByNativeKey = new Map();
     if (this.fallback || !this.db) {
@@ -1199,12 +1241,14 @@ export class FleetSessionIndex {
 
     let updated = 0;
     let skippedCached = 0;
+    let fallbackDirty = false;
     const touchedRecords = [];
     const deleteObsoleteKeySync = (oldKey) => {
       if (!oldKey) return;
       if (this.fallback || !this.db) {
         this.memoryRows.delete(oldKey);
         this.memoryEmbeddings.delete(oldKey);
+        fallbackDirty = true;
       } else {
         this.db.prepare(`DELETE FROM sessions WHERE key = ?`).run(oldKey);
         this.db.prepare(`DELETE FROM sessions_fts WHERE key = ?`).run(oldKey);
@@ -1215,8 +1259,28 @@ export class FleetSessionIndex {
       for (const oldKey of obsoleteKeys) {
         if (oldKey && oldKey !== rec.key) deleteObsoleteKeySync(oldKey);
       }
-      if (this._upsertRowSync(rec, fileMeta)) updated += 1;
+      if (this._upsertRowSync(rec, fileMeta)) {
+        updated += 1;
+        fallbackDirty = true;
+      }
       touchedRecords.push(rec);
+    };
+    const flushBatch = async (batch) => {
+      if (!batch.length || this.closed) return;
+      if (this.fallback || !this.db) {
+        for (const item of batch) writeRecord(item.record, item.fileMeta, item.obsoleteKeys);
+      } else {
+        this.db.exec("BEGIN");
+        try {
+          for (const item of batch) writeRecord(item.record, item.fileMeta, item.obsoleteKeys);
+          this.db.exec("COMMIT");
+        } catch (err) {
+          try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+          throw err;
+        }
+      }
+      batch.length = 0;
+      await yieldToEventLoop();
     };
 
     const readRow = (k) => (this.fallback || !this.db
@@ -1256,7 +1320,9 @@ export class FleetSessionIndex {
     }
 
     const pendingWrites = [];
+    let skippedSinceYield = 0;
     for (const group of groupsByKey.values()) {
+      if (this.closed) break;
       const { key, siblingNativeKeys, siblingPrevKeys } = group;
       const { file, linked, nativeKey, prev, preservedPaseoKey } = group.primary;
       const prevRow = readRow(key);
@@ -1275,10 +1341,18 @@ export class FleetSessionIndex {
         && !missingAlias
       ) {
         skippedCached += 1;
+        skippedSinceYield += 1;
+        if (skippedSinceYield >= INDEX_WRITE_BATCH_SIZE * 2) {
+          skippedSinceYield = 0;
+          await yieldToEventLoop();
+        }
         continue;
       }
       const sample = readBoundedTail(file.filePath);
-      if (!sample?.text) continue;
+      if (!sample?.text) {
+        await yieldToEventLoop();
+        continue;
+      }
       const { initialUserPrompt, messages, lastAssistantMessage } = extractTranscriptParts(sample.text);
       if (messages.length === 0 && !initialUserPrompt) continue;
       const oldRow = siblingOldRows[0] ?? null;
@@ -1391,24 +1465,23 @@ export class FleetSessionIndex {
         fileMeta: { transcriptPath: file.filePath, transcriptMtimeMs: sample.mtimeMs, transcriptSize: sample.size },
         obsoleteKeys
       });
-    }
-
-    if (pendingWrites.length > 0) {
-      if (this.fallback || !this.db) {
-        for (const item of pendingWrites) writeRecord(item.record, item.fileMeta, item.obsoleteKeys);
-        if (updated > 0 || pendingWrites.some((w) => w.obsoleteKeys.length > 0)) this._persistFallback();
+      if (pendingWrites.length >= INDEX_WRITE_BATCH_SIZE) {
+        await flushBatch(pendingWrites);
       } else {
-        this.db.exec("BEGIN");
-        try {
-          for (const item of pendingWrites) writeRecord(item.record, item.fileMeta, item.obsoleteKeys);
-          this.db.exec("COMMIT");
-        } catch (err) {
-          try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
-          throw err;
-        }
+        // Yield after every disk transcript read + parse so /health and HTTP
+        // routes remain responsive even during large initial scans.
+        await yieldToEventLoop();
       }
     }
 
+    if (pendingWrites.length > 0 && !this.closed) {
+      await flushBatch(pendingWrites);
+    }
+    if ((this.fallback || !this.db) && fallbackDirty && !this.closed) {
+      this._persistFallback();
+    }
+
+    if (this.closed) return { scanned: files.length, updated, skippedCached, embedded: 0 };
     this.lastLocalScanAt = now;
     const embedded = await this._ensureEmbeddings(touchedRecords, { embedBudget });
     return { scanned: files.length, updated, skippedCached, embedded };
@@ -1441,7 +1514,20 @@ export class FleetSessionIndex {
         if (hits > 0) ftsRanks.set(row.key, { rank: 1, lexicalScore: hits / Math.max(1, terms.length), exact: hay.includes(qLower) });
       }
     } else {
-      for (const row of this.db.prepare(`SELECT * FROM sessions`).all()) {
+      // Omit transcript_excerpt during full metadata scan so multi-hundred-MB
+      // session-index.db files don't deserialize every transcript into memory;
+      // excerpts are loaded on demand only for matched candidateKeys below.
+      const metaRows = this.db.prepare(`
+        SELECT
+          key, fingerprint, kind, provider, title, repo, workspace, branch,
+          pr_refs_json, pr_title, status, live, archived, last_activity_at,
+          job_to_be_done, goal, task_types_json, outcome, deliverables_json,
+          description, transcript_path, transcript_mtime_ms, transcript_size,
+          open_chat_json, meta_json, indexed_at
+        FROM sessions
+        ${includeArchived ? "" : "WHERE archived = 0"}
+      `).all();
+      for (const row of metaRows) {
         const parsed = this._rowFromDb(row);
         if (!includeArchived && parsed.archived) continue;
         allRowsByKey.set(parsed.key, parsed);
@@ -1542,6 +1628,7 @@ export class FleetSessionIndex {
     }
     // Also compute lightweight local hash similarity for any indexed row not yet embedded with a compatible vector.
     if (queryVecHash && allRowsByKey.size <= 1500) {
+      let unembeddedCount = 0;
       for (const [key, rec] of allRowsByKey) {
         if (scoredKeys.has(key)) continue;
         const vec = await this.hashFallback.embed(rec.description || rec.title);
@@ -1549,6 +1636,8 @@ export class FleetSessionIndex {
         if (sim >= minSemanticScore) {
           semanticRanked.push({ key, sim, embedder: hashName });
         }
+        unembeddedCount += 1;
+        if (unembeddedCount % 64 === 0) await yieldToEventLoop();
       }
     }
     semanticRanked.sort((a, b) => b.sim - a.sim);
@@ -1567,6 +1656,17 @@ export class FleetSessionIndex {
         if (matchesExactPr(rec.prRefs, queryPrRefs, prNumberToken)) {
           candidateKeys.add(key);
         }
+      }
+    }
+
+    // Hydrate transcript_excerpt on demand only for matched candidateKeys in SQLite mode.
+    if (!this.fallback && this.db && candidateKeys.size > 0) {
+      const stmt = this.db.prepare(`SELECT transcript_excerpt FROM sessions WHERE key = ?`);
+      for (const key of candidateKeys) {
+        const rec = allRowsByKey.get(key);
+        if (!rec || rec.transcriptExcerpt) continue;
+        const row = stmt.get(key);
+        if (row?.transcript_excerpt) rec.transcriptExcerpt = row.transcript_excerpt;
       }
     }
 

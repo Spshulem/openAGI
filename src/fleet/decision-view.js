@@ -276,6 +276,56 @@ export function isAdminBypassOption(label, decisionText = "") {
 
 export const ADMIN_BYPASS_NOTE = "Admin bypass: merges without the required review";
 
+// Detects open-ended / meta-verb placeholder action labels that ask the owner
+// to supply information instead of naming a concrete choice (e.g. "Choose a
+// domain", "Name Studio owner", "Identify TikTok owner", "Provide API key",
+// "Answer question"). Concrete action choices ("Approve both", "Merge #11295",
+// "Wait for CI", "Review #449", "Open thread") always return false.
+const INPUT_SEEKING_EXACT_RE = /^(?:answer(?:\s+(?:the\s+|this\s+)?questions?)?|reply(?:\s+(?:below|here|with\s+(?:your\s+)?(?:answer|details?|instructions?|guidance|choice|value)))?|type(?:\s+(?:your\s+)?(?:answer|response|reply|value|here))?|custom(?:\s+(?:answer|reply|input|value))?|other)$/i;
+const INPUT_SEEKING_META_VERB_RE = /^(?:choose|pick|select|name|identify|provide|enter|specify|supply|share|tell|give|explain|describe|clarify|decide)\b(?:\s+(.+))?$/i;
+const INPUT_SEEKING_DEFER_EXCEPTION_RE = /^decide\s+(?:later|tomorrow|next\s+\w+)$/i;
+
+export function isInputSeekingActionLabel(label) {
+  const clean = asText(label)
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.…?:!]+$/, "")
+    .trim();
+  if (!clean) return false;
+  if (INPUT_SEEKING_DEFER_EXCEPTION_RE.test(clean)) return false;
+  if (INPUT_SEEKING_EXACT_RE.test(clean)) return true;
+  return INPUT_SEEKING_META_VERB_RE.test(clean);
+}
+
+export function buildInputPlaceholderForAction(label) {
+  const clean = asText(label).trim();
+  if (/\bdomain\b/i.test(clean)) return "e.g. app.example.com";
+  if (/\b(?:url|link|endpoint)\b/i.test(clean)) return "https://…";
+  if (/\b(?:owner|reviewer|assignee|contact|person|lead)\b/i.test(clean)) return "Name or @handle…";
+  if (/\bbranch\b/i.test(clean)) return "e.g. main or feature/…";
+  if (/\bemail\b/i.test(clean)) return "name@company.com";
+  if (/\b(?:key|token|secret|password|credential)\b/i.test(clean)) return "Enter value…";
+  return "Type your answer…";
+}
+
+export function buildInputPromptForAction(label, { headline = null, decisionQuestion = null, decisionFact = null, askContext = null } = {}) {
+  const head = cleanDecisionProse(headline, { max: 140, dropRouting: false });
+  const detail = cleanDecisionProse(decisionQuestion, { max: 220, dropRouting: false })
+    || cleanDecisionProse(decisionFact, { max: 220, dropRouting: false })
+    || cleanDecisionProse(askContext, { max: 220, dropRouting: false });
+  if (head && detail) {
+    const headLower = head.toLowerCase();
+    const detailLower = detail.toLowerCase();
+    if (detailLower.includes(headLower.slice(0, Math.min(28, headLower.length)))) return clamp(detail, 260);
+    if (headLower.includes(detailLower.slice(0, Math.min(28, detailLower.length)))) return clamp(head, 260);
+    return clamp(`${head} — ${detail}`, 280);
+  }
+  if (head) return clamp(head, 240);
+  if (detail) return clamp(detail, 240);
+  const cleanLabel = sentenceCase(asText(label).trim());
+  return cleanLabel ? `Provide your answer for: ${cleanLabel}` : "Type your answer for this decision.";
+}
+
 const MULTI_REC_REF_RE = /\b(?:all\s+(?:\d+|two|three|four|five|six|seven|eight)|stated\s+recommendations?|each\s+recommendation|following\s+recommendations?)\b/i;
 
 function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
@@ -407,7 +457,24 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     const adminBypass = isAdminBypassOption(value, decisionText);
     const consequence = cleanDecisionProse(fromCtx?.consequence, { max: 240, dropRouting: false })
       || (adminBypass ? ADMIN_BYPASS_NOTE : null);
-    return { value, label: sentenceCase(fromCtx?.label || value), consequence, adminBypass, recommended: false };
+    const label = sentenceCase(fromCtx?.label || value);
+    const requiresInput = isInputSeekingActionLabel(value) || isInputSeekingActionLabel(label);
+    return {
+      value,
+      label,
+      consequence,
+      adminBypass,
+      recommended: false,
+      ...(requiresInput ? {
+        requiresInput: true,
+        inputPrompt: buildInputPromptForAction(label, {
+          headline: name || goalText,
+          decisionQuestion: question,
+          askContext: agentTexts.at(-1) ?? null
+        }),
+        inputPlaceholder: buildInputPlaceholderForAction(label)
+      } : {})
+    };
   });
   const recommendedOption = matchRecommendedOption(recText, viewOptions);
   if (recommendedOption) recommendedOption.recommended = true;
@@ -526,7 +593,7 @@ function extractDecisionMedia({ texts = [], sources = [] } = {}) {
 
 // The card's action buttons follow the decision view: the recommended option
 // is primary and marked, admin bypass is labelled, no option appears twice.
-export function alignActionsWithDecisionView(view, { primaryAction, secondaryAction, extraActions = [] }) {
+export function alignActionsWithDecisionView(view, { primaryAction, secondaryAction, extraActions = [] }, inputContext = {}) {
   const answerOps = new Set(["answer"]);
   const all = [primaryAction, secondaryAction, ...extraActions].filter(Boolean);
   const byValue = new Map();
@@ -550,11 +617,22 @@ export function alignActionsWithDecisionView(view, { primaryAction, secondaryAct
     : null);
   for (const action of unique) {
     const opt = optionFor(action);
-    if (!opt) continue;
-    if (opt.recommended) action.recommended = true;
-    if (opt.adminBypass) {
-      action.adminBypass = true;
-      if (!/admin bypass/i.test(action.label)) action.label = `${action.label} (admin bypass)`;
+    if (opt) {
+      if (opt.recommended) action.recommended = true;
+      if (opt.adminBypass) {
+        action.adminBypass = true;
+        if (!/admin bypass/i.test(action.label)) action.label = `${action.label} (admin bypass)`;
+      }
+    }
+    if (answerOps.has(action.op) && (opt?.requiresInput || isInputSeekingActionLabel(action.value) || isInputSeekingActionLabel(action.label))) {
+      action.requiresInput = true;
+      action.inputPrompt = buildInputPromptForAction(action.label || action.value, {
+        headline: inputContext.headline ?? view?.goal?.title ?? null,
+        decisionQuestion: inputContext.decisionQuestion ?? view?.decision?.question ?? null,
+        decisionFact: inputContext.decisionFact ?? null,
+        askContext: inputContext.askContext ?? null
+      });
+      action.inputPlaceholder = action.inputPlaceholder || opt?.inputPlaceholder || buildInputPlaceholderForAction(action.label || action.value);
     }
   }
   const recIndex = unique.findIndex((a) => a.recommended);

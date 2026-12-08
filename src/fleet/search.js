@@ -12,6 +12,10 @@ import { promisify } from "node:util";
 import { clampText, openChatFor, openReadOnlyDb, redactSecrets } from "./contracts.js";
 
 const execFileAsync = promisify(execFileCb);
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+const DEFAULT_ARCHIVE_TIME_BUDGET_MS = 1200;
+const DEFAULT_MAX_RECENT_CLAUDE_FILES = 24;
+const DEFAULT_MIN_STRONG_ARCHIVE_HITS = 5;
 
 function normalize(text) {
   const raw = String(text ?? "");
@@ -155,24 +159,43 @@ function resolveClaudeTranscriptPath(homeDir, cwd, sessionId) {
   return null;
 }
 
-function scanRecentClaudeTranscripts(homeDir, contentTerms, paseoCatalog, maxRecentFiles = 40) {
+async function scanRecentClaudeTranscripts(
+  homeDir,
+  contentTerms,
+  paseoCatalog,
+  {
+    maxRecentFiles = DEFAULT_MAX_RECENT_CLAUDE_FILES,
+    deadlineMs = Infinity,
+    skipSessionIds = new Set()
+  } = {}
+) {
   const results = new Map();
-  if (!contentTerms.length) return results;
+  if (!contentTerms.length || Date.now() > deadlineMs) return results;
   const projectsRoot = path.join(homeDir, ".claude", "projects");
   const candidates = [];
   try {
-    for (const dir of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+    const dirs = fs.readdirSync(projectsRoot, { withFileTypes: true });
+    let statCount = 0;
+    for (const dir of dirs) {
+      if (Date.now() > deadlineMs) break;
       if (!dir.isDirectory()) continue;
       const dirPath = path.join(projectsRoot, dir.name);
       let files = [];
       try { files = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { continue; }
       for (const f of files) {
         if (!f.isFile() || !f.name.endsWith(".jsonl")) continue;
+        const sid = f.name.slice(0, -6);
+        if (skipSessionIds.has(sid)) continue;
         const fp = path.join(dirPath, f.name);
         try {
           const st = fs.statSync(fp);
-          if (st.size > 0) candidates.push({ fp, sid: f.name.slice(0, -6), mtimeMs: st.mtimeMs });
+          if (st.size > 0) candidates.push({ fp, sid, mtimeMs: st.mtimeMs });
         } catch { /* ignore */ }
+        statCount += 1;
+        if (statCount % 40 === 0) {
+          await yieldToEventLoop();
+          if (Date.now() > deadlineMs) break;
+        }
       }
     }
   } catch {
@@ -180,13 +203,23 @@ function scanRecentClaudeTranscripts(homeDir, contentTerms, paseoCatalog, maxRec
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   for (const { fp, sid, mtimeMs } of candidates.slice(0, maxRecentFiles)) {
+    if (Date.now() > deadlineMs) break;
     const rawSample = readBoundedHeadTail(fp, 32768, 98304);
-    if (!rawSample) continue;
+    if (!rawSample) {
+      await yieldToEventLoop();
+      continue;
+    }
     const lowerRaw = normalize(rawSample);
-    if (!contentTerms.some((t) => lowerRaw.includes(t))) continue;
+    if (!contentTerms.some((t) => lowerRaw.includes(t))) {
+      await yieldToEventLoop();
+      continue;
+    }
     const cleanText = extractReadableJsonlLines(rawSample) || rawSample.slice(-12000);
     const lowerClean = normalize(cleanText);
-    if (!contentTerms.some((t) => lowerClean.includes(t))) continue;
+    if (!contentTerms.some((t) => lowerClean.includes(t))) {
+      await yieldToEventLoop();
+      continue;
+    }
     const excerpt = extractArtifactExcerpt(cleanText, lowerClean, contentTerms, 8000);
     const prRefs = extractTranscriptPrRefs(rawSample);
     const linked = paseoCatalog.byNativeId.get(sid) ?? null;
@@ -240,6 +273,7 @@ function scanRecentClaudeTranscripts(homeDir, contentTerms, paseoCatalog, maxRec
         }
       });
     }
+    await yieldToEventLoop();
   }
   return results;
 }
@@ -412,7 +446,7 @@ function inferRepoFromPath(cwd) {
   return parts.at(-1) ?? null;
 }
 
-function readLocalPaseoCatalog(homeDir) {
+async function readLocalPaseoCatalog(homeDir) {
   const paseoDir = path.join(homeDir, ".paseo");
   let serverId = "local";
   try {
@@ -430,6 +464,7 @@ function readLocalPaseoCatalog(homeDir) {
     return { serverId, agents, byNativeId };
   }
 
+  let readCount = 0;
   for (const dir of dirs) {
     let files = [];
     try {
@@ -466,6 +501,8 @@ function readLocalPaseoCatalog(homeDir) {
           }
         }
       } catch { /* ignore unreadable metadata */ }
+      readCount += 1;
+      if (readCount % 25 === 0) await yieldToEventLoop();
     }
   }
   return { serverId, agents, byNativeId };
@@ -605,11 +642,13 @@ function extractArtifactExcerpt(text, lower, contentTerms, maxLen = 6000) {
   return intervals.map(({ start, end }) => text.slice(start, end)).join(sep).slice(0, maxLen);
 }
 
-function scanAntigravityBrainDocs(homeDir, terms, existingMap = new Map()) {
+async function scanAntigravityBrainDocs(homeDir, terms, existingMap = new Map(), { deadlineMs = Infinity } = {}) {
   const contentTerms = terms.filter((t) => !PROVIDER_TERMS.has(t));
-  if (contentTerms.length === 0) return existingMap;
+  if (contentTerms.length === 0 || Date.now() > deadlineMs) return existingMap;
 
+  let dirsScanned = 0;
   for (const sub of [".gemini/antigravity-cli/brain", ".gemini/antigravity/brain"]) {
+    if (Date.now() > deadlineMs) break;
     const brainRoot = path.join(homeDir, sub);
     let convDirs = [];
     try {
@@ -617,6 +656,7 @@ function scanAntigravityBrainDocs(homeDir, terms, existingMap = new Map()) {
     } catch { continue; }
 
     for (const d of convDirs) {
+      if (Date.now() > deadlineMs) break;
       const cid = d.name;
       const convPath = path.join(brainRoot, cid);
       const mdFiles = [];
@@ -633,6 +673,7 @@ function scanAntigravityBrainDocs(homeDir, terms, existingMap = new Map()) {
         }
       }
       for (const fp of mdFiles.slice(0, 12)) {
+        if (Date.now() > deadlineMs) break;
         try {
           const st = fs.statSync(fp);
           if (st.size > 512 * 1024) continue;
@@ -652,6 +693,8 @@ function scanAntigravityBrainDocs(homeDir, terms, existingMap = new Map()) {
           existingMap.set(cid, cur);
         } catch { /* ignore */ }
       }
+      dirsScanned += 1;
+      if (dirsScanned % 8 === 0) await yieldToEventLoop();
     }
   }
   return existingMap;
@@ -1122,12 +1165,20 @@ export async function collectArchiveThreads({
   query,
   homeDir = os.homedir(),
   includeRemotePaseoHosts = false,
-  execFileImpl = execFileAsync
+  execFileImpl = execFileAsync,
+  skipRecentClaudeScan = false,
+  maxRecentClaudeFiles = DEFAULT_MAX_RECENT_CLAUDE_FILES,
+  timeBudgetMs = DEFAULT_ARCHIVE_TIME_BUDGET_MS,
+  minStrongArchiveHits = DEFAULT_MIN_STRONG_ARCHIVE_HITS
 } = {}) {
   const { effectiveTerms } = extractQueryTerms(query, { natural: true });
   if (effectiveTerms.length === 0) return new Map();
 
-  const paseoCatalog = readLocalPaseoCatalog(homeDir);
+  const deadlineMs = Number.isFinite(timeBudgetMs) && timeBudgetMs > 0
+    ? Date.now() + timeBudgetMs
+    : Infinity;
+
+  const paseoCatalog = await readLocalPaseoCatalog(homeDir);
   const [agDesktop, agCli, remoteMap] = await Promise.all([
     queryAntigravitySummaryDb(path.join(homeDir, ".gemini", "antigravity", "conversation_summaries.db"), effectiveTerms),
     queryAntigravitySummaryDb(path.join(homeDir, ".gemini", "antigravity-cli", "conversation_summaries.db"), effectiveTerms),
@@ -1145,7 +1196,7 @@ export async function collectArchiveThreads({
       existing.chunks = [...existing.chunks, ...info.chunks].slice(0, 8);
     }
   }
-  scanAntigravityBrainDocs(homeDir, effectiveTerms, mergedAg);
+  await scanAntigravityBrainDocs(homeDir, effectiveTerms, mergedAg, { deadlineMs });
 
   const archiveThreads = new Map(remoteMap);
   for (const [cid, info] of mergedAg) {
@@ -1164,10 +1215,12 @@ export async function collectArchiveThreads({
       if (hitCount > 0) matchedMeta.push({ hitCount, entry, key });
     }
     matchedMeta.sort((a, b) => b.hitCount - a.hitCount || String(b.entry.updatedAt ?? "").localeCompare(String(a.entry.updatedAt ?? "")));
+    const seenClaudeSessionIds = new Set();
     for (const [idx, { entry, key }] of matchedMeta.entries()) {
       let prRefs = [];
       let combinedText = "";
-      if (idx < 16 && entry.sessionId) {
+      if (idx < 16 && entry.sessionId && Date.now() <= deadlineMs) {
+        seenClaudeSessionIds.add(entry.sessionId);
         const cf = resolveClaudeTranscriptPath(homeDir, entry.cwd, entry.sessionId);
         if (cf) {
           const sample = readBoundedHeadTail(cf);
@@ -1177,6 +1230,7 @@ export async function collectArchiveThreads({
             const lowerClean = normalize(cleanText);
             combinedText = redactSecrets(extractArtifactExcerpt(cleanText, lowerClean, contentTerms, 8000));
           }
+          await yieldToEventLoop();
         }
       }
       archiveThreads.set(key, {
@@ -1206,9 +1260,21 @@ export async function collectArchiveThreads({
       });
     }
 
-    const recentClaude = scanRecentClaudeTranscripts(homeDir, contentTerms, paseoCatalog, 40);
-    for (const [key, thread] of recentClaude) {
-      if (!archiveThreads.has(key)) archiveThreads.set(key, thread);
+    // Fast path: skip brute-force recent Claude JSONL scan when caller opted out
+    // (e.g. SQLite FTS already has strong hits), when archives already produced
+    // strong hits, or when the wall-clock time budget has elapsed.
+    const shouldScanRecentClaude = !skipRecentClaudeScan
+      && archiveThreads.size < minStrongArchiveHits
+      && Date.now() <= deadlineMs;
+    if (shouldScanRecentClaude) {
+      const recentClaude = await scanRecentClaudeTranscripts(homeDir, contentTerms, paseoCatalog, {
+        maxRecentFiles: maxRecentClaudeFiles,
+        deadlineMs,
+        skipSessionIds: seenClaudeSessionIds
+      });
+      for (const [key, thread] of recentClaude) {
+        if (!archiveThreads.has(key)) archiveThreads.set(key, thread);
+      }
     }
   }
 

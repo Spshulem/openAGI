@@ -116,7 +116,7 @@ export const REVIEW_SYSTEM_PROMPT = [
   "",
   "For every agent-ask you keep, also write:",
   "- title: at most 60 characters, plain words, naming the repo and #PR (or the workspace) and saying what is asked. Example: \"buildbetter #6899: mark ready and merge?\"",
-  "- options: 2 to 4 short answers under 40 characters the agent can act on, like \"merge now\" or \"wait\". Keep the agent's own choices when they fit. Use [\"open thread\"] when the answer needs typing.",
+  "- options: 2 to 4 concrete, directly actionable answers under 40 characters the agent can act on verbatim (like \"merge now\", \"use app.example.com\", or \"wait\"). Always propose concrete choice options from the thread whenever choices exist rather than emitting bare meta-verb placeholder buttons like \"Choose a domain\", \"Pick a branch\", \"Name Studio owner\", \"Identify TikTok owner\", \"Provide API key\", or \"Specify target\". Keep the agent's own concrete choices when they fit. Use [\"open thread\"] when the answer truly needs free-form typing and no concrete choices exist.",
   "Other kinds keep the supervisor's own title and buttons: leave title and options out for them.",
   "",
   "For EVERY question you keep (all kinds: ready, agent-ask, agent-card, prompt, stuck), also write a crisp 4-part executive decision brief so the owner has 100% of the context on the card without opening the chat:",

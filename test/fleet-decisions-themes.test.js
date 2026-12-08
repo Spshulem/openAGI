@@ -479,7 +479,7 @@ test("hierarchy, Paseo label sync, and manager goal dispatch unify multi-host pr
   const bbProject = hierarchy.projects.find((p) => p.id === "buildbetter");
   assert.ok(bbProject, "unified buildbetter project found");
   assert.equal(bbProject.counts.total, 2);
-  assert.equal(bbProject.supervisorTitle, "buildbetter Supervisor");
+  assert.equal(bbProject.supervisorTitle, "BuildBetter Supervisor");
   assert.deepEqual(
     bbProject.themes.map((t) => t.name).sort(),
     ["Audio, Video & Capture", "Sales & CRM"]
@@ -1163,7 +1163,7 @@ test("SupervisorCard.project is populated and G2 even-ai-native receives recent 
     },
     questions: [{ id: "q_proj", status: "open", title: "Merge #9958?", body: "CI green", options: ["yes", "no"], threadKey: "paseo:bb.1" }]
   });
-  assert.equal(deck.cards[0].project, "buildbetter");
+  assert.equal(deck.cards[0].project, "BuildBetter");
   assert.equal(deriveCardProject({ workspace: "/Users/dev/openAGI" }), "openAGI");
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "unified-g2-sup-ctx-"));
