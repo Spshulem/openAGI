@@ -571,8 +571,9 @@ struct ChatConversationView: View {
             }
             let isLatestReply = item.message.id == latestFinishedReplyID
             MessageBubbleRow(message: item.message, maxContainerWidth: width, showsActions: isLatestReply)
-            if isLatestReply, !conversation.isReadOnly, let code = ApprovalCodePrompt.extractCode(from: item.message.text) {
-                ChatConfirmationCodeBar(code: code, conversation: conversation)
+            let approvalItems = ApprovalCodeParser.extractAll(from: item.message.text)
+            if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty {
+                ChatConfirmationCodeBar(items: approvalItems, conversation: conversation)
             }
             if item.message.id == messages.last?.id, !conversation.isReadOnly,
                BudgetLimitPrompt.isBudgetExceeded(item.message) {
@@ -1348,48 +1349,84 @@ enum ChatErrorCopy {
 // plain `alert` text (the app's own copy, never run through Markdown).
 enum ApprovalCodePrompt {
     static func extractCode(from text: String) -> String? {
-        let pattern = #"(?i)\bsay\s+['"\u2018\u2019\u201C\u201D`]*yes\s+(\d{2,3})['"\u2018\u2019\u201C\u201D`]*"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              match.numberOfRanges > 1,
-              let codeRange = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[codeRange])
+        ApprovalCodeParser.extractFirstCode(from: text)
+    }
+
+    static func extractAll(from text: String) -> [ApprovalCodePromptItem] {
+        ApprovalCodeParser.extractAll(from: text)
     }
 }
 
 private struct ChatConfirmationCodeBar: View {
-    let code: String
+    let items: [ApprovalCodePromptItem]
     let conversation: ChatConversation
 
     var body: some View {
-        if !conversation.isSending {
-            HStack(spacing: Theme.Spacing.x2) {
-                Button {
-                    Task { await conversation.send("yes \(code)") }
-                } label: {
-                    Label("Approve", systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .background(Theme.ink, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("chat-confirm-yes-\(code)")
+        if !conversation.isSending && !items.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+                if items.count > 1 {
+                    HStack(spacing: Theme.Spacing.x2) {
+                        Button {
+                            Task { await conversation.send(ApprovalCodeParser.approveAllCommand(for: items)) }
+                        } label: {
+                            Label("Approve all (\(items.count))", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .background(Theme.ink, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-yes-all")
 
-                Button {
-                    Task { await conversation.send("no \(code)") }
-                } label: {
-                    Text("Cancel")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .foregroundStyle(Theme.ink)
-                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
+                        Button {
+                            Task { await conversation.send(ApprovalCodeParser.cancelAllCommand(for: items)) }
+                        } label: {
+                            Text("Cancel all")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .foregroundStyle(Theme.ink)
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-no-all")
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("chat-confirm-no-\(code)")
+
+                ForEach(items) { item in
+                    HStack(spacing: Theme.Spacing.x2) {
+                        Button {
+                            Task { await conversation.send("yes \(item.code)") }
+                        } label: {
+                            Label(items.count == 1 ? item.approveTitle : item.approveTitle, systemImage: "checkmark.circle.fill")
+                                .font(items.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, items.count == 1 ? 14 : 12)
+                                .padding(.vertical, items.count == 1 ? 8 : 6)
+                                .foregroundStyle(items.count == 1 ? Color(uiColor: .systemBackground) : Theme.ink)
+                                .background(
+                                    items.count == 1 ? Theme.ink : Theme.edge.opacity(0.18),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-yes-\(item.code)")
+
+                        Button {
+                            Task { await conversation.send("no \(item.code)") }
+                        } label: {
+                            Text(items.count == 1 ? "Cancel" : "Cancel \(item.code)")
+                                .font(items.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                                .padding(.horizontal, items.count == 1 ? 14 : 10)
+                                .padding(.vertical, items.count == 1 ? 8 : 6)
+                                .foregroundStyle(Theme.ink)
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-no-\(item.code)")
+                    }
+                }
             }
             .padding(.top, 2)
         }
