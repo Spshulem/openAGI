@@ -672,7 +672,7 @@ export class AbiRuntime {
       this.vocaleo = options.vocaleoClient ?? new VocaleoClient({ dataDir: options.dataDir });
       registerVocaleoTools(this, this.vocaleo);
       this.workbench = options.workbenchClient ?? new WorkbenchClient({ dataDir: options.dataDir });
-      registerWorkbenchTools(this, this.workbench);
+      if (this.workbench.configured) registerWorkbenchTools(this, this.workbench);
       registerRizeIntegration(this);
       // Calendar via secret ICS feed — env-gated on CALENDAR_ICS_URL.
       // Feeds reconciliation ("did the meeting happen?") + daily planner.

@@ -99,18 +99,16 @@ function buildMockWorkbenchClient(dir, { onPostMessage, onPatchInbox } = {}) {
   return client;
 }
 
-test("createDefaultRuntime registers all 20 workbench_* tools", () => {
+test("createDefaultRuntime dynamically registers the 4 consolidated workbench_* tools within the 128-tool cap", () => {
   const dir = tmpDir();
-  const runtime = createDefaultRuntime({ dataDir: dir });
-  const wbTools = runtime.tools.list().map((t) => t.name).filter((n) => n.startsWith("workbench_")).sort();
-  assert.equal(wbTools.length, 20);
-  for (const required of [
-    "workbench_overview", "workbench_list_items", "workbench_get_item", "workbench_read_session",
-    "workbench_send_message", "workbench_start_session", "workbench_answer_decision",
-    "workbench_list_decisions", "workbench_runner_status", "workbench_runner_action"
-  ]) {
-    assert.ok(wbTools.includes(required), `missing ${required}`);
-  }
+  const unconfigured = createDefaultRuntime({ dataDir: dir });
+  assert.deepEqual(unconfigured.tools.list().map((t) => t.name).filter((n) => n.startsWith("workbench_")), []);
+
+  const wbClient = buildMockWorkbenchClient(dir);
+  const configured = createDefaultRuntime({ dataDir: dir, workbenchClient: wbClient });
+  const wbTools = configured.tools.list().map((t) => t.name).filter((n) => n.startsWith("workbench_")).sort();
+  assert.deepEqual(wbTools, ["workbench_manage", "workbench_read", "workbench_runner", "workbench_session"]);
+  assert.ok(configured.tools.list().length <= 126, `expected <= 126 tools to leave room for MCP, got ${configured.tools.list().length}`);
 });
 
 test("Workbench fleet source discovers sessions, pendingCard, and delivers replies even under paseo.only", async () => {
@@ -245,6 +243,10 @@ test("/integrations/workbench/* enforces inbound trust boundary (rejects unauth 
     const proxyJson = await rDesktopProxy.json();
     assert.equal(proxyJson.configured, true);
     assert.equal(proxyJson.email, "spencer@buildbetter.app");
+    assert.equal(runtime.tools.has("workbench_read"), true);
+    assert.equal(runtime.tools.has("workbench_session"), true);
+    assert.equal(runtime.tools.has("workbench_manage"), true);
+    assert.equal(runtime.tools.has("workbench_runner"), true);
 
     // 5. Owner bearer token -> 200 on status + disconnect
     const rStatus = await fetch(`${base}/integrations/workbench/status`, {

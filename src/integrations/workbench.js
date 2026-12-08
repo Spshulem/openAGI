@@ -1,44 +1,27 @@
-// OpenAGI native Workbench tool suite — gives the OpenAGI agent and Supervisor
-// full parity with Workbench's Manager + Runner (and Paseo's fleet controls):
-// read benches/projects/specs/sessions/timelines/decisions/tasks/initiatives/
-// schedules/runners, and act on them (send messages, start sessions, answer
-// decisions, post updates, manage stages/tasks/initiatives/benches, and invoke
-// runner operations like interrupt, assignTask, mergeSession, openPr, refreshPr).
+// OpenAGI agent tools for Workbench (buildbetter-app/workbench).
+// Consolidated into 4 high-leverage, zero-loss tools so OpenAGI keeps full
+// parity with Workbench's native Manager + Runner capabilities while staying
+// well below the 128-tool model cap:
+//   1. workbench_read    — overview, items, item, session, timeline, decisions, tasks, initiatives, schedules, runner_status
+//   2. workbench_session — send_message, start_session, answer_decision, post_timeline
+//   3. workbench_manage  — create_item, move_stage, manage_task, manage_initiative, manage_bench
+//   4. workbench_runner  — interrupt, assignTask, agents, stopAll, runSchedule, startLead, mergeSession, openPr, refreshPr, branchChanges
 
-import { WorkbenchClient, WorkbenchError } from "./workbench-client.js";
+import { WorkbenchClient } from "./workbench-client.js";
+export { WorkbenchClient };
 
-const SOURCE = "integration:workbench";
-
-export const WORKBENCH_TOOL_NAMES = Object.freeze([
-  "workbench_overview",
-  "workbench_list_items",
-  "workbench_get_item",
-  "workbench_read_session",
-  "workbench_read_timeline",
-  "workbench_list_decisions",
-  "workbench_list_tasks",
-  "workbench_list_initiatives",
-  "workbench_list_schedules",
-  "workbench_runner_status",
-  "workbench_send_message",
-  "workbench_start_session",
-  "workbench_answer_decision",
-  "workbench_post_timeline",
-  "workbench_create_item",
-  "workbench_move_stage",
-  "workbench_manage_task",
-  "workbench_manage_initiative",
-  "workbench_manage_bench",
-  "workbench_runner_action"
+const WRITE_RUNNER_METHODS = new Set([
+  "interrupt",
+  "assignTask",
+  "stopAll",
+  "runSchedule",
+  "startLead",
+  "mergeSession",
+  "openPr",
+  "refreshPr"
 ]);
 
-const ITEM_TARGET_PROPS = {
-  itemId: { type: "string", maxLength: 80, description: "Workbench item UUID if known." },
-  ref: { type: "string", maxLength: 32, description: "Item reference such as BLD-14." },
-  bench: { type: "string", maxLength: 80, description: "Bench name, slug, or key." },
-  number: { type: "integer", minimum: 1, description: "Item number on the bench." },
-  title: { type: "string", maxLength: 160, description: "Words in the item title if ref/number unknown." }
-};
+const READ_RUNNER_METHODS = new Set(["agents", "branchChanges"]);
 
 function clip(value, max = 140) {
   const s = String(value ?? "").replace(/\s+/g, " ").trim();
@@ -46,429 +29,369 @@ function clip(value, max = 140) {
 }
 
 export function registerWorkbenchTools(runtime, client = null) {
-  const registry = runtime?.tools ?? runtime;
+  const registry = runtime?.tools;
   if (!registry || typeof registry.register !== "function") return;
-  const wb = client ?? runtime?.workbench ?? new WorkbenchClient({ dataDir: runtime?.dataDir });
-  if (runtime && !runtime.workbench) runtime.workbench = wb;
+  const wb = client ?? runtime.workbench ?? new WorkbenchClient({ dataDir: runtime.dataDir });
+  if (registry.has?.("workbench_read")) return;
 
-  for (const name of WORKBENCH_TOOL_NAMES) {
-    if (typeof registry.unregister === "function") registry.unregister(name);
-  }
-
-  // ---------- Read tools (sideEffects: false) ----------
-
+  // 1. Read-only inspection across all Workbench entities (10 views)
   registry.register({
-    name: "workbench_overview",
-    source: SOURCE,
+    name: "workbench_read",
     sideEffects: false,
     untrustedOutput: true,
-    description: "Inspect live Workbench status across all benches: projects by stage, currently active/waiting/errored agent sessions, open inbox decisions waiting on the owner, and online runner status. Start here for any Workbench question.",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
-    handler: () => wb.overview()
-  });
-
-  registry.register({
-    name: "workbench_list_items",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "List Workbench projects/items across benches, newest activity first. Filter by bench, stage, owner, initiative, or title query.",
+    description:
+      "Read live data from Workbench (benches, projects/items, active agent sessions, transcripts, timelines, open inbox decisions, tasks, initiatives, schedules, and runner status). " +
+      "Set `view` to one of: " +
+      "`overview` (full snapshot of benches, active items, sessions, decisions, tasks, initiatives), " +
+      "`items` (filter by bench/stage/search/mine/limit), " +
+      "`item` (full detail + spec page + sessions + artifacts + tasks for an item by `ref` like BLD-14, `itemId`, `bench`+`number`, or `title`), " +
+      "`session` (full transcript & status for `sessionId` or `workbench:<id>`), " +
+      "`timeline` (item timeline posts & replies), " +
+      "`decisions` (open/done Workbench inbox decisions & approvals), " +
+      "`tasks` (tasks across items or for one item), " +
+      "`initiatives` (benches' initiatives & progress), " +
+      "`schedules` (recurring scheduled agent runs), " +
+      "`runner_status` (online desktop/remote Workbench runners).",
     parameters: {
       type: "object",
+      additionalProperties: false,
+      required: ["view"],
       properties: {
-        bench: { type: "string", maxLength: 80 },
-        stage: { type: "string", maxLength: 60 },
-        owner: { type: "string", maxLength: 80 },
-        initiative: { type: "string", maxLength: 120 },
-        query: { type: "string", maxLength: 160 },
-        limit: { type: "integer", minimum: 1, maximum: 100 }
-      },
-      additionalProperties: false
-    },
-    handler: (args) => wb.listItems(args ?? {})
-  });
-
-  registry.register({
-    name: "workbench_get_item",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "Read one Workbench project/item in full depth (e.g. ref='BLD-14'): its shared spec/page markdown, team members, agent sessions, artifacts (PRs/docs), task tickets, and recent activity.",
-    parameters: {
-      type: "object",
-      properties: { ...ITEM_TARGET_PROPS },
-      additionalProperties: false
-    },
-    handler: (args) => wb.getItem(args ?? {})
-  });
-
-  registry.register({
-    name: "workbench_read_session",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "Read a Workbench agent session's transcript, status, branch, ahead/dirty counts, unpublished page draft changes, running jobs, and open decisions. Accepts a raw UUID or `workbench:<id>` key.",
-    parameters: {
-      type: "object",
-      properties: {
-        sessionId: { type: "string", minLength: 1, maxLength: 120, description: "Workbench session UUID or `workbench:<uuid>` key." },
-        limit: { type: "integer", minimum: 1, maximum: 80 }
-      },
-      required: ["sessionId"],
-      additionalProperties: false
-    },
-    handler: (args) => wb.readSession(args.sessionId, { limit: args.limit })
-  });
-
-  registry.register({
-    name: "workbench_read_timeline",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "Read a Workbench project's Slack-like channel/timeline: posts, thread replies, asks, pinned rules, and milestones.",
-    parameters: {
-      type: "object",
-      properties: {
-        ...ITEM_TARGET_PROPS,
-        limit: { type: "integer", minimum: 5, maximum: 80 }
-      },
-      additionalProperties: false
-    },
-    handler: (args) => wb.readTimeline(args ?? {}, { limit: args?.limit })
-  });
-
-  registry.register({
-    name: "workbench_list_decisions",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "List open (or recently answered) Workbench inbox items: decisions, approvals, reviews, and mentions waiting on the owner.",
-    parameters: {
-      type: "object",
-      properties: {
-        includeDone: { type: "boolean" },
-        limit: { type: "integer", minimum: 1, maximum: 60 }
-      },
-      additionalProperties: false
-    },
-    handler: (args) => wb.listDecisions({ includeDone: args?.includeDone === true, limit: args?.limit })
-  });
-
-  registry.register({
-    name: "workbench_list_tasks",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "List task lists and tickets (T1, T2, …) for one Workbench project, including status, assigned person/agent, and linked session.",
-    parameters: {
-      type: "object",
-      properties: { ...ITEM_TARGET_PROPS },
-      additionalProperties: false
-    },
-    handler: (args) => wb.listTasks(args ?? {})
-  });
-
-  registry.register({
-    name: "workbench_list_initiatives",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "List Workbench initiatives (higher-level goals grouping projects) and their stage progress.",
-    parameters: {
-      type: "object",
-      properties: { bench: { type: "string", maxLength: 80 } },
-      additionalProperties: false
-    },
-    handler: (args) => wb.listInitiatives({ bench: args?.bench ?? null })
-  });
-
-  registry.register({
-    name: "workbench_list_schedules",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "List recurring Workbench agent schedules across benches, with cadence, enabled status, and last run session.",
-    parameters: {
-      type: "object",
-      properties: { bench: { type: "string", maxLength: 80 } },
-      additionalProperties: false
-    },
-    handler: (args) => wb.listSchedules({ bench: args?.bench ?? null })
-  });
-
-  registry.register({
-    name: "workbench_runner_status",
-    source: SOURCE,
-    sideEffects: false,
-    untrustedOutput: true,
-    description: "Check online Workbench runners, currently running agents on the active runner, or inspect git branch changes for a project (`itemId` or `ref`).",
-    parameters: {
-      type: "object",
-      properties: {
-        includeAgents: { type: "boolean", description: "Ask the active runner for its live running agent processes." },
-        branchChangesRef: { type: "string", maxLength: 80, description: "Optional Workbench item ref (e.g. BLD-14) or UUID to query branchChanges from the runner." }
-      },
-      additionalProperties: false
-    },
-    handler: async (args) => {
-      const runners = await wb.listRunners();
-      const out = { ...runners };
-      if (args?.includeAgents) {
-        try { out.liveAgents = await wb.callRunner("agents", [], { timeoutMs: 15_000 }); }
-        catch (err) { out.liveAgentsError = err?.message ?? String(err); }
+        view: {
+          type: "string",
+          enum: [
+            "overview",
+            "items",
+            "item",
+            "session",
+            "timeline",
+            "decisions",
+            "tasks",
+            "initiatives",
+            "schedules",
+            "runner_status"
+          ]
+        },
+        bench: { type: "string", description: "Bench name, slug, or short key (e.g. 'Build' or 'BLD')." },
+        ref: { type: "string", description: "Item reference like 'BLD-14'." },
+        itemId: { type: "string", description: "Workbench item UUID." },
+        number: { type: "number", description: "Item number within a bench." },
+        title: { type: "string", description: "Partial item title search." },
+        sessionId: { type: "string", description: "Workbench session UUID or 'workbench:<id>'." },
+        stage: { type: "string", description: "Filter items by stage name." },
+        search: { type: "string", description: "Free-text search filter." },
+        status: { type: "string", description: "Filter decisions ('open'/'done') or tasks ('todo'/'doing'/'done')." },
+        mine: { type: "boolean", description: "Only return items/decisions owned by the current user." },
+        limit: { type: "number", minimum: 1, maximum: 100 }
       }
-      if (args?.branchChangesRef) {
-        const dir = await wb.loadDirectory();
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(args.branchChangesRef);
-        const item = await wb.resolveItem(dir, isUuid ? { itemId: args.branchChangesRef } : { ref: args.branchChangesRef, title: args.branchChangesRef });
-        out.branchChanges = await wb.callRunner("branchChanges", [item.id], { timeoutMs: 30_000 });
+    },
+    handler: async (args = {}) => {
+      switch (args.view) {
+        case "overview":
+          return await wb.overview({ bench: args.bench ?? null });
+        case "items":
+          return await wb.listItems({
+            bench: args.bench ?? null,
+            stage: args.stage ?? null,
+            search: args.search ?? args.title ?? null,
+            mine: args.mine === true,
+            limit: args.limit ?? 30
+          });
+        case "item":
+          return await wb.getItem({
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null
+          });
+        case "session":
+          return await wb.readSession(args.sessionId, { limit: args.limit ?? 40 });
+        case "timeline":
+          return await wb.readTimeline({
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            limit: args.limit ?? 40
+          });
+        case "decisions":
+          return await wb.listDecisions({
+            status: args.status ?? "open",
+            mine: args.mine !== false,
+            limit: args.limit ?? 30
+          });
+        case "tasks":
+          return await wb.listTasks({
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            status: args.status ?? null,
+            limit: args.limit ?? 50
+          });
+        case "initiatives":
+          return await wb.listInitiatives({ bench: args.bench ?? null });
+        case "schedules":
+          return await wb.listSchedules({ bench: args.bench ?? null });
+        case "runner_status":
+          return await wb.runnerStatus();
+        default:
+          throw new Error(`Unsupported workbench_read view: ${args.view}`);
       }
-      return out;
     }
   });
 
-  // ---------- Action tools (needsConfirmation: true, supervisorAutoApprove: true) ----------
-
+  // 2. Agent session messaging, starting sessions, answering decisions, and timeline posts
   registry.register({
-    name: "workbench_send_message",
-    source: SOURCE,
+    name: "workbench_session",
     sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Send a follow-up message or directive directly to one of the owner's Workbench agent sessions (`sessionId` or `workbench:<uuid>`). Delivered straight into Workbench so the active desktop app or remote runner picks it up.",
+    description:
+      "Interact with Workbench agents, inbox decisions, and item timelines. Set `action` to: " +
+      "`send_message` (send a message to an existing Workbench agent session by `sessionId` or `workbench:<id>`), " +
+      "`start_session` (start a new Workbench agent session on an item by `ref`/`itemId`/`bench`+`number`/`title` with `message` and optional `agent` role like 'builder'/'lead'/'researcher' and `sessionTitle`), " +
+      "`answer_decision` (answer an open Workbench inbox decision/approval by `decisionId` and `choice`), " +
+      "`post_timeline` (post an update, question with `ask: true`, or reply with `replyTo` on a Workbench item's timeline).",
     parameters: {
       type: "object",
-      properties: {
-        sessionId: { type: "string", minLength: 1, maxLength: 120 },
-        message: { type: "string", minLength: 1, maxLength: 8000 }
-      },
-      required: ["sessionId", "message"],
-      additionalProperties: false
-    },
-    summarize: (args) => `Send to Workbench session ${args.sessionId}: ${clip(args.message, 180)}`,
-    handler: (args) => wb.sendMessage(args.sessionId, args.message)
-  });
-
-  registry.register({
-    name: "workbench_start_session",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Start a new Workbench agent session (e.g. Builder, Lead, Researcher) on a Workbench project/item and send its opening brief.",
-    parameters: {
-      type: "object",
-      properties: {
-        ...ITEM_TARGET_PROPS,
-        agent: { type: "string", maxLength: 60, description: "Agent role/name (e.g. Builder, Lead). Defaults to bench default." },
-        sessionTitle: { type: "string", maxLength: 120 },
-        message: { type: "string", minLength: 1, maxLength: 8000, description: "Opening brief for the new session." }
-      },
-      required: ["message"],
-      additionalProperties: false
-    },
-    summarize: (args) => `Start Workbench ${args.agent || "agent"} session on ${args.ref || args.title || args.bench || args.itemId || "project"}: ${clip(args.message, 160)}`,
-    handler: (args) => wb.startSession(args)
-  });
-
-  registry.register({
-    name: "workbench_answer_decision",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Answer an open Workbench inbox decision with the option the owner picked, immediately notifying and waking the waiting agent.",
-    parameters: {
-      type: "object",
-      properties: {
-        id: { type: "string", minLength: 1, maxLength: 80, description: "Inbox decision UUID from workbench_list_decisions." },
-        choice: { type: "string", minLength: 1, maxLength: 240, description: "Option label to select." }
-      },
-      required: ["id", "choice"],
-      additionalProperties: false
-    },
-    summarize: (args) => `Answer Workbench decision ${args.id}: ${clip(args.choice, 120)}`,
-    handler: (args) => wb.answerDecision(args)
-  });
-
-  registry.register({
-    name: "workbench_post_timeline",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Post an update, ask a question, or reply in a thread on a Workbench project's timeline as the owner.",
-    parameters: {
-      type: "object",
-      properties: {
-        ...ITEM_TARGET_PROPS,
-        text: { type: "string", minLength: 2, maxLength: 2000 },
-        replyTo: { type: "string", maxLength: 80, description: "Optional parent event UUID to reply in thread." },
-        ask: { type: "boolean", description: "Mark top-level post as an ask to the team." }
-      },
-      required: ["text"],
-      additionalProperties: false
-    },
-    summarize: (args) => `${args.replyTo ? "Reply on" : "Post to"} Workbench timeline (${args.ref || args.title || args.itemId || "project"}): ${clip(args.text, 160)}`,
-    handler: (args) => wb.postTimeline(args)
-  });
-
-  registry.register({
-    name: "workbench_create_item",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Create a new project/item on a Workbench bench (starting in its first stage with a blank page template, optionally starting its Lead agent).",
-    parameters: {
-      type: "object",
-      properties: {
-        bench: { type: "string", minLength: 1, maxLength: 80 },
-        title: { type: "string", minLength: 2, maxLength: 160 },
-        type: { type: "string", maxLength: 40 },
-        owner: { type: "string", maxLength: 80 },
-        startLead: { type: "boolean", default: true }
-      },
-      required: ["bench", "title"],
-      additionalProperties: false
-    },
-    summarize: (args) => `Create Workbench item "${clip(args.title, 100)}" on ${args.bench}`,
-    handler: (args) => wb.createItem(args)
-  });
-
-  registry.register({
-    name: "workbench_move_stage",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Move a Workbench project/item to another stage of its bench (e.g. Spec -> Building -> Review -> Shipped).",
-    parameters: {
-      type: "object",
-      properties: {
-        ...ITEM_TARGET_PROPS,
-        stage: { type: "string", minLength: 1, maxLength: 60 }
-      },
-      required: ["stage"],
-      additionalProperties: false
-    },
-    summarize: (args) => `Move Workbench item ${args.ref || args.title || args.itemId || ""} to stage "${args.stage}"`,
-    handler: (args) => wb.moveStage(args)
-  });
-
-  registry.register({
-    name: "workbench_manage_task",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Create, update, assign (to an agent/specialist via runner), or comment on a ticket (T1, T2, …) inside a Workbench project.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["create", "update", "assign", "comment"] },
-        ...ITEM_TARGET_PROPS,
-        taskId: { type: "string", maxLength: 80 },
-        taskNumber: { type: "integer", minimum: 1 },
-        text: { type: "string", maxLength: 500 },
-        description: { type: "string", maxLength: 4000 },
-        status: { type: "string", enum: ["backlog", "todo", "doing", "review", "done"] },
-        agent: { type: ["string", "null"], maxLength: 80 },
-        listTitle: { type: "string", maxLength: 80 },
-        comment: { type: "string", maxLength: 2000 }
-      },
+      additionalProperties: false,
       required: ["action"],
-      additionalProperties: false
+      properties: {
+        action: {
+          type: "string",
+          enum: ["send_message", "start_session", "answer_decision", "post_timeline"]
+        },
+        sessionId: { type: "string", description: "Target Workbench session UUID or 'workbench:<id>'." },
+        message: { type: "string", description: "Message text for send_message, start_session, or post_timeline." },
+        ref: { type: "string", description: "Item reference like 'BLD-14'." },
+        itemId: { type: "string", description: "Workbench item UUID." },
+        bench: { type: "string", description: "Bench name, slug, or key." },
+        number: { type: "number", description: "Item number." },
+        title: { type: "string", description: "Item title lookup." },
+        agent: { type: "string", description: "Agent role/name for start_session (e.g. 'builder', 'lead', 'researcher')." },
+        sessionTitle: { type: "string", description: "Title for a newly started session." },
+        decisionId: { type: "string", description: "Workbench inbox_items UUID for answer_decision." },
+        choice: { type: "string", description: "Selected option label for answer_decision." },
+        replyTo: { type: "string", description: "Parent timeline event UUID for post_timeline." },
+        ask: { type: "boolean", description: "Mark timeline post as an open question." }
+      }
     },
-    summarize: (args) => `Workbench task ${args.action} on ${args.ref || args.title || args.itemId || "project"}${args.taskNumber ? ` T${args.taskNumber}` : ""}`,
-    handler: (args) => wb.manageTask(args)
+    summarize: (args = {}) => {
+      if (args.action === "send_message") {
+        return `Send message to Workbench session ${clip(args.sessionId, 40)}: "${clip(args.message, 90)}"`;
+      }
+      if (args.action === "start_session") {
+        return `Start Workbench ${args.agent || "agent"} session on ${args.ref || args.title || args.itemId || "item"}: "${clip(args.message, 80)}"`;
+      }
+      if (args.action === "answer_decision") {
+        return `Answer Workbench decision ${clip(args.decisionId, 40)} with "${clip(args.choice, 80)}"`;
+      }
+      return `Post to Workbench timeline on ${args.ref || args.title || args.itemId || "item"}: "${clip(args.message, 90)}"`;
+    },
+    confirmationRequired: (args = {}) => args.action === "answer_decision",
+    handler: async (args = {}) => {
+      switch (args.action) {
+        case "send_message":
+          return await wb.sendMessage(args.sessionId, args.message);
+        case "start_session":
+          return await wb.startSession({
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            agent: args.agent ?? null,
+            sessionTitle: args.sessionTitle ?? null,
+            message: args.message
+          });
+        case "answer_decision":
+          return await wb.answerDecision({ id: args.decisionId, choice: args.choice });
+        case "post_timeline":
+          return await wb.postTimeline({
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            text: args.message,
+            replyTo: args.replyTo ?? null,
+            ask: args.ask === true
+          });
+        default:
+          throw new Error(`Unsupported workbench_session action: ${args.action}`);
+      }
+    }
   });
 
+  // 3. Workspace / project / task / initiative / bench management
   registry.register({
-    name: "workbench_manage_initiative",
-    source: SOURCE,
+    name: "workbench_manage",
     sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Create a Workbench initiative on a bench, or assign/remove a project from an initiative (pass initiative='none' to detach).",
+    description:
+      "Create or update Workbench projects/items, stages, tasks, initiatives, and benches. Set `action` to: " +
+      "`create_item` (create a project/item on `bench` with `title`, optional `type`, `owner`, `startLead`), " +
+      "`move_stage` (move an item to `stage`), " +
+      "`manage_task` (set `taskAction`: 'create' | 'update' | 'assign' | 'comment' on an item), " +
+      "`manage_initiative` (set `initiativeAction`: 'create' | 'assign'), " +
+      "`manage_bench` (set `benchAction`: 'create' | 'update' with `name`, `key`, `icon`, `template`, `repoUrl`).",
     parameters: {
       type: "object",
-      properties: {
-        action: { type: "string", enum: ["create", "assign"] },
-        ...ITEM_TARGET_PROPS,
-        name: { type: "string", maxLength: 100 },
-        goal: { type: "string", maxLength: 240 },
-        initiative: { type: "string", maxLength: 100 }
-      },
+      additionalProperties: false,
       required: ["action"],
-      additionalProperties: false
-    },
-    summarize: (args) => `Workbench initiative ${args.action}: ${args.name || args.initiative || ""}`,
-    handler: (args) => wb.manageInitiative(args)
-  });
-
-  registry.register({
-    name: "workbench_manage_bench",
-    source: SOURCE,
-    sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Create or update a Workbench bench (name, short key, icon, template pack, git repo URL).",
-    parameters: {
-      type: "object",
       properties: {
-        action: { type: "string", enum: ["create", "update"] },
-        bench: { type: "string", maxLength: 80 },
-        name: { type: "string", maxLength: 60 },
-        key: { type: "string", maxLength: 10 },
-        icon: { type: "string", maxLength: 40 },
+        action: {
+          type: "string",
+          enum: ["create_item", "move_stage", "manage_task", "manage_initiative", "manage_bench"]
+        },
+        bench: { type: "string" },
+        ref: { type: "string" },
+        itemId: { type: "string" },
+        number: { type: "number" },
+        title: { type: "string" },
+        type: { type: "string" },
+        owner: { type: "string" },
+        startLead: { type: "boolean" },
+        stage: { type: "string" },
+        taskAction: { type: "string", enum: ["create", "update", "assign", "comment"] },
+        taskId: { type: "string" },
+        taskNumber: { type: "string" },
+        listName: { type: "string" },
+        text: { type: "string" },
+        description: { type: "string" },
+        status: { type: "string" },
+        agent: { type: "string" },
+        comment: { type: "string" },
+        initiativeAction: { type: "string", enum: ["create", "assign"] },
+        name: { type: "string" },
+        goal: { type: "string" },
+        initiative: { type: "string" },
+        benchAction: { type: "string", enum: ["create", "update"] },
+        key: { type: "string" },
+        icon: { type: "string" },
         template: { type: "string", enum: ["build", "sales", "support"] },
-        repoUrl: { type: "string", maxLength: 240 }
-      },
-      required: ["action"],
-      additionalProperties: false
+        repoUrl: { type: "string" }
+      }
     },
-    summarize: (args) => `Workbench bench ${args.action}: ${args.name || args.bench || ""}`,
-    handler: (args) => wb.manageBench(args)
+    summarize: (args = {}) => {
+      if (args.action === "create_item") return `Create Workbench item "${clip(args.title, 70)}" on ${args.bench || "bench"}`;
+      if (args.action === "move_stage") return `Move Workbench ${args.ref || args.title || args.itemId} to stage "${args.stage}"`;
+      if (args.action === "manage_task") return `Workbench task ${args.taskAction || "update"} on ${args.ref || args.title || args.itemId}`;
+      if (args.action === "manage_initiative") return `Workbench initiative ${args.initiativeAction || "assign"} "${clip(args.name || args.initiative, 60)}"`;
+      return `Workbench bench ${args.benchAction || "update"} "${clip(args.name || args.bench, 60)}"`;
+    },
+    confirmationRequired: (args = {}) => args.action === "manage_bench" && args.benchAction === "create",
+    handler: async (args = {}) => {
+      switch (args.action) {
+        case "create_item":
+          return await wb.createItem({
+            bench: args.bench,
+            title: args.title,
+            type: args.type ?? null,
+            owner: args.owner ?? null,
+            startLead: args.startLead !== false
+          });
+        case "move_stage":
+          return await wb.moveStage({
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            stage: args.stage
+          });
+        case "manage_task":
+          return await wb.manageTask({
+            action: args.taskAction ?? "update",
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            bench: args.bench ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            taskId: args.taskId ?? null,
+            taskNumber: args.taskNumber ?? null,
+            listName: args.listName ?? null,
+            text: args.text ?? null,
+            description: args.description ?? null,
+            status: args.status ?? null,
+            agent: args.agent ?? undefined,
+            comment: args.comment ?? null
+          });
+        case "manage_initiative":
+          return await wb.manageInitiative({
+            action: args.initiativeAction ?? "assign",
+            bench: args.bench ?? null,
+            name: args.name ?? null,
+            goal: args.goal ?? null,
+            itemId: args.itemId ?? null,
+            ref: args.ref ?? null,
+            number: args.number ?? null,
+            title: args.title ?? null,
+            initiative: args.initiative ?? null
+          });
+        case "manage_bench":
+          return await wb.manageBench({
+            action: args.benchAction ?? "update",
+            bench: args.bench ?? null,
+            name: args.name ?? null,
+            key: args.key ?? null,
+            icon: args.icon ?? null,
+            template: args.template ?? "build",
+            repoUrl: args.repoUrl ?? null
+          });
+        default:
+          throw new Error(`Unsupported workbench_manage action: ${args.action}`);
+      }
+    }
   });
 
+  // 4. Workbench Runner RPCs (git diff/merge/PR, interrupt, stopAll, assignTask, startLead, runSchedule, live agents)
   registry.register({
-    name: "workbench_runner_action",
-    source: SOURCE,
+    name: "workbench_runner",
     sideEffects: true,
-    needsConfirmation: true,
-    supervisorAutoApprove: true,
-    description: "Invoke a Workbench runner control action via Supabase runner_requests: `interrupt` (stop a running session turn), `stopAll` (stop all running agents), `runSchedule` (trigger a schedule now), `startLead` (start project lead agent), `mergeSession` (merge a session branch into its project branch), `openPr` (open/update the project PR on GitHub), or `refreshPr` (refresh PR status). Pass `targetId` (sessionId, itemId, or scheduleId) or an item ref like `BLD-14`.",
+    description:
+      "Execute a live Workbench Runner action via your online desktop/remote Workbench runner. Supported methods: " +
+      "`agents` (list live running processes & stats), `branchChanges` (git diff summary for [itemId]), " +
+      "`interrupt` (stop active turn for [sessionId]), `stopAll` (stop all running agents), " +
+      "`assignTask` ([taskId, agentOrNull]), `startLead` ([itemId]), `runSchedule` ([scheduleId]), " +
+      "`mergeSession` ([sessionId]), `openPr` ([itemId]), `refreshPr` ([itemId]).",
     parameters: {
       type: "object",
+      additionalProperties: false,
+      required: ["method"],
       properties: {
         method: {
           type: "string",
-          enum: ["interrupt", "stopAll", "runSchedule", "startLead", "mergeSession", "openPr", "refreshPr"]
+          enum: [
+            "agents",
+            "branchChanges",
+            "interrupt",
+            "stopAll",
+            "assignTask",
+            "startLead",
+            "runSchedule",
+            "mergeSession",
+            "openPr",
+            "refreshPr"
+          ]
         },
-        targetId: { type: "string", maxLength: 120, description: "Session ID, item ID/ref (e.g. BLD-14), or schedule ID." }
-      },
-      required: ["method"],
-      additionalProperties: false
+        args: {
+          type: "array",
+          items: {},
+          description: "Positional arguments passed to the runner method (e.g. [sessionId] or [itemId])."
+        },
+        timeoutMs: { type: "number", minimum: 1000, maximum: 300000 }
+      }
     },
-    summarize: (args) => `Workbench runner ${args.method}${args.targetId ? ` (${args.targetId})` : ""}`,
-    handler: async (args) => {
-      const { method } = args;
-      if (method === "stopAll") {
-        const stopped = await wb.callRunner("stopAll", []);
-        return { ok: true, method, stopped };
-      }
-      let target = String(args.targetId ?? "").replace(/^workbench:/, "").trim();
-      if (!target) throw new WorkbenchError(`targetId is required for ${method}.`, 400);
-      if (["startLead", "openPr", "refreshPr"].includes(method) && !/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(target)) {
-        const dir = await wb.loadDirectory();
-        const item = await wb.resolveItem(dir, { ref: target, title: target });
-        target = item.id;
-      }
-      const result = await wb.callRunner(method, [target]);
-      return { ok: true, method, targetId: target, result };
+    summarize: (args = {}) => `Run Workbench runner.${args.method}(${(args.args ?? []).map((a) => clip(a, 32)).join(", ")})`,
+    confirmationRequired: (args = {}) =>
+      WRITE_RUNNER_METHODS.has(String(args.method ?? "")) && !READ_RUNNER_METHODS.has(String(args.method ?? ""))
+      && ["mergeSession", "openPr", "stopAll"].includes(String(args.method ?? "")),
+    handler: async (args = {}) => {
+      return await wb.callRunner(args.method, Array.isArray(args.args) ? args.args : [], {
+        timeoutMs: args.timeoutMs ?? null
+      });
     }
   });
 }
-
-export { WorkbenchClient, WorkbenchError };

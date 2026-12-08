@@ -8,6 +8,7 @@
 // prompt and zero refresh-token rotation conflicts.
 
 import { WorkbenchError } from "./integrations/workbench-client.js";
+import { registerWorkbenchTools } from "./integrations/workbench.js";
 
 export function createWorkbenchRoute({ runtime, client }) {
   return async function workbenchRoute(method, pathname, readBody) {
@@ -26,6 +27,7 @@ export function createWorkbenchRoute({ runtime, client }) {
           email: body?.email ?? null,
           expiresAt: body?.expiresAt ?? null
         });
+        if (status.configured) registerWorkbenchTools(runtime, client);
         // Trigger a non-blocking fleet refresh only when the supervisor loop is actively running.
         if (runtime?.fleetSupervisor?.timer && typeof runtime.fleetSupervisor.tick === "function") {
           Promise.resolve().then(() => runtime.fleetSupervisor.tick("workbench-auth")).catch(() => {});
