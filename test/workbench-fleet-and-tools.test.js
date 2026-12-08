@@ -111,6 +111,48 @@ test("createDefaultRuntime dynamically registers the 4 consolidated workbench_* 
   assert.ok(configured.tools.list().length <= 126, `expected <= 126 tools to leave room for MCP, got ${configured.tools.list().length}`);
 });
 
+test("all 4 workbench_* tools bind cleanly to every real WorkbenchClient method", async () => {
+  const dir = tmpDir();
+  const wbClient = buildMockWorkbenchClient(dir);
+  const calls = [];
+  const spy = (name, ret = { ok: true }) => {
+    assert.equal(typeof wbClient[name], "function", `WorkbenchClient.${name} must exist`);
+    wbClient[name] = async (...args) => { calls.push({ name, args }); return ret; };
+  };
+  for (const m of [
+    "overview", "listItems", "getItem", "readSession", "readTimeline", "listDecisions",
+    "listTasks", "listInitiatives", "listSchedules", "listRunners",
+    "sendMessage", "startSession", "answerDecision", "postTimeline",
+    "createItem", "moveStage", "manageTask", "manageInitiative", "manageBench", "callRunner"
+  ]) spy(m);
+
+  const rt = createDefaultRuntime({ dataDir: dir, workbenchClient: wbClient });
+  const callTool = async (name, args) => {
+    const res = await rt.tools.invoke(name, args, { confirmed: true });
+    assert.equal(res.ok, true, `${name}(${JSON.stringify(args)}) failed: ${res.error}`);
+  };
+  for (const view of ["overview", "items", "item", "session", "timeline", "decisions", "tasks", "initiatives", "schedules", "runner_status"]) {
+    await callTool("workbench_read", { view, ref: "BB-17", sessionId: "sess-wb-1", search: "foo", status: "all", limit: 15 });
+  }
+  for (const action of ["send_message", "start_session", "answer_decision", "post_timeline"]) {
+    await callTool("workbench_session", { action, sessionId: "sess-wb-1", message: "hello", ref: "BB-17", decisionId: "inb-1", choice: "Yes" });
+  }
+  for (const action of ["create_item", "move_stage", "manage_task", "manage_initiative", "manage_bench"]) {
+    await callTool("workbench_manage", { action, bench: "bb", ref: "BB-17", title: "T", stage: "Review", taskAction: "create", listName: "Todo", text: "X", initiativeAction: "create", name: "Q1", benchAction: "update" });
+  }
+  await callTool("workbench_runner", { method: "agents", args: [] });
+
+  const calledNames = new Set(calls.map((c) => c.name));
+  assert.equal(calledNames.size, 20);
+  const tlCall = calls.find((c) => c.name === "readTimeline");
+  assert.equal(tlCall.args.length, 2);
+  assert.equal(tlCall.args[1].limit, 15);
+  const taskCall = calls.find((c) => c.name === "manageTask");
+  assert.equal(taskCall.args[0].listTitle, "Todo");
+  const decCall = calls.find((c) => c.name === "listDecisions");
+  assert.equal(decCall.args[0].includeDone, true);
+});
+
 test("Workbench fleet source discovers sessions, pendingCard, and delivers replies even under paseo.only", async () => {
   const dir = tmpDir();
   const posted = [];
