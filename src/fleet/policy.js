@@ -430,7 +430,12 @@ function backoffIntent(ctx, errorAt, kind) {
   if (attempts >= maxAttempts) {
     return nudge("resume", `${kind}; retry budget exhausted (${attempts})`, { immediate: true, exhausted: true });
   }
-  const delay = steps[Math.min(attempts, steps.length - 1)];
+  const baseDelay = steps[Math.min(attempts, steps.length - 1)];
+  // Guard against rapid retry storms on persistent capacity/rate-limit errors:
+  // once a thread has already retried twice without progress, enforce at least
+  // a 15-minute floor (capped at 4h) between automatic resume attempts.
+  const floorDelay = attempts >= 2 ? Math.min(4 * HOUR, 15 * MIN * (2 ** Math.min(attempts - 2, 4))) : 0;
+  const delay = Math.max(baseDelay ?? 0, floorDelay);
   const backoffAt = addMs(errorAt, delay);
   // The provider's own "retry after" (errors.js retryHintAt, capped at an
   // hour) wins when it is later than the backoff step: retrying sooner

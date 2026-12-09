@@ -586,14 +586,15 @@ export function syncSliceStreaksFromDecisions(rawPrefs, decisions = []) {
 
 // Shared policy for "quiet_until_ready" cadence: suppresses routine idle
 // check-ins and low-urgency suggestions across the deck, notifications, and
-// outreach feeds while letting PR-ready, risky, and blocker items through.
+// outreach feeds while letting PR-ready, risky, blocker, and real agent-ask
+// decision items through.
 export function isSuppressedByQuietCadence(question, rawPrefs) {
   const cadence = typeof rawPrefs?.cadence === "string" ? rawPrefs.cadence : "balanced";
   if (cadence !== "quiet_until_ready" || !isObject(question)) return false;
   const critical = question.kind === "ready"
     || Boolean(question.mergeAsk)
     || Boolean(question.risky)
-    || ["prompt", "infra", "limit", "deliver", "paused", "storage", "self-fix"].includes(question.kind);
+    || ["prompt", "infra", "limit", "deliver", "paused", "storage", "self-fix", "agent-ask", "agent-card", "session-error"].includes(question.kind);
   if (critical) return false;
   return question.kind === "suggestion" || question.kind === "idle-report" || question.playbook === "idle-report";
 }
@@ -601,16 +602,23 @@ export function isSuppressedByQuietCadence(question, rawPrefs) {
 // Proactive Supervisor chat cadence filter (stricter than the Needs You deck:
 // items stay visible in Needs You, while proactive chat interruptions honor
 // "off" completely and restrict "quiet_until_ready" to genuine merge-ready PRs,
-// explicit tool permissions, and hard infra/storage blockers).
+// explicit tool permissions, hard infra/storage blockers, and pinned/high-priority
+// project escalations).
 export function isSuppressedFromProactiveChat(question, rawPrefs) {
   const cadence = typeof rawPrefs?.cadence === "string" ? rawPrefs.cadence : "balanced";
   if (cadence === "off") return true;
   if (isSuppressedByQuietCadence(question, rawPrefs)) return true;
   if (cadence !== "quiet_until_ready" || !isObject(question)) return false;
+  const pinnedOrUrgent = Boolean(
+    question.pinnedProject
+    || question.meta?.pinnedProject
+    || ["asap", "high"].includes(String(question.priority ?? question.meta?.priority ?? "").toLowerCase())
+  );
   const readyOrCritical = question.kind === "ready"
     || Boolean(question.mergeAsk)
     || Boolean(question.risky)
-    || ["prompt", "infra", "storage", "self-fix"].includes(question.kind);
+    || ["prompt", "infra", "storage", "self-fix"].includes(question.kind)
+    || (pinnedOrUrgent && ["agent-ask", "agent-card", "stuck", "session-error", "pinned-status"].includes(question.kind));
   return !readyOrCritical;
 }
 

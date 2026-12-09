@@ -606,7 +606,8 @@ struct SupervisorWorkspaceView: View {
       let total = proj.counts?.total ?? 0
       let running = proj.counts?.running ?? 0
       let hasSessions = total > 0 || running > 0 || proj.themes.contains(where: { !$0.sessions.isEmpty })
-      guard key != "general", (showEmptyProjects || hasSessions), seen.insert(key).inserted else { continue }
+      let isPinnedProject = proj.pinned || pinnedKeys.contains(key)
+      guard key != "general", (showEmptyProjects || hasSessions || isPinnedProject), seen.insert(key).inserted else { continue }
       let canonical = displayMap[key] ?? norm
       base.append(SupervisorChannelSummary(
         id: "project:\(key)",
@@ -618,12 +619,12 @@ struct SupervisorWorkspaceView: View {
         waitingCount: 0,
         runningCount: running,
         totalCount: total,
-        isPinned: proj.pinned || pinnedKeys.contains(key)
+        isPinned: isPinnedProject
       ))
     }
     let filtered = showEmptyProjects
       ? base
-      : base.filter { $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
+      : base.filter { $0.isPinned || $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
     return filtered.sorted { lhs, rhs in
       if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
       if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }

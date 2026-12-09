@@ -438,6 +438,15 @@ public enum SupervisorChannelGrouping {
                 running[key, default: 0] += 1
             }
         }
+        // Always include hub-pinned projects even when they currently have 0
+        // active decisions or sessions so pinned initiatives never disappear.
+        for rawPinned in pinnedProjects {
+            let norm = normalizeProject(explicit: rawPinned)
+            let key = norm.lowercased()
+            guard !key.isEmpty, key != "general" else { continue }
+            activeKeys.insert(key)
+            if displayNames[key] == nil { displayNames[key] = norm }
+        }
 
         return activeKeys.sorted { lhs, rhs in
             let lp = pinnedKeys.contains(lhs), rp = pinnedKeys.contains(rhs)
