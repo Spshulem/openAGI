@@ -498,3 +498,53 @@ test("GET /fleet/api/load-balancer works through fleet routes, main-data-router,
   assert.equal(isMobileRouteAllowed("GET", "/fleet/api/load-balancer"), true);
   assert.equal(isMobileRouteAllowed("POST", "/fleet/api/load-balancer"), false);
 });
+
+test("createFleetCapability and createFleetRoute forward GET /fleet/api/load-balancer across main -> worker", async (t) => {
+  const { createFleetCapability } = await import("../src/fleet/remote.js");
+  clearLoadBalancerStatusCache();
+  const homeDir = makeTempHome(t);
+
+  const workerSupervisor = {
+    deps: {
+      env: { ANTHROPIC_BASE_URL: "http://100.99.3.113:8318", PATH: "" },
+      homeDir,
+      fetchImpl: async () => ({
+        ok: true,
+        async json() {
+          return { data: [{ id: "gpt-6.2-sol" }] };
+        }
+      }),
+      listProcesses: async () => ({ claude: 2, codex: 3, antigravity: 1 })
+    },
+    store: { preferences: () => ({ smartModelRouting: true }) },
+    now: () => Date.parse("2026-12-09T04:00:00.000Z"),
+    getState: () => ({ mode: "auto", questions: [], actions: [] })
+  };
+
+  const cap = createFleetCapability(workerSupervisor);
+  const capRes = await cap.invoke("request", {
+    method: "GET",
+    path: "/fleet/api/load-balancer",
+    body: { refresh: true }
+  });
+  assert.equal(capRes.response.status, 200);
+  assert.equal(capRes.response.body.ok, true);
+  assert.deepEqual(capRes.response.body.activeProcesses, { claude: 2, codex: 3, antigravity: 1 });
+  assert.equal(capRes.response.body.smartModelRouting, true);
+
+  // Main route delegates to remote supervisor.loadBalancer() when present
+  let seenForceRefresh = null;
+  const mainRoute = createFleetRoute({
+    supervisor: {
+      async loadBalancer({ forceRefresh }) {
+        seenForceRefresh = forceRefresh;
+        return capRes.response.body;
+      },
+      getState: () => ({ mode: "auto", questions: [], actions: [] })
+    }
+  });
+  const mainRes = await mainRoute("GET", "/fleet/api/load-balancer", new URL("http://127.0.0.1/fleet/api/load-balancer?refresh=1"), async () => ({}));
+  assert.equal(mainRes.status, 200);
+  assert.equal(seenForceRefresh, true);
+  assert.deepEqual(mainRes.body.activeProcesses, { claude: 2, codex: 3, antigravity: 1 });
+});
