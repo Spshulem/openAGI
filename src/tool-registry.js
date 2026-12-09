@@ -1583,21 +1583,31 @@ export function registerCoreTools(registry, runtime) {
         else delete baseInput.project;
         patch.input = baseInput;
       }
-      if (args.dailyAt !== undefined) {
-        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(args.dailyAt)) throw new Error("dailyAt must be HH:MM in 24-hour time.");
-        if (job.intervalMs) throw new Error("This is an interval schedule; change intervalSeconds instead.");
-        patch.dailyAt = args.dailyAt;
+      const hasDailyAt = typeof args.dailyAt === "string" && args.dailyAt.trim() !== "";
+      const hasInterval = args.intervalSeconds !== undefined && args.intervalSeconds !== null;
+      if (hasDailyAt && hasInterval) {
+        throw new Error("Provide either dailyAt or intervalSeconds, not both.");
       }
-      if (args.days !== undefined) {
+      if (hasDailyAt) {
+        const cleanDailyAt = args.dailyAt.trim();
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanDailyAt)) throw new Error("dailyAt must be HH:MM in 24-hour time.");
+        patch.dailyAt = cleanDailyAt;
+        if (job.intervalMs) patch.intervalMs = null;
+      }
+      if (args.days !== undefined && args.days !== null && !(typeof args.days === "string" && args.days.trim() === "")) {
         if (!(patch.dailyAt ?? job.dailyAt)) throw new Error("days only applies to a dailyAt schedule.");
         patch.days = parseScheduleDays(args.days);
       }
-      if (args.intervalSeconds !== undefined) {
-        if (!job.intervalMs || job.input?.oneShot) throw new Error("Only recurring interval schedules have an interval.");
+      if (hasInterval) {
+        if (job.input?.oneShot) throw new Error("Only recurring schedules support intervalSeconds.");
         if (!Number.isSafeInteger(args.intervalSeconds) || args.intervalSeconds < 300 || args.intervalSeconds > 365 * 86400) {
           throw new Error("Use a recurring interval of at least 5 minutes, up to one year.");
         }
         patch.intervalMs = args.intervalSeconds * 1000;
+        if (job.dailyAt) {
+          patch.dailyAt = null;
+          patch.days = null;
+        }
       }
       let updated = Object.keys(patch).length ? runtime.cron.updateJob(args.id, patch) : job;
       if (args.enabled !== undefined) updated = runtime.cron.enableJob(args.id, args.enabled);
@@ -2567,7 +2577,7 @@ function retireGoalContinuations(tasks, link) {
 // text someone else wrote (memory hits, a read transcript), the owner's own
 // typed message must state a rule/policy correction, or explicitly assent
 // ("yes") to a standing-rule proposal made by the Supervisor in that same chat.
-const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy)\b/i;
+const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy|every\s+(?:day|morning|evening|night|week|month|\d+\s*(?:hours?|days?|weeks?))|daily|weekly|starting\s+(?:with\s+)?now|monitor\s+(?:all|these|those|every)|keep\s+track(?:ing)?|track\s+(?:all|these|those|every))\b/i;
 const SUPERVISOR_RULE_PROPOSAL_RE = /\b(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:save|remember|update|correct|change|record)\s+(?:that|this|it)?\s*(?:as\s+a\s+)?(?:standing\s+)?rules?\b/i;
 function requireProcedureAuthor(slug, context) {
   if (String(slug).startsWith(SUPERVISOR_SKILL_PREFIX) && !ownerAuthorsProcedure(context, isOwnerPrincipal(context?.__owner))) {

@@ -327,10 +327,14 @@ class CliTurnRunner {
 
     let finalReply = "";
     let needsFinalAnswer = false;
+    let emptyRetries = 0;
 
     for (let hop = 0; hop < maxHops; hop += 1) {
       safeNotify(onProgress, { stage: "model", provider: this.name, model, hop: hop + 1, maxToolHops: maxHops });
-      const systemPrompt = buildSystemPrompt({ baseInstructions, toolList: allTools });
+      const retryNote = emptyRetries > 0
+        ? "\n\nYour previous turn returned an empty reply with no tool_calls. Tools are still active: call the needed tools now to investigate or act, or provide a complete direct reply."
+        : "";
+      const systemPrompt = buildSystemPrompt({ baseInstructions: `${baseInstructions}${retryNote}`, toolList: allTools });
       const userPrompt = formatConversationPrompt({ history, latestPrompt, toolSteps });
 
       const turnOut = await this.executeSingleTurn({
@@ -343,6 +347,10 @@ class CliTurnRunner {
       const pendingCalls = Array.isArray(turnOut.tool_calls) ? turnOut.tool_calls.filter((c) => c && typeof c.name === "string" && c.name.trim()) : [];
       if (pendingCalls.length === 0) {
         finalReply = String(turnOut.reply ?? "").trim();
+        if (!finalReply && toolSteps.length === 0 && emptyRetries < 1 && hop < maxHops - 1) {
+          emptyRetries += 1;
+          continue;
+        }
         needsFinalAnswer = !finalReply;
         break;
       }
