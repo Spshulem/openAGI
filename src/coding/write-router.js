@@ -5,6 +5,8 @@
 
 import fs from "node:fs";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
+import { isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "../fleet/proxy-health.js";
+import { buildRedactedHandoffBrief } from "./failover.js";
 import { LeaseConflictError } from "./leases.js";
 import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
 import { provenanceKey } from "./store.js";
@@ -29,7 +31,10 @@ export class CodingWriteRouter {
     readCodexWriterLocks = () => new Set(),
     readClaudeLivePeers = () => new Map(),
     isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } },
-    onEvent = () => {}
+    onEvent = () => {},
+    env = process.env,
+    fetchImpl = globalThis.fetch,
+    autoFailoverOnModelUnavailable = true
   } = {}) {
     if (!store) throw new Error("CodingWriteRouter requires store.");
     if (!leaseManager) throw new Error("CodingWriteRouter requires leaseManager.");
@@ -41,6 +46,9 @@ export class CodingWriteRouter {
     this.readClaudeLivePeers = readClaudeLivePeers;
     this.isDirectory = isDirectory;
     this.onEvent = onEvent;
+    this.env = env;
+    this.fetchImpl = fetchImpl;
+    this.autoFailoverOnModelUnavailable = autoFailoverOnModelUnavailable !== false;
     this.inFlightRequests = new Map();
   }
 
@@ -242,7 +250,7 @@ export class CodingWriteRouter {
         chat = freshChat;
         ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
       }
-      const userProviderNorm = String(
+      let userProviderNorm = String(
         chat.provider
         ?? (typeof chat.executionBinding?.externalRef === "string" && chat.executionBinding.externalRef.startsWith("direct:")
             ? chat.executionBinding.externalRef.split(":")[1]
@@ -272,8 +280,21 @@ export class CodingWriteRouter {
 
       const deltaRedactor = new StreamingSecretRedactor();
       let lastDeltaShape = "string";
+      let emittedSubstantiveDelta = false;
+      const noteEmittedDelta = (chunk) => {
+        const textChunk = typeof chunk === "string" ? chunk.trim() : "";
+        if (!textChunk) return;
+        // Claude CLI emits an `assistant` text delta containing the API error
+        // string right before rejecting with `is_error: true`. Do not treat a
+        // pure model-unavailable error banner as substantive output that blocks
+        // single-turn automatic provider failover.
+        if (!isModelUnavailableError(textChunk)) {
+          emittedSubstantiveDelta = true;
+        }
+      };
       const emitSafeDelta = (rawDelta) => {
         if (typeof rawDelta === "string") {
+          noteEmittedDelta(rawDelta);
           lastDeltaShape = "string";
           const safe = deltaRedactor.push(rawDelta);
           if (safe) this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: safe });
@@ -281,6 +302,7 @@ export class CodingWriteRouter {
         }
         if (rawDelta && typeof rawDelta === "object") {
           if (typeof rawDelta.delta === "string") {
+            noteEmittedDelta(rawDelta.delta);
             lastDeltaShape = "delta_obj";
             const safe = deltaRedactor.push(rawDelta.delta);
             if (safe) {
@@ -299,6 +321,7 @@ export class CodingWriteRouter {
             return;
           }
           if (typeof rawDelta.text === "string") {
+            noteEmittedDelta(rawDelta.text);
             lastDeltaShape = "text_obj";
             const safe = deltaRedactor.push(rawDelta.text);
             if (safe) {
@@ -307,6 +330,7 @@ export class CodingWriteRouter {
             }
             return;
           }
+          emittedSubstantiveDelta = true;
           this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: stripSecretFields(rawDelta).value });
         }
       };
@@ -326,29 +350,139 @@ export class CodingWriteRouter {
         }
       };
 
+      const invokeRunnerTurn = (turnChat, turnText) => runner.sendTurn({
+        chat: turnChat,
+        workspace,
+        requestId,
+        text: turnText,
+        senderDevice,
+        activeTurnBehavior,
+        fencingToken: lease.fencingToken,
+        signal: turnController.signal,
+        onPromptSubmitted: markUserPromptSubmitted,
+        onDelta: (delta) => {
+          if (leaseLostError) throw leaseLostError;
+          this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+          emitSafeDelta(delta);
+        }
+      });
+
       let result;
       try {
-        result = await runner.sendTurn({
-          chat,
-          workspace,
-          requestId,
-          text,
-          senderDevice,
-          activeTurnBehavior,
-          fencingToken: lease.fencingToken,
-          signal: turnController.signal,
-          onPromptSubmitted: markUserPromptSubmitted,
-          onDelta: (delta) => {
+        result = await invokeRunnerTurn(chat, text);
+      } catch (err) {
+        if (
+          runnerKey === "direct"
+          && this.autoFailoverOnModelUnavailable
+          && !emittedSubstantiveDelta
+          && !turnController.signal.aborted
+          && !leaseLostError
+          && isModelUnavailableError(err?.message)
+        ) {
+          const proxyHealth = await probeProxyAvailableProviders({
+            env: this.env,
+            fetchImpl: this.fetchImpl
+          });
+          const fromProvider = String(chat.provider ?? "").trim().toLowerCase() || null;
+          const fromModel = String(chat.model ?? chat.executionBinding?.model ?? "").trim() || null;
+          const picked = pickHealthyProviderAndModel({
+            failedProvider: fromProvider,
+            failedModel: fromModel,
+            proxyHealth
+          });
+          if (picked) {
+            let retryText = text;
+            if (picked.sameProvider) {
+              await this.store.appendEvent(chatId, {
+                type: "failover_handoff",
+                role: "system",
+                text: `Auto-switched unavailable model ${fromModel || "unknown"} to ${picked.model} on ${picked.provider}.`,
+                executedBy: "openagi:auto-failover",
+                sourceEventKey: `openagi:${chatId}:${requestId}:auto-failover`
+              }, { dedupe: true });
+              this.store.updateChat(chatId, {
+                model: picked.model,
+                executionBinding: {
+                  ...(chat.executionBinding ?? {}),
+                  model: picked.model
+                },
+                metadata: {
+                  ...(chat.metadata ?? {}),
+                  model: picked.model
+                }
+              });
+            } else {
+              const brief = buildRedactedHandoffBrief(this.store, chatId);
+              await this.store.appendEvent(chatId, {
+                type: "failover_handoff",
+                role: "system",
+                text: `Auto-failed over in-place from ${fromProvider || "unknown"}/${fromModel || "unknown"} to ${picked.provider}/${picked.model} because the previous provider/model was unavailable.`,
+                executedBy: "openagi:auto-failover",
+                sourceEventKey: `openagi:${chatId}:${requestId}:auto-failover`
+              }, { dedupe: true });
+              this.store.updateChat(chatId, {
+                executionState: "direct_owned",
+                historyOnlyReason: null,
+                provider: picked.provider,
+                model: picked.model,
+                executionBinding: {
+                  ...(chat.executionBinding ?? {}),
+                  kind: "direct_runner",
+                  mode: "direct_owned",
+                  runner: "direct",
+                  provider: picked.provider,
+                  model: picked.model,
+                  externalRef: chatId,
+                  nativeSessionId: null,
+                  resumeCommand: null
+                },
+                metadata: {
+                  ...(chat.metadata ?? {}),
+                  provider: picked.provider,
+                  model: picked.model,
+                  nativeSessionId: null,
+                  resumeCommand: null,
+                  failoverFromProvider: fromProvider,
+                  failoverFromModel: fromModel
+                }
+              });
+              if (brief) {
+                retryText = `[Context before automatic provider failover from ${fromProvider || "previous provider"}/${fromModel || "previous model"} to ${picked.provider}/${picked.model}]\n${brief}\n\n[Continue user request]\n${text}`;
+              }
+            }
+            userProviderNorm = String(picked.provider ?? userProviderNorm).toLowerCase();
+            this.onEvent("coding-event", {
+              op: "failover",
+              chatId,
+              requestId,
+              fromProvider,
+              fromModel,
+              toProvider: picked.provider,
+              toModel: picked.model
+            });
+            chat = this.store.getChat(chatId) ?? chat;
             if (leaseLostError) throw leaseLostError;
             this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
-            emitSafeDelta(delta);
+            try {
+              result = await invokeRunnerTurn(chat, retryText);
+            } catch (retryErr) {
+              if (retryErr?.promptSubmitted === true) {
+                markUserPromptSubmitted();
+              }
+              throw retryErr;
+            }
+          } else {
+            if (err?.promptSubmitted === true) {
+              markUserPromptSubmitted();
+            }
+            throw err;
           }
-        });
-      } catch (err) {
-        if (err?.promptSubmitted === true) {
-          markUserPromptSubmitted();
+        } else {
+          if (err?.promptSubmitted === true) {
+            markUserPromptSubmitted();
+          }
+          throw err;
         }
-        throw err;
       }
 
       if (result?.promptSubmitted === true) {

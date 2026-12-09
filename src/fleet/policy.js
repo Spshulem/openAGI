@@ -12,6 +12,7 @@ import { blockedOnSection, deliberateStop, ownerStoppedNudge } from "./classify.
 import { providerAuthDetail } from "./errors.js";
 import { renderTemplate } from "./playbooks.js";
 import { requiredChecksFor } from "./sources/github.js";
+import { isModelUnavailableError } from "./proxy-health.js";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -311,8 +312,14 @@ function infraIntent(ctx) {
   }
   if (kind === "model-limit") {
     const model = modelName(thread);
-    const unavailable = /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(String(thread.error?.text ?? ""));
-    const canSwitchModel = unavailable && thread.kind === "paseo" && String(thread.key ?? "").startsWith("paseo:");
+    const errText = String(thread.error?.text ?? "");
+    const unavailable = isModelUnavailableError(errText)
+      || /\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(errText);
+    const keyStr = String(thread.key ?? "");
+    const canSwitchModel = unavailable && (
+      (thread.kind === "paseo" && keyStr.startsWith("paseo:"))
+      || (thread.kind === "coding" && keyStr.startsWith("coding:"))
+    );
     return {
       type: "ask", reason: unavailable ? "model unavailable on provider; continue on the same model fails" : "model limit; continue on the same model fails",
       question: {
@@ -326,7 +333,13 @@ function infraIntent(ctx) {
           `limit:${thread.key}:model`,
           "limit"
         ),
-        ...(canSwitchModel ? { meta: { modelUnavailable: "true", failedModel: model } } : {})
+        ...(canSwitchModel ? {
+          meta: {
+            modelUnavailable: "true",
+            failedModel: model,
+            failedProvider: String(thread.meta?.provider ?? "").trim().toLowerCase()
+          }
+        } : {})
       }
     };
   }
