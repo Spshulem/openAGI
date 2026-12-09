@@ -95,7 +95,7 @@ import { taskIntegrationSettings, updateTaskIntegration, syncTaskIntegration } f
 import { composeBrief, dismissFocus } from "./daily-brief.js";
 import { queryReviewQueue, ReviewQueueQueryError } from "./review-queue.js";
 import { safeJoinOrNull, LABEL_SEGMENT } from "./path-guard.js";
-import { assertSafeStdioSpec } from "./mcp-registry.js";
+import { assertSafeStdioSpec, ensureDefaultMcpServers } from "./mcp-registry.js";
 import { summarizeRegisterMcpServer } from "./tool-registry.js";
 import { logAgentFailure, publicAgentFailure } from "./agent-failure.js";
 import { logOperationalEvent, validRequestId } from "./operational-log.js";
@@ -371,6 +371,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // own registry and logins; chats from the phone run on the main. Diagnostics
   // and the dashboard say so instead of implying one shared connection list.
   runtime.mcp?.setHostContext?.(() => mcpHostContext({ pairing: readNodeConfig(dataDir), nodeRegistry }));
+  const mcpBootEnv = options.env ?? process.env;
+  const shouldEnsureDefaultMcps = options.ensureDefaultMcpServers === true
+    || (options.ensureDefaultMcpServers !== false && mcpBootEnv.NODE_ENV !== "test");
+  if (shouldEnsureDefaultMcps && runtime.mcp) {
+    ensureDefaultMcpServers(runtime.mcp, { env: mcpBootEnv });
+  }
   let channels =
     options.channels ??
     (runtime.agentHost
@@ -1727,6 +1733,44 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const rawVoice = String(body.OPENAGI_VOICE).trim().toLowerCase();
             if (["0", "false", "no", "off"].includes(rawVoice)) {
               voiceRelay?.disconnectAll?.("Voice was turned off during setup.");
+            }
+          }
+          if (body.OPENAGI_WORD_OF_MODEL !== undefined && runtime.mcp) {
+            const rawWom = String(body.OPENAGI_WORD_OF_MODEL).trim().toLowerCase();
+            if (["0", "false", "no", "off"].includes(rawWom)) {
+              await runtime.mcp.disconnect?.("word-of-model").catch(() => {});
+              const { MCP_CATALOG } = await import("./mcp-catalog.js");
+              const womEntry = MCP_CATALOG.find((e) => e.id === "word-of-model");
+              if (womEntry?.register && runtime.mcp.servers?.has?.("word-of-model")) {
+                try {
+                  runtime.mcp.registerServer({
+                    name: "word-of-model",
+                    ...womEntry.register,
+                    blockedTools: Array.isArray(womEntry.register.blockedTools) ? [...womEntry.register.blockedTools] : [],
+                    trustLevel: "untrusted",
+                    enabled: false
+                  });
+                } catch { /* ignore persistence errors */ }
+              }
+            } else if (["1", "true", "yes", "on"].includes(rawWom)) {
+              const existingWom = runtime.mcp.servers?.get?.("word-of-model");
+              if (existingWom && existingWom.enabled === false) {
+                const { MCP_CATALOG } = await import("./mcp-catalog.js");
+                const womEntry = MCP_CATALOG.find((e) => e.id === "word-of-model");
+                if (womEntry?.register) {
+                  try {
+                    runtime.mcp.registerServer({
+                      name: "word-of-model",
+                      ...womEntry.register,
+                      blockedTools: Array.isArray(womEntry.register.blockedTools) ? [...womEntry.register.blockedTools] : [],
+                      trustLevel: existingWom.trustLevel ?? "untrusted",
+                      enabled: true
+                    });
+                  } catch { /* ignore persistence errors */ }
+                }
+              } else {
+                ensureDefaultMcpServers(runtime.mcp, { env: { ...process.env, OPENAGI_WORD_OF_MODEL: "1" } });
+              }
             }
           }
           const { createModelProvider } = await import("./model-provider.js");
@@ -4174,11 +4218,19 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (entry.register.auth === "bearer" && entry.apiKeyEnvVar) {
             spec.apiKey = `\${${entry.apiKeyEnvVar}}`;
           }
+          if (Array.isArray(entry.register.blockedTools) && entry.register.blockedTools.length > 0) {
+            spec.blockedTools = [...entry.register.blockedTools];
+          }
           const server = runtime.mcp.registerServer(spec);
           if (runtime.mcp?.connect) {
             runtime.mcp.connect(server.name).catch(() => { /* OAuth path surfaces via SSE */ });
           }
-          return sendJson(res, 200, { name: server.name, transport: server.transport });
+          return sendJson(res, 200, {
+            name: server.name,
+            transport: server.transport,
+            auth: server.auth,
+            blockedTools: server.blockedTools ?? []
+          });
         } catch (error) {
           return sendJson(res, 400, { error: error.message });
         }
@@ -4858,6 +4910,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             description: entry.description,
             category: entry.category,
             authType: entry.authType,
+            defaultSelected: Boolean(entry.defaultSelected),
             status: entry.status,
             apiKeyEnvVar: entry.apiKeyEnvVar ?? null,
             apiKeyHelp: entry.apiKeyHelp ?? null,
@@ -10427,7 +10480,9 @@ async function renderIntegrations() {
     } else if (e.authenticated) {
       badge = '<span class="ui-badge">authorized</span>';
     } else if (e.registered) {
-      badge = '<span class="ui-badge">sign in required</span>';
+      badge = e.authType === "oauth"
+        ? '<span class="ui-badge">sign in required</span>'
+        : '<span class="ui-badge">ready</span>';
     } else if (e.status === "coming-soon") {
       badge = '<span class="ui-badge">soon</span>';
     } else {

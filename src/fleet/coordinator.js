@@ -34,6 +34,7 @@ import { createCanonicalId } from "../coding/store.js";
 import { AGENT_LOCATIONS, DEFAULT_PASEO_MODELS, PASEO_EFFORT_LEVELS, ROUTINE_PASEO_MODELS } from "./preferences.js";
 import { canonicalizeProjectName, extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
 import { pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
+import { getCachedWordOfModelSnapshot, inferTaskType, rankCandidatesWithWordOfModel } from "./word-of-model.js";
 
 const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
 const REPO_SLUG_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/;
@@ -1359,13 +1360,37 @@ export function isComplexTaskPrompt(prompt = "", title = "") {
   return COMPLEX_EFFORT_PROMPT_RE.test(combined);
 }
 
+function wordOfModelHarnessForProvider(provider) {
+  const prov = String(provider ?? "").trim().toLowerCase();
+  if (prov === "claude") return "claude-code";
+  if (prov === "codex") return "codex";
+  if (prov === "antigravity" || prov === "gemini") return "gemini-cli";
+  return null;
+}
+
+function isNonCodingCandidateModel(modelId) {
+  return /(?:^|[-_/])(?:image|auto-review|embedding|whisper|tts|audio|realtime)(?:$|[-_/])/i.test(String(modelId ?? ""));
+}
+
+function isExpensiveFlagshipCandidate(modelId, provider, flagshipModel) {
+  const m = String(modelId ?? "").trim().toLowerCase();
+  if (!m) return false;
+  if (flagshipModel && m === String(flagshipModel).trim().toLowerCase()) return true;
+  if (provider === "claude") return /\bopus\b|opus[-.]?\d/i.test(m);
+  if (provider === "codex") return /\bpro\b|gpt-6\.2/i.test(m);
+  return false;
+}
+
 export function resolveSmartModelForTask({
   provider,
   explicitModel = null,
   prompt = "",
   title = "",
   effort = null,
-  preferences = null
+  preferences = null,
+  availableModels = null,
+  wordOfModelSnapshot = null,
+  dataDir = null
 } = {}) {
   const cleanExplicit = typeof explicitModel === "string" && explicitModel.trim()
     ? clampText(explicitModel.trim(), 120)
@@ -1378,20 +1403,72 @@ export function resolveSmartModelForTask({
     : null;
   const flagshipModel = prefModel ?? DEFAULT_PASEO_MODELS[prov] ?? DEFAULT_PASEO_MODELS.claude;
 
-  if (preferences?.smartModelRouting === false) {
-    return flagshipModel;
-  }
-
   const explicitEffort = normalizeEffortId(effort);
-  if (explicitEffort === "xhigh" || explicitEffort === "max") {
-    return flagshipModel;
+  const isComplexTier = preferences?.smartModelRouting === false
+    || explicitEffort === "xhigh"
+    || explicitEffort === "max"
+    || isComplexTaskPrompt(prompt, title);
+
+  const baseline = isComplexTier
+    ? flagshipModel
+    : (ROUTINE_PASEO_MODELS[prov] ?? flagshipModel);
+
+  const envDisabled = ["0", "false", "off", "no"].includes(String(process.env.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase());
+  const wordOfModelEnabled = typeof preferences?.wordOfModelEnabled === "boolean"
+    ? preferences.wordOfModelEnabled
+    : !envDisabled;
+
+  if (!wordOfModelEnabled || !Array.isArray(availableModels) || availableModels.length <= 1) {
+    return baseline;
   }
 
-  if (isComplexTaskPrompt(prompt, title)) {
-    return flagshipModel;
+  const snapshot = wordOfModelSnapshot ?? (dataDir ? getCachedWordOfModelSnapshot(dataDir) : null);
+  if (!snapshot || !snapshot.models || Object.keys(snapshot.models).length === 0) {
+    return baseline;
   }
 
-  return ROUTINE_PASEO_MODELS[prov] ?? flagshipModel;
+  const filteredAvailable = availableModels
+    .map((m) => (typeof m === "string" ? m.trim() : String(m?.id ?? "").trim()))
+    .filter((m) => m && !isNonCodingCandidateModel(m));
+  const candidates = [baseline, ...filteredAvailable.filter((m) => m.toLowerCase() !== baseline.toLowerCase())];
+  if (candidates.length <= 1) return baseline;
+
+  const taskType = inferTaskType(prompt, title);
+  const harness = wordOfModelHarnessForProvider(prov);
+  const fullRanking = rankCandidatesWithWordOfModel({
+    candidates,
+    provider: prov,
+    taskType,
+    harness,
+    snapshot
+  });
+
+  if (isComplexTier) {
+    return fullRanking.best ?? baseline;
+  }
+
+  // Routine-tier guardrail: do not randomly jump to expensive flagship models
+  // unless the routine baseline has a verified severe regression (e.g. false_done_claim >= 0.3).
+  const baselineEval = fullRanking.ranked.find((r) => r.candidate.toLowerCase() === baseline.toLowerCase());
+  if (baselineEval?.severeRegression === true) {
+    return fullRanking.best ?? baseline;
+  }
+
+  const sameTierCandidates = candidates.filter(
+    (m, idx) => idx === 0 || !isExpensiveFlagshipCandidate(m, prov, flagshipModel)
+  );
+  if (sameTierCandidates.length <= 1) {
+    return baseline;
+  }
+
+  const sameTierRanking = rankCandidatesWithWordOfModel({
+    candidates: sameTierCandidates,
+    provider: prov,
+    taskType,
+    harness,
+    snapshot
+  });
+  return sameTierRanking.best ?? baseline;
 }
 
 const NEGATED_RULE_CLAUSE_RE = /\b(?:never|don['’]?t|do\s+not|not|no|avoid|stop|forbid|prohibit|disable|ban|without|instead\s+of|rather\s+than)\b/i;
@@ -1477,7 +1554,9 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   title = "",
   modeId = null,
   preferences = null,
-  ownerRules = []
+  ownerRules = [],
+  dataDir = null,
+  wordOfModelSnapshot = null
 } = {}) {
   const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, title, preferences, ownerRules });
   const explicitEffortNorm = normalizeEffortId(effort);
@@ -1585,15 +1664,30 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       ?? orderedEntries[0];
     const pickedProviderLower = String(picked?.provider ?? "").toLowerCase();
     const usageCounts = await readHostModelUsageCounts(api);
-    const smartRoutinePreferred = !modelQuery
-      && preferences?.smartModelRouting === true
-      && !explicitHighEffort
-      && !isComplexTaskPrompt(prompt, title)
-      ? (ROUTINE_PASEO_MODELS[pickedProviderLower] ?? null)
+    const availableModelIds = (picked?.models ?? [])
+      .map((m) => String(m?.id ?? "").trim())
+      .filter(Boolean);
+    const paseoRoutingPrefs = {
+      ...(preferences ?? {}),
+      defaultModels: prefDefaultModels,
+      smartModelRouting: preferences?.smartModelRouting === true
+    };
+    const smartPreferred = !modelQuery
+      ? resolveSmartModelForTask({
+          provider: pickedProviderLower,
+          explicitModel: null,
+          prompt,
+          title,
+          effort,
+          preferences: paseoRoutingPrefs,
+          availableModels: availableModelIds.length > 1 ? availableModelIds : null,
+          wordOfModelSnapshot,
+          dataDir
+        })
       : null;
     const pickedModel = selectBestPaseoModel(picked, {
       usageCounts,
-      preferredModelId: smartRoutinePreferred ?? prefDefaultModels?.[pickedProviderLower] ?? null
+      preferredModelId: smartPreferred ?? prefDefaultModels?.[pickedProviderLower] ?? null
     });
     if (picked?.provider && (modelQuery || pickedModel?.id)) {
       const chosenModelId = modelQuery || pickedModel.id;
@@ -2414,7 +2508,10 @@ function resolveNativeAgentSettings({
   prompt = "",
   title = "",
   preferences = null,
-  ownerRules = []
+  ownerRules = [],
+  availableModels = null,
+  wordOfModelSnapshot = null,
+  dataDir = null
 } = {}) {
   const rawProvStr = typeof provider === "string" ? provider.trim() : "";
   let rawProvPart = rawProvStr;
@@ -2441,7 +2538,10 @@ function resolveNativeAgentSettings({
     prompt,
     title,
     effort,
-    preferences
+    preferences,
+    availableModels,
+    wordOfModelSnapshot,
+    dataDir
   });
 
   const validEfforts = new Set(["minimal", ...PASEO_EFFORT_LEVELS]);
@@ -2952,6 +3052,8 @@ export async function startNativeCodingSession(supervisor, {
     }
 
     const ownerRules = ownerStandingRules(supervisor?.runtime?.memory ?? null);
+    const wordOfModelDataDir = supervisor?.dataDir ?? null;
+    const wordOfModelSnapshot = supervisor?.deps?.wordOfModelSnapshot ?? null;
     let agentSettings = resolveNativeAgentSettings({
       provider,
       model,
@@ -2960,21 +3062,26 @@ export async function startNativeCodingSession(supervisor, {
       prompt: cleanPrompt,
       title: cleanTitle ?? "",
       preferences: ownerPreferences,
-      ownerRules
+      ownerRules,
+      wordOfModelSnapshot,
+      dataDir: wordOfModelDataDir
     });
 
     const rawProvInput = typeof provider === "string" ? provider.trim() : "";
+    const hasInlineModel = rawProvInput.includes("/") && Boolean(rawProvInput.slice(rawProvInput.indexOf("/") + 1).trim());
+    const hasExplicitModel = Boolean((typeof model === "string" && model.trim()) || hasInlineModel);
     const hasExplicitProviderOrModel = Boolean(
       (rawProvInput && rawProvInput.toLowerCase() !== "auto")
-      || (typeof model === "string" && model.trim())
+      || hasExplicitModel
     );
-    if (!hasExplicitProviderOrModel) {
+    let proxyHealth = null;
+    if (!hasExplicitModel) {
       try {
-        const proxyHealth = await probeProxyAvailableProviders({
+        proxyHealth = await probeProxyAvailableProviders({
           env: supervisor?.deps?.env ?? process.env,
           fetchImpl: supervisor?.deps?.fetchImpl ?? globalThis.fetch
         });
-        if (proxyHealth?.checked && !proxyHealth.availableProviders.has(agentSettings.provider)) {
+        if (!hasExplicitProviderOrModel && proxyHealth?.checked && !proxyHealth.availableProviders.has(agentSettings.provider)) {
           const picked = pickHealthyProviderAndModel({
             failedProvider: agentSettings.provider,
             failedModel: agentSettings.model,
@@ -2987,6 +3094,31 @@ export async function startNativeCodingSession(supervisor, {
               provider: picked.provider,
               model: picked.model
             };
+          }
+        }
+        const liveProviderModels = proxyHealth?.checked
+          ? (proxyHealth.providerModels?.[agentSettings.provider] ?? null)
+          : null;
+        if (Array.isArray(liveProviderModels) && liveProviderModels.length > 1 && ownerPreferences?.wordOfModelEnabled !== false) {
+          const activeSnapshot = wordOfModelSnapshot ?? (wordOfModelDataDir ? getCachedWordOfModelSnapshot(wordOfModelDataDir) : null);
+          if (activeSnapshot?.models && Object.keys(activeSnapshot.models).length > 0) {
+            const womModel = resolveSmartModelForTask({
+              provider: agentSettings.provider,
+              explicitModel: null,
+              prompt: cleanPrompt,
+              title: cleanTitle ?? "",
+              effort,
+              preferences: ownerPreferences,
+              availableModels: liveProviderModels,
+              wordOfModelSnapshot: activeSnapshot,
+              dataDir: wordOfModelDataDir
+            });
+            if (womModel) {
+              agentSettings = {
+                ...agentSettings,
+                model: womModel
+              };
+            }
           }
         }
       } catch { /* proxy health probe is best-effort */ }
@@ -3643,7 +3775,9 @@ async function startPaseoSessionDirect(supervisor, {
           title: cleanTitle ?? "",
           modeId,
           preferences: ownerPreferences,
-          ownerRules
+          ownerRules,
+          dataDir: supervisor?.dataDir ?? null,
+          wordOfModelSnapshot: supervisor?.deps?.wordOfModelSnapshot ?? null
         });
         signal.throwIfAborted();
         createAttempted = true;

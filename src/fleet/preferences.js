@@ -319,6 +319,8 @@ export function defaultPreferences(env = process.env) {
   const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : "openagi";
   const rawSmartRouting = String(env?.OPENAGI_SMART_MODEL_ROUTING ?? "").trim().toLowerCase();
   const smartModelRouting = !["0", "false", "no", "off"].includes(rawSmartRouting);
+  const rawWordOfModel = String(env?.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase();
+  const wordOfModelEnabled = !["0", "false", "no", "off"].includes(rawWordOfModel);
   const rawMaxNudges = env?.OPENAGI_MAX_NUDGES_PER_THREAD_PER_DAY;
   const parsedMaxNudges = rawMaxNudges !== undefined && rawMaxNudges !== null && String(rawMaxNudges).trim() !== ""
     ? Number(rawMaxNudges)
@@ -343,6 +345,7 @@ export function defaultPreferences(env = process.env) {
     defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
     smartModelRouting,
+    wordOfModelEnabled,
     maxNudgesPerThreadPerDay,
     sessionCleanup: normalizeSessionCleanup(null),
     autoSlices,
@@ -413,6 +416,9 @@ export function normalizePreferences(raw) {
   const smartModelRouting = typeof raw.smartModelRouting === "boolean"
     ? raw.smartModelRouting
     : base.smartModelRouting;
+  const wordOfModelEnabled = typeof raw.wordOfModelEnabled === "boolean"
+    ? raw.wordOfModelEnabled
+    : base.wordOfModelEnabled;
   const rawMaxNudges = raw.maxNudgesPerThreadPerDay;
   const parsedMaxNudges = rawMaxNudges !== null && rawMaxNudges !== undefined && rawMaxNudges !== ""
     ? Number(rawMaxNudges)
@@ -489,6 +495,7 @@ export function normalizePreferences(raw) {
     defaultEffort,
     defaultModels,
     smartModelRouting,
+    wordOfModelEnabled,
     maxNudgesPerThreadPerDay,
     sessionCleanup,
     autoSlices,
@@ -888,6 +895,9 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   }
   if (typeof patch.smartModelRouting === "boolean") {
     prefs.smartModelRouting = patch.smartModelRouting;
+  }
+  if (typeof patch.wordOfModelEnabled === "boolean") {
+    prefs.wordOfModelEnabled = patch.wordOfModelEnabled;
   }
   if (patch.maxNudgesPerThreadPerDay === null) {
     prefs.maxNudgesPerThreadPerDay = DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY;

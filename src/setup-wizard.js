@@ -44,6 +44,7 @@ const WIZARD_FIELDS = [
   "OPENAGI_DAILY_USD_LIMIT", "OPENAGI_TIMEZONE",
   "OPENAGI_FLEET_MODE", "OPENAGI_SUPERVISOR_AUTO_APPROVE",
   "OPENAGI_SUPERVISOR_AUTO_SLICES", "OPENAGI_SUPERVISOR_CADENCE", "OPENAGI_SUPERVISOR_NUDGES",
+  "OPENAGI_WORD_OF_MODEL",
   "EXA_API_KEY", "TAVILY_API_KEY", "FIRECRAWL_API_KEY", "BRAVE_API_KEY",
   "PERPLEXITY_API_KEY", "SERPAPI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CSE_ID",
   "WEB_SEARCH_PROVIDER",
@@ -187,6 +188,8 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
   const initialVoice = rawExistingVoice === ""
     ? (hasExistingInstall ? "0" : "1")
     : (["1", "true", "on", "yes"].includes(rawExistingVoice) ? "1" : "0");
+  const rawExistingWordOfModel = String(existingEnv.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase();
+  const initialWordOfModel = ["0", "false", "no", "off"].includes(rawExistingWordOfModel) ? "0" : "1";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -439,7 +442,7 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
       <h3>Connect tools the agent can use</h3>
       <p><strong>Vocaleo phone calls · optional.</strong> After saving setup, open <a href="/?tab=integrations">Integrations → Vocaleo</a> to verify your phone number or connect your existing account. Each call uses your Vocaleo credit and asks for approval.</p>
       <p class="sub">MCP servers give the agent extra tools (read your Linear issues, search Stripe customers, query PostHog, etc). Check the ones you want and we'll register them when you save. OAuth handshakes will run once you visit the dashboard.</p>
-      ${renderMcpCatalogStep()}
+      ${renderMcpCatalogStep(existingEnv)}
     </div>
 
     <div class="step">
@@ -498,6 +501,14 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
           </select>
         </div>
       </div>
+
+      <h3 style="margin-top:16px;">Word of Model (Model Intelligence)</h3>
+      <p>Connects <code>word-of-model.com</code> (read-only, no account needed) so OpenAGI can check public model specs, coding-harness benchmarks, and peer reviews when picking a model.</p>
+      <label>Word of Model (<code>OPENAGI_WORD_OF_MODEL</code>)</label>
+      <select name="OPENAGI_WORD_OF_MODEL" id="wordOfModelSelect">
+        <option value="1" ${initialWordOfModel === "1" ? "selected" : ""}>On (Recommended) — connect word-of-model.com (read-only, no account) to help pick the best model per task</option>
+        <option value="0" ${initialWordOfModel === "0" ? "selected" : ""}>Off — use static model defaults only</option>
+      </select>
 
       <h3 style="margin-top:16px;">Shared Hub Voice</h3>
       <p>Turn voice on once on your hub and every paired Mac, phone, and Even G2 glasses shares it automatically — no per-device env setup or restart needed. Uses your hub's OpenAI API key.</p>
@@ -611,14 +622,28 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
     const nudges = document.getElementById("nudgesSelect");
     const cadence = document.getElementById("cadenceSelect");
     const voice = document.getElementById("hubVoiceSelect");
+    const wordOfModel = document.getElementById("wordOfModelSelect");
+    const wordOfModelMcp = document.querySelector('input[name="mcp_word-of-model"]');
     if (mode) mode.value = "auto";
     if (autoApprove) autoApprove.value = "true";
     if (nudges) nudges.value = "resume_owner";
     if (cadence) cadence.value = "quiet_until_ready";
     if (voice) voice.value = "1";
+    if (wordOfModel) wordOfModel.value = "1";
+    if (wordOfModelMcp) wordOfModelMcp.checked = true;
     document.querySelectorAll('input[data-auto-slice]').forEach((cb) => { cb.checked = true; });
     syncAutoSlicesField();
   });
+  const wordOfModelSelect = document.getElementById("wordOfModelSelect");
+  const wordOfModelMcpCb = document.querySelector('input[name="mcp_word-of-model"]');
+  if (wordOfModelSelect && wordOfModelMcpCb) {
+    wordOfModelSelect.addEventListener("change", () => {
+      wordOfModelMcpCb.checked = wordOfModelSelect.value !== "0";
+    });
+    wordOfModelMcpCb.addEventListener("change", () => {
+      wordOfModelSelect.value = wordOfModelMcpCb.checked ? "1" : "0";
+    });
+  }
   document.getElementById("presetConservative")?.addEventListener("click", () => {
     const mode = document.getElementById("fleetModeSelect");
     const autoApprove = document.getElementById("autoApproveSelect");
@@ -736,7 +761,7 @@ function escapeHtml(s) {
 // Renders the MCP catalog as a checkbox grid, grouped by category.
 // "available" entries get a checkbox; "coming-soon" entries are listed
 // so the user knows they're on the roadmap, but disabled.
-function renderMcpCatalogStep() {
+function renderMcpCatalogStep(existingEnv = {}) {
   return CATEGORIES.map((cat) => {
     const inCat = MCP_CATALOG.filter((e) => e.category === cat.id);
     if (inCat.length === 0) return "";
@@ -744,19 +769,23 @@ function renderMcpCatalogStep() {
       <div style="margin-top:14px;">
         <h3 style="font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:#8da59a; margin-bottom:8px;">${escapeHtml(cat.name)}</h3>
         <div class="grid mcp-grid">
-          ${inCat.map((entry) => renderMcpCard(entry)).join("")}
+          ${inCat.map((entry) => renderMcpCard(entry, existingEnv)).join("")}
         </div>
       </div>
     `;
   }).join("");
 }
 
-function renderMcpCard(entry) {
+function renderMcpCard(entry, existingEnv = {}) {
   const connectable = entry.status === "available" && Boolean(entry.register);
   const checkboxId = `mcp_${entry.id}`;
   if (connectable) {
-    const isOauth = entry.authType === "oauth";
-    const authPill = isOauth ? "OAuth" : "API key";
+    const authPill = entry.authType === "none"
+      ? (entry.defaultSelected ? "No auth · default" : "No auth")
+      : (entry.authType === "oauth" ? "OAuth" : "API key");
+    const optedOutWordOfModel = entry.id === "word-of-model"
+      && ["0", "false", "no", "off"].includes(String(existingEnv.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase());
+    const checkedAttr = entry.defaultSelected === true && !optedOutWordOfModel ? " checked" : "";
     // For bearer-auth entries we need an inline password field. Hide it
     // unless the parent checkbox is checked (no point asking for a key
     // the user hasn't opted into).
@@ -771,7 +800,7 @@ function renderMcpCard(entry) {
     return `
       <label class="opt" style="display:flex; gap:10px; align-items:flex-start; flex-direction:column;">
         <div style="display:flex; gap:8px; align-items:center; width:100%;">
-          <input type="checkbox" name="${escapeHtml(checkboxId)}" value="1" data-mcp-toggle="${escapeHtml(checkboxId)}">
+          <input type="checkbox" name="${escapeHtml(checkboxId)}" value="1" data-mcp-toggle="${escapeHtml(checkboxId)}"${checkedAttr}>
           <span style="font-weight:600; flex:1;">${escapeHtml(entry.name)}</span>
           <span class="pill" style="background:#0e1411; color:#8da59a;">${escapeHtml(authPill)}</span>
         </div>

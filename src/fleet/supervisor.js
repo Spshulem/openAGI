@@ -61,6 +61,7 @@ import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThrea
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { inferProviderFamilyFromModel, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
+import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -1396,6 +1397,8 @@ export class FleetSupervisor {
     this.blockerCoordinations = new Map();
     // `${blockedThreadKey}|${siblingThreadKey}|${blockerFingerprint}` -> timestamp of last coordination attempt (anti-loop cooldown).
     this.blockerCoordinationHistory = new Map();
+    this._wordOfModelRefreshAt = 0;
+    this._wordOfModelRefreshing = null;
   }
 
   now() {
@@ -11580,9 +11583,49 @@ export class FleetSupervisor {
     this.noteModelHealth();
   }
 
+  maybeRefreshWordOfModel(now = this.now()) {
+    if (this.deps?.skipWordOfModelRefresh === true) return false;
+    const hasExplicitFetch = typeof this.deps?.wordOfModelFetch === "function";
+    const isTestEnv = process.env.NODE_ENV === "test"
+      || Boolean(process.env.NODE_TEST_CONTEXT)
+      || process.execArgv.includes("--test");
+    if (isTestEnv && !hasExplicitFetch) return false;
+
+    const prefs = this.store?.preferences?.() ?? null;
+    if (prefs?.wordOfModelEnabled === false) return false;
+
+    const env = this.deps?.env ?? process.env;
+    const rawEnv = String(env?.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase();
+    if (["0", "false", "off", "no"].includes(rawEnv)) return false;
+
+    if (this._wordOfModelRefreshing) return false;
+    if (this._wordOfModelRefreshAt > 0 && (now - this._wordOfModelRefreshAt) < WORD_OF_MODEL_CACHE_TTL_MS) {
+      return false;
+    }
+
+    this._wordOfModelRefreshAt = now;
+    const fetchImpl = this.deps?.wordOfModelFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
+    const promise = Promise.resolve()
+      .then(() => refreshWordOfModelCache({
+        dataDir: this.dataDir,
+        env,
+        fetchImpl,
+        now
+      }))
+      .catch(() => null)
+      .finally(() => {
+        if (this._wordOfModelRefreshing === promise) {
+          this._wordOfModelRefreshing = null;
+        }
+      });
+    this._wordOfModelRefreshing = promise;
+    return true;
+  }
+
   async _tick(reason, { deferUi = false } = {}) {
     const started = this.now();
     this.tickCount += 1;
+    try { this.maybeRefreshWordOfModel(started); } catch { /* never breaks a tick */ }
     // The owner asked for this scan ("Scan now", the chat): recheck every
     // open question, not only the new, changed or due ones.
     this.forceReview = reason === "owner-scan" || reason === "chat";

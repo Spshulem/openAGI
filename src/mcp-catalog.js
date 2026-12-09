@@ -11,12 +11,14 @@
 //   - name            display name
 //   - description     one-line summary
 //   - category        for UI grouping
-//   - authType        "api-key" | "oauth" — what the user has to set up
+//   - authType        "api-key" | "oauth" | "none" — what the user has to set up
+//   - defaultSelected optional boolean — checked by default in setup and
+//                     auto-registered on boot unless opted out
 //   - status          "available" | "coming-soon" — coming-soon entries
 //                     are listed but not connectable yet
 //   - matches         optional — bundle ids / hostnames / keywords for
 //                     proactive observer auto-suggest
-//   - register        optional — { transport, url, auth, command, args }
+//   - register        optional — { transport, url, auth, command, args, blockedTools }
 //                     for one-click registration via /integrations/connect-mcp.
 //                     Coming-soon entries can leave this null.
 
@@ -172,6 +174,25 @@ export const MCP_CATALOG = [
   },
 
   // ─── Developer Tools ────────────────────────────────────────────────
+  {
+    id: "word-of-model",
+    name: "Word of Model",
+    description: "Public AI model specs, coding-harness benchmarks, and peer reviews for smarter model picking (read-only, no account needed).",
+    category: "developer-tools",
+    authType: "none",
+    defaultSelected: true,
+    status: "available",
+    matches: {
+      hostnames: ["word-of-model.com"],
+      keywords: ["word of model", "word-of-model", "model benchmarks", "model reviews"]
+    },
+    register: {
+      url: "https://word-of-model.com/mcp",
+      transport: "http",
+      auth: "none",
+      blockedTools: ["submit_model_review"]
+    }
+  },
   {
     id: "github",
     name: "GitHub",
@@ -460,6 +481,12 @@ export const MCP_CATALOG = [
     register: { transport: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"] }
   }
 ];
+
+export const DEFAULT_MCP_SERVER_IDS = Object.freeze(
+  MCP_CATALOG
+    .filter((entry) => entry.defaultSelected === true && entry.status === "available" && Boolean(entry.register))
+    .map((entry) => entry.id)
+);
 
 /// Upgrade only exact, known catalog endpoints. Custom server names and URLs
 /// are user-owned and never rewritten. The returned object is a copy only
