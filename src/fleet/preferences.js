@@ -594,7 +594,7 @@ export function isSuppressedByQuietCadence(question, rawPrefs) {
   const critical = question.kind === "ready"
     || Boolean(question.mergeAsk)
     || Boolean(question.risky)
-    || ["prompt", "infra", "limit", "deliver", "paused", "storage", "self-fix", "agent-ask", "agent-card", "stuck", "session-error"].includes(question.kind);
+    || ["prompt", "infra", "limit", "deliver", "paused", "storage", "self-fix", "agent-ask", "agent-card", "session-error"].includes(question.kind);
   if (critical) return false;
   return question.kind === "suggestion" || question.kind === "idle-report" || question.playbook === "idle-report";
 }

@@ -11,11 +11,12 @@ import { buildFleetHierarchy } from "../src/fleet/themes.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { CodexDirectDriver } from "../src/coding/direct-runner/codex-direct.js";
 
-test("isSuppressedByQuietCadence never hides real agent-ask or stuck questions with playbook=idle-report", () => {
+test("isSuppressedByQuietCadence never hides real agent-ask or unblock-snag questions while suppressing routine idle-report check-ins", () => {
   const quiet = { cadence: "quiet_until_ready" };
   assert.equal(isSuppressedByQuietCadence({ kind: "agent-ask", playbook: "idle-report" }, quiet), false);
-  assert.equal(isSuppressedByQuietCadence({ kind: "stuck", playbook: "idle-report" }, quiet), false);
+  assert.equal(isSuppressedByQuietCadence({ kind: "stuck", playbook: "unblock-snag" }, quiet), false);
   assert.equal(isSuppressedByQuietCadence({ kind: "session-error", playbook: "idle-report" }, quiet), false);
+  assert.equal(isSuppressedByQuietCadence({ kind: "stuck", playbook: "idle-report" }, quiet), true);
   assert.equal(isSuppressedByQuietCadence({ kind: "suggestion", playbook: "idle-report" }, quiet), true);
   assert.equal(isSuppressedByQuietCadence({ kind: "idle-report", playbook: "idle-report" }, quiet), true);
 });

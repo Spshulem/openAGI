@@ -12888,6 +12888,11 @@ export class FleetSupervisor {
   async refreshRepoOpenPrs(inScope, config, run) {
     if (this.skip.github) return;
     if (this.githubThrottle.blocking({ background: true })) return;
+    // Never shell out to real `gh pr list` inside unit tests that stub GitHub
+    // reads (or run under NODE_TEST_CONTEXT) unless listOpenPrsForRepo is injected.
+    if (!this.deps.listOpenPrsForRepo && (this.deps.fetchPrStates || this.deps.findPrForBranch || process.env.NODE_TEST_CONTEXT)) {
+      return;
+    }
     const listOpen = this.deps.listOpenPrsForRepo ?? github.listOpenPrsForRepo;
     if (typeof listOpen !== "function") return;
     const now = this.now();
