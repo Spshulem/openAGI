@@ -2164,10 +2164,11 @@ struct FleetPortfolioPR: Codable, Equatable, Identifiable, Sendable {
       throw DecodingError.dataCorruptedError(forKey: .ref, in: c, debugDescription: "portfolio PR missing ref")
     }
     ref = resolvedRef
-    url = (try? c.decodeIfPresent(String.self, forKey: .url))
-      ?? alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prUrl) }
-      ?? alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prURL) }
-      ?? alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .htmlUrl) }
+    let directUrl: String? = try? c.decodeIfPresent(String.self, forKey: .url)
+    let altPrUrl: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prUrl) }
+    let altPrURL: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prURL) }
+    let altHtmlUrl: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .htmlUrl) }
+    url = directUrl ?? altPrUrl ?? altPrURL ?? altHtmlUrl
     title = try? c.decodeIfPresent(String.self, forKey: .title)
     state = try? c.decodeIfPresent(String.self, forKey: .state)
     if let ciStr = try? c.decodeIfPresent(String.self, forKey: .ciState) {
