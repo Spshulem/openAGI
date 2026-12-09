@@ -1399,6 +1399,9 @@ export class FleetSupervisor {
     this.blockerCoordinationHistory = new Map();
     this._wordOfModelRefreshAt = 0;
     this._wordOfModelRefreshing = null;
+    // repoOpenPrs: ref ("owner/repo#123") -> open PR summary from periodic repo-wide scan.
+    this.repoOpenPrs = new Map();
+    this._repoOpenPrsAt = new Map();
   }
 
   now() {
@@ -7699,6 +7702,28 @@ export class FleetSupervisor {
       }
     }
 
+    const pinnedProjects = (this.store.organizationState?.()?.projects ?? []).filter(
+      (p) => p && (p.pinned === true || ["asap", "high"].includes(String(p.priority ?? "").toLowerCase()))
+    );
+    const matchPinnedProject = (q) => {
+      if (!pinnedProjects.length || !q) return null;
+      const t = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
+      const hay = [
+        q.title, q.body, q.prRef, q.contextSnapshot?.project, q.contextSnapshot?.repo,
+        t?.project, t?.repo, t?.title, t?.workspace
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (!hay) return null;
+      for (const p of pinnedProjects) {
+        const name = String(p.name ?? "").trim().toLowerCase();
+        const repo = String(p.repo ?? "").trim().toLowerCase();
+        const matchers = Array.isArray(p.matchers) ? p.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean) : [];
+        if ((repo && hay.includes(repo)) || (name && name.length >= 3 && hay.includes(name)) || matchers.some((m) => hay.includes(m))) {
+          return p;
+        }
+      }
+      return null;
+    };
+
     const contexts = new Map();
     const openQs = this.store.openQuestions();
     // FYIs and session errors are never part of a check-in.
@@ -7708,7 +7733,11 @@ export class FleetSupervisor {
       // The owner chose Later on it (snoozed now, or back from a snooze): it is
       // no news for a check-in; when it comes back it simply reappears.
       if (q.snoozedAt) return false;
-      if (isSuppressedFromProactiveChat(q, notifyPrefs)) return false;
+      const pinnedProj = matchPinnedProject(q);
+      const effectiveQ = pinnedProj
+        ? { ...q, pinnedProject: true, priority: pinnedProj.priority ?? q.priority ?? "high" }
+        : q;
+      if (isSuppressedFromProactiveChat(effectiveQ, notifyPrefs)) return false;
       const keys = q.threadKeys ?? (q.threadKey ? [q.threadKey] : []);
       if (keys.length && keys.every((key) => this.store.mutedUntil(key))) return false;
       // Single-publisher rule: never announce remote Paseo sessions from a peer
@@ -7742,7 +7771,13 @@ export class FleetSupervisor {
       return Boolean(ctx && !ctx.missing.includes("decision") && (ctx.goal || ctx.itemName) && (ctx.blocked || ctx.status));
     });
     const { deltas: rawDeltas } = this.store.diffSurfacedDecisions(verified, { now: started });
-    if (!rawDeltas.length) return { posted: false, reason: "no-delta" };
+    if (!rawDeltas.length) {
+      if (notifyPrefs.cadence !== "off" && pinnedProjects.length > 0) {
+        const alertRes = await this.emitPinnedProjectWatchAlert(pinnedProjects, { nowMs });
+        if (alertRes?.posted) return alertRes;
+      }
+      return { posted: false, reason: "no-delta" };
+    }
 
     // The top few, most consequential first: merge/ready asks, then agent
     // asks, then tool permissions; newest change first within each.
@@ -9199,6 +9234,18 @@ export class FleetSupervisor {
           prRef: pr?.ref ?? contract.prRef ?? null
         };
         const messageHash = shortHash(verdict.continuationMessage);
+        const fourHoursAgo = started - 4 * 60 * MIN;
+        const currentHeadOid = pr?.headOid ?? null;
+        const recentSameGoalNudges = (ledger.nudges ?? []).filter((entry) => {
+          if (entry?.playbook !== "goal-contract-continue" || entry?.status !== "sent") return false;
+          const ts = Date.parse(entry.sentAt ?? entry.at ?? "") || 0;
+          if (ts < fourHoursAgo) return false;
+          const sameHead = !currentHeadOid || !entry.progressMark?.head || entry.progressMark.head === currentHeadOid;
+          return sameHead;
+        });
+        if (repeatsLastSend(thread, ledger, messageHash) || recentSameGoalNudges.length >= 2) {
+          continue;
+        }
         decisions.push({
           threadKey: thread.key,
           state: classified.state,
@@ -11856,6 +11903,7 @@ export class FleetSupervisor {
 
     const localGit = await this.readGit(inScope, config, run, sourceErrors);
     resolveCreatedPrs(inScope);
+    await this.refreshRepoOpenPrs(inScope, config, run);
     await this.resolvePrRefs(inScope, localGit, config, run, sourceErrors, ranked);
     await this.preferOpenPrs(inScope, config, run);
     const unreadPrs = new Set();
@@ -11872,10 +11920,12 @@ export class FleetSupervisor {
       .map((t) => this.goalContracts?.get?.(t.key))
       .filter((c) => c && c.prRef && c.status !== "verified_done" && c.status !== "abandoned")
       .map((c) => c.prRef);
+    const repoDiscoveredPrs = [...this.repoOpenPrs.keys()].slice(0, 40);
     const askedPrs = [
       ...questionPrs,
       ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef),
-      ...contractPrs
+      ...contractPrs,
+      ...repoDiscoveredPrs
     ];
     // An open question waits on its PR: probed every poll, not every idle one.
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs, { waiting: new Set(questionPrs) }), unreadPrs);
@@ -12772,6 +12822,146 @@ export class FleetSupervisor {
       if (!thread.branch && git.branch && git.branch !== "HEAD") thread.branch = git.branch;
     }
     return results;
+  }
+
+  async emitPinnedProjectWatchAlert(pinnedProjects, { nowMs = this.now() } = {}) {
+    if (!Array.isArray(pinnedProjects) || !pinnedProjects.length) return { posted: false, reason: "no-pinned" };
+    const threads = [...(this.lastThreads instanceof Map ? this.lastThreads.values() : [])].filter((t) => t && !t.archived && !t.excluded);
+    const alerts = [];
+    for (const proj of pinnedProjects) {
+      const name = String(proj.name ?? "").trim();
+      if (!name) continue;
+      const nameLower = name.toLowerCase();
+      const repoLower = String(proj.repo ?? "").trim().toLowerCase();
+      const matchers = Array.isArray(proj.matchers)
+        ? proj.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      const matchingThreads = threads.filter((t) => {
+        const hay = `${t.project ?? ""} ${t.repo ?? ""} ${t.title ?? ""} ${t.workspace ?? ""}`.toLowerCase();
+        return (repoLower && String(t.repo ?? "").toLowerCase() === repoLower)
+          || (nameLower.length >= 3 && hay.includes(nameLower))
+          || matchers.some((m) => hay.includes(m));
+      });
+      const running = matchingThreads.some((t) => t.agentStatus === "running");
+      const errored = matchingThreads.find((t) =>
+        t.agentStatus === "error"
+        || /\b(?:selected model is at capacity|rate limit|capacity limit|invalid paginated history lineage)\b/i.test(String(t.lastAgentText ?? t.error?.text ?? ""))
+      );
+      const failingPrs = [];
+      for (const [ref, pr] of this.lastPrReads ?? []) {
+        if (!pr || pr.state !== "OPEN") continue;
+        const ci = String(pr.ci?.state ?? "").toUpperCase();
+        if (!["FAILURE", "ERROR"].includes(ci)) continue;
+        const hay = `${ref} ${pr.title ?? ""} ${pr.headRef ?? ""}`.toLowerCase();
+        if ((repoLower && ref.toLowerCase().startsWith(`${repoLower}#`)) || (nameLower.length >= 3 && hay.includes(nameLower)) || matchers.some((m) => hay.includes(m))) {
+          failingPrs.push(ref);
+        }
+      }
+      if (!running && (errored || failingPrs.length > 0)) {
+        const detail = errored
+          ? `errored (${clampText(errored.title || errored.key, 60)}: ${clampText(errored.error?.text || errored.lastAgentText || "stopped on error", 90)})`
+          : `CI failing on ${failingPrs.slice(0, 2).join(", ")} with no active session`;
+        alerts.push({ name, detail, sig: `${nameLower}:${errored?.key ?? ""}:${failingPrs.slice(0, 2).join(",")}` });
+      }
+    }
+    if (!alerts.length) return { posted: false, reason: "healthy" };
+    const top = alerts.slice(0, 5);
+    const sig = shortHash(top.map((a) => a.sig).sort().join("|"));
+    const body = [
+      `**Pinned project watchdog (${top.length} need attention):**`,
+      ...top.map((a) => `- **${a.name}**: ${a.detail}`)
+    ].join("\n");
+    return this.postSupervisorChatUpdate(body, {
+      dedupeKey: `pinned-watch:${sig}`,
+      minGapMs: 6 * 60 * MIN,
+      maxChars: 2400,
+      metadata: {
+        kind: "pinned_project_watchdog",
+        projects: top.map((a) => a.name)
+      }
+    });
+  }
+
+  // Periodically lists live open PRs across tracked GitHub repos (10m TTL per
+  // repo) and links matching branch PRs onto threads so native coding:* chats
+  // and the Projects view never go blind to live open PRs.
+  async refreshRepoOpenPrs(inScope, config, run) {
+    if (this.skip.github) return;
+    if (this.githubThrottle.blocking({ background: true })) return;
+    const listOpen = this.deps.listOpenPrsForRepo ?? github.listOpenPrsForRepo;
+    if (typeof listOpen !== "function") return;
+    const now = this.now();
+    const REPO_OPEN_PRS_TTL_MS = 10 * MIN;
+    const repoCounts = new Map();
+    const validRepo = (r) => /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(r ?? "").trim());
+    for (const proj of this.store.organizationState?.()?.projects ?? []) {
+      if (validRepo(proj?.repo)) {
+        const slug = String(proj.repo).trim();
+        repoCounts.set(slug, (repoCounts.get(slug) ?? 0) + 100);
+      }
+    }
+    for (const thread of inScope) {
+      if (validRepo(thread?.repo)) {
+        const slug = String(thread.repo).trim();
+        repoCounts.set(slug, (repoCounts.get(slug) ?? 0) + 1);
+      }
+    }
+    const repos = [...repoCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([repo]) => repo);
+    for (const repo of repos) {
+      const lastAt = this._repoOpenPrsAt.get(repo) ?? 0;
+      if (lastAt > 0 && (now - lastAt) < REPO_OPEN_PRS_TTL_MS) continue;
+      this._repoOpenPrsAt.set(repo, now);
+      try {
+        const rows = await withTimeout(
+          Promise.resolve(listOpen(repo, config, { run, limit: 40, throttle: this.githubThrottle })),
+          20_000,
+          `open PRs ${repo}`
+        );
+        if (!Array.isArray(rows)) continue;
+        // Drop stale entries for this repo that are no longer open.
+        const freshRefs = new Set(rows.map((r) => r?.ref).filter(Boolean));
+        for (const existingRef of [...this.repoOpenPrs.keys()]) {
+          if (existingRef.startsWith(`${repo}#`) && !freshRefs.has(existingRef)) {
+            this.repoOpenPrs.delete(existingRef);
+          }
+        }
+        for (const row of rows) {
+          if (row?.ref) this.repoOpenPrs.set(row.ref, row);
+        }
+      } catch { /* best-effort */ }
+    }
+    if (!this.repoOpenPrs.size) return;
+    // Index open PRs by repo:branch and cross-link onto matching threads.
+    const byRepoBranch = new Map();
+    for (const pr of this.repoOpenPrs.values()) {
+      if (!pr?.repo || !pr?.headRef || TRUNK_BRANCHES.has(pr.headRef)) continue;
+      const key = `${pr.repo.toLowerCase()}:${pr.headRef}`;
+      if (!byRepoBranch.has(key)) byRepoBranch.set(key, pr);
+    }
+    // Count threads per repo:branch so we never mis-attach one branch's PR
+    // across unrelated chats unless the chat explicitly references that PR/branch.
+    const threadsPerRepoBranch = new Map();
+    for (const t of inScope) {
+      if (!t?.repo || !t?.branch || TRUNK_BRANCHES.has(t.branch)) continue;
+      const key = `${t.repo.toLowerCase()}:${t.branch}`;
+      threadsPerRepoBranch.set(key, (threadsPerRepoBranch.get(key) ?? 0) + 1);
+    }
+    for (const thread of inScope) {
+      if (!thread?.repo || !thread?.branch || TRUNK_BRANCHES.has(thread.branch)) continue;
+      if (thread.prRefs?.length) continue;
+      const key = `${thread.repo.toLowerCase()}:${thread.branch}`;
+      const openPr = byRepoBranch.get(key);
+      if (!openPr) continue;
+      const count = threadsPerRepoBranch.get(key) ?? 0;
+      const hay = `${thread.title ?? ""} ${thread.lastAgentText ?? ""} ${thread.lastUserText ?? ""}`;
+      const mentionsPr = new RegExp(`#${openPr.number}\\b`).test(hay);
+      if (count <= 1 || mentionsPr) {
+        withBranchRef(thread, openPr.ref);
+      }
+    }
   }
 
   // eligible: every discovered thread the scan could read, deferred ones too.
@@ -14792,6 +14982,14 @@ export class FleetSupervisor {
         const recoveryMsg = `${SUPERVISOR_PREFIX} ${openPrRef} is not ready to merge (${fixable.join("; ")}). Please inspect the failing checks, rebase/resolve any conflicts, push your commits, and verify CI turns green before asking to merge.`;
         const messageHash = shortHash(recoveryMsg);
         if (repeatsLastSend(targetThread, ledger, messageHash)) continue;
+        const fourHoursAgo = started - 4 * 60 * MIN;
+        const recentSameHeadMergeReady = (ledger.nudges ?? []).filter((entry) => {
+          if (entry?.playbook !== "merge-ready" || entry?.status !== "sent") return false;
+          const ts = Date.parse(entry.sentAt ?? entry.at ?? "") || 0;
+          if (ts < fourHoursAgo) return false;
+          return !openPr.headOid || !entry.progressMark?.head || entry.progressMark.head === openPr.headOid;
+        });
+        if (recentSameHeadMergeReady.length >= 2) continue;
         const progressMark = { head: openPr.headOid ?? null, unresolved: Number.isFinite(openPr.unresolvedThreads) ? openPr.unresolvedThreads : null };
         const record = {
           kind: "nudge",

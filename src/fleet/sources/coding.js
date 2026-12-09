@@ -3,9 +3,72 @@
 
 import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
+import { parsePrRef, prRefKey } from "../contracts.js";
 import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
 
 export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
+
+const VALID_GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const PR_URL_OR_SLUG_RE = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b|(?:^|[\s([{"'`])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/gi;
+const SHORTHAND_PR_RE = /\b(?:PR|pull\s+request|merge|opened|created|branch|fixes?\s+PR)\s*#(\d{1,7})\b/gi;
+const CREATED_PR_RE = /\b(?:opened|created|submitted|pushed)\b[^.\n]{0,80}(?:github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b|(?:PR|pull\s+request)\s*#(\d{1,7})\b)/gi;
+
+export function extractCodingPrRefs(texts = [], fallbackRepo = null) {
+  const validFallback = VALID_GITHUB_REPO_RE.test(String(fallbackRepo ?? "").trim())
+    ? String(fallbackRepo).trim()
+    : null;
+  const refs = [];
+  const seen = new Set();
+  const addRef = (rawRepo, rawNum) => {
+    const num = Number(rawNum);
+    if (!Number.isInteger(num) || num <= 0) return;
+    const repo = String(rawRepo ?? "").trim();
+    if (!VALID_GITHUB_REPO_RE.test(repo)) return;
+    const key = prRefKey(repo, num);
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push(key);
+  };
+  for (const raw of texts) {
+    const text = String(raw ?? "");
+    if (!text) continue;
+    for (const m of text.matchAll(PR_URL_OR_SLUG_RE)) {
+      if (m[1] && m[2]) addRef(m[1], m[2]);
+      else if (m[3] && m[4]) addRef(m[3], m[4]);
+    }
+    if (validFallback) {
+      for (const m of text.matchAll(SHORTHAND_PR_RE)) {
+        if (m[1]) addRef(validFallback, m[1]);
+      }
+    }
+    if (refs.length >= 8) break;
+  }
+  return refs.slice(0, 8);
+}
+
+function extractCreatedCodingPrRefs(texts = [], fallbackRepo = null) {
+  const validFallback = VALID_GITHUB_REPO_RE.test(String(fallbackRepo ?? "").trim())
+    ? String(fallbackRepo).trim()
+    : null;
+  const refs = [];
+  const seen = new Set();
+  for (const raw of texts) {
+    const text = String(raw ?? "");
+    if (!text) continue;
+    for (const m of text.matchAll(CREATED_PR_RE)) {
+      const repo = m[1] || validFallback;
+      const num = Number(m[2] || m[3]);
+      if (!repo || !VALID_GITHUB_REPO_RE.test(repo) || !Number.isInteger(num) || num <= 0) continue;
+      const key = prRefKey(repo, num);
+      if (!seen.has(key)) {
+        seen.add(key);
+        refs.push(key);
+      }
+    }
+    if (refs.length >= 4) break;
+  }
+  return refs;
+}
 
 function extractPaseoAgentId(ref) {
   const s = String(ref ?? "").trim();
@@ -205,7 +268,8 @@ export function listCodingFleetThreads(
     const project = chat.projectId ? (projectsById.get(chat.projectId) ?? null) : null;
     const workspace = chat.workspaceId ? (workspacesById.get(chat.workspaceId) ?? null) : null;
     const cwd = workspace?.cwd ?? chat.executionBinding?.cwd ?? chat.metadata?.cwd ?? null;
-    const repo = project?.repoSlug ?? null;
+    const rawRepo = project?.repoSlug ?? chat.metadata?.repo ?? null;
+    const repo = VALID_GITHUB_REPO_RE.test(String(rawRepo ?? "").trim()) ? String(rawRepo).trim() : null;
     const canonicalProject = canonicalizeProjectName({
       project: project?.name ?? null,
       repo,
@@ -224,15 +288,19 @@ export function listCodingFleetThreads(
     let lastAgentText = "";
     let lastAgentFull = "";
     let lastAgentAt = null;
+    const recentTexts = [];
+    const assistantTexts = [];
 
     try {
-      const tail = codingStore.readEvents?.(chat.chatId, { limit: 12 })?.events ?? [];
+      const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
       for (const ev of tail) {
         if (!ev || ev.type !== "message" || !ev.text) continue;
+        recentTexts.push(ev.text);
         if (ev.role === "user") {
           lastUserText = ev.text;
           lastUserAt = ev.ts ?? ev.at ?? lastUserAt;
         } else if (ev.role === "assistant") {
+          assistantTexts.push(ev.text);
           lastAgentFull = ev.text;
           lastAgentText = ev.text.length > 300 ? `${ev.text.slice(0, 299)}…` : ev.text;
           lastAgentAt = ev.ts ?? ev.at ?? lastAgentAt;
@@ -244,7 +312,19 @@ export function listCodingFleetThreads(
       lastAgentText = chat.lastMessagePreview;
       lastAgentFull = chat.lastMessagePreview;
       lastAgentAt = chat.updatedAt ?? chat.createdAt ?? null;
+      recentTexts.push(chat.lastMessagePreview);
     }
+
+    const explicitPrRefs = [
+      ...(Array.isArray(chat.prRefs) ? chat.prRefs : []),
+      ...(Array.isArray(chat.metadata?.prRefs) ? chat.metadata.prRefs : [])
+    ].filter((r) => parsePrRef(r));
+    const scannedPrRefs = extractCodingPrRefs(
+      [...recentTexts.reverse(), chat.title ?? ""],
+      repo
+    );
+    const prRefs = [...new Set([...explicitPrRefs, ...scannedPrRefs])].slice(0, 8);
+    const createdPrRefs = extractCreatedCodingPrRefs(assistantTexts.reverse(), repo);
 
     const isRunning = activeSet.has(chat.chatId) || chat.status === "running";
     const latestMessageAt = [lastAgentAt, lastUserAt]
@@ -272,7 +352,8 @@ export function listCodingFleetThreads(
       agentStatus: isRunning ? "running" : "idle",
       live: !chat.archivedAt,
       archived: Boolean(chat.archivedAt),
-      prRefs: Array.isArray(chat.prRefs) ? [...chat.prRefs] : [],
+      prRefs,
+      ...(createdPrRefs.length ? { createdPrRefs } : {}),
       lastUserText,
       lastUserAt,
       lastAgentText,

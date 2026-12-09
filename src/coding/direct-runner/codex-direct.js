@@ -773,12 +773,28 @@ export class CodexDirectDriver {
       }
       // Complete the official Codex app-server handshake before thread/start or thread/resume.
       transport.send({ jsonrpc: "2.0", method: "initialized", params: {} });
+      let effectiveInputText = String(text ?? "");
       if (!activeThreadId) {
         const started = await callRpc("thread/start", { cwd, ...(model ? { model } : {}) });
         activeThreadId = started?.threadId ?? started?.thread?.id ?? null;
         reportThreadId(activeThreadId);
       } else {
-        await callRpc("thread/resume", { threadId: activeThreadId, cwd });
+        try {
+          await callRpc("thread/resume", { threadId: activeThreadId, cwd });
+        } catch (resumeErr) {
+          const msg = String(resumeErr?.message ?? resumeErr ?? "");
+          const isLineageOrMissing = /invalid paginated history lineage|history lineage|thread not found|session not found|no rollout found|corrupt.*history|missing.*lineage/i.test(msg);
+          if (!isLineageOrMissing) throw resumeErr;
+          const staleThreadId = activeThreadId;
+          const started = await callRpc("thread/start", { cwd, ...(model ? { model } : {}) });
+          activeThreadId = started?.threadId ?? started?.thread?.id ?? null;
+          reportThreadId(activeThreadId);
+          const handoffPrefix = [
+            `[OpenAGI Auto-Recovery: prior Codex thread ${staleThreadId} could not be resumed due to "${msg.slice(0, 140)}". Started a fresh Codex thread in ${cwd}. Check git status/diff and existing workspace files before repeating completed work.]`,
+            effectiveInputText
+          ].filter(Boolean).join("\n\n");
+          effectiveInputText = handoffPrefix;
+        }
       }
       if (cancelled) {
         finished = true;
@@ -795,7 +811,7 @@ export class CodexDirectDriver {
       const turn = await callRpc("turn/start", {
         threadId: activeThreadId,
         cwd,
-        input: [{ type: "text", text: String(text ?? "") }]
+        input: [{ type: "text", text: effectiveInputText }]
       });
       activeTurnId = turn?.turn?.id ?? turn?.turnId ?? turn?.id ?? null;
       markTurnSubmitted();

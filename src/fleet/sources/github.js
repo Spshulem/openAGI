@@ -614,6 +614,40 @@ export async function findPrForBranch(repo, branch, config, { run = runCommand, 
   return null;
 }
 
+export async function listOpenPrsForRepo(repo, config, { run = runCommand, limit = 40, throttle = githubThrottle } = {}) {
+  const cleanRepo = String(repo ?? "").trim();
+  if (!REPO_PATTERN.test(cleanRepo)) return [];
+  const cap = Math.max(1, Math.min(100, Number(limit) || 40));
+  let result;
+  try {
+    result = await throttledGh(run, config?.bins?.gh ?? "gh", [
+      "pr", "list", "--repo", cleanRepo, "--state", "open", "--limit", String(cap),
+      "--json", "number,title,url,headRefName,headRefOid,state,isDraft,mergeStateStatus,updatedAt,createdAt"
+    ], { timeoutMs: GH_TIMEOUT_MS }, { throttle, background: true, caller: "scan:repo-open-prs" });
+  } catch {
+    return [];
+  }
+  if (!result || result.throttled || result.code !== 0) return [];
+  const rows = parseJson(result.stdout);
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter((row) => Number.isInteger(row?.number) && row.number > 0)
+    .map((row) => ({
+      ref: prRefKey(cleanRepo, row.number),
+      repo: cleanRepo,
+      number: row.number,
+      title: typeof row.title === "string" ? clampText(row.title, 200) : null,
+      url: typeof row.url === "string" ? row.url : `https://github.com/${cleanRepo}/pull/${row.number}`,
+      headRef: typeof row.headRefName === "string" ? row.headRefName : null,
+      headOid: typeof row.headRefOid === "string" ? row.headRefOid : null,
+      state: String(row.state ?? "OPEN").toUpperCase(),
+      isDraft: row.isDraft === true,
+      mergeState: typeof row.mergeStateStatus === "string" ? row.mergeStateStatus.toUpperCase() : null,
+      updatedAt: row.updatedAt ?? null,
+      createdAt: row.createdAt ?? null
+    }));
+}
+
 async function gitLine(run, config, cwd, args) {
   try {
     const result = await run(config.bins.git, ["-C", cwd, ...args], {

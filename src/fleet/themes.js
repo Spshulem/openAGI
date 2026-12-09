@@ -766,6 +766,27 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         }
       }
     }
+    // Also include live open PRs discovered across tracked GitHub repos that belong
+    // to this project's repo or match its custom matchers (so PRs whose owning
+    // session scrolled out of the recent chat cap stay visible in Projects).
+    const repoOpenPrs = supervisor?.repoOpenPrs instanceof Map ? supervisor.repoOpenPrs : null;
+    if (repoOpenPrs?.size) {
+      const wsRepoLower = String(ws.repo ?? "").trim().toLowerCase();
+      const wsMatchers = Array.isArray(ws.matchers)
+        ? ws.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      for (const [ref, openPr] of repoOpenPrs) {
+        if (!ref || !openPr || String(openPr.state ?? "OPEN").toUpperCase() !== "OPEN") continue;
+        const prRepoLower = String(openPr.repo ?? "").trim().toLowerCase();
+        const repoMatch = Boolean(wsRepoLower && prRepoLower && wsRepoLower === prRepoLower);
+        const hay = `${openPr.title ?? ""} ${openPr.headRef ?? ""} ${ref}`.toLowerCase();
+        const matcherMatch = wsMatchers.length > 0 && wsMatchers.some((m) => hay.includes(m));
+        if (repoMatch || matcherMatch) {
+          prRefSet.add(ref);
+          if (!prEvidenceByRef.has(ref)) prEvidenceByRef.set(ref, openPr);
+        }
+      }
+    }
     let prOpen = 0;
     let prReady = 0;
     let prCiFailing = 0;
@@ -773,7 +794,7 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
     let prMerged = 0;
     const prEntries = [];
     for (const ref of prRefSet) {
-      const live = prLookup.get(ref) ?? null;
+      const live = prLookup.get(ref) ?? repoOpenPrs?.get(ref) ?? null;
       const ev = prEvidenceByRef.get(ref) ?? null;
       const prState = String(live?.state ?? ev?.state ?? "OPEN").toUpperCase();
       const ciState = String(live?.ci?.state ?? live?.ciState ?? ev?.ciState ?? "").toUpperCase();
@@ -809,12 +830,54 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         lastRunAt: job.lastRunAt ?? null
       }));
 
+    const errorSessions = (ws.recentChats ?? []).filter((s) =>
+      String(s.state ?? "").toLowerCase() === "error"
+      || /\b(?:at capacity|rate limit|error|failed)\b/i.test(String(s.lastError ?? s.error ?? ""))
+    );
+    const lastErrorSummary = errorSessions[0]?.lastError
+      ? clampText(String(errorSessions[0].lastError), 140)
+      : (errorSessions[0]?.title ? `${clampText(errorSessions[0].title, 80)} hit an error` : null);
+    const latestMs = Date.parse(ws.latestActivityAt ?? "");
+    const idleHours = Number.isFinite(latestMs) ? Math.max(0, Math.round((Date.now() - latestMs) / 3_600_000)) : null;
+    const isStalled = ws.counts.running === 0
+      && (errorSessions.length > 0 || workBlocked > 0 || prCiFailing > 0 || (ws.pinned === true && (prOpen > 0 || workActive > 0) && idleHours !== null && idleHours >= 4));
+    const stalledCount = errorSessions.length + workBlocked + (prCiFailing > 0 && ws.counts.running === 0 ? prCiFailing : 0);
+
+    let status = "idle";
+    let statusLabel = "Quiet";
+    if (projectCards.length > 0) {
+      status = "needs-you";
+      statusLabel = `Needs You (${projectCards.length})`;
+    } else if (errorSessions.length > 0) {
+      status = "error";
+      statusLabel = `Errored (${errorSessions.length})`;
+    } else if (prCiFailing > 0) {
+      status = "ci-failing";
+      statusLabel = `CI Failing (${prCiFailing} PR${prCiFailing === 1 ? "" : "s"})`;
+    } else if (prReady > 0) {
+      status = "pr-ready";
+      statusLabel = `PR Ready (${prReady})`;
+    } else if (ws.counts.running > 0) {
+      status = "active";
+      statusLabel = `Active (${ws.counts.running} running)`;
+    } else if (isStalled) {
+      status = "stalled";
+      statusLabel = idleHours !== null && idleHours > 0 ? `Stalled (${idleHours}h idle)` : "Stalled";
+    } else if (prOpen > 0 || workActive > 0) {
+      status = "monitoring";
+      statusLabel = prOpen > 0 ? `${prOpen} open PR${prOpen === 1 ? "" : "s"}` : `${workActive} active goal${workActive === 1 ? "" : "s"}`;
+    }
+
     const headlineParts = [];
     if (effectivePriority === "asap") headlineParts.push("ASAP");
     else if (effectivePriority === "high") headlineParts.push("High priority");
     const dueLabel = formatDeadlineShort(effectiveDeadline);
     if (dueLabel) headlineParts.push(`Due ${dueLabel}`);
+    if (projectCards.length > 0) headlineParts.push(`${projectCards.length} needs you`);
+    if (errorSessions.length > 0) headlineParts.push(`${errorSessions.length} errored`);
+    if (prCiFailing > 0) headlineParts.push(`${prCiFailing} CI red`);
     if (ws.counts.running > 0) headlineParts.push(`${ws.counts.running} active`);
+    else if (isStalled) headlineParts.push(idleHours !== null && idleHours > 0 ? `stalled ${idleHours}h` : "stalled");
     if (prOpen > 0) {
       headlineParts.push(prReady > 0 ? `${prOpen} PR${prOpen === 1 ? "" : "s"} (${prReady} ready)` : `${prOpen} open PR${prOpen === 1 ? "" : "s"}`);
     }
@@ -836,7 +899,12 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
       deadlineAt: effectiveDeadline,
       goal: ws.goal ?? matchedWork[0]?.goal ?? null,
       matchers: ws.matchers ?? [],
-      monitoringHeadline: headlineParts.join(" · ") || null,
+      status,
+      statusLabel,
+      stalledCount,
+      errorCount: errorSessions.length,
+      lastErrorSummary,
+      monitoringHeadline: headlineParts.join(" · ") || statusLabel,
       counts: ws.counts,
       needsYouCount: projectCards.length,
       defaultTarget: ws.defaultTarget ?? null,

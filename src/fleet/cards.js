@@ -361,8 +361,20 @@ export function isQuestionLiveForDeck(question, row, prefs) {
   if (!question || question.status !== "open") return false;
   if (row?.muted) return false;
   const prRef = question.prRef ?? row?.prRef ?? null;
-  if (row?.pr?.state && SETTLED_PR.has(row.pr.state) && (question.kind === "ready" || question.kind === "session-error" || question.mergeAsk || isMergeReadyQuestion(question, row, prRef))) {
-    return false;
+  if (row?.pr?.state && SETTLED_PR.has(row.pr.state)) {
+    const isPrBoundMergeOrError = question.kind === "ready"
+      || question.kind === "session-error"
+      || question.mergeAsk
+      || isMergeReadyQuestion(question, row, prRef);
+    if (isPrBoundMergeOrError) return false;
+    if (question.prRef) {
+      if (row.pr.state === "CLOSED") return false;
+      const mergedMs = Date.parse(row.pr.mergedAt ?? "");
+      const askedMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
+      const mergedAfterAsk = Number.isFinite(mergedMs) && Number.isFinite(askedMs) && mergedMs >= askedMs;
+      const isPreMergeActionAsk = /\b(?:merge|close|rebuild|rebase|fix ci|push|review|approve pr)\b/i.test(`${question.title ?? ""} ${question.body ?? ""}`);
+      if (mergedAfterAsk || isPreMergeActionAsk) return false;
+    }
   }
   if (question.kind === "agent-ask" && !question.mergeAsk && row) {
     const askedMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
