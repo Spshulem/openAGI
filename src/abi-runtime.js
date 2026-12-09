@@ -33,6 +33,7 @@ import { ObservationStore } from "./observation-store.js";
 import { buildAmbientDigest } from "./ambient-digest.js";
 import { OutcomeStore } from "./outcome-store.js";
 import { SessionIndex } from "./session-index.js";
+import { resolveAutoUpdateSchedule } from "./self-update.js";
 import { Introspector } from "./introspector.js";
 import { PatternMiner } from "./pattern-miner.js";
 import { SessionMiner } from "./session-miner.js";
@@ -365,17 +366,32 @@ export class AbiRuntime {
         task: "retirement-sweep",
         dailyAt: "04:00"
       });
-      // Opt-in self-update: when OPENAGI_AUTO_UPDATE is truthy, the daemon
-      // checks its git checkout daily and fast-forwards + restarts if a newer
-      // version is available. Off by default — registered disabled so it's
-      // visible in the dashboard and can be toggled without an env change.
-      this.cron.addJob({
-        id: "self-update",
-        name: "Self-update (fast-forward + restart when a new version ships)",
-        enabled: /^(1|true|yes|on)$/i.test(process.env.OPENAGI_AUTO_UPDATE ?? ""),
-        task: "self-update",
-        dailyAt: process.env.OPENAGI_AUTO_UPDATE_AT ?? "04:30"
-      });
+      // Self-update: automatically enabled every 10 minutes on supervised Linux
+      // services (systemd sets INVOCATION_ID) unless explicitly disabled with
+      // OPENAGI_AUTO_UPDATE=0; opt-in via OPENAGI_AUTO_UPDATE=1 elsewhere.
+      const autoUpdateCfg = resolveAutoUpdateSchedule(process.env, process.platform);
+      const existingSelfUpdate = this.cron.listJobs().find((job) => job.id === "self-update") ?? null;
+      if (!existingSelfUpdate) {
+        this.cron.addJob({
+          id: "self-update",
+          name: "Self-update (fast-forward + restart when a new version ships)",
+          enabled: autoUpdateCfg.enabled,
+          task: "self-update",
+          ...(autoUpdateCfg.dailyAt ? { dailyAt: autoUpdateCfg.dailyAt } : { intervalMs: autoUpdateCfg.intervalMs })
+        });
+      } else if (
+        autoUpdateCfg.enabled
+        && existingSelfUpdate.enabled === false
+        && existingSelfUpdate.lastRunAt == null
+        && existingSelfUpdate.dailyAt === "04:30"
+        && !existingSelfUpdate.intervalMs
+      ) {
+        this.cron.updateJob("self-update", {
+          enabled: true,
+          dailyAt: autoUpdateCfg.dailyAt ?? null,
+          intervalMs: autoUpdateCfg.dailyAt ? null : autoUpdateCfg.intervalMs
+        });
+      }
       // Ambient capture is the only store in the system with unbounded growth:
       // observation-store.js documented "caller (autopilot job) prunes old rows
       // by date" and no such caller was ever registered, so a live install
@@ -1031,9 +1047,20 @@ export class AbiRuntime {
         this.events?.emit?.("self-update", { at: nowIso(), from: result.from, to: result.to });
         // Respawn with the new code (systemd Restart=always / launchd
         // KeepAlive / Mac DaemonController bring it back). Defer so the
-        // tick result can flush first. An unsupervised portable install
-        // reports restartRequired instead — exiting would never come back.
-        if (!result.restartRequired) setTimeout(() => process.exit(0), 500);
+        // tick result can flush first and avoid interrupting active turns.
+        if (!result.restartRequired) {
+          const scheduleRestart = (attemptsLeft = 12) => {
+            const busy = typeof this.isBusyForRestart === "function" && this.isBusyForRestart();
+            if (busy && attemptsLeft > 0) {
+              const t = setTimeout(() => scheduleRestart(attemptsLeft - 1), 5_000);
+              t.unref?.();
+              return;
+            }
+            process.exit(0);
+          };
+          const t = setTimeout(() => scheduleRestart(), 500);
+          t.unref?.();
+        }
       }
       return result;
     }

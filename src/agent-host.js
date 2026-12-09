@@ -31,7 +31,7 @@ const SPECIALIST_CORE_TOOLS = [
   // The owner can tune how hard this chat thinks, whoever answers the turn.
   "chat_reasoning_effort",
   // A routed owner turn must still be able to set up or change a schedule.
-  "schedule_message", "list_cron_jobs", "update_cron_job", "cancel_cron_job",
+  "schedule_message", "list_cron_jobs", "update_cron_job", "cancel_cron_job", "fleet_update_hosts",
   "list_tasks", "agent_pick_next", "complete_task", "move_task", "save_draft"
 ];
 
