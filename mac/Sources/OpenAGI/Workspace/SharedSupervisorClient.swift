@@ -1176,6 +1176,8 @@ private struct SyncedHistoryResponse: Decodable {
     }
   }
   let messages: [SyncedSupervisorMessage]
+  /// Cursor for loading the next older page via `?before=<id>&limit=50`.
+  let nextBefore: String?
   /// The hub's queue for this conversation; nil from a hub without one.
   let queue: HubQueueSnapshot?
   /// Turns main is still running (nil from a main too old to say).
@@ -1262,7 +1264,9 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var messages: [SyncedSupervisorMessage] = []
   @Published private(set) var hasMoreMessages = false
   @Published private(set) var loadingEarlierMessages = false
-  private var messageFetchLimit = 20
+  private var messageFetchLimit = 30
+  private var olderCursor: String? = nil
+  private var hasLoadedOlderPages = false
   @Published private(set) var tasks: [MacTaskItem] = []
   @Published private(set) var allTasks: [MacTaskItem] = []
   @Published private(set) var isSending = false
@@ -2159,16 +2163,75 @@ final class SharedSupervisorClient: ObservableObject {
     return false
   }
 
+  /// Merges the latest server page onto an already-expanded transcript so
+  /// background refreshes keep earlier pages loaded via `loadEarlierMessages`.
+  nonisolated static func mergeLatestHistoryPage(
+    existing: [SyncedSupervisorMessage],
+    latestPage: [SyncedSupervisorMessage],
+    preserveOlder: Bool
+  ) -> [SyncedSupervisorMessage] {
+    guard preserveOlder, !existing.isEmpty else { return latestPage }
+    guard let firstLatest = latestPage.first else { return existing }
+    let latestIds = Set(latestPage.map(\.id))
+    let prefix: [SyncedSupervisorMessage]
+    if let overlapIdx = existing.firstIndex(where: { $0.id == firstLatest.id }) {
+      prefix = existing[..<overlapIdx].filter { !latestIds.contains($0.id) }
+    } else {
+      prefix = existing.filter { !latestIds.contains($0.id) }
+    }
+    return prefix + latestPage
+  }
+
+  /// Client/validation 4xx responses prove the hub answered and must never
+  /// mark the Supervisor unreachable.
+  nonisolated static func shouldMarkHubUnreachable(for error: Error) -> Bool {
+    let nsError = error as NSError
+    if nsError.domain == "OpenAGI", (400..<500).contains(nsError.code) {
+      return false
+    }
+    return true
+  }
+
   func loadEarlierMessages() async {
     guard !loadingEarlierMessages else { return }
+    guard let cursor = olderCursor ?? messages.first?.id, !cursor.isEmpty else {
+      hasMoreMessages = false
+      return
+    }
     loadingEarlierMessages = true
     defer { loadingEarlierMessages = false }
-    messageFetchLimit = min(200, messageFetchLimit + 30)
-    await refreshMessages(limit: messageFetchLimit)
+    let encodedCursor = cursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cursor
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/messages?before=\(encodedCursor)&limit=50"))
+    authed(&req)
+    req.timeoutInterval = 12
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      let decoded = try await Task.detached(priority: .userInitiated) {
+        try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+      }.value
+      let existingIds = Set(messages.map(\.id))
+      let older = decoded.messages.filter { !existingIds.contains($0.id) }
+      if !older.isEmpty {
+        messages = older + messages
+        hasLoadedOlderPages = true
+      }
+      olderCursor = decoded.nextBefore
+      hasMoreMessages = (decoded.nextBefore != nil)
+      hubLink = .reachable(lastSync: Date())
+      if lastError != nil { lastError = nil }
+    } catch {
+      if Self.shouldMarkHubUnreachable(for: error) {
+        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
+        pollWhileTurnsRun()
+      }
+    }
   }
 
   func refreshMessages(limit: Int? = nil) async {
-    let effectiveLimit = max(1, min(200, limit ?? messageFetchLimit))
+    let effectiveLimit = max(1, min(100, limit ?? messageFetchLimit))
     if limit != nil {
       messageFetchLimit = max(messageFetchLimit, effectiveLimit)
     }
@@ -2183,12 +2246,20 @@ final class SharedSupervisorClient: ObservableObject {
       let decoded = try await Task.detached(priority: .userInitiated) {
         try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
       }.value
-      if messages != decoded.messages {
-        messages = decoded.messages
+      let merged = Self.mergeLatestHistoryPage(
+        existing: messages,
+        latestPage: decoded.messages,
+        preserveOlder: hasLoadedOlderPages
+      )
+      if messages != merged {
+        messages = merged
       }
-      let nextHasMore = decoded.messages.count >= effectiveLimit && effectiveLimit < 200
-      if hasMoreMessages != nextHasMore {
-        hasMoreMessages = nextHasMore
+      if !hasLoadedOlderPages {
+        olderCursor = decoded.nextBefore
+        let nextHasMore = decoded.nextBefore != nil || (decoded.messages.count >= effectiveLimit && effectiveLimit < 100)
+        if hasMoreMessages != nextHasMore {
+          hasMoreMessages = nextHasMore
+        }
       }
       applyHubQueue(decoded.queue)
       let nextTurns = (decoded.inFlight ?? []).map(\.progress)
@@ -2204,11 +2275,13 @@ final class SharedSupervisorClient: ObservableObject {
       if lastError != nil { lastError = nil }
     } catch {
       // Keep cached transcript cleanly when daemon is restarting, and say
-      // main is out of reach (since when, and the last good read).
-      if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-      // Retry while main is out of reach, idle conversation included: the
-      // poller's own guard covers "unreachable", so "retrying" is true.
-      pollWhileTurnsRun()
+      // main is out of reach only on transport / 5xx failures (never 4xx).
+      if Self.shouldMarkHubUnreachable(for: error) {
+        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
+        // Retry while main is out of reach, idle conversation included: the
+        // poller's own guard covers "unreachable", so "retrying" is true.
+        pollWhileTurnsRun()
+      }
     }
   }
 
@@ -2694,23 +2767,35 @@ final class SharedSupervisorClient: ObservableObject {
     // Main answered with its event stream: the turn is now main's to run,
     // whether or not this connection lasts.
     streamOpened = true
+    if hubUnreachable {
+      hubLink = .reachable(lastSync: Date())
+    }
     var parser = ServerSentEventParser()
     for try await line in ServerSentEventParser.lines(of: bytes) {
       guard let event = parser.consume(line: line) else { continue }
       let data = Data(event.data.utf8)
       switch event.name {
       case "status", "heartbeat":
+        if hubUnreachable {
+          hubLink = .reachable(lastSync: Date())
+        }
         if let status = try? JSONDecoder().decode(SupervisorStreamStatus.self, from: data),
            let stage = status.stage, !stage.isEmpty {
           progressStage = stage
           recordLiveTurnStep(stage: stage, tool: status.tool)
         }
       case "delta":
+        if hubUnreachable {
+          hubLink = .reachable(lastSync: Date())
+        }
         if let delta = try? JSONDecoder().decode(SupervisorStreamDelta.self, from: data),
            !delta.text.isEmpty {
           streamingReplyText = delta.reset == true ? delta.text : (streamingReplyText ?? "") + delta.text
         }
       case "final":
+        if hubUnreachable {
+          hubLink = .reachable(lastSync: Date())
+        }
         let decoded = try? JSONDecoder().decode(AppState.MessageReply.self, from: data)
         if let reply = decoded?.reply, !reply.isEmpty {
           streamingReplyText = reply

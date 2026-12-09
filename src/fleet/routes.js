@@ -446,6 +446,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (method !== "GET") return fail(405, "Use GET.");
         const refreshParam = String(url?.searchParams?.get("refresh") ?? "").toLowerCase();
         const forceRefresh = refreshParam === "1" || refreshParam === "true";
+        if (typeof supervisor?.loadBalancer === "function") {
+          try {
+            const remoteLb = await supervisor.loadBalancer({ forceRefresh });
+            if (remoteLb && typeof remoteLb === "object") return ok(remoteLb);
+          } catch {
+            // Fall through to local inspection if the remote fleet worker is unreachable or older.
+          }
+        }
         return ok(await collectLoadBalancerStatus({
           env: supervisor?.deps?.env ?? process.env,
           ...(supervisor?.deps?.homeDir ? { homeDir: supervisor.deps.homeDir } : {}),
