@@ -1453,7 +1453,7 @@ test("an agent that re-asks one thing six times pings once, and late once per ca
   const thread = (scale) => cardThread({ kind: "codex", key: "codex:t1", id: "t1" }, { app: "codex", cardId: "01a12c41", count: 6, items: items(scale) });
   const { decision } = run(thread(1));
   assert.equal(decision.question.dedupeKey, "card:codex:t1:call_188f:0");
-  assert.match(decision.question.title, /: The calendar fixture is still awaiting your one-t… \(6 open\)$/);
+  assert.match(decision.question.title, /: The calendar fixture is still awaiting your… \(6 open\)$/);
   assert.match(decision.question.body, /^The calendar fixture is still awaiting/);
   // A day later, every item is late: one more ask for the card, not six.
   const late = run(thread(1), { now: NOW + 25 * 60 * MIN }).decision.question;

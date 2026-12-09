@@ -431,9 +431,9 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   }
   const doneCapped = done.slice(0, 4);
   const status = {
-    done: doneCapped.map((s) => clamp(s, 240)),
-    blocked: blockedList.map((s) => clamp(s, 240)),
-    unverified: unverified.map((s) => clamp(s, 240)),
+    done: doneCapped.map((s) => clamp(s, 480)),
+    blocked: blockedList.map((s) => clamp(s, 480)),
+    unverified: unverified.map((s) => clamp(s, 480)),
     prs,
     unknown: !doneCapped.length && !blockedList.length && !unverified.length && !prs.length
   };
@@ -455,8 +455,14 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const viewOptions = rawOptions.map((value) => {
     const fromCtx = ctxOptions.find((o) => asText(o.label).toLowerCase() === value.toLowerCase());
     const adminBypass = isAdminBypassOption(value, decisionText);
+    const prTarget = prNumLabel ? `${prContext?.isDraft ? "draft " : ""}${prNumLabel}` : "this work";
+    const fallbackConsequence = /^(?:wait|hold(?: off)?)$/i.test(value.trim())
+      ? `Keeps ${prTarget} paused with no changes or merge until you decide or checks are green.`
+      : (/^(?:go ahead|proceed|continue)$/i.test(value.trim())
+        ? `Instructs the agent to move forward on ${prTarget} now.`
+        : null);
     const consequence = cleanDecisionProse(fromCtx?.consequence, { max: 240, dropRouting: false })
-      || (adminBypass ? ADMIN_BYPASS_NOTE : null);
+      || (adminBypass ? ADMIN_BYPASS_NOTE : fallbackConsequence);
     const label = sentenceCase(fromCtx?.label || value);
     const requiresInput = isInputSeekingActionLabel(value) || isInputSeekingActionLabel(label);
     return {
@@ -608,10 +614,14 @@ export function alignActionsWithDecisionView(view, { primaryAction, secondaryAct
     byValue.set(labelKey, true);
     unique.push({ ...action });
   }
-  const optionFor = (action) => (answerOps.has(action.op)
-    ? (view?.decision?.options?.find((o) => o.value === String(action.value ?? ""))
+  const optionOps = new Set(["answer", "snooze", "later"]);
+  const optionFor = (action) => (optionOps.has(action.op)
+    ? (view?.decision?.options?.find((o) => o.value === String(action.value ?? "") || o.label.toLowerCase() === String(action.label ?? "").toLowerCase())
       ?? (() => {
-        const loose = view?.decision?.options?.filter((o) => o.value.toLowerCase() === String(action.value ?? "").toLowerCase()) ?? [];
+        const loose = view?.decision?.options?.filter((o) =>
+          o.value.toLowerCase() === String(action.value ?? "").toLowerCase()
+          || (action.op === "snooze" && /^(?:wait|hold|later)$/i.test(o.value))
+        ) ?? [];
         return loose.length === 1 ? loose[0] : null;
       })())
     : null);

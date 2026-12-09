@@ -134,7 +134,23 @@ public struct SupervisorNeedsYouDigest: Equatable, Sendable {
         func add(_ kind: SectionKind, _ raw: String?) {
             guard let text = Self.clean(raw) else { return }
             let norm = Self.normalized(text)
-            guard !norm.isEmpty, !seen.contains(where: { Self.repeats(norm, $0) }) else { return }
+            guard !norm.isEmpty else { return }
+            if seen.contains(where: { Self.repeats(norm, $0) }) { return }
+            // If a later item is a fuller, less-truncated version of an earlier
+            // item of the same kind (e.g. two Evidence excerpts cut at 180 vs
+            // 240 chars), replace the shorter truncated one instead of showing both.
+            if let existingIdx = out.firstIndex(where: {
+                $0.kind == kind && Self.repeats(Self.normalized($0.text), norm)
+            }) {
+                let oldNorm = Self.normalized(out[existingIdx].text)
+                if let sIdx = seen.firstIndex(of: oldNorm) {
+                    seen[sIdx] = norm
+                } else {
+                    seen.append(norm)
+                }
+                out[existingIdx] = Section(kind: kind, text: text, ordinal: out[existingIdx].ordinal)
+                return
+            }
             seen.append(norm)
             out.append(Section(kind: kind, text: text, ordinal: out.count))
         }

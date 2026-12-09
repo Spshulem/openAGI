@@ -637,7 +637,7 @@ test("a grouped delivery card names the group, borrows no member's context, and 
   const card = buildSupervisorCard(group, { threadsByKey, now: NOW, activeGoalResolver: () => ({ goal: "Bob goal that belongs to one member" }) });
   assert.equal(card.askType, "session_error");
   assert.equal(card.needsYou, false, "routine delivery recovery never waits on Done");
-  assert.equal(card.decisionContext.itemName, "2 sessions: 🧭 Make Bob Useful, Actionable, and Hab…, iOS Native App");
+  assert.equal(card.decisionContext.itemName, "2 sessions: 🧭 Make Bob Useful, Actionable, and…, iOS Native App");
   assert.doesNotMatch(card.decisionContext.goal ?? "", /Bob goal|habit-forming for every customer/i, "no member's goal or chat stands in for the group");
   const deck = buildSupervisorDeck({ questions: [group], preferences: null }, { threadsByKey, now: NOW });
   assert.ok(!deck.cards.some((c) => c.questionId === group.id && c.needsYou !== false), "not in Needs You");
