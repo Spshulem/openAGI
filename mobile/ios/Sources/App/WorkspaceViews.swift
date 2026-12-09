@@ -6,7 +6,7 @@ import SwiftUI
 // 2026-10-16-openagi-phone-workspace-design.md.
 
 enum WorkspaceDestination: String, CaseIterable, Hashable, Identifiable {
-    case model, budget, instructions, integrations, skills, scheduled
+    case model, budget, instructions, integrations, skills, scheduled, loadBalancer
 
     var id: String { rawValue }
     var title: String {
@@ -17,6 +17,7 @@ enum WorkspaceDestination: String, CaseIterable, Hashable, Identifiable {
         case .integrations: "Integrations"
         case .skills: "Skills"
         case .scheduled: "Scheduled"
+        case .loadBalancer: "Load Balancer & Quotas"
         }
     }
     var symbol: String {
@@ -27,6 +28,7 @@ enum WorkspaceDestination: String, CaseIterable, Hashable, Identifiable {
         case .integrations: "link"
         case .skills: "wrench.and.screwdriver"
         case .scheduled: "calendar.badge.clock"
+        case .loadBalancer: "gauge.with.dots.needle.67percent"
         }
     }
 }
@@ -113,6 +115,14 @@ struct ModelSettingsView: View {
                         Label("Daily budget", systemImage: "dollarsign.circle")
                     }
                     .accessibilityIdentifier("model-open-budget")
+                    if !model.isOnPhone {
+                        NavigationLink {
+                            LoadBalancerView()
+                        } label: {
+                            Label("Load Balancer & Quotas", systemImage: "gauge.with.dots.needle.67percent")
+                        }
+                        .accessibilityIdentifier("model-open-load-balancer")
+                    }
                 } footer: {
                     Text(model.isOnPhone
                          ? "Apple Intelligence keeps model requests on this iPhone. Automatic can use saved cloud keys or ChatGPT sign-in. Cloud models send requests to that provider and can fall back to this iPhone when offline."

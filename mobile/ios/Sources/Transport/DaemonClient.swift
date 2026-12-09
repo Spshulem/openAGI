@@ -833,6 +833,14 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetState.self, from: data)
     }
 
+    public func fetchLoadBalancerStatus(forceRefresh: Bool = false) async throws -> LoadBalancerStatus {
+        let items = forceRefresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        var request = try authorizedRequest(path: "/fleet/api/load-balancer", method: "GET", queryItems: items)
+        request.timeoutInterval = forceRefresh ? 25 : 15
+        let (data, _) = forceRefresh ? try await perform(request) : try await performIdempotentGET(request)
+        return try Self.decodeJSON(LoadBalancerStatus.self, from: data)
+    }
+
     // The Needs You walkthrough is main-owned and shared with G2. Navigation
     // changes only the cursor; card/question actions still use their normal
     // approval-gated routes and must be resolved by identity on the main.

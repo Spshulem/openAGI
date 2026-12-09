@@ -169,6 +169,7 @@ struct SettingsView: View {
                 case .integrations: IntegrationsView()
                 case .skills: SkillsView()
                 case .scheduled: ScheduledJobsView()
+                case .loadBalancer: LoadBalancerView()
                 }
             }
             .toolbar {

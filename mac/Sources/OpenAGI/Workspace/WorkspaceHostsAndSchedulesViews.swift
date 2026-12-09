@@ -193,6 +193,427 @@ struct MacCronRunsResponse: Decodable {
   }
 }
 
+// MARK: - Models for GET /fleet/api/load-balancer
+
+struct LoadBalancerActiveProcesses: Decodable, Equatable, Sendable {
+  let claude: Int
+  let codex: Int
+  let antigravity: Int
+
+  var total: Int { claude + codex + antigravity }
+
+  enum CodingKeys: String, CodingKey { case claude, codex, antigravity }
+
+  init(claude: Int = 0, codex: Int = 0, antigravity: Int = 0) {
+    self.claude = claude
+    self.codex = codex
+    self.antigravity = antigravity
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    claude = (try? c.decodeIfPresent(Int.self, forKey: .claude)) ?? 0
+    codex = (try? c.decodeIfPresent(Int.self, forKey: .codex)) ?? 0
+    antigravity = (try? c.decodeIfPresent(Int.self, forKey: .antigravity)) ?? 0
+  }
+}
+
+struct LoadBalancerAccount: Decodable, Equatable, Identifiable, Sendable {
+  let id: String
+  let email: String?
+  let organization: String?
+  let provider: String?
+  let status: String?
+  let disabled: Bool
+  let utilizationPct: Double?
+  let remainingPct: Double?
+  let window: String?
+  let overageReason: String?
+  let resetAt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, email, organization, provider, status, disabled
+    case utilizationPct, remainingPct, window, overageReason, resetAt
+  }
+
+  init(
+    id: String,
+    email: String? = nil,
+    organization: String? = nil,
+    provider: String? = nil,
+    status: String? = nil,
+    disabled: Bool = false,
+    utilizationPct: Double? = nil,
+    remainingPct: Double? = nil,
+    window: String? = nil,
+    overageReason: String? = nil,
+    resetAt: String? = nil
+  ) {
+    self.id = id
+    self.email = email
+    self.organization = organization
+    self.provider = provider
+    self.status = status
+    self.disabled = disabled
+    self.utilizationPct = utilizationPct
+    self.remainingPct = remainingPct
+    self.window = window
+    self.overageReason = overageReason
+    self.resetAt = resetAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let decodedEmail = try? c.decodeIfPresent(String.self, forKey: .email)
+    let decodedId = try? c.decodeIfPresent(String.self, forKey: .id)
+    id = (decodedId?.isEmpty == false ? decodedId! : nil) ?? (decodedEmail?.isEmpty == false ? decodedEmail! : nil) ?? UUID().uuidString
+    email = decodedEmail
+    organization = try? c.decodeIfPresent(String.self, forKey: .organization)
+    provider = try? c.decodeIfPresent(String.self, forKey: .provider)
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
+    disabled = (try? c.decodeIfPresent(Bool.self, forKey: .disabled)) ?? false
+    utilizationPct = try? c.decodeIfPresent(Double.self, forKey: .utilizationPct)
+    remainingPct = try? c.decodeIfPresent(Double.self, forKey: .remainingPct)
+    window = try? c.decodeIfPresent(String.self, forKey: .window)
+    overageReason = try? c.decodeIfPresent(String.self, forKey: .overageReason)
+    resetAt = try? c.decodeIfPresent(String.self, forKey: .resetAt)
+  }
+
+  var displayEmail: String {
+    if let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+      return email
+    }
+    return id
+  }
+
+  var normalizedEmailKey: String {
+    displayEmail.lowercased()
+  }
+
+  var clampedUtilizationPct: Double? {
+    if let utilizationPct {
+      return min(100, max(0, utilizationPct))
+    }
+    if let remainingPct {
+      return min(100, max(0, 100 - remainingPct))
+    }
+    return nil
+  }
+
+  var normalizedStatus: String {
+    (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  }
+
+  var statusLabel: String {
+    LoadBalancerFormatting.accountStatusLabel(status: status, disabled: disabled)
+  }
+
+  var overageTag: String? {
+    LoadBalancerFormatting.overageTag(overageReason)
+  }
+
+  func displayOrganization(forceShow: Bool) -> String? {
+    guard let raw = organization?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    if forceShow { return raw }
+    let defaultOrg = "\(displayEmail)'s Organization"
+    if raw.caseInsensitiveCompare(defaultOrg) == .orderedSame || raw.caseInsensitiveCompare(displayEmail) == .orderedSame {
+      return nil
+    }
+    return raw
+  }
+}
+
+struct LoadBalancerProviderPool: Decodable, Equatable, Identifiable, Sendable {
+  let id: String
+  let label: String?
+  let activeAccounts: Int
+  let totalAccounts: Int
+  let availableModels: Int
+  let models: [String]
+  let nextResetAt: String?
+  let status: String?
+  let accounts: [LoadBalancerAccount]
+
+  enum CodingKeys: String, CodingKey {
+    case id, label, activeAccounts, totalAccounts, availableModels, models, nextResetAt, status, accounts
+  }
+
+  init(
+    id: String,
+    label: String? = nil,
+    activeAccounts: Int = 0,
+    totalAccounts: Int = 0,
+    availableModels: Int = 0,
+    models: [String] = [],
+    nextResetAt: String? = nil,
+    status: String? = nil,
+    accounts: [LoadBalancerAccount] = []
+  ) {
+    self.id = id
+    self.label = label
+    self.activeAccounts = activeAccounts
+    self.totalAccounts = totalAccounts
+    self.availableModels = availableModels
+    self.models = models
+    self.nextResetAt = nextResetAt
+    self.status = status
+    self.accounts = accounts
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let decodedId = try? c.decodeIfPresent(String.self, forKey: .id)
+    let decodedLabel = try? c.decodeIfPresent(String.self, forKey: .label)
+    id = (decodedId?.isEmpty == false ? decodedId! : nil) ?? (decodedLabel?.lowercased() ?? UUID().uuidString)
+    label = decodedLabel
+    let decodedAccounts = (try? c.decodeIfPresent([LoadBalancerAccount].self, forKey: .accounts)) ?? []
+    accounts = decodedAccounts
+    activeAccounts = (try? c.decodeIfPresent(Int.self, forKey: .activeAccounts)) ?? 0
+    totalAccounts = (try? c.decodeIfPresent(Int.self, forKey: .totalAccounts)) ?? decodedAccounts.count
+    let decodedModels = (try? c.decodeIfPresent([String].self, forKey: .models)) ?? []
+    models = decodedModels
+    availableModels = (try? c.decodeIfPresent(Int.self, forKey: .availableModels)) ?? decodedModels.count
+    nextResetAt = try? c.decodeIfPresent(String.self, forKey: .nextResetAt)
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
+  }
+
+  var displayLabel: String {
+    if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+      return label
+    }
+    return id.capitalized
+  }
+
+  var normalizedStatus: String {
+    let raw = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !raw.isEmpty { return raw }
+    if totalAccounts == 0 { return "exhausted" }
+    if activeAccounts == 0 { return "exhausted" }
+    if activeAccounts < totalAccounts { return "degraded" }
+    return "healthy"
+  }
+
+  var statusLabel: String {
+    LoadBalancerFormatting.providerStatusLabel(normalizedStatus)
+  }
+}
+
+struct LoadBalancerConsumer: Decodable, Equatable, Identifiable, Sendable {
+  let id: String
+  let title: String?
+  let project: String?
+  let provider: String?
+  let turns: Int
+  let outputTokens: Int64
+  let cacheCreateTokens: Int64
+  let cacheReadTokens: Int64
+  let totalBytes: Int64
+  let recent48h: Bool
+
+  enum CodingKeys: String, CodingKey {
+    case id, title, project, provider, turns
+    case outputTokens, cacheCreateTokens, cacheReadTokens, totalBytes, recent48h
+  }
+
+  init(
+    id: String,
+    title: String? = nil,
+    project: String? = nil,
+    provider: String? = nil,
+    turns: Int = 0,
+    outputTokens: Int64 = 0,
+    cacheCreateTokens: Int64 = 0,
+    cacheReadTokens: Int64 = 0,
+    totalBytes: Int64 = 0,
+    recent48h: Bool = false
+  ) {
+    self.id = id
+    self.title = title
+    self.project = project
+    self.provider = provider
+    self.turns = turns
+    self.outputTokens = outputTokens
+    self.cacheCreateTokens = cacheCreateTokens
+    self.cacheReadTokens = cacheReadTokens
+    self.totalBytes = totalBytes
+    self.recent48h = recent48h
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let decodedId = try? c.decodeIfPresent(String.self, forKey: .id)
+    id = (decodedId?.isEmpty == false ? decodedId! : nil) ?? UUID().uuidString
+    title = try? c.decodeIfPresent(String.self, forKey: .title)
+    project = try? c.decodeIfPresent(String.self, forKey: .project)
+    provider = try? c.decodeIfPresent(String.self, forKey: .provider)
+    turns = (try? c.decodeIfPresent(Int.self, forKey: .turns)) ?? 0
+    outputTokens = (try? c.decodeIfPresent(Int64.self, forKey: .outputTokens)) ?? 0
+    cacheCreateTokens = (try? c.decodeIfPresent(Int64.self, forKey: .cacheCreateTokens)) ?? 0
+    cacheReadTokens = (try? c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens)) ?? 0
+    totalBytes = (try? c.decodeIfPresent(Int64.self, forKey: .totalBytes)) ?? 0
+    recent48h = (try? c.decodeIfPresent(Bool.self, forKey: .recent48h)) ?? false
+  }
+
+  var displayTitle: String {
+    if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+      return title
+    }
+    return id
+  }
+
+  var providerLabel: String? {
+    guard let p = provider?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else { return nil }
+    switch p.lowercased() {
+    case "claude": return "Claude"
+    case "codex": return "Codex"
+    case "antigravity": return "Antigravity"
+    default: return p.capitalized
+    }
+  }
+
+  var tokenSummary: String {
+    var parts: [String] = []
+    if outputTokens > 0 {
+      parts.append("\(LoadBalancerFormatting.formatTokens(outputTokens)) out")
+    }
+    if cacheReadTokens > 0 {
+      parts.append("\(LoadBalancerFormatting.formatTokens(cacheReadTokens)) cache")
+    } else if cacheCreateTokens > 0 {
+      parts.append("\(LoadBalancerFormatting.formatTokens(cacheCreateTokens)) cache write")
+    }
+    if parts.isEmpty, totalBytes > 0 {
+      parts.append(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
+    }
+    return parts.joined(separator: " · ")
+  }
+}
+
+struct LoadBalancerStatus: Decodable, Equatable, Sendable {
+  let ok: Bool
+  let checkedAt: String?
+  let proxyBaseUrl: String?
+  let smartModelRouting: Bool?
+  let subagentModel: String?
+  let activeProcesses: LoadBalancerActiveProcesses?
+  let providers: [LoadBalancerProviderPool]
+  let topConsumers: [LoadBalancerConsumer]
+
+  enum CodingKeys: String, CodingKey {
+    case ok, checkedAt, proxyBaseUrl, smartModelRouting, subagentModel
+    case activeProcesses, providers, topConsumers
+  }
+
+  init(
+    ok: Bool = true,
+    checkedAt: String? = nil,
+    proxyBaseUrl: String? = nil,
+    smartModelRouting: Bool? = nil,
+    subagentModel: String? = nil,
+    activeProcesses: LoadBalancerActiveProcesses? = nil,
+    providers: [LoadBalancerProviderPool] = [],
+    topConsumers: [LoadBalancerConsumer] = []
+  ) {
+    self.ok = ok
+    self.checkedAt = checkedAt
+    self.proxyBaseUrl = proxyBaseUrl
+    self.smartModelRouting = smartModelRouting
+    self.subagentModel = subagentModel
+    self.activeProcesses = activeProcesses
+    self.providers = providers
+    self.topConsumers = topConsumers
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+    checkedAt = try? c.decodeIfPresent(String.self, forKey: .checkedAt)
+    proxyBaseUrl = try? c.decodeIfPresent(String.self, forKey: .proxyBaseUrl)
+    smartModelRouting = try? c.decodeIfPresent(Bool.self, forKey: .smartModelRouting)
+    subagentModel = try? c.decodeIfPresent(String.self, forKey: .subagentModel)
+    activeProcesses = try? c.decodeIfPresent(LoadBalancerActiveProcesses.self, forKey: .activeProcesses)
+    providers = (try? c.decodeIfPresent([LoadBalancerProviderPool].self, forKey: .providers)) ?? []
+    topConsumers = (try? c.decodeIfPresent([LoadBalancerConsumer].self, forKey: .topConsumers)) ?? []
+  }
+}
+
+enum LoadBalancerFormatting {
+  @MainActor
+  private static let resetDateFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.locale = .current
+    df.timeZone = .current
+    df.dateFormat = "EEE MMM d, h:mm a"
+    return df
+  }()
+
+  @MainActor
+  static func formattedResetDate(_ iso: String?) -> String? {
+    guard let raw = iso?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    guard let date = parseISO8601(raw) else { return nil }
+    return resetDateFormatter.string(from: date)
+  }
+
+  static func parseISO8601(_ raw: String) -> Date? {
+    if let parsed = FleetWatching.parseDate(raw) { return parsed }
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = fractional.date(from: raw) { return d }
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return plain.date(from: raw)
+  }
+
+  static func formatTokens(_ count: Int64) -> String {
+    let d = Double(count)
+    if d >= 1_000_000_000 {
+      return String(format: "%.2fB", d / 1_000_000_000)
+    }
+    if d >= 1_000_000 {
+      return String(format: "%.1fM", d / 1_000_000)
+    }
+    if d >= 1_000 {
+      return String(format: "%.1fK", d / 1_000)
+    }
+    return "\(count)"
+  }
+
+  static func providerStatusLabel(_ raw: String) -> String {
+    switch raw.lowercased() {
+    case "healthy", "ok", "active": return "Healthy"
+    case "degraded", "partial", "warning": return "Degraded"
+    case "exhausted", "down", "unavailable", "offline": return "Exhausted"
+    default:
+      let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      return clean.isEmpty ? "Unknown" : clean.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+  }
+
+  static func accountStatusLabel(status: String?, disabled: Bool) -> String {
+    let clean = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch clean {
+    case "active", "healthy", "ok": return "Active"
+    case "quota_held", "exhausted", "rate_limited", "quota_exceeded": return "Quota Held"
+    case "paused", "disabled": return "Paused"
+    case "reauth", "reauth_required", "needs_reauth", "auth_error", "expired", "unauthorized": return "Reauth"
+    case "": return disabled ? "Paused" : "Active"
+    default: return clean.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+  }
+
+  static func overageTag(_ raw: String?) -> String? {
+    guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return nil }
+    switch clean.lowercased() {
+    case "out_of_credits", "insufficient_credits", "no_credits": return "Out of credits"
+    case "org_level_disabled", "overage_disabled", "disabled": return "Overage off"
+    default:
+      let words = clean.replacingOccurrences(of: "_", with: " ")
+      return words.prefix(1).uppercased() + words.dropFirst()
+    }
+  }
+}
+
 // MARK: - Live Store for Hosts & Schedules
 
 @MainActor
@@ -204,6 +625,10 @@ final class WorkspaceInfraStore: ObservableObject {
   @Published private(set) var hubLatencyMs: Int? = nil
   @Published private(set) var loadingNodes = false
   @Published private(set) var nodesError: String? = nil
+
+  @Published private(set) var loadBalancer: LoadBalancerStatus? = nil
+  @Published private(set) var loadingLoadBalancer = false
+  @Published private(set) var loadBalancerError: String? = nil
 
   @Published private(set) var cronJobs: [MacCronJob] = []
   @Published private(set) var runningJobIds: Set<String> = []
@@ -230,6 +655,24 @@ final class WorkspaceInfraStore: ObservableObject {
       nodesError = nil
     } catch {
       nodesError = error.localizedDescription
+    }
+  }
+
+  func refreshLoadBalancer(force: Bool = false) async {
+    loadingLoadBalancer = true
+    defer { loadingLoadBalancer = false }
+    let path = force ? "/fleet/api/load-balancer?refresh=1" : "/fleet/api/load-balancer"
+    var req = URLRequest(url: AppState.buildURL(base: AppState.shared.baseURL, path: path))
+    req.httpMethod = "GET"
+    req.timeoutInterval = force ? 20 : 12
+    authed(&req)
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      try AppState.ensureOK(response, data)
+      loadBalancer = try JSONDecoder().decode(LoadBalancerStatus.self, from: data)
+      loadBalancerError = nil
+    } catch {
+      loadBalancerError = error.localizedDescription
     }
   }
 
@@ -458,17 +901,19 @@ struct WorkspaceHostsView: View {
         }
         WorkspaceActionButton(small: true) {
           Task {
-            await store.refreshNodes()
-            await fleet.refresh()
+            async let n: Void = store.refreshNodes()
+            async let lb: Void = store.refreshLoadBalancer(force: true)
+            async let f: Void = fleet.refresh()
+            _ = await (n, lb, f)
           }
         } label: {
-          if store.loadingNodes {
+          if store.loadingNodes || store.loadingLoadBalancer {
             ProgressView().controlSize(.mini)
           } else {
             Label("Refresh", systemImage: "arrow.clockwise")
           }
         }
-        .disabled(store.loadingNodes)
+        .disabled(store.loadingNodes || store.loadingLoadBalancer)
       }
 
       HStack(spacing: WorkspaceTheme.Spacing.x3) {
@@ -476,6 +921,19 @@ struct WorkspaceHostsView: View {
         metricTile(title: "Active Agents", value: "\(totalActive)", tint: totalActive > 0 ? WorkspaceTheme.live : WorkspaceTheme.muted)
         metricTile(title: "Watched Sessions", value: "\(totalWatched)", tint: WorkspaceTheme.ink)
       }
+
+      loadBalancerSection
+
+      HStack {
+        Text("Machine Topology")
+          .font(WorkspaceTheme.Typography.section)
+          .foregroundStyle(WorkspaceTheme.ink)
+        Spacer()
+        Text("\(rows.count) host\(rows.count == 1 ? "" : "s")")
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      .padding(.top, WorkspaceTheme.Spacing.x1)
 
       if let err = store.nodesError {
         Text(err)
@@ -562,7 +1020,381 @@ struct WorkspaceHostsView: View {
       }
     }
     .task {
-      await store.refreshNodes()
+      async let n: Void = store.refreshNodes()
+      async let lb: Void = store.refreshLoadBalancer()
+      _ = await (n, lb)
+    }
+  }
+
+  @ViewBuilder
+  private var loadBalancerSection: some View {
+    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text("Model & Account Load Balancer")
+          .font(WorkspaceTheme.Typography.section)
+          .foregroundStyle(WorkspaceTheme.ink)
+        Spacer()
+        if let checked = store.loadBalancer?.checkedAt.flatMap(LoadBalancerFormatting.parseISO8601) {
+          Text("Checked \(FleetThreadSummary.ago(checked, now: Date()))")
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+      }
+
+      if let err = store.loadBalancerError {
+        Text(err)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(WorkspaceTheme.alert)
+          .padding(WorkspaceTheme.Spacing.x3)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .workspaceCardSurface()
+      }
+
+      if let lb = store.loadBalancer {
+        // Top status pills: Smart Routing, Subagent Model, Live Agent Processes
+        LoadBalancerPillFlow(spacing: 6, lineSpacing: 6) {
+          if let smart = lb.smartModelRouting {
+            statusPill(
+              icon: "sparkles",
+              label: smart ? "Smart Routing · Sonnet/6.1 routine · Opus/6.2 complex" : "Smart Routing · Off",
+              tint: smart ? Color.green : WorkspaceTheme.muted
+            )
+          }
+          if let subagent = lb.subagentModel?.trimmingCharacters(in: .whitespacesAndNewlines), !subagent.isEmpty {
+            statusPill(
+              icon: "cpu",
+              label: "Subagent · \(subagent)",
+              tint: WorkspaceTheme.inkSecondary
+            )
+          }
+          if let procs = lb.activeProcesses {
+            statusPill(
+              icon: "waveform.path.ecg",
+              label: "Live Agents · Claude \(procs.claude) · Codex \(procs.codex) · Antigravity \(procs.antigravity)",
+              tint: procs.total > 0 ? WorkspaceTheme.live : WorkspaceTheme.muted
+            )
+          }
+        }
+
+        // Provider pool summary cards
+        if !lb.providers.isEmpty {
+          LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 200), spacing: WorkspaceTheme.Spacing.x3)],
+            spacing: WorkspaceTheme.Spacing.x3
+          ) {
+            ForEach(lb.providers) { pool in
+              providerSummaryCard(pool)
+            }
+          }
+        }
+
+        // Per-account quota rows grouped by provider
+        let poolsWithAccounts = lb.providers.filter { !$0.accounts.isEmpty }
+        if !poolsWithAccounts.isEmpty {
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+            ForEach(poolsWithAccounts) { pool in
+              providerAccountsGroup(pool)
+            }
+          }
+        }
+
+        // Compact Top Token Consumers (7d)
+        if !lb.topConsumers.isEmpty {
+          topConsumersSection(lb.topConsumers)
+        }
+      } else if store.loadingLoadBalancer {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Checking model proxy quotas & live accounts…")
+            .font(WorkspaceTheme.Typography.secondary)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+        .padding(WorkspaceTheme.Spacing.x4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .workspaceCardSurface()
+      }
+    }
+  }
+
+  private func statusPill(icon: String, label: String, tint: Color) -> some View {
+    HStack(spacing: 5) {
+      Image(systemName: icon)
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(tint)
+      Text(label)
+        .font(WorkspaceTheme.Typography.caption.weight(.medium))
+        .foregroundStyle(WorkspaceTheme.ink)
+        .lineLimit(1)
+    }
+    .padding(.horizontal, 9)
+    .padding(.vertical, 4)
+    .background(WorkspaceTheme.surface, in: Capsule())
+    .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+  }
+
+  private func providerStatusColor(_ status: String) -> Color {
+    switch status.lowercased() {
+    case "healthy", "ok", "active": return Color.green
+    case "degraded", "partial", "warning": return WorkspaceTheme.caution
+    case "exhausted", "down", "unavailable", "offline": return WorkspaceTheme.alert
+    default: return WorkspaceTheme.muted
+    }
+  }
+
+  private func accountStatusColor(_ account: LoadBalancerAccount) -> Color {
+    switch account.normalizedStatus {
+    case "active", "healthy", "ok": return Color.green
+    case "quota_held", "exhausted", "rate_limited", "quota_exceeded": return WorkspaceTheme.alert
+    case "reauth", "reauth_required", "needs_reauth", "auth_error", "expired", "unauthorized": return WorkspaceTheme.caution
+    case "paused", "disabled": return WorkspaceTheme.muted
+    default: return account.disabled ? WorkspaceTheme.muted : Color.green
+    }
+  }
+
+  private func utilizationBarColor(pct: Double, account: LoadBalancerAccount) -> Color {
+    let status = account.normalizedStatus
+    if pct >= 90 || status == "quota_held" || status == "exhausted" || status == "rate_limited" {
+      return WorkspaceTheme.alert
+    }
+    if pct >= 70 || status == "reauth" || status == "reauth_required" || status == "needs_reauth" {
+      return WorkspaceTheme.caution
+    }
+    return Color.green
+  }
+
+  private func providerSummaryCard(_ pool: LoadBalancerProviderPool) -> some View {
+    let tint = providerStatusColor(pool.normalizedStatus)
+    let isExhaustedOrDegraded = pool.normalizedStatus == "exhausted" || pool.normalizedStatus == "degraded" || pool.activeAccounts < pool.totalAccounts
+    let resetText = LoadBalancerFormatting.formattedResetDate(pool.nextResetAt)
+
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Circle()
+          .fill(tint)
+          .frame(width: 8, height: 8)
+        Text(pool.displayLabel)
+          .font(WorkspaceTheme.Typography.body.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        Text(pool.statusLabel)
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(tint)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(tint.opacity(0.12), in: Capsule())
+      }
+
+      HStack(alignment: .firstTextBaseline, spacing: 10) {
+        Text("\(pool.activeAccounts)/\(pool.totalAccounts) active")
+          .font(.system(size: 15, weight: .bold).monospacedDigit())
+          .foregroundStyle(pool.activeAccounts > 0 ? WorkspaceTheme.ink : WorkspaceTheme.alert)
+        Text("\(pool.availableModels) live model\(pool.availableModels == 1 ? "" : "s")")
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+          .lineLimit(1)
+      }
+
+      if let resetText, isExhaustedOrDegraded {
+        HStack(spacing: 4) {
+          Image(systemName: "clock")
+            .font(.system(size: 10))
+          Text("Next reset \(resetText)")
+            .lineLimit(1)
+        }
+        .font(WorkspaceTheme.Typography.caption)
+        .foregroundStyle(pool.normalizedStatus == "exhausted" ? WorkspaceTheme.alert : WorkspaceTheme.caution)
+      }
+    }
+    .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+    .padding(.vertical, WorkspaceTheme.Spacing.x3)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .workspaceCardSurface()
+  }
+
+  private func providerAccountsGroup(_ pool: LoadBalancerProviderPool) -> some View {
+    let emailCounts = Dictionary(grouping: pool.accounts, by: \.normalizedEmailKey).mapValues(\.count)
+    let poolTint = providerStatusColor(pool.normalizedStatus)
+
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Circle()
+          .fill(poolTint)
+          .frame(width: 6, height: 6)
+        Text("\(pool.displayLabel) Accounts")
+          .font(WorkspaceTheme.Typography.secondary.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.inkSecondary)
+        Text("\(pool.activeAccounts)/\(pool.totalAccounts)")
+          .font(WorkspaceTheme.Typography.dataMono)
+          .foregroundStyle(WorkspaceTheme.muted)
+        Spacer()
+      }
+
+      WorkspaceRowGroup {
+        ForEach(Array(pool.accounts.enumerated()), id: \.element.id) { idx, account in
+          if idx > 0 { WorkspaceHairline(leadingInset: WorkspaceTheme.Spacing.x4) }
+          let duplicateEmail = (emailCounts[account.normalizedEmailKey] ?? 0) > 1
+          let orgLabel = account.displayOrganization(forceShow: duplicateEmail)
+          let statusTint = accountStatusColor(account)
+          let resetText = LoadBalancerFormatting.formattedResetDate(account.resetAt)
+
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+              Circle()
+                .fill(statusTint)
+                .frame(width: 6, height: 6)
+              Text(account.displayEmail)
+                .font(WorkspaceTheme.Typography.body.weight(.medium))
+                .foregroundStyle(account.disabled ? WorkspaceTheme.muted : WorkspaceTheme.ink)
+                .lineLimit(1)
+              if let orgLabel {
+                Text(orgLabel)
+                  .font(.caption2.weight(.medium))
+                  .foregroundStyle(WorkspaceTheme.inkSecondary)
+                  .padding(.horizontal, 6)
+                  .padding(.vertical, 1)
+                  .background(WorkspaceTheme.surfaceFill, in: Capsule())
+                  .lineLimit(1)
+              }
+              Spacer(minLength: 6)
+              if let overage = account.overageTag {
+                Text(overage)
+                  .font(.caption2.weight(.medium))
+                  .foregroundStyle(WorkspaceTheme.caution)
+                  .padding(.horizontal, 6)
+                  .padding(.vertical, 2)
+                  .background(WorkspaceTheme.caution.opacity(0.12), in: Capsule())
+                  .fixedSize()
+              }
+              Text(account.statusLabel)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(statusTint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(statusTint.opacity(0.12), in: Capsule())
+                .fixedSize()
+            }
+
+            HStack(spacing: 10) {
+              if let pct = account.clampedUtilizationPct {
+                let barColor = utilizationBarColor(pct: pct, account: account)
+                let windowSuffix = account.window.flatMap { raw -> String? in
+                  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                  return trimmed.isEmpty ? nil : " (\(trimmed))"
+                } ?? ""
+                GeometryReader { geo in
+                  ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                      .fill(WorkspaceTheme.surfaceFill)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                      .fill(barColor)
+                      .frame(width: max(pct > 0 ? 4 : 0, geo.size.width * (pct / 100.0)))
+                  }
+                }
+                .frame(height: 5)
+
+                Text("\(Int(pct.rounded()))%\(windowSuffix)")
+                  .font(WorkspaceTheme.Typography.dataMono)
+                  .foregroundStyle(pct >= 90 ? WorkspaceTheme.alert : WorkspaceTheme.muted)
+                  .fixedSize()
+              } else if let window = account.window, !window.isEmpty {
+                Text("Window \(window)")
+                  .font(WorkspaceTheme.Typography.dataMono)
+                  .foregroundStyle(WorkspaceTheme.muted)
+                Spacer(minLength: 4)
+              } else {
+                Spacer(minLength: 4)
+              }
+
+              if let resetText {
+                HStack(spacing: 3) {
+                  Image(systemName: "clock")
+                    .font(.system(size: 9.5))
+                  Text("Resets \(resetText)")
+                }
+                .font(WorkspaceTheme.Typography.caption)
+                .foregroundStyle(WorkspaceTheme.muted)
+                .fixedSize()
+              }
+            }
+          }
+          .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+          .padding(.vertical, WorkspaceTheme.Spacing.x3)
+        }
+      }
+    }
+  }
+
+  private func topConsumersSection(_ consumers: [LoadBalancerConsumer]) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text("Top Token Consumers (7d)")
+          .font(WorkspaceTheme.Typography.secondary.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.inkSecondary)
+        Spacer()
+        Text("Highest output & cache sessions")
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+
+      WorkspaceRowGroup {
+        ForEach(Array(consumers.prefix(8).enumerated()), id: \.element.id) { idx, item in
+          if idx > 0 { WorkspaceHairline(leadingInset: WorkspaceTheme.Spacing.x4) }
+          HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+              HStack(spacing: 6) {
+                Text(item.displayTitle)
+                  .font(WorkspaceTheme.Typography.body.weight(.medium))
+                  .foregroundStyle(WorkspaceTheme.ink)
+                  .lineLimit(1)
+                if let project = item.project?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty {
+                  Text(project)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(WorkspaceTheme.muted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(WorkspaceTheme.surfaceFill, in: Capsule())
+                    .lineLimit(1)
+                }
+                if let provider = item.providerLabel {
+                  Text(provider)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(WorkspaceTheme.inkSecondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(WorkspaceTheme.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+                    .fixedSize()
+                }
+                if item.recent48h {
+                  Text("48h")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(WorkspaceTheme.caution)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(WorkspaceTheme.caution.opacity(0.14), in: Capsule())
+                    .fixedSize()
+                }
+              }
+              HStack(spacing: 8) {
+                if item.turns > 0 {
+                  Text("\(item.turns.formatted(.number)) turns")
+                    .font(WorkspaceTheme.Typography.dataMono)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                }
+                if !item.tokenSummary.isEmpty {
+                  Text(item.tokenSummary)
+                    .font(WorkspaceTheme.Typography.dataMono)
+                    .foregroundStyle(WorkspaceTheme.inkSecondary)
+                }
+              }
+            }
+            Spacer(minLength: 4)
+          }
+          .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+          .padding(.vertical, WorkspaceTheme.Spacing.x2 + 2)
+        }
+      }
     }
   }
 
@@ -579,6 +1411,50 @@ struct WorkspaceHostsView: View {
     .padding(.vertical, WorkspaceTheme.Spacing.x3)
     .frame(maxWidth: .infinity, alignment: .leading)
     .workspaceCardSurface()
+  }
+}
+
+private struct LoadBalancerPillFlow: Layout {
+  var spacing: CGFloat = 6
+  var lineSpacing: CGFloat = 6
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let maxWidth = proposal.width ?? .infinity
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var rowHeight: CGFloat = 0
+    var usedWidth: CGFloat = 0
+
+    for subview in subviews {
+      let size = subview.sizeThatFits(.unspecified)
+      if x > 0 && x + size.width > maxWidth {
+        x = 0
+        y += rowHeight + lineSpacing
+        rowHeight = 0
+      }
+      x += size.width + spacing
+      usedWidth = max(usedWidth, min(x - spacing, maxWidth))
+      rowHeight = max(rowHeight, size.height)
+    }
+    return CGSize(width: usedWidth, height: y + rowHeight)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    var x = bounds.minX
+    var y = bounds.minY
+    var rowHeight: CGFloat = 0
+
+    for subview in subviews {
+      let size = subview.sizeThatFits(.unspecified)
+      if x > bounds.minX && x + size.width > bounds.maxX {
+        x = bounds.minX
+        y += rowHeight + lineSpacing
+        rowHeight = 0
+      }
+      subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+      x += size.width + spacing
+      rowHeight = max(rowHeight, size.height)
+    }
   }
 }
 

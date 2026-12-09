@@ -79,6 +79,7 @@ const EXACT = new Set([
   // The /fleet supervisor's JSON API only. The /fleet page itself and any
   // other /fleet/api/ path stay owner-only.
   "GET /fleet/api/state",
+  "GET /fleet/api/load-balancer",
   "GET /fleet/api/activity-summary",
   "GET /fleet/api/walkthrough",
   // Catch-up on open (phone and Watch) and the owner's "seen" cursor.

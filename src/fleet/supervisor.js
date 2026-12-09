@@ -146,6 +146,147 @@ const HELD_BEHIND_PERMISSION = "Paseo session is paused at a permission prompt; 
 // How long a follow-through watch waits behind a routine tool prompt before
 // it reports the directive as blocked.
 const FOLLOW_THROUGH_PROMPT_GRACE_MS = 2 * 60 * 60_000;
+export const STALE_NUDGE_COOLDOWN_MS = 15 * 60_000;
+export const DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY = 6;
+const AUTONOMOUS_NUDGE_COUNTED_STATUSES = new Set(["sent", "queued", "stale", "failed"]);
+const OWNER_ACTION_PLAYBOOKS = new Set([
+  "owner-answer",
+  "owner-message",
+  "owner-click",
+  "owner-mute",
+  "owner-app",
+  "owner-resume",
+  "app-restarted",
+  "context-request"
+]);
+
+function isOwnerNudgeEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const status = String(entry.status ?? "").trim().toLowerCase();
+  const by = String(entry.by ?? "").trim().toLowerCase();
+  const playbook = String(entry.playbook ?? "").trim().toLowerCase();
+  if (status === "owner-answer" || status === "owner" || status === "context-request" || status === "escalated") return true;
+  if (by === "owner") return true;
+  if (playbook.startsWith("owner-") || OWNER_ACTION_PLAYBOOKS.has(playbook)) return true;
+  return false;
+}
+
+function lastNudgeCapResetAt(store, threadKey) {
+  if (!store || !threadKey) return 0;
+  const rawActions = Array.isArray(store?.state?.actions)
+    ? store.state.actions
+    : (typeof store?.actions === "function" ? store.actions(1000) : []);
+  let maxMs = 0;
+  for (const action of Array.isArray(rawActions) ? rawActions : []) {
+    if (!action || action.threadKey !== threadKey || action.kind !== "nudge-cap-reset") continue;
+    const ts = Date.parse(action.at ?? action.updatedAt ?? "");
+    if (Number.isFinite(ts) && ts > maxMs) maxMs = ts;
+  }
+  return maxMs;
+}
+
+function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, afterResetMs = 0 } = {}) {
+  if (!store || !threadKey) return [];
+  const rawActions = Array.isArray(store?.state?.actions)
+    ? store.state.actions
+    : (typeof store?.actions === "function" ? store.actions(1000) : []);
+  const actionEvents = [];
+  let seq = 0;
+  for (const action of Array.isArray(rawActions) ? rawActions : []) {
+    if (!action || action.threadKey !== threadKey) continue;
+    if (action.kind !== "nudge") continue;
+    if (isOwnerNudgeEntry(action)) continue;
+    const status = String(action.status ?? "").trim().toLowerCase();
+    if (!AUTONOMOUS_NUDGE_COUNTED_STATUSES.has(status)) continue;
+    const ts = Date.parse(action.at ?? action.updatedAt ?? "");
+    if (!Number.isFinite(ts) || ts < minMs || (afterResetMs > 0 && ts <= afterResetMs)) continue;
+    actionEvents.push({
+      ts,
+      status,
+      playbook: action.playbook ?? null,
+      messageHash: action.messageHash ?? null,
+      seq: seq++
+    });
+  }
+
+  const ledger = typeof store?.ledgerFor === "function"
+    ? store.ledgerFor(threadKey)
+    : (store?.state?.ledger?.[threadKey] ?? null);
+  const rawNudges = Array.isArray(ledger?.nudges) ? ledger.nudges : [];
+  const matchedActionIdx = new Set();
+  const ledgerOnlyEvents = [];
+  for (const entry of rawNudges) {
+    if (!entry || isOwnerNudgeEntry(entry)) continue;
+    const status = String(entry.status ?? "").trim().toLowerCase();
+    if (!AUTONOMOUS_NUDGE_COUNTED_STATUSES.has(status)) continue;
+    const startTs = Date.parse(entry.sentAt ?? entry.at ?? "");
+    const endTs = Date.parse(entry.at ?? entry.sentAt ?? "");
+    const refTs = Number.isFinite(endTs) ? endTs : startTs;
+    if (!Number.isFinite(refTs) || refTs < minMs || (afterResetMs > 0 && refTs <= afterResetMs)) continue;
+    const entryPlaybook = entry.playbook ?? null;
+    const entryHash = entry.messageHash ?? null;
+    let matched = -1;
+    for (let i = 0; i < actionEvents.length; i += 1) {
+      if (matchedActionIdx.has(i)) continue;
+      const ae = actionEvents[i];
+      const settledStatusMatch = ae.status === status
+        || ((ae.status === "sent" || ae.status === "queued") && (status === "failed" || status === "stale" || status === "sent" || status === "queued"));
+      if (!settledStatusMatch) continue;
+      if (ae.playbook && entryPlaybook && ae.playbook !== entryPlaybook) continue;
+      const delta = Math.min(
+        Number.isFinite(startTs) ? Math.abs(ae.ts - startTs) : Infinity,
+        Number.isFinite(endTs) ? Math.abs(ae.ts - endTs) : Infinity
+      );
+      const sameHash = Boolean(ae.messageHash && entryHash && ae.messageHash === entryHash);
+      if (delta <= 30_000 || (sameHash && delta <= 5 * MIN)) {
+        matched = i;
+        break;
+      }
+    }
+    if (matched >= 0) {
+      matchedActionIdx.add(matched);
+      // Prefer the ledger's settled status (e.g. sent -> failed after background delivery settles).
+      actionEvents[matched].status = status;
+      actionEvents[matched].ts = Math.max(actionEvents[matched].ts, refTs);
+    } else {
+      ledgerOnlyEvents.push({
+        ts: refTs,
+        status,
+        playbook: entryPlaybook,
+        seq: seq++
+      });
+    }
+  }
+
+  return [...actionEvents, ...ledgerOnlyEvents].sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
+}
+
+export function countThreadNudgesInWindow(store, threadKey, { now = Date.now(), windowMs = 24 * 60 * 60_000 } = {}) {
+  if (!store || !threadKey) return 0;
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const winMs = Number.isFinite(Number(windowMs)) && Number(windowMs) > 0 ? Number(windowMs) : (24 * 60 * 60_000);
+  const resetMs = lastNudgeCapResetAt(store, threadKey);
+  const minMs = nowMs - winMs;
+  return collectAutonomousThreadNudgeEvents(store, threadKey, { minMs, afterResetMs: resetMs }).length;
+}
+
+export function lastStaleNudgeAt(store, threadKey) {
+  if (!store || !threadKey) return null;
+  const resetMs = lastNudgeCapResetAt(store, threadKey);
+  const events = collectAutonomousThreadNudgeEvents(store, threadKey, { afterResetMs: resetMs });
+  if (!events.length) return null;
+  const latest = events[events.length - 1];
+  return latest.status === "stale" ? latest.ts : null;
+}
+
+function resolveMaxNudgesPerThreadPerDay(store, config) {
+  const raw = store?.preferences?.()?.maxNudgesPerThreadPerDay
+    ?? config?.limits?.maxNudgesPerThreadPerDay
+    ?? DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 1) return DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY;
+  return Math.max(1, Math.min(50, Math.round(num)));
+}
 const DECISION_RANK = Object.freeze({ nudge: 3, "escalate-manager": 3, "ask-user": 2, wait: 1, none: 0 });
 // A changed or due question waits this long after the last review (new ones
 // never wait); a failed review is not retried sooner than REVIEW_RETRY_MS.
@@ -8918,6 +9059,8 @@ export class FleetSupervisor {
         if (!activeGoalAllowsAutoContinue) continue;
         if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
         if (decisions.some(isJudgeOrGateWait)) continue;
+        const staleAtMs = lastStaleNudgeAt(store, thread.key);
+        if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);
@@ -9000,6 +9143,8 @@ export class FleetSupervisor {
       }
       if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.peerWait && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
         if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
+        const staleAtMs = lastStaleNudgeAt(store, thread.key);
+        if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);
@@ -11132,6 +11277,24 @@ export class FleetSupervisor {
   applyOverride(question, answer) {
     const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
     for (const key of keys) {
+      if (String(question.dedupeKey ?? "").startsWith("nudge-cap:")) {
+        const cleanCapAnswer = String(answer ?? "").trim().toLowerCase();
+        if (cleanCapAnswer === "resume") {
+          this.store.resetAttempts(key);
+          this.store.resetContinuationBudgets(key);
+          this.goalContracts?.resetContinuations?.(key, { at: this.now() });
+          this.store.recordAction({
+            kind: "nudge-cap-reset",
+            playbook: "owner-resume",
+            threadKey: key,
+            status: "done",
+            by: "owner",
+            reason: "owner resumed auto-nudges after 24h cap"
+          });
+        } else if (cleanCapAnswer === "mute 24h") {
+          this.store.mute(key, this.now() + MUTE_MS);
+        }
+      }
       if (question.kind === "stuck" && answer === "keep going") {
         this.store.resetAttempts(key);
         // A goal continuation or precedent that hit its repeat cap may go
@@ -12887,6 +13050,33 @@ export class FleetSupervisor {
     return out;
   }
 
+  surfaceNudgeCapQuestion(threadKey, { target = null, count = 0, maxPerDay = DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY, playbook = null, asked = null } = {}) {
+    if (!threadKey) return null;
+    const capDedupeKey = `nudge-cap:${threadKey}`;
+    asked?.add?.(capDedupeKey);
+    const hasOpenCapAsk = this.store.openQuestions().some((q) =>
+      q.dedupeKey === capDedupeKey || q.dedupeKey === `cap:${threadKey}`
+    );
+    if (hasOpenCapAsk) return null;
+    const thread = target ?? this.lastThreads?.get?.(threadKey) ?? this.knownThreads?.get?.(threadKey) ?? { key: threadKey };
+    const label = threadLabel(thread);
+    return this.store.upsertQuestion({
+      dedupeKey: capDedupeKey,
+      kind: "stuck",
+      threadKey,
+      prRef: thread?.prRefs?.[0] ?? null,
+      title: `${label}: paused auto-nudges (${count}/${maxPerDay} in 24h)`,
+      body: `Auto-nudges paused after ${count}/${maxPerDay} attempts in the last 24h. Resume to reset the daily cap, or mute this thread for 24h.`,
+      options: ["resume", "mute 24h"],
+      playbook: playbook ?? null,
+      meta: {
+        nudgeCap: "true",
+        nudgeCount24h: String(count),
+        maxNudgesPerDay: String(maxPerDay)
+      }
+    });
+  }
+
   async act(decisions, { mode, byKey, manager, started, config, items = [], prs = new Map(), unreadPrs = new Set(), unknownKinds = new Set(), unknownPrefixes = [], cappedKinds = new Set(), cardScanned = new Set(), deferUi = false, skipReview = false, storageUnknown = false, deferred = new Set(), threadFacts = new Map() }) {
     const store = this.store;
     const fromFailedSource = (keys) => keys.some((key) => unknownKinds.has(String(key ?? "").split(":")[0]) || unknownPrefixes.some((prefix) => String(key ?? "").startsWith(prefix)));
@@ -13113,6 +13303,10 @@ export class FleetSupervisor {
         && allowsAutonomousPaseoAction(thread, config)
         && !decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))
       ) {
+        const staleAtMs = lastStaleNudgeAt(store, thread.key);
+        if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) {
+          continue;
+        }
         const ledger = store.ledgerFor(thread.key);
         const lastNudgeMs = Math.max(
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
@@ -13205,6 +13399,8 @@ export class FleetSupervisor {
           && ["idle-no-pr", "done"].includes(classified.state)
           && !decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))
         ) {
+          const staleAtMs = lastStaleNudgeAt(store, thread.key);
+          if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) continue;
           const ledger = store.ledgerFor(thread.key);
           if (hasActiveUnconfirmedDeliveryHold(ledger, thread)) continue;
           const lastNudgeMs = Math.max(
@@ -14260,6 +14456,35 @@ export class FleetSupervisor {
       }
       const uiKey = decision.route === "computer-use" ? uiTargetFor(target)?.targetKey ?? null : null;
       if (uiKey && typedInto.has(uiKey)) continue;
+      if (store.mutedUntil(decision.threadKey) || store.mutedUntil(targetKey)) {
+        decision.reason = `${decision.reason}; held: muted by owner`;
+        continue;
+      }
+      if (decision.action === "nudge" && (this.pushing.has(decision.threadKey) || this.ownerAnswerThreads(started).has(decision.threadKey))) {
+        decision.reason = `${decision.reason}; held: owner answered`;
+        continue;
+      }
+      if (decision.action === "nudge") {
+        const maxPerDay = resolveMaxNudgesPerThreadPerDay(store, config);
+        const nudgeCount24h = countThreadNudgesInWindow(store, decision.threadKey, { now: started });
+        if (nudgeCount24h >= maxPerDay) {
+          decision.reason = `${decision.reason}; held: 24h auto-nudge cap (${nudgeCount24h}/${maxPerDay})`;
+          this.surfaceNudgeCapQuestion(decision.threadKey, {
+            target,
+            count: nudgeCount24h,
+            maxPerDay,
+            playbook: decision.playbook,
+            asked
+          });
+          continue;
+        }
+        const staleAtMs = lastStaleNudgeAt(store, decision.threadKey);
+        if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) {
+          const minsLeft = Math.max(1, Math.ceil((STALE_NUDGE_COOLDOWN_MS - (started - staleAtMs)) / 60_000));
+          decision.reason = `${decision.reason}; held: stale nudge backoff (${minsLeft}m left)`;
+          continue;
+        }
+      }
       const item = items.find((entry) => entry.thread.key === decision.threadKey);
       const mergedPrCiFailing = Boolean(
         item?.pr?.state === "MERGED" && inspectPrVerificationStatus(item.pr).failing
@@ -14405,6 +14630,20 @@ export class FleetSupervisor {
           Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
         );
         if (lastNudgeMs > 0 && started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+        const maxPerDay = resolveMaxNudgesPerThreadPerDay(store, config);
+        const nudgeCount24h = countThreadNudgesInWindow(store, targetThread.key, { now: started });
+        if (nudgeCount24h >= maxPerDay) {
+          this.surfaceNudgeCapQuestion(targetThread.key, {
+            target: targetThread,
+            count: nudgeCount24h,
+            maxPerDay,
+            playbook: "merge-ready",
+            asked
+          });
+          continue;
+        }
+        const staleAtMs = lastStaleNudgeAt(store, targetThread.key);
+        if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) continue;
         const recoveryMsg = `${SUPERVISOR_PREFIX} ${openPrRef} is not ready to merge (${fixable.join("; ")}). Please inspect the failing checks, rebase/resolve any conflicts, push your commits, and verify CI turns green before asking to merge.`;
         const messageHash = shortHash(recoveryMsg);
         if (repeatsLastSend(targetThread, ledger, messageHash)) continue;
@@ -14460,6 +14699,18 @@ export class FleetSupervisor {
     // ready PR stand until settled (settledAsk), whatever the state reads.
     for (const question of store.openQuestions()) {
       if (asked.has(question.dedupeKey)) continue;
+      if (
+        String(question.dedupeKey ?? "").startsWith("nudge-cap:")
+        && question.threadKey
+        && !store.mutedUntil(question.threadKey)
+      ) {
+        const capKnown = byKey.get(question.threadKey);
+        const capGone = capKnown ? Boolean(capKnown.excluded) : false;
+        const maxPerDay = resolveMaxNudgesPerThreadPerDay(store, config);
+        if (!capGone && countThreadNudgesInWindow(store, question.threadKey, { now: started }) >= maxPerDay) {
+          continue;
+        }
+      }
       if (unknown(question.threadKeys ?? [question.threadKey])) continue;
       // A failed disk read is unknown: its questions wait for a good one.
       if (storageUnknown && String(question.dedupeKey ?? "").startsWith("infra:storage:")) continue;
