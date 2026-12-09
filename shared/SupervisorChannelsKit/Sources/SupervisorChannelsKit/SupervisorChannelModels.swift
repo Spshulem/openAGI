@@ -267,6 +267,27 @@ public enum SupervisorChannelGrouping {
         return true
     }
 
+    /// Explicit hub-configured project names (e.g. "Paid Ads", "Personal Apps",
+    /// "Page Index", "YouTube / Videos", "BB Recorder") may contain spaces or
+    /// slashes, while still rejecting sentences, UUIDs, prompt slugs, and junk.
+    private static func looksLikeExplicitProjectName(_ raw: String) -> Bool {
+        if looksLikeProjectSlug(raw) { return true }
+        guard !raw.isEmpty, raw.count <= 40,
+              !raw.contains(": "),
+              !raw.contains("("), !raw.contains(")"),
+              !raw.hasPrefix("["),
+              !raw.contains("\n"), !raw.contains("\t") else {
+            return false
+        }
+        let words = raw.split(whereSeparator: \.isWhitespace)
+        guard (1...4).contains(words.count) else { return false }
+        let lower = raw.lowercased()
+        if ignoredProjectNames.contains(lower) { return false }
+        if isUUIDOrHexHash(lower) { return false }
+        if isPromptSlug(lower) { return false }
+        return true
+    }
+
     public static func normalizeProject(
         explicit: String? = nil,
         repo: String? = nil,
@@ -274,7 +295,7 @@ public enum SupervisorChannelGrouping {
         cwd: String? = nil
     ) -> String {
         if let raw = explicit?.trimmingCharacters(in: .whitespacesAndNewlines),
-           looksLikeProjectSlug(raw),
+           looksLikeExplicitProjectName(raw),
            raw.caseInsensitiveCompare("General") != .orderedSame {
             return raw
         }

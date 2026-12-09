@@ -2615,7 +2615,10 @@ struct SupervisorWorkspaceView: View {
         systemImage: "arrow.clockwise",
         help: fleet.scanning ? "Scanning…" : "Scan coding agents now (\u{2318}R)"
       ) {
-        Task { await fleet.scan() }
+        Task {
+          await fleet.scan()
+          await fleet.loadHierarchy()
+        }
       }
       .disabled(fleet.scanning)
 
@@ -3066,6 +3069,7 @@ struct SupervisorWorkspaceView: View {
         Task {
           await supervisor.refreshAll()
           await fleet.refresh()
+          await fleet.loadHierarchy()
           await approvals.refresh()
           for key in expandedThreadKeys {
             await fleet.loadDetail(key)

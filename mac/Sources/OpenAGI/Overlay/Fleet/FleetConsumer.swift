@@ -115,6 +115,7 @@ final class FleetConsumer: ObservableObject {
   private(set) var stateRevision: UInt64 = 0
   private(set) var hierarchyRevision: UInt64 = 0
   private(set) var lastFetchedAt: Date? = nil
+  private var lastHierarchyFetchedAt: Date? = nil
   /// Depth counter, not a Bool: overlapping refreshes each own one decrement.
   private var loadingDepth = 0
   /// True when `lastError` came from a refresh, so the next good refresh may
@@ -181,6 +182,10 @@ final class FleetConsumer: ObservableObject {
         }
         apply(state)
         setRefreshError(nil)
+        if let last = lastHierarchyFetchedAt, Date().timeIntervalSince(last) >= 60 {
+          lastHierarchyFetchedAt = Date()
+          Task { await self.loadHierarchy() }
+        }
       case 404, 503:
         // No supervisor on this daemon (or a daemon too old to have one).
         clearState()
@@ -573,6 +578,7 @@ final class FleetConsumer: ObservableObject {
         try? JSONDecoder().decode(FleetHierarchyResponse.self, from: data)
       }.value
       if let decoded {
+        lastHierarchyFetchedAt = Date()
         hierarchyRevision &+= 1
         hierarchyProjects = decoded.projects
       }

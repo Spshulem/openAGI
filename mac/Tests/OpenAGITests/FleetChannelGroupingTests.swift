@@ -72,6 +72,12 @@ final class FleetChannelGroupingTests: XCTestCase {
     // Legitimate short hyphenated repo names still pass.
     XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "bb-recorder"), "bb-recorder")
     XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "remote-dev-setup"), "remote-dev-setup")
+    // Explicit multi-word hub-pinned project names must never collapse to "general".
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "Paid Ads"), "Paid Ads")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "Personal Apps"), "Personal Apps")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "Page Index"), "Page Index")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "YouTube / Videos"), "YouTube / Videos")
+    XCTAssertEqual(SupervisorChannelGrouping.normalizeProject(explicit: "BB Recorder", repo: "buildbetter-app/bb-recorder"), "BB Recorder")
   }
 
   func testStatusBucketGroupsOrganizesPaseoStyleBucketsWithProjectsAndThemes() {
