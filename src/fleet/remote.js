@@ -20,7 +20,8 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|threads\/[^/]+\/transcript|hooks\/turn-settled)$/;
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -130,6 +131,9 @@ export function createFleetCapability(supervisor) {
           actor: typeof payload.actor === 'string' && payload.actor.trim() ? payload.actor.trim() : null,
           actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null
         });
+      if (payload.lightweight === true) {
+        return { response, lightweight: true };
+      }
       return {
         response,
         state: supervisor.getState(),
@@ -312,6 +316,10 @@ export class RemoteFleetSupervisor {
     // What became of an owner answer the fleet computer did not take, by
     // question id, shown on its card (deliveryNote) while it stays open.
     this.answerNotes = new Map();
+    this._lastStateSyncAt = 0;
+    this._hierarchyCache = new Map();
+    this._lbCache = null;
+    this._lbRefreshPromise = null;
   }
   lastReportedMode() {
     if (!this.modeFile) return null;
@@ -562,10 +570,12 @@ export class RemoteFleetSupervisor {
     let responseBody = null;
     try {
       const effectiveTimeoutMs = resolveFleetRequestTimeoutMs(method, path, body, timeoutMs);
+      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path);
       const payload = {
         method,
         path,
         body,
+        ...(isLightweight ? { lightweight: true } : {}),
         ...(typeof actor === 'string' && actor.trim() ? { actor: actor.trim() } : {}),
         ...(typeof actorVia === 'string' && actorVia.trim() ? { actorVia: actorVia.trim() } : {})
       };
@@ -590,7 +600,10 @@ export class RemoteFleetSupervisor {
         for (const peer of onlinePeers.slice(0, 4)) {
           try {
             const peerRes = await this.runtime.nodeCapabilities.dispatch(peer.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: effectiveTimeoutMs });
-            if (peerRes?.state && Array.isArray(peerRes.state.questions) && Array.isArray(peerRes.state.actions)) {
+            const peerValid = peerRes?.lightweight === true
+              ? Boolean(peerRes?.response)
+              : Boolean(peerRes?.state && Array.isArray(peerRes.state.questions) && Array.isArray(peerRes.state.actions));
+            if (peerValid) {
               // On GET 404 (thread not on this peer), keep trying other peers before accepting.
               if (peerRes.response?.status === 404 && onlinePeers.length > 1) continue;
               activeNodeId = peer.nodeId;
@@ -611,8 +624,16 @@ export class RemoteFleetSupervisor {
           throw primaryErr;
         }
       }
+      if (result?.lightweight === true && result?.response) {
+        reached = true;
+        status = result.response?.status ?? null;
+        responseBody = result.response?.body ?? null;
+        if (status !== 200) throw new Error(result.response?.body?.error || 'Fleet request failed');
+        return result.response.body;
+      }
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
+      this._lastStateSyncAt = Date.now();
       // An owner merge's own answer: verified, whatever state comes next.
       const merged = result.response?.body?.result ?? result.response?.body ?? null;
       if (method === 'POST' && /^\/fleet\/api\/cards\/[^/]+\/(?:act|admin-merge)$/.test(path)
@@ -775,16 +796,27 @@ export class RemoteFleetSupervisor {
       && (action.filesHash ?? null) === wantFiles
       && (Date.parse(action.finishedAt ?? action.at ?? '') || 0) >= startedAt - RECEIPT_SKEW_MS) ?? null;
   }
-  refresh() {
-    if (!this.refreshing) {
-      this.refreshing = this.request('GET', '/fleet/api/state')
-        .then(async (body) => { await this.selfFixHub?.sync().catch(() => {}); return body; })
-        .then(async (body) => { await this.replayDismissals(); return body; })
-        .then(async (body) => { await this.flushFeedback(); return body; })
-        .then((body) => { this.emitIfChanged(); return body; })
-        .finally(() => { this.refreshing = null; });
+  refresh({ allowStale = false } = {}) {
+    const age = this._lastStateSyncAt > 0 ? (Date.now() - this._lastStateSyncAt) : Infinity;
+    if (allowStale && this.questionsAuthoritative && age < 10_000) {
+      return Promise.resolve(this.state);
     }
-    return this.refreshing;
+    const triggerRefresh = () => {
+      if (!this.refreshing) {
+        this.refreshing = this.request('GET', '/fleet/api/state')
+          .then(async (body) => { await this.selfFixHub?.sync().catch(() => {}); return body; })
+          .then(async (body) => { await this.replayDismissals(); return body; })
+          .then(async (body) => { await this.flushFeedback(); return body; })
+          .then((body) => { this.emitIfChanged(); return body; })
+          .finally(() => { this.refreshing = null; });
+      }
+      return this.refreshing;
+    };
+    if (allowStale && this.questionsAuthoritative && age < 60_000) {
+      triggerRefresh().catch(() => {});
+      return Promise.resolve(this.state);
+    }
+    return triggerRefresh();
   }
   // The main's push sender listens for "fleet" like a local supervisor's
   // tick. Only a new snapshot or a changed set of open questions/cards is news.
@@ -808,7 +840,12 @@ export class RemoteFleetSupervisor {
       this.runtime?.events?.emit?.("fleet", { at: state.snapshot?.at ?? null, reason: "remote-refresh", counts: state.snapshot?.counts ?? null });
     } catch { /* listeners never break a refresh */ }
   }
-  async tick() { await this.request('POST', '/fleet/api/scan'); return this.state.snapshot; }
+  async tick() {
+    this._hierarchyCache.clear();
+    this._lbCache = null;
+    await this.request('POST', '/fleet/api/scan');
+    return this.state.snapshot;
+  }
   async setMode(mode, { syncAutoApprove = true } = {}) {
     if (mode === "observe") await this.selfFixHub?.stop("all");
     await this.request('POST', '/fleet/api/mode', { mode, ...(syncAutoApprove === false ? { syncAutoApprove: false } : {}) });
@@ -998,9 +1035,41 @@ export class RemoteFleetSupervisor {
   }
   async diagnose(options = {}) { return this.request('GET', '/fleet/api/diagnose', options); }
   async loadBalancer(options = {}) {
-    return this.request('GET', '/fleet/api/load-balancer', {
-      refresh: Boolean(options?.forceRefresh ?? options?.refresh)
-    });
+    const forceRefresh = Boolean(options?.forceRefresh ?? options?.refresh);
+    const now = Date.now();
+    const age = this._lbCache ? (now - this._lbCache.at) : Infinity;
+    if (!forceRefresh && this._lbCache && age < 20_000) {
+      return this._lbCache.body;
+    }
+    const fetchFresh = () => {
+      if (!this._lbRefreshPromise || forceRefresh) {
+        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh })
+          .then((body) => {
+            if (body && typeof body === 'object') {
+              this._lbCache = { at: Date.now(), body };
+            }
+            return body;
+          })
+          .finally(() => {
+            if (this._lbRefreshPromise === p) this._lbRefreshPromise = null;
+          });
+        this._lbRefreshPromise = p;
+      }
+      return this._lbRefreshPromise;
+    };
+    if (!forceRefresh && this._lbCache && age < 90_000) {
+      fetchFresh().catch(() => {});
+      return this._lbCache.body;
+    }
+    return fetchFresh();
+  }
+  async onCodingTurnSettled(event) {
+    if (!event || typeof event !== 'object') return { ok: false, ignored: true };
+    try {
+      return await this.request('POST', '/fleet/api/hooks/turn-settled', event, { timeoutMs: 15_000 });
+    } catch {
+      return { ok: false, deferred: true };
+    }
   }
   async searchThreads(options = {}) {
     const limit = Number.isInteger(options?.limit) ? options.limit : 20;
@@ -1106,13 +1175,54 @@ export class RemoteFleetSupervisor {
     })).preferences;
   }
   async listWorkspaces(input = {}) { return this.request('GET', '/fleet/api/workspaces', input); }
-  async getHierarchy(input = {}) { return this.request('GET', '/fleet/api/hierarchy', input); }
+  async getHierarchy(input = {}) {
+    const force = input?.refresh === true;
+    const key = JSON.stringify({
+      project: input?.project ?? null,
+      includeArchived: Boolean(input?.includeArchived),
+      limit: input?.limit ?? 40
+    });
+    const now = Date.now();
+    const cached = this._hierarchyCache.get(key);
+    const age = cached ? (now - cached.at) : Infinity;
+    if (!force && cached && age < 15_000) {
+      return cached.body;
+    }
+    const fetchFresh = () => this.request('GET', '/fleet/api/hierarchy', input).then((body) => {
+      if (body && typeof body === 'object') {
+        this._hierarchyCache.set(key, { at: Date.now(), body });
+        while (this._hierarchyCache.size > 16) {
+          const oldest = this._hierarchyCache.keys().next().value;
+          if (oldest === undefined) break;
+          this._hierarchyCache.delete(oldest);
+        }
+      }
+      return body;
+    });
+    if (!force && cached && age < 60_000) {
+      fetchFresh().catch(() => {});
+      return cached.body;
+    }
+    return fetchFresh();
+  }
   async getPortfolio(input = {}) { return this.request('GET', '/fleet/api/portfolio', input); }
   async getSupervisorWork(input = {}) { return this.request('GET', '/fleet/api/ask-supervisor', input); }
   async getOrganization() { return (await this.request('GET', '/fleet/api/projects')).organization; }
-  async upsertProject(input = {}) { return this.request('POST', '/fleet/api/projects', input); }
-  async deleteProject(projectId) { return this.request('DELETE', `/fleet/api/projects/${encodeURIComponent(projectId)}`); }
-  async organizeThread(threadKey, input = {}) { return this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/organize`, input); }
+  async upsertProject(input = {}) {
+    const out = await this.request('POST', '/fleet/api/projects', input);
+    this._hierarchyCache.clear();
+    return out;
+  }
+  async deleteProject(projectId) {
+    const out = await this.request('DELETE', `/fleet/api/projects/${encodeURIComponent(projectId)}`);
+    this._hierarchyCache.clear();
+    return out;
+  }
+  async organizeThread(threadKey, input = {}) {
+    const out = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/organize`, input);
+    this._hierarchyCache.clear();
+    return out;
+  }
   async paseoSessionSettings(threadKey) {
     try {
       const body = await this.request('GET', `/fleet/api/threads/${encodeURIComponent(threadKey)}/settings`);

@@ -329,7 +329,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
           return new Map(Object.entries(res?.claudePeers ?? {}));
         }),
-        onEvent: (ev, payload) => events.emit(ev, payload)
+        onEvent: (ev, payload) => events.emit(ev, payload),
+        onTurnSettled: (event) => runtime?.fleetSupervisor?.onCodingTurnSettled?.(event)
       });
     }
     return codingWriteRouter;

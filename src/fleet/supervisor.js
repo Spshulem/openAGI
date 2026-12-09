@@ -3350,6 +3350,8 @@ export class FleetSupervisor {
     this.kickTimer = null;
     this.idleTimer = null;
     this.queuedOwnerTimer = null;
+    this.hookFollowUp = null;
+    this._hookLastByThread?.clear?.();
     this._storage?.stop();
     try { this._sessionIndex?.close?.(); } catch { /* best effort */ }
     this._sessionIndex = null;
@@ -3407,6 +3409,17 @@ export class FleetSupervisor {
       });
       return this.reviewFollowUp;
     }
+    // An event-driven turn-settled hook arriving mid-tick queues a single
+    // immediate follow-up tick right after the in-flight scan finishes so
+    // completed/failed agent turns never wait for the next polling interval.
+    if (this.running && reason === "hook") {
+      const stops = this.stops;
+      this.hookFollowUp ??= this.running.catch(() => {}).then(() => {
+        this.hookFollowUp = null;
+        return this.stops === stops ? this.tick({ reason: "hook", deferUi: true }) : null;
+      });
+      return this.hookFollowUp;
+    }
     if (this.running) return this.running;
     this.runningReason = reason;
     this.running = this._tick(reason, { deferUi })
@@ -3425,6 +3438,57 @@ export class FleetSupervisor {
       })
       .finally(() => { this.running = null; });
     return this.running;
+  }
+
+  // Event-driven hook fired by CodingWriteRouter (locally or forwarded from
+  // Main via POST /fleet/api/hooks/turn-settled) the instant a native coding
+  // turn finishes or fails. Replaces passive poll latency with immediate
+  // state reconciliation, failure/capacity detection, and follow-up.
+  async onCodingTurnSettled(event = {}) {
+    const rawChatId = typeof event?.chatId === "string" ? event.chatId.trim() : "";
+    const threadKey = (typeof event?.threadKey === "string" ? event.threadKey.trim() : "")
+      || (rawChatId ? `coding:${rawChatId}` : "");
+    if (!threadKey) return { ok: false, handled: false, reason: "missing_thread_key" };
+
+    const status = event?.status === "failed" ? "failed" : "completed";
+    const provider = typeof event?.provider === "string" && event.provider.trim() ? event.provider.trim().toLowerCase() : null;
+    const model = typeof event?.model === "string" && event.model.trim() ? event.model.trim() : null;
+    const errorText = typeof event?.error === "string" && event.error.trim() ? clampText(event.error.trim(), 240) : null;
+    const preview = typeof event?.replyPreview === "string" && event.replyPreview.trim() ? clampText(event.replyPreview.trim(), 180) : null;
+    const label = [provider, model].filter(Boolean).join("/");
+    const detail = status === "failed"
+      ? clampText(`Native turn failed${label ? ` (${label})` : ""}: ${errorText || "unknown error"}`, 280)
+      : clampText(`Native turn settled${label ? ` (${label})` : ""}${preview ? `: ${preview}` : ""}`, 280);
+
+    try {
+      this.store.recordAction({
+        kind: "hook",
+        playbook: "turn-settled",
+        threadKey,
+        route: "native-hook",
+        status: status === "failed" ? "failed" : "done",
+        detail,
+        at: event?.settledAt || new Date(this.now()).toISOString()
+      });
+    } catch { /* never fail hook delivery on journal error */ }
+
+    this.emitFleet("turn-settled");
+
+    this._hookLastByThread ??= new Map();
+    const now = this.now();
+    const lastAt = this._hookLastByThread.get(threadKey) ?? 0;
+    const debounced = (now - lastAt) < 2_500;
+    if (!debounced) {
+      this._hookLastByThread.set(threadKey, now);
+      if (this._hookLastByThread.size > 200) {
+        const oldest = this._hookLastByThread.keys().next().value;
+        if (oldest !== undefined) this._hookLastByThread.delete(oldest);
+      }
+      if (this.config.enabled !== false) {
+        this.tick({ reason: "hook", deferUi: true }).catch(() => { /* recorded in lastError */ });
+      }
+    }
+    return { ok: true, handled: true, threadKey, status, debounced, triggered: !debounced && this.config.enabled !== false };
   }
 
   emitFleet(reason = "update") {
@@ -13163,8 +13227,15 @@ export class FleetSupervisor {
         if (store.mutedUntil(thread.key)) continue;
         if (classified?.state !== "infra-blocked") continue;
         const infraKind = String(classified?.infraKind ?? "");
+        const errTextForOverload = String(thread.error?.text ?? classified?.reason ?? "");
+        const explicitCapacityRejection = infraKind === "overloaded"
+          && /\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b/i.test(errTextForOverload);
+        const policyStillBackingOff = decisions.some((d) => d.threadKey === thread.key && (d.action === "wait" || d.action === "nudge"));
         const exhaustedOverload = infraKind === "overloaded"
-          && decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck");
+          && (
+            decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck")
+            || (explicitCapacityRejection && !policyStillBackingOff)
+          );
         if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind) && !exhaustedOverload) continue;
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
@@ -13186,16 +13257,19 @@ export class FleetSupervisor {
         if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
         const errorAtMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
-        // Record host-level broken catalog routes only from fresh failures
-        // (anchored to `errorAtMs` so historical sessions never re-blacklist a
-        // recovered model after TTL expiry).
-        if (infraKind === "model-limit" && /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i.test(errTextForLimit)) {
+        // Record host-level broken or capacity-exhausted catalog routes only
+        // from fresh failures (anchored to `errorAtMs` so historical sessions
+        // never re-blacklist a recovered model after TTL expiry).
+        const brokenModelRoute = infraKind === "model-limit"
+          && /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i.test(errTextForLimit);
+        if (brokenModelRoute || explicitCapacityRejection) {
           const parsedKey = parsePaseoThreadKey(thread.key);
           const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
           const curProv = rawProv.split("/")[0] || null;
           const curMod = String(thread.meta?.model ?? "").trim().toLowerCase() || rawProv.split("/").slice(1).join("/").trim() || null;
           if (parsedKey?.serverId && curProv && curMod) {
             store.recordUnavailableModelRoute?.(parsedKey.serverId, curProv, curMod, {
+              ...(explicitCapacityRejection && !brokenModelRoute ? { ttlMs: 15 * 60_000 } : {}),
               observedAt: errorAtMs > 0 ? errorAtMs : null,
               reason: errTextForLimit
             });

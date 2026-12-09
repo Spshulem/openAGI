@@ -34,7 +34,8 @@ export class CodingWriteRouter {
     onEvent = () => {},
     env = process.env,
     fetchImpl = globalThis.fetch,
-    autoFailoverOnModelUnavailable = true
+    autoFailoverOnModelUnavailable = true,
+    onTurnSettled = null
   } = {}) {
     if (!store) throw new Error("CodingWriteRouter requires store.");
     if (!leaseManager) throw new Error("CodingWriteRouter requires leaseManager.");
@@ -49,6 +50,7 @@ export class CodingWriteRouter {
     this.env = env;
     this.fetchImpl = fetchImpl;
     this.autoFailoverOnModelUnavailable = autoFailoverOnModelUnavailable !== false;
+    this.onTurnSettled = typeof onTurnSettled === "function" ? onTurnSettled : null;
     this.inFlightRequests = new Map();
   }
 
@@ -545,6 +547,35 @@ export class CodingWriteRouter {
         ? stripSecretFields(result).value
         : (typeof result === "string" ? redactCodingText(result).text : result);
 
+      const finalReplyText = (() => {
+        if (typeof result?.replyText === "string" && result.replyText.trim()) return result.replyText.trim();
+        if (Array.isArray(result?.assistantMessages) && result.assistantMessages.length > 0) {
+          for (let i = result.assistantMessages.length - 1; i >= 0; i -= 1) {
+            const t = typeof result.assistantMessages[i]?.text === "string" ? result.assistantMessages[i].text.trim() : "";
+            if (t) return t;
+          }
+        }
+        return "";
+      })();
+      const replyHasSystemError = /\[System Error\]/i.test(finalReplyText) || isModelUnavailableError(finalReplyText);
+      const settledChat = this.store.getChat(chatId) ?? chat;
+      const settledEvent = {
+        chatId,
+        threadKey: `coding:${chatId}`,
+        requestId,
+        runner: runnerKey,
+        provider: String(settledChat?.provider ?? chat?.provider ?? "").trim().toLowerCase() || null,
+        model: String(settledChat?.model ?? settledChat?.executionBinding?.model ?? chat?.model ?? "").trim() || null,
+        status: replyHasSystemError ? "failed" : "completed",
+        ...(replyHasSystemError ? { error: finalReplyText.slice(0, 400) } : {}),
+        replyPreview: finalReplyText.slice(0, 400),
+        settledAt: new Date().toISOString()
+      };
+      this.onEvent("coding-event", { op: "turn_settled", ...settledEvent });
+      if (this.onTurnSettled) {
+        Promise.resolve(this.onTurnSettled(settledEvent)).catch(() => {});
+      }
+
       return {
         ok: true,
         chatId,
@@ -565,6 +596,24 @@ export class CodingWriteRouter {
         throw leaseLostError;
       }
       if (err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) throw err;
+      if (err?.code !== "turn_cancelled" && !turnController.signal.aborted) {
+        const failedChat = this.store.getChat(chatId) ?? chat;
+        const failedEvent = {
+          chatId,
+          threadKey: `coding:${chatId}`,
+          requestId,
+          runner: runnerKey,
+          provider: String(failedChat?.provider ?? chat?.provider ?? "").trim().toLowerCase() || null,
+          model: String(failedChat?.model ?? failedChat?.executionBinding?.model ?? chat?.model ?? "").trim() || null,
+          status: "failed",
+          error: redactCodingText(String(err?.message ?? err ?? "turn_failed")).text.slice(0, 400),
+          settledAt: new Date().toISOString()
+        };
+        this.onEvent("coding-event", { op: "turn_settled", ...failedEvent });
+        if (this.onTurnSettled) {
+          Promise.resolve(this.onTurnSettled(failedEvent)).catch(() => {});
+        }
+      }
       throw err;
     } finally {
       clearInterval(renewTimer);

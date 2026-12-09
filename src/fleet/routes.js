@@ -464,6 +464,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           forceRefresh
         }));
       }
+      if (parts.length === 2 && parts[0] === "hooks" && parts[1] === "turn-settled") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const body = (await readObject(readBody)) ?? {};
+        if (typeof supervisor?.onCodingTurnSettled === "function") {
+          return ok(await supervisor.onCodingTurnSettled(body));
+        }
+        return ok({ ok: true, handled: false });
+      }
       if (!supervisor) return fail(503, "Fleet supervisor is not available.");
       if (parts.length === 1 && parts[0] === "diagnose") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -1420,7 +1428,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       }
       if (parts.length === 1 && parts[0] === "state") {
         if (method !== "GET") return fail(405, "Use GET.");
-        await supervisor.refresh?.();
+        const forceRefresh = url?.searchParams?.get("refresh") === "1" || url?.searchParams?.get("refresh") === "true";
+        await supervisor.refresh?.({ allowStale: !forceRefresh });
         if (url?.searchParams?.get("reconcile") === "1" && typeof supervisor.reconcileOpenQuestions === "function") {
           await supervisor.reconcileOpenQuestions().catch(() => {});
         }

@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/**'
       - 'test/**'
+      - 'scripts/run-test-shard.mjs'
       - 'integration-clients/even-g2-overlay/**'
       - '.github/workflows/g2-experience.yml'
       - 'package*.json'
@@ -18,18 +19,75 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      g2: ${{ steps.detect.outputs.g2 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "g2=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_REF="origin/${{ github.base_ref }}"
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+          CHANGED=$(git diff --name-only "$BASE_REF...HEAD" 2>/dev/null || git diff --name-only HEAD~1 HEAD)
+          if echo "$CHANGED" | grep -qE '^(integration-clients/even-g2-overlay/|src/integrations/g2-|\.github/workflows/g2-experience\.yml)'; then
+            echo "g2=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "g2=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  node-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.1'
+          cache: 'npm'
+      - run: npm ci --ignore-scripts
+      - run: node scripts/run-test-shard.mjs ${{ matrix.shard }} 4
+
+  g2-overlay:
+    needs: changes
+    if: needs.changes.outputs.g2 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
       - run: npm install --global pnpm@10.24.0
-      - run: npm ci --ignore-scripts
-      - run: npm test
       - run: pnpm install --frozen-lockfile
         working-directory: integration-clients/even-g2-overlay
       - run: pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run package:agents && pnpm run check:bundle && pnpm run check:secrets
         working-directory: integration-clients/even-g2-overlay
+
+  verify:
+    needs: [node-tests, g2-overlay]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.node-tests.result }}" != "success" ]; then
+            echo "node-tests failed (${{ needs.node-tests.result }})"
+            exit 1
+          fi
+          if [ "${{ needs.g2-overlay.result }}" != "success" ] && [ "${{ needs.g2-overlay.result }}" != "skipped" ]; then
+            echo "g2-overlay failed (${{ needs.g2-overlay.result }})"
+            exit 1
+          fi
+          echo "verify passed (node-tests=${{ needs.node-tests.result }}, g2-overlay=${{ needs.g2-overlay.result }})"
