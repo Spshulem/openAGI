@@ -360,3 +360,72 @@ export async function applyUpdate({ run = gitRun, installDeps = defaultInstallDe
   const to = await run(["rev-parse", "--short", "HEAD"]);
   return { updated: true, from: status.current, to, behind: status.behind, depsChanged, depsInstalled: depsChanged ? true : undefined, branch: status.branch };
 }
+
+export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = 10 * 60_000;
+
+export function isSupervisedLinuxService(env = process.env, platform = process.platform) {
+  if (platform !== "linux") return false;
+  return Boolean(
+    env?.INVOCATION_ID
+    || env?.SYSTEMD_EXEC_PID
+    || env?.NOTIFY_SOCKET
+    || /^(1|true|yes|on)$/i.test(String(env?.OPENAGI_SUPERVISED ?? ""))
+  );
+}
+
+export function resolveAutoUpdateSchedule(env = process.env, platform = process.platform) {
+  const rawToggle = String(env?.OPENAGI_AUTO_UPDATE ?? "").trim();
+  const explicitOff = /^(0|false|no|off)$/i.test(rawToggle);
+  const explicitOn = /^(1|true|yes|on)$/i.test(rawToggle);
+  const supervisedLinux = isSupervisedLinuxService(env, platform);
+  const enabled = !explicitOff && (explicitOn || supervisedLinux);
+
+  const explicitAt = typeof env?.OPENAGI_AUTO_UPDATE_AT === "string" && env.OPENAGI_AUTO_UPDATE_AT.trim()
+    ? env.OPENAGI_AUTO_UPDATE_AT.trim()
+    : null;
+  const rawSec = Number(env?.OPENAGI_AUTO_UPDATE_INTERVAL_SECONDS);
+  const customIntervalMs = Number.isFinite(rawSec) && rawSec >= 300 ? Math.floor(rawSec) * 1000 : null;
+
+  if (customIntervalMs) {
+    return { enabled, intervalMs: customIntervalMs, dailyAt: null };
+  }
+  if (explicitAt) {
+    return { enabled, intervalMs: null, dailyAt: explicitAt };
+  }
+  if (supervisedLinux) {
+    return { enabled, intervalMs: DEFAULT_AUTO_UPDATE_INTERVAL_MS, dailyAt: null };
+  }
+  return { enabled, intervalMs: null, dailyAt: "04:30" };
+}
+
+export function createSelfUpdateCapability({
+  check = checkForUpdate,
+  apply = applyUpdate,
+  onUpdated = null
+} = {}) {
+  return {
+    async health() {
+      return {
+        capability: {
+          id: "self-update",
+          ready: true,
+          operations: ["check", "apply"],
+          detail: "Check and fast-forward update this OpenAGI host"
+        }
+      };
+    },
+    async invoke(operation) {
+      if (operation === "check") {
+        return await check();
+      }
+      if (operation === "apply") {
+        const result = await apply();
+        if (result?.updated && typeof onUpdated === "function") {
+          try { onUpdated(result); } catch { /* best-effort */ }
+        }
+        return result;
+      }
+      throw new Error(`Unsupported self-update operation: ${operation}`);
+    }
+  };
+}

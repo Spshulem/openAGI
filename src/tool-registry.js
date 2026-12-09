@@ -1684,6 +1684,30 @@ export function registerCoreTools(registry, runtime) {
   });
 
   registry.register({
+    name: "fleet_update_hosts",
+    sideEffects: true,
+    description: "Check for or apply OpenAGI updates across Main and all online enrolled Linux worker hosts (e.g. distiller-a270 + buildbot3) in one call, fast-forwarding origin/main and restarting supervised daemons cleanly. Owner only.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["check", "apply"], description: "'check' inspects update status across hosts without changing anything; 'apply' pulls updates and restarts updated hosts." },
+        includeNodes: { type: "boolean", description: "When true (default), also check/update all online enrolled worker hosts." }
+      },
+      additionalProperties: false
+    },
+    handler: async (args, context) => {
+      requireScheduleOwner(context);
+      const action = args?.action === "apply" ? "apply" : "check";
+      const includeNodes = args?.includeNodes !== false;
+      if (typeof runtime.fleetUpdateHosts === "function") {
+        return await runtime.fleetUpdateHosts({ action, includeNodes, scheduleLocalRestart: action === "apply" });
+      }
+      const { checkForUpdate, applyUpdate } = await import("./self-update.js");
+      return action === "apply" ? await applyUpdate() : await checkForUpdate();
+    }
+  });
+
+  registry.register({
     name: "get_audit",
     sideEffects: false,
     description: "Get a structural health snapshot of the runtime: specialist counts, memory tier saturation, outcome quality (7d/30d), upcoming cron jobs, MCP servers, and any actionable findings (warn/err severity). Use this when the user asks 'how are you doing' or 'what's wrong'.",

@@ -32,6 +32,7 @@ import { WorkbenchClient } from "./integrations/workbench-client.js";
 import { createWorkbenchRoute } from "./workbench-routes.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
+import { createSelfUpdateCapability } from "./self-update.js";
 import { CodingStore } from "./coding/store.js";
 import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
@@ -1260,8 +1261,42 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   };
   let localFilesNode = null;
+  let selfUpdateCapability = null;
   let codingImportCapability = null;
   let codingDirectCapability = null;
+
+  runtime.isBusyForRestart = () => Boolean(codingWriteRouter?.inFlightRequests?.size > 0);
+
+  const runFleetUpdate = async ({ action = "check", includeNodes = false, scheduleLocalRestart = false } = {}) => {
+    const op = action === "apply" ? "apply" : "check";
+    const { checkForUpdate, applyUpdate } = await import("./self-update.js");
+    const nodeResults = [];
+    if (includeNodes && typeof runtime.nodeCapabilities?.list === "function") {
+      const peers = runtime.nodeCapabilities.list("self-update") ?? [];
+      await Promise.all(peers.map(async (peer) => {
+        try {
+          const out = await runtime.nodeCapabilities.dispatch(
+            peer.nodeId,
+            "self-update",
+            op,
+            {},
+            { timeoutMs: 120_000 }
+          );
+          nodeResults.push({ nodeId: peer.nodeId, name: peer.name ?? null, ...(out && typeof out === "object" ? out : { result: out }) });
+        } catch (err) {
+          nodeResults.push({ nodeId: peer.nodeId, name: peer.name ?? null, ok: false, updated: false, error: String(err?.message ?? err).slice(0, 200) });
+        }
+      }));
+    }
+    const localResult = op === "apply" ? await applyUpdate() : await checkForUpdate();
+    if (op === "apply" && scheduleLocalRestart && localResult?.updated && !localResult?.restartRequired) {
+      runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: localResult.from, to: localResult.to, restartRequired: false });
+      const t = setTimeout(() => process.exit(0), 500);
+      t.unref?.();
+    }
+    return includeNodes ? { ...localResult, nodes: nodeResults } : localResult;
+  };
+  runtime.fleetUpdateHosts = runFleetUpdate;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
@@ -1282,6 +1317,18 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       });
       providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
+    }
+    if (process.platform !== "darwin" || process.env.OPENAGI_SELF_UPDATE_CAPABILITY === "1") {
+      selfUpdateCapability ??= createSelfUpdateCapability({
+        onUpdated: (result) => {
+          runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: result.from, to: result.to, restartRequired: Boolean(result.restartRequired), via: "node-control" });
+          if (result.updated && !result.restartRequired) {
+            const t = setTimeout(() => process.exit(0), 400);
+            t.unref?.();
+          }
+        }
+      });
+      providers.set("self-update", selfUpdateCapability);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
       providers.set("fleet-supervisor", createFleetCapability(runtime.fleetSupervisor));
@@ -4675,23 +4722,25 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return;
       }
       if (method === "GET" && pathname === "/control/update") {
-        // Dry check — is a newer version available? (no changes applied)
-        const { checkForUpdate } = await import("./self-update.js");
-        return sendJson(res, 200, await checkForUpdate());
+        const includeNodes = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+        return sendJson(res, 200, await runFleetUpdate({ action: "check", includeNodes }));
       }
       if (method === "POST" && pathname === "/control/update") {
         // Self-update: fast-forward the checkout, reinstall deps if needed,
         // then exit(0) so the supervisor (systemd Restart=always / launchd
-        // KeepAlive / Mac DaemonController) respawns with the new code. No-op
-        // with a reason when already current or not fast-forwardable.
-        const { applyUpdate } = await import("./self-update.js");
-        const result = await applyUpdate();
+        // KeepAlive / Mac DaemonController) respawns with the new code.
+        // Pass ?all=1 or { includeNodes: true } to also fan out updates to
+        // every online enrolled Linux worker node before restarting Main.
+        const body = await readJsonBody(req).catch(() => ({}));
+        const includeNodes = url.searchParams.get("all") === "1"
+          || url.searchParams.get("all") === "true"
+          || body?.includeNodes === true
+          || body?.all === true;
+        const result = await runFleetUpdate({ action: "apply", includeNodes });
         const willRestart = result.updated && !result.restartRequired;
         sendJson(res, willRestart ? 202 : 200, result);
         if (result.updated) {
           runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: result.from, to: result.to, restartRequired: Boolean(result.restartRequired) });
-          // Unsupervised portable installs have nothing to respawn them: keep
-          // serving and report that a manual restart is required.
           if (willRestart) setTimeout(() => process.exit(0), 300); // respawn with new code
         }
         return;
