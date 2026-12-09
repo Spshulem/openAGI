@@ -1465,7 +1465,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         || isMobileRouteAllowed(method, pathname);
       const mobileNodeRoute = requestEnrollment?.platform === MOBILE_PLATFORM
         && isMobileRouteAllowed(method, pathname);
-      const ownerProxyRoute = isMobileRouteAllowed(method, pathname)
+      const ownerProxyFleetRoute = typeof pathname === "string"
+        && pathname.startsWith("/fleet/api/")
+        && !pathname.includes("..")
+        && !pathname.includes("//")
+        && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform);
+      const ownerProxyRoute = (isMobileRouteAllowed(method, pathname) || ownerProxyFleetRoute)
         && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
       // A paired computer may ask main for a G2 code only with the owner-proxy
       // grant main recorded at owner-authenticated pairing. Its operational

@@ -312,18 +312,23 @@ const STOPPED = new Set(["aborted", "stalled", "error"]);
 const PR_DONE = new Set(["MERGED", "CLOSED"]);
 const CI_RED = new Set(["FAILURE", "ERROR"]);
 const CI_RUNNING = new Set(["PENDING", "EXPECTED"]);
-const AGENT_FIXABLE_PR_BLOCKER_RE = /^(?:CI red: |merge conflicts$|branch behind base$)|\S (?:failed|cancelled|timed_out)$/;
+const AGENT_FIXABLE_PR_BLOCKER_RE = /^(?:CI red: |merge conflicts$|branch behind base$|no CI on head$|unpushed commits$|local head differs$|uncommitted work$)|\S (?:failed|cancelled|timed_out|error|missing)$/;
 const NON_PR_OWNER_TOPICS = new Set(["credentials", "production", "money", "delete", "reboot", "cancel", "history", "main", "database", "admin"]);
 const PR_MERGE_OR_REVIEW_ASK_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|checks?\s+(?:are\s+)?green|both\s+checks|go[- ]?ahead\s+to\s+merge)\b/i;
 
 function isPrMergeOrApprovalAsk(ask, blocked, askText = "") {
-  const text = [ask?.text, askText, ...(blocked?.owner ?? []).map((item) => item.text)].filter(Boolean).join(" ");
-  if (NON_PR_OWNER_TOPICS.has(ask?.topic)) return false;
-  if (OUT_OF_SCOPE_PATTERNS.some(({ topic, pattern }) => NON_PR_OWNER_TOPICS.has(topic) && pattern.test(text))) {
-    return false;
-  }
+  if (ask?.topic === "admin") return false;
+  const primaryText = [ask?.text, ...(blocked?.owner ?? []).map((item) => item.text)].filter(Boolean).join(" ");
+  const checkText = primaryText || String(askText ?? "");
+  if (/--admin\b|\badmin[- ]merge\b/i.test(`${checkText} ${askText ?? ""}`)) return false;
+  const primaryHasNonPrTopic = OUT_OF_SCOPE_PATTERNS.some(
+    ({ topic, pattern }) => NON_PR_OWNER_TOPICS.has(topic) && pattern.test(checkText)
+  );
+  if (primaryHasNonPrTopic) return false;
   if (ask?.topic === "merge" || ask?.topic === "approval") return true;
-  return PR_MERGE_OR_REVIEW_ASK_RE.test(text);
+  if (PR_MERGE_OR_REVIEW_ASK_RE.test(primaryText)) return true;
+  if (NON_PR_OWNER_TOPICS.has(ask?.topic)) return false;
+  return PR_MERGE_OR_REVIEW_ASK_RE.test(String(askText ?? ""));
 }
 
 // One colour per thread for the phone and chat tools. Red: the owner or an

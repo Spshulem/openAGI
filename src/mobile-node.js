@@ -79,9 +79,11 @@ const EXACT = new Set([
   // The /fleet supervisor's JSON API only. The /fleet page itself and any
   // other /fleet/api/ path stay owner-only.
   "GET /fleet/api/state",
+  "GET /fleet/api/activity-summary",
   "GET /fleet/api/walkthrough",
   // Catch-up on open (phone and Watch) and the owner's "seen" cursor.
   "GET /fleet/api/catch-up",
+  "GET /fleet/api/catch-up/actions",
   "POST /fleet/api/catch-up/seen",
   "GET /fleet/api/diagnose",
   "GET /fleet/api/search",
@@ -94,6 +96,9 @@ const EXACT = new Set([
   "GET /fleet/api/active-work",
   "POST /fleet/api/active-work",
   "POST /fleet/api/active-work/scan",
+  "GET /fleet/api/goals",
+  "GET /fleet/api/precedents/habits",
+  "POST /fleet/api/precedents/mine",
   "GET /fleet/api/projects",
   "POST /fleet/api/projects",
   "GET /fleet/api/repo-status",
@@ -109,7 +114,11 @@ const EXACT = new Set([
   "POST /fleet/api/themes/sync",
   "POST /fleet/api/tasks/claim",
   "POST /fleet/api/sessions/start",
+  "GET /fleet/api/sessions/lifecycle",
+  "POST /fleet/api/sessions/tag",
+  "GET /fleet/api/prs/audit",
   "POST /fleet/api/cards/batch",
+  "POST /fleet/api/handoff-files",
   // The owner's own message to one fleet thread (its chat's reply box).
   "POST /fleet/api/send",
   // Shared device threads and the read-only lifelog. Owner decision: paired
@@ -197,15 +206,15 @@ const PATTERNS = [
   { method: "POST", re: new RegExp(`^/tasks/clarifications/${ID}/answer$`) },
   { method: "POST", re: new RegExp(`^/pending-actions/${ID}/approve$`) },
   { method: "POST", re: new RegExp(`^/pending-actions/${ID}/deny$`) },
-  { method: "POST", re: new RegExp(`^/fleet/api/questions/${ID}$`) },
+  { method: "POST", re: new RegExp(`^/fleet/api/questions/${ID}(?:/answer)?$`) },
   { method: "POST", re: /^\/fleet\/api\/cards\/[A-Za-z0-9:%_-]{1,160}\/act$/ },
-  { method: "POST", re: new RegExp(`^/fleet/api/active-work/${ID}/act$`) },
+  { method: "POST", re: new RegExp(`^/fleet/api/active-work/${ID}/(?:act|verify)$`) },
   { method: "POST", re: new RegExp(`^/fleet/api/actions/${ID}/send$`) },
   { method: "POST", re: new RegExp(`^/fleet/api/fixes/${ID}/(stop|revise)$`) },
-  // One fleet thread's detail/transcript, and the owner's Push now, Mute, Unmute, and OpenAGI Project/Theme organization.
+  // One fleet thread's detail/transcript/settings, and the owner's Push now, Mute, Unmute, failover, settings, and OpenAGI Project/Theme organization.
   { method: "DELETE", re: /^\/fleet\/api\/projects\/[A-Za-z0-9_-]{1,80}$/ },
-  { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/transcript)?$`) },
-  { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) },
+  { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/(?:transcript|settings))?$`) },
+  { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive|failover|settings)$`) },
   // Canonical coding chat detail, paginated history, diff, queue receipts, approvals, verify-resumable, failover, and reply.
   { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/(?:events|diff|queue))?$/i },
   { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply|queue|failover|takeover)$/i },
