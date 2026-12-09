@@ -1801,3 +1801,543 @@ struct FleetSessionSettingsResponse: Decodable, Equatable {
   let detail: String?
   let error: String?
 }
+
+// MARK: - Canonical Portfolio (GET /fleet/api/portfolio)
+
+/// Per-project live counts returned by `GET /fleet/api/portfolio`.
+struct FleetPortfolioCounts: Codable, Equatable, Sendable {
+  let running: Int
+  let waitingCi: Int
+  let needsYou: Int
+  let orphanedNeedsHuman: Int
+  let stalled: Int
+  let done: Int
+  let total: Int
+  let activeWork: Int
+  let openPrs: Int?
+  let blocked: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case running, waitingCi, needsYou, orphanedNeedsHuman, stalled, done, total, activeWork, openPrs, blocked
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case openPRs
+  }
+
+  init(
+    running: Int = 0,
+    waitingCi: Int = 0,
+    needsYou: Int = 0,
+    orphanedNeedsHuman: Int = 0,
+    stalled: Int = 0,
+    done: Int = 0,
+    total: Int = 0,
+    activeWork: Int = 0,
+    openPrs: Int? = nil,
+    blocked: Int? = nil
+  ) {
+    self.running = running
+    self.waitingCi = waitingCi
+    self.needsYou = needsYou
+    self.orphanedNeedsHuman = orphanedNeedsHuman
+    self.stalled = stalled
+    self.done = done
+    self.total = total
+    self.activeWork = activeWork
+    self.openPrs = openPrs
+    self.blocked = blocked
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
+    running = (try? c.decodeIfPresent(Int.self, forKey: .running)) ?? 0
+    waitingCi = (try? c.decodeIfPresent(Int.self, forKey: .waitingCi)) ?? 0
+    needsYou = (try? c.decodeIfPresent(Int.self, forKey: .needsYou)) ?? 0
+    orphanedNeedsHuman = (try? c.decodeIfPresent(Int.self, forKey: .orphanedNeedsHuman)) ?? 0
+    stalled = (try? c.decodeIfPresent(Int.self, forKey: .stalled)) ?? 0
+    done = (try? c.decodeIfPresent(Int.self, forKey: .done)) ?? 0
+    total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? 0
+    activeWork = (try? c.decodeIfPresent(Int.self, forKey: .activeWork)) ?? 0
+    openPrs = (try? c.decodeIfPresent(Int.self, forKey: .openPrs))
+      ?? alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .openPRs) }
+    blocked = try? c.decodeIfPresent(Int.self, forKey: .blocked)
+  }
+}
+
+/// Top-level totals returned by `GET /fleet/api/portfolio`.
+struct FleetPortfolioTotals: Codable, Equatable, Sendable {
+  let projects: Int
+  let threads: Int
+  let running: Int
+  let waitingCi: Int
+  let needsYou: Int
+  let orphanedNeedsHuman: Int
+  let stalled: Int
+  let activeWorkItems: Int
+  let activeWorkUnowned: Int
+  let pinned: Int?
+  let blocked: Int?
+  let openPrs: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case projects, threads, running, waitingCi, needsYou, orphanedNeedsHuman, stalled
+    case activeWorkItems, activeWorkUnowned, pinned, blocked, openPrs
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case openPRs
+  }
+
+  init(
+    projects: Int = 0,
+    threads: Int = 0,
+    running: Int = 0,
+    waitingCi: Int = 0,
+    needsYou: Int = 0,
+    orphanedNeedsHuman: Int = 0,
+    stalled: Int = 0,
+    activeWorkItems: Int = 0,
+    activeWorkUnowned: Int = 0,
+    pinned: Int? = nil,
+    blocked: Int? = nil,
+    openPrs: Int? = nil
+  ) {
+    self.projects = projects
+    self.threads = threads
+    self.running = running
+    self.waitingCi = waitingCi
+    self.needsYou = needsYou
+    self.orphanedNeedsHuman = orphanedNeedsHuman
+    self.stalled = stalled
+    self.activeWorkItems = activeWorkItems
+    self.activeWorkUnowned = activeWorkUnowned
+    self.pinned = pinned
+    self.blocked = blocked
+    self.openPrs = openPrs
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
+    projects = (try? c.decodeIfPresent(Int.self, forKey: .projects)) ?? 0
+    threads = (try? c.decodeIfPresent(Int.self, forKey: .threads)) ?? 0
+    running = (try? c.decodeIfPresent(Int.self, forKey: .running)) ?? 0
+    waitingCi = (try? c.decodeIfPresent(Int.self, forKey: .waitingCi)) ?? 0
+    needsYou = (try? c.decodeIfPresent(Int.self, forKey: .needsYou)) ?? 0
+    orphanedNeedsHuman = (try? c.decodeIfPresent(Int.self, forKey: .orphanedNeedsHuman)) ?? 0
+    stalled = (try? c.decodeIfPresent(Int.self, forKey: .stalled)) ?? 0
+    activeWorkItems = (try? c.decodeIfPresent(Int.self, forKey: .activeWorkItems)) ?? 0
+    activeWorkUnowned = (try? c.decodeIfPresent(Int.self, forKey: .activeWorkUnowned)) ?? 0
+    pinned = try? c.decodeIfPresent(Int.self, forKey: .pinned)
+    blocked = try? c.decodeIfPresent(Int.self, forKey: .blocked)
+    openPrs = (try? c.decodeIfPresent(Int.self, forKey: .openPrs))
+      ?? alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .openPRs) }
+  }
+}
+
+/// An open Needs You question attached to a project in `/fleet/api/portfolio`.
+struct FleetPortfolioQuestion: Codable, Equatable, Identifiable, Sendable {
+  let id: String
+  let kind: String?
+  let title: String
+  let threadKey: String?
+  let prRef: String?
+  let createdAt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, kind, title, threadKey, prRef, createdAt
+  }
+
+  init(
+    id: String,
+    kind: String? = nil,
+    title: String,
+    threadKey: String? = nil,
+    prRef: String? = nil,
+    createdAt: String? = nil
+  ) {
+    self.id = id
+    self.kind = kind
+    self.title = title
+    self.threadKey = threadKey
+    self.prRef = prRef
+    self.createdAt = createdAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawId.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "portfolio question missing id")
+    }
+    id = rawId
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    title = rawTitle.isEmpty ? "(untitled decision)" : rawTitle
+    threadKey = try? c.decodeIfPresent(String.self, forKey: .threadKey)
+    prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
+    createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+  }
+}
+
+/// A live thread summary attached to a project in `/fleet/api/portfolio`.
+struct FleetPortfolioThread: Codable, Equatable, Identifiable, Sendable {
+  let key: String
+  let title: String
+  let state: String
+  let reason: String?
+  let prRef: String?
+  let prUrl: String?
+  let hasOpenQuestion: Bool
+  let muted: Bool
+  let lastActivityAt: String?
+
+  var id: String { key }
+
+  enum CodingKeys: String, CodingKey {
+    case key, title, state, reason, prRef, prUrl, hasOpenQuestion, muted, lastActivityAt
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case prURL
+  }
+
+  init(
+    key: String,
+    title: String,
+    state: String = "unknown",
+    reason: String? = nil,
+    prRef: String? = nil,
+    prUrl: String? = nil,
+    hasOpenQuestion: Bool = false,
+    muted: Bool = false,
+    lastActivityAt: String? = nil
+  ) {
+    self.key = key
+    self.title = title
+    self.state = state
+    self.reason = reason
+    self.prRef = prRef
+    self.prUrl = prUrl
+    self.hasOpenQuestion = hasOpenQuestion
+    self.muted = muted
+    self.lastActivityAt = lastActivityAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
+    let rawKey = (try? c.decodeIfPresent(String.self, forKey: .key))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawKey.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .key, in: c, debugDescription: "portfolio thread missing key")
+    }
+    key = rawKey
+    let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    title = rawTitle.isEmpty ? rawKey : rawTitle
+    let rawState = (try? c.decodeIfPresent(String.self, forKey: .state))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    state = rawState.isEmpty ? "unknown" : rawState
+    reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+    prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
+    prUrl = (try? c.decodeIfPresent(String.self, forKey: .prUrl))
+      ?? alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prURL) }
+    hasOpenQuestion = (try? c.decodeIfPresent(Bool.self, forKey: .hasOpenQuestion)) ?? false
+    muted = (try? c.decodeIfPresent(Bool.self, forKey: .muted)) ?? false
+    lastActivityAt = try? c.decodeIfPresent(String.self, forKey: .lastActivityAt)
+  }
+}
+
+/// An Active Work goal item attached to a project in `/fleet/api/portfolio`.
+struct FleetPortfolioActiveWork: Codable, Equatable, Identifiable, Sendable {
+  let id: String
+  let goal: String
+  let nextAction: String?
+  let permittedNudges: String?
+  let ownerThreadKey: String?
+  let prRef: String?
+  let status: String?
+  let updatedAt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, goal, nextAction, permittedNudges, ownerThreadKey, prRef, status, updatedAt
+  }
+
+  init(
+    id: String,
+    goal: String,
+    nextAction: String? = nil,
+    permittedNudges: String? = nil,
+    ownerThreadKey: String? = nil,
+    prRef: String? = nil,
+    status: String? = nil,
+    updatedAt: String? = nil
+  ) {
+    self.id = id
+    self.goal = goal
+    self.nextAction = nextAction
+    self.permittedNudges = permittedNudges
+    self.ownerThreadKey = ownerThreadKey
+    self.prRef = prRef
+    self.status = status
+    self.updatedAt = updatedAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let rawGoal = (try? c.decodeIfPresent(String.self, forKey: .goal))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawId.isEmpty || !rawGoal.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "portfolio active work missing id and goal")
+    }
+    id = rawId.isEmpty ? rawGoal : rawId
+    goal = rawGoal.isEmpty ? rawId : rawGoal
+    nextAction = try? c.decodeIfPresent(String.self, forKey: .nextAction)
+    permittedNudges = try? c.decodeIfPresent(String.self, forKey: .permittedNudges)
+    ownerThreadKey = try? c.decodeIfPresent(String.self, forKey: .ownerThreadKey)
+    prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
+    updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
+  }
+}
+
+/// An open pull request associated with a project in `/fleet/api/portfolio`.
+struct FleetPortfolioPR: Codable, Equatable, Identifiable, Sendable {
+  let ref: String
+  let url: String?
+  let title: String?
+  let state: String?
+  let ciState: String?
+  let mergeState: String?
+  let threadKey: String?
+
+  var id: String { ref.lowercased() }
+
+  enum CodingKeys: String, CodingKey {
+    case ref, url, title, state, ciState, mergeState, threadKey
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case prRef, prUrl, prURL, htmlUrl, ci, repo, number
+  }
+
+  private enum CIObjectKeys: String, CodingKey {
+    case state
+  }
+
+  init(
+    ref: String,
+    url: String? = nil,
+    title: String? = nil,
+    state: String? = nil,
+    ciState: String? = nil,
+    mergeState: String? = nil,
+    threadKey: String? = nil
+  ) {
+    self.ref = ref
+    self.url = url
+    self.title = title
+    self.state = state
+    self.ciState = ciState
+    self.mergeState = mergeState
+    self.threadKey = threadKey
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
+    let directRef = (try? c.decodeIfPresent(String.self, forKey: .ref))
+      ?? alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prRef) }
+    let combinedRef: String? = {
+      if let clean = directRef?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+        return clean
+      }
+      if let number = alt.flatMap({ try? $0.decodeIfPresent(Int.self, forKey: .number) }) {
+        if let repo = alt.flatMap({ try? $0.decodeIfPresent(String.self, forKey: .repo) })?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
+          return "\(repo)#\(number)"
+        }
+        return "#\(number)"
+      }
+      return nil
+    }()
+    guard let resolvedRef = combinedRef else {
+      throw DecodingError.dataCorruptedError(forKey: .ref, in: c, debugDescription: "portfolio PR missing ref")
+    }
+    ref = resolvedRef
+    let directUrl: String? = try? c.decodeIfPresent(String.self, forKey: .url)
+    let altPrUrl: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prUrl) }
+    let altPrURL: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .prURL) }
+    let altHtmlUrl: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .htmlUrl) }
+    url = directUrl ?? altPrUrl ?? altPrURL ?? altHtmlUrl
+    title = try? c.decodeIfPresent(String.self, forKey: .title)
+    state = try? c.decodeIfPresent(String.self, forKey: .state)
+    if let ciStr = try? c.decodeIfPresent(String.self, forKey: .ciState) {
+      ciState = ciStr
+    } else if let ciStr = alt.flatMap({ try? $0.decodeIfPresent(String.self, forKey: .ci) }) {
+      ciState = ciStr
+    } else if let ciObj = alt.flatMap({ try? $0.nestedContainer(keyedBy: CIObjectKeys.self, forKey: .ci) }) {
+      ciState = try? ciObj.decodeIfPresent(String.self, forKey: .state)
+    } else {
+      ciState = nil
+    }
+    mergeState = try? c.decodeIfPresent(String.self, forKey: .mergeState)
+    threadKey = try? c.decodeIfPresent(String.self, forKey: .threadKey)
+  }
+
+  /// Compact display reference (`owner/repo#123` -> `repo#123`).
+  var shortRef: String {
+    let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let hash = trimmed.lastIndex(of: "#"),
+          let slash = trimmed[..<hash].lastIndex(of: "/") else {
+      return trimmed
+    }
+    return String(trimmed[trimmed.index(after: slash)...])
+  }
+
+  /// Safe GitHub pull request URL, derived from `url` or `owner/repo#123`.
+  var githubURL: URL? {
+    if let raw = url?.trimmingCharacters(in: .whitespacesAndNewlines),
+       raw.range(of: #"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$"#, options: .regularExpression) != nil {
+      return URL(string: raw)
+    }
+    let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let match = trimmed.range(of: #"^[\w.-]+/[\w.-]+#\d+$"#, options: .regularExpression) else {
+      return nil
+    }
+    let parts = trimmed[match].split(separator: "#")
+    guard parts.count == 2 else { return nil }
+    return URL(string: "https://github.com/\(parts[0])/pull/\(parts[1])")
+  }
+}
+
+/// One project bucket returned by `GET /fleet/api/portfolio`.
+/// All newly enriched metadata fields are optional so this decodes cleanly
+/// against both older and enriched Hub responses.
+struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
+  let id: String
+  let name: String
+  let counts: FleetPortfolioCounts
+  let latestActivityAt: String?
+  let openQuestions: [FleetPortfolioQuestion]
+  let activeWork: [FleetPortfolioActiveWork]
+  let threads: [FleetPortfolioThread]
+  let pinned: Bool?
+  let priority: String?
+  let repo: String?
+  let status: String?
+  let headline: String?
+  let monitoringHeadline: String?
+  let goal: String?
+  let deadlineAt: String?
+  let openPrs: [FleetPortfolioPR]?
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, counts, latestActivityAt, openQuestions, activeWork, threads
+    case pinned, priority, repo, status, headline, monitoringHeadline, goal, deadlineAt, openPrs
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case openPRs, summary
+  }
+
+  init(
+    id: String,
+    name: String,
+    counts: FleetPortfolioCounts = FleetPortfolioCounts(),
+    latestActivityAt: String? = nil,
+    openQuestions: [FleetPortfolioQuestion] = [],
+    activeWork: [FleetPortfolioActiveWork] = [],
+    threads: [FleetPortfolioThread] = [],
+    pinned: Bool? = nil,
+    priority: String? = nil,
+    repo: String? = nil,
+    status: String? = nil,
+    headline: String? = nil,
+    monitoringHeadline: String? = nil,
+    goal: String? = nil,
+    deadlineAt: String? = nil,
+    openPrs: [FleetPortfolioPR]? = nil
+  ) {
+    self.id = id
+    self.name = name
+    self.counts = counts
+    self.latestActivityAt = latestActivityAt
+    self.openQuestions = openQuestions
+    self.activeWork = activeWork
+    self.threads = threads
+    self.pinned = pinned
+    self.priority = priority
+    self.repo = repo
+    self.status = status
+    self.headline = headline
+    self.monitoringHeadline = monitoringHeadline
+    self.goal = goal
+    self.deadlineAt = deadlineAt
+    self.openPrs = openPrs
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
+    let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let rawName = (try? c.decodeIfPresent(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawId.isEmpty || !rawName.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "portfolio project missing id and name")
+    }
+    id = rawId.isEmpty ? rawName.lowercased() : rawId
+    name = rawName.isEmpty ? rawId : rawName
+    counts = (try? c.decodeIfPresent(FleetPortfolioCounts.self, forKey: .counts)) ?? FleetPortfolioCounts()
+    latestActivityAt = try? c.decodeIfPresent(String.self, forKey: .latestActivityAt)
+    openQuestions = ((try? c.decodeIfPresent([Lossy<FleetPortfolioQuestion>].self, forKey: .openQuestions)) ?? []).compactMap(\.value)
+    activeWork = ((try? c.decodeIfPresent([Lossy<FleetPortfolioActiveWork>].self, forKey: .activeWork)) ?? []).compactMap(\.value)
+    threads = ((try? c.decodeIfPresent([Lossy<FleetPortfolioThread>].self, forKey: .threads)) ?? []).compactMap(\.value)
+    pinned = try? c.decodeIfPresent(Bool.self, forKey: .pinned)
+    priority = try? c.decodeIfPresent(String.self, forKey: .priority)
+    repo = try? c.decodeIfPresent(String.self, forKey: .repo)
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
+    headline = (try? c.decodeIfPresent(String.self, forKey: .headline))
+      ?? alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .summary) }
+    monitoringHeadline = try? c.decodeIfPresent(String.self, forKey: .monitoringHeadline)
+    goal = try? c.decodeIfPresent(String.self, forKey: .goal)
+    deadlineAt = try? c.decodeIfPresent(String.self, forKey: .deadlineAt)
+    if c.contains(.openPrs) {
+      openPrs = ((try? c.decodeIfPresent([Lossy<FleetPortfolioPR>].self, forKey: .openPrs)) ?? []).compactMap(\.value)
+    } else if let alt, alt.contains(.openPRs) {
+      openPrs = ((try? alt.decodeIfPresent([Lossy<FleetPortfolioPR>].self, forKey: .openPRs)) ?? []).compactMap(\.value)
+    } else {
+      openPrs = nil
+    }
+  }
+}
+
+/// Canonical response envelope from `GET /fleet/api/portfolio`.
+struct FleetPortfolioSnapshot: Codable, Equatable, Sendable {
+  let at: String?
+  let snapshotAt: String?
+  let totals: FleetPortfolioTotals
+  let projects: [FleetPortfolioProject]
+
+  enum CodingKeys: String, CodingKey {
+    case at, snapshotAt, totals, projects
+  }
+
+  init(
+    at: String? = nil,
+    snapshotAt: String? = nil,
+    totals: FleetPortfolioTotals = FleetPortfolioTotals(),
+    projects: [FleetPortfolioProject] = []
+  ) {
+    self.at = at
+    self.snapshotAt = snapshotAt
+    self.totals = totals
+    self.projects = projects
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    at = try? c.decodeIfPresent(String.self, forKey: .at)
+    snapshotAt = try? c.decodeIfPresent(String.self, forKey: .snapshotAt)
+    totals = (try? c.decodeIfPresent(FleetPortfolioTotals.self, forKey: .totals)) ?? FleetPortfolioTotals()
+    projects = ((try? c.decodeIfPresent([Lossy<FleetPortfolioProject>].self, forKey: .projects)) ?? []).compactMap(\.value)
+  }
+}

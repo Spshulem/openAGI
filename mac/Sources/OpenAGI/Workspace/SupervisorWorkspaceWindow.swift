@@ -72,6 +72,7 @@ enum NativeThreadBadge {
 enum WorkspaceChannel: Hashable {
   case general
   case needsYou
+  case projects
   case tasks
   case sessions
   case codingWorkspace
@@ -83,13 +84,13 @@ enum WorkspaceChannel: Hashable {
   case agentChat(String)
 
   /// Only Supervisor-scoped channels host the floating Supervisor bottom dock;
-  /// dedicated views (Needs You, Tasks, Sessions, Coding, Activity, Hosts,
+  /// dedicated views (Needs You, Projects, Tasks, Sessions, Coding, Activity, Hosts,
   /// Schedules, and direct agent chats) keep a clean, single-purpose stage.
   var showsSupervisorBottomDock: Bool {
     switch self {
     case .general, .project, .subchannel:
       return true
-    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
+    case .needsYou, .projects, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
       return false
     }
   }
@@ -335,6 +336,18 @@ struct SupervisorWorkspaceView: View {
   @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
   @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
   @State private var cachedThreadsByKey: [String: FleetThread] = [:]
+  @State private var cachedProjectsSummary: ProjectsBoardSummary = ProjectsBoardSummary(
+    pinnedProjects: 0,
+    activeProjects: 0,
+    totalProjects: 0,
+    runningAgents: 0,
+    waitingCI: 0,
+    needsYouDecisions: 0,
+    needsYouProjects: 0,
+    blockedOrStalled: 0,
+    isUsingPortfolioAPI: false,
+    snapshotAt: nil
+  )
 
   private var pulseCacheKey: String {
     SupervisorChatPulseCalculator.cacheKey(
@@ -351,6 +364,10 @@ struct SupervisorWorkspaceView: View {
 
   private var sessionBriefsCacheKey: String {
     "\(fleet.stateRevision):\(fleet.hierarchyRevision):\(fleet.threads.count):\(fleet.hierarchyProjects.count):\(fleet.lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0)"
+  }
+
+  private var projectsSummaryCacheKey: String {
+    "\(fleet.stateRevision):\(fleet.hierarchyRevision):\(fleet.portfolioRevision):\(fleet.threads.count):\(fleet.questions.count):\(fleet.hierarchyProjects.count)"
   }
 
   private var activeChannel: WorkspaceChannel {
@@ -704,6 +721,7 @@ struct SupervisorWorkspaceView: View {
     switch activeChannel {
     case .general: return "Supervisor"
     case .needsYou: return "Needs You"
+    case .projects: return "Projects"
     case .tasks: return "Tasks"
     case .sessions: return "Sessions"
     case .codingWorkspace: return "Coding Projects"
@@ -725,6 +743,14 @@ struct SupervisorWorkspaceView: View {
       return "Synced across Mac, Paseo, iPhone, and Even G2 · \(runningCount) running · \(waitingTotal) waiting"
     case .needsYou:
       return waitingTotal == 0 ? "Queue clear" : "\(waitingTotal) awaiting decision or approval"
+    case .projects:
+      let s = cachedProjectsSummary
+      var parts: [String] = []
+      if s.pinnedProjects > 0 { parts.append("\(s.pinnedProjects) pinned") }
+      parts.append("\(s.totalProjects) project\(s.totalProjects == 1 ? "" : "s")")
+      if s.runningAgents > 0 { parts.append("\(s.runningAgents) running") }
+      if s.needsYouDecisions > 0 { parts.append("\(s.needsYouDecisions) needs you") }
+      return parts.joined(separator: " · ")
     case .tasks:
       return "\(supervisor.tasks.count) open task\(supervisor.tasks.count == 1 ? "" : "s") · \(supervisor.allTasks.count) total"
     case .sessions:
@@ -770,7 +796,7 @@ struct SupervisorWorkspaceView: View {
         : "Create Synced Task (\(target))"
     }
     switch activeChannel {
-    case .general, .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
+    case .general, .needsYou, .projects, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
       return "Synced Supervisor (Mac · Paseo · Phone · G2)"
     case let .project(name):
       return "Scoped to #\(name) · Synced Supervisor"
@@ -807,7 +833,7 @@ struct SupervisorWorkspaceView: View {
       return (layout.groups.flatMap(\.questions) + updates).map { .question($0.id) }
     case .tasks:
       return filteredBoardTasks.map { .task($0.id) }
-    case .sessions, .general, .codingWorkspace, .hosts, .schedules:
+    case .sessions, .general, .projects, .codingWorkspace, .hosts, .schedules:
       return sessionBriefs.map { .session($0.id) }
     case .activity:
       return filteredActivityEvents.map { .activity($0.id) }
@@ -939,6 +965,7 @@ struct SupervisorWorkspaceView: View {
       await supervisor.refreshAll()
       await fleet.refresh()
       await fleet.loadHierarchy()
+      await fleet.fetchPortfolio()
       await approvals.refresh()
       await infraStore.refreshNodes()
       await infraStore.refreshCron()
@@ -969,6 +996,14 @@ struct SupervisorWorkspaceView: View {
     }
     .onChange(of: sessionBriefsCacheKey, initial: true) { _, _ in
       cachedSessionBriefs = computeSessionBriefs()
+    }
+    .onChange(of: projectsSummaryCacheKey, initial: true) { _, _ in
+      cachedProjectsSummary = ProjectsBoardBuilder.build(
+        portfolio: fleet.portfolio,
+        hierarchyProjects: fleet.hierarchyProjects,
+        threads: fleet.threads,
+        questions: fleet.questions
+      ).summary
     }
     .onChange(of: waitingTotal) { _, count in
       AppDelegate.updateDockBadge(count: count)
@@ -1023,6 +1058,7 @@ struct SupervisorWorkspaceView: View {
             await supervisor.refreshAll()
             await fleet.refresh()
             await fleet.loadHierarchy()
+            await fleet.fetchPortfolio()
             await codingClient.refresh()
           }
         }
@@ -1070,6 +1106,7 @@ struct SupervisorWorkspaceView: View {
     switch activeChannel {
     case .general: return "nav:general"
     case .needsYou: return "nav:needsYou"
+    case .projects: return "nav:projects"
     case .tasks: return "nav:tasks"
     case .sessions: return "nav:sessions"
     case .codingWorkspace: return "nav:coding"
@@ -1167,100 +1204,120 @@ struct SupervisorWorkspaceView: View {
         LazyVStack(alignment: .leading, spacing: 0) {
           // Primary Navigation
           VStack(alignment: .leading, spacing: 3) {
-            sidebarNavRow(
-              title: "New workspace",
-              systemImage: "plus",
-              isActive: false
-            ) {
-              newSessionWorkspace = activeProjectAndSubchannel.project ?? ""
-              newSessionLocation = defaultAgentLocation
-              newSessionNote = nil
-              showQuickNewAgentSheet = true
-              Task { await fleet.loadWorkspaces() }
+            Group {
+              sidebarNavRow(
+                title: "New workspace",
+                systemImage: "plus",
+                isActive: false
+              ) {
+                newSessionWorkspace = activeProjectAndSubchannel.project ?? ""
+                newSessionLocation = defaultAgentLocation
+                newSessionNote = nil
+                showQuickNewAgentSheet = true
+                Task { await fleet.loadWorkspaces() }
+              }
+
+              sidebarNavRow(
+                title: "Supervisor",
+                systemImage: "binoculars",
+                trailingText: runningCount > 0 ? "\(runningCount) live" : nil,
+                trailingTone: .accent,
+                isActive: activeSidebarRowID == "nav:general"
+              ) {
+                nav.selectedChannel = .general
+              }
+
+              sidebarNavRow(
+                title: "Needs You",
+                systemImage: "exclamationmark.circle",
+                trailingText: waitingTotal > 0 ? "\(waitingTotal)" : nil,
+                trailingTone: .warnPill,
+                isActive: activeSidebarRowID == "nav:needsYou"
+              ) {
+                nav.selectedChannel = .needsYou
+              }
+
+              let projSummary = cachedProjectsSummary
+              let projBadgeText: String? = projSummary.needsYouProjects > 0
+                ? "\(projSummary.needsYouProjects)"
+                : (projSummary.pinnedProjects > 0
+                  ? "\(projSummary.pinnedProjects)"
+                  : (projSummary.totalProjects > 0 ? "\(projSummary.totalProjects)" : nil))
+              sidebarNavRow(
+                title: "Projects",
+                systemImage: "square.grid.2x2",
+                trailingText: projBadgeText,
+                trailingTone: projSummary.needsYouProjects > 0 ? .warnPill : .muted,
+                isActive: activeSidebarRowID == "nav:projects"
+              ) {
+                nav.selectedChannel = .projects
+              }
+
+              sidebarNavRow(
+                title: "Tasks",
+                systemImage: "checklist",
+                trailingText: supervisor.tasks.count > 0 ? "\(supervisor.tasks.count)" : nil,
+                isActive: activeSidebarRowID == "nav:tasks"
+              ) {
+                nav.selectedChannel = .tasks
+              }
             }
 
-            sidebarNavRow(
-              title: "Supervisor",
-              systemImage: "binoculars",
-              trailingText: runningCount > 0 ? "\(runningCount) live" : nil,
-              trailingTone: .accent,
-              isActive: activeSidebarRowID == "nav:general"
-            ) {
-              nav.selectedChannel = .general
-            }
+            Group {
+              sidebarNavRow(
+                title: "Sessions",
+                systemImage: "terminal",
+                trailingText: cachedBriefs.count > 0 ? "\(cachedBriefs.count)" : nil,
+                isActive: activeSidebarRowID == "nav:sessions"
+              ) {
+                nav.selectedChannel = .sessions
+              }
 
-            sidebarNavRow(
-              title: "Needs You",
-              systemImage: "exclamationmark.circle",
-              trailingText: waitingTotal > 0 ? "\(waitingTotal)" : nil,
-              trailingTone: .warnPill,
-              isActive: activeSidebarRowID == "nav:needsYou"
-            ) {
-              nav.selectedChannel = .needsYou
-            }
+              sidebarNavRow(
+                title: "Coding",
+                systemImage: "folder",
+                trailingText: codingClient.chats.count > 0 ? "\(codingClient.chats.count)" : nil,
+                isActive: activeSidebarRowID == "nav:coding"
+              ) {
+                nav.selectedChannel = .codingWorkspace
+              }
 
-            sidebarNavRow(
-              title: "Tasks",
-              systemImage: "checklist",
-              trailingText: supervisor.tasks.count > 0 ? "\(supervisor.tasks.count)" : nil,
-              isActive: activeSidebarRowID == "nav:tasks"
-            ) {
-              nav.selectedChannel = .tasks
-            }
+              sidebarNavRow(
+                title: "Activity",
+                systemImage: "bolt.horizontal",
+                trailingText: fleet.activityEvents.count > 0 ? "\(fleet.activityEvents.count)" : nil,
+                isActive: activeSidebarRowID == "nav:activity"
+              ) {
+                nav.selectedChannel = .activity
+              }
 
-            sidebarNavRow(
-              title: "Sessions",
-              systemImage: "terminal",
-              trailingText: cachedBriefs.count > 0 ? "\(cachedBriefs.count)" : nil,
-              isActive: activeSidebarRowID == "nav:sessions"
-            ) {
-              nav.selectedChannel = .sessions
-            }
+              sidebarNavRow(
+                title: "Hosts",
+                systemImage: "server.rack",
+                trailingText: infraStore.nodes.filter(\.isOnline).count > 0 ? "\(infraStore.nodes.filter(\.isOnline).count)" : nil,
+                isActive: activeSidebarRowID == "nav:hosts"
+              ) {
+                nav.selectedChannel = .hosts
+              }
 
-            sidebarNavRow(
-              title: "Coding",
-              systemImage: "folder",
-              trailingText: codingClient.chats.count > 0 ? "\(codingClient.chats.count)" : nil,
-              isActive: activeSidebarRowID == "nav:coding"
-            ) {
-              nav.selectedChannel = .codingWorkspace
-            }
+              sidebarNavRow(
+                title: "Schedules",
+                systemImage: "clock",
+                trailingText: infraStore.cronJobs.filter(\.enabled).count > 0 ? "\(infraStore.cronJobs.filter(\.enabled).count)" : nil,
+                isActive: activeSidebarRowID == "nav:schedules"
+              ) {
+                nav.selectedChannel = .schedules
+              }
 
-            sidebarNavRow(
-              title: "Activity",
-              systemImage: "bolt.horizontal",
-              trailingText: fleet.activityEvents.count > 0 ? "\(fleet.activityEvents.count)" : nil,
-              isActive: activeSidebarRowID == "nav:activity"
-            ) {
-              nav.selectedChannel = .activity
-            }
-
-            sidebarNavRow(
-              title: "Hosts",
-              systemImage: "server.rack",
-              trailingText: infraStore.nodes.filter(\.isOnline).count > 0 ? "\(infraStore.nodes.filter(\.isOnline).count)" : nil,
-              isActive: activeSidebarRowID == "nav:hosts"
-            ) {
-              nav.selectedChannel = .hosts
-            }
-
-            sidebarNavRow(
-              title: "Schedules",
-              systemImage: "clock",
-              trailingText: infraStore.cronJobs.filter(\.enabled).count > 0 ? "\(infraStore.cronJobs.filter(\.enabled).count)" : nil,
-              isActive: activeSidebarRowID == "nav:schedules"
-            ) {
-              nav.selectedChannel = .schedules
-            }
-
-            sidebarNavRow(
-              title: "Search",
-              systemImage: "magnifyingglass",
-              trailingText: "\u{2318}K",
-              trailingTone: .mono,
-              isActive: false
-            ) {
-              openCommandPalette()
+              sidebarNavRow(
+                title: "Search",
+                systemImage: "magnifyingglass",
+                trailingText: "\u{2318}K",
+                trailingTone: .mono,
+                isActive: false
+              ) {
+                openCommandPalette()
+              }
             }
           }
 
@@ -2415,6 +2472,33 @@ struct SupervisorWorkspaceView: View {
                     generalStage
                   case .needsYou:
                     needsYouStage
+                  case .projects:
+                    ProjectsStatusBoardView(
+                      fleet: fleet,
+                      onOpenProject: { projectName in
+                        nav.selectedChannel = .project(projectName)
+                      },
+                      onOpenNeedsYou: { questionId in
+                        nav.selectedChannel = .needsYou
+                        if let questionId {
+                          openInspector(.question(questionId))
+                        }
+                      },
+                      onOpenThread: { threadKey in
+                        nav.selectedChannel = .agentChat(threadKey)
+                      },
+                      onAskSupervisorForBrief: { prompt in
+                        nav.selectedChannel = .general
+                        Task {
+                          _ = await supervisor.sendMessage(
+                            prompt,
+                            attachments: [],
+                            override: nil,
+                            parallel: parallelDefault
+                          )
+                        }
+                      }
+                    )
                   case .tasks:
                     tasksStage
                   case .sessions:
@@ -2441,7 +2525,7 @@ struct SupervisorWorkspaceView: View {
                 .padding(.horizontal, WorkspaceTheme.Spacing.x6)
                 .padding(.top, WorkspaceTheme.Spacing.x4)
                 .padding(.bottom, WorkspaceTheme.Spacing.x5)
-                .frame(maxWidth: activeChannel == .general ? 780 : 880, alignment: .leading)
+                .frame(maxWidth: activeChannel == .general ? 780 : (activeChannel == .projects ? 1040 : 880), alignment: .leading)
                 .frame(maxWidth: .infinity)
               }
 
@@ -2618,6 +2702,7 @@ struct SupervisorWorkspaceView: View {
         Task {
           await fleet.scan()
           await fleet.loadHierarchy()
+          await fleet.fetchPortfolio()
         }
       }
       .disabled(fleet.scanning)
@@ -7045,7 +7130,7 @@ struct SupervisorWorkspaceView: View {
     case let .subchannel(project, sub):
       let leaf = sub.split(separator: "/").dropFirst().joined(separator: "/")
       return "Ask Supervisor about #\(project)/\(leaf.isEmpty ? sub : leaf)…"
-    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
+    case .needsYou, .projects, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules, .agentChat:
       return "Ask Supervisor…"
     }
   }
