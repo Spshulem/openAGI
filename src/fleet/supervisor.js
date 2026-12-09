@@ -229,7 +229,9 @@ function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, after
     for (let i = 0; i < actionEvents.length; i += 1) {
       if (matchedActionIdx.has(i)) continue;
       const ae = actionEvents[i];
-      if (ae.status !== status) continue;
+      const settledStatusMatch = ae.status === status
+        || ((ae.status === "sent" || ae.status === "queued") && (status === "failed" || status === "stale" || status === "sent" || status === "queued"));
+      if (!settledStatusMatch) continue;
       if (ae.playbook && entryPlaybook && ae.playbook !== entryPlaybook) continue;
       const delta = Math.min(
         Number.isFinite(startTs) ? Math.abs(ae.ts - startTs) : Infinity,
@@ -243,6 +245,9 @@ function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, after
     }
     if (matched >= 0) {
       matchedActionIdx.add(matched);
+      // Prefer the ledger's settled status (e.g. sent -> failed after background delivery settles).
+      actionEvents[matched].status = status;
+      actionEvents[matched].ts = Math.max(actionEvents[matched].ts, refTs);
     } else {
       ledgerOnlyEvents.push({
         ts: refTs,
