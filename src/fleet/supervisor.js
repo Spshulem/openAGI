@@ -59,6 +59,8 @@ import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostAp
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
 import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThreads } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
+import { buildRedactedHandoffBrief } from "../coding/failover.js";
+import { inferProviderFamilyFromModel, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -1109,6 +1111,22 @@ function pickFallbackPaseoModel(supportedModels, failedModel) {
     if (sonnet) return sonnet.id.trim();
   }
   return candidates[0].id.trim();
+}
+
+function buildModelRecoveryResumeMessage(switched) {
+  const fromLabel = switched?.failedProvider && switched?.sameProvider === false
+    ? `${switched.failedProvider}/${switched.failedModel || "unavailable model"}`
+    : (switched?.failedModel || "unavailable model");
+  const toLabel = switched?.provider && switched?.sameProvider === false
+    ? `${switched.provider}/${switched.model}`
+    : (switched?.model || "fallback model");
+  const header = switched?.sameProvider === false
+    ? `Switched provider/model in-place from ${fromLabel} to ${toLabel} because the previous provider/model was unavailable. Retry: continue where you stopped.`
+    : `Switched model from ${fromLabel} to ${toLabel} because the previous model was unavailable. Retry: continue where you stopped.`;
+  if (switched?.sameProvider === false && switched?.brief) {
+    return `${header}\n\nRecent conversation context before failover:\n${clampText(String(switched.brief), 2400)}`;
+  }
+  return header;
 }
 // "added" on an account-cap question means new capacity: resume now.
 const ADDED_DELIVERY = "Owner added account capacity. Continue where you stopped.";
@@ -4087,42 +4105,282 @@ export class FleetSupervisor {
   }
 
   // Switches a Paseo session off an unavailable model ID to a selectable
-  // working model in the same provider catalog (never touching non-Paseo threads).
+  // working model in the same provider catalog (or hands off cross-provider
+  // when the entire provider family is down on the proxy).
   async switchUnavailablePaseoModel(threadKey, failedModel = null) {
     if (!String(threadKey ?? "").startsWith("paseo:")) {
       return { ok: false, detail: "Only Paseo sessions support automatic model switching." };
     }
+    return this.recoverUnavailableModelSession(threadKey, failedModel);
+  }
+
+  // Proxy-aware recovery for unavailable models on BOTH `coding:*` (in-place
+  // same-chatId model switch or cross-provider failover) AND `paseo:*`
+  // (live same-provider model switch or clean cross-provider handoff).
+  async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null } = {}) {
+    const keyStr = String(threadKey ?? "").trim();
+    const proxyHealth = await probeProxyAvailableProviders({
+      env: this.deps?.env ?? process.env,
+      fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch
+    });
+
+    if (keyStr.startsWith("coding:")) {
+      const codingStore = this.deps?.codingStore ?? this.codingStore ?? this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+      if (!codingStore || typeof codingStore.getChat !== "function" || typeof codingStore.updateChat !== "function") {
+        return { ok: false, detail: "Coding store is unavailable for automatic model recovery." };
+      }
+      const chatId = keyStr.slice("coding:".length).trim();
+      const chat = chatId ? codingStore.getChat(chatId) : null;
+      if (!chat) {
+        return { ok: false, detail: "OpenAGI coding chat not found." };
+      }
+      const effectiveFailedModel = String(failedModel || chat.model || chat.executionBinding?.model || "").trim() || null;
+      const rawFailedProvider = String(
+        chat.provider
+        ?? thread?.meta?.provider
+        ?? inferProviderFamilyFromModel(effectiveFailedModel)
+        ?? ""
+      ).trim().toLowerCase();
+      const failedProvider = rawFailedProvider.split("/")[0] || null;
+      const picked = pickHealthyProviderAndModel({
+        failedProvider,
+        failedModel: effectiveFailedModel,
+        proxyHealth,
+        preferences: this.store?.preferences?.() ?? null
+      });
+      if (!picked) {
+        return { ok: false, detail: "No healthy fallback provider or model is currently available." };
+      }
+      if (picked.sameProvider) {
+        codingStore.updateChat(chatId, {
+          model: picked.model,
+          status: "idle",
+          executionBinding: {
+            ...(chat.executionBinding ?? {}),
+            model: picked.model
+          },
+          metadata: {
+            ...(chat.metadata ?? {}),
+            model: picked.model,
+            lastStatus: "idle"
+          }
+        });
+        if (typeof codingStore.appendEvent === "function") {
+          await codingStore.appendEvent(chatId, {
+            type: "failover_handoff",
+            role: "system",
+            text: `Auto-switched unavailable model ${effectiveFailedModel || "unknown"} to ${picked.model} on ${picked.provider}.`,
+            executedBy: "openagi:auto-model-failover",
+            sourceEventKey: `openagi:${chatId}:model-switch:${Date.now()}:${shortHash(`${effectiveFailedModel}|${picked.model}`)}`
+          }, { dedupe: true });
+        }
+        return {
+          ok: true,
+          mode: "model-switch",
+          provider: picked.provider,
+          model: picked.model,
+          failedProvider,
+          failedModel: effectiveFailedModel,
+          sameProvider: true
+        };
+      }
+      const brief = typeof codingStore.readEvents === "function"
+        ? buildRedactedHandoffBrief(codingStore, chatId)
+        : "";
+      if (typeof codingStore.appendEvent === "function") {
+        await codingStore.appendEvent(chatId, {
+          type: "failover_handoff",
+          role: "system",
+          text: `Auto-failed over in-place from ${failedProvider || "unknown"}/${effectiveFailedModel || "unknown"} to ${picked.provider}/${picked.model} because the previous provider/model was unavailable.`,
+          executedBy: "openagi:auto-model-failover",
+          sourceEventKey: `openagi:${chatId}:provider-failover:${Date.now()}:${shortHash(`${failedProvider}|${effectiveFailedModel}|${picked.provider}|${picked.model}`)}`
+        }, { dedupe: true });
+      }
+      codingStore.updateChat(chatId, {
+        executionState: "direct_owned",
+        historyOnlyReason: null,
+        provider: picked.provider,
+        model: picked.model,
+        status: "idle",
+        executionBinding: {
+          ...(chat.executionBinding ?? {}),
+          kind: "direct_runner",
+          mode: "direct_owned",
+          runner: "direct",
+          provider: picked.provider,
+          model: picked.model,
+          externalRef: chatId,
+          nativeSessionId: null,
+          resumeCommand: null
+        },
+        metadata: {
+          ...(chat.metadata ?? {}),
+          provider: picked.provider,
+          model: picked.model,
+          nativeSessionId: null,
+          resumeCommand: null,
+          lastStatus: "idle",
+          failoverFromProvider: failedProvider || null,
+          failoverFromModel: effectiveFailedModel || null
+        }
+      });
+      return {
+        ok: true,
+        mode: "provider-failover",
+        provider: picked.provider,
+        model: picked.model,
+        failedProvider,
+        failedModel: effectiveFailedModel,
+        sameProvider: false,
+        brief
+      };
+    }
+
+    if (!keyStr.startsWith("paseo:")) {
+      return { ok: false, detail: "Only Paseo or OpenAGI coding sessions support automatic model recovery." };
+    }
+
     let read;
     try {
-      read = await this.paseoSessionSettings(threadKey);
+      read = await this.paseoSessionSettings(keyStr);
     } catch (err) {
       return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not read Paseo session settings.")), 240) };
     }
     if (!read?.ok || !read.settings) {
       return { ok: false, detail: read?.detail || "Could not read Paseo session settings." };
     }
+    const sourceThread = thread ?? this.lastThreads.get(keyStr) ?? this.knownThreads.get(keyStr) ?? null;
     const effectiveFailed = String(failedModel || read.settings.current?.model || "").trim();
-    const targetModel = pickFallbackPaseoModel(read.settings.supported?.model, effectiveFailed);
-    if (!targetModel) {
-      return { ok: false, detail: "No selectable fallback model is available on this Paseo provider." };
+    const rawProvider = String(
+      read.settings.current?.provider
+      ?? sourceThread?.meta?.provider
+      ?? inferProviderFamilyFromModel(effectiveFailed)
+      ?? ""
+    ).trim().toLowerCase();
+    const currentProvider = rawProvider.split("/")[0] || null;
+    const rawSupported = Array.isArray(read.settings.supported?.model) ? read.settings.supported.model : [];
+    const filteredSupported = (proxyHealth.checked && (currentProvider === "claude" || currentProvider === "codex"))
+      ? (() => {
+          const liveSet = new Set((proxyHealth.providerModels?.[currentProvider] ?? []).map((m) => String(m).trim().toLowerCase()));
+          return rawSupported.filter((item) => item && typeof item.id === "string" && liveSet.has(item.id.trim().toLowerCase()));
+        })()
+      : rawSupported;
+    const targetModel = pickFallbackPaseoModel(filteredSupported, effectiveFailed);
+    if (targetModel) {
+      const currentModel = String(read.settings.current?.model ?? "").trim();
+      if (currentModel.toLowerCase() !== targetModel.toLowerCase()) {
+        let applied;
+        try {
+          applied = await this.updatePaseoSessionSettings(keyStr, {
+            confirmed: true,
+            targetFingerprint: read.settings.targetFingerprint,
+            model: targetModel
+          });
+        } catch (err) {
+          return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not switch model in Paseo.")), 240) };
+        }
+        if (!applied?.ok) {
+          return { ok: false, detail: applied?.detail || "Could not switch model in Paseo." };
+        }
+      }
+      return {
+        ok: true,
+        mode: "model-switch",
+        provider: currentProvider,
+        model: targetModel,
+        failedProvider: currentProvider,
+        failedModel: effectiveFailed || null,
+        sameProvider: true
+      };
     }
-    const currentModel = String(read.settings.current?.model ?? "").trim();
-    if (currentModel.toLowerCase() !== targetModel.toLowerCase()) {
-      let applied;
+
+    // No live same-provider model exists (e.g. entire provider family is down
+    // on the proxy): hand off cleanly to a healthy alternate provider session.
+    const picked = pickHealthyProviderAndModel({
+      failedProvider: currentProvider,
+      failedModel: effectiveFailed || null,
+      proxyHealth,
+      preferences: this.store?.preferences?.() ?? null
+    });
+    if (picked && !picked.sameProvider && typeof this.startSession === "function") {
+      const existingLink = this.store?.providerFailoverFor?.(keyStr) ?? null;
+      if (existingLink?.newKey && existingLink.newKey !== keyStr) {
+        return {
+          ok: true,
+          mode: "cross-provider-handoff",
+          provider: existingLink.toProvider || picked.provider,
+          model: existingLink.toModel || picked.model,
+          failedProvider: currentProvider,
+          failedModel: effectiveFailed || null,
+          sameProvider: false,
+          successorKey: existingLink.newKey,
+          alreadyResumed: true
+        };
+      }
+      const recentBits = [];
+      if (sourceThread?.lastUserText) {
+        recentBits.push(`Last user request: ${clampText(redactSecrets(String(sourceThread.lastUserText)), 600)}`);
+      }
+      if (sourceThread?.lastAgentText || sourceThread?.lastAgentFull) {
+        recentBits.push(`Last assistant state: ${clampText(redactSecrets(stripAgentInternalMarkup(String(sourceThread.lastAgentText || sourceThread.lastAgentFull))), 800)}`);
+      }
+      const handoffPrompt = [
+        `Continue work from ${sourceThread?.title ? `"${clampText(redactSecrets(sourceThread.title), 80)}"` : keyStr} (${keyStr}), which hit an unavailable model/provider error (${currentProvider || "unknown"}/${effectiveFailed || "unknown"}).`,
+        ...recentBits,
+        "Pick up where the previous session left off without redoing completed work."
+      ].join("\n\n").slice(0, 3800);
+      const handoffTitle = sourceThread?.title
+        ? clampText(sourceThread.title, 96)
+        : `Continue ${keyStr}`;
       try {
-        applied = await this.updatePaseoSessionSettings(threadKey, {
-          confirmed: true,
-          targetFingerprint: read.settings.targetFingerprint,
-          model: targetModel
+        const started = await this.startSession({
+          fromThreadKey: keyStr,
+          provider: picked.provider,
+          model: picked.model,
+          title: handoffTitle,
+          prompt: handoffPrompt
         });
+        const successorKey = started?.key ?? started?.threadKey ?? null;
+        if (started?.ok && successorKey) {
+          const nowMs = this.now();
+          this.store.markCompletionReviewed?.(keyStr, nowMs);
+          this.store.mute?.(keyStr, nowMs + 12 * 60 * MIN);
+          this.store.recordProviderFailover?.(keyStr, {
+            newKey: successorKey,
+            failureSig: failoverSignature(sourceThread ?? { key: keyStr, error: { kind: "model-limit", text: effectiveFailed } }),
+            fromProvider: currentProvider,
+            fromModel: effectiveFailed || null,
+            toProvider: picked.provider,
+            toModel: picked.model,
+            errorKind: sourceThread?.error?.kind ?? "model-limit"
+          });
+          if (this.activeWork && typeof this.activeWork.reassignSessionOwner === "function") {
+            this.activeWork.reassignSessionOwner(keyStr, successorKey, {
+              label: started.title || sourceThread?.title || null,
+              note: `Switched from ${currentProvider || "unavailable"} to ${picked.provider}/${picked.model}`
+            });
+          }
+          return {
+            ok: true,
+            mode: "cross-provider-handoff",
+            provider: picked.provider,
+            model: picked.model,
+            failedProvider: currentProvider,
+            failedModel: effectiveFailed || null,
+            sameProvider: false,
+            successorKey,
+            alreadyResumed: true
+          };
+        }
       } catch (err) {
-        return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not switch model in Paseo.")), 240) };
-      }
-      if (!applied?.ok) {
-        return { ok: false, detail: applied?.detail || "Could not switch model in Paseo." };
+        return {
+          ok: false,
+          detail: clampText(redactSecrets(String(err?.message ?? "Cross-provider handoff failed.")), 240)
+        };
       }
     }
-    return { ok: true, model: targetModel, failedModel: effectiveFailed || null };
+
+    return { ok: false, detail: "No selectable fallback model is available on this Paseo provider." };
   }
 
   // An expired question's copy must not keep asking on the Mac or G2.
@@ -4988,20 +5246,37 @@ export class FleetSupervisor {
       }
       let switchedModel = null;
       if (question.kind === "limit" && answer === "Switch model") {
-        if (question.meta?.modelUnavailable !== "true" || !String(question.threadKey ?? "").startsWith("paseo:")) {
-          const blocked = { status: "blocked", route: "paseo-settings", detail: "Only Paseo sessions with an unavailable model can switch model automatically." };
+        const switchKey = String(question.threadKey ?? "");
+        const isSupportedKey = switchKey.startsWith("paseo:") || switchKey.startsWith("coding:");
+        if (question.meta?.modelUnavailable !== "true" || !isSupportedKey) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: "Only Paseo or OpenAGI coding sessions with an unavailable model can switch model automatically." };
           return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
         }
-        const switched = await this.switchUnavailablePaseoModel(question.threadKey, question.meta?.failedModel ?? null);
+        const targetThread = this.lastThreads.get(switchKey) ?? this.knownThreads.get(switchKey) ?? null;
+        const switched = await this.recoverUnavailableModelSession(question.threadKey, question.meta?.failedModel ?? null, { thread: targetThread });
         if (!switched.ok) {
-          const blocked = { status: "blocked", route: "paseo-settings", detail: switched.detail || "Could not switch model in Paseo." };
+          const blocked = {
+            status: "blocked",
+            route: switchKey.startsWith("coding:") ? "coding-settings" : "paseo-settings",
+            detail: switched.detail || "Could not switch model or provider."
+          };
           return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
         }
         switchedModel = switched;
       }
       // An owner answer to the agent's own question, or "retry" after the owner
       // fixed a login/disk/access blocker, is an explicit instruction: every mode.
-      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier) || Boolean(switchedModel) || isSessionErrorRetry;
+      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry")
+        || Boolean(switchedTier)
+        || (Boolean(switchedModel) && !switchedModel.alreadyResumed)
+        || isSessionErrorRetry;
+      if (switchedModel?.alreadyResumed) {
+        delivery = {
+          status: "sent",
+          route: "paseo-failover",
+          detail: `Handed off to ${switchedModel.provider}/${switchedModel.model}${switchedModel.successorKey ? ` (${switchedModel.successorKey})` : ""}`
+        };
+      }
       if ((question.kind === "agent-ask" || inlineCardAnswer || retry) && question.threadKey && answer !== "open thread") {
         let deliveredChoice = answer;
         if (inlineCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
@@ -5020,7 +5295,7 @@ export class FleetSupervisor {
           }
         }
         const message = switchedModel
-          ? `Switched model from ${switchedModel.failedModel || "unavailable model"} to ${switchedModel.model} because the previous model was unavailable. Retry: continue where you stopped.`
+          ? buildModelRecoveryResumeMessage(switchedModel)
           : switchedTier
             ? (switchedTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY)
             : isSessionErrorRetry
@@ -13473,15 +13748,17 @@ export class FleetSupervisor {
           this._autoAdminMergeCooldown.delete(this._autoAdminMergeCooldown.keys().next().value);
         }
       }
-      // Autonomous recovery for unavailable Paseo models (e.g. removed/invalid
-      // model ID like claude-opus-5-5): switch to a selectable working model on
-      // the same provider and resume once instead of stalling in #needs-you.
+      // Autonomous recovery for unavailable Paseo or native coding models (e.g.
+      // removed/invalid model ID like claude-opus-5-5 or an entire provider
+      // family disabled on the proxy): switch to a live working model or
+      // alternate healthy provider and resume once instead of stalling in #needs-you.
+      const recoverableModelKey = String(fields.threadKey ?? "");
       if (
         this.mode === "auto"
         && fields.kind === "limit"
         && fields.meta?.modelUnavailable === "true"
         && fields.threadKey
-        && String(fields.threadKey).startsWith("paseo:")
+        && (recoverableModelKey.startsWith("paseo:") || recoverableModelKey.startsWith("coding:"))
         && !store.mutedUntil(fields.threadKey)
         && !(byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly)
         && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
@@ -13493,7 +13770,8 @@ export class FleetSupervisor {
         const nextAllowedAt = this._autoModelFailoverCooldown.get(failoverKey) ?? 0;
         if (started >= nextAllowedAt) {
           this._autoModelFailoverCooldown.set(failoverKey, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
-          const switched = await this.switchUnavailablePaseoModel(fields.threadKey, failedModel);
+          const targetThreadForSwitch = byKey.get(fields.threadKey) ?? askThread ?? null;
+          const switched = await this.recoverUnavailableModelSession(fields.threadKey, failedModel, { thread: targetThreadForSwitch });
           if (switched.ok && this.mode === "auto") {
             const liveQ = store.question(question.id);
             const targetThread = byKey.get(fields.threadKey) ?? askThread;
@@ -13504,8 +13782,35 @@ export class FleetSupervisor {
               || (targetThread && store.mutedUntil(targetThread.key))
               || (targetThread && this.ownerAnswerThreads(started).has(targetThread.key))
             );
-            if (!ownerPreempted && targetThread) {
-              const resumeMsg = `Switched model from ${switched.failedModel || "unavailable model"} to ${switched.model} because the previous model was unavailable. Retry: continue where you stopped.`;
+            const crossProviderPreempted = Boolean(
+              !liveQ
+              || liveQ.status !== "open"
+              || isQuestionSnoozed(liveQ, this.now())
+              || (targetThread && this.ownerAnswerThreads(started).has(targetThread.key))
+            );
+            if (switched.alreadyResumed) {
+              if (!crossProviderPreempted && targetThread) {
+                sends += 1;
+                attempted.add(targetThread.key);
+                autoAnsweredThreads.add(targetThread.key);
+                store.resolveQuestion(
+                  liveQ.id,
+                  `auto-failed over unavailable model ${switched.failedModel || ""} -> ${switched.provider}/${switched.model} (${switched.successorKey || "successor"})`.trim()
+                );
+                this.resolveOutreach(liveQ, "Switch model", "acted");
+                store.recordAction({
+                  kind: "nudge",
+                  playbook: "auto-model-failover",
+                  threadKey: switched.successorKey || targetThread.key,
+                  route: "paseo-failover",
+                  status: "sent",
+                  reason: `Auto-failed over unavailable ${switched.failedProvider || "provider"}/${switched.failedModel || "unknown"} -> ${switched.provider}/${switched.model} (${switched.successorKey || "successor"})`,
+                  at
+                });
+                continue;
+              }
+            } else if (!ownerPreempted && targetThread) {
+              const resumeMsg = buildModelRecoveryResumeMessage(switched);
               const sent = await this.deliverToAsker(liveQ, "Switch model", resumeMsg, {
                 startedAt: started,
                 ownerChoice: null,
@@ -13515,15 +13820,18 @@ export class FleetSupervisor {
                 sends += 1;
                 attempted.add(targetThread.key);
                 autoAnsweredThreads.add(targetThread.key);
-                store.resolveQuestion(liveQ.id, `auto-switched unavailable model ${switched.failedModel || ""} -> ${switched.model}`.trim());
+                const toDesc = switched.sameProvider === false && switched.provider
+                  ? `${switched.provider}/${switched.model}`
+                  : switched.model;
+                store.resolveQuestion(liveQ.id, `auto-switched unavailable model ${switched.failedModel || ""} -> ${toDesc}`.trim());
                 this.resolveOutreach(liveQ, "Switch model", "acted");
                 store.recordAction({
                   kind: "nudge",
                   playbook: "auto-model-failover",
                   threadKey: targetThread.key,
-                  route: sent.delivery.route ?? "paseo-send",
+                  route: sent.delivery.route ?? (recoverableModelKey.startsWith("coding:") ? "coding-send" : "paseo-send"),
                   status: sent.delivery.status,
-                  reason: `Auto-switched unavailable model ${switched.failedModel || "unknown"} -> ${switched.model} and resumed`,
+                  reason: `Auto-switched unavailable model ${switched.failedModel || "unknown"} -> ${toDesc} and resumed`,
                   at
                 });
                 continue;

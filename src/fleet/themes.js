@@ -4,7 +4,18 @@
 
 import path from "node:path";
 import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
-import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, resolveSessionSpawnLocation, startPaseoSession } from "./coordinator.js";
+import {
+  buildLaunchDescriptor,
+  evaluateSessionRoutability,
+  findReusableSession,
+  listWorkspaces,
+  readChatTranscript,
+  reconcileRecentAmbiguousLaunch,
+  resolveCodingDeps,
+  resolveSessionSpawnLocation,
+  startPaseoSession
+} from "./coordinator.js";
+import { listCodingFleetThreads } from "./sources/coding.js";
 import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
@@ -1644,8 +1655,10 @@ export async function dispatchManagerGoal(
 
   // Also recall existing sessions via in-memory BM25 search over titles,
   // metadata, and cached recent messages so sessions with generic titles (or
-  // wakeable sleeping Paseo sessions) that already hold relevant context are
-  // discovered and reused before spawning a new chat.
+  // wakeable sleeping Paseo sessions or freshly created native coding:* chats)
+  // that already hold relevant context are discovered and reused before
+  // spawning a new chat.
+  const { codingStore, localNodeId } = resolveCodingDeps(supervisor, { create: false });
   const searchBoosts = new Map();
   if (normalizedMode !== "force_new" && cleanGoal.trim()) {
     try {
@@ -1653,6 +1666,13 @@ export async function dispatchManagerGoal(
         ...(supervisor?.knownThreads ?? []),
         ...(supervisor?.lastThreads ?? [])
       ]);
+      if (codingStore) {
+        try {
+          for (const ct of listCodingFleetThreads(codingStore, { includeArchived: false })) {
+            if (ct?.key && !knownPool.has(ct.key)) knownPool.set(ct.key, ct);
+          }
+        } catch { /* best-effort coding thread recall */ }
+      }
       const stateForSearch = supervisor?.getState?.() ?? { snapshot: supervisor?.store?.snapshot ?? null };
       const searchHit = searchFleet(stateForSearch, {
         query: cleanGoal.slice(0, 300),
@@ -2002,6 +2022,194 @@ export async function dispatchManagerGoal(
     };
   }
 
+  // Safety-net reconciliation & reuse check before spawning a new session:
+  // 1) Reconcile any matching prior timed-out launch (so a timed-out
+  //    fleet_start_session followed by fleet_dispatch_goal never creates a duplicate).
+  // 2) Run findReusableSession across both native coding:* and Paseo chats so
+  //    recently created or closely worded sessions are routed to instead of cloned.
+  if (!strongExistingMatch && normalizedMode !== "force_new") {
+    const launchDesc = buildLaunchDescriptor({
+      cwd: resolvedCwd,
+      repo: targetProject.repo,
+      projectName: targetProject.name,
+      workspaceLabel: targetProject.name,
+      title: suggestedTitle,
+      prompt: cleanGoal,
+      serverId: resolvedServerId
+    });
+    const reconciledThread = await reconcileRecentAmbiguousLaunch(supervisor, launchDesc, {
+      codingStore,
+      factory
+    });
+    if (reconciledThread) {
+      const reconciledRoutability = evaluateSessionRoutability(reconciledThread, supervisor);
+      const reconciledTheme = inferSessionTheme(reconciledThread, targetProject.name, { projectAliases: dispatchAliases });
+      const reconciledEntry = {
+        session: {
+          key: reconciledThread.key,
+          title: reconciledThread.title || suggestedTitle,
+          workspace: reconciledThread.workspace || targetProject.name,
+          theme: reconciledTheme.name || inferredTheme.name,
+          state: reconciledRoutability.state,
+          host: reconciledThread.meta?.host || reconciledThread.meta?.serverId || reconciledThread.meta?.hostNodeId || resolvedServerId || "local",
+          serverId: reconciledThread.meta?.serverId || reconciledThread.meta?.hostNodeId || resolvedServerId || "local",
+          cwd: reconciledThread.meta?.paseoCwd || reconciledThread.cwd || resolvedCwd,
+          prRefs: reconciledThread.prRefs ?? [],
+          openChat: reconciledThread.openChat ?? null
+        },
+        finalScore: 0.9,
+        decisionProb: null,
+        lexicalScore: 0.9,
+        transcriptMessages: []
+      };
+      const matchedSummary = formatCandidate(reconciledEntry);
+      if (normalizedMode === "preview") {
+        return {
+          ok: true,
+          status: "suggest_existing",
+          reconciled: true,
+          project: projectSummary,
+          inferredTheme: reconciledEntry.session.theme,
+          candidatesChecked: allSessions.length,
+          matchedSession: matchedSummary,
+          alternatives: [],
+          newSessionTarget
+        };
+      }
+      persistDispatchOutcome({
+        projectName: targetProject.name,
+        themeName: theme || reconciledEntry.session.theme,
+        threadKey: reconciledThread.key,
+        ownerLabel: reconciledEntry.session.title,
+        workflowStage: "implementing",
+        nextAction: "Reconciled session continues executing the request"
+      });
+      supervisor?.store?.recordAction?.({
+        kind: "dispatch-goal",
+        playbook: "manager-dispatch",
+        threadKey: reconciledThread.key,
+        status: "reused",
+        by: "owner",
+        reason: clampText(`reconciled ${targetProject.name} session "${reconciledEntry.session.title}" created during prior timed-out launch`, 240)
+      });
+      supervisor?.emitFleet?.("goal-dispatched");
+      return {
+        ok: true,
+        status: "reused_existing",
+        reused: true,
+        reconciled: true,
+        reusedReason: "reconciled session created during prior timed-out launch",
+        project: projectSummary,
+        inferredTheme: reconciledEntry.session.theme,
+        candidatesChecked: allSessions.length,
+        matchedSession: matchedSummary,
+        newSessionTarget
+      };
+    }
+
+    const safetyReuseHit = findReusableSession(supervisor, {
+      cwd: resolvedCwd,
+      serverId: resolvedServerId,
+      workspaceLabel: targetProject.name,
+      repo: targetProject.repo,
+      explicitServerId: Boolean(serverId),
+      explicitCwd: Boolean(cwd),
+      title: suggestedTitle,
+      prompt: cleanGoal,
+      kinds: ["coding", "paseo"],
+      codingStore,
+      localNodeId
+    });
+    const safetyThread = safetyReuseHit?.thread ?? null;
+    if (safetyThread) {
+      const safetyTheme = inferSessionTheme(safetyThread, targetProject.name, { projectAliases: dispatchAliases });
+      const themeAllowed = !themeFilter
+        || String(safetyTheme?.id ?? "").toLowerCase() === themeFilter
+        || String(safetyTheme?.name ?? "").toLowerCase().includes(themeFilter);
+      if (themeAllowed) {
+        const safetyRoutability = evaluateSessionRoutability(safetyThread, supervisor);
+        const safetyEntry = {
+          session: {
+            key: safetyThread.key,
+            title: safetyThread.title || safetyThread.workspace || safetyThread.key,
+            workspace: safetyThread.workspace || targetProject.name,
+            theme: safetyTheme.name || inferredTheme.name,
+            state: safetyRoutability.state,
+            host: safetyThread.meta?.host || safetyThread.meta?.serverId || safetyThread.meta?.hostNodeId || resolvedServerId || "local",
+            serverId: safetyThread.meta?.serverId || safetyThread.meta?.hostNodeId || resolvedServerId || "local",
+            cwd: safetyThread.meta?.paseoCwd || safetyThread.cwd || resolvedCwd,
+            prRefs: safetyThread.prRefs ?? [],
+            openChat: safetyThread.openChat ?? null
+          },
+          finalScore: Math.min(1, Number(safetyReuseHit.score) || 0.75),
+          decisionProb: null,
+          lexicalScore: Math.min(1, Number(safetyReuseHit.score) || 0.75),
+          transcriptMessages: []
+        };
+        const matchedSummary = formatCandidate(safetyEntry);
+        if (safetyRoutability.blockedOnPermission || safetyRoutability.state === "waiting") {
+          return {
+            ok: false,
+            status: "blocked_waiting_session",
+            message: `Existing ${targetProject.name} session "${safetyEntry.session.title}" is waiting on a permission prompt; unblock it instead of spawning a duplicate session.`,
+            project: projectSummary,
+            inferredTheme: safetyEntry.session.theme,
+            candidatesChecked: allSessions.length + waitingSessions.length,
+            matchedSession: matchedSummary,
+            newSessionTarget
+          };
+        }
+        if (normalizedMode === "preview") {
+          return {
+            ok: true,
+            status: "suggest_existing",
+            project: projectSummary,
+            inferredTheme: safetyEntry.session.theme,
+            candidatesChecked: allSessions.length,
+            matchedSession: matchedSummary,
+            alternatives: [],
+            newSessionTarget
+          };
+        }
+        const directive = formatManagerDirective(cleanGoal, targetProject.name);
+        const persistedReuse = persistDispatchOutcome({
+          projectName: targetProject.name,
+          themeName: theme || safetyEntry.session.theme,
+          threadKey: safetyThread.key,
+          ownerLabel: safetyEntry.session.title,
+          workflowStage: "implementing",
+          nextAction: "Existing owner acknowledges the request"
+        });
+        const sent = await supervisor.sendOwnerMessage(safetyThread.key, directive, { deadlineAt, queue: true, images, goalId: persistedReuse?.item?.id ?? null });
+        const deliveryStatus = sent?.delivery?.status ?? "blocked";
+        const delivered = deliveryStatus === "sent" || deliveryStatus === "queued";
+        if (!delivered) recordDeliveryFailure(persistedReuse, sent);
+        else recordRecoveredOwner(persistedReuse, sent);
+        supervisor?.store?.recordAction?.({
+          kind: "dispatch-goal",
+          playbook: "manager-dispatch",
+          threadKey: safetyThread.key,
+          status: delivered ? deliveryStatus : "blocked",
+          by: "owner",
+          reason: clampText(`routed manager goal to existing ${targetProject.name} session "${safetyEntry.session.title}" (${safetyReuseHit.reason || "safety reuse"})`, 240)
+        });
+        supervisor?.emitFleet?.("goal-dispatched");
+        return {
+          ok: delivered,
+          status: deliveryStatus === "queued" ? "queued_existing" : (delivered ? "routed_existing" : "blocked"),
+          message: sent?.delivery?.detail ?? null,
+          project: projectSummary,
+          inferredTheme: safetyEntry.session.theme,
+          candidatesChecked: allSessions.length,
+          matchedSession: matchedSummary,
+          alternatives: [],
+          newSessionTarget,
+          delivery: sent?.delivery ?? null
+        };
+      }
+    }
+  }
+
   if (!cwd && isBareHomeOrTempDir(resolvedCwd)) {
     throw new Error(
       `Refusing to start a new "${project || targetProject.name}" session in bare directory "${resolvedCwd || "(none)"}" — specify a project checkout cwd or reuse an existing session.`
@@ -2113,6 +2321,31 @@ export async function dispatchManagerGoal(
     reason: clampText(`started new ${targetProject.name} session "${suggestedTitle}" for manager goal`, 240)
   });
   supervisor?.emitFleet?.("goal-started-session");
+
+  if (created?.reused === true) {
+    return {
+      ok: created.ok !== false,
+      status: created.status === "queued_existing" ? "queued_existing" : "reused_existing",
+      reused: true,
+      ...(created.reconciled ? { reconciled: true } : {}),
+      ...(created.reusedReason ? { reusedReason: created.reusedReason } : {}),
+      project: projectSummary,
+      inferredTheme: inferredTheme.name,
+      candidatesChecked: allSessions.length,
+      matchedSession: {
+        key: created.key,
+        title: created.title || suggestedTitle,
+        theme: inferredTheme.name,
+        state: "running",
+        host: created.serverId ?? created.hostNodeId ?? resolvedServerId ?? "local",
+        serverId: created.serverId ?? resolvedServerId ?? "local",
+        cwd: created.cwd ?? resolvedCwd,
+        prRefs: [],
+        openChat: created.openChat ?? null
+      },
+      createdSession: created
+    };
+  }
 
   return {
     ok: true,

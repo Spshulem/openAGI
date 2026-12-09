@@ -912,7 +912,7 @@ function shouldFailoverOnError(error) {
   }
   if (isTransientProviderError(error) || isNetworkError(error)) return true;
   const failure = classifyAgentFailure(error);
-  return ["provider-unavailable", "provider-transient", "provider-rate-limit", "provider-timeout"].includes(failure.code);
+  return ["provider-unavailable", "provider-transient", "provider-rate-limit", "provider-timeout", "provider-empty-response"].includes(failure.code);
 }
 
 function isBudgetFailure(error) {
@@ -1040,8 +1040,14 @@ export class FailoverModelProvider {
         : undefined;
 
       try {
+        // When failing over to a secondary provider (index > 0), drop any
+        // primary-specific model override so e.g. `claude-sonnet-5-5` is never
+        // forwarded to `codex-cli` or `openai`; let the fallback pick its own model.
+        const candidateArgs = index > 0
+          ? { ...args, model: undefined }
+          : { ...args };
         const result = await candidate.generate({
-          ...args,
+          ...candidateArgs,
           ...(args.toolRegistry ? { toolRegistry } : {}),
           ...(onTextDelta ? { onTextDelta } : {})
         });

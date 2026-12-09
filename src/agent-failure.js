@@ -84,6 +84,9 @@ export function classifyAgentFailure(error) {
   if (isTransientProviderError(error)) {
     return { code: "provider-transient", message: withDiagnosticHint(PUBLIC_FAILURES["provider-transient"], error) };
   }
+  if (PROVIDER_MODEL_UNAVAILABLE_TEXT.test(detail)) {
+    return { code: "provider-unavailable", message: withDiagnosticHint(PUBLIC_FAILURES["provider-unavailable"], error) };
+  }
   if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|UND_ERR_[A-Z_]+)\b|network|fetch failed|provider unavailable|request failed with 5\d\d|stream (?:ended|was unavailable)/i.test(detail)) {
     return { code: "provider-unavailable", message: withDiagnosticHint(PUBLIC_FAILURES["provider-unavailable"], error) };
   }
@@ -92,6 +95,7 @@ export function classifyAgentFailure(error) {
 
 const TRANSIENT_PROVIDER_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
 const TRANSIENT_PROVIDER_TEXT = /fetch failed|socket hang up|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EPIPE|EAI_AGAIN|UND_ERR_[A-Z_]+|stream ended before|stream was unavailable|overloaded|server_error|internal server error|bad gateway|service unavailable|gateway time-?out|temporarily unavailable/i;
+const PROVIDER_MODEL_UNAVAILABLE_TEXT = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\bprovider (?:is )?(?:disabled|unavailable)\b|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
 const TURN_LEVEL_TIMEOUT_TEXT = /exceeded its (?:absolute|idle) timeout/i;
 const NON_RETRYABLE_QUOTA_TEXT = /insufficient_quota|billing_hard_limit|quota_exceeded/i;
 
