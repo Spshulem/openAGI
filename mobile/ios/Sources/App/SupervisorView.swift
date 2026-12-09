@@ -256,7 +256,8 @@ struct SupervisorView: View {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
             let totalSessions = proj.counts.total
-            let hasActivity = totalSessions > 0 || proj.counts.running > 0 || proj.needsYouCount > 0 || !proj.themes.isEmpty
+            let isPinnedProject = proj.pinned || pinnedKeys.contains(key)
+            let hasActivity = isPinnedProject || totalSessions > 0 || proj.counts.running > 0 || proj.needsYouCount > 0 || !proj.themes.isEmpty
             guard key != "general", hasActivity, seen.insert(key).inserted else { continue }
             let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
@@ -266,7 +267,7 @@ struct SupervisorView: View {
                 waitingCount: proj.needsYouCount,
                 runningCount: proj.counts.running,
                 totalCount: totalSessions,
-                isPinned: proj.pinned || pinnedKeys.contains(key)
+                isPinned: isPinnedProject
             ))
         }
         return base.sorted { lhs, rhs in
@@ -876,8 +877,9 @@ struct SupervisorView: View {
         case .projects:
             VStack(spacing: 0) {
                 Picker("Projects view", selection: $projectsSegment) {
-                    Text("Live Projects").tag(0)
-                    Text("Coding Archive").tag(1)
+                    Text("Status Board").tag(0)
+                    Text("Themes").tag(1)
+                    Text("Archive").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
@@ -887,6 +889,22 @@ struct SupervisorView: View {
                     .fill(Theme.edge)
                     .frame(height: Theme.hairlineWidth)
                 if projectsSegment == 0 {
+                    ProjectsStatusBoardView(
+                        embedded: true,
+                        onSelectProject: { projectName in
+                            model.workspaceChannel = .project(projectName)
+                        },
+                        onOpenNeedsYou: { questionID, threadKey in
+                            if let questionID, !questionID.isEmpty {
+                                model.requestedFocusCardID = questionID
+                            }
+                            if let threadKey, !threadKey.isEmpty {
+                                model.requestedOpenThreadKey = threadKey
+                            }
+                            model.workspaceChannel = .needsYou
+                        }
+                    )
+                } else if projectsSegment == 1 {
                     ActiveSessionsSheet(
                         state: state ?? model.latestFleetState,
                         initialMode: .themes,
@@ -2344,6 +2362,7 @@ struct SupervisorView: View {
         let sequence = nextSequence()
         async let freshModelSettings = try? model.client.modelSettings()
         async let freshHierarchy = try? model.client.fleetHierarchy(limit: 60)
+        async let freshPortfolio = try? model.client.fleetPortfolio(limit: 60)
         async let freshBudget = try? model.client.budget()
         async let freshWalkthrough = try? model.client.fleetWalkthrough()
         do {
@@ -2359,6 +2378,9 @@ struct SupervisorView: View {
         }
         if let updatedHierarchy = await freshHierarchy {
             model.latestFleetHierarchy = updatedHierarchy
+        }
+        if let updatedPortfolio = await freshPortfolio {
+            model.latestFleetPortfolio = updatedPortfolio
         }
         if let updatedBudget = await freshBudget {
             budgetStatus = updatedBudget

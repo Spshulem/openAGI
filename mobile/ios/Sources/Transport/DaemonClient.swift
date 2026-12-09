@@ -1192,6 +1192,17 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetHierarchyResponse.self, from: data)
     }
 
+    public func fleetPortfolio(project: String? = nil, limit: Int = 60) async throws -> FleetPortfolio {
+        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
+        if let project, !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "project", value: project))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/portfolio", method: "GET", queryItems: items)
+        request.timeoutInterval = 35
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(FleetPortfolio.self, from: data)
+    }
+
     public func fleetUpsertProject(name: String, theme: String? = nil) async throws {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { throw DaemonError.malformedResponse }

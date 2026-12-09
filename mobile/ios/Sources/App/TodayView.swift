@@ -9,59 +9,18 @@ struct TodayView: View {
     var onRevoked: () -> Void = {}
     @State private var settingsShown = false
     @State private var searchShown = false
+    @State private var showingProjectsBoard = false
 
     private var isUITesting: Bool {
         ProcessInfo.processInfo.arguments.contains("--ui-testing")
     }
 
-    private struct ProjectPreview: Identifiable {
-        let id: String
-        let name: String
-        let runningCount: Int
-        let waitingCount: Int
-        let totalCount: Int
-        let headline: String?
-    }
-
-    private var projectPreviews: [ProjectPreview] {
-        if let hierarchy = model.latestFleetHierarchy, !hierarchy.projects.isEmpty {
-            return hierarchy.projects.prefix(4).map { project in
-                ProjectPreview(
-                    id: project.id,
-                    name: SupervisorChannelGrouping.normalizeProject(explicit: project.name, repo: project.repo),
-                    runningCount: project.counts.running,
-                    waitingCount: project.needsYouCount,
-                    totalCount: project.counts.total,
-                    headline: project.monitoringHeadline ?? project.themes.first?.name
-                )
-            }
-        }
-        let threads = model.latestFleetState?.snapshot?.threads ?? []
-        guard !threads.isEmpty else { return [] }
-        let grouped = Dictionary(grouping: threads) { thread in
-            SupervisorChannelGrouping.normalizeProject(explicit: thread.project, repo: thread.repo, workspace: thread.workspace)
-        }
-        return grouped
-            .filter { $0.key.lowercased() != "general" }
-            .map { name, items in
-                let running = items.filter { $0.live || $0.state == "running" || $0.state == "local-verify" }.count
-                let waiting = items.filter { FleetHealth.of($0) == .red }.count
-                return ProjectPreview(
-                    id: "proj:\(name.lowercased())",
-                    name: name,
-                    runningCount: running,
-                    waitingCount: waiting,
-                    totalCount: items.count,
-                    headline: items.first.map(SupervisorFormat.name)
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
-                if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
-                return lhs.totalCount > rhs.totalCount
-            }
-            .prefix(4)
-            .map { $0 }
+    private var projectsBoardSnapshot: ProjectStatusBoardSnapshot {
+        ProjectStatusBoardSnapshot.build(
+            portfolio: model.latestFleetPortfolio,
+            hierarchy: model.latestFleetHierarchy,
+            fleetState: model.latestFleetState
+        )
     }
 
     private var runningAgentCount: Int {
@@ -209,7 +168,11 @@ struct TodayView: View {
             .task {
                 async let todaySync: Void = model.refreshToday()
                 async let fleetSync: Void = model.refreshFleet()
-                _ = await (todaySync, fleetSync)
+                async let portfolioSync: Void = model.refreshPortfolio()
+                _ = await (todaySync, fleetSync, portfolioSync)
+            }
+            .navigationDestination(isPresented: $showingProjectsBoard) {
+                ProjectsStatusBoardView()
             }
             .toolbar {
                 WorkspaceChatToolbar()
@@ -355,25 +318,51 @@ struct TodayView: View {
     }
 
     private var liveProjectsPreviewCard: some View {
-        let previews = projectPreviews
+        let board = projectsBoardSnapshot
+        let allProjects = board.projects
+        let inlineProjects = Array(allProjects.prefix(6))
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("Live Projects", systemImage: "folder")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.muted)
                 Spacer()
-                Button("Open all") {
-                    model.workspaceChannel = .projects
-                    model.requestedChatThread = .supervisor
-                    model.selectedTab = .chat
+                Button {
+                    showingProjectsBoard = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(allProjects.isEmpty ? "All Projects" : "All Projects (\(allProjects.count))")
+                            .font(.caption.weight(.medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(accentPalette.color)
                 }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(accentPalette.color)
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("today-all-projects-button")
             }
 
-            if previews.isEmpty {
-                if model.latestFleetState == nil && model.latestFleetHierarchy == nil {
+            if !allProjects.isEmpty {
+                HStack(spacing: 5) {
+                    Text("\(board.pinnedCount) pinned")
+                        .foregroundStyle(board.pinnedCount > 0 ? Theme.ink : Theme.muted)
+                    Text("·").foregroundStyle(Theme.muted.opacity(0.55))
+                    Text("\(board.workingCount) working")
+                        .foregroundStyle(board.workingCount > 0 ? accentPalette.color : Theme.muted)
+                    Text("·").foregroundStyle(Theme.muted.opacity(0.55))
+                    Text("\(board.needsYouCount) needs you")
+                        .foregroundStyle(board.needsYouCount > 0 ? Theme.caution : Theme.muted)
+                    Text("·").foregroundStyle(Theme.muted.opacity(0.55))
+                    Text("\(board.blockedCount) blocked")
+                        .foregroundStyle(board.blockedCount > 0 ? Theme.alert : Theme.muted)
+                }
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            }
+
+            if inlineProjects.isEmpty {
+                if model.latestFleetPortfolio == nil && model.latestFleetState == nil && model.latestFleetHierarchy == nil {
                     VStack(spacing: 8) {
                         ForEach(0..<3, id: \.self) { _ in
                             HStack(spacing: 10) {
@@ -395,10 +384,8 @@ struct TodayView: View {
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
                         Spacer()
-                        Button("Supervisor") {
-                            model.workspaceChannel = .projects
-                            model.requestedChatThread = .supervisor
-                            model.selectedTab = .chat
+                        Button("Projects Board") {
+                            showingProjectsBoard = true
                         }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(accentPalette.color)
@@ -407,21 +394,39 @@ struct TodayView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(previews.enumerated()), id: \.element.id) { index, project in
+                    ForEach(Array(inlineProjects.enumerated()), id: \.element.id) { index, project in
                         Button {
                             model.workspaceChannel = .project(project.name)
                             model.requestedChatThread = .supervisor
                             model.selectedTab = .chat
                         } label: {
                             HStack(spacing: 8) {
-                                Text("#")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(Theme.muted)
+                                if project.isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(accentPalette.color)
+                                        .frame(width: 12)
+                                } else {
+                                    Text("#")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(Theme.muted)
+                                        .frame(width: 12)
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(project.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(1)
+                                    HStack(spacing: 5) {
+                                        Text(project.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(Theme.ink)
+                                            .lineLimit(1)
+                                        if let priority = project.displayPriority {
+                                            Text(priority)
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .foregroundStyle(priority == "ASAP" ? Theme.alert : Theme.caution)
+                                                .background((priority == "ASAP" ? Theme.alert : Theme.caution).opacity(0.14), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                        }
+                                    }
                                     if let headline = project.headline, !headline.isEmpty {
                                         Text(headline)
                                             .font(.caption2)
@@ -430,19 +435,7 @@ struct TodayView: View {
                                     }
                                 }
                                 Spacer(minLength: 6)
-                                if project.waitingCount > 0 {
-                                    Text("\(project.waitingCount) waiting")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Theme.caution)
-                                } else if project.runningCount > 0 {
-                                    Text("\(project.runningCount) active")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(accentPalette.color)
-                                } else {
-                                    Text("\(project.totalCount) chats")
-                                        .font(.caption2)
-                                        .foregroundStyle(Theme.muted)
-                                }
+                                previewStatusLabel(for: project)
                                 Image(systemName: "chevron.right")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Theme.muted.opacity(0.6))
@@ -451,12 +444,34 @@ struct TodayView: View {
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        if index < previews.count - 1 {
+                        if index < inlineProjects.count - 1 {
                             Rectangle()
                                 .fill(Theme.edge)
                                 .frame(height: Theme.hairlineWidth)
                         }
                     }
+                }
+
+                if allProjects.count > inlineProjects.count {
+                    Rectangle()
+                        .fill(Theme.edge)
+                        .frame(height: Theme.hairlineWidth)
+                    Button {
+                        showingProjectsBoard = true
+                    } label: {
+                        HStack {
+                            Text("All Projects (\(allProjects.count))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentPalette.color)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(accentPalette.color)
+                        }
+                        .padding(.top, 4)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -466,6 +481,32 @@ struct TodayView: View {
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                 .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
         )
+    }
+
+    @ViewBuilder
+    private func previewStatusLabel(for project: ProjectBoardItem) -> some View {
+        switch project.status {
+        case .needsYou:
+            Text(project.needsYouCount > 0 ? "\(project.needsYouCount) needs you" : "Needs You")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Theme.caution)
+        case .blocked:
+            Text(project.blockedCount > 0 ? "\(project.blockedCount) blocked" : "Blocked")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Theme.alert)
+        case .working:
+            Text(project.runningCount > 0 ? "\(project.runningCount) working" : "Working")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(accentPalette.color)
+        case .waitingCI:
+            Text(project.waitingCiCount > 0 ? "\(project.waitingCiCount) CI" : "Waiting CI")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
+        case .quiet:
+            Text(project.totalThreads > 0 ? "\(project.totalThreads) chats" : "Quiet")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Theme.muted)
+        }
     }
 
     @ViewBuilder
