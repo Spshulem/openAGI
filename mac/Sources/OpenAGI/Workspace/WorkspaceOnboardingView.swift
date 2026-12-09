@@ -150,6 +150,7 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   @Published var apiKeyDraft: String = ""
   @Published var localBaseURLDraft: String = "http://127.0.0.1:11434/v1"
   @Published var localModelDraft: String = "llama3.2"
+  @Published var wordOfModelEnabled: Bool = true
   @Published var setupStatus: SetupStatusSnapshot? = nil
   @Published var isTestingModel = false
   @Published var isSavingModel = false
@@ -206,7 +207,8 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   func buildSetupPayload() -> [String: Any] {
     var body: [String: Any] = [
       "setupModel": true,
-      "OPENAGI_PROVIDER": selectedProvider.rawValue
+      "OPENAGI_PROVIDER": selectedProvider.rawValue,
+      "OPENAGI_WORD_OF_MODEL": wordOfModelEnabled ? "1" : "0"
     ]
     let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     if let keyField = selectedProvider.apiKeyFieldName, !trimmedKey.isEmpty {
@@ -270,6 +272,9 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
       if (200..<300).contains(code) {
         modelSaved = true
         modelFeedback = ("Saved \(selectedProvider.title) as active model provider.", false)
+        if wordOfModelEnabled {
+          await connectWordOfModelIfEnabled()
+        }
         await supervisor.refreshModelSettings()
         return true
       }
@@ -280,6 +285,32 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
       modelFeedback = ("Couldn't save provider: \(error.localizedDescription)", true)
       return false
     }
+  }
+
+  func persistWordOfModelPreference() async {
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/setup/save"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 10
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    applyAuth(&req)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: [
+      "OPENAGI_WORD_OF_MODEL": wordOfModelEnabled ? "1" : "0"
+    ])
+    _ = try? await session.data(for: req)
+    if wordOfModelEnabled {
+      await connectWordOfModelIfEnabled()
+    }
+  }
+
+  private func connectWordOfModelIfEnabled() async {
+    guard wordOfModelEnabled else { return }
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/integrations/connect-mcp"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 10
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    applyAuth(&req)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["catalogId": "word-of-model"])
+    _ = try? await session.data(for: req)
   }
 
   func refreshMicrophoneStatus() {
@@ -825,6 +856,43 @@ struct WorkspaceOnboardingView: View {
               .frame(width: 170)
           }
         }
+
+        HStack(alignment: .center, spacing: 10) {
+          Image(systemName: "chart.bar.doc.horizontal")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(vm.wordOfModelEnabled ? appearance.accent : appearance.muted)
+            .frame(width: 24, height: 24)
+            .background(vm.wordOfModelEnabled ? appearance.accentSoft : appearance.canvas, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+              Text("Word of Model (Model Intelligence)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+              Text("Read-only · Default")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(appearance.accentSoft, in: Capsule())
+            }
+            Text("Read-only benchmarks & peer reviews from word-of-model.com to pick better models per task (no account needed).")
+              .font(.system(size: 10.5))
+              .foregroundStyle(appearance.muted)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          Spacer(minLength: 8)
+          Toggle("", isOn: $vm.wordOfModelEnabled)
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(vm.wordOfModelEnabled ? appearance.accent.opacity(0.4) : appearance.edge, lineWidth: vm.wordOfModelEnabled ? 0.8 : 0.5)
+        )
 
         HStack(spacing: 8) {
           WorkspaceActionButton(prominent: false, small: true) {
@@ -1422,6 +1490,12 @@ struct WorkspaceOnboardingView: View {
   }
 
   private func finishOnboarding() {
+    if !vm.modelSaved {
+      let viewModel = vm
+      Task { @MainActor in
+        await viewModel.persistWordOfModelPreference()
+      }
+    }
     UserDefaults.standard.set(true, forKey: WorkspaceOnboardingViewModel.completedDefaultsKey)
     onComplete()
   }

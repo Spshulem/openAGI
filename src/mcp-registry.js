@@ -7,7 +7,7 @@ import { ensureDir, readJsonFile, writeJsonAtomic } from "./file-utils.js";
 import { resolveDataDir } from "./data-dir.js";
 import { assertSafePublicUrl } from "./url-guard.js";
 import { safeJoinOrNull, LABEL_SEGMENT } from "./path-guard.js";
-import { migrateCatalogRegistration } from "./mcp-catalog.js";
+import { DEFAULT_MCP_SERVER_IDS, MCP_CATALOG, migrateCatalogRegistration } from "./mcp-catalog.js";
 import { isMobileProfile } from "./mobile-profile.js";
 import { boundedError, unavailableCallMessage } from "./mcp-diagnosis.js";
 
@@ -210,6 +210,27 @@ const mcpSeg = (s) => String(s).replace(/[^a-zA-Z0-9_]/g, "_");
 const mcpToolName = (server, tool) => `mcp_${mcpSeg(server)}_${mcpSeg(tool)}`;
 const mcpToolPrefix = (server) => `mcp_${mcpSeg(server)}_`;
 
+function normalizeBlockedTools(list) {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map((t) => String(t ?? "").trim()).filter(Boolean))];
+}
+
+function isToolBlocked(server, rawToolName, serverName = server?.name) {
+  const blocked = server?.blockedTools;
+  if (!Array.isArray(blocked) || blocked.length === 0) return false;
+  const raw = String(rawToolName ?? "").trim();
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  const prefix = serverName ? mcpToolPrefix(serverName).toLowerCase() : "";
+  const bare = prefix && lower.startsWith(prefix) ? lower.slice(prefix.length) : lower;
+  const bareSeg = mcpSeg(bare).toLowerCase();
+  return blocked.some((entry) => {
+    const b = String(entry ?? "").trim().toLowerCase();
+    if (!b) return false;
+    return b === lower || b === bare || mcpSeg(b).toLowerCase() === bareSeg;
+  });
+}
+
 export class McpRegistry {
   constructor(options = {}) {
     this.servers = new Map();
@@ -285,7 +306,8 @@ export class McpRegistry {
     if (!name) return { name: typeof input === "string" ? input.trim() : null, registered: false };
     const server = this.servers.get(name);
     const client = this.clients.get(name);
-    const tools = client?.tools ?? server.tools ?? [];
+    const rawTools = client?.tools ?? server.tools ?? [];
+    const tools = rawTools.filter((tool) => !isToolBlocked(server, tool?.name ?? tool, name));
     let endpointHost = null;
     try { endpointHost = server.url ? new URL(server.url).host : null; } catch { endpointHost = null; }
     return {
@@ -373,6 +395,7 @@ export class McpRegistry {
       // shared
       trustLevel: server.trustLevel ?? "untrusted",
       tools: server.tools ?? [],
+      blockedTools: normalizeBlockedTools(server.blockedTools),
       enabled: server.enabled ?? true
     };
     this.servers.set(normalized.name, normalized);
@@ -409,6 +432,11 @@ export class McpRegistry {
       // Drop fields that aren't valid in the file schema.
       name: undefined
     };
+    if (Array.isArray(spec.blockedTools)) {
+      const cleanedBlocked = normalizeBlockedTools(spec.blockedTools);
+      if (cleanedBlocked.length > 0) spec.blockedTools = cleanedBlocked;
+      else delete spec.blockedTools;
+    }
     for (const k of Object.keys(spec)) {
       if (spec[k] === undefined) delete spec[k];
     }
@@ -461,6 +489,7 @@ export class McpRegistry {
           resourceUrl: spec.resourceUrl,
           // shared
           trustLevel: spec.trustLevel ?? "trusted",
+          blockedTools: spec.blockedTools,
           enabled: spec.enabled ?? true,
           transport: spec.transport
         })
@@ -491,6 +520,10 @@ export class McpRegistry {
   listServers() {
     return [...this.servers.values()].map((server) => {
       const client = this.clients.get(server.name);
+      const rawTools = client?.tools ?? server.tools ?? [];
+      const visibleTools = rawTools
+        .map((tool) => tool?.name ?? tool)
+        .filter((toolName) => typeof toolName === "string" && !isToolBlocked(server, toolName, server.name));
       return {
         name: server.name,
         trustLevel: server.trustLevel,
@@ -500,7 +533,8 @@ export class McpRegistry {
         args: server.args,
         url: server.url,
         auth: server.auth,
-        tools: client?.tools?.map((tool) => tool.name) ?? server.tools.map((tool) => tool.name ?? tool),
+        blockedTools: server.blockedTools ?? [],
+        tools: visibleTools,
         connected: client?.connected ?? false,
         lastError: client?.lastError ?? null
       };
@@ -514,6 +548,7 @@ export class McpRegistry {
       const tools = client?.tools ?? server.tools ?? [];
       for (const tool of tools) {
         const rawName = tool.name ?? tool;
+        if (isToolBlocked(server, rawName, name)) continue;
         out.push({
           server: name,
           trustLevel: server.trustLevel,
@@ -682,7 +717,14 @@ export class McpRegistry {
       throw error;
     }
     this.exposeAsTools(server.name);
-    return client.status();
+    const status = client.status();
+    if (Array.isArray(status?.tools) && server.blockedTools?.length) {
+      return {
+        ...status,
+        tools: status.tools.filter((toolName) => !isToolBlocked(server, toolName, server.name))
+      };
+    }
+    return status;
   }
 
   async connectAll({ silent = false } = {}) {
@@ -761,6 +803,10 @@ export class McpRegistry {
   /// an explicit connect (dashboard Connect or connect_mcp_server).
   async callTool(serverName, toolName, args) {
     const name = this.resolveServerName(serverName) ?? serverName;
+    const server = this.servers.get(name);
+    if (server && isToolBlocked(server, toolName, name)) {
+      throw mcpToolBlocked(name, toolName);
+    }
     let client = this.clients.get(name);
     if (!client?.connected) {
       const status = this.describeServer(name);
@@ -785,17 +831,23 @@ export class McpRegistry {
       client = this.clients.get(name);
       if (!client) throw mcpUnavailable(`MCP server "${name}" is not connected.`, "MCP_NOT_CONNECTED");
     }
-    return client.callTool(this.resolveToolName(name, toolName), args);
+    const resolvedTool = this.resolveToolName(name, toolName);
+    if (server && isToolBlocked(server, resolvedTool, name)) {
+      throw mcpToolBlocked(name, resolvedTool);
+    }
+    return client.callTool(resolvedTool, args);
   }
 
   exposeAsTools(serverName) {
     if (!this.toolRegistry) return;
     const client = this.clients.get(serverName);
     if (!client) return;
+    const server = this.servers.get(serverName);
     for (const toolName of [...this.toolRegistry.tools.keys()]) {
       if (toolName.startsWith(mcpToolPrefix(serverName))) this.toolRegistry.unregister(toolName);
     }
     for (const tool of client.tools ?? []) {
+      if (isToolBlocked(server, tool?.name, serverName)) continue;
       const safeName = mcpToolName(serverName, tool.name);
       this.toolRegistry.register({
         name: safeName,
@@ -808,11 +860,61 @@ export class McpRegistry {
         },
         // Through callTool so a dropped connection reconnects silently
         // instead of opening a browser from inside a chat turn.
-        handler: (args) => this.callTool(serverName, tool.name, args ?? {}),
+        handler: (args) => {
+          if (isToolBlocked(this.servers.get(serverName), tool.name, serverName)) {
+            return Promise.reject(mcpToolBlocked(serverName, tool.name));
+          }
+          return this.callTool(serverName, tool.name, args ?? {});
+        },
         metadata: { server: serverName, originalName: tool.name }
       });
     }
   }
+}
+
+export function ensureDefaultMcpServers(registry, { env = process.env } = {}) {
+  if (!registry || typeof registry.registerServer !== "function") return [];
+  const rawWom = String(env?.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase();
+  const wordOfModelOptedOut = ["0", "false", "off", "no"].includes(rawWom);
+
+  let diskServers = null;
+  if (registry.configPath) {
+    const diskConfig = readJsonFile(registry.configPath, null);
+    diskServers = diskConfig?.servers ?? diskConfig?.mcpServers ?? null;
+  }
+
+  const registered = [];
+  for (const id of DEFAULT_MCP_SERVER_IDS) {
+    if (id === "word-of-model" && wordOfModelOptedOut) continue;
+    if (registry.servers?.has?.(id)) continue;
+    if (diskServers && typeof diskServers[id] === "object" && diskServers[id]?.enabled === false) {
+      continue;
+    }
+    const entry = MCP_CATALOG.find((candidate) => candidate.id === id);
+    if (!entry?.register) continue;
+    const spec = {
+      name: entry.id,
+      ...entry.register,
+      trustLevel: entry.register.trustLevel ?? "untrusted",
+      enabled: true
+    };
+    try {
+      registered.push(registry.registerServer(spec));
+    } catch {
+      // Ignore persistence failures on read-only test directories; keep the
+      // in-memory registration if registerServer added it before _persist threw.
+      if (registry.servers?.has?.(entry.id)) {
+        registered.push(registry.servers.get(entry.id));
+      }
+    }
+  }
+  return registered;
+}
+
+function mcpToolBlocked(serverName, toolName) {
+  const error = new Error(`Tool '${toolName}' is blocked on MCP server '${serverName}' (read-only policy).`);
+  error.code = "MCP_TOOL_BLOCKED";
+  return error;
 }
 
 function mcpUnavailable(message, code) {
