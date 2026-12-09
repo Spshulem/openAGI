@@ -2809,6 +2809,23 @@ export class FleetStore {
         }
       }
     }
+    const selfEntry = this.state.providerFailovers?.[target];
+    if (selfEntry?.newKey === target) {
+      const atMs = Date.parse(selfEntry.at ?? "");
+      const isRecent = !Number.isFinite(windowMs) || windowMs <= 0
+        || !Number.isFinite(atMs)
+        || (nowMs - atMs) <= windowMs;
+      if (isRecent) {
+        recentHops += 1;
+        const fp = String(selfEntry.fromProvider ?? "").trim().toLowerCase();
+        const tp = String(selfEntry.toProvider ?? "").trim().toLowerCase();
+        if (fp) triedProviders.add(fp);
+        if (tp) triedProviders.add(tp);
+        if (fp && tp && fp === tp) sameProviderHops += 1;
+        addModel(fp, selfEntry.fromModel);
+        addModel(tp, selfEntry.toModel);
+      }
+    }
     return {
       ancestors,
       totalHops: ancestors.size,

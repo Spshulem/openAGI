@@ -734,6 +734,10 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       }
     }
   }
+  const parentAgentId = typeof agent.labels?.["paseo.parent-agent-id"] === "string" && agent.labels["paseo.parent-agent-id"].trim()
+    ? clampText(agent.labels["paseo.parent-agent-id"].trim(), 120)
+    : null;
+  const isBackgroundSubagent = Boolean(agent.background === true || parentAgentId);
   const paseoLabels = Array.isArray(workspaceMeta?.labels)
     ? workspaceMeta.labels.filter((l) => typeof l === "string" && l.trim()).slice(0, 8)
     : [];
@@ -762,6 +766,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       : ["running", "idle", "error"].includes(agent.status) ? agent.status
       : (sleepingActive && !agent.archivedAt && agent.status === "closed") ? "idle" : "unknown",
     archived: Boolean(agent.archivedAt),
+    ...(isBackgroundSubagent ? { watchOnly: true } : {}),
     excluded: agent.archivedAt ? "closed"
       : (agent.status === "closed" && !sleepingActive) ? "closed"
       : !historyKnown ? "history-unavailable" : null,
@@ -789,6 +794,9 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       ...(availableModes.length ? { paseoAvailableModes: availableModes } : {}),
       aliases, createdAt: agent.createdAt ?? null, updatedAt: agent.updatedAt, blockedOnOwner: hasBlockingPermission,
       ...(!agent.archivedAt && agent.status === "closed" ? { paseoClosed: true } : {}),
+      ...(agent.background === true ? { paseoBackground: true } : {}),
+      ...(parentAgentId ? { parentAgentId } : {}),
+      ...(isBackgroundSubagent ? { isSubagent: true } : {}),
       ...(silentStuck ? { silentStuck: true } : {}),
       ...(interruptedTurn ? { abortReason: interruptedTurn.abortReason, abortedAt: interruptedTurn.abortedAt, interruptedTool: true } : {}),
       ...(firstOwner?.item?.text ? { firstUserText: clampText(stripAgentInternalMarkup(redactSecrets(firstOwner.item.text)), 400) } : {}),
