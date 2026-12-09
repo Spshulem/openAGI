@@ -2567,7 +2567,7 @@ function retireGoalContinuations(tasks, link) {
 // text someone else wrote (memory hits, a read transcript), the owner's own
 // typed message must state a rule/policy correction, or explicitly assent
 // ("yes") to a standing-rule proposal made by the Supervisor in that same chat.
-const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy)\b/i;
+const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy|every\s+(?:day|morning|evening|night|week|month|\d+\s*(?:hours?|days?|weeks?))|daily|weekly|starting\s+(?:with\s+)?now|monitor\s+(?:all|these|those|every)|keep\s+track(?:ing)?|track\s+(?:all|these|those|every))\b/i;
 const SUPERVISOR_RULE_PROPOSAL_RE = /\b(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:save|remember|update|correct|change|record)\s+(?:that|this|it)?\s*(?:as\s+a\s+)?(?:standing\s+)?rules?\b/i;
 function requireProcedureAuthor(slug, context) {
   if (String(slug).startsWith(SUPERVISOR_SKILL_PREFIX) && !ownerAuthorsProcedure(context, isOwnerPrincipal(context?.__owner))) {

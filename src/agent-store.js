@@ -93,6 +93,8 @@ export class FileBackedAgentStore extends InMemoryAgentStore {
     this.agentsPath = path.join(this.dir, "agents.json");
     this.sessionsDir = path.join(this.dir, "sessions");
     this.archivesDir = path.join(this.dir, "session-archives");
+    this._sessionCache = new Map();
+    this._sessionCacheMax = 32;
     this.maxActiveMessages = options.maxActiveMessages ?? 2000;
     this.retainedMessages = options.retainedMessages ?? 1000;
     // Sized above MAX_IMAGE_MESSAGE_BODY (30 MB) so a valid 20-image Supervisor
@@ -166,17 +168,67 @@ export class FileBackedAgentStore extends InMemoryAgentStore {
     return path.join(this.sessionsDir, `${safeFilename(sessionId)}.json`);
   }
 
+  _cloneCachedSession(session) {
+    if (!session || typeof session !== "object") return session;
+    return {
+      ...session,
+      messages: Array.isArray(session.messages) ? [...session.messages] : [],
+      metadata: session.metadata && typeof session.metadata === "object" ? { ...session.metadata } : {}
+    };
+  }
+
+  _setSessionCache(filePath, stat, session) {
+    if (!stat || !session) return;
+    if (this._sessionCache.has(filePath)) this._sessionCache.delete(filePath);
+    this._sessionCache.set(filePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      session: this._cloneCachedSession(session)
+    });
+    while (this._sessionCache.size > this._sessionCacheMax) {
+      const oldestKey = this._sessionCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._sessionCache.delete(oldestKey);
+    }
+  }
+
+  _readCachedSession(filePath, fallback) {
+    let stat = null;
+    try {
+      stat = fs.statSync(filePath);
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        this._sessionCache.delete(filePath);
+        return fallback;
+      }
+      throw error;
+    }
+    if (stat.size > this.maxSessionBytes) {
+      this._sessionCache.delete(filePath);
+      throw Object.assign(new Error("Session history is too large to load safely. It has not been changed; archive and repair it first."), { code: "SESSION_TOO_LARGE" });
+    }
+    const cached = this._sessionCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return this._cloneCachedSession(cached.session);
+    }
+    const raw = readJsonFile(filePath, fallback);
+    if (!raw) return fallback;
+    const sanitized = sanitizeSessionFile(filePath, raw);
+    let postStat = stat;
+    try { postStat = fs.statSync(filePath); } catch { /* ignore */ }
+    this._setSessionCache(filePath, postStat, sanitized);
+    return this._cloneCachedSession(sanitized);
+  }
+
   getSession(sessionId) {
     const filePath = this.sessionPath(sessionId);
-    this.assertSessionSize(filePath);
-    const session = readJsonFile(filePath, {
+    return this._readCachedSession(filePath, {
       id: sessionId,
       createdAt: nowIso(),
       updatedAt: nowIso(),
       messages: [],
       metadata: {}
     });
-    return sanitizeSessionFile(filePath, session);
   }
 
   saveSession(session) {
@@ -216,7 +268,14 @@ export class FileBackedAgentStore extends InMemoryAgentStore {
       // replay uses the same content-addressed chunk, not a duplicate archive.
       if (!fs.existsSync(archive)) writeJsonAtomic(archive, chunk);
     }
-    writeTextAtomic(this.sessionPath(session.id), serialized);
+    const filePath = this.sessionPath(session.id);
+    writeTextAtomic(filePath, serialized);
+    try {
+      const stat = fs.statSync(filePath);
+      this._setSessionCache(filePath, stat, persisted);
+    } catch {
+      this._sessionCache.delete(filePath);
+    }
   }
 
   // Messages rotated out of the active file by saveSession, oldest first.
@@ -275,7 +334,7 @@ export class FileBackedAgentStore extends InMemoryAgentStore {
           lastMessage: "History is too large to load safely. The original file is preserved." });
         continue;
       }
-      const session = sanitizeSessionFile(filePath, readJsonFile(filePath, null));
+      const session = this._readCachedSession(filePath, null);
       if (session) {
         entries.push({
           id: session.id,
