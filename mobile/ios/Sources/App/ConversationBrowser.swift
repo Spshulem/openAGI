@@ -113,16 +113,27 @@ struct ConversationBrowser: View {
     }
 
     private var pinnedProjectKeys: Set<String> {
-        Set(
+        var keys = Set(
             hierarchyProjects
                 .filter(\.pinned)
                 .map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).lowercased() }
                 .filter { !$0.isEmpty && $0 != "general" }
         )
+        for proj in model.latestFleetPortfolio?.projects ?? [] where proj.pinned == true {
+            let key = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo).lowercased()
+            if !key.isEmpty && key != "general" {
+                keys.insert(key)
+            }
+        }
+        return keys
     }
 
     private var preferredProjectDisplayNames: [String] {
-        hierarchyProjects.map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo) }
+        var names = hierarchyProjects.map { SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo) }
+        for proj in model.latestFleetPortfolio?.projects ?? [] {
+            names.append(SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo))
+        }
+        return names
     }
 
     private var projectChannels: [SupervisorChannelSummary] {
@@ -145,8 +156,9 @@ struct ConversationBrowser: View {
         for proj in hierarchyProjects {
             let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
             let key = norm.lowercased()
+            let isPinnedProject = proj.pinned || pinnedKeys.contains(key)
             let hasSessions = proj.counts.total > 0 || proj.counts.running > 0 || proj.needsYouCount > 0 || proj.themes.contains(where: { !$0.sessions.isEmpty })
-            guard key != "general", (showEmptyProjects || hasSessions), seen.insert(key).inserted else { continue }
+            guard key != "general", (showEmptyProjects || isPinnedProject || hasSessions), seen.insert(key).inserted else { continue }
             let canonical = displayMap[key] ?? norm
             base.append(SupervisorChannelSummary(
                 id: "project:\(key)",
@@ -155,18 +167,39 @@ struct ConversationBrowser: View {
                 waitingCount: proj.needsYouCount,
                 runningCount: proj.counts.running,
                 totalCount: proj.counts.total,
-                isPinned: proj.pinned || pinnedKeys.contains(key)
+                isPinned: isPinnedProject
+            ))
+        }
+        for proj in model.latestFleetPortfolio?.projects ?? [] {
+            let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
+            let key = norm.lowercased()
+            let isPinnedProject = (proj.pinned == true) || pinnedKeys.contains(key)
+            let hasSessions = proj.counts.total > 0 || proj.counts.running > 0 || proj.counts.needsYou > 0 || proj.counts.activeWork > 0
+            guard key != "general", (showEmptyProjects || isPinnedProject || hasSessions), seen.insert(key).inserted else { continue }
+            let canonical = displayMap[key] ?? norm
+            base.append(SupervisorChannelSummary(
+                id: "project:\(key)",
+                kind: .project(canonical),
+                displayName: "# \(canonical)",
+                waitingCount: proj.counts.needsYou + proj.counts.orphanedNeedsHuman,
+                runningCount: proj.counts.running,
+                totalCount: proj.counts.total,
+                isPinned: isPinnedProject
             ))
         }
         let filtered = showEmptyProjects
             ? base
-            : base.filter { $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
+            : base.filter { $0.isPinned || $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
         return filtered.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
             if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
+    }
+
+    private var pinnedProjectChannels: [SupervisorChannelSummary] {
+        projectChannels.filter(\.isPinned)
     }
 
     private func mergedSubchannels(forProject projName: String) -> [SupervisorSubchannelSummary] {
@@ -221,6 +254,9 @@ struct ConversationBrowser: View {
 
             if showsWorkspaceChannels && search.isEmpty {
                 workspaceChannelsSection
+                if !pinnedProjectChannels.isEmpty {
+                    pinnedProjectsSection
+                }
                 projectsSection
             }
 
@@ -330,6 +366,7 @@ struct ConversationBrowser: View {
                 if let hierarchy = try? await model.client.fleetHierarchy(limit: 60) {
                     model.latestFleetHierarchy = hierarchy
                 }
+                await model.refreshPortfolio(force: true)
             }
         }
         .task {
@@ -341,6 +378,7 @@ struct ConversationBrowser: View {
                 if let hierarchy = try? await model.client.fleetHierarchy(limit: 60) {
                     model.latestFleetHierarchy = hierarchy
                 }
+                await model.refreshPortfolio()
             }
         }
         .alert("New OpenAGI Project", isPresented: $showingNewProjectAlert) {
@@ -507,6 +545,12 @@ struct ConversationBrowser: View {
                 badge: fleetCards.isEmpty ? nil : "\(fleetCards.count)",
                 badgeTint: Theme.caution
             )
+            channelButton(
+                .projects,
+                title: "Projects",
+                systemImage: "folder",
+                badge: projectChannels.isEmpty ? nil : "\(projectChannels.count)"
+            )
             channelButton(.tasks, title: "Tasks", systemImage: "checklist", badge: nil)
             channelButton(
                 .sessions,
@@ -544,6 +588,36 @@ struct ConversationBrowser: View {
         case .readyToReview: return "checkmark.circle"
         case .working: return "record.circle"
         case .done: return "checkmark.circle"
+        }
+    }
+
+    private var pinnedProjectsSection: some View {
+        let pinned = pinnedProjectChannels
+        return Section {
+            ForEach(pinned) { ch in
+                let projName: String = {
+                    if case let .project(name) = ch.kind { return name }
+                    return ch.displayName
+                }()
+                projectRowButton(
+                    .project(projName),
+                    name: projName,
+                    isPinned: true,
+                    waitingCount: ch.waitingCount,
+                    totalCount: ch.totalCount
+                )
+                .id("pinned-\(ch.id)")
+            }
+        } header: {
+            HStack(spacing: 4) {
+                Text("Pinned")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.muted)
+                Spacer()
+                Text("\(pinned.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+            }
         }
     }
 

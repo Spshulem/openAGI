@@ -66,10 +66,13 @@ final class AppModel {
     private(set) var clarificationsError: String?
     private(set) var isRefreshingInbox = false
     private(set) var isRefreshingFleet = false
+    private(set) var isRefreshingPortfolio = false
     private let workspaceCache: WorkspaceCache
     @ObservationIgnored private var taskRefreshes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inboxRefresh: Task<Void, Never>?
     @ObservationIgnored private var fleetRefresh: Task<Void, Never>?
+    @ObservationIgnored private var portfolioRefresh: Task<Void, Never>?
+    @ObservationIgnored private var portfolioFetchedAt: Date?
     @ObservationIgnored private var completionDrainTask: Task<Void, Never>?
 
     // Plain UI state, not persisted -- which tab RootTabView's `TabView` is
@@ -92,6 +95,12 @@ final class AppModel {
         didSet {
             guard !isUpdatingFleetCache, latestFleetHierarchy != oldValue else { return }
             persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
+        }
+    }
+    var latestFleetPortfolio: FleetPortfolio? = nil {
+        didSet {
+            guard !isUpdatingFleetCache, latestFleetPortfolio != oldValue else { return }
+            persistPortfolioSnapshot(latestFleetPortfolio)
         }
     }
     // In-memory cache of coding thread transcripts and session settings so
@@ -136,6 +145,7 @@ final class AppModel {
         self.workspace = cachedWorkspace
         self.latestFleetState = cachedWorkspace.fleetState
         self.latestFleetHierarchy = cachedWorkspace.fleetHierarchy
+        self.latestFleetPortfolio = cachedWorkspace.fleetPortfolio
         self.pendingActionsCount = cachedWorkspace.pendingActions?.count ?? 0
         self.clarificationsCount = cachedWorkspace.clarifications?.count ?? 0
         self.agentChat = ChatConversation(thread: .agent, client: client,
@@ -205,8 +215,9 @@ final class AppModel {
         async let tasksRefresh: Void = refreshTasks(queue: .user, force: true)
         async let agentTasksRefresh: Void = refreshTasks(queue: .agent, force: true)
         async let fleetSync: Void = refreshFleet(force: true)
+        async let portfolioSync: Void = refreshPortfolio(force: true)
         await refreshToday()
-        _ = await (inboxRefresh, tasksRefresh, agentTasksRefresh, fleetSync)
+        _ = await (inboxRefresh, tasksRefresh, agentTasksRefresh, fleetSync, portfolioSync)
     }
 
     func refreshToday() async {
@@ -308,11 +319,47 @@ final class AppModel {
         await running.value
     }
 
+    func refreshPortfolio(force: Bool = false) async {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        if let running = portfolioRefresh {
+            await running.value
+            return
+        }
+        if !force, latestFleetPortfolio != nil,
+           let fetchedAt = portfolioFetchedAt,
+           Date().timeIntervalSince(fetchedAt) < 25 {
+            return
+        }
+        let running = Task {
+            isRefreshingPortfolio = true
+            defer {
+                isRefreshingPortfolio = false
+                portfolioRefresh = nil
+            }
+            if let fresh = try? await client.fleetPortfolio(limit: 60) {
+                guard isActive, !Task.isCancelled else { return }
+                portfolioFetchedAt = Date()
+                isUpdatingFleetCache = true
+                latestFleetPortfolio = fresh
+                isUpdatingFleetCache = false
+                persistPortfolioSnapshot(fresh)
+            }
+        }
+        portfolioRefresh = running
+        await running.value
+    }
+
     private func persistFleetSnapshot(state: FleetState?, hierarchy: FleetHierarchyResponse?, fetchedAt: Date) {
         guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
         workspace.fleetState = state
         workspace.fleetHierarchy = hierarchy
         workspace.fleetFetchedAt = fetchedAt
+        try? workspaceCache.save(workspace)
+    }
+
+    private func persistPortfolioSnapshot(_ portfolio: FleetPortfolio?) {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        workspace.fleetPortfolio = portfolio
         try? workspaceCache.save(workspace)
     }
 
@@ -542,6 +589,7 @@ final class AppModel {
         taskRefreshes.values.forEach { $0.cancel() }
         inboxRefresh?.cancel()
         fleetRefresh?.cancel()
+        portfolioRefresh?.cancel()
         completionDrainTask?.cancel()
         stopEventStream()
     }
