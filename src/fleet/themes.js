@@ -2,8 +2,9 @@
 // Scoped Project Supervisor hierarchy, and Manager-Level Goal Dispatch
 // ("Go work on <feature> in <project>").
 
+import path from "node:path";
 import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
-import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, resolveSessionSpawnLocation, startPaseoSession } from "./coordinator.js";
 import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
@@ -434,6 +435,54 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
     }
     if (bucket.matchers.length) {
       customProjectsWithMatchers.push(bucket);
+    }
+  }
+
+  // Register projects & workspaces already tracked in the native OpenAGI CodingStore
+  // so goal dispatch and project hierarchy work natively even without Paseo.
+  const codingStoreForHierarchy = supervisor?.deps?.codingStore
+    ?? supervisor?.codingStore
+    ?? supervisor?.runtime?.codingStore
+    ?? supervisor?.deps?.getCodingStore?.({ create: false })
+    ?? supervisor?.runtime?.getCodingStore?.({ create: false })
+    ?? null;
+  if (codingStoreForHierarchy && typeof codingStoreForHierarchy.listProjects === "function") {
+    const codingProjects = codingStoreForHierarchy.listProjects({ includeArchived: Boolean(includeArchived) }) ?? [];
+    const codingWorkspaces = typeof codingStoreForHierarchy.listWorkspaces === "function"
+      ? (codingStoreForHierarchy.listWorkspaces() ?? [])
+      : [];
+    for (const cp of codingProjects) {
+      if (!cp?.name || isGarbageProjectName(cp.name)) continue;
+      if (!projectMatchesFilter(cp.name) && !(cp.repoSlug && projectMatchesFilter(cp.repoSlug))) continue;
+      const pWorkspaces = codingWorkspaces.filter((w) => w?.projectId === cp.projectId && w?.cwd);
+      const primaryWs = pWorkspaces.find((w) => w.kind !== "direct_worktree") ?? pWorkspaces[0] ?? null;
+      const rootFallback = Array.isArray(cp.roots)
+        ? cp.roots.map((r) => {
+            const s = String(r ?? "").trim();
+            const idx = s.indexOf(":");
+            return idx > 0 && s[idx + 1] === "/" ? s.slice(idx + 1) : s;
+          }).find(Boolean) ?? null
+        : null;
+      const preferredCwd = primaryWs?.cwd ?? rootFallback;
+      const hostId = primaryWs?.hostNodeId ?? "local";
+      const bucket = ensureWorkspaceBucket(cp.name, {
+        repo: cp.repoSlug ?? null,
+        ...(preferredCwd ? {
+          defaultTarget: { cwd: preferredCwd, serverId: hostId, hostLabel: hostId },
+          hosts: [{ serverId: hostId, label: hostId, preferredCwd, isPaseo: false }]
+        } : {}),
+        source: "openagi"
+      });
+      for (const w of pWorkspaces) {
+        if (!w?.cwd) continue;
+        const wHost = w.hostNodeId || "local";
+        if (!bucket.hosts.some((h) => h.serverId === wHost && h.preferredCwd === w.cwd)) {
+          bucket.hosts.push({ serverId: wHost, label: wHost, preferredCwd: w.cwd, isPaseo: false });
+        }
+        if (!bucket.defaultTarget?.cwd) {
+          bucket.defaultTarget = { cwd: w.cwd, serverId: wHost, hostLabel: wHost };
+        }
+      }
     }
   }
   customProjectsWithMatchers.sort((a, b) =>
@@ -1338,6 +1387,9 @@ export async function dispatchManagerGoal(
     mode = "auto",
     targetKey = null,
     serverId = null,
+    hostNodeId = null,
+    location = null,
+    runtime = null,
     cwd = null,
     provider = null,
     model = null,
@@ -1487,6 +1539,23 @@ export async function dispatchManagerGoal(
       factory
     });
     targetProject = resolveTargetProject(withArchived.projects, project, cleanGoal);
+  }
+  if (!targetProject && cwd && resolveSessionSpawnLocation(supervisor, { location, runtime, probeCreate: false }) === "openagi") {
+    const cleanCwd = String(cwd).trim().replace(/\/+$/, "") || "/";
+    const derivedName = (typeof project === "string" && project.trim())
+      ? project.trim()
+      : (path.basename(cleanCwd) || "General");
+    const hostId = (typeof hostNodeId === "string" && hostNodeId.trim()) ? hostNodeId.trim() : "local";
+    targetProject = {
+      id: slugify(derivedName),
+      name: derivedName,
+      supervisorTitle: `${derivedName} Supervisor`,
+      repo: null,
+      themes: [],
+      referencedPrs: [],
+      hosts: [{ serverId: hostId, label: hostId, preferredCwd: cleanCwd, isPaseo: false }],
+      defaultTarget: { cwd: cleanCwd, serverId: hostId, hostLabel: hostId }
+    };
   }
   if (!targetProject) {
     const available = hierarchy.projects.slice(0, 8).map((p) => p.name).join(", ");
@@ -1961,8 +2030,12 @@ export async function dispatchManagerGoal(
   const created = await (typeof supervisor?.startPaseoSession === "function"
     ? supervisor.startPaseoSession({
         workspace: targetProject.name,
+        project: targetProject.name,
         cwd: resolvedCwd,
         serverId: resolvedServerId,
+        ...(hostNodeId ? { hostNodeId } : {}),
+        ...(location ? { location } : {}),
+        ...(runtime ? { runtime } : {}),
         title: suggestedTitle,
         prompt: cleanGoal,
         provider,
@@ -1975,8 +2048,12 @@ export async function dispatchManagerGoal(
       })
     : startPaseoSession(supervisor, {
         workspace: targetProject.name,
+        project: targetProject.name,
         cwd: resolvedCwd,
         serverId: resolvedServerId,
+        ...(hostNodeId ? { hostNodeId } : {}),
+        ...(location ? { location } : {}),
+        ...(runtime ? { runtime } : {}),
         title: suggestedTitle,
         prompt: cleanGoal,
         provider,

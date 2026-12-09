@@ -2017,6 +2017,12 @@ export function buildSupervisorDeck(
       cadence: prefs.cadence,
       checkinCooldownMinutes: prefs.checkinCooldownMinutes,
       checkinFormat: prefs.checkinFormat,
+      defaultAgentLocation: prefs.defaultAgentLocation ?? "openagi",
+      defaultAgentHost: prefs.defaultAgentHost ?? null,
+      defaultProvider: prefs.defaultProvider,
+      defaultPermissionMode: prefs.defaultPermissionMode,
+      defaultEffort: prefs.defaultEffort,
+      defaultModels: { ...prefs.defaultModels },
       autoSlices: { ...prefs.autoSlices }
     },
     autonomy,

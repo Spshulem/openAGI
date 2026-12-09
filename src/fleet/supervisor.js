@@ -41,7 +41,7 @@ import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-qu
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
-import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
 import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
 import { auditOpenPrs } from "./pr-audit.js";
@@ -7930,6 +7930,14 @@ export class FleetSupervisor {
     return entry;
   }
 
+  async startSession(options = {}) {
+    return startSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
+  }
+
+  async startNativeCodingSession(options = {}) {
+    return startNativeCodingSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
+  }
+
   async startPaseoSession(options = {}) {
     return startPaseoSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
@@ -7941,6 +7949,9 @@ export class FleetSupervisor {
     workspace = null,
     cwd = null,
     serverId = null,
+    hostNodeId = null,
+    location = null,
+    runtime = null,
     provider = null,
     model = null,
     effort = null,
@@ -7982,8 +7993,12 @@ export class FleetSupervisor {
       || (task.description ? `${task.title}\n\n${task.description}` : task.title);
     const session = await this.startPaseoSession({
       workspace: workspace || project || task.sourceMeta?.project || null,
+      project: project || workspace || task.sourceMeta?.project || null,
       cwd: cwd || null,
       serverId: serverId || null,
+      ...(hostNodeId ? { hostNodeId } : {}),
+      ...(location ? { location } : {}),
+      ...(runtime ? { runtime } : {}),
       title: task.title,
       provider: provider || null,
       model: model || null,
@@ -7992,7 +8007,7 @@ export class FleetSupervisor {
       prompt: sessionPrompt.slice(0, 4000)
     });
     if (session?.status === "blocked") {
-      throw new Error(session?.delivery?.detail || "Existing Paseo session blocked delivery; task not claimed.");
+      throw new Error(session?.delivery?.detail || "Existing session blocked delivery; task not claimed.");
     }
 
     const nowMs = this.now();
@@ -8005,7 +8020,7 @@ export class FleetSupervisor {
     const actor = [session.provider || provider, session.model || model]
       .filter((v) => typeof v === "string" && v.trim())
       .join(" · ")
-      || "paseo";
+      || (session.location === "openagi" ? "openagi" : "paseo");
     const resolvedProject = project || session.workspace || deriveCardProject({ workspace: session.workspace }, { cwd: session.cwd });
 
     const updatedTask = taskStore.update(task.id, {

@@ -19,12 +19,13 @@ import {
   isBatchTransportFailure,
   isFinishedNoticeCard,
   normalizeBatchCardsInput,
+  resolveSessionSpawnLocation,
   runCardActionBounded,
   selectBatchTargetCards
 } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
-import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
+import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
 import { registerVoiceTools } from "./voice-tools.js";
 import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
 import {
@@ -215,6 +216,8 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         cadence: state.preferences.cadence ?? "balanced",
         checkinCooldownMinutes: state.preferences.checkinCooldownMinutes ?? null,
         checkinFormat: state.preferences.checkinFormat ?? null,
+        defaultAgentLocation: state.preferences.defaultAgentLocation ?? "openagi",
+        defaultAgentHost: state.preferences.defaultAgentHost ?? null,
         defaultProvider: state.preferences.defaultProvider ?? "claude",
         defaultPermissionMode: state.preferences.defaultPermissionMode ?? "bypass",
         defaultEffort: state.preferences.defaultEffort ?? "high",
@@ -528,7 +531,7 @@ export function registerFleetTools(registry, supervisor) {
       return outcome;
     } });
   if (typeof supervisor.updatePreferences === "function") registry.register({ name: "fleet_preferences", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, per-category standing confirmation rules (`autoApproveCategories`: set `session_messaging`, `session_launch`, `active_work`, or `card_triage` to `'auto'` when the owner says 'don't ask me again for X', `'ask'` for 'always ask me before X', or `'default'`; Hard Red Lines — merges, deploys, external customer sends, spend, deleting data, credentials, app restarts, self-fixes, and preference/category changes — are never auto-approvable), or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, autoApprove, and autoApproveCategories so you never overwrite existing owner policy.",
+    description: "Update the owner's Supervisor & coding session preferences: default agent location (`defaultAgentLocation`: 'openagi' for native OpenAGI coding agents [default] or 'paseo' for Paseo), default agent host (`defaultAgentHost`: host node ID, 'local', or null), notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default model/provider/permission mode, autoApprove mode, per-category standing confirmation rules (`autoApproveCategories`: set `session_messaging`, `session_launch`, `active_work`, or `card_triage` to `'auto'` when the owner says 'don't ask me again for X', `'ask'` for 'always ask me before X', or `'default'`; Hard Red Lines — merges, deploys, external customer sends, spend, deleting data, credentials, app restarts, self-fixes, and preference/category changes — are never auto-approvable), or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, autoApprove, and autoApproveCategories so you never overwrite existing owner policy.",
     parameters: {
       type: "object",
       properties: {
@@ -551,6 +554,8 @@ export function registerFleetTools(registry, supervisor) {
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
+        defaultAgentLocation: { type: "string", enum: [...AGENT_LOCATIONS], description: "Default runtime location for newly spawned coding sessions ('openagi' = OpenAGI native direct coding agents [default], 'paseo' = Paseo sessions)." },
+        defaultAgentHost: { type: ["string", "null"], maxLength: 120, description: "Optional default host node ID (or 'local', null = auto/local) for newly spawned coding agents." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
         defaultPermissionMode: { type: "string", enum: ["bypass", "auto", "ask"], description: "Default permission mode for newly started Paseo sessions ('bypass' = bypassPermissions / full-access)" },
         defaultEffort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Default reasoning effort for newly started Paseo sessions (defaults to 'high' so sessions never silently drop to 'medium')" },
@@ -647,21 +652,23 @@ export function registerFleetTools(registry, supervisor) {
       workspace: typeof args?.workspace === "string" ? args.workspace.trim() : null,
       limit: Number.isInteger(args?.limit) ? args.limit : 15
     }) });
-  if (typeof supervisor.startPaseoSession === "function") registry.register({ name: "fleet_start_session", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Reuse-first Paseo session launcher: before spawning a new chat, prefer `fleet_search` or `fleet_dispatch_goal` to check for an existing session with relevant context. By default (`forceNew: false`), `fleet_start_session` checks active, idle, and wakeable sleeping Paseo sessions in the target workspace/project for matching PRs, titles, continuations, or strong contextual overlap and reuses the best match instead of spawning a duplicate chat. Pass `forceNew: true` ONLY when you intentionally need a separate parallel session. Always picks a healthy ready provider/model and sends the initial prompt (plus any attached images). NEVER use computer-use tools to create a Paseo chat; always use this tool.",
+  if (typeof supervisor.startPaseoSession === "function" || typeof supervisor.startSession === "function") registry.register({ name: "fleet_start_session", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
+    description: "Reuse-first coding session launcher: new sessions default to `preferences.defaultAgentLocation` (OpenAGI native coding agents by default, or Paseo when selected or overridden via `location`). Before spawning a new chat, prefer `fleet_search` or `fleet_dispatch_goal` to check for an existing session with relevant context. By default (`forceNew: false`), `fleet_start_session` checks active, idle, and wakeable sessions in the target workspace/project for matching PRs, titles, continuations, or strong contextual overlap and reuses the best match instead of spawning a duplicate chat. Pass `forceNew: true` ONLY when you intentionally need a separate parallel session. Always picks a healthy ready provider/model and sends the initial prompt (plus any attached images). NEVER use computer-use tools to create a coding chat; always use this tool.",
     parameters: {
       type: "object",
       properties: {
-        fromThreadKey: { type: "string", maxLength: KEY_MAX, description: "Optional existing thread key (e.g. paseo:<serverId>.<agentId>) whose exact host and workspace directory the new Paseo chat should be created inside." },
+        fromThreadKey: { type: "string", maxLength: KEY_MAX, description: "Optional existing thread key (e.g. coding:<chatId> or paseo:<serverId>.<agentId>) whose exact host and workspace directory the new chat should be created inside." },
         workspace: { type: "string", maxLength: 160, description: "Optional workspace/project name (auto-inferred from prompt or primary workspace when omitted)" },
         cwd: { type: "string", maxLength: 400 },
         serverId: { type: "string", maxLength: 120 },
+        hostNodeId: { type: "string", maxLength: 120, description: "Optional OpenAGI host node ID (or 'local'; defaults to preferences.defaultAgentHost or local node)." },
+        location: { type: "string", enum: ["openagi", "paseo", "auto"], description: "Optional runtime location override ('openagi' = OpenAGI native agent, 'paseo' = Paseo session, 'auto' = follow preferences.defaultAgentLocation, which defaults to 'openagi')." },
         title: { type: "string", maxLength: 120 },
         provider: { type: "string", maxLength: 80, description: "Optional provider ('claude', 'codex', 'antigravity', or 'provider/model'; defaults to owner preference 'claude')" },
         model: { type: "string", maxLength: 120, description: "Optional model name or alias (defaults to 'claude-opus-5-5' for Claude, 'gpt-6.2-sol' for Codex)" },
         effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning/thinking effort level" },
-        modeId: { type: "string", maxLength: 60, description: "Optional Paseo permission mode override (defaults to 'bypassPermissions' on Claude, 'full-access' on Codex and Antigravity unless specified; put orchestrator/swarm instructions in `prompt` rather than passing an unsupported modeId)" },
-        forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new Paseo chat (use when starting separate parallel work or when the owner explicitly requests a fresh or specific-provider session)." },
+        modeId: { type: "string", maxLength: 60, description: "Optional permission mode override (e.g. 'accept-edits' for OpenAGI native, or 'bypassPermissions' / 'full-access' for Paseo)" },
+        forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new coding chat (use when starting separate parallel work or when the owner explicitly requests a fresh or specific-provider session)." },
         prompt: { type: "string", minLength: 1, maxLength: 4000 },
         attachRecentImages: { type: "boolean", description: "Attach image(s) from an earlier turn in this conversation when none were attached on this turn." }
       },
@@ -670,16 +677,21 @@ export function registerFleetTools(registry, supervisor) {
     },
     prepareApprovalArgs: (args) => fleetStartSessionTarget(supervisor, args),
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
-    approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.prompt, args.attachRecentImages === true])}`,
-    summarize: (args) => `Start Paseo session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}${args.forceNew ? " [force new]" : ""}:\n${clip(args.prompt, 240)}`,
+    approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.prompt, args.attachRecentImages === true])}`,
+    summarize: (args) => `Start ${args.resolvedLocation === "openagi" ? "OpenAGI" : "Paseo"} session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}${args.forceNew ? " [force new]" : ""}:\n${clip(args.prompt, 240)}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = resolveFleetTurnImages(args, context);
-      return supervisor.startPaseoSession({
+      const startFn = typeof supervisor.startPaseoSession === "function"
+        ? supervisor.startPaseoSession.bind(supervisor)
+        : supervisor.startSession.bind(supervisor);
+      return startFn({
         fromThreadKey: args.fromThreadKey ?? null,
         workspace: args.workspace ?? null,
         cwd: args.cwd ?? null,
         serverId: args.serverId ?? null,
+        ...(args.hostNodeId ? { hostNodeId: args.hostNodeId } : {}),
+        ...(args.location ? { location: args.location } : {}),
         title: args.title ?? null,
         provider: args.provider ?? null,
         model: args.model ?? null,
@@ -1080,7 +1092,7 @@ export function registerFleetTools(registry, supervisor) {
       limit: Number.isInteger(args?.limit) ? args.limit : 40
     }) });
   if (typeof supervisor.dispatchGoal === "function") registry.register({ name: "fleet_dispatch_goal", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Manager-level goal dispatch inside a project/workspace ('Go work on <feature/bug> in <project>'): scans existing sessions + recent Paseo chat histories + OpenAI `/v1/decisions` (`gpt-6-luna`) to find if an existing session already owns that workstream (waking or routing to it if yes, forwarding any attached images) or spawns a new Paseo coding session in the project's canonical directory if no existing session owns it.",
+    description: "Manager-level goal dispatch inside a project/workspace ('Go work on <feature/bug> in <project>'): scans existing sessions + recent chat histories + OpenAI `/v1/decisions` (`gpt-6-luna`) to find if an existing session already owns that workstream (waking or routing to it if yes, forwarding any attached images) or spawns a new coding session in the project's canonical directory. Newly spawned sessions default to `preferences.defaultAgentLocation` (OpenAGI native coding agents by default, or Paseo when selected or overridden via `location`).",
     parameters: {
       type: "object",
       properties: {
@@ -1090,6 +1102,8 @@ export function registerFleetTools(registry, supervisor) {
         mode: { type: "string", enum: ["auto", "force_new"], description: "'auto' (default) routes to matching session or creates a new one; 'force_new' always creates a fresh session" },
         targetKey: { type: "string", maxLength: KEY_MAX, description: "Optional explicit session key to route to" },
         serverId: { type: "string", maxLength: 120 },
+        hostNodeId: { type: "string", maxLength: 120, description: "Optional OpenAGI host node ID (or 'local') when spawning a native OpenAGI session." },
+        location: { type: "string", enum: ["openagi", "paseo", "auto"], description: "Optional runtime location override ('openagi' = OpenAGI native agent, 'paseo' = Paseo session, 'auto' = follow preferences.defaultAgentLocation, which defaults to 'openagi')." },
         cwd: { type: "string", maxLength: 400 },
         provider: { type: "string", maxLength: 80 },
         model: { type: "string", maxLength: 120, description: "Optional model name or alias (e.g. 'gpt-6.2-sol', 'sol 6-2')" },
@@ -1103,7 +1117,7 @@ export function registerFleetTools(registry, supervisor) {
     confirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
     scrutinyConfirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
-    approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
+    approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
       if (args?.pinnedAction === "blocked_waiting_session") {
@@ -1135,6 +1149,8 @@ export function registerFleetTools(registry, supervisor) {
         goal: args.goal,
         mode: "force_new",
         serverId: args.serverId ?? null,
+        ...(args.hostNodeId ? { hostNodeId: args.hostNodeId } : {}),
+        ...(args.location ? { location: args.location } : {}),
         cwd: args.cwd ?? null,
         provider: args.provider ?? null,
         model: args.model ?? null,
@@ -1952,6 +1968,8 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
   const model = typeof args?.model === "string" && args.model.trim() ? clip(args.model.trim(), 120) : null;
   const effort = typeof args?.effort === "string" && args.effort.trim() ? clip(args.effort.trim(), 40) : null;
   const modeId = typeof args?.modeId === "string" && args.modeId.trim() ? clip(args.modeId.trim(), 60) : null;
+  const location = typeof args?.location === "string" && args.location.trim() ? args.location.trim().toLowerCase() : null;
+  const hostNodeId = typeof args?.hostNodeId === "string" && args.hostNodeId.trim() ? clip(args.hostNodeId.trim(), 120) : null;
 
   if (explicitKey && !forceNew) {
     const validated = await Promise.resolve(fleetTarget(supervisor, { key: explicitKey, message: goal }));
@@ -1970,6 +1988,8 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
     goal,
     mode: "preview",
     serverId: typeof args?.serverId === "string" && args.serverId.trim() ? args.serverId.trim() : null,
+    ...(hostNodeId ? { hostNodeId } : {}),
+    ...(location ? { location } : {}),
     cwd: typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : null,
     provider
   });
@@ -2005,17 +2025,21 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
   if (!cwd) {
     throw new Error(`Could not resolve a target directory for project "${clip(resolvedProject, 80)}".`);
   }
-  const hostSuffix = target.hostLabel || target.serverId ? ` on ${clip(target.hostLabel || target.serverId, 50)}` : "";
+  const resolvedLocation = resolveSessionSpawnLocation(supervisor, { location, probeCreate: false });
+  const runtimeLabel = resolvedLocation === "openagi" ? "OpenAGI" : "Paseo";
+  const hostSuffix = (hostNodeId || target.hostLabel || target.serverId) ? ` on ${clip(hostNodeId || target.hostLabel || target.serverId, 50)}` : "";
   return {
     pinnedAction: "start_new",
     project: resolvedProject,
     ...(target.serverId ? { serverId: target.serverId } : {}),
+    ...(hostNodeId ? { hostNodeId } : {}),
+    ...(location ? { location } : {}),
     cwd,
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     goal,
-    summaryLabel: `Start new Paseo session in ${resolvedProject}${hostSuffix} (${clip(cwd, 80)}):\n${clip(goal, 220)}`
+    summaryLabel: `Start new ${runtimeLabel} session in ${resolvedProject}${hostSuffix} (${clip(cwd, 80)}):\n${clip(goal, 220)}`
   };
 }
 
@@ -2041,11 +2065,14 @@ async function fleetStartSessionTarget(supervisor, args = {}) {
   let workspace = typeof args?.workspace === "string" && args.workspace.trim() ? args.workspace.trim() : null;
   let cwd = typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : null;
   let serverId = typeof args?.serverId === "string" && args.serverId.trim() ? args.serverId.trim() : null;
+  const hostNodeId = typeof args?.hostNodeId === "string" && args.hostNodeId.trim() ? clip(args.hostNodeId.trim(), 120) : null;
+  const location = typeof args?.location === "string" && args.location.trim() ? args.location.trim().toLowerCase() : null;
   const title = typeof args?.title === "string" && args.title.trim() ? clip(args.title.trim(), 120) : null;
   const provider = typeof args?.provider === "string" && args.provider.trim() ? clip(args.provider.trim(), 80) : null;
   const model = typeof args?.model === "string" && args.model.trim() ? clip(args.model.trim(), 120) : null;
   const effort = typeof args?.effort === "string" && args.effort.trim() ? clip(args.effort.trim(), 40) : null;
   const modeId = typeof args?.modeId === "string" && args.modeId.trim() ? clip(args.modeId.trim(), 60) : null;
+  const resolvedLocation = resolveSessionSpawnLocation(supervisor, { location, probeCreate: false });
 
   if (fromThreadKey && (!cwd || !serverId)) {
     const refThread = supervisor?.lastThreads?.get?.(fromThreadKey)
@@ -2069,16 +2096,21 @@ async function fleetStartSessionTarget(supervisor, args = {}) {
     const candidates = (inv?.workspaces ?? []).filter((w) => w?.defaultTarget?.cwd && w?.defaultTarget?.serverId
       && (!serverId || w.hosts?.some((h) => h.serverId === serverId && h.preferredCwd)));
     if (candidates.length === 0) {
-      throw new Error("Provide workspace (e.g. 'bb-recorder') or cwd.");
+      if (resolvedLocation === "openagi") {
+        cwd = supervisor?.config?.paths?.defaultCwd || process.cwd();
+      } else {
+        throw new Error("Provide workspace (e.g. 'bb-recorder') or cwd.");
+      }
+    } else {
+      const hay = `${title ?? ""} ${prompt}`.toLowerCase();
+      const matched = candidates.find((w) => hay.includes(w.name.toLowerCase()) || hay.includes(w.id.toLowerCase())
+        || (w.repo && hay.includes(String(w.repo).split("/").pop().toLowerCase())))
+        ?? candidates.slice().sort((a, b) => ((b.activeCount ?? 0) * 4 + (b.totalChats ?? 0)) - ((a.activeCount ?? 0) * 4 + (a.totalChats ?? 0)))[0];
+      const hostMatch = serverId ? matched.hosts?.find((h) => h.serverId === serverId && h.preferredCwd) : null;
+      workspace = matched.name;
+      serverId = serverId ?? matched.defaultTarget.serverId;
+      cwd = hostMatch?.preferredCwd ?? matched.defaultTarget.cwd;
     }
-    const hay = `${title ?? ""} ${prompt}`.toLowerCase();
-    const matched = candidates.find((w) => hay.includes(w.name.toLowerCase()) || hay.includes(w.id.toLowerCase())
-      || (w.repo && hay.includes(String(w.repo).split("/").pop().toLowerCase())))
-      ?? candidates.slice().sort((a, b) => ((b.activeCount ?? 0) * 4 + (b.totalChats ?? 0)) - ((a.activeCount ?? 0) * 4 + (a.totalChats ?? 0)))[0];
-    const hostMatch = serverId ? matched.hosts?.find((h) => h.serverId === serverId && h.preferredCwd) : null;
-    workspace = matched.name;
-    serverId = serverId ?? matched.defaultTarget.serverId;
-    cwd = hostMatch?.preferredCwd ?? matched.defaultTarget.cwd;
   }
 
   return {
@@ -2086,6 +2118,9 @@ async function fleetStartSessionTarget(supervisor, args = {}) {
     ...(workspace ? { workspace } : {}),
     ...(cwd ? { cwd } : {}),
     ...(serverId ? { serverId } : {}),
+    ...(hostNodeId ? { hostNodeId } : {}),
+    ...(location ? { location } : {}),
+    resolvedLocation,
     ...(title ? { title } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
@@ -2427,6 +2462,21 @@ function fleetPreferenceTarget(args = {}) {
   } else if (typeof args?.checkinFormat === "string" && args.checkinFormat.trim()) {
     patch.checkinFormat = clip(args.checkinFormat.trim(), 600);
     labels.push("checkinFormat=custom");
+  }
+  if (typeof args?.defaultAgentLocation === "string" && args.defaultAgentLocation.trim()) {
+    const loc = args.defaultAgentLocation.trim().toLowerCase();
+    if (!AGENT_LOCATIONS.includes(loc)) {
+      throw new Error("Invalid defaultAgentLocation: use 'openagi' or 'paseo'.");
+    }
+    patch.defaultAgentLocation = loc;
+    labels.push(`defaultAgentLocation=${loc}`);
+  }
+  if (args?.defaultAgentHost === null || args?.defaultAgentHost === "") {
+    patch.defaultAgentHost = null;
+    labels.push("defaultAgentHost=auto");
+  } else if (typeof args?.defaultAgentHost === "string" && args.defaultAgentHost.trim()) {
+    patch.defaultAgentHost = clip(args.defaultAgentHost.trim(), 120);
+    labels.push(`defaultAgentHost=${patch.defaultAgentHost}`);
   }
   if (typeof args?.defaultProvider === "string" && args.defaultProvider.trim()) {
     patch.defaultProvider = args.defaultProvider.trim();
