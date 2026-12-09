@@ -87,12 +87,16 @@ test("createDurableRuntime auto-migrates untouched legacy self-update job on sup
   }));
 
   const prevInv = process.env.INVOCATION_ID;
+  const prevSup = process.env.OPENAGI_SUPERVISED;
   const prevAuto = process.env.OPENAGI_AUTO_UPDATE;
   process.env.INVOCATION_ID = "systemd-unit-test";
+  process.env.OPENAGI_SUPERVISED = "1";
   delete process.env.OPENAGI_AUTO_UPDATE;
   t.after(() => {
     if (prevInv === undefined) delete process.env.INVOCATION_ID;
     else process.env.INVOCATION_ID = prevInv;
+    if (prevSup === undefined) delete process.env.OPENAGI_SUPERVISED;
+    else process.env.OPENAGI_SUPERVISED = prevSup;
     if (prevAuto === undefined) delete process.env.OPENAGI_AUTO_UPDATE;
     else process.env.OPENAGI_AUTO_UPDATE = prevAuto;
   });

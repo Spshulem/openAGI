@@ -365,11 +365,12 @@ export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = 10 * 60_000;
 
 export function isSupervisedLinuxService(env = process.env, platform = process.platform) {
   if (platform !== "linux") return false;
+  if (/^(1|true|yes|on)$/i.test(String(env?.OPENAGI_SUPERVISED ?? ""))) return true;
+  if (env?.CI || env?.GITHUB_ACTIONS || env?.NODE_TEST_CONTEXT) return false;
   return Boolean(
     env?.INVOCATION_ID
     || env?.SYSTEMD_EXEC_PID
     || env?.NOTIFY_SOCKET
-    || /^(1|true|yes|on)$/i.test(String(env?.OPENAGI_SUPERVISED ?? ""))
   );
 }
 
