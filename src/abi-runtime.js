@@ -1604,7 +1604,11 @@ export class AbiRuntime {
       });
     } catch (error) {
       const errMsg = String(error?.message ?? error ?? "unknown error");
-      await this.reportScheduledPromptFailure(job, errMsg);
+      if (typeof this.reportScheduledPromptFailure === "function") {
+        await this.reportScheduledPromptFailure(job, errMsg);
+      } else {
+        await AbiRuntime.prototype.reportScheduledPromptFailure.call(this, job, errMsg);
+      }
       if (error && typeof error === "object") {
         try { error.__cronFailureReported = true; } catch { /* frozen error */ }
       }
@@ -1612,10 +1616,12 @@ export class AbiRuntime {
     }
     await this.deliverScheduledResult(job, result);
     if (result?.stoppedAtProviderFailure) {
-      await this.reportScheduledPromptFailure(
-        job,
-        `provider failure (${result.stoppedAtProviderFailure}); partial tool receipts delivered and one-shot job kept paused for inspection`
-      );
+      const failMsg = `provider failure (${result.stoppedAtProviderFailure}); partial tool receipts delivered and one-shot job kept paused for inspection`;
+      if (typeof this.reportScheduledPromptFailure === "function") {
+        await this.reportScheduledPromptFailure(job, failMsg);
+      } else {
+        await AbiRuntime.prototype.reportScheduledPromptFailure.call(this, job, failMsg);
+      }
       return result;
     }
     if (input.oneShot) {
@@ -1718,7 +1724,7 @@ export class AbiRuntime {
       task: job?.task ?? "prompt",
       error: cleanErr
     });
-    const summary = `Scheduled run "${jobName}" failed: ${cleanErr}`;
+    const summary = `Scheduled run failed: ${cleanErr}`;
     // Throttle duplicate outreach & supervisor notices during retry loops.
     this._scheduledFailureNoticeAt = this._scheduledFailureNoticeAt ?? new Map();
     const errBucket = cleanErr.toLowerCase().replace(/\s+/g, " ").slice(0, 80);

@@ -75,7 +75,8 @@ test("CronScheduler onFailure and AbiRuntime.runScheduledPrompt surface failures
   assert.equal(emittedEvents[0].type, "cron-job-failed");
   assert.match(emittedEvents[0].payload.error, /spawn E2BIG/);
   assert.equal(outreachEvents.length, 1);
-  assert.match(outreachEvents[0].summary, /Morning Brief.*spawn E2BIG/);
+  assert.equal(outreachEvents[0].title, "Morning Brief");
+  assert.match(outreachEvents[0].summary, /Scheduled run failed:.*spawn E2BIG/);
   assert.equal(supervisorUpdates.length, 1);
   assert.match(supervisorUpdates[0].text, /Scheduled run failed.*Morning Brief/);
   assert.match(supervisorUpdates[0].text, /spawn E2BIG/);
