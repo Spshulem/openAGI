@@ -397,20 +397,38 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   });
   if (runtime && typeof runtime.getCodingStore !== "function") {
-    runtime.getCodingStore = () => (
-      codingStore || fsSync.existsSync(path.join(dataDir, "coding", "indexes", "provenance-map.json"))
+    runtime.getCodingStore = (opts = null) => (
+      opts?.create === true
+        || codingStore
+        || fsSync.existsSync(path.join(dataDir, "coding", "indexes", "provenance-map.json"))
         ? getCodingStore()
         : null
     );
   }
   if (runtime && typeof runtime.getCodingDirectRunner !== "function") {
-    runtime.getCodingDirectRunner = () => (codingDirectRunner ?? null);
+    runtime.getCodingDirectRunner = (opts = null) => (
+      opts?.create === true ? getCodingDirectRunner() : (codingDirectRunner ?? null)
+    );
   }
   if (runtime && typeof runtime.getCodingWriteRouter !== "function") {
     runtime.getCodingWriteRouter = () => getCodingWriteRouter();
   }
   if (runtime && typeof runtime.getCodingChatQueue !== "function") {
     runtime.getCodingChatQueue = () => getCodingChatQueue();
+  }
+  if (runtime && typeof runtime.getLocalNodeId !== "function") {
+    runtime.getLocalNodeId = () => localIdentity.nodeId;
+  }
+  if (runtime && !runtime.localNodeId) {
+    runtime.localNodeId = localIdentity.nodeId;
+  }
+  if (runtime?.fleetSupervisor && typeof runtime.fleetSupervisor.deps === "object" && runtime.fleetSupervisor.deps) {
+    const fleetDeps = runtime.fleetSupervisor.deps;
+    if (typeof fleetDeps.getCodingStore !== "function") fleetDeps.getCodingStore = runtime.getCodingStore;
+    if (typeof fleetDeps.getCodingDirectRunner !== "function") fleetDeps.getCodingDirectRunner = runtime.getCodingDirectRunner;
+    if (typeof fleetDeps.getCodingWriteRouter !== "function") fleetDeps.getCodingWriteRouter = runtime.getCodingWriteRouter;
+    if (typeof fleetDeps.getCodingChatQueue !== "function") fleetDeps.getCodingChatQueue = runtime.getCodingChatQueue;
+    if (typeof fleetDeps.getLocalNodeId !== "function") fleetDeps.getLocalNodeId = runtime.getLocalNodeId;
   }
   const codingRoute = createCodingRoute({
     store: lazyCodingStore,

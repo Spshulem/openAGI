@@ -28,7 +28,11 @@ import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
 import { ownerStandingRules } from "../owner-guidance.js";
 import { collectArchiveThreads } from "./search.js";
 import { hostApi, isLocalPaseoUrl, paseoThread, withPaseo } from "./sources/paseo.js";
+import { listCodingFleetThreads } from "./sources/coding.js";
 import { readWorkbenchTranscript } from "./sources/workbench.js";
+import { createCanonicalId } from "../coding/store.js";
+import { AGENT_LOCATIONS, DEFAULT_PASEO_MODELS, PASEO_EFFORT_LEVELS } from "./preferences.js";
+import { canonicalizeProjectName, extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
 
 const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
 const REPO_SLUG_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/;
@@ -1661,17 +1665,22 @@ function sameWorkspaceOrProject(thread, {
   cwd = null,
   repo = null,
   explicitServerId = false,
-  explicitCwd = false
+  explicitCwd = false,
+  localNodeId = null
 }) {
   const tServerId = typeof thread?.meta?.serverId === "string" && thread.meta.serverId.trim()
     ? thread.meta.serverId.trim()
-    : null;
+    : (typeof thread?.meta?.hostNodeId === "string" && thread.meta.hostNodeId.trim()
+      ? thread.meta.hostNodeId.trim()
+      : null);
   const tCwd = String(thread?.meta?.paseoCwd ?? thread?.cwd ?? "").trim().replace(/\/+$/, "");
   const targetRepo = normalizeRepoSlug(repo);
   const tRepo = threadRepoSlug(thread);
+  const isLocalId = (id) => Boolean(id && (id === "local" || (localNodeId && id === localNodeId)));
+  const hostsEqual = (a, b) => Boolean(a && b && (a === b || (isLocalId(a) && isLocalId(b))));
 
   // Preserve explicit host/directory boundaries requested by the caller.
-  if (explicitServerId && serverId && tServerId !== serverId) {
+  if (explicitServerId && serverId && !hostsEqual(tServerId, serverId)) {
     return { match: false, exactCwd: false };
   }
   if (explicitCwd && cwd && tCwd !== cwd) {
@@ -1683,7 +1692,14 @@ function sameWorkspaceOrProject(thread, {
     return { match: false, exactCwd: false };
   }
 
-  const exactCwd = Boolean(serverId && cwd && tServerId === serverId && tCwd === cwd);
+  const exactCwd = Boolean(
+    cwd
+    && tCwd === cwd
+    && (
+      (serverId && hostsEqual(tServerId, serverId))
+      || (!explicitServerId && thread?.kind === "coding" && (!serverId || !tServerId || hostsEqual(tServerId, serverId)))
+    )
+  );
   if (exactCwd) return { match: true, exactCwd: true };
 
   // Cross-workspace/worktree reuse is allowed ONLY when neither explicit cwd/host
@@ -1695,7 +1711,7 @@ function sameWorkspaceOrProject(thread, {
   return { match: false, exactCwd: false };
 }
 
-export function findReusablePaseoSession(
+export function findReusableSession(
   supervisor,
   {
     serverId = null,
@@ -1706,9 +1722,13 @@ export function findReusablePaseoSession(
     explicitCwd,
     title = null,
     prompt = "",
-    fromThreadKey = null
+    fromThreadKey = null,
+    kinds = ["paseo"],
+    codingStore = null,
+    localNodeId = null
   } = {}
 ) {
+  const allowedKinds = new Set(Array.isArray(kinds) && kinds.length > 0 ? kinds : ["paseo"]);
   const normServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
   const normCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
   const strictServerId = explicitServerId === undefined ? Boolean(normServerId) : Boolean(explicitServerId);
@@ -1749,13 +1769,22 @@ export function findReusablePaseoSession(
   }
   for (const [k, v] of supervisor?.knownThreads ?? []) if (k && v) knownPool.set(k, v);
   for (const [k, v] of supervisor?.lastThreads ?? []) if (k && v) knownPool.set(k, v);
+  if (allowedKinds.has("coding") && codingStore) {
+    try {
+      for (const ct of listCodingFleetThreads(codingStore, { includeArchived: false })) {
+        if (ct?.key) knownPool.set(ct.key, ct);
+      }
+    } catch { /* best-effort coding thread scan */ }
+  }
 
   // Resolve verified canonical owner/repo when available (never guessed by directory basename).
   let targetRepo = normalizeRepoSlug(repo) ?? normalizeRepoSlug(workspaceLabel);
   if (!targetRepo && normServerId && normCwd) {
     const exactRepos = new Set();
     for (const row of knownPool.values()) {
-      const rServer = typeof row?.meta?.serverId === "string" ? row.meta.serverId.trim() : null;
+      const rServer = typeof row?.meta?.serverId === "string"
+        ? row.meta.serverId.trim()
+        : (typeof row?.meta?.hostNodeId === "string" ? row.meta.hostNodeId.trim() : null);
       const rCwd = String(row?.meta?.paseoCwd ?? row?.cwd ?? "").trim().replace(/\/+$/, "");
       if (rServer === normServerId && rCwd === normCwd) {
         const slug = threadRepoSlug(row);
@@ -1767,7 +1796,7 @@ export function findReusablePaseoSession(
 
   const scored = [];
   for (const t of knownPool.values()) {
-    if (!t?.key || t.kind !== "paseo") continue;
+    if (!t?.key || !allowedKinds.has(t.kind)) continue;
     const routability = evaluateSessionRoutability(t, supervisor);
     if (routability.archived || !routability.wakeable) continue;
     if (routability.state === "error") continue;
@@ -1777,7 +1806,8 @@ export function findReusablePaseoSession(
       cwd: normCwd,
       repo: targetRepo,
       explicitServerId: strictServerId,
-      explicitCwd: strictCwd
+      explicitCwd: strictCwd,
+      localNodeId
     });
     if (!scope.match) continue;
 
@@ -1869,7 +1899,856 @@ export function findReusablePaseoSession(
   return scored[0] ?? null;
 }
 
-export async function startPaseoSession(supervisor, {
+export function findReusablePaseoSession(supervisor, options = {}) {
+  return findReusableSession(supervisor, { ...options, kinds: ["paseo"] });
+}
+
+const NATIVE_PROVIDERS = new Set(["claude", "codex", "antigravity"]);
+
+function resolveCodingDeps(supervisor, { create = false } = {}) {
+  const deps = supervisor?.deps ?? {};
+  const rt = supervisor?.runtime ?? {};
+  const codingStore = deps.codingStore
+    ?? supervisor?.codingStore
+    ?? rt.codingStore
+    ?? (typeof deps.getCodingStore === "function" ? deps.getCodingStore({ create }) : null)
+    ?? (typeof rt.getCodingStore === "function" ? rt.getCodingStore({ create }) : null)
+    ?? null;
+  const codingDirectRunner = deps.codingDirectRunner
+    ?? supervisor?.codingDirectRunner
+    ?? rt.codingDirectRunner
+    ?? (typeof deps.getCodingDirectRunner === "function" ? deps.getCodingDirectRunner({ create }) : null)
+    ?? (typeof rt.getCodingDirectRunner === "function" ? rt.getCodingDirectRunner({ create }) : null)
+    ?? null;
+  const codingWriteRouter = deps.codingWriteRouter
+    ?? supervisor?.codingWriteRouter
+    ?? rt.codingWriteRouter
+    ?? (typeof deps.getCodingWriteRouter === "function" ? deps.getCodingWriteRouter({ create }) : null)
+    ?? (typeof rt.getCodingWriteRouter === "function" ? rt.getCodingWriteRouter({ create }) : null)
+    ?? null;
+  const codingChatQueue = deps.codingChatQueue
+    ?? supervisor?.codingChatQueue
+    ?? rt.codingChatQueue
+    ?? (typeof deps.getCodingChatQueue === "function" ? deps.getCodingChatQueue({ create }) : null)
+    ?? (typeof rt.getCodingChatQueue === "function" ? rt.getCodingChatQueue({ create }) : null)
+    ?? null;
+  const localNodeId = (typeof deps.getLocalNodeId === "function" ? deps.getLocalNodeId() : null)
+    ?? deps.localNodeId
+    ?? (typeof rt.getLocalNodeId === "function" ? rt.getLocalNodeId() : null)
+    ?? rt.localNodeId
+    ?? "local";
+  return { codingStore, codingDirectRunner, codingWriteRouter, codingChatQueue, localNodeId };
+}
+
+export function canSpawnNativeCodingSession(supervisor, { probeCreate = false } = {}) {
+  const resolved = resolveCodingDeps(supervisor, { create: probeCreate });
+  if (resolved.codingStore && (resolved.codingChatQueue || resolved.codingWriteRouter)) {
+    return true;
+  }
+  if (!probeCreate) {
+    const deps = supervisor?.deps ?? {};
+    const rt = supervisor?.runtime ?? {};
+    const hasStore = Boolean(
+      deps.codingStore || supervisor?.codingStore || rt.codingStore
+      || typeof deps.getCodingStore === "function" || typeof rt.getCodingStore === "function"
+    );
+    const hasQueueOrRouter = Boolean(
+      deps.codingChatQueue || supervisor?.codingChatQueue || rt.codingChatQueue
+      || deps.codingWriteRouter || supervisor?.codingWriteRouter || rt.codingWriteRouter
+      || typeof deps.getCodingChatQueue === "function" || typeof rt.getCodingChatQueue === "function"
+      || typeof deps.getCodingWriteRouter === "function" || typeof rt.getCodingWriteRouter === "function"
+    );
+    return hasStore && hasQueueOrRouter;
+  }
+  return false;
+}
+
+export function normalizeRequestedAgentLocation(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new Error("location must be 'openagi', 'paseo', or 'auto'.");
+  }
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === "openagi" || clean === "paseo" || clean === "auto") return clean;
+  throw new Error(`Invalid agent location "${clampText(clean, 40)}". Use 'openagi', 'paseo', or 'auto'.`);
+}
+
+export function resolveSessionSpawnLocation(supervisor, { location = null, runtime = null, probeCreate = true } = {}) {
+  const requested = normalizeRequestedAgentLocation(location ?? runtime);
+  if (requested === "paseo") return "paseo";
+  if (requested === "openagi") return "openagi";
+  const ownerPreferences = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
+  const rawPref = typeof ownerPreferences?.defaultAgentLocation === "string"
+    ? ownerPreferences.defaultAgentLocation.trim().toLowerCase()
+    : "openagi";
+  const prefLocation = AGENT_LOCATIONS.includes(rawPref) ? rawPref : "openagi";
+  if (prefLocation === "openagi" && canSpawnNativeCodingSession(supervisor, { probeCreate })) {
+    return "openagi";
+  }
+  return "paseo";
+}
+
+function normalizeNativeProvider(raw) {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  if (!clean || clean === "auto") return null;
+  if (clean === "claude" || clean === "claude-code" || clean === "anthropic") return "claude";
+  if (clean === "codex" || clean === "openai" || clean === "gpt") return "codex";
+  if (clean === "antigravity" || clean === "agy" || clean === "gemini" || clean === "google") return "antigravity";
+  return null;
+}
+
+function inferProviderFromModelName(rawModel) {
+  const m = String(rawModel ?? "").trim().toLowerCase();
+  if (!m) return null;
+  if (/claude|opus|sonnet|haiku/.test(m)) return "claude";
+  if (/gemini|carbon|argon|antigravity/.test(m)) return "antigravity";
+  if (/gpt|codex|\bo[134]\b|sol/.test(m)) return "codex";
+  return null;
+}
+
+function resolveNativeAgentSettings({ provider = null, model = null, effort = null, modeId = null, preferences = null } = {}) {
+  const rawProvStr = typeof provider === "string" ? provider.trim() : "";
+  let rawProvPart = rawProvStr;
+  let inlineModel = null;
+  if (rawProvStr.includes("/")) {
+    const slash = rawProvStr.indexOf("/");
+    rawProvPart = rawProvStr.slice(0, slash).trim();
+    inlineModel = rawProvStr.slice(slash + 1).trim() || null;
+  }
+  const explicitModel = typeof model === "string" && model.trim() ? clampText(model.trim(), 120) : inlineModel;
+  const explicitProv = normalizeNativeProvider(rawProvPart);
+  if (rawProvPart && rawProvPart.toLowerCase() !== "auto" && !explicitProv) {
+    throw new Error(`Unsupported OpenAGI native provider "${clampText(rawProvPart, 40)}". Use 'claude', 'codex', or 'antigravity'.`);
+  }
+  const prefProv = normalizeNativeProvider(preferences?.defaultProvider);
+  const modelInferredProv = explicitModel ? inferProviderFromModelName(explicitModel) : null;
+  const resolvedProvider = explicitProv
+    ?? modelInferredProv
+    ?? (prefProv && NATIVE_PROVIDERS.has(prefProv) ? prefProv : "claude");
+
+  const prefModel = typeof preferences?.defaultModels?.[resolvedProvider] === "string" && preferences.defaultModels[resolvedProvider].trim()
+    ? clampText(preferences.defaultModels[resolvedProvider].trim(), 120)
+    : null;
+  const resolvedModel = explicitModel ?? prefModel ?? DEFAULT_PASEO_MODELS[resolvedProvider] ?? DEFAULT_PASEO_MODELS.claude;
+
+  const validEfforts = new Set(["minimal", ...PASEO_EFFORT_LEVELS]);
+  const explicitEffort = normalizeEffortId(effort);
+  const prefEffort = normalizeEffortId(preferences?.defaultEffort);
+  const resolvedEffort = (explicitEffort && validEfforts.has(explicitEffort))
+    ? explicitEffort
+    : ((prefEffort && validEfforts.has(prefEffort)) ? prefEffort : "medium");
+
+  const resolvedModeId = typeof modeId === "string" && modeId.trim()
+    ? clampText(modeId.trim(), 60)
+    : "accept-edits";
+
+  return {
+    provider: resolvedProvider,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    modeId: resolvedModeId
+  };
+}
+
+function normalizeProjectKey(value, customAliases = null) {
+  const aliased = normalizeProjectAlias(value, customAliases);
+  return String(aliased || value || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function stripRootKeyPrefix(rawRoot) {
+  const s = String(rawRoot ?? "").trim();
+  if (!s) return null;
+  const colonIdx = s.indexOf(":");
+  if (colonIdx > 0 && s[colonIdx + 1] === "/") {
+    return s.slice(colonIdx + 1).replace(/\/+$/, "") || "/";
+  }
+  return s.replace(/\/+$/, "") || null;
+}
+
+function scoreCodingWorkspaceCwd(ws, targetHost, localNodeId) {
+  const cwd = String(ws?.cwd ?? "").trim();
+  if (!cwd) return -1000;
+  let score = 0;
+  const isLocal = (id) => Boolean(id && (id === "local" || (localNodeId && id === localNodeId)));
+  if (ws.hostNodeId === targetHost || (isLocal(ws.hostNodeId) && isLocal(targetHost))) score += 30;
+  if (ws.kind !== "direct_worktree" && !cwd.includes("/worktrees/") && !cwd.includes("/.conductor/")) score += 25;
+  if (!cwd.includes("/paseo/migrated/") && !/\/imported[- ]history(?:\/|$)/i.test(cwd)) score += 20;
+  const ts = Date.parse(ws.updatedAt ?? ws.createdAt ?? "") || 0;
+  score += Math.min(10, Math.max(0, ts / 1e12));
+  return score;
+}
+
+async function resolveNativeTarget(supervisor, codingStore, {
+  cwd = null,
+  fromThreadKey = null,
+  workspace = null,
+  project = null,
+  prompt = "",
+  title = null,
+  hostNodeId = null,
+  localNodeId = "local",
+  factory = null
+} = {}) {
+  const customAliases = typeof supervisor?.store?.projectAliases === "function"
+    ? supervisor.store.projectAliases()
+    : null;
+  const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+  const callerExplicitCwd = typeof cwd === "string" && cwd.trim()
+    ? (cwd.trim().replace(/\/+$/, "") || "/")
+    : null;
+  let resolvedCwd = callerExplicitCwd;
+  let resolvedRepo = null;
+  let fromHostNodeId = null;
+  let workspaceLabel = cleanName(workspace) ?? cleanName(project);
+  let inferredWorkspace = false;
+
+  // 1. fromThreadKey fallback (supports both coding:* and paseo:* / legacy threads)
+  if (cleanFromKey && (!resolvedCwd || !workspaceLabel || !fromHostNodeId)) {
+    const cached = supervisor?.lastThreads?.get?.(cleanFromKey)
+      ?? supervisor?.knownThreads?.get?.(cleanFromKey)
+      ?? null;
+    if (cached) {
+      const cachedCwd = typeof (cached?.meta?.paseoCwd ?? cached?.cwd) === "string"
+        ? String(cached?.meta?.paseoCwd ?? cached?.cwd).trim().replace(/\/+$/, "")
+        : null;
+      if (!resolvedCwd && cachedCwd) resolvedCwd = cachedCwd;
+      if (!resolvedRepo) resolvedRepo = threadRepoSlug(cached);
+      if (!workspaceLabel) workspaceLabel = cleanName(cached?.project ?? cached?.workspace ?? cached?.title ?? null);
+      if (!fromHostNodeId && typeof cached?.meta?.hostNodeId === "string" && cached.meta.hostNodeId.trim()) {
+        fromHostNodeId = cached.meta.hostNodeId.trim();
+      }
+    }
+    if (cleanFromKey.startsWith("coding:") && codingStore) {
+      const refChatId = cleanFromKey.slice("coding:".length).trim();
+      const refChat = refChatId && typeof codingStore.getChat === "function" ? codingStore.getChat(refChatId) : null;
+      if (refChat) {
+        const refWs = refChat.workspaceId && typeof codingStore.listWorkspaces === "function"
+          ? codingStore.listWorkspaces().find((w) => w.workspaceId === refChat.workspaceId) ?? null
+          : null;
+        const refProj = refChat.projectId && typeof codingStore.listProjects === "function"
+          ? codingStore.listProjects({ includeArchived: true }).find((p) => p.projectId === refChat.projectId) ?? null
+          : null;
+        const refCwd = refWs?.cwd ?? refChat.executionBinding?.cwd ?? refChat.metadata?.cwd ?? null;
+        if (!resolvedCwd && typeof refCwd === "string" && refCwd.trim()) {
+          resolvedCwd = refCwd.trim().replace(/\/+$/, "") || "/";
+        }
+        if (!resolvedRepo && refProj?.repoSlug) resolvedRepo = normalizeRepoSlug(refProj.repoSlug);
+        if (!workspaceLabel && refProj?.name) workspaceLabel = cleanName(refProj.name);
+        if (!fromHostNodeId) {
+          fromHostNodeId = refChat.executionBinding?.hostNodeId ?? refChat.hostNodeId ?? null;
+        }
+      }
+    }
+  }
+
+  const targetHostForScore = hostNodeId || fromHostNodeId || localNodeId || "local";
+
+  // 2. CodingStore project / workspace catalog matching (case-insensitive + canonical aliases)
+  if (!resolvedCwd && codingStore) {
+    const projects = typeof codingStore.listProjects === "function"
+      ? codingStore.listProjects({ includeArchived: true })
+      : [];
+    const workspaces = typeof codingStore.listWorkspaces === "function"
+      ? codingStore.listWorkspaces()
+      : [];
+    const pickBestCwdForProject = (proj) => {
+      const projWs = workspaces
+        .filter((w) => w.projectId === proj.projectId && w.cwd)
+        .sort((a, b) => scoreCodingWorkspaceCwd(b, targetHostForScore, localNodeId) - scoreCodingWorkspaceCwd(a, targetHostForScore, localNodeId));
+      if (projWs[0]?.cwd) return projWs[0].cwd.replace(/\/+$/, "") || "/";
+      for (const root of Array.isArray(proj.roots) ? proj.roots : []) {
+        const cleaned = stripRootKeyPrefix(root);
+        if (cleaned) return cleaned;
+      }
+      return null;
+    };
+
+    const needleRaw = workspaceLabel || "";
+    if (needleRaw) {
+      const needleKey = normalizeProjectKey(needleRaw, customAliases);
+      const needleLower = needleRaw.toLowerCase();
+      const projectMatches = (p) => {
+        const names = [
+          p.name,
+          p.slug,
+          p.repoSlug,
+          p.repoSlug ? String(p.repoSlug).split("/").pop() : null,
+          ...(Array.isArray(p.aliases) ? p.aliases : [])
+        ].filter(Boolean);
+        return names.some((n) => {
+          const k = normalizeProjectKey(n, customAliases);
+          return (needleKey && k && k === needleKey) || String(n).toLowerCase() === needleLower;
+        });
+      };
+      const projectPartial = (p) => {
+        const names = [p.name, p.slug, p.repoSlug, ...(Array.isArray(p.aliases) ? p.aliases : [])].filter(Boolean);
+        return names.some((n) => String(n).toLowerCase().includes(needleLower)
+          || (needleKey && normalizeProjectKey(n, customAliases).includes(needleKey)));
+      };
+
+      const matchedProj = projects.find((p) => projectMatches(p) && Boolean(pickBestCwdForProject(p)))
+        ?? projects.find((p) => projectPartial(p) && Boolean(pickBestCwdForProject(p)));
+      if (matchedProj) {
+        resolvedCwd = pickBestCwdForProject(matchedProj);
+        resolvedRepo ??= normalizeRepoSlug(matchedProj.repoSlug);
+        workspaceLabel = matchedProj.name || workspaceLabel;
+      } else {
+        const matchedWs = workspaces
+          .filter((w) => w.cwd)
+          .sort((a, b) => scoreCodingWorkspaceCwd(b, targetHostForScore, localNodeId) - scoreCodingWorkspaceCwd(a, targetHostForScore, localNodeId))
+          .find((w) => {
+            const cands = [w.displayName, path.basename(w.cwd), extractProjectFromCwd(w.cwd)].filter(Boolean);
+            return cands.some((c) => {
+              const k = normalizeProjectKey(c, customAliases);
+              return (needleKey && k && k === needleKey) || String(c).toLowerCase().includes(needleLower);
+            });
+          });
+        if (matchedWs?.cwd) {
+          resolvedCwd = matchedWs.cwd.replace(/\/+$/, "") || "/";
+          const wsProj = matchedWs.projectId ? projects.find((p) => p.projectId === matchedWs.projectId) : null;
+          if (wsProj?.repoSlug) resolvedRepo ??= normalizeRepoSlug(wsProj.repoSlug);
+          if (wsProj?.name) workspaceLabel = wsProj.name;
+        }
+      }
+    } else if (projects.length > 0) {
+      const promptHay = `${title ?? ""} ${prompt}`.toLowerCase();
+      const promptTokens = new Set(tokenizeMatchQuery(promptHay));
+      const matchedFromPrompt = projects.find((p) => {
+        if (!pickBestCwdForProject(p)) return false;
+        const cands = [p.name, p.slug, p.repoSlug ? String(p.repoSlug).split("/").pop() : null, ...(p.aliases ?? [])].filter(Boolean);
+        return cands.some((c) => {
+          const toks = tokenizeMatchQuery(c);
+          return toks.length > 0 && toks.every((tok) => promptTokens.has(tok));
+        });
+      });
+      if (matchedFromPrompt) {
+        resolvedCwd = pickBestCwdForProject(matchedFromPrompt);
+        resolvedRepo ??= normalizeRepoSlug(matchedFromPrompt.repoSlug);
+        workspaceLabel = matchedFromPrompt.name;
+        inferredWorkspace = true;
+      }
+    }
+  }
+
+  // 3. Paseo / known threads catalog fallback
+  if (!resolvedCwd) {
+    const needleRaw = workspaceLabel || "";
+    const needleKey = needleRaw ? normalizeProjectKey(needleRaw, customAliases) : "";
+    const knownThreads = [
+      ...(supervisor?.lastThreads?.values?.() ?? []),
+      ...(supervisor?.knownThreads?.values?.() ?? [])
+    ];
+    if (needleKey) {
+      const matchedThread = knownThreads.find((t) => {
+        const tCwd = String(t?.meta?.paseoCwd ?? t?.cwd ?? "").trim();
+        if (!tCwd) return false;
+        const cands = [t.project, t.workspace, t.repo ? String(t.repo).split("/").pop() : null, extractProjectFromCwd(tCwd)].filter(Boolean);
+        return cands.some((c) => normalizeProjectKey(c, customAliases) === needleKey);
+      });
+      if (matchedThread) {
+        resolvedCwd = String(matchedThread.meta?.paseoCwd ?? matchedThread.cwd).trim().replace(/\/+$/, "") || "/";
+        resolvedRepo ??= threadRepoSlug(matchedThread);
+        workspaceLabel = matchedThread.project ?? matchedThread.workspace ?? workspaceLabel;
+      }
+    }
+    if (!resolvedCwd && supervisor?.config?.paseo?.enabled) {
+      try {
+        const inv = await listWorkspaces(supervisor, {
+          query: workspaceLabel || "",
+          includeArchived: true,
+          limit: 60,
+          preferCache: true,
+          factory
+        });
+        const wsList = Array.isArray(inv?.workspaces) ? inv.workspaces : [];
+        const matchedWs = needleKey
+          ? (wsList.find((w) => w?.defaultTarget?.cwd && (normalizeProjectKey(w.name, customAliases) === needleKey || normalizeProjectKey(w.id, customAliases) === needleKey || (w.repo && normalizeProjectKey(String(w.repo).split("/").pop(), customAliases) === needleKey)))
+            ?? wsList.find((w) => w?.defaultTarget?.cwd && w.name.toLowerCase().includes(needleRaw.toLowerCase())))
+          : null;
+        if (matchedWs?.defaultTarget?.cwd) {
+          resolvedCwd = matchedWs.defaultTarget.cwd.replace(/\/+$/, "") || "/";
+          resolvedRepo ??= normalizeRepoSlug(matchedWs.repo);
+          workspaceLabel ??= matchedWs.name;
+        }
+      } catch { /* Paseo offline is non-fatal for native OpenAGI spawn */ }
+    }
+  }
+
+  // 4. Supervisor defaultCwd -> process.cwd()
+  if (!resolvedCwd) {
+    const configCwd = typeof supervisor?.config?.paths?.defaultCwd === "string" && supervisor.config.paths.defaultCwd.trim()
+      ? supervisor.config.paths.defaultCwd.trim().replace(/\/+$/, "") || "/"
+      : null;
+    resolvedCwd = configCwd || process.cwd();
+  }
+
+  const derived = deriveProjectInfo({
+    cwd: resolvedCwd,
+    workspace: workspaceLabel,
+    projectName: project || workspaceLabel,
+    repo: resolvedRepo
+  });
+  const canonicalProject = canonicalizeProjectName({
+    project: project || workspaceLabel || derived.name,
+    repo: resolvedRepo ?? derived.repo,
+    workspace: workspaceLabel,
+    cwd: resolvedCwd,
+    aliases: customAliases,
+    fallback: "General"
+  });
+  const finalWorkspace = workspaceLabel && !isJunkProjectName(workspaceLabel)
+    ? normalizeProjectAlias(workspaceLabel, customAliases)
+    : canonicalProject;
+
+  return {
+    cwd: resolvedCwd,
+    repo: resolvedRepo ?? derived.repo ?? null,
+    projectName: canonicalProject,
+    workspaceLabel: finalWorkspace,
+    inferredWorkspace,
+    fromHostNodeId
+  };
+}
+
+export async function startNativeCodingSession(supervisor, {
+  workspace = null,
+  fromThreadKey = null,
+  cwd = null,
+  project = null,
+  title = null,
+  prompt = "",
+  provider = null,
+  model = null,
+  effort = null,
+  modeId = null,
+  images = null,
+  hostNodeId = null,
+  serverId = null,
+  isolatedWorktree = false,
+  allowDuplicate = false,
+  forceNew = false,
+  factory = null
+} = {}) {
+  const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
+  if (!cleanPrompt || cleanPrompt.length > 4000) {
+    throw new Error("Prompt must be 1-4000 characters.");
+  }
+  const {
+    codingStore,
+    codingDirectRunner,
+    codingWriteRouter,
+    codingChatQueue,
+    localNodeId
+  } = resolveCodingDeps(supervisor, { create: true });
+
+  if (!codingStore || (!codingChatQueue && !codingWriteRouter)) {
+    throw new Error("OpenAGI native coding runner is not available on this supervisor runtime.");
+  }
+
+  const normalizedImages = normalizePaseoImages(images);
+  const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
+  const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+  const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? (cwd.trim().replace(/\/+$/, "") || "/") : null;
+  const ownerPreferences = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
+  const explicitHostNodeId = typeof hostNodeId === "string" && hostNodeId.trim()
+    ? hostNodeId.trim()
+    : (typeof serverId === "string" && serverId.trim() ? serverId.trim() : null);
+
+  const target = await resolveNativeTarget(supervisor, codingStore, {
+    cwd: callerExplicitCwd,
+    fromThreadKey: cleanFromKey,
+    workspace,
+    project,
+    prompt: cleanPrompt,
+    title: cleanTitle,
+    hostNodeId: explicitHostNodeId,
+    localNodeId,
+    factory
+  });
+
+  const resolvedCwd = target.cwd;
+  const prefHost = typeof ownerPreferences?.defaultAgentHost === "string" && ownerPreferences.defaultAgentHost.trim()
+    ? ownerPreferences.defaultAgentHost.trim()
+    : null;
+  const resolvedHostNodeId = explicitHostNodeId ?? target.fromHostNodeId ?? prefHost ?? localNodeId ?? "local";
+  const resolvedRepo = target.repo;
+  const projectName = target.projectName;
+  const workspaceLabel = target.workspaceLabel;
+
+  // Duplicate-session reuse check across both native coding:* threads and active threads.
+  const skipReuse = allowDuplicate === true || forceNew === true;
+  if (!skipReuse) {
+    const reuseHit = findReusableSession(supervisor, {
+      serverId: resolvedHostNodeId,
+      cwd: resolvedCwd,
+      workspaceLabel,
+      repo: resolvedRepo,
+      explicitServerId: Boolean(explicitHostNodeId),
+      explicitCwd: Boolean(callerExplicitCwd || cleanFromKey),
+      title: cleanTitle,
+      prompt: cleanPrompt,
+      fromThreadKey: cleanFromKey,
+      kinds: ["coding", "paseo"],
+      codingStore,
+      localNodeId
+    });
+    const liveExisting = reuseHit?.thread ?? null;
+    if (liveExisting) {
+      const reuseReason = reuseHit?.reason || "matched existing session";
+      let sent = null;
+      if (typeof supervisor?.sendOwnerMessage === "function") {
+        sent = await supervisor.sendOwnerMessage(liveExisting.key, cleanPrompt, {
+          queue: true,
+          ...(normalizedImages.length ? { images: normalizedImages } : {})
+        });
+      } else if (liveExisting.kind === "coding" && codingChatQueue && typeof codingChatQueue.enqueue === "function") {
+        const reqId = `sup_${Date.now()}_${randomUUID().slice(0, 8)}`;
+        codingChatQueue.enqueue(liveExisting.id, {
+          requestId: reqId,
+          text: cleanPrompt,
+          senderDevice: "supervisor",
+          sendNow: true,
+          ...(normalizedImages.length ? { images: normalizedImages } : {})
+        });
+        if (typeof codingChatQueue.drain === "function") {
+          codingChatQueue.drain(liveExisting.id).catch(() => {});
+        }
+        sent = { delivery: { status: "sent", route: "openagi-native-queue", requestId: reqId } };
+      }
+      const deliveryStatus = sent?.delivery?.status ?? "blocked";
+      const alreadyDelivered = sent?.delivery?.duplicate === true;
+      const existingRuntime = liveExisting.kind === "coding" ? "openagi" : "paseo";
+      if (deliveryStatus === "sent" || deliveryStatus === "queued" || alreadyDelivered) {
+        supervisor?.store?.recordAction?.({
+          kind: "session-reuse",
+          playbook: "owner-reuse-session",
+          threadKey: liveExisting.key,
+          route: sent?.delivery?.route ?? (existingRuntime === "openagi" ? "openagi-native-queue" : "paseo-send"),
+          status: alreadyDelivered ? "reused" : deliveryStatus,
+          by: "owner",
+          reason: clampText(`reused existing session "${liveExisting.title}" (${reuseReason}) instead of creating a duplicate`, 240)
+        });
+        return {
+          ok: true,
+          created: false,
+          sent: true,
+          runtime: existingRuntime,
+          location: existingRuntime,
+          status: deliveryStatus === "queued" ? "queued_existing" : "reused_existing",
+          reused: true,
+          reusedReason: reuseReason,
+          ...(alreadyDelivered ? { duplicate: true } : {}),
+          key: liveExisting.key,
+          threadKey: liveExisting.key,
+          ...(liveExisting.kind === "coding" ? { chatId: liveExisting.id } : { agentId: liveExisting.id ?? parsePaseoThreadKey(liveExisting.key)?.agentId ?? null }),
+          hostNodeId: liveExisting.meta?.hostNodeId ?? liveExisting.meta?.serverId ?? resolvedHostNodeId,
+          serverId: liveExisting.meta?.serverId ?? liveExisting.meta?.hostNodeId ?? resolvedHostNodeId,
+          title: liveExisting.title,
+          workspace: workspaceLabel ?? liveExisting.workspace ?? deriveProjectInfo({ cwd: resolvedCwd }).name,
+          inferredWorkspace: target.inferredWorkspace,
+          cwd: liveExisting.meta?.paseoCwd ?? liveExisting.cwd ?? resolvedCwd,
+          provider: liveExisting.meta?.provider ?? null,
+          model: liveExisting.meta?.model ?? null,
+          delivery: sent?.delivery ?? null,
+          openChat: openChatFor(liveExisting)
+        };
+      }
+      return {
+        ok: false,
+        created: false,
+        sent: false,
+        runtime: existingRuntime,
+        location: existingRuntime,
+        status: "blocked",
+        reused: true,
+        reusedReason: reuseReason,
+        key: liveExisting.key,
+        threadKey: liveExisting.key,
+        ...(liveExisting.kind === "coding" ? { chatId: liveExisting.id } : { agentId: liveExisting.id ?? parsePaseoThreadKey(liveExisting.key)?.agentId ?? null }),
+        hostNodeId: liveExisting.meta?.hostNodeId ?? liveExisting.meta?.serverId ?? resolvedHostNodeId,
+        serverId: liveExisting.meta?.serverId ?? liveExisting.meta?.hostNodeId ?? resolvedHostNodeId,
+        title: liveExisting.title,
+        workspace: workspaceLabel ?? liveExisting.workspace ?? deriveProjectInfo({ cwd: resolvedCwd }).name,
+        inferredWorkspace: target.inferredWorkspace,
+        cwd: liveExisting.meta?.paseoCwd ?? liveExisting.cwd ?? resolvedCwd,
+        provider: liveExisting.meta?.provider ?? null,
+        model: liveExisting.meta?.model ?? null,
+        delivery: sent?.delivery ?? { status: "blocked", route: null, detail: "Existing session blocked delivery; no duplicate session created." },
+        openChat: openChatFor(liveExisting)
+      };
+    }
+  }
+
+  const agentSettings = resolveNativeAgentSettings({
+    provider,
+    model,
+    effort,
+    modeId,
+    preferences: ownerPreferences
+  });
+
+  // Ensure local host is allowed in DirectRunnerManager before enqueueing.
+  const isLocalHost = !resolvedHostNodeId || resolvedHostNodeId === "local" || resolvedHostNodeId === localNodeId;
+  if (isLocalHost && codingDirectRunner) {
+    try {
+      const allowed = typeof codingDirectRunner.isNodeAllowed === "function"
+        ? codingDirectRunner.isNodeAllowed(resolvedHostNodeId)
+        : true;
+      if (!allowed && typeof codingDirectRunner.enableNode === "function") {
+        codingDirectRunner.enableNode(resolvedHostNodeId);
+      }
+    } catch { /* non-fatal if allowlist is managed externally */ }
+  }
+
+  const chatTitle = cleanTitle ?? `${workspaceLabel || path.basename(resolvedCwd) || "OpenAGI"} (${agentSettings.provider})`;
+  let chat = null;
+  let effectiveCwd = resolvedCwd;
+
+  if (isolatedWorktree === true && codingDirectRunner && typeof codingDirectRunner.startChat === "function") {
+    const started = await codingDirectRunner.startChat({
+      hostNodeId: resolvedHostNodeId,
+      repoDir: resolvedCwd,
+      projectName,
+      repoSlug: resolvedRepo,
+      provider: agentSettings.provider,
+      model: agentSettings.model,
+      title: chatTitle
+    });
+    chat = started.chat;
+    effectiveCwd = started.workspace?.cwd ?? chat?.executionBinding?.cwd ?? resolvedCwd;
+    if (chat && typeof codingStore.updateChat === "function") {
+      chat = codingStore.updateChat(chat.chatId, {
+        executionBinding: {
+          ...(chat.executionBinding ?? {}),
+          kind: "direct_runner",
+          runner: "direct",
+          provider: agentSettings.provider,
+          model: agentSettings.model,
+          effort: agentSettings.effort,
+          mode: agentSettings.modeId,
+          modeId: agentSettings.modeId,
+          cwd: effectiveCwd,
+          hostNodeId: resolvedHostNodeId
+        },
+        metadata: {
+          ...(chat.metadata ?? {}),
+          createdBy: "supervisor",
+          modeId: agentSettings.modeId,
+          thinkingOptionId: agentSettings.effort
+        }
+      }) ?? chat;
+    }
+  } else {
+    // Reuse existing project + workspace for (cwd, hostNodeId) when present.
+    let existingWs = typeof codingStore.findWorkspace === "function"
+      ? codingStore.findWorkspace({ hostNodeId: resolvedHostNodeId, cwd: resolvedCwd })
+      : null;
+    if (!existingWs && isLocalHost && typeof codingStore.findWorkspace === "function") {
+      const altHost = resolvedHostNodeId === "local" ? localNodeId : "local";
+      if (altHost && altHost !== resolvedHostNodeId) {
+        existingWs = codingStore.findWorkspace({ hostNodeId: altHost, cwd: resolvedCwd });
+      }
+    }
+    const existingProjects = typeof codingStore.listProjects === "function"
+      ? codingStore.listProjects({ includeArchived: true })
+      : [];
+    let matchedProject = existingWs?.projectId
+      ? existingProjects.find((p) => p.projectId === existingWs.projectId) ?? null
+      : null;
+    if (!matchedProject) {
+      const customAliases = typeof supervisor?.store?.projectAliases === "function"
+        ? supervisor.store.projectAliases()
+        : null;
+      const targetProjKey = normalizeProjectKey(projectName, customAliases);
+      const rootKey = `${resolvedHostNodeId}:${resolvedCwd}`;
+      matchedProject = existingProjects.find((p) => resolvedRepo && p.repoSlug && p.repoSlug.toLowerCase() === resolvedRepo.toLowerCase())
+        ?? existingProjects.find((p) => Array.isArray(p.roots) && p.roots.includes(rootKey))
+        ?? existingProjects.find((p) => targetProjKey && normalizeProjectKey(p.name, customAliases) === targetProjKey)
+        ?? null;
+    }
+    const projectRecord = codingStore.upsertProject({
+      projectId: matchedProject?.projectId ?? null,
+      name: matchedProject?.name || projectName,
+      repoSlug: resolvedRepo ?? matchedProject?.repoSlug ?? null,
+      rootPath: resolvedCwd,
+      hostNodeId: resolvedHostNodeId
+    });
+    const workspaceRecord = existingWs ?? codingStore.upsertWorkspace({
+      projectId: projectRecord.projectId,
+      hostNodeId: resolvedHostNodeId,
+      cwd: resolvedCwd,
+      kind: "local_checkout",
+      displayName: workspaceLabel || projectRecord.name
+    });
+
+    const chatId = createCanonicalId("chat");
+    const executionBinding = {
+      kind: "direct_runner",
+      mode: agentSettings.modeId,
+      modeId: agentSettings.modeId,
+      runner: "direct",
+      provider: agentSettings.provider,
+      model: agentSettings.model,
+      effort: agentSettings.effort,
+      cwd: resolvedCwd,
+      hostNodeId: resolvedHostNodeId,
+      externalRef: chatId,
+      nativeSessionId: null,
+      resumeCommand: null
+    };
+    chat = codingStore.createChat({
+      chatId,
+      projectId: projectRecord.projectId,
+      workspaceId: workspaceRecord.workspaceId,
+      hostNodeId: resolvedHostNodeId,
+      title: chatTitle,
+      executionState: "direct_owned",
+      executionBinding,
+      provenance: [
+        {
+          sourceKind: "direct",
+          hostNodeId: resolvedHostNodeId,
+          externalId: chatId,
+          role: "primary_writer"
+        }
+      ],
+      provider: agentSettings.provider,
+      model: agentSettings.model,
+      status: "idle",
+      metadata: {
+        createdBy: "supervisor",
+        cwd: resolvedCwd,
+        modeId: agentSettings.modeId,
+        thinkingOptionId: agentSettings.effort
+      }
+    });
+  }
+
+  const requestId = `sup_${Date.now()}_${randomUUID().slice(0, 8)}`;
+  let enqueuedReceipt = null;
+  if (codingChatQueue && typeof codingChatQueue.enqueue === "function") {
+    const enq = codingChatQueue.enqueue(chat.chatId, {
+      requestId,
+      text: cleanPrompt,
+      senderDevice: "supervisor",
+      sendNow: true,
+      ...(normalizedImages.length ? { images: normalizedImages } : {})
+    });
+    enqueuedReceipt = enq?.receipt ?? null;
+    if (typeof codingChatQueue.drain === "function") {
+      codingChatQueue.drain(chat.chatId).catch(() => {});
+    }
+  } else if (codingWriteRouter && typeof codingWriteRouter.sendTurn === "function") {
+    void Promise.resolve(codingWriteRouter.sendTurn({
+      chatId: chat.chatId,
+      requestId,
+      text: cleanPrompt,
+      senderDevice: "supervisor"
+    })).catch(() => {});
+  }
+
+  const nowIso = new Date().toISOString();
+  const threadKey = `coding:${chat.chatId}`;
+  const thread = {
+    key: threadKey,
+    kind: "coding",
+    id: chat.chatId,
+    title: chat.title,
+    workspace: workspaceLabel || projectName,
+    project: projectName,
+    repo: resolvedRepo,
+    branch: chat.branch ?? null,
+    cwd: effectiveCwd,
+    agentStatus: "running",
+    live: true,
+    archived: false,
+    prRefs: [],
+    lastUserText: cleanPrompt,
+    lastUserAt: nowIso,
+    lastAgentText: "",
+    lastAgentFull: "",
+    lastAgentAt: null,
+    lastActivityAt: nowIso,
+    meta: {
+      chatId: chat.chatId,
+      provider: agentSettings.provider,
+      model: agentSettings.model,
+      effort: agentSettings.effort,
+      modeId: agentSettings.modeId,
+      cwd: effectiveCwd,
+      hostNodeId: resolvedHostNodeId,
+      nativeSessionId: null,
+      resumeCommand: null,
+      createdBySupervisor: true
+    }
+  };
+
+  mergeDiscoveredIntoKnown(supervisor, thread);
+  supervisor?.store?.markSessionCreated?.(threadKey, {
+    source: "supervisor-start-native",
+    workspace: workspaceLabel || projectName,
+    project: projectName,
+    title: chat.title
+  });
+  supervisor?.store?.recordAction?.({
+    kind: "session-start",
+    playbook: "owner-start-session",
+    threadKey,
+    route: "openagi-native-create",
+    status: "sent",
+    by: "owner",
+    reason: clampText(`started OpenAGI native ${agentSettings.provider} session in ${workspaceLabel || effectiveCwd}: ${cleanTitle || cleanPrompt}`, 240)
+  });
+  supervisor?.emitFleet?.("session-started");
+
+  return {
+    ok: true,
+    status: "started",
+    created: true,
+    runtime: "openagi",
+    location: "openagi",
+    key: threadKey,
+    threadKey,
+    chatId: chat.chatId,
+    hostNodeId: resolvedHostNodeId,
+    serverId: resolvedHostNodeId,
+    title: chat.title,
+    createdBySupervisor: true,
+    workspace: workspaceLabel || projectName,
+    project: projectName,
+    inferredWorkspace: target.inferredWorkspace,
+    cwd: effectiveCwd,
+    provider: agentSettings.provider,
+    model: agentSettings.model,
+    effort: agentSettings.effort,
+    modeId: agentSettings.modeId,
+    sent: true,
+    requestId: enqueuedReceipt?.requestId ?? requestId,
+    openChat: openChatFor(thread)
+  };
+}
+
+export async function startSession(supervisor, options = {}) {
+  const effectiveOptions = options?.factory === undefined && supervisor?.deps?.paseoFactory
+    ? { ...options, factory: supervisor.deps.paseoFactory }
+    : options;
+  const targetLocation = resolveSessionSpawnLocation(supervisor, {
+    location: effectiveOptions?.location ?? null,
+    runtime: effectiveOptions?.runtime ?? null,
+    probeCreate: true
+  });
+  if (targetLocation === "openagi") {
+    return startNativeCodingSession(supervisor, effectiveOptions);
+  }
+  return startPaseoSessionDirect(supervisor, effectiveOptions);
+}
+
+export async function startPaseoSession(supervisor, options = {}) {
+  return startSession(supervisor, options);
+}
+
+async function startPaseoSessionDirect(supervisor, {
   workspace = null,
   fromThreadKey = null,
   cwd = null,
@@ -2088,11 +2967,17 @@ export async function startPaseoSession(supervisor, {
           reason: clampText(`reused existing Paseo session "${liveExisting.title}" (${reuseReason}) instead of creating a duplicate`, 240)
         });
         return {
+          ok: true,
+          created: false,
+          sent: true,
+          runtime: "paseo",
+          location: "paseo",
           status: deliveryStatus === "queued" ? "queued_existing" : "reused_existing",
           reused: true,
           reusedReason: reuseReason,
           ...(alreadyDelivered ? { duplicate: true } : {}),
           key: liveExisting.key,
+          threadKey: liveExisting.key,
           serverId: liveExisting.meta?.serverId ?? resolvedServerId,
           agentId: liveExisting.id ?? parsePaseoThreadKey(liveExisting.key)?.agentId ?? null,
           title: liveExisting.title,
@@ -2109,10 +2994,16 @@ export async function startPaseoSession(supervisor, {
       // clone when an existing live session matched but blocked delivery (e.g.
       // pending permission prompt); propagate the blocked reuse result cleanly.
       return {
+        ok: false,
+        created: false,
+        sent: false,
+        runtime: "paseo",
+        location: "paseo",
         status: "blocked",
         reused: true,
         reusedReason: reuseReason,
         key: liveExisting.key,
+        threadKey: liveExisting.key,
         serverId: liveExisting.meta?.serverId ?? resolvedServerId,
         agentId: liveExisting.id ?? parsePaseoThreadKey(liveExisting.key)?.agentId ?? null,
         title: liveExisting.title,
@@ -2224,8 +3115,14 @@ export async function startPaseoSession(supervisor, {
   supervisor.emitFleet?.("session-started");
 
   return {
+    ok: true,
+    created: true,
+    sent: true,
+    runtime: "paseo",
+    location: "paseo",
     status: "started",
     key: created.thread.key,
+    threadKey: created.thread.key,
     serverId: resolvedServerId,
     agentId: created.agentId,
     title: created.thread.title,

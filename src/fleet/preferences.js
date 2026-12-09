@@ -11,6 +11,7 @@ import { clampText, clampTextLines, redactSecrets } from "./contracts.js";
 export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves", "auto_admin_when_green"]);
 export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resume_owner"]);
 export const CADENCE_MODES = Object.freeze(["off", "quiet_until_ready", "balanced", "detailed"]);
+export const AGENT_LOCATIONS = Object.freeze(["openagi", "paseo"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
 export const PASEO_PERMISSION_MODES = Object.freeze(["bypass", "auto", "ask"]);
 export const PASEO_EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
@@ -307,6 +308,8 @@ export function defaultPreferences(env = process.env) {
   const defaultPermittedNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : "propose_only";
   const autoSlices = parseAutoSlicesEnv(env?.OPENAGI_SUPERVISOR_AUTO_SLICES)
     ?? Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"]));
+  const rawAgentLocation = String(env?.OPENAGI_DEFAULT_AGENT_LOCATION ?? "").trim().toLowerCase();
+  const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : "openagi";
   return {
     autoApprove,
     autoApproveCategories: Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((key) => [key, "default"])),
@@ -317,6 +320,8 @@ export function defaultPreferences(env = process.env) {
     cadence,
     checkinCooldownMinutes: null,
     checkinFormat: null,
+    defaultAgentLocation,
+    defaultAgentHost: null,
     defaultProvider: "claude",
     defaultPermissionMode: "bypass",
     defaultEffort: "high",
@@ -363,6 +368,11 @@ export function normalizePreferences(raw) {
     : null;
   const checkinFormat = typeof raw.checkinFormat === "string" && raw.checkinFormat.trim()
     ? clampTextLines(redactSecrets(raw.checkinFormat.trim()), 600)
+    : null;
+  const rawAgentLocation = typeof raw.defaultAgentLocation === "string" ? raw.defaultAgentLocation.trim().toLowerCase() : "";
+  const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : base.defaultAgentLocation;
+  const defaultAgentHost = typeof raw.defaultAgentHost === "string" && raw.defaultAgentHost.trim()
+    ? clampText(redactSecrets(raw.defaultAgentHost.trim()), 120)
     : null;
   const defaultProvider = PASEO_PROVIDERS.includes(raw.defaultProvider) ? raw.defaultProvider : base.defaultProvider;
   const defaultPermissionMode = PASEO_PERMISSION_MODES.includes(raw.defaultPermissionMode)
@@ -444,6 +454,8 @@ export function normalizePreferences(raw) {
     cadence,
     checkinCooldownMinutes,
     checkinFormat,
+    defaultAgentLocation,
+    defaultAgentHost,
     defaultProvider,
     defaultPermissionMode,
     defaultEffort,
@@ -736,6 +748,13 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
       }
       return prefs;
     }
+    if (choice.startsWith("agentLocation:")) {
+      const next = choice.slice("agentLocation:".length).trim().toLowerCase();
+      if (AGENT_LOCATIONS.includes(next)) {
+        prefs.defaultAgentLocation = next;
+      }
+      return prefs;
+    }
     if (choice === "veto:auto_admin_when_green") {
       // Only downgrade if auto_admin_when_green is currently active; never
       // promote manual_confirm into admin_when_owner_approves via a veto.
@@ -800,6 +819,17 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
     prefs.checkinFormat = null;
   } else if (typeof patch.checkinFormat === "string" && patch.checkinFormat.trim()) {
     prefs.checkinFormat = clampTextLines(redactSecrets(patch.checkinFormat.trim()), 600);
+  }
+  if (typeof patch.defaultAgentLocation === "string") {
+    const cleanLocation = patch.defaultAgentLocation.trim().toLowerCase();
+    if (AGENT_LOCATIONS.includes(cleanLocation)) {
+      prefs.defaultAgentLocation = cleanLocation;
+    }
+  }
+  if (patch.defaultAgentHost === null || patch.defaultAgentHost === "") {
+    prefs.defaultAgentHost = null;
+  } else if (typeof patch.defaultAgentHost === "string" && patch.defaultAgentHost.trim()) {
+    prefs.defaultAgentHost = clampText(redactSecrets(patch.defaultAgentHost.trim()), 120);
   }
   if (PASEO_PROVIDERS.includes(patch.defaultProvider)) {
     prefs.defaultProvider = patch.defaultProvider;

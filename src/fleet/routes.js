@@ -4,6 +4,7 @@
 
 import { randomBytes } from "node:crypto";
 import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcome } from "./contracts.js";
+import { AGENT_LOCATIONS } from "./preferences.js";
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
@@ -886,6 +887,18 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (!["preview", "auto", "execute", "force_new"].includes(dispatchMode)) {
           return fail(400, "mode must be preview, auto, execute, or force_new.");
         }
+        const rawDispatchLocation = body?.location ?? body?.runtime;
+        let dispatchLocation = null;
+        if (rawDispatchLocation !== undefined && rawDispatchLocation !== null && rawDispatchLocation !== "") {
+          if (typeof rawDispatchLocation !== "string") return fail(400, "location must be 'openagi', 'paseo', or 'auto'.");
+          dispatchLocation = rawDispatchLocation.trim().toLowerCase();
+          if (!["openagi", "paseo", "auto"].includes(dispatchLocation)) {
+            return fail(400, "location must be 'openagi', 'paseo', or 'auto'.");
+          }
+        }
+        const dispatchHostNodeId = typeof body?.hostNodeId === "string" && body.hostNodeId.trim()
+          ? body.hostNodeId.trim().slice(0, 120)
+          : null;
         try {
           const result = await supervisor.dispatchGoal({
             project: project || null,
@@ -894,6 +907,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             mode: dispatchMode,
             targetKey: targetKey || null,
             serverId: typeof body?.serverId === "string" && body.serverId.trim() ? body.serverId.trim() : null,
+            ...(dispatchHostNodeId ? { hostNodeId: dispatchHostNodeId } : {}),
+            ...(dispatchLocation ? { location: dispatchLocation } : {}),
             cwd: typeof body?.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : null,
             provider: typeof body?.provider === "string" && body.provider.trim() ? body.provider.trim() : null,
             model: typeof body?.model === "string" && body.model.trim() ? body.model.trim().slice(0, 120) : null,
@@ -939,6 +954,18 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
         if (prompt.length > 4000) return fail(400, "prompt must be up to 4000 characters.");
+        const rawClaimLocation = body?.location ?? body?.runtime;
+        let claimLocation = null;
+        if (rawClaimLocation !== undefined && rawClaimLocation !== null && rawClaimLocation !== "") {
+          if (typeof rawClaimLocation !== "string") return fail(400, "location must be 'openagi', 'paseo', or 'auto'.");
+          claimLocation = rawClaimLocation.trim().toLowerCase();
+          if (!["openagi", "paseo", "auto"].includes(claimLocation)) {
+            return fail(400, "location must be 'openagi', 'paseo', or 'auto'.");
+          }
+        }
+        const claimHostNodeId = typeof body?.hostNodeId === "string" && body.hostNodeId.trim()
+          ? body.hostNodeId.trim().slice(0, 120)
+          : null;
         try {
           const claimed = await supervisor.claimTask({
             taskId: taskId || null,
@@ -947,6 +974,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             workspace: typeof body?.workspace === "string" && body.workspace.trim() ? body.workspace.trim().slice(0, 160) : null,
             cwd: typeof body?.cwd === "string" && body.cwd.trim() ? body.cwd.trim().slice(0, 400) : null,
             serverId: typeof body?.serverId === "string" && body.serverId.trim() ? body.serverId.trim() : null,
+            ...(claimHostNodeId ? { hostNodeId: claimHostNodeId } : {}),
+            ...(claimLocation ? { location: claimLocation } : {}),
             project: typeof body?.project === "string" && body.project.trim() ? body.project.trim().slice(0, 120) : null,
             subchannel: typeof body?.subchannel === "string" && body.subchannel.trim() ? body.subchannel.trim().slice(0, 120) : null,
             provider: typeof body?.provider === "string" && body.provider.trim() ? body.provider.trim().slice(0, 80) : null,
@@ -964,23 +993,42 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       }
       if (parts.length === 2 && parts[0] === "sessions" && parts[1] === "start") {
         if (method !== "POST") return fail(405, "Use POST.");
-        if (typeof supervisor.startPaseoSession !== "function") {
-          return fail(503, "Starting Paseo sessions is not available.");
+        const startFn = typeof supervisor.startPaseoSession === "function"
+          ? supervisor.startPaseoSession.bind(supervisor)
+          : (typeof supervisor.startSession === "function" ? supervisor.startSession.bind(supervisor) : null);
+        if (!startFn) {
+          return fail(503, "Starting coding sessions is not available.");
         }
         const body = await readObject(readBody);
         const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
         const workspace = typeof body?.workspace === "string" ? body.workspace.trim() : "";
+        const project = typeof body?.project === "string" ? body.project.trim() : "";
         const cwd = typeof body?.cwd === "string" ? body.cwd.trim() : "";
         if (!prompt || prompt.length > 4000) return fail(400, "prompt must be 1-4000 characters.");
-        if (workspace.length > 160 || cwd.length > 400) {
-          return fail(400, "workspace or cwd is too long.");
+        if (workspace.length > 160 || project.length > 160 || cwd.length > 400) {
+          return fail(400, "workspace, project, or cwd is too long.");
         }
+        const rawStartLocation = body?.location ?? body?.runtime;
+        let startLocation = null;
+        if (rawStartLocation !== undefined && rawStartLocation !== null && rawStartLocation !== "") {
+          if (typeof rawStartLocation !== "string") return fail(400, "location must be 'openagi', 'paseo', or 'auto'.");
+          startLocation = rawStartLocation.trim().toLowerCase();
+          if (!["openagi", "paseo", "auto"].includes(startLocation)) {
+            return fail(400, "location must be 'openagi', 'paseo', or 'auto'.");
+          }
+        }
+        const startHostNodeId = typeof body?.hostNodeId === "string" && body.hostNodeId.trim()
+          ? body.hostNodeId.trim().slice(0, 120)
+          : null;
         try {
-          const started = await supervisor.startPaseoSession({
+          const started = await startFn({
             fromThreadKey: typeof body?.fromThreadKey === "string" && body.fromThreadKey.trim() ? body.fromThreadKey.trim() : null,
             workspace: workspace || null,
+            ...(project ? { project } : {}),
             cwd: cwd || null,
             serverId: typeof body?.serverId === "string" && body.serverId.trim() ? body.serverId.trim() : null,
+            ...(startHostNodeId ? { hostNodeId: startHostNodeId } : {}),
+            ...(startLocation ? { location: startLocation } : {}),
             title: typeof body?.title === "string" && body.title.trim() ? body.title.trim() : null,
             provider: typeof body?.provider === "string" && body.provider.trim() ? body.provider.trim() : null,
             model: typeof body?.model === "string" && body.model.trim() ? body.model.trim().slice(0, 120) : null,
@@ -993,7 +1041,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           });
           return ok({ session: started, state: state() });
         } catch (err) {
-          return fail(400, String(err?.message ?? "Could not start Paseo session.").slice(0, 220));
+          return fail(400, String(err?.message ?? "Could not start coding session.").slice(0, 220));
         }
       }
       if (parts.length === 2 && parts[0] === "cards" && parts[1] === "batch") {
@@ -1117,6 +1165,17 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         const body = await readObject(readBody);
         if (!body) return fail(400, "Send a JSON object of preference updates.");
+        if (Object.hasOwn(body, "defaultAgentLocation")) {
+          const loc = typeof body.defaultAgentLocation === "string" ? body.defaultAgentLocation.trim().toLowerCase() : "";
+          if (!AGENT_LOCATIONS.includes(loc)) {
+            return fail(400, "defaultAgentLocation must be 'openagi' or 'paseo'.");
+          }
+        }
+        if (Object.hasOwn(body, "defaultAgentHost") && body.defaultAgentHost !== null) {
+          if (typeof body.defaultAgentHost !== "string" || body.defaultAgentHost.trim().length > 120) {
+            return fail(400, "defaultAgentHost must be a string (up to 120 chars) or null.");
+          }
+        }
         const mutatesCategories = (
           Object.hasOwn(body, "autoApproveCategories")
           || (typeof body.choice === "string" && body.choice.trim().startsWith("category:"))
