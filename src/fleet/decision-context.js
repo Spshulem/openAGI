@@ -673,7 +673,7 @@ const OPTION_CONSEQUENCES = [
   [/^(?:deny|no)$/i, () => "The agent skips that step and stays paused until it hears how else to proceed."],
   [/^(?:later|wait|hold(?: off)?)$/i, (c) => {
     const target = c.prName ? `${c.isDraft ? "draft " : ""}${c.prName}` : "this work";
-    return `Keeps ${target} paused with no changes or merge until you decide or checks are ready.`;
+    return `Keeps ${target} paused with no changes or merge; this stays open until you decide or checks are ready.`;
   }],
   [/^snooze$/i, () => "Nothing changes now; this goal is out of view until the snooze ends, then comes back."],
   [/^(?:skip|dismiss)$/i, () => "This ask closes without an answer; the agent is not told to continue."],
