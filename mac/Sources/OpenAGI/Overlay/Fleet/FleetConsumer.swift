@@ -635,6 +635,55 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
+  @discardableResult
+  func updatePreferences(
+    defaultAgentLocation: String? = nil,
+    defaultAgentHost: String? = nil,
+    cadence: String? = nil,
+    autoApprove: Bool? = nil,
+    defaultPermittedNudges: String? = nil,
+    autoSlices: [String: String]? = nil
+  ) async -> Bool {
+    var payload: [String: Any] = [:]
+    if let loc = defaultAgentLocation?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+      payload["defaultAgentLocation"] = loc
+    }
+    if let host = defaultAgentHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+      payload["defaultAgentHost"] = host
+    }
+    if let cadence = cadence?.trimmingCharacters(in: .whitespacesAndNewlines), !cadence.isEmpty {
+      payload["cadence"] = cadence
+    }
+    if let autoApprove {
+      payload["autoApprove"] = autoApprove
+    }
+    if let nudges = defaultPermittedNudges?.trimmingCharacters(in: .whitespacesAndNewlines), !nudges.isEmpty {
+      payload["defaultPermittedNudges"] = nudges
+    }
+    if let autoSlices {
+      payload["autoSlices"] = autoSlices
+    }
+    guard !payload.isEmpty else { return false }
+    var req = request(path: "/fleet/api/preferences", method: "POST", timeout: 15)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+    do {
+      let (data, response) = try await send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      guard (200..<300).contains(code) else {
+        return false
+      }
+      struct PrefResp: Decodable { let state: FleetState? }
+      if let state = (try? JSONDecoder().decode(PrefResp.self, from: data))?.state {
+        apply(state)
+      } else {
+        await refresh()
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
   func startWorkspaceSession(
     workspace: String?,
     cwd: String?,
@@ -643,7 +692,8 @@ final class FleetConsumer: ObservableObject {
     model: String?,
     effort: String?,
     prompt: String,
-    images: [[String: Any]] = []
+    images: [[String: Any]] = [],
+    location: String? = nil
   ) async -> (ok: Bool, threadKey: String?, message: String) {
     let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     let effectivePrompt = trimmedPrompt.isEmpty && !images.isEmpty ? "Please inspect the attached image(s)." : trimmedPrompt
@@ -669,8 +719,16 @@ final class FleetConsumer: ObservableObject {
     if let e = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !e.isEmpty {
       payload["effort"] = e
     }
+    let cleanLocation = location?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let loc = cleanLocation, !loc.isEmpty {
+      payload["location"] = loc
+    }
     if !images.isEmpty {
       payload["images"] = images
+    }
+    let locationName: String? = cleanLocation.flatMap { loc in
+      guard !loc.isEmpty else { return nil }
+      return loc.lowercased() == "paseo" ? "Paseo" : "OpenAGI"
     }
     var req = request(path: "/fleet/api/sessions/start", method: "POST", timeout: 150)
     req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
@@ -678,7 +736,8 @@ final class FleetConsumer: ObservableObject {
       let (data, response) = try await send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       guard (200..<300).contains(code) else {
-        return (false, nil, Self.serverError(data) ?? "Couldn't start Paseo session.")
+        let fallback = locationName.map { "Couldn't start \($0) session." } ?? "Couldn't start agent session."
+        return (false, nil, Self.serverError(data) ?? fallback)
       }
       struct SessionObj: Decodable { let threadKey: String? }
       struct StartResp: Decodable { let session: SessionObj?; let state: FleetState? }
@@ -691,7 +750,8 @@ final class FleetConsumer: ObservableObject {
       if let tk = decoded?.session?.threadKey {
         await loadDetail(tk)
       }
-      return (true, decoded?.session?.threadKey, "Started Paseo session.")
+      let okMessage = locationName.map { "Started \($0) session." } ?? "Started agent session."
+      return (true, decoded?.session?.threadKey, okMessage)
     } catch {
       return (false, nil, "Couldn't reach the supervisor. Try again.")
     }

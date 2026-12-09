@@ -646,12 +646,13 @@ struct SupervisorView: View {
                 SupervisorPreferencesSheet(
                     preferences: state?.preferences ?? SupervisorPreferences(),
                     autonomy: state?.autonomy,
-                    onUpdate: { cadence, mergePolicy, autoApprove, allowAdminMerge, defaultNudges, vetoSlice, vetoActionID in
+                    onUpdate: { cadence, mergePolicy, autoApprove, allowAdminMerge, defaultNudges, vetoSlice, vetoActionID, defaultAgentLocation in
                         await updatePreferences(cadence: cadence, mergePolicy: mergePolicy,
                                                 autoApprove: autoApprove,
                                                 allowAdminMergeOnOwnerApproval: allowAdminMerge,
                                                 defaultPermittedNudges: defaultNudges,
-                                                vetoSlice: vetoSlice, vetoActionID: vetoActionID)
+                                                vetoSlice: vetoSlice, vetoActionID: vetoActionID,
+                                                defaultAgentLocation: defaultAgentLocation)
                     }
                 )
             case .budget:
@@ -2726,7 +2727,8 @@ struct SupervisorView: View {
                                    autoApprove: Bool? = nil,
                                    allowAdminMergeOnOwnerApproval: Bool? = nil,
                                    defaultPermittedNudges: String? = nil,
-                                   vetoSlice: String?, vetoActionID: String?) async {
+                                   vetoSlice: String?, vetoActionID: String?,
+                                   defaultAgentLocation: String? = nil) async {
         do {
             let fresh = try await model.client.fleetUpdatePreferences(
                 cadence: cadence,
@@ -2735,7 +2737,8 @@ struct SupervisorView: View {
                 allowAdminMergeOnOwnerApproval: allowAdminMergeOnOwnerApproval,
                 defaultPermittedNudges: defaultPermittedNudges,
                 vetoSlice: vetoSlice,
-                vetoActionID: vetoActionID
+                vetoActionID: vetoActionID,
+                defaultAgentLocation: defaultAgentLocation
             )
             accept(nextSequence(), fresh)
             statusNote = .init(text: vetoSlice != nil ? "Turned off automatic handling for that slice." : "Preferences updated.", isAlert: false)
@@ -4969,7 +4972,7 @@ private struct BoardThreadInspectorPane: View {
 private struct SupervisorPreferencesSheet: View {
     let preferences: SupervisorPreferences
     let autonomy: SupervisorAutonomy?
-    let onUpdate: (String?, String?, Bool?, Bool?, String?, String?, String?) async -> Void
+    let onUpdate: (String?, String?, Bool?, Bool?, String?, String?, String?, String?) async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var cadence: String
@@ -4977,10 +4980,11 @@ private struct SupervisorPreferencesSheet: View {
     @State private var autoApprove: Bool
     @State private var allowAdminMerge: Bool
     @State private var autoNudgeStalled: Bool
+    @State private var defaultAgentLocation: String
     @State private var saving = false
 
     init(preferences: SupervisorPreferences, autonomy: SupervisorAutonomy?,
-         onUpdate: @escaping (String?, String?, Bool?, Bool?, String?, String?, String?) async -> Void) {
+         onUpdate: @escaping (String?, String?, Bool?, Bool?, String?, String?, String?, String?) async -> Void) {
         self.preferences = preferences
         self.autonomy = autonomy
         self.onUpdate = onUpdate
@@ -4989,6 +4993,7 @@ private struct SupervisorPreferencesSheet: View {
         _autoApprove = State(initialValue: preferences.autoApprove)
         _allowAdminMerge = State(initialValue: preferences.allowAdminMergeOnOwnerApproval)
         _autoNudgeStalled = State(initialValue: preferences.defaultPermittedNudges == "resume_owner")
+        _defaultAgentLocation = State(initialValue: preferences.defaultAgentLocation)
     }
 
     var body: some View {
@@ -5005,7 +5010,7 @@ private struct SupervisorPreferencesSheet: View {
                         guard !saving, next != preferences.cadence else { return }
                         Task {
                             saving = true
-                            await onUpdate(next, nil, nil, nil, nil, nil, nil)
+                            await onUpdate(next, nil, nil, nil, nil, nil, nil, nil)
                             saving = false
                         }
                     }
@@ -5029,7 +5034,7 @@ private struct SupervisorPreferencesSheet: View {
                             : (preferences.mergePolicy == "admin_when_owner_approves" ? false : nil)
                         Task {
                             saving = true
-                            await onUpdate(nil, next, nil, adminFlag, nil, nil, nil)
+                            await onUpdate(nil, next, nil, adminFlag, nil, nil, nil, nil)
                             saving = false
                         }
                     }
@@ -5041,7 +5046,7 @@ private struct SupervisorPreferencesSheet: View {
                             let policyUpdate: String? = (!next && mergePolicy == "admin_when_owner_approves") ? "manual_confirm" : nil
                             Task {
                                 saving = true
-                                await onUpdate(nil, policyUpdate, nil, next, nil, nil, nil)
+                                await onUpdate(nil, policyUpdate, nil, next, nil, nil, nil, nil)
                                 saving = false
                             }
                         }
@@ -5058,7 +5063,7 @@ private struct SupervisorPreferencesSheet: View {
                             guard !saving, next != preferences.autoApprove else { return }
                             Task {
                                 saving = true
-                                await onUpdate(nil, nil, next, nil, nil, nil, nil)
+                                await onUpdate(nil, nil, next, nil, nil, nil, nil, nil)
                                 saving = false
                             }
                         }
@@ -5070,7 +5075,7 @@ private struct SupervisorPreferencesSheet: View {
                             guard !saving, mode != preferences.defaultPermittedNudges else { return }
                             Task {
                                 saving = true
-                                await onUpdate(nil, nil, nil, nil, mode, nil, nil)
+                                await onUpdate(nil, nil, nil, nil, mode, nil, nil, nil)
                                 saving = false
                             }
                         }
@@ -5078,6 +5083,26 @@ private struct SupervisorPreferencesSheet: View {
                     Text("Supervisor Autonomy")
                 } footer: {
                     Text("Direct chat actions let your own Supervisor instructions run without 2-digit confirmation codes. Auto-nudge lets newly tracked workstreams resume stalled sessions automatically.")
+                }
+
+                Section {
+                    Picker("Default location", selection: $defaultAgentLocation) {
+                        Text("OpenAGI (Native)").tag("openagi")
+                        Text("Paseo").tag("paseo")
+                    }
+                    .disabled(saving)
+                    .onChange(of: defaultAgentLocation) { _, next in
+                        guard !saving, next != preferences.defaultAgentLocation else { return }
+                        Task {
+                            saving = true
+                            await onUpdate(nil, nil, nil, nil, nil, nil, nil, next)
+                            saving = false
+                        }
+                    }
+                } header: {
+                    Text("New Agents")
+                } footer: {
+                    Text("Choose whether newly launched coding agents run natively in OpenAGI or through Paseo by default.")
                 }
 
                 Section("Learned Routine Slices") {
@@ -5093,7 +5118,7 @@ private struct SupervisorPreferencesSheet: View {
                                 Button("Turn off", role: .destructive) {
                                     Task {
                                         saving = true
-                                        await onUpdate(nil, nil, nil, nil, nil, slice, nil)
+                                        await onUpdate(nil, nil, nil, nil, nil, slice, nil, nil)
                                         saving = false
                                     }
                                 }
@@ -5117,6 +5142,7 @@ private struct SupervisorPreferencesSheet: View {
                 autoApprove = updated.autoApprove
                 allowAdminMerge = updated.allowAdminMergeOnOwnerApproval
                 autoNudgeStalled = updated.defaultPermittedNudges == "resume_owner"
+                defaultAgentLocation = updated.defaultAgentLocation
             }
         }
     }

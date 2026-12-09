@@ -284,11 +284,20 @@ struct SupervisorWorkspaceView: View {
   @State private var newSessionWorkspace = ""
   @State private var newSessionModel = "gpt-6.2-sol"
   @State private var newSessionEffort = "medium"
+  @State private var newSessionLocation = "openagi"
   @State private var newSessionTitle = ""
   @State private var newSessionPrompt = ""
   @State private var newSessionImages: [WorkspaceImageAttachment] = []
   @State private var isStartingSession = false
   @State private var newSessionNote: FleetNote? = nil
+
+  private var defaultAgentLocation: String {
+    FleetPreferences.normalizedAgentLocation(fleet.status?.preferences?.defaultAgentLocation)
+  }
+
+  private var defaultAgentLocationName: String {
+    defaultAgentLocation == "paseo" ? "Paseo" : "OpenAGI"
+  }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
   @State private var isInspectorOpen: Bool = false
@@ -1132,6 +1141,7 @@ struct SupervisorWorkspaceView: View {
           help: "Launch new agent session"
         ) {
           newSessionWorkspace = activeProjectAndSubchannel.project ?? ""
+          newSessionLocation = defaultAgentLocation
           newSessionNote = nil
           showQuickNewAgentSheet = true
           Task { await fleet.loadWorkspaces() }
@@ -1162,6 +1172,7 @@ struct SupervisorWorkspaceView: View {
               isActive: false
             ) {
               newSessionWorkspace = activeProjectAndSubchannel.project ?? ""
+              newSessionLocation = defaultAgentLocation
               newSessionNote = nil
               showQuickNewAgentSheet = true
               Task { await fleet.loadWorkspaces() }
@@ -1976,6 +1987,28 @@ struct SupervisorWorkspaceView: View {
               .fill(appearance.edge)
               .frame(height: 0.5)
 
+            VStack(alignment: .leading, spacing: 6) {
+              Text("Default location for new agents")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+
+              Picker("Default location for new agents", selection: Binding(
+                get: { defaultAgentLocation },
+                set: { next in
+                  Task { _ = await fleet.updatePreferences(defaultAgentLocation: next) }
+                }
+              )) {
+                Text("OpenAGI (Native)").tag("openagi")
+                Text("Paseo").tag("paseo")
+              }
+              .labelsHidden()
+              .pickerStyle(.segmented)
+            }
+
+            Rectangle()
+              .fill(appearance.edge)
+              .frame(height: 0.5)
+
             VStack(alignment: .leading, spacing: 3) {
               settingsPopoverAction(title: "Run Onboarding & Import…", systemImage: "wand.and.stars") {
                 showSettingsPopover = false
@@ -2081,6 +2114,12 @@ struct SupervisorWorkspaceView: View {
         .frame(maxWidth: 210)
       }
 
+      Picker("Location", selection: $newSessionLocation) {
+        Text(defaultAgentLocation == "openagi" ? "Default (OpenAGI)" : "OpenAGI (Native)").tag("openagi")
+        Text(defaultAgentLocation == "paseo" ? "Default (Paseo)" : "Paseo").tag("paseo")
+      }
+      .pickerStyle(.menu)
+
       TextField("Optional session title", text: $newSessionTitle)
         .textFieldStyle(.roundedBorder)
         .font(WorkspaceTheme.Typography.secondary)
@@ -2113,7 +2152,8 @@ struct SupervisorWorkspaceView: View {
               title: newSessionTitle,
               model: newSessionModel,
               effort: newSessionEffort,
-              prompt: newSessionPrompt
+              prompt: newSessionPrompt,
+              location: newSessionLocation
             )
             newSessionNote = FleetNote(text: res.message, isError: !res.ok)
             if res.ok {
@@ -2973,6 +3013,22 @@ struct SupervisorWorkspaceView: View {
             }
           }
         }
+        Menu("Default Location for New Agents (\(defaultAgentLocationName))") {
+          ForEach([
+            ("openagi", "OpenAGI (Native)"),
+            ("paseo", "Paseo")
+          ], id: \.0) { id, label in
+            Button {
+              Task { _ = await fleet.updatePreferences(defaultAgentLocation: id) }
+            } label: {
+              if defaultAgentLocation == id {
+                Label(label, systemImage: "checkmark")
+              } else {
+                Text(label)
+              }
+            }
+          }
+        }
       }
       Menu {
         if let b = supervisor.budgetStatus {
@@ -3765,7 +3821,7 @@ struct SupervisorWorkspaceView: View {
   private func newSessionBar(defaultWorkspace: String?) -> some View {
     VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
       HStack {
-        Text(defaultWorkspace.map { "New Session in #\($0)" } ?? "Start Paseo Session")
+        Text(defaultWorkspace.map { "New Session in #\($0)" } ?? "New Agent Session")
           .font(WorkspaceTheme.Typography.section)
           .foregroundStyle(WorkspaceTheme.ink)
         Spacer()
@@ -3777,6 +3833,7 @@ struct SupervisorWorkspaceView: View {
             if let defaultWorkspace, newSessionWorkspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
               newSessionWorkspace = defaultWorkspace
             }
+            newSessionLocation = defaultAgentLocation
             newSessionNote = nil
             Task { await fleet.loadWorkspaces() }
           }
@@ -3825,13 +3882,20 @@ struct SupervisorWorkspaceView: View {
             }
             .pickerStyle(.segmented)
             .frame(maxWidth: 220)
+
+            Picker("Location", selection: $newSessionLocation) {
+              Text(defaultAgentLocation == "openagi" ? "Default (OpenAGI)" : "OpenAGI (Native)").tag("openagi")
+              Text(defaultAgentLocation == "paseo" ? "Default (Paseo)" : "Paseo").tag("paseo")
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: 200)
           }
 
           TextField("Optional session title", text: $newSessionTitle)
             .textFieldStyle(.roundedBorder)
             .font(WorkspaceTheme.Typography.secondary)
 
-          TextField("What should the Paseo coding session work on?", text: $newSessionPrompt, axis: .vertical)
+          TextField("What should the coding session work on?", text: $newSessionPrompt, axis: .vertical)
             .textFieldStyle(.roundedBorder)
             .font(WorkspaceTheme.Typography.secondary)
             .lineLimit(2...6)
@@ -3891,7 +3955,8 @@ struct SupervisorWorkspaceView: View {
                   model: newSessionModel,
                   effort: newSessionEffort,
                   prompt: newSessionPrompt,
-                  images: newSessionImages.map(\.fleetPayload)
+                  images: newSessionImages.map(\.fleetPayload),
+                  location: newSessionLocation
                 )
                 newSessionNote = FleetNote(text: res.message, isError: !res.ok)
                 if res.ok {
@@ -3911,7 +3976,7 @@ struct SupervisorWorkspaceView: View {
                   Text("Starting…")
                 }
               } else {
-                Text("Start in Paseo")
+                Text(newSessionLocation == "paseo" ? "Start in Paseo" : "Start in OpenAGI")
               }
             }
             .disabled(!canLaunch)
@@ -4188,6 +4253,7 @@ struct SupervisorWorkspaceView: View {
           help: "Launch new agent in this workspace"
         ) {
           newSessionWorkspace = (brief?.project.lowercased() == "general" ? nil : brief?.project) ?? ""
+          newSessionLocation = defaultAgentLocation
           newSessionNote = nil
           showQuickNewAgentSheet = true
           Task { await fleet.loadWorkspaces() }
@@ -6484,7 +6550,7 @@ struct SupervisorWorkspaceView: View {
         Button {
           composerClaimInPaseo.toggle()
         } label: {
-          Label("Paseo", systemImage: composerClaimInPaseo ? "bolt.fill" : "bolt")
+          Label("Start in \(defaultAgentLocationName)", systemImage: composerClaimInPaseo ? "bolt.fill" : "bolt")
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -6495,7 +6561,9 @@ struct SupervisorWorkspaceView: View {
             .foregroundStyle(composerClaimInPaseo ? WorkspaceTheme.live : WorkspaceTheme.muted)
         }
         .buttonStyle(.plain)
-        .help(composerClaimInPaseo ? "Claim & launch Paseo coding session on submit" : "Queue task without starting Paseo")
+        .help(composerClaimInPaseo
+          ? "Claim & launch \(defaultAgentLocationName) coding session on submit"
+          : "Queue task without starting an agent session")
       }
 
       if activeChannel != .general && composerMode == .chat {
@@ -7042,7 +7110,8 @@ struct SupervisorWorkspaceView: View {
       let cleanTitle = raw.isEmpty ? "Screenshot task" : String(raw.prefix(120))
       composerText = ""
       composerImages = []
-      composerStatusNote = composerClaimInPaseo ? "Creating task and claiming in Paseo…" : "Creating Board task…"
+      let locationLabel = defaultAgentLocationName
+      composerStatusNote = composerClaimInPaseo ? "Creating task and starting in \(locationLabel)…" : "Creating Board task…"
       Task {
         let ok = await supervisor.createBoardTask(
           title: cleanTitle,
@@ -7052,7 +7121,7 @@ struct SupervisorWorkspaceView: View {
           startSession: composerClaimInPaseo,
           workspace: scope.project
         )
-        composerStatusNote = ok ? (composerClaimInPaseo ? "Task claimed in Paseo." : "Board task added.") : nil
+        composerStatusNote = ok ? (composerClaimInPaseo ? "Task started in \(locationLabel)." : "Board task added.") : nil
         if ok {
           nav.selectedChannel = .tasks
         } else if composerText.isEmpty {
