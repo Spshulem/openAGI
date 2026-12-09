@@ -34,7 +34,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, needsOwnerDecision, noticeHoldScope } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -87,6 +87,7 @@ import {
   goalExcludesSeparateDeploy,
   hasAffirmativeDeployAuthorization,
   inspectPrVerificationStatus,
+  isAlreadyDeployedAndVerified,
   isReportOnlyOrStoppedInstruction
 } from "./goal-contract.js";
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
@@ -1672,56 +1673,84 @@ export class FleetSupervisor {
     this.sourceHealth.ok("models");
   }
 
+  knownRepoSlugs() {
+    const candidateRepos = new Set();
+    for (const ref of this.lastPrReads?.keys?.() ?? []) {
+      const r = parsePrRef(ref)?.repo;
+      if (r) candidateRepos.add(r);
+    }
+    for (const ref of Object.keys(this.store?.terminalPrs?.() ?? {})) {
+      const r = parsePrRef(ref)?.repo;
+      if (r) candidateRepos.add(r);
+    }
+    for (const ref of this.repoOpenPrs?.keys?.() ?? []) {
+      const r = parsePrRef(ref)?.repo;
+      if (r) candidateRepos.add(r);
+    }
+    for (const t of this.lastThreads?.values?.() ?? []) {
+      if (t?.repo) candidateRepos.add(t.repo);
+    }
+    for (const t of this.knownThreads?.values?.() ?? []) {
+      if (t?.repo) candidateRepos.add(t.repo);
+    }
+    for (const r of this.knownRows?.values?.() ?? []) {
+      if (r?.repo) candidateRepos.add(r.repo);
+      if (r?.pr?.ref) {
+        const parsed = parsePrRef(r.pr.ref);
+        if (parsed?.repo) candidateRepos.add(parsed.repo);
+      }
+    }
+    for (const proj of this.store?.organization?.()?.projects ?? []) {
+      for (const m of proj?.matchers ?? []) {
+        if (typeof m === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.trim())) {
+          candidateRepos.add(m.trim());
+        }
+      }
+    }
+    return candidateRepos;
+  }
+
   inferQuestionPrRef(question, knownThread = null) {
     if (!question) return null;
-    if (question.prRef && parsePrRef(question.prRef)) return question.prRef;
+    const knownRepos = this.knownRepoSlugs();
     let fallbackRepo = knownThread?.repo
       ?? question.contextSnapshot?.repo
       ?? parsePrRef(knownThread?.prRefs?.[0])?.repo
       ?? null;
-    const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo);
-    if (explicitDirect) return explicitDirect;
-    // When a card's title names a repo leaf without owner ("BuildBetter #11195: ..."),
-    // resolve the full owner/repo slug against known repositories so merged-PR
-    // ghost retirement and GitHub state probes still match it.
-    if (!fallbackRepo) {
-      const text = `${String(question.title ?? "")} ${String(question.body ?? "").slice(0, 400)}`;
-      const m = text.match(/\b([A-Za-z0-9_.-]+)\s+#(\d{1,7})\b/);
-      if (m) {
-        const leafLower = m[1].toLowerCase();
-        const candidateRepos = new Set();
-        for (const ref of this.lastPrReads?.keys?.() ?? []) {
-          const r = parsePrRef(ref)?.repo;
-          if (r) candidateRepos.add(r);
-        }
-        for (const ref of Object.keys(this.store?.terminalPrs?.() ?? {})) {
-          const r = parsePrRef(ref)?.repo;
-          if (r) candidateRepos.add(r);
-        }
-        for (const ref of this.repoOpenPrs?.keys?.() ?? []) {
-          const r = parsePrRef(ref)?.repo;
-          if (r) candidateRepos.add(r);
-        }
-        for (const t of this.lastThreads?.values?.() ?? []) {
-          if (t?.repo) candidateRepos.add(t.repo);
-        }
-        for (const t of this.knownThreads?.values?.() ?? []) {
-          if (t?.repo) candidateRepos.add(t.repo);
-        }
-        const matched = [...candidateRepos].filter((slug) => slug.split("/").pop().toLowerCase() === leafLower);
-        if (matched.length === 1) {
-          const inferred = extractExplicitQuestionPrRef(question, matched[0]);
-          if (inferred) return inferred;
-        }
+    // Check explicit question text first so a misattributed `question.prRef`
+    // (e.g. `spshulem/ai-seo#376` when title explicitly says `bb-website #376`)
+    // never overrides the explicitly named repository.
+    const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos });
+    if (question.prRef && parsePrRef(question.prRef)) {
+      if (hasConflictingNamedRepoPr(question, question.prRef)) {
+        return explicitDirect ?? null;
       }
+      return question.prRef;
     }
-    return knownThread?.prRefs?.[0] ?? null;
+    if (explicitDirect) return explicitDirect;
+    const threadPr = knownThread?.prRefs?.[0] ?? null;
+    if (threadPr && hasConflictingNamedRepoPr(question, threadPr)) {
+      return null;
+    }
+    return threadPr;
   }
 
   settleMergedMergeCards() {
     const ledger = this.store.terminalPrs();
     for (const question of this.store.openQuestions()) {
       const known = question.threadKey ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null) : null;
+      // Auto-resolve any open `deploy_approval` goal-gate ask whose thread's
+      // latest agent reply already confirms the merge is deployed & verified live.
+      const isDeployGate = (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+        && (question.meta?.ownerGate === "deploy_approval" || String(question.dedupeKey ?? "").includes(":deploy_approval:"));
+      if (isDeployGate) {
+        const replyText = known?.lastAgentFull || known?.lastAgentText || question.askContext || "";
+        if (replyText && isAlreadyDeployedAndVerified(replyText)) {
+          this.store.resolveQuestion(question.id, "already deployed and verified live");
+          this.resolveOutreach(question, "resolved", "dismissed");
+          continue;
+        }
+      }
       const inferredRef = this.inferQuestionPrRef(question, known);
       const entry = mergeCardBlocked(ledger, { ...question, prRef: inferredRef ?? question.prRef, mergeAsk: question.mergeAsk === true });
       if (!entry) continue;
@@ -3717,6 +3746,7 @@ export class FleetSupervisor {
       knownRows: this.knownRows,
       blockingResolver,
       projectAliases,
+      knownRepos: this.knownRepoSlugs(),
       activeGoalResolver: (tKey, prRef) => {
         try { return this.activeWork.findActiveGoalForThread(tKey, prRef); }
         catch (error) { degrade("active-goal", error, tKey); return null; }
@@ -5188,8 +5218,20 @@ export class FleetSupervisor {
     const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
     for (const tk of targetKeys) {
       const currentContract = this.goalContracts?.get?.(tk) ?? null;
+      const isDeployGateQuestion = question.meta?.ownerGate === "deploy_approval"
+        || String(question.dedupeKey ?? "").includes(":deploy_approval:");
+      if (isDeployGateQuestion) {
+        const liveThread = this.lastThreads?.get?.(tk)
+          ?? this.knownThreads?.get?.(tk)
+          ?? this.knownRows?.get?.(tk)
+          ?? null;
+        const latestAgentReply = liveThread?.lastAgentFull || liveThread?.lastAgentText || "";
+        if (latestAgentReply && isAlreadyDeployedAndVerified(latestAgentReply)) {
+          return true;
+        }
+      }
       if (currentContract) {
-        if (question.meta?.ownerGate === "deploy_approval" && goalExcludesSeparateDeploy(currentContract.rawGoal || currentContract.goal)) {
+        if (isDeployGateQuestion && goalExcludesSeparateDeploy(currentContract.rawGoal || currentContract.goal)) {
           return true;
         }
         const contractGoalUpdatedMs = Date.parse(currentContract.goalUpdatedAt ?? "") || 0;
@@ -8703,6 +8745,8 @@ export class FleetSupervisor {
         const derivedState = t.agentStatus === "running"
           ? "running"
           : (t.agentStatus === "waiting" || t.agentStatus === "needs-human" ? "needs-human" : "idle");
+        const firstPrRef = t.prRefs?.[0] ?? null;
+        const cachedPr = firstPrRef ? (this.lastPrs?.get?.(firstPrRef) ?? this.lastPrReads?.get?.(firstPrRef) ?? null) : null;
         byKey.set(key, {
           key,
           title: t.title ?? key,
@@ -8712,6 +8756,7 @@ export class FleetSupervisor {
           state: t.state ?? derivedState,
           reason: t.reason ?? null,
           prRefs: t.prRefs ?? [],
+          ...(cachedPr ? { pr: cachedPr } : {}),
           lastActivityAt: t.lastActivityAt ?? t.lastAgentAt ?? null,
           lastAgentAt: t.lastAgentAt ?? null,
           lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
@@ -9228,10 +9273,28 @@ export class FleetSupervisor {
         }
       }
 
+      const resolveOpenDeployApprovalGates = (tk, reason = "already deployed and verified live") => {
+        for (const openQ of store.openQuestions()) {
+          if (!openQ || openQ.threadKey !== tk) continue;
+          const isDeployGate = (Boolean(openQ.meta?.goalContractId) || String(openQ.dedupeKey ?? "").startsWith("goal-gate:"))
+            && (openQ.meta?.ownerGate === "deploy_approval" || String(openQ.dedupeKey ?? "").includes(":deploy_approval:"));
+          if (!isDeployGate) continue;
+          store.resolveQuestion(openQ.id, reason);
+          this.resolveOutreach?.(openQ, "resolved", "dismissed");
+        }
+      };
+
+      const threadAgentReplyText = thread.lastAgentFull || thread.lastAgentText || "";
+      const threadAlreadyDeployedLive = Boolean(threadAgentReplyText) && isAlreadyDeployedAndVerified(threadAgentReplyText);
+      if (threadAlreadyDeployedLive) {
+        resolveOpenDeployApprovalGates(thread.key, "already deployed and verified live");
+      }
+
       const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !effectivePr));
       const verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
+        resolveOpenDeployApprovalGates(thread.key, "goal verified complete");
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
         continue;
       }
@@ -9466,6 +9529,10 @@ export class FleetSupervisor {
           continue;
         }
         if (verdict.ownerGate === "deploy_approval") {
+          if (threadAlreadyDeployedLive) {
+            resolveOpenDeployApprovalGates(thread.key, "already deployed and verified live");
+            continue;
+          }
           // Dedupe deploy_approval asks per threadKey against both queued asks
           // and non-stale open questions so duplicate cards on the same session
           // cannot pile up, while keeping separate sessions independently

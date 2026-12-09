@@ -1002,6 +1002,18 @@ export class AbiRuntime {
           timeoutMs
         });
       },
+      onFailure: (job, error) => {
+        if (error && typeof error === "object" && error.__cronFailureReported) return;
+        const errMsg = String(error?.message ?? error ?? "unknown error").slice(0, 500);
+        console.error(`[openagi] cron job "${job.name ?? job.id}" (${job.id}, task=${job.task}) failed: ${errMsg}`);
+        this.events?.emit?.("cron-job-failed", {
+          at: nowIso(),
+          jobId: job.id,
+          jobName: job.name ?? "Scheduled run",
+          task: job.task,
+          error: errMsg
+        });
+      },
       onBudgetExceeded: (job, budgetMs) => {
         // The fire ran out of wall clock before reaching this job. It stays
         // due and runs on the next tick — say so rather than let the schedule
@@ -1591,12 +1603,19 @@ export class AbiRuntime {
         ownerSchedule: input.createdBy === "owner"
       });
     } catch (error) {
-      this.noticeScheduledRun(job, `Scheduled run failed: ${error?.message ?? error}`);
+      const errMsg = String(error?.message ?? error ?? "unknown error");
+      await this.reportScheduledPromptFailure(job, errMsg);
+      if (error && typeof error === "object") {
+        try { error.__cronFailureReported = true; } catch { /* frozen error */ }
+      }
       throw error;
     }
     await this.deliverScheduledResult(job, result);
     if (result?.stoppedAtProviderFailure) {
-      this.noticeScheduledRun(job, `Scheduled run stopped after provider failure (${result.stoppedAtProviderFailure}); partial tool receipts delivered and one-shot job kept paused for inspection.`);
+      await this.reportScheduledPromptFailure(
+        job,
+        `provider failure (${result.stoppedAtProviderFailure}); partial tool receipts delivered and one-shot job kept paused for inspection`
+      );
       return result;
     }
     if (input.oneShot) {
@@ -1684,6 +1703,54 @@ export class AbiRuntime {
         actions: ["dismiss"]
       });
     } catch { /* the run result stays in its session */ }
+  }
+
+  async reportScheduledPromptFailure(job, errorMessage, { dedupeWindowMs = 30 * 60_000 } = {}) {
+    const cleanErr = String(errorMessage ?? "unknown error").trim().slice(0, 500) || "unknown error";
+    const jobName = job?.name ?? "Scheduled run";
+    const jobId = job?.id ?? "unknown";
+    const input = job?.input ?? {};
+    console.error(`[openagi] scheduled-prompt "${jobName}" (${jobId}) failed: ${cleanErr}`);
+    this.events?.emit?.("cron-job-failed", {
+      at: nowIso(),
+      jobId,
+      jobName,
+      task: job?.task ?? "prompt",
+      error: cleanErr
+    });
+    const summary = `Scheduled run "${jobName}" failed: ${cleanErr}`;
+    // Throttle duplicate outreach & supervisor notices during retry loops.
+    this._scheduledFailureNoticeAt = this._scheduledFailureNoticeAt ?? new Map();
+    const errBucket = cleanErr.toLowerCase().replace(/\s+/g, " ").slice(0, 80);
+    const throttleKey = `${jobId}:${errBucket}`;
+    const nowMs = Date.now();
+    const lastNoticedAt = this._scheduledFailureNoticeAt.get(throttleKey) ?? 0;
+    if (nowMs - lastNoticedAt < dedupeWindowMs) return;
+    this._scheduledFailureNoticeAt.set(throttleKey, nowMs);
+    if (this._scheduledFailureNoticeAt.size > 200) {
+      const oldestKey = this._scheduledFailureNoticeAt.keys().next().value;
+      if (oldestKey) this._scheduledFailureNoticeAt.delete(oldestKey);
+    }
+    this.noticeScheduledRun(job, summary);
+    if (typeof this.fleet?.postSupervisorChatUpdate === "function") {
+      try {
+        const heading = input.project
+          ? `**Scheduled run failed — ${input.project} (${jobName})**`
+          : `**Scheduled run failed — ${jobName}**`;
+        const bucketSlot = Math.floor(nowMs / Math.max(60_000, dedupeWindowMs));
+        await this.fleet.postSupervisorChatUpdate(`${heading}\n${cleanErr}`, {
+          dedupeKey: `cron-fail:${jobId}:${bucketSlot}`,
+          minGapMs: dedupeWindowMs,
+          proactive: false,
+          metadata: {
+            kind: "scheduled_routine_failed",
+            scheduledJobId: jobId,
+            project: input.project ?? null,
+            error: cleanErr.slice(0, 200)
+          }
+        });
+      } catch { /* best-effort */ }
+    }
   }
 
   reconcilePrincipleVectors() {

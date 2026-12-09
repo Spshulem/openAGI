@@ -13,26 +13,110 @@ import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
 import { buildDecisionContext, groupItemName, isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
+import { isAlreadyDeployedAndVerified } from "./goal-contract.js";
 
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const ISSUE_PREFIX_RE = /\b(?:issue|issues|bug|ticket|epic|task|story|closes|fixes|resolves|ref)\s*$/i;
 
+const NON_REPO_PR_PREFIX_WORDS = new Set([
+  "pr", "pull", "request", "issue", "issues", "bug", "ticket", "epic", "task", "story",
+  "closes", "fixes", "resolves", "ref", "no", "number", "num", "step", "item", "option",
+  "phase", "round", "part", "run", "build", "check", "attempt", "line", "row", "col",
+  "merge", "deploy", "review", "fix", "close", "reopen", "approve", "ship", "draft",
+  "open", "closed", "merged", "ready", "for", "on", "in", "of", "to", "at", "with",
+  "from", "about", "see", "and", "or", "the", "a", "an", "is", "are", "was", "were",
+  "be", "been", "has", "have", "had", "this", "that", "its", "my", "your", "our", "their",
+  "via", "into", "onto", "after", "before", "since", "until", "past", "against", "under",
+  "over", "between", "per", "vs", "question", "card", "ask", "thread", "session", "commit",
+  "branch", "release", "version", "batch", "group", "chunk", "pass", "try", "test", "suite",
+  "job", "workflow", "pipeline", "stage", "gate", "blocked", "blocking", "unblock", "holding",
+  "hold", "wait", "waiting", "watch", "watching", "push", "pushed", "rebase", "rebased",
+  "update", "updated", "land", "landed", "checking", "verify", "verified", "qa", "ci", "live",
+  "prod", "production", "staging", "still", "both", "all", "only", "new", "old", "next"
+]);
+
+function buildKnownRepoByLeaf(knownRepos = null) {
+  const byLeaf = new Map();
+  if (!knownRepos) return byLeaf;
+  for (const raw of knownRepos) {
+    const slug = typeof raw === "string" ? raw.trim() : "";
+    if (!/^[^/\s]+\/[^/\s]+$/.test(slug)) continue;
+    const leaf = slug.split("/").pop().toLowerCase();
+    let set = byLeaf.get(leaf);
+    if (!set) {
+      set = new Set();
+      byLeaf.set(leaf, set);
+    }
+    set.add(slug);
+  }
+  return byLeaf;
+}
+
+function isLikelyRepoLeafPrefix(prefix, { text = "", matchIndex = 0, fallbackLeaf = null, knownRepoByLeaf = null } = {}) {
+  const clean = String(prefix ?? "").trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (NON_REPO_PR_PREFIX_WORDS.has(lower)) return false;
+  if (fallbackLeaf && lower === fallbackLeaf) return true;
+  if (knownRepoByLeaf?.has(lower)) return true;
+  // Tokens with repo-style punctuation (`bb-website`, `ai-seo`, `my_repo`) or
+  // camelCase/PascalCase (`openAGI`, `BuildBetter`) are repo names.
+  if (/[-_.]/.test(clean) || /[a-z][A-Z]/.test(clean)) return true;
+  // A non-stopword identifier at the very start of the title/clause before `#N`
+  // (e.g. "website #376: deploy?") also names a repository.
+  const before = text.slice(0, matchIndex).trim();
+  if (!before || /[:(\[·—–-]$/.test(before)) return true;
+  return false;
+}
+
+export function hasConflictingNamedRepoPr(question, prRef) {
+  const parsed = parsePrRef(prRef);
+  if (!parsed) return false;
+  const targetRepoLower = parsed.repo.toLowerCase();
+  const targetLeafLower = parsed.repo.split("/").pop().toLowerCase();
+  const targetNum = String(parsed.number);
+  const title = String(question?.title ?? "");
+  const body = String(question?.body ?? "").slice(0, 600);
+  for (const text of [title, body]) {
+    if (!text) continue;
+    for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
+      if (full[2] !== targetNum) continue;
+      const before = text.slice(Math.max(0, full.index - 24), full.index);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
+      if (full[1].toLowerCase() !== targetRepoLower) return true;
+    }
+    for (const named of text.matchAll(/\b([A-Za-z][A-Za-z0-9_.-]{1,48})\s+#(\d{1,7})\b/g)) {
+      if (named[2] !== targetNum) continue;
+      const prefix = named[1];
+      const before = text.slice(Math.max(0, named.index - 24), named.index);
+      if (ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
+      if (isLikelyRepoLeafPrefix(prefix, { text, matchIndex: named.index, fallbackLeaf: targetLeafLower })) {
+        if (prefix.toLowerCase() !== targetLeafLower) return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Extracts an explicit PR ref named in a question's title/body (e.g.
 // "owner/repo#10523", "repo #10523", or "PR #10523") so a stale merged branch
 // PR inherited from a shared checkout cannot hijack a card about a newer PR.
-// Ignores issue-qualified numbers (e.g. "Resolve issue #123") and checks
-// unambiguous PR references across title + body before any bare title fallback.
-export function extractExplicitQuestionPrRef(question, fallbackRepo = null) {
+// Ignores issue-qualified numbers (e.g. "Resolve issue #123"), never slaps an
+// unrelated workspace fallback repo onto an explicitly named `<otherRepo> #N`,
+// and resolves `<repoLeaf> #N` against known org/repo slugs when available.
+export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null } = {}) {
   const title = String(question?.title ?? "");
   const body = String(question?.body ?? "").slice(0, 600);
   const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
     ? fallbackRepo.trim()
     : null;
   const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
+  const knownRepoByLeaf = buildKnownRepoByLeaf(knownRepos);
+  const conflictingNumbers = new Set();
 
-  // Pass 1: Explicit repo-qualified or PR-qualified refs across title then body.
+  // Pass 1a: Explicit `owner/repo#N` across title then body.
   for (const text of [title, body]) {
     if (!text) continue;
     for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
@@ -41,26 +125,58 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null) {
       const candidate = `${full[1]}#${full[2]}`;
       if (parsePrRef(candidate)) return candidate;
     }
-    if (repoSlug) {
-      for (const named of text.matchAll(/\b(?:([A-Za-z0-9_.-]+)\s+|(?:pr|pull\s+request|pull)\s+)#(\d{1,7})\b/gi)) {
-        const prefix = (named[1] ?? "").toLowerCase();
-        if (!prefix || prefix === repoLeaf || prefix === "pr" || prefix === "pull") {
-          const before = text.slice(Math.max(0, named.index - 24), named.index);
-          if (prefix && ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
-          const candidate = `${repoSlug}#${named[2]}`;
-          if (parsePrRef(candidate)) return candidate;
-        }
+  }
+
+  // Pass 1b: Named `<repoLeaf> #N` across title then body.
+  for (const text of [title, body]) {
+    if (!text) continue;
+    for (const named of text.matchAll(/\b([A-Za-z][A-Za-z0-9_.-]{1,48})\s+#(\d{1,7})\b/g)) {
+      const prefix = named[1];
+      const prefixLower = prefix.toLowerCase();
+      const num = named[2];
+      const before = text.slice(Math.max(0, named.index - 24), named.index);
+      if (ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
+      if (!isLikelyRepoLeafPrefix(prefix, { text, matchIndex: named.index, fallbackLeaf: repoLeaf, knownRepoByLeaf })) {
+        continue;
+      }
+      if (repoSlug && prefixLower === repoLeaf) {
+        const candidate = `${repoSlug}#${num}`;
+        if (parsePrRef(candidate)) return candidate;
+      }
+      const matchedKnown = knownRepoByLeaf.get(prefixLower);
+      if (matchedKnown && matchedKnown.size === 1) {
+        const candidate = `${[...matchedKnown][0]}#${num}`;
+        if (parsePrRef(candidate)) return candidate;
+      }
+      // Explicitly named another repository leaf that does not match `fallbackRepo`:
+      // never let Pass 1c or Pass 2 attach `fallbackRepo` to this PR number.
+      conflictingNumbers.add(num);
+    }
+  }
+
+  // Pass 1c: Explicit `PR #N` / `pull request #N` / `pull #N`.
+  if (repoSlug) {
+    for (const text of [title, body]) {
+      if (!text) continue;
+      for (const named of text.matchAll(/\b(?:pr|pull\s+request|pull)\s+#(\d{1,7})\b/gi)) {
+        const num = named[1];
+        if (conflictingNumbers.has(num)) continue;
+        const candidate = `${repoSlug}#${num}`;
+        if (parsePrRef(candidate)) return candidate;
       }
     }
   }
 
-  // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue keywords.
+  // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue
+  // keywords and NOT explicitly attributed to a different repository leaf.
   if (repoSlug && title) {
     for (const bare of title.matchAll(/(?:^|[\s(:])#(\d{1,7})\b/g)) {
+      const num = bare[1];
+      if (conflictingNumbers.has(num)) continue;
       const hashPos = bare.index + bare[0].indexOf("#");
       const before = title.slice(Math.max(0, hashPos - 24), hashPos);
       if (ISSUE_PREFIX_RE.test(before)) continue;
-      const candidate = `${repoSlug}#${bare[1]}`;
+      const candidate = `${repoSlug}#${num}`;
       if (parsePrRef(candidate)) return candidate;
     }
   }
@@ -377,11 +493,21 @@ export function isQuestionLiveForDeck(question, row, prefs) {
     }
   }
   // Never surface a bogus "Deployment requires owner approval" goal-gate ask
-  // for a draft or explicitly `[do not merge]` PR (nothing is ready to deploy).
+  // for a draft or explicitly `[do not merge]` PR (nothing is ready to deploy),
+  // or when the agent's latest turn already confirms the merge is deployed and
+  // verified live in production.
+  const isGoalGateQuestion = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
   if (
-    (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+    isGoalGateQuestion
     && /\bdeployment\s+requires\s+owner\s+approval\b/i.test(`${question.body ?? ""} ${question.title ?? ""}`)
     && (row?.pr?.isDraft === true || /\[\s*do\s+not\s+merge\s*\]/i.test(String(row?.pr?.title ?? "")))
+  ) {
+    return false;
+  }
+  if (
+    isGoalGateQuestion
+    && (question.meta?.ownerGate === "deploy_approval" || String(question.dedupeKey ?? "").includes(":deploy_approval:"))
+    && isAlreadyDeployedAndVerified(row?.lastAgentFull || row?.lastAgentText || question.askContext || "")
   ) {
     return false;
   }
@@ -396,8 +522,9 @@ export function isQuestionLiveForDeck(question, row, prefs) {
   return true;
 }
 
-const OPAQUE_SESSION_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
-const LEADING_OPAQUE_PREFIX_RE = /^(?:wks_[0-9a-f]+|Paseo chat|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}):/i;
+const OPAQUE_SESSION_ID_RE = /^(?:paseo chat|(?:wks|agent|sess|session|thr|thread|wt|worktree)[-_][0-9a-f]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
+const LEADING_OPAQUE_PREFIX_RE = /^(?:(?:wks|agent|sess|session|thr|thread|wt|worktree)[-_][0-9a-f]{6,}|Paseo chat|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,})\s*[:—–-]/i;
+const INLINE_OPAQUE_WORKSPACE_ID_RE = /\b(?:wks|agent|sess|session|thr|thread|wt|worktree)[-_][0-9a-f]{6,}\b/gi;
 
 function cleanWorkspaceName(workspace) {
   const raw = typeof workspace === "string" ? workspace.trim() : "";
@@ -738,13 +865,65 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
   const realOptions = (Array.isArray(question?.options) ? question.options : [])
     .map((o) => String(o ?? "").trim())
     .filter((o) => o && !["dismiss", "later", "open thread", "opened", "wait", "skip", "got it"].includes(o.toLowerCase()));
+  const failingChecks = (prMeta?.failingChecks ?? row?.pr?.ci?.failing ?? []).filter(Boolean).slice(0, 2);
+  const concreteBlockerSnippet = (() => {
+    const rawErr = thread?.error?.text ? cleanBriefProse(thread.error.text) : "";
+    if (rawErr) return clampText(redactSecrets(rawErr), 120);
+    const rawReason = typeof row?.reason === "string"
+      ? row.reason.replace(/^(?:agent asks:|stuck:|blocked on|stopped on|agent blocked:)\s*/i, "").trim()
+      : "";
+    if (rawReason && !/^(?:needs? owner decision|waiting on you|decision needed|approval|decision)$/i.test(rawReason)) {
+      return clampText(redactSecrets(rawReason), 120);
+    }
+    const sourceText = cleanBriefProse(String(question?.body || question?.askContext || ""));
+    if (sourceText) {
+      const sentences = sourceText.split(/\n+|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+      const blockerLine = sentences.find((s) => /\b(?:blocked|failed|failing|error|snag|missing|expired|required|requires|cannot|can't|waiting|denied|conflict|timeout|unverified)\b/i.test(s) && !/\?\s*$/.test(s));
+      if (blockerLine) return clampText(redactSecrets(blockerLine.replace(/^Blocked on:\s*/i, "")), 120);
+    }
+    return null;
+  })();
+
+  if (ci === "FAILURE" || ci === "ERROR") {
+    const checkList = failingChecks.length ? ` (${failingChecks.join(", ")})` : "";
+    return `Recommend: Have the agent fix failing CI${checkList} on ${prShort} before proceeding.`;
+  }
+  if (mergeDirty && prRef) {
+    return `Recommend: Have the agent rebase ${prShort} onto base and re-verify before proceeding.`;
+  }
   if (realOptions.length > 0) {
-    return `Recommend: "${humanOptionLabel(realOptions[0])}" if the caveats above look right — otherwise pick another option or reply below.`;
+    const primaryLabel = humanOptionLabel(realOptions[0]);
+    const altLabel = realOptions[1] ? humanOptionLabel(realOptions[1]) : null;
+    if (question?.meta?.ownerGate === "deploy_approval") {
+      const targetEnv = question.meta.requiresProdDeploy === "true" ? "production" : "staging";
+      const targetRef = prRef ? `${prShort}` : "the merged changes";
+      return `Recommend: "${primaryLabel}" once you've verified ${targetRef} for ${targetEnv}${altLabel ? `, or "${altLabel}" to inspect first` : ""}.`;
+    }
+    if (question?.kind === "stuck" || question?.kind === "deliver") {
+      const why = concreteBlockerSnippet
+        ? `to clear "${concreteBlockerSnippet}"`
+        : "to resume work after unblocking the session";
+      return `Recommend: "${primaryLabel}" ${why}${altLabel ? `, or "${altLabel}" to halt this session` : ""}.`;
+    }
+    if (concreteBlockerSnippet) {
+      return `Recommend: "${primaryLabel}" to resolve ${concreteBlockerSnippet}${altLabel ? `, or choose "${altLabel}" to hold` : ""}.`;
+    }
+    if (altLabel) {
+      return `Recommend: "${primaryLabel}" to move forward now, or "${altLabel}" to take the alternative path.`;
+    }
+    return `Recommend: "${primaryLabel}" to unblock and continue this task.`;
+  }
+  if (concreteBlockerSnippet) {
+    return `Recommend: Unblock ${concreteBlockerSnippet} so the session can continue.`;
   }
   if (row?.reason && !/^agent asks:/i.test(row.reason)) {
-    return `Recommend: Review blocker (${clampText(redactSecrets(row.reason), 140)}) and reply with the unblock step.`;
+    return `Recommend: Review blocker (${clampText(redactSecrets(row.reason), 140)}) and provide the unblock step.`;
   }
-  return "Recommend: Open details or reply below with your call on the blocker above.";
+  const fallbackTopic = cleanBriefProse(String(prMeta?.title || ""));
+  if (fallbackTopic) {
+    return `Recommend: Review the latest context on "${clampText(redactSecrets(fallbackTopic), 100)}" and confirm the next step.`;
+  }
+  return null;
 }
 
 function extractUserStoryFromPrBody(bodySummary) {
@@ -859,9 +1038,54 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
     resolvedWhatChanged = clampTextLines(`${permPrefix}\n\n${resolvedWhatChanged}`, 860);
   }
 
-  const resolvedDecision = (!liveMergeBlocked && rb?.decision && !fullChoicesBlock)
+  let resolvedDecision = (!liveMergeBlocked && rb?.decision && !fullChoicesBlock)
     ? clampTextLines(rb.decision, 900)
     : (fallbackDecision || "Needs your decision.");
+
+  const normalizeSameText = (v) => String(v ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  const decisionRepeatsTitle = Boolean(
+    resolvedDecision
+    && (
+      (headline && normalizeSameText(resolvedDecision) === normalizeSameText(headline))
+      || (question?.title && normalizeSameText(resolvedDecision) === normalizeSameText(question.title))
+    )
+  );
+  if (decisionRepeatsTitle) {
+    const failing = (prMeta?.failingChecks ?? row?.pr?.ci?.failing ?? []).filter(Boolean).slice(0, 2);
+    const contextSource = cleanBriefProse(String(question?.askContext || agentSummary || row?.lastAgentText || ""));
+    const contextSentences = contextSource
+      ? contextSource.split(/\n+|(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length >= 12 && normalizeSameText(s) !== normalizeSameText(headline))
+      : [];
+    const actionableSentence = contextSentences.find((s) => /\?\s*$/.test(s))
+      ?? contextSentences.find((s) => /\b(?:blocked|failed|failing|error|snag|missing|requires?|needs?|waiting|approve|confirm|choose|decide|unblock)\b/i.test(s))
+      ?? contextSentences[0]
+      ?? null;
+    const cleanReason = typeof row?.reason === "string"
+      ? row.reason.replace(/^(?:agent asks:|stuck:|blocked on|stopped on)\s*/i, "").trim()
+      : "";
+    const meaningfulReason = cleanReason
+      && !/^(?:needs? owner decision|waiting on you|decision needed)$/i.test(cleanReason)
+      && normalizeSameText(cleanReason) !== normalizeSameText(headline)
+      ? cleanReason
+      : null;
+    const choiceList = (Array.isArray(question?.options) ? question.options : [])
+      .map((o) => String(o ?? "").trim())
+      .filter((o) => o && !["dismiss", "later", "open thread", "opened", "skip", "got it"].includes(o.toLowerCase()))
+      .slice(0, 3)
+      .map(humanOptionLabel);
+    if (failing.length > 0 && prMeta?.ref) {
+      resolvedDecision = `Failing CI (${failing.join(", ")}) is blocking ${prMeta.ref}; choose whether to have the agent fix checks or reply with instructions.`;
+    } else if (actionableSentence) {
+      resolvedDecision = clampText(redactSecrets(actionableSentence), 260);
+    } else if (meaningfulReason) {
+      resolvedDecision = `Blocked on ${clampText(redactSecrets(meaningfulReason), 180)}${choiceList.length ? ` — choose ${choiceList.join(" / ")} or reply with guidance.` : "; confirm how to proceed."}`;
+    } else if (choiceList.length > 0) {
+      resolvedDecision = `Choose how to proceed: ${choiceList.join(" or ")}.`;
+    }
+  }
 
   const finalGoal = combinedGoalAndStory || cleanRbContext || fallbackContext;
   return {
@@ -1169,15 +1393,33 @@ function redactStringsInPlace(value) {
 
 export function buildSupervisorCard(
   question,
-  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, now = Date.now() } = {}
+  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
   const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
+  const allKnownRepos = new Set(knownRepos ?? []);
+  for (const [k, v] of prsByKey ?? []) {
+    const r = parsePrRef(v?.ref ?? k)?.repo;
+    if (r) allKnownRepos.add(r);
+  }
+  for (const r of rowsByKey?.values?.() ?? []) {
+    if (r?.repo) allKnownRepos.add(r.repo);
+    const prRepo = parsePrRef(r?.pr?.ref)?.repo;
+    if (prRepo) allKnownRepos.add(prRepo);
+  }
+  for (const t of threadsByKey?.values?.() ?? []) {
+    if (t?.repo) allKnownRepos.add(t.repo);
+    for (const ref of t?.prRefs ?? []) {
+      const prRepo = parsePrRef(ref)?.repo;
+      if (prRepo) allKnownRepos.add(prRepo);
+    }
+  }
   const rawCandidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
   const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
-  const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo);
+  const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos: allKnownRepos });
+  const rawPrConflictsWithNamedRepo = Boolean(rawCandidatePrRef && hasConflictingNamedRepoPr(question, rawCandidatePrRef));
   const rawThreadPr = primaryKey ? prsByKey.get(primaryKey) : null;
   const rawPrState = (rawCandidatePrRef ? prsByKey.get(rawCandidatePrRef)?.state : null)
     ?? (row?.pr?.ref === rawCandidatePrRef ? row?.pr?.state : null)
@@ -1188,10 +1430,13 @@ export function buildSupervisorCard(
     explicitPrRef
     && (
       !rawCandidatePrRef
-      || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo)))
+      || rawPrConflictsWithNamedRepo
+      || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo, { knownRepos: allKnownRepos })))
     )
   );
-  const candidatePrRef = preferExplicitPr ? explicitPrRef : rawCandidatePrRef;
+  const candidatePrRef = preferExplicitPr
+    ? explicitPrRef
+    : (rawPrConflictsWithNamedRepo ? null : rawCandidatePrRef);
   const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref === candidatePrRef));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
   const livePr = (candidatePrRef ? prsByKey.get(candidatePrRef) : null) ?? (matchesPrRef(threadKeyedPr) ? threadKeyedPr : null) ?? null;
@@ -1263,7 +1508,12 @@ export function buildSupervisorCard(
     || cleanWorkspaceName(row?.workspace ?? thread?.workspace ?? snap?.workspace)
     || (prTitle ? clampText(prTitle, 90) : null)
     || null;
-  const labelForOpaquePrefix = distinctTitle || sessionTitle;
+  const fallbackProjectForTitle = deriveCardProject(
+    { repo: row?.repo ?? thread?.repo ?? snap?.repo ?? parsedPr?.repo ?? null, workspace: row?.workspace ?? thread?.workspace ?? snap?.workspace ?? null, project: question?.project ?? row?.project ?? null, cwd: row?.cwd ?? null },
+    thread ?? row
+  );
+  const humanProjectFallback = fallbackProjectForTitle && fallbackProjectForTitle !== "general" ? fallbackProjectForTitle : null;
+  const labelForOpaquePrefix = distinctTitle || sessionTitle || humanProjectFallback;
 
   const rawTitle = String(question.title ?? "");
   let cleanTitle = rawTitle;
@@ -1274,6 +1524,10 @@ export function buildSupervisorCard(
     cleanTitle = labelForOpaquePrefix
       ? (rest ? `${labelForOpaquePrefix}: ${rest}` : labelForOpaquePrefix)
       : (rest || "Coding session");
+  }
+  if (INLINE_OPAQUE_WORKSPACE_ID_RE.test(cleanTitle)) {
+    const replacement = labelForOpaquePrefix || "Coding session";
+    cleanTitle = cleanTitle.replace(INLINE_OPAQUE_WORKSPACE_ID_RE, replacement).replace(/\s{2,}/g, " ").trim();
   }
   if (/:\s*Question\s+\d+(?:\s*\(\d+\s+open\))?$/i.test(cleanTitle.trim())) {
     const firstLine = (cleanBriefProse(question.card || question.body || "").split(/\n+/)[0] ?? "").trim();
@@ -1971,7 +2225,7 @@ export function computeBlockingImpact({
 
 export function buildSupervisorDeck(
   state,
-  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), blockingResolver = null, projectAliases = null, activeGoalResolver = null, onCardError = null } = {}
+  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), knownRepos = null, blockingResolver = null, projectAliases = null, activeGoalResolver = null, onCardError = null } = {}
 ) {
   const prefs = normalizePreferences(preferences ?? state?.preferences);
   const snapshot = state?.snapshot ?? null;
@@ -1988,7 +2242,7 @@ export function buildSupervisorDeck(
     // it never takes the whole deck, and the state route, down with it.
     .flatMap((q) => {
       try {
-        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, actions, prefs, blockingResolver, activeGoalResolver, now })];
+        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, knownRepos, actions, prefs, blockingResolver, activeGoalResolver, now })];
       } catch (error) {
         if (!onCardError) throw error;
         onCardError(q, error);
@@ -1999,18 +2253,40 @@ export function buildSupervisorDeck(
 
   // Deduplicate actionable non-permission cards that point to the exact same
   // canonical PR (e.g. duplicate ready/follow-up cards for buildbetter#10878
-  // across threads or duplicate lifecycle cards for the same PR), keeping the
-  // highest-ranked / newest card while preserving distinct non-merge asks on
-  // the same thread, structured Paseo choice cards (`agent-card` with
-  // `meta.cardId`), and permission prompts.
+  // across threads or duplicate lifecycle cards for the same PR), AND collapse
+  // duplicate `stuck` / `deliver` cards sharing `(normalizedProject, normalizedSnagKey)`
+  // or `(prRef)` into a single card listing the affected thread count & titles.
+  const normalizeSnagKeyForCard = (srcQ, card) => {
+    const kind = String(srcQ?.kind ?? "").toLowerCase();
+    if (kind !== "stuck" && kind !== "deliver") return null;
+    if (srcQ?.meta?.blockerKind) return `${kind}:${String(srcQ.meta.blockerKind).trim().toLowerCase()}`;
+    const raw = String(card?.headline || srcQ?.title || "").toLowerCase();
+    const snagMatch = /\b(?:stuck\s+on|blocked\s+on|stopped\s+on|cannot\s+deliver|nudges?\s+can['’]?t\s+get\s+through)\b([^.?!(]{0,90})/i.exec(raw);
+    if (snagMatch) {
+      const phrase = snagMatch[0]
+        .replace(/\b\d+\b/g, "#")
+        .replace(/[^a-z0-9#]+/g, " ")
+        .trim();
+      if (phrase) return `${kind}:${phrase}`;
+    }
+    const stripped = raw
+      .replace(/^[^:]{1,60}:\s*/, "")
+      .replace(/\b\d+\b/g, "#")
+      .replace(/[^a-z0-9#]+/g, " ")
+      .trim();
+    return stripped ? `${kind}:${stripped.slice(0, 80)}` : null;
+  };
+
   const questionById = new Map(questions.filter((q) => q?.id).map((q) => [q.id, q]));
   const seenLifecyclePrs = new Set();
   const seenPrThreads = new Map();
+  const seenSnagGroups = new Map(); // groupKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
     const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
     const isPermissionPrompt = srcQ?.kind === "prompt" || card?.kind === "permission";
     const isStructuredChoice = srcQ?.kind === "agent-card" && Boolean(srcQ?.meta?.cardId);
+    const isStuckOrDeliver = srcQ?.kind === "stuck" || srcQ?.kind === "deliver";
     const isPrLifecycleCard = ["merge_ready", "pr_ready", "ci_failed"].includes(card?.kind)
       || srcQ?.kind === "ready"
       || srcQ?.mergeAsk === true;
@@ -2018,15 +2294,26 @@ export function buildSupervisorDeck(
     const canonicalPr = card?.needsYou !== false
       && !isPermissionPrompt
       && !isStructuredChoice
-      && (isPrLifecycleCard || hasExplicitPrRef)
+      && (isPrLifecycleCard || hasExplicitPrRef || isStuckOrDeliver)
       && typeof card?.prRef === "string"
       && parsePrRef(card.prRef)
       ? card.prRef.trim().toLowerCase()
       : null;
     if (canonicalPr) {
       const cardThreadKey = card?.threadKey || srcQ?.threadKey || null;
-      if (isPrLifecycleCard) {
-        if (seenLifecyclePrs.has(canonicalPr)) continue;
+      if (isPrLifecycleCard || isStuckOrDeliver) {
+        if (seenLifecyclePrs.has(canonicalPr)) {
+          if (isStuckOrDeliver) {
+            const existingGroup = seenSnagGroups.get(`pr:${canonicalPr}`);
+            if (existingGroup) {
+              for (const tk of card.threadKeys ?? (cardThreadKey ? [cardThreadKey] : [])) if (tk) existingGroup.threadKeys.add(tk);
+              const tLabel = card.sessionTitle || cleanSessionTitle(rowsByKey.get(cardThreadKey)?.title) || cleanWorkspaceName(rowsByKey.get(cardThreadKey)?.workspace);
+              if (tLabel) existingGroup.titles.add(tLabel);
+              if (card.questionId) existingGroup.questionIds.add(card.questionId);
+            }
+          }
+          continue;
+        }
         seenLifecyclePrs.add(canonicalPr);
         if (cardThreadKey && !seenPrThreads.has(canonicalPr)) seenPrThreads.set(canonicalPr, cardThreadKey);
       } else {
@@ -2035,7 +2322,59 @@ export function buildSupervisorDeck(
         if (!primaryThreadKey && cardThreadKey) seenPrThreads.set(canonicalPr, cardThreadKey);
       }
     }
+    if (isStuckOrDeliver && !isPermissionPrompt && !isStructuredChoice) {
+      const normProj = deriveCardProject(card, card.threadKey ? rowsByKey.get(card.threadKey) : null, aliasOverride).toLowerCase();
+      const snagKey = normalizeSnagKeyForCard(srcQ, card);
+      const visibilityBucket = card?.needsYou === false ? "bg" : "you";
+      const groupKey = snagKey ? `${visibilityBucket}|${normProj}|${snagKey}` : (canonicalPr ? `pr:${canonicalPr}` : null);
+      if (groupKey) {
+        const existingGroup = seenSnagGroups.get(groupKey);
+        const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length ? card.threadKeys : (card.threadKey ? [card.threadKey] : []);
+        const cardRow = card.threadKey ? rowsByKey.get(card.threadKey) : null;
+        const cardTitleLabel = card.sessionTitle || cleanSessionTitle(cardRow?.title) || cleanWorkspaceName(cardRow?.workspace) || null;
+        if (existingGroup) {
+          for (const tk of cardThreadKeys) if (tk) existingGroup.threadKeys.add(tk);
+          if (cardTitleLabel) existingGroup.titles.add(cardTitleLabel);
+          if (card.questionId) existingGroup.questionIds.add(card.questionId);
+          continue;
+        }
+        const entry = {
+          card,
+          threadKeys: new Set(cardThreadKeys.filter(Boolean)),
+          titles: new Set(cardTitleLabel ? [cardTitleLabel] : []),
+          questionIds: new Set(card.questionId ? [card.questionId] : [])
+        };
+        seenSnagGroups.set(groupKey, entry);
+        if (canonicalPr) seenSnagGroups.set(`pr:${canonicalPr}`, entry);
+      }
+    }
     dedupedAllQuestionCards.push(card);
+  }
+  // Annotate any collapsed stuck/deliver cards with the merged thread count & titles.
+  const annotatedGroups = new Set();
+  for (const entry of seenSnagGroups.values()) {
+    if (annotatedGroups.has(entry) || entry.questionIds.size <= 1) continue;
+    annotatedGroups.add(entry);
+    const mergedKeys = [...entry.threadKeys];
+    const count = Math.max(mergedKeys.length, entry.questionIds.size);
+    const titles = [...entry.titles].slice(0, 4);
+    entry.card.threadKeys = mergedKeys;
+    entry.card.affectedThreadCount = count;
+    entry.card.affectedThreads = titles;
+    entry.card.collapsedQuestionIds = [...entry.questionIds];
+    const baseHead = String(entry.card.headline ?? "").trim();
+    if (!/\(\d+\s+threads?\)/i.test(baseHead)) {
+      entry.card.headline = clampText(
+        /[?!.]$/.test(baseHead)
+          ? `${baseHead.slice(0, -1)} (${count} threads)${baseHead.slice(-1)}`
+          : `${baseHead} (${count} threads)`,
+        140
+      );
+    }
+    const affectedLine = titles.length > 0
+      ? `Affects ${count} threads: ${titles.join(", ")}${count > titles.length ? ` (+${count - titles.length} more)` : ""}.`
+      : `Affects ${count} threads.`;
+    entry.card.summary = clampText(`${affectedLine} ${entry.card.summary ?? ""}`.trim(), 520);
   }
   const questionCards = dedupedAllQuestionCards.filter((card) => card.needsYou !== false);
 

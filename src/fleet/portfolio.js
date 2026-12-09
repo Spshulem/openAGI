@@ -6,7 +6,7 @@
 // exact same truth across all projects — and ensures no unmuted `needs-human`
 // thread can silently vanish without an active decision item.
 
-import { clampText, isSelfThread, redactSecrets } from "./contracts.js";
+import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { needsOwnerDecision } from "./cards.js";
 
 function toMs(value) {
@@ -144,6 +144,97 @@ function isThreadSettledOrHeld(thread, { allQuestions = [], now = Date.now(), fo
   return validReviewHold;
 }
 
+const PRIORITY_RANK = Object.freeze({ asap: 3, critical: 3, high: 2, normal: 1 });
+
+function normalizePriorityValue(raw) {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === "critical") return "asap";
+  if (clean === "asap" || clean === "high" || clean === "normal") return clean;
+  return null;
+}
+
+function higherPriority(a, b) {
+  const na = normalizePriorityValue(a);
+  const nb = normalizePriorityValue(b);
+  if (!na) return nb;
+  if (!nb) return na;
+  return (PRIORITY_RANK[nb] ?? 0) > (PRIORITY_RANK[na] ?? 0) ? nb : na;
+}
+
+function deriveProjectStatus(bucket) {
+  const c = bucket.counts;
+  if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0) return "needs-you";
+  const hasFailingPr = Array.isArray(bucket.openPrs)
+    && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+  if ((c.stalled ?? 0) > 0 || hasFailingPr) return "blocked";
+  if ((c.running ?? 0) > 0) return "working";
+  if ((c.waitingCi ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0 || (c.activeWork ?? 0) > 0) return "waiting";
+  return "quiet";
+}
+
+function deriveProjectHeadline(bucket, configuredGoal = null) {
+  const c = bucket.counts;
+  const urgentCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
+  if (urgentCount > 0) {
+    const topTitle = bucket.openQuestions?.[0]?.title || bucket.orphanedDecisions?.[0]?.title || null;
+    if (topTitle) {
+      return clampText(redactSecrets(`${urgentCount} needs you — ${topTitle}`), 140);
+    }
+    return `${urgentCount} decision${urgentCount === 1 ? "" : "s"} waiting on you`;
+  }
+  const failingPr = (bucket.openPrs ?? []).find((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+  if (failingPr) {
+    return clampText(`PR #${failingPr.number} CI failing${c.stalled > 0 ? ` · ${c.stalled} stalled` : ""}`, 140);
+  }
+  if (c.running > 0) {
+    const runningThread = (bucket.threads ?? []).find((t) => t.state === "running" && t.title);
+    const goalLead = bucket.activeWork?.[0]?.goal;
+    const detail = goalLead || runningThread?.title || null;
+    return clampText(
+      redactSecrets(detail ? `${c.running} running — ${detail}` : `${c.running} session${c.running === 1 ? "" : "s"} running`),
+      140
+    );
+  }
+  if (c.stalled > 0) {
+    const stalledThread = (bucket.threads ?? []).find((t) => ["stopped", "idle-no-pr", "pr-not-ready", "infra-blocked"].includes(t.state));
+    const detail = stalledThread?.reason || stalledThread?.title || null;
+    return clampText(redactSecrets(detail ? `${c.stalled} blocked — ${detail}` : `${c.stalled} blocked session${c.stalled === 1 ? "" : "s"}`), 140);
+  }
+  if (bucket.activeWork?.length > 0 && bucket.activeWork[0].goal) {
+    return clampText(redactSecrets(bucket.activeWork[0].goal), 140);
+  }
+  if (bucket.openPrs?.length > 0) {
+    const count = bucket.openPrs.length;
+    const first = bucket.openPrs[0];
+    const ciTag = first.ci ? ` (${String(first.ci).toLowerCase()})` : "";
+    return clampText(`${count} open PR${count === 1 ? "" : "s"} · #${first.number}${ciTag}`, 140);
+  }
+  if (c.waitingCi > 0) {
+    return `${c.waitingCi} waiting on CI`;
+  }
+  if (configuredGoal) {
+    return clampText(redactSecrets(configuredGoal), 140);
+  }
+  const topThread = (bucket.threads ?? []).find((t) => t.title);
+  if (topThread?.title) {
+    return clampText(redactSecrets(topThread.title), 140);
+  }
+  return "Quiet — no active threads";
+}
+
+function repoFromConfiguredProject(proj) {
+  if (typeof proj?.repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(proj.repo.trim())) {
+    return proj.repo.trim();
+  }
+  for (const m of Array.isArray(proj?.matchers) ? proj.matchers : []) {
+    if (typeof m === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.trim())) {
+      return m.trim();
+    }
+  }
+  return null;
+}
+
 /**
  * Build the single canonical portfolio view from cached fleet state.
  * Pure, synchronous, and O(threads + questions + activeWork) (<5ms).
@@ -193,6 +284,8 @@ export function buildCanonicalPortfolio({
 
   const buckets = new Map();
   const seenQuestionIdsByBucket = new Map();
+  const openPrsByBucket = new Map();
+  const configuredMetaByBucket = new Map();
   const ensureBucket = (rawName) => {
     const resolvedName = resolveProjectAlias(rawName, projectAliases);
     const id = normalizeProjectKey(resolvedName);
@@ -201,6 +294,12 @@ export function buildCanonicalPortfolio({
       bucket = {
         id,
         name: String(resolvedName ?? "").trim() || id,
+        pinned: false,
+        priority: null,
+        repo: null,
+        status: "quiet",
+        headline: "Quiet — no active threads",
+        openPrs: [],
         counts: {
           running: 0,
           waitingCi: 0,
@@ -219,14 +318,60 @@ export function buildCanonicalPortfolio({
       };
       buckets.set(id, bucket);
       seenQuestionIdsByBucket.set(id, new Set());
+      openPrsByBucket.set(id, new Map());
     } else {
       bucket.name = preferredDisplayName(bucket.name, resolvedName);
     }
     return bucket;
   };
 
+  const addOpenPrToBucket = (bucketId, prObj) => {
+    if (!prObj || typeof prObj !== "object") return;
+    const state = String(prObj.state ?? "OPEN").toUpperCase();
+    if (state === "MERGED" || state === "CLOSED") return;
+    const ref = typeof prObj.ref === "string" && prObj.ref.trim() ? prObj.ref.trim() : null;
+    const parsed = parsePrRef(ref);
+    const repo = (typeof prObj.repo === "string" && prObj.repo.includes("/") ? prObj.repo.trim() : null)
+      ?? parsed?.repo
+      ?? null;
+    const number = Number.isFinite(Number(prObj.number)) && Number(prObj.number) > 0
+      ? Number(prObj.number)
+      : (parsed?.number ?? null);
+    const canonicalRef = ref ?? (repo && number ? `${repo}#${number}` : null);
+    if (!canonicalRef || !number) return;
+    const key = canonicalRef.toLowerCase();
+    const map = openPrsByBucket.get(bucketId);
+    if (!map) return;
+    const ci = prObj.ci?.state ?? (typeof prObj.ci === "string" ? prObj.ci : null) ?? prObj.ciState ?? null;
+    const url = (typeof prObj.url === "string" && prObj.url.trim() ? prObj.url.trim() : null) ?? prUrlForRef(canonicalRef);
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        ref: canonicalRef,
+        number,
+        repo,
+        url,
+        state,
+        ci: ci ? String(ci).toUpperCase() : null
+      });
+    } else {
+      if (!existing.url && url) existing.url = url;
+      if (!existing.repo && repo) existing.repo = repo;
+      if (!existing.ci && ci) existing.ci = String(ci).toUpperCase();
+    }
+  };
+
   for (const proj of customProjects) {
-    if (proj?.name) ensureBucket(proj.name);
+    if (!proj?.name) continue;
+    const bucket = ensureBucket(proj.name);
+    if (proj.pinned === true) bucket.pinned = true;
+    bucket.priority = higherPriority(bucket.priority, proj.priority ?? "normal");
+    const cfgRepo = repoFromConfiguredProject(proj);
+    if (cfgRepo && !bucket.repo) bucket.repo = cfgRepo;
+    configuredMetaByBucket.set(bucket.id, {
+      configured: true,
+      goal: typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null
+    });
   }
 
   const orphanedDecisions = [];
@@ -237,6 +382,16 @@ export function buildCanonicalPortfolio({
     const projName = projectFromThread(t, threadAssignments);
     const bucket = ensureBucket(projName);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
+    if (!bucket.repo && typeof t.repo === "string" && t.repo.includes("/")) {
+      bucket.repo = t.repo.trim();
+    }
+    if (t.pr && typeof t.pr === "object") {
+      addOpenPrToBucket(bucket.id, t.pr);
+      if (!bucket.repo) {
+        const prRepo = parsePrRef(t.pr.ref)?.repo;
+        if (prRepo) bucket.repo = prRepo;
+      }
+    }
     bucket.counts.total += 1;
     const actAt = t.lastActivityAt ?? t.lastAgentAt ?? null;
     if (actAt && (!bucket.latestActivityAt || String(actAt) > bucket.latestActivityAt)) {
@@ -332,6 +487,11 @@ export function buildCanonicalPortfolio({
     if (!item.owner?.threadKey) activeWorkUnowned += 1;
     const rawProj = item.project || (typeof item.repo === "string" && item.repo.includes("/") ? item.repo.split("/").pop() : "General");
     const bucket = ensureBucket(rawProj);
+    if (item.pinned === true) bucket.pinned = true;
+    if (item.urgency) bucket.priority = higherPriority(bucket.priority, item.urgency);
+    if (!bucket.repo && typeof item.repo === "string" && item.repo.includes("/")) {
+      bucket.repo = item.repo.trim();
+    }
     bucket.counts.activeWork += 1;
     bucket.activeWork.push({
       id: item.id,
@@ -343,18 +503,30 @@ export function buildCanonicalPortfolio({
     });
   }
 
+  for (const bucket of buckets.values()) {
+    const prMap = openPrsByBucket.get(bucket.id);
+    bucket.openPrs = prMap ? [...prMap.values()] : [];
+    bucket.status = deriveProjectStatus(bucket);
+    bucket.headline = deriveProjectHeadline(bucket, configuredMetaByBucket.get(bucket.id)?.goal ?? null);
+  }
+
   const matchingProjects = [...buckets.values()].filter((p) => {
     if (filterKey && p.id !== filterKey) return false;
-    return p.counts.total > 0 || p.counts.needsYou > 0 || p.counts.activeWork > 0;
+    const isConfigured = configuredMetaByBucket.get(p.id)?.configured === true;
+    return p.pinned || isConfigured || p.counts.total > 0 || p.counts.needsYou > 0 || p.counts.activeWork > 0;
   });
 
   matchingProjects.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     const urgA = a.counts.needsYou + a.counts.orphanedNeedsHuman;
     const urgB = b.counts.needsYou + b.counts.orphanedNeedsHuman;
     if (urgB !== urgA) return urgB - urgA;
     if (b.counts.running !== a.counts.running) return b.counts.running - a.counts.running;
     if (b.counts.activeWork !== a.counts.activeWork) return b.counts.activeWork - a.counts.activeWork;
-    return b.counts.total - a.counts.total;
+    if (b.counts.total !== a.counts.total) return b.counts.total - a.counts.total;
+    const prioDiff = (PRIORITY_RANK[b.priority] ?? 0) - (PRIORITY_RANK[a.priority] ?? 0);
+    if (prioDiff !== 0) return prioDiff;
+    return String(a.name ?? "").localeCompare(String(b.name ?? ""));
   });
 
   const maxProjects = Math.max(1, Math.min(100, Number(limit) || 60));

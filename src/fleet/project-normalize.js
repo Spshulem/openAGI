@@ -9,7 +9,7 @@ export const DEFAULT_PROJECT_ALIASES = Object.freeze({
   aiseo: "AI-SEO"
 });
 
-const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
+const OPAQUE_ID_RE = /^(?:paseo chat|(?:wks|agent|sess|session|thr|thread|wt|worktree)[-_][0-9a-f]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
 
 export const JUNK_PROJECT_TOKENS = new Set([
   "general", "workspace", "workspaces", "worktree", "worktrees", "codex-worktrees",

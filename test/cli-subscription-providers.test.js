@@ -192,3 +192,49 @@ test("ClaudeCliProvider spills large system prompts (>=32KB) to --system-prompt-
   assert.ok(fileContentDuringRun && fileContentDuringRun.includes(bigInstructions));
   assert.equal(fs.existsSync(promptFilePath), false, "temp prompt file must be cleaned up after turn");
 });
+
+test("ClaudeCliProvider and CodexCliProvider handle >256KB prompts without oversized argv (no spawn E2BIG)", async () => {
+  const hugePrompt = "U".repeat(280 * 1024);
+  const hugeSystem = "S".repeat(280 * 1024);
+
+  let claudeArgs = null;
+  let claudeInput = null;
+  let claudeSysContent = null;
+  const claude = new ClaudeCliProvider({
+    bin: "/fake/claude",
+    run: async (_cmd, args, opts) => {
+      claudeArgs = args;
+      claudeInput = opts.input;
+      const idx = args.indexOf("--system-prompt-file");
+      assert.ok(idx >= 0, "ClaudeCliProvider must spill >256KB system prompt to --system-prompt-file");
+      claudeSysContent = fs.readFileSync(args[idx + 1], "utf8");
+      return {
+        code: 0,
+        stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "Claude huge ok", tool_calls: [] } }),
+        stderr: ""
+      };
+    }
+  });
+  const cRes = await claude.generate({ input: hugePrompt, instructions: hugeSystem, messages: [] });
+  assert.equal(cRes.text, "Claude huge ok");
+  assert.ok(claudeArgs.every((a) => Buffer.byteLength(String(a), "utf8") < 4096), "no Claude argv entry may exceed 4KB");
+  assert.ok(Buffer.byteLength(claudeInput, "utf8") >= 280 * 1024, "huge user prompt must travel over stdin");
+  assert.ok(claudeSysContent.includes(hugeSystem), "huge system prompt must travel via --system-prompt-file");
+
+  let codexArgs = null;
+  let codexInput = null;
+  const codex = new CodexCliProvider({
+    bin: "/fake/codex",
+    run: async (_cmd, args, opts) => {
+      codexArgs = args;
+      codexInput = opts.input;
+      const outIdx = args.indexOf("-o");
+      fs.writeFileSync(args[outIdx + 1], JSON.stringify({ reply: "Codex huge ok", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+  const xRes = await codex.generate({ input: hugePrompt, instructions: hugeSystem, messages: [] });
+  assert.equal(xRes.text, "Codex huge ok");
+  assert.ok(codexArgs.every((a) => Buffer.byteLength(String(a), "utf8") < 4096), "no Codex argv entry may exceed 4KB");
+  assert.ok(Buffer.byteLength(codexInput, "utf8") >= 560 * 1024, "Codex combined huge prompt must travel over stdin");
+});

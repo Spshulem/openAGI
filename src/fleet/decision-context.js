@@ -34,7 +34,8 @@ const SUPERVISOR_MSG_RE = /^\s*(?:\[openagi supervisor\]|openagi supervisor:|DEC
 // action ids, tracked-work ids, outreach/message ids, raw thread keys and UUIDs.
 const INTERNAL_ID_RES = [
   /`?\b(?:fq|fa|ftw|tw|awa|out|msg_sup(?:_delta)?|msg|fb|fix)_[A-Za-z0-9]{6,}\b`?/g,
-  /`?\b(?:sess|agent|thr|thread|run)_[A-Za-z0-9_]{3,}\b`?/g,
+  /`?\b(?:sess|session|agent|thr|thread|run|wt|worktree)_[A-Za-z0-9_]{3,}\b`?/g,
+  /`?\b(?:sess|session|agent|thr|thread|wks|wt|worktree)-[0-9a-f]{6,}\b`?/gi,
   /`?\bFQ[-_ ]?\d{1,6}\b`?/g,
   /`?\b(?:paseo|git|wt|conductor|codex|claude|cursor|devices|antigravity|bb3|proc):[^\s,;)`'"\]]{3,}`?/g,
   /`?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`?/gi,

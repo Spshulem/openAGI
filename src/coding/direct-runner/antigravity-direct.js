@@ -14,16 +14,25 @@ import { redactCodingText, stripSecretFields } from "../redact.js";
 import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 import { resolveHarnessBinary } from "./resolve-binary.js";
 
+export const MAX_INLINE_PROMPT_BYTES = 32 * 1024;
+
 export function buildAntigravitySpawnArgs({
   sessionId = null,
   model = null,
   effort = null,
   mode = "accept-edits",
-  text = null
+  text = null,
+  useStdin = false
 } = {}) {
   const args = [
     "--output-format", "stream-json"
   ];
+  const spillToStdin = Boolean(
+    useStdin || (typeof text === "string" && Buffer.byteLength(text, "utf8") >= MAX_INLINE_PROMPT_BYTES)
+  );
+  if (spillToStdin) {
+    args.push("--input-format", "stream-json");
+  }
   if (sessionId) args.push("--conversation", String(sessionId));
   if (model) args.push("--model", String(model));
   if (effort) args.push("--effort", String(effort));
@@ -33,8 +42,9 @@ export function buildAntigravitySpawnArgs({
   }
   // In real `agy`, `--print` takes the prompt string as its argument (`--print <prompt>`).
   // Placing `--print` before `--output-format` makes `agy` treat "--output-format" as the
-  // prompt and exit with code 2. Put `--print` last with the prompt text.
-  if (typeof text === "string") {
+  // prompt and exit with code 2. Put `--print` last with the prompt text, unless the prompt
+  // is oversized (>=32KB) and travels over stdin via `--input-format stream-json` to avoid E2BIG.
+  if (!spillToStdin && typeof text === "string") {
     args.push("--print", text);
   }
   return args;
@@ -50,12 +60,15 @@ function defaultSpawnAntigravityTransport({
   effort = null,
   mode = "accept-edits"
 }) {
+  const promptText = String(text ?? "");
+  const useStdin = Buffer.byteLength(promptText, "utf8") >= MAX_INLINE_PROMPT_BYTES;
   const args = buildAntigravitySpawnArgs({
     sessionId,
     model,
     effort,
     mode,
-    text: String(text ?? "")
+    text: useStdin ? null : promptText,
+    useStdin
   });
   const useProcessGroup = process.platform !== "win32";
   const resolvedBinary = resolveHarnessBinary(binary, env);
@@ -132,8 +145,15 @@ function defaultSpawnAntigravityTransport({
     }
   };
 
-  // `agy --output-format stream-json --print <prompt>` receives the prompt via `--print`;
-  // close stdin immediately so it never hangs waiting for interactive input.
+  // For oversized prompts (>=32KB), deliver over stdin NDJSON (`--input-format stream-json`)
+  // so spawn never hits Linux ARG_MAX / E2BIG; then close stdin so the CLI exits cleanly.
+  if (useStdin) {
+    writeStdinLine({
+      type: "user",
+      message: { role: "user", content: promptText },
+      session_id: sessionId ?? ""
+    });
+  }
   try { child.stdin?.end?.(); } catch {}
 
   return {
