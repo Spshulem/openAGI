@@ -367,7 +367,7 @@ export function registerFleetTools(registry, supervisor) {
     // One card per chat, thread and text: a repeated ask reuses it.
     approvalDedupeKey: (args, context) => `fleet-send:${digest([context?.sessionId ?? null, args.key, args.message, args.queue ?? null, args.attachRecentImages === true])}`,
     summarize: (args) => {
-      const target = args.name && args.name !== args.key ? `"${args.name}" (${args.key})` : args.key;
+      const target = args.name && args.name !== args.key ? `${args.name} (${args.key})` : args.key;
       return `Send to ${target}${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${sendPreview(args.message)}`;
     },
     handler: async (args, context) => {
