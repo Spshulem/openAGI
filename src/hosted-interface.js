@@ -32,7 +32,7 @@ import { WorkbenchClient } from "./integrations/workbench-client.js";
 import { createWorkbenchRoute } from "./workbench-routes.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
-import { createSelfUpdateCapability } from "./self-update.js";
+import { createSelfUpdateCapability, isSupervisedLinuxService } from "./self-update.js";
 import { CodingStore } from "./coding/store.js";
 import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
@@ -1318,7 +1318,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
-    if (process.platform !== "darwin" || process.env.OPENAGI_SELF_UPDATE_CAPABILITY === "1") {
+    if (
+      options.nodeControlEnabled !== false
+      && (isSupervisedLinuxService() || process.env.OPENAGI_SELF_UPDATE_CAPABILITY === "1" || process.env.OPENAGI_FLEET_SUPERVISOR === "1")
+    ) {
       selfUpdateCapability ??= createSelfUpdateCapability({
         onUpdated: (result) => {
           runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: result.from, to: result.to, restartRequired: Boolean(result.restartRequired), via: "node-control" });
