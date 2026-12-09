@@ -18,6 +18,7 @@ const codexEffortsForModel = (model) => reasoningEffortsForModel(model).filter((
 
 const MAX_CLI_OUTPUT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT_MS = 120_000;
+export const MAX_INLINE_SYSTEM_PROMPT_BYTES = 32 * 1024;
 const FINAL_ANSWER_NOTE = [
   "The runtime has finished the available tool phase.",
   "Return a user-visible final answer in `reply` now and set `tool_calls` to []."
@@ -161,6 +162,9 @@ export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIM
       finish({ code, stdout, stderr, timedOut, error: null });
     });
 
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE / broken pipe when the child exits before reading all stdin.
+    });
     try {
       if (input) child.stdin?.write(input);
       child.stdin?.end();
@@ -471,7 +475,7 @@ export class ClaudeCliProvider {
         // `--system-prompt-file` instead.
         let sysTempDir = null;
         let systemArgs;
-        if (Buffer.byteLength(String(systemPrompt ?? ""), "utf8") >= 32 * 1024) {
+        if (Buffer.byteLength(String(systemPrompt ?? ""), "utf8") >= MAX_INLINE_SYSTEM_PROMPT_BYTES) {
           sysTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-claude-sys-"));
           const sysPath = path.join(sysTempDir, "system-prompt.txt");
           fs.writeFileSync(sysPath, String(systemPrompt ?? ""), { encoding: "utf8", mode: 0o600 });

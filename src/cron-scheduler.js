@@ -227,6 +227,7 @@ export class CronScheduler {
       result = { failed: true, timedOut: false, error: error?.message ?? String(error) };
       run.status = "failed";
       run.error = result.error;
+      options.onFailure?.(job, error, run);
     } finally {
       if (timer) clearTimeout(timer);
       this.inFlight.delete(job.id);
@@ -287,6 +288,7 @@ export class CronScheduler {
       const { result } = await this._executeJob(handler, job, {
         timeoutMs: options.timeoutMs,
         onTimeout: options.onTimeout,
+        onFailure: options.onFailure,
         source: "cron"
       });
       job.lastRunAt = tickTime.toISOString();
@@ -322,6 +324,7 @@ export class CronScheduler {
       runId,
       timeoutMs: options.timeoutMs,
       onTimeout: options.onTimeout,
+      onFailure: options.onFailure,
       source: options.source ?? "manual"
     }).then(({ run }) => {
       job.lastRunAt = nowIso();

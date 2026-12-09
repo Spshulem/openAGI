@@ -24,6 +24,43 @@ export function goalExcludesSeparateDeploy(text) {
   return Boolean(s && NO_SEPARATE_DEPLOY_RE.test(s));
 }
 
+const ALREADY_DEPLOYED_AND_VERIFIED_RE = /\b(?:merged\s+(?:and|&)\s+live|prod(?:uction)?\s+(?:[\w.-]+\s+){0,3}check\s+pass(?:ed|ing)|vercel\s+(?:prod(?:uction)?\s+)?check\s+pass(?:ed|ing)|post[- ]?merge\s+verification|deployed\s+(?:to\s+)?prod(?:uction)?|deployed\s+(?:and|&)\s+(?:live|verified)|(?:now\s+)?live\s+(?:on|in)\s+prod(?:uction)?)\b/i;
+const ALREADY_DEPLOYED_NEGATIVE_RE = /\b(?:not\s+(?:yet\s+)?(?:live|deployed|verified|passed|complete|completed|started|done)|has\s+not\s+been\s+(?:deployed|verified)|hasn['’]?t\s+been\s+(?:deployed|verified)|still\s+(?:pending|failing|waiting|unverified|blocked|needed|required|needs?\s+to)|(?:is|are|remains?)\s+(?:pending|unverified|failing|blocked|needed|required|incomplete)|(?:check|verification|deploy(?:ment)?)\s+(?:failed|failing|errored|pending|skipped|blocked)|needs?\s+(?:to\s+be\s+)?(?:deployed|verified)|ready\s+to\s+deploy)\b/i;
+
+/**
+ * Recognizes when an agent's latest message already confirms that a merged PR
+ * is deployed, live, and verified in production (e.g. "Merged and live",
+ * "Production Vercel check passed", "Deployed to production", "Live on
+ * production", "post-merge verification" passed) — without rollback, failure,
+ * or pending caveats — so the supervisor never emits a bogus post-merge
+ * `deploy_approval` goal-gate card.
+ */
+export function isAlreadyDeployedAndVerified(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  if (!ALREADY_DEPLOYED_AND_VERIFIED_RE.test(s)) return false;
+  if (detectRolledBackEnvsIn(s).size > 0) return false;
+  if (hasUnresolvedTestFailuresIn(s)) return false;
+  if (QA_BUGS_FOUND_RE.test(s)) return false;
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
+  let confirmed = false;
+  for (const sentence of sentences) {
+    if (!sentence || /\?\s*$/.test(sentence)) continue;
+    if (DEPLOY_NOT_STARTED_RE.test(sentence) || FUTURE_OR_SCHEDULED_DEPLOY_RE.test(sentence)) continue;
+    if (ALREADY_DEPLOYED_NEGATIVE_RE.test(sentence)) continue;
+    if (hasAffirmativeSentenceMatch(sentence, ALREADY_DEPLOYED_AND_VERIFIED_RE)) {
+      confirmed = true;
+    }
+  }
+  if (!confirmed) return false;
+  // If any later sentence explicitly says production deploy hasn't happened or failed, stay conservative.
+  const hasExplicitNotStarted = sentences.some((sentence) =>
+    DEPLOY_NOT_STARTED_RE.test(sentence)
+    || /\bprod(?:uction)?\s+(?:deploy(?:ment)?|vercel\s+check|check)\s+(?:has\s+not|hasn['’]?t|not\s+yet|failed|failing)\b/i.test(sentence)
+  );
+  return !hasExplicitNotStarted;
+}
+
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
 const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
 const FLAG_ROLLOUT_ACTION_FRAGMENT = String.raw`(?:(?:enabl(?:e|ing)|turn(?:ing)?\s+on|roll(?:ing)?\s*out|launch(?:ing)?|ship(?:ping)?|toggl(?:e|ing)|flipp?(?:ing)?|gat(?:e|ing)\s+behind)\s+(?:(?:the|a|this|our|it)\s+)?(?:feature\s+)?flag|(?:feature\s+)?flag\s+(?:rollout|enablement|launch|change|flip|toggle)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))`;
@@ -3947,6 +3984,25 @@ export function evaluateGoalCompletion(
       || (contract.workflowKind === "store_submission" && contract.requiresShipping && storeSubmissionSatisfied && !hasLinkedPr)
     );
     if (readyForDeployStage && !deployed && !localOnlyScope) {
+      // If the latest agent turn already confirms the merge is deployed/live
+      // and verified in production (e.g. "Merged and live. Production Vercel
+      // check passed..."), never emit a bogus `deploy_approval` gate card.
+      if (!reportStaleForCurrentContext && Boolean(effectiveText) && isAlreadyDeployedAndVerified(effectiveText)) {
+        if (!hasUnresolvedQaBugs && !hasUnresolvedTestsInShipping && !prCiFailing && !prCiPending && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+          return {
+            verdict: "verified_done",
+            currentStage: "verified_done",
+            openMilestones: [],
+            reason: "merge already deployed and verified live"
+          };
+        }
+        return {
+          verdict: "waiting",
+          currentStage: "qa",
+          openMilestones,
+          reason: "already deployed and verified live; deploy approval not required"
+        };
+      }
       if (reportOnlyScope) {
         return {
           verdict: "waiting",
