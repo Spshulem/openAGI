@@ -255,7 +255,18 @@ export function matchRecommendedOption(recommendation, options) {
     return label.length >= 3 && new RegExp(`(?:^|[^a-z0-9])${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9])`).test(rec);
   });
   if (phrase.length === 1) return phrase[0];
-  if (phrase.length > 1) return null;
+  if (phrase.length > 1) {
+    // When the recommendation starts with one specific option and explains it
+    // using words from another option (e.g. "both — narrow selection and report
+    // partial results"), prefer the unique leading option.
+    const trimmedRec = rec.replace(/^\s*(?:recommend(?:ed|ation)?\s*:\s*)?/i, "").trim();
+    const leading = phrase.filter((o) => {
+      const label = asText(o.label ?? o).toLowerCase().trim();
+      return label.length >= 3 && new RegExp(`^["'“”]?${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9])`).test(trimmedRec);
+    });
+    if (leading.length === 1) return leading[0];
+    return null;
+  }
   const recWords = new Set(normalizeWords(rec));
   const scored = options.map((o) => {
     const words = normalizeWords(o.label ?? o);

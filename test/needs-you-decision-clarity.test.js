@@ -3,7 +3,17 @@ import assert from "node:assert/strict";
 
 import { clampText } from "../src/fleet/contracts.js";
 import { buildSupervisorCard, isQuestionLiveForDeck } from "../src/fleet/cards.js";
-import { alignActionsWithDecisionView, buildDecisionView } from "../src/fleet/decision-view.js";
+import { alignActionsWithDecisionView, buildDecisionView, matchRecommendedOption } from "../src/fleet/decision-view.js";
+
+test("matchRecommendedOption selects unique leading option when explanation mentions another option", () => {
+  const opts = [
+    { value: "fix selector", label: "Fix selector" },
+    { value: "partial results", label: "Partial results" },
+    { value: "both", label: "Both" }
+  ];
+  const matched = matchRecommendedOption("both — narrow selection and report partial results on timeout.", opts);
+  assert.equal(matched?.value, "both");
+});
 
 test("clampText snaps to word boundaries instead of chopping mid-word", () => {
   const input = "blocked on owner/product decision and implementation of the accepted durable Canvas identity fix; one blocking conversation comment remains";
