@@ -256,13 +256,13 @@ export function matchRecommendedOption(recommendation, options) {
   });
   if (phrase.length === 1) return phrase[0];
   if (phrase.length > 1) {
-    // When the recommendation starts with one specific option and explains it
-    // using words from another option (e.g. "both — narrow selection and report
-    // partial results"), prefer the unique leading option.
+    // When the recommendation explicitly leads with one specific option followed
+    // by a delimiter (e.g. "both — narrow selection and report partial results",
+    // NOT an ambiguous choice like "Merge or wait"), prefer that leading option.
     const trimmedRec = rec.replace(/^\s*(?:recommend(?:ed|ation)?\s*:\s*)?/i, "").trim();
     const leading = phrase.filter((o) => {
       const label = asText(o.label ?? o).toLowerCase().trim();
-      return label.length >= 3 && new RegExp(`^["'“”]?${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9])`).test(trimmedRec);
+      return label.length >= 3 && new RegExp(`^["'“”]?${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'“”]?\\s*(?:—|–|:|\\.|;)`).test(trimmedRec);
     });
     if (leading.length === 1) return leading[0];
     return null;
