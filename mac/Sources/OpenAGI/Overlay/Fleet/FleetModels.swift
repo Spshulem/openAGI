@@ -564,9 +564,11 @@ struct FleetPreferences: Decodable, Equatable {
   let cadence: String?
   let defaultPermittedNudges: String?
   let autoSlices: [String: String]
+  let defaultAgentLocation: String?
+  let defaultAgentHost: String?
 
   enum CodingKeys: String, CodingKey {
-    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence, defaultPermittedNudges, autoSlices
+    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence, defaultPermittedNudges, autoSlices, defaultAgentLocation, defaultAgentHost
   }
 
   init(
@@ -575,7 +577,9 @@ struct FleetPreferences: Decodable, Equatable {
     allowAdminMergeOnOwnerApproval: Bool = false,
     cadence: String? = nil,
     defaultPermittedNudges: String? = nil,
-    autoSlices: [String: String] = [:]
+    autoSlices: [String: String] = [:],
+    defaultAgentLocation: String? = nil,
+    defaultAgentHost: String? = nil
   ) {
     self.autoApprove = autoApprove
     self.mergePolicy = mergePolicy
@@ -583,6 +587,8 @@ struct FleetPreferences: Decodable, Equatable {
     self.cadence = cadence
     self.defaultPermittedNudges = defaultPermittedNudges
     self.autoSlices = autoSlices
+    self.defaultAgentLocation = defaultAgentLocation
+    self.defaultAgentHost = defaultAgentHost
   }
 
   init(from decoder: Decoder) throws {
@@ -594,6 +600,21 @@ struct FleetPreferences: Decodable, Equatable {
     cadence = try? c.decodeIfPresent(String.self, forKey: .cadence)
     defaultPermittedNudges = try? c.decodeIfPresent(String.self, forKey: .defaultPermittedNudges)
     autoSlices = (try? c.decodeIfPresent([String: String].self, forKey: .autoSlices)) ?? [:]
+    let rawLoc = (try? c.decodeIfPresent(String.self, forKey: .defaultAgentLocation))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    defaultAgentLocation = (rawLoc?.isEmpty == false) ? rawLoc : nil
+    let rawHost = (try? c.decodeIfPresent(String.self, forKey: .defaultAgentHost))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    defaultAgentHost = (rawHost?.isEmpty == false) ? rawHost : nil
+  }
+
+  var effectiveDefaultAgentLocation: String {
+    Self.normalizedAgentLocation(defaultAgentLocation)
+  }
+
+  static func normalizedAgentLocation(_ raw: String?) -> String {
+    let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return trimmed == "paseo" ? "paseo" : "openagi"
   }
 }
 
@@ -614,6 +635,9 @@ struct FleetStatus: Equatable {
   let cadence: String?
   let defaultPermittedNudges: String?
   let autoSlices: [String: String]
+  let defaultAgentLocation: String?
+  let defaultAgentHost: String?
+  let preferences: FleetPreferences?
 
   init(
     mode: String,
@@ -627,7 +651,10 @@ struct FleetStatus: Equatable {
     allowAdminMergeOnOwnerApproval: Bool = false,
     cadence: String? = nil,
     defaultPermittedNudges: String? = nil,
-    autoSlices: [String: String] = [:]
+    autoSlices: [String: String] = [:],
+    defaultAgentLocation: String? = nil,
+    defaultAgentHost: String? = nil,
+    preferences: FleetPreferences? = nil
   ) {
     self.mode = mode
     self.enabled = enabled
@@ -641,6 +668,9 @@ struct FleetStatus: Equatable {
     self.cadence = cadence
     self.defaultPermittedNudges = defaultPermittedNudges
     self.autoSlices = autoSlices
+    self.defaultAgentLocation = defaultAgentLocation ?? preferences?.defaultAgentLocation
+    self.defaultAgentHost = defaultAgentHost ?? preferences?.defaultAgentHost
+    self.preferences = preferences
   }
 }
 
@@ -698,7 +728,10 @@ struct FleetState: Decodable, Equatable {
       allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false,
       cadence: preferences?.cadence,
       defaultPermittedNudges: preferences?.defaultPermittedNudges,
-      autoSlices: preferences?.autoSlices ?? [:]
+      autoSlices: preferences?.autoSlices ?? [:],
+      defaultAgentLocation: preferences?.defaultAgentLocation,
+      defaultAgentHost: preferences?.defaultAgentHost,
+      preferences: preferences
     )
   }
 }

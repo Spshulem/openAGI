@@ -1134,7 +1134,9 @@ public actor DaemonClient {
                                        allowAdminMergeOnOwnerApproval: Bool? = nil,
                                        defaultPermittedNudges: String? = nil,
                                        choice: String? = nil, vetoSlice: String? = nil,
-                                       vetoActionID: String? = nil) async throws -> FleetState {
+                                       vetoActionID: String? = nil,
+                                       defaultAgentLocation: String? = nil,
+                                       defaultAgentHost: String? = nil) async throws -> FleetState {
         struct Response: Decodable { let state: FleetState? }
         var request = try authorizedRequest(path: "/fleet/api/preferences", method: "POST")
         var body: [String: Any] = [:]
@@ -1146,6 +1148,12 @@ public actor DaemonClient {
         if let choice { body["choice"] = choice }
         if let vetoSlice { body["vetoSlice"] = vetoSlice }
         if let vetoActionID { body["vetoActionId"] = vetoActionID }
+        if let loc = defaultAgentLocation?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+            body["defaultAgentLocation"] = loc
+        }
+        if let host = defaultAgentHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            body["defaultAgentHost"] = host
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)

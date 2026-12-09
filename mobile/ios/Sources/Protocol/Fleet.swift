@@ -1845,6 +1845,8 @@ public struct SupervisorPreferences: Codable, Sendable, Equatable {
     public var followupReminderHours: Int?
     public var cadence: String
     public var autoSlices: [String]
+    public var defaultAgentLocation: String
+    public var defaultAgentHost: String?
 
     public init(
         autoApprove: Bool = true,
@@ -1853,7 +1855,9 @@ public struct SupervisorPreferences: Codable, Sendable, Equatable {
         defaultPermittedNudges: String = "propose_only",
         followupReminderHours: Int? = nil,
         cadence: String = "balanced",
-        autoSlices: [String] = []
+        autoSlices: [String] = [],
+        defaultAgentLocation: String = "openagi",
+        defaultAgentHost: String? = nil
     ) {
         self.autoApprove = autoApprove
         self.mergePolicy = mergePolicy
@@ -1862,10 +1866,12 @@ public struct SupervisorPreferences: Codable, Sendable, Equatable {
         self.followupReminderHours = followupReminderHours
         self.cadence = cadence
         self.autoSlices = autoSlices
+        self.defaultAgentLocation = Self.normalizedAgentLocation(defaultAgentLocation)
+        self.defaultAgentHost = defaultAgentHost
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, defaultPermittedNudges, followupReminderHours, cadence, autoSlices
+        case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, defaultPermittedNudges, followupReminderHours, cadence, autoSlices, defaultAgentLocation, defaultAgentHost
     }
 
     public init(from decoder: Decoder) throws {
@@ -1881,6 +1887,15 @@ public struct SupervisorPreferences: Codable, Sendable, Equatable {
         } else {
             autoSlices = c.lenientList(String.self, .autoSlices)
         }
+        defaultAgentLocation = Self.normalizedAgentLocation(c.lenient(String.self, .defaultAgentLocation))
+        let rawHost = c.lenient(String.self, .defaultAgentHost)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        defaultAgentHost = (rawHost?.isEmpty == false) ? rawHost : nil
+    }
+
+    public static func normalizedAgentLocation(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed == "paseo" ? "paseo" : "openagi"
     }
 }
 

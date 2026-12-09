@@ -2106,6 +2106,14 @@ final class SharedSupervisorClient: ObservableObject {
     await setFleetPreferences(["autoSlices": slices])
   }
 
+  func setFleetDefaultAgentLocation(_ location: String, host: String? = nil) async {
+    var patch: [String: Any] = ["defaultAgentLocation": location]
+    if let host = host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+      patch["defaultAgentHost"] = host
+    }
+    await setFleetPreferences(patch)
+  }
+
   func setFleetPreferences(_ patch: [String: Any]) async {
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
