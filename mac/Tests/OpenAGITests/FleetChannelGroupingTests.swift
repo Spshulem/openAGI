@@ -118,6 +118,7 @@ final class FleetChannelGroupingTests: XCTestCase {
     XCTAssertTrue(WorkspaceChannel.subchannel(project: "openAGI", subchannel: "openAGI/Mobile").showsSupervisorBottomDock)
 
     XCTAssertFalse(WorkspaceChannel.needsYou.showsSupervisorBottomDock)
+    XCTAssertFalse(WorkspaceChannel.projects.showsSupervisorBottomDock)
     XCTAssertFalse(WorkspaceChannel.tasks.showsSupervisorBottomDock)
     XCTAssertFalse(WorkspaceChannel.sessions.showsSupervisorBottomDock)
     XCTAssertFalse(WorkspaceChannel.codingWorkspace.showsSupervisorBottomDock)

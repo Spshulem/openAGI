@@ -91,6 +91,9 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var threadNotes: [String: FleetNote] = [:]
   @Published private(set) var workspaces: [FleetWorkspaceEntry] = []
   @Published private(set) var hierarchyProjects: [FleetHierarchyProject] = []
+  @Published private(set) var portfolio: FleetPortfolioSnapshot? = nil
+  @Published private(set) var isLoadingPortfolio: Bool = false
+  @Published private(set) var portfolioError: String? = nil
   /// Active index in the compact overlay single-card deck.
   @Published var currentQuestionIndex: Int = 0
   /// Whether the collapsible session list in the overlay is expanded.
@@ -114,8 +117,10 @@ final class FleetConsumer: ObservableObject {
   /// Monotonic revisions & fetch timestamp for O(1) SwiftUI derived-state cache invalidation.
   private(set) var stateRevision: UInt64 = 0
   private(set) var hierarchyRevision: UInt64 = 0
+  private(set) var portfolioRevision: UInt64 = 0
   private(set) var lastFetchedAt: Date? = nil
   private var lastHierarchyFetchedAt: Date? = nil
+  private var lastPortfolioFetchedAt: Date? = nil
   /// Depth counter, not a Bool: overlapping refreshes each own one decrement.
   private var loadingDepth = 0
   /// True when `lastError` came from a refresh, so the next good refresh may
@@ -185,6 +190,10 @@ final class FleetConsumer: ObservableObject {
         if let last = lastHierarchyFetchedAt, Date().timeIntervalSince(last) >= 60 {
           lastHierarchyFetchedAt = Date()
           Task { await self.loadHierarchy() }
+        }
+        if let last = lastPortfolioFetchedAt, Date().timeIntervalSince(last) >= 60 {
+          lastPortfolioFetchedAt = Date()
+          Task { await self.fetchPortfolio() }
         }
       case 404, 503:
         // No supervisor on this daemon (or a daemon too old to have one).
@@ -584,6 +593,43 @@ final class FleetConsumer: ObservableObject {
       }
     } catch {
       // Non-fatal: sidebar degrades cleanly to live watched threads.
+    }
+  }
+
+  /// Fetches the canonical cross-project portfolio snapshot from `GET /fleet/api/portfolio`.
+  /// Degrades cleanly on older Hubs (404/503) so the Projects Status Board falls back
+  /// seamlessly to `hierarchyProjects` + live threads & open questions.
+  func fetchPortfolio(limit: Int = 60) async {
+    let clamped = max(1, min(100, limit))
+    isLoadingPortfolio = true
+    defer { isLoadingPortfolio = false }
+    let req = request(path: "/fleet/api/portfolio?limit=\(clamped)", method: "GET", timeout: 20)
+    do {
+      let (data, response) = try await fetchDetail(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      switch code {
+      case 200..<300:
+        let decoded = await Task.detached(priority: .userInitiated) {
+          try? JSONDecoder().decode(FleetPortfolioSnapshot.self, from: data)
+        }.value
+        if let decoded {
+          lastPortfolioFetchedAt = Date()
+          portfolioRevision &+= 1
+          portfolio = decoded
+          portfolioError = nil
+        } else {
+          portfolioError = "Couldn't decode portfolio snapshot."
+        }
+      case 404, 503:
+        portfolioError = nil
+      case 401:
+        portfolioError = "Daemon sign-in failed."
+      default:
+        portfolioError = "Portfolio unavailable (HTTP \(code))."
+      }
+    } catch {
+      // Non-fatal: Projects Status Board falls back cleanly to hierarchyProjects + live threads.
+      portfolioError = nil
     }
   }
 
@@ -1766,6 +1812,9 @@ final class FleetConsumer: ObservableObject {
     activityEvents = []
     nextTickAt = nil
     status = nil
+    portfolio = nil
+    portfolioError = nil
+    lastPortfolioFetchedAt = nil
     notes = [:]
     stillSending = []
     sendingDeadline = [:]
