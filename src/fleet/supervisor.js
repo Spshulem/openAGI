@@ -13230,8 +13230,12 @@ export class FleetSupervisor {
         const errTextForOverload = String(thread.error?.text ?? classified?.reason ?? "");
         const explicitCapacityRejection = infraKind === "overloaded"
           && /\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b/i.test(errTextForOverload);
+        const policyStillBackingOff = decisions.some((d) => d.threadKey === thread.key && (d.action === "wait" || d.action === "nudge"));
         const exhaustedOverload = infraKind === "overloaded"
-          && (explicitCapacityRejection || decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck"));
+          && (
+            decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck")
+            || (explicitCapacityRejection && !policyStillBackingOff)
+          );
         if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind) && !exhaustedOverload) continue;
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
