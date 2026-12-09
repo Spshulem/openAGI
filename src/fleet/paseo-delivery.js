@@ -455,6 +455,7 @@ export async function failoverPaseoSessionProvider({
   excludeAgentIds = [],
   excludeModelIds = [],
   unavailableModelsByProvider = null,
+  exhaustedProviders = [],
   allowSameProvider = true
 } = {}) {
   if (!config?.paseo?.enabled || thread?.kind !== "paseo") {
@@ -472,6 +473,14 @@ export async function failoverPaseoSessionProvider({
     await ref.refresh().catch(() => {});
     signal.throwIfAborted();
     const agent = ref.current();
+    const isBackgroundSubagent = Boolean(agent?.background === true || agent?.labels?.["paseo.parent-agent-id"]);
+    if (isBackgroundSubagent && !ownerApproved) {
+      return {
+        ok: false,
+        status: "skipped",
+        detail: "Session is a background subagent owned by its parent agent; skipping top-level failover chat creation."
+      };
+    }
     const cwd = String(agent?.cwd ?? thread?.meta?.paseoCwd ?? "").trim();
     if (!cwd || typeof api?.providers?.waitForReady !== "function" || typeof api?.agents?.create !== "function") {
       return { ok: false, detail: "Paseo host does not expose provider catalog or session creation for this workspace." };
@@ -494,11 +503,22 @@ export async function failoverPaseoSessionProvider({
 
     const snap = await api.providers.waitForReady({ cwd, timeoutMs: 8000 });
     const entries = Array.isArray(snap?.entries) ? snap.entries : [];
+    const blockedProviders = new Set(
+      (Array.isArray(exhaustedProviders) ? exhaustedProviders : [...(exhaustedProviders ?? [])])
+        .map((p) => String(p ?? "").trim().toLowerCase())
+        .filter(Boolean)
+    );
     const readySameProvider = entries.filter(
-      (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() === exhaustedProvider
+      (e) => e?.status === "ready"
+        && e?.provider
+        && String(e.provider).toLowerCase() === exhaustedProvider
+        && !blockedProviders.has(String(e.provider).toLowerCase())
     );
     const readyAlternates = entries.filter(
-      (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() !== exhaustedProvider
+      (e) => e?.status === "ready"
+        && e?.provider
+        && String(e.provider).toLowerCase() !== exhaustedProvider
+        && !blockedProviders.has(String(e.provider).toLowerCase())
     );
     const usageCounts = await readHostModelUsageCounts(api);
     const unavailableMap = unavailableModelsByProvider && typeof unavailableModelsByProvider === "object"
@@ -515,8 +535,9 @@ export async function failoverPaseoSessionProvider({
       const base = p === exhaustedProvider ? [exhaustedModel, ...extraExcludedSame, ...hostBlocked] : hostBlocked;
       return [...new Set(base.filter(Boolean))];
     };
-    const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(String(reason))
-      && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth/i.test(String(reason));
+    const combinedReason = `${String(reason ?? "")} ${String(thread?.error?.text ?? "")}`;
+    const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(combinedReason)
+      && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth|no\s+auth\s+available|no\s+available\s+accounts|out\s+of\s+credits|all\s+accounts\s+(?:are\s+)?(?:disabled|exhausted|unavailable)|provider\s+(?:is\s+)?(?:disabled|unavailable)/i.test(combinedReason);
     // Prefer a different ready model on the same provider first (at most once
     // per chain via `allowSameProvider`). Excluding both the current model,
     // all ancestor-tried models, and host-known broken models prevents
@@ -600,10 +621,12 @@ export async function failoverPaseoSessionProvider({
     const excluded = new Set((Array.isArray(excludeAgentIds) ? excludeAgentIds : []).map(String));
     const existing = existingEntries.find((cand) => {
       if (!cand?.id || cand.id === agentId || cand.archivedAt || excluded.has(String(cand.id))) return false;
+      if (cand.background === true || cand.labels?.["paseo.parent-agent-id"]) return false;
       if (String(cand.cwd ?? "").trim() !== cwd) return false;
       const candRoute = String(cand.provider ?? "").trim().toLowerCase();
       const candParts = candRoute.split("/");
       const candProv = candParts[0];
+      if (!candProv || blockedProviders.has(candProv)) return false;
       const candModel = String(cand.model ?? "").trim().toLowerCase() || candParts.slice(1).join("/").trim();
       const candExcludedModels = excludedModelsFor(candProv);
       if (candModel && candExcludedModels.includes(candModel)) return false;
@@ -612,7 +635,7 @@ export async function failoverPaseoSessionProvider({
         && allowSameProvider
         && candModel
         && candModel !== exhaustedModel;
-      if (!candProv || (candProv === exhaustedProvider && !sameProviderAlternate)) return false;
+      if (candProv === exhaustedProvider && !sameProviderAlternate) return false;
       if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
       const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
       if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
@@ -660,6 +683,68 @@ export async function failoverPaseoSessionProvider({
     const executionModeId = selectExecutionModeId(chosen, agent, permissionMode);
     const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
     const failoverEffort = resolveModelThinkingOptionId(chosenModel, inheritedEffort, "high");
+
+    // Reuse the existing Paseo agent IN-PLACE when switching models on the
+    // SAME provider instead of creating a duplicate chat in Recents.
+    const sameProviderChoice = String(chosen.provider).toLowerCase() === exhaustedProvider;
+    if (sameProviderChoice && typeof ref?.send === "function") {
+      const atomicApply = ref?.applyConfig ?? api?.agents?.applyConfig ?? api?.applyAgentConfig ?? null;
+      const setModelFn = ref?.setModel ?? api?.agents?.setModel ?? api?.setAgentModel ?? null;
+      const setThinkingFn = ref?.setThinkingOption ?? api?.agents?.setThinkingOption ?? api?.setAgentThinkingOption ?? null;
+      if (typeof atomicApply === "function" || typeof setModelFn === "function") {
+        let mutated = false;
+        try {
+          if (typeof atomicApply === "function") {
+            const cfg = {
+              modelId: chosenModel.id,
+              ...(failoverEffort ? { thinkingOptionId: failoverEffort } : {})
+            };
+            if (ref?.applyConfig === atomicApply) await atomicApply.call(ref, cfg);
+            else await atomicApply.call(api?.agents?.applyConfig === atomicApply ? api.agents : api, agentId, cfg);
+            mutated = true;
+          } else {
+            if (ref?.setModel === setModelFn) await setModelFn.call(ref, chosenModel.id);
+            else await setModelFn.call(api?.agents?.setModel === setModelFn ? api.agents : api, agentId, chosenModel.id);
+            if (failoverEffort && typeof setThinkingFn === "function") {
+              try {
+                if (ref?.setThinkingOption === setThinkingFn) await setThinkingFn.call(ref, failoverEffort);
+                else await setThinkingFn.call(api?.agents?.setThinkingOption === setThinkingFn ? api.agents : api, agentId, failoverEffort);
+              } catch { /* best-effort effort update */ }
+            }
+            mutated = true;
+          }
+        } catch {
+          mutated = false;
+        }
+        if (mutated) {
+          const inPlacePrompt = [
+            `[OpenAGI supervisor] Switched this session in-place to ${chosen.provider}/${chosenModel.id} because the previous model (${exhaustedModel || exhaustedProvider}) hit ${clampText(redactSecrets(reason), 120)}.`,
+            "Continue the unfinished in-scope work from where you left off without repeating completed external actions. Respect hard red lines: do not merge PRs, deploy to production, send external customer messages, or spend money without explicit owner confirmation."
+          ].join("\n\n");
+          try {
+            await ref.send(inPlacePrompt, { messageId: randomUUID(), activeTurnBehavior: "steer" });
+            return {
+              ok: true,
+              inPlace: true,
+              reused: true,
+              oldKey: thread.key,
+              newKey: thread.key,
+              serverId,
+              agentId,
+              exhaustedProvider,
+              fromProvider: exhaustedProvider,
+              fromModel: exhaustedModel || null,
+              toProvider: String(chosen.provider).toLowerCase(),
+              toModel: String(chosenModel.id).toLowerCase(),
+              provider: `${chosen.provider}/${chosenModel.id}`,
+              cwd,
+              title: baseTitle
+            };
+          } catch { /* fall through to continuation creation if existing session cannot receive */ }
+        }
+      }
+    }
+
     const createConfig = {
       provider: `${chosen.provider}/${chosenModel.id}`,
       thinkingOptionId: failoverEffort,
@@ -678,6 +763,21 @@ export async function failoverPaseoSessionProvider({
     }
     await enforceCreatedPaseoSessionSettings(api, created, created.id, createConfig, { permissionMode }).catch(() => {});
 
+    // If the failed source chat was itself a supervisor-created failover clone
+    // with no owner replies, archive it so dead intermediate clones never pile
+    // up next to the live continuation in Recents.
+    const sourceWasSupervisorClone = String(agent?.labels?.["openagi.created_by"] ?? "").trim().toLowerCase() === "supervisor";
+    const ownerSpokeInSource = timelineEntries.some(
+      (e) => e?.item?.type === "user_message" && !String(e?.item?.text ?? "").trim().startsWith("[OpenAGI supervisor]")
+    );
+    let archivedSource = false;
+    if (sourceWasSupervisorClone && !ownerSpokeInSource && typeof ref?.archive === "function") {
+      try {
+        await ref.archive();
+        archivedSource = true;
+      } catch { /* best-effort cleanup */ }
+    }
+
     return {
       ok: true,
       oldKey: thread.key,
@@ -690,6 +790,7 @@ export async function failoverPaseoSessionProvider({
       toProvider: String(chosen.provider).toLowerCase(),
       toModel: String(chosenModel.id).toLowerCase(),
       provider: `${chosen.provider}/${chosenModel.id}`,
+      ...(archivedSource ? { archivedSource: true } : {}),
       cwd,
       title: baseTitle
     };

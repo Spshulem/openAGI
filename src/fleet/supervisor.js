@@ -61,6 +61,7 @@ import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThrea
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { inferProviderFamilyFromModel, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
+import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
@@ -9763,6 +9764,10 @@ export class FleetSupervisor {
     if (!thread) {
       return { ok: false, status: "not_found", detail: "No Paseo session found with that key." };
     }
+    const isBackgroundSubagent = Boolean(thread.meta?.isSubagent || thread.meta?.paseoBackground || thread.meta?.parentAgentId);
+    if (isBackgroundSubagent && linked?.approved !== true) {
+      return { ok: false, status: "skipped", detail: "Session is a background subagent owned by its parent agent; skipping top-level failover chat creation." };
+    }
     const failoverReason = String(reason || thread.error?.text || "provider usage limit reached").trim();
     const sig = failoverSignature(thread);
     // A continuation this session already has owns its work, busy, sleeping
@@ -9843,6 +9848,16 @@ export class FleetSupervisor {
     // failed (or this provider was already tried in an earlier hop), cross over
     // to an alternate provider instead of ping-ponging between two broken models.
     const allowSameProvider = chain.sameProviderHops < 1 && !(srcProvider && chain.triedProviders?.has?.(srcProvider));
+    let exhaustedProviders = [];
+    const readExhausted = this.deps.readExhaustedProviders
+      ?? (process.env.NODE_TEST_CONTEXT ? null : () => readExhaustedLoadBalancerProviders());
+    if (typeof readExhausted === "function" && thread.meta?.isLocalHost !== false) {
+      try {
+        const list = await readExhausted();
+        if (Array.isArray(list)) exhaustedProviders = list;
+        else if (list instanceof Set) exhaustedProviders = [...list];
+      } catch { /* best-effort LB check */ }
+    }
     let createAttempted = false;
     let switched;
     try {
@@ -9862,6 +9877,7 @@ export class FleetSupervisor {
         excludeAgentIds: [...chain.ancestors].map((key) => parsePaseoThreadKey(key)?.agentId).filter(Boolean),
         excludeModelIds: ancestorExcludeModels,
         unavailableModelsByProvider,
+        exhaustedProviders,
         allowSameProvider,
         ownerApproved: owned.approved === true,
         beforeCreate: () => {
@@ -9891,6 +9907,45 @@ export class FleetSupervisor {
       // A create that answered without an id may still have made one: its
       // pending intent stays.
       return { ok: false, status: "blocked", ...(switched?.ambiguous ? { ambiguous: true } : {}), ...(createAttempted ? { unconfirmed: true } : {}), detail: switched?.detail ?? "No healthy alternate Paseo provider available." };
+    }
+    if (switched.inPlace) {
+      const dstRouteRaw = String(switched.provider ?? "").trim().toLowerCase();
+      this.store.recordProviderFailover(cleanKey, {
+        newKey: cleanKey,
+        failureSig: sig,
+        fromProvider: switched.fromProvider ?? switched.exhaustedProvider ?? srcProvider,
+        fromModel: switched.fromModel ?? srcModel,
+        toProvider: switched.toProvider ?? dstRouteRaw.split("/")[0] ?? null,
+        toModel: switched.toModel ?? (dstRouteRaw.split("/").slice(1).join("/").trim() || null),
+        errorKind: thread.error?.kind ?? null
+      });
+      this.store.clearFailoverIntent(cleanKey);
+      for (const q of this.store.openQuestions()) {
+        const coversSingle = q.threadKey === cleanKey
+          || (Array.isArray(q.threadKeys) && q.threadKeys.length === 1 && q.threadKeys[0] === cleanKey);
+        if (coversSingle && ["limit", "session-error", "stuck"].includes(q.kind)) {
+          this.store.resolveQuestion(q.id, `switched model in-place to ${switched.provider}`);
+          this.resolveOutreach(q, "failover", "acted");
+        }
+      }
+      const action = this.store.recordAction({
+        kind: "nudge",
+        playbook: "provider-failover",
+        threadKey: cleanKey,
+        route: "paseo-inplace",
+        status: "sent",
+        reason: clampText(`Switched "${switched.title || cleanKey}" in-place to ${switched.provider} (${failoverReason})`, 240),
+        detail: `Updated existing session ${cleanKey} in-place (${switched.fromModel || switched.exhaustedProvider} -> ${switched.provider})`
+      });
+      this.emitFleet("provider-failover");
+      return {
+        ok: true,
+        status: "switched",
+        ...switched,
+        reassignedGoalIds: [],
+        actionId: action?.id ?? null,
+        detail: `Switched ${cleanKey} in-place to ${switched.provider}.`
+      };
     }
     if (switched.reused) {
       const adopted = this.adoptFailoverContinuation(thread, {
@@ -13441,8 +13496,9 @@ export class FleetSupervisor {
       for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
         if (failoversThisTick >= 2) break;
         if (!thread?.key || thread.kind !== "paseo" || thread.excluded || thread.archived) continue;
-        // A watch-only session is never resumed or replaced on its own.
-        if (thread.watchOnly) continue;
+        // A watch-only session or background subagent owned by a parent agent
+        // is never resumed or promoted into a top-level failover chat.
+        if (thread.watchOnly || thread.meta?.isSubagent || thread.meta?.paseoBackground || thread.meta?.parentAgentId) continue;
         // Never failover a session whose PR is already merged/closed.
         if (itemPr && ["MERGED", "CLOSED"].includes(String(itemPr.state ?? "").toUpperCase())) continue;
         // Remote Paseo hosts are owned by their own local supervisor.
@@ -13502,7 +13558,7 @@ export class FleetSupervisor {
         // read by id) owns its work: reused when busy, sleeping or itself
         // limited; when its state is unknown nothing is created and the
         // owner is asked once.
-        const failoverReason = classified.reason || thread.error?.text || "usage limit reached";
+        const failoverReason = thread.error?.text || classified.reason || "usage limit reached";
         const linked = await this.linkedFailoverContinuation(thread.key);
         if (linked.status !== "none") {
           const kept = await this.switchPaseoProvider(thread.key, { reason: failoverReason, linked });

@@ -58,15 +58,65 @@ const CODEX_WRAPPER_TAGS = [
 ];
 
 const fullStatusCache = new Map();
+const exhaustedProvidersCache = new Map();
 const topConsumersCache = new Map();
 const sessionFileMetricsCache = new Map();
 const SESSION_FILE_CACHE_MAX = 400;
 
 export function clearLoadBalancerStatusCache() {
   fullStatusCache.clear();
+  exhaustedProvidersCache.clear();
   topConsumersCache.clear();
   sessionFileMetricsCache.clear();
   clearProxyHealthCache();
+}
+
+// Fast (~1-2ms, cached 15s, zero-process, zero-network) check of local
+// cliproxy-native account + quota-guard state. Returns provider IDs (e.g.
+// ["claude"]) that have configured accounts (`totalAccounts > 0`) and ZERO
+// active/unheld accounts (`activeAccounts === 0`), so autonomous failover
+// never spawns or switches onto an already-exhausted provider.
+export async function readExhaustedLoadBalancerProviders({
+  homeDir = os.homedir(),
+  now = Date.now(),
+  forceRefresh = false
+} = {}) {
+  const cached = exhaustedProvidersCache.get(homeDir);
+  if (!forceRefresh && cached && now >= cached.at && (now - cached.at) < FULL_CACHE_TTL_MS) {
+    return [...cached.value];
+  }
+  const [authById, quotaGuard] = await Promise.all([
+    readCliproxyAuthMetadata(homeDir),
+    readQuotaGuardState(homeDir)
+  ]);
+  const qgAccounts = isPlainObject(quotaGuard?.accounts) ? quotaGuard.accounts : {};
+  const qgHolds = isPlainObject(quotaGuard?.owned_holds) ? quotaGuard.owned_holds : {};
+  const accountIds = new Set([...authById.keys(), ...Object.keys(qgAccounts)]);
+  if (accountIds.size === 0) {
+    for (const id of Object.keys(qgHolds)) accountIds.add(id);
+  }
+  const accountsByProvider = { claude: [], codex: [], antigravity: [] };
+  for (const id of accountIds) {
+    const record = buildAccountRecord(
+      id,
+      authById.get(id) ?? null,
+      qgAccounts[id] ?? null,
+      qgHolds[id] ?? null,
+      now
+    );
+    if (record && accountsByProvider[record.provider]) {
+      accountsByProvider[record.provider].push(record);
+    }
+  }
+  const exhausted = [];
+  for (const { id } of PROVIDER_META) {
+    const accounts = accountsByProvider[id] ?? [];
+    if (accounts.length > 0 && accounts.every((a) => a.status !== "active" || a.disabled)) {
+      exhausted.push(id);
+    }
+  }
+  exhaustedProvidersCache.set(homeDir, { at: now, value: exhausted });
+  return [...exhausted];
 }
 
 function getCachedSessionMetrics(filePath, size, mtimeMs) {
