@@ -104,7 +104,11 @@ test("update_cron_job pauses, resumes, and edits a schedule", async t => {
   const job = cron.listJobs()[0];
   assert.equal(job.input.prompt, "New fixture");
   assert.ok([1, 4].includes(new Date(job.nextRunAt).getDay()));
-  const bad = await registry.invoke("update_cron_job", { id: "job_fixture", intervalSeconds: 600 }, ctx);
+  const switched = await registry.invoke("update_cron_job", { id: "job_fixture", intervalSeconds: 172800 }, ctx);
+  assert.equal(switched.ok, true);
+  assert.equal(cron.listJobs()[0].intervalMs, 172800000);
+  assert.equal(cron.listJobs()[0].dailyAt, null);
+  const bad = await registry.invoke("update_cron_job", { id: "job_fixture", dailyAt: "09:00", intervalSeconds: 600 }, ctx);
   assert.equal(bad.ok, false);
 });
 

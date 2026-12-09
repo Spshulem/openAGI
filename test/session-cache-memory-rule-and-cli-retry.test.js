@@ -135,3 +135,16 @@ test("CliTurnRunner retries with tools enabled when hop 0 returns empty reply an
   // Hop 2 must NOT have told the model that tool access ended
   assert.doesNotMatch(seenPrompts[1], /finished the available tool phase/i);
 });
+
+test("scheduledPromptSpec converts multi-day cadence strings like 'every 2 days' into interval schedules", async () => {
+  const { scheduledPromptSpec } = await import("../src/scheduled-prompt.js");
+  const spec = scheduledPromptSpec({
+    prompt: "Run 48-hour AI-SEO PEEC audit",
+    dailyAt: "09:00",
+    days: "every 2 days",
+    project: "AI-SEO"
+  }, { agentId: "main", sessionId: "devices:supervisor:main", channel: "node", __owner: ownerPrincipal("owner", "mac-1") });
+  assert.equal(spec.intervalMs, 2 * 86400 * 1000);
+  assert.equal(spec.dailyAt, undefined);
+  assert.equal(spec.input.project, "AI-SEO");
+});

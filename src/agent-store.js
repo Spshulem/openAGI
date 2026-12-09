@@ -272,7 +272,7 @@ export class FileBackedAgentStore extends InMemoryAgentStore {
     writeTextAtomic(filePath, serialized);
     try {
       const stat = fs.statSync(filePath);
-      this._setSessionCache(filePath, stat, persisted);
+      this._setSessionCache(filePath, stat, JSON.parse(serialized));
     } catch {
       this._sessionCache.delete(filePath);
     }

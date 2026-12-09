@@ -38,19 +38,56 @@ export function scheduledPromptSpec(args, context = {}) {
   if (context.origin === 'cron' || context.scheduledJobId) {
     throw new Error('A scheduled reminder cannot create more reminders. Ask the user to create or change the schedule.');
   }
-  const keys = ['delaySeconds', 'intervalSeconds', 'dailyAt'].filter(key => args[key] !== undefined && args[key] !== null);
+  const hasValue = (v) => v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '');
+  const rawDailyAt = hasValue(args.dailyAt) ? String(args.dailyAt).trim() : null;
+  const rawDays = hasValue(args.days) ? args.days : null;
+  let effectiveIntervalSeconds = hasValue(args.intervalSeconds) ? args.intervalSeconds : null;
+  let effectiveDailyAt = rawDailyAt;
+  let effectiveDays = rawDays;
+  // Models frequently express multi-day cadences (e.g. "every 2 days" / "every 48 hours" / "bi-daily")
+  // using `days` alongside `dailyAt`. Convert cleanly to an interval schedule instead of failing.
+  if (typeof rawDays === 'string') {
+    const cadence = rawDays.trim().toLowerCase();
+    const everyNDays = cadence.match(/^every\s+(\d+)\s+days?$/);
+    const everyNHours = cadence.match(/^every\s+(\d+)\s+hours?$/);
+    if (everyNDays) {
+      const n = Number.parseInt(everyNDays[1], 10);
+      if (n >= 2 && n <= 365) {
+        effectiveIntervalSeconds = n * 86400;
+        effectiveDailyAt = null;
+        effectiveDays = null;
+      }
+    } else if (everyNHours) {
+      const n = Number.parseInt(everyNHours[1], 10);
+      if (n >= 1 && n <= 365 * 24) {
+        effectiveIntervalSeconds = n * 3600;
+        effectiveDailyAt = null;
+        effectiveDays = null;
+      }
+    } else if (/^(?:every\s+other\s+day|bi[- ]?daily|alternate\s+days?)$/.test(cadence)) {
+      effectiveIntervalSeconds = 2 * 86400;
+      effectiveDailyAt = null;
+      effectiveDays = null;
+    }
+  }
+  const normalized = {
+    delaySeconds: hasValue(args.delaySeconds) ? args.delaySeconds : undefined,
+    intervalSeconds: effectiveIntervalSeconds ?? undefined,
+    dailyAt: effectiveDailyAt ?? undefined
+  };
+  const keys = ['delaySeconds', 'intervalSeconds', 'dailyAt'].filter(key => normalized[key] !== undefined);
   if (keys.length !== 1) throw new Error('Provide exactly one of delaySeconds, intervalSeconds, or dailyAt.');
   const prompt = String(args.prompt ?? '').trim();
   if (!prompt || prompt.length > 4000) throw new Error('Provide a reminder prompt of 1–4000 characters.');
   const key = keys[0];
   if (key === 'dailyAt') {
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(args.dailyAt)) throw new Error('dailyAt must be HH:MM in 24-hour time.');
-  } else if (!Number.isSafeInteger(args[key]) || args[key] < (key === 'delaySeconds' ? 30 : 300)
-      || args[key] > 365 * 86400) {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(normalized.dailyAt)) throw new Error('dailyAt must be HH:MM in 24-hour time.');
+  } else if (!Number.isSafeInteger(normalized[key]) || normalized[key] < (key === 'delaySeconds' ? 30 : 300)
+      || normalized[key] > 365 * 86400) {
     throw new Error('Use a delay of at least 30 seconds or a recurring interval of at least 5 minutes, up to one year.');
   }
-  if (args.days !== undefined && args.days !== null && key !== 'dailyAt') throw new Error('days only applies with dailyAt.');
-  const days = key === 'dailyAt' ? parseScheduleDays(args.days) : null;
+  if (effectiveDays !== null && key !== 'dailyAt') throw new Error('days only applies with dailyAt.');
+  const days = key === 'dailyAt' ? parseScheduleDays(effectiveDays) : null;
   const channel = String(args.channel ?? '').trim() || context.channel || 'local';
   const project = typeof args.project === 'string' && args.project.trim()
     ? args.project.trim().replace(/^#/, '').slice(0, 80)
@@ -68,8 +105,8 @@ export function scheduledPromptSpec(args, context = {}) {
   };
   return {
     input,
-    ...(key === 'dailyAt' ? { dailyAt: args.dailyAt, days } : { intervalMs: args[key] * 1000 }),
-    ...(key === 'delaySeconds' ? { nextRunAt: new Date(Date.now() + args.delaySeconds * 1000).toISOString() } : {})
+    ...(key === 'dailyAt' ? { dailyAt: normalized.dailyAt, days } : { intervalMs: normalized[key] * 1000 }),
+    ...(key === 'delaySeconds' ? { nextRunAt: new Date(Date.now() + normalized.delaySeconds * 1000).toISOString() } : {})
   };
 }
 
