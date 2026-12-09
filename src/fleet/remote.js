@@ -20,8 +20,8 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|threads\/[^/]+\/transcript|hooks\/turn-settled)$/;
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize)|hooks\/turn-settled)$/;
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -33,9 +33,10 @@ export function createFleetCapability(supervisor) {
     // so time queued before this Mac picked it up counts): app sends end
     // inside it.
     async invoke(operation, payload, { expiresAt = null } = {}) {
+      const allowDelete = payload.method === 'DELETE' && /^\/fleet\/api\/projects\/[A-Za-z0-9_.%-]{1,120}$/.test(payload.path);
       if (operation !== 'request' || !payload || typeof payload.path !== 'string'
           || !THREAD_ROUTE.test(payload.path)
-          || !['GET', 'POST'].includes(payload.method)) throw new Error('Unsupported fleet request');
+          || (!['GET', 'POST'].includes(payload.method) && !allowDelete)) throw new Error('Unsupported fleet request');
       const deadlineAt = Date.parse(expiresAt ?? '');
       const url = new URL(payload.path, 'http://localhost');
       if (payload.path === '/fleet/api/diagnose') for (const key of ['window', 'area']) {
@@ -1210,18 +1211,27 @@ export class RemoteFleetSupervisor {
   async getOrganization() { return (await this.request('GET', '/fleet/api/projects')).organization; }
   async upsertProject(input = {}) {
     const out = await this.request('POST', '/fleet/api/projects', input);
+    if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
-    return out;
+    return { project: out?.project ?? null, organization: out?.organization ?? this.state.organization ?? null };
+  }
+  async upsertProjects(projects = []) {
+    const out = await this.request('POST', '/fleet/api/projects', { projects });
+    if (out?.organization) this.state.organization = out.organization;
+    this._hierarchyCache.clear();
+    return { projects: Array.isArray(out?.projects) ? out.projects : [], organization: out?.organization ?? this.state.organization ?? null };
   }
   async deleteProject(projectId) {
     const out = await this.request('DELETE', `/fleet/api/projects/${encodeURIComponent(projectId)}`);
+    if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
-    return out;
+    return { deleted: Boolean(out?.deleted), organization: out?.organization ?? this.state.organization ?? null };
   }
   async organizeThread(threadKey, input = {}) {
     const out = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/organize`, input);
+    if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
-    return out;
+    return { assignment: out?.assignment ?? null, organization: out?.organization ?? this.state.organization ?? null };
   }
   async paseoSessionSettings(threadKey) {
     try {

@@ -8692,6 +8692,34 @@ export class FleetSupervisor {
     return { project, organization: this.store.organization() };
   }
 
+  upsertProjects(items = []) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error("Pass a non-empty projects array.");
+    }
+    if (items.length > 30) {
+      throw new Error("At most 30 projects can be updated in one batch.");
+    }
+    const projects = [];
+    for (const item of items) {
+      const name = typeof item?.name === "string" ? item.name.trim() : (typeof item?.project === "string" ? item.project.trim() : "");
+      const project = this.store.upsertProject({
+        name,
+        theme: item?.theme ?? null,
+        pinned: item?.pinned,
+        priority: item?.priority,
+        deadlineAt: item?.deadlineAt,
+        goal: item?.goal,
+        matchers: item?.matchers
+      });
+      if (typeof item?.alias === "string" && item.alias.trim()) {
+        this.store.setProjectAlias(item.alias, project.name);
+      }
+      projects.push(project);
+    }
+    this.emitFleet("organization-updated");
+    return { projects, organization: this.store.organization() };
+  }
+
   deleteProject(projectIdOrName) {
     const deleted = this.store.deleteProject(projectIdOrName);
     if (deleted) this.emitFleet("organization-updated");

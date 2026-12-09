@@ -1186,11 +1186,11 @@ export function registerFleetTools(registry, supervisor) {
     source: SOURCE,
     needsConfirmation: true,
     supervisorAutoApprove: true,
-    description: "Create or update an OpenAGI-side Project/Initiative (including pinning top initiatives like Brex, Loopit, SEO, or Videos to the top of Projects with priority, deadlineAt, goal, and auto-grouping matchers), assign any coding session to a Project & Theme, or delete a custom project.",
+    description: "List, create, or update OpenAGI-side Projects/Initiatives (single via `upsert_project` or up to 30 at once via `upsert_projects`, including pinning top initiatives like Brex, Loopit, AI-SEO, or Videos to the top of Projects with priority, deadlineAt, goal, and auto-grouping matchers), assign any coding session to a Project & Theme, or delete a custom project.",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["upsert_project", "assign_thread", "delete_project"], description: "Whether to create/update a project/theme, assign a thread to a project/theme, or delete a custom project" },
+        action: { type: "string", enum: ["list_projects", "upsert_project", "upsert_projects", "assign_thread", "delete_project"], description: "Whether to list saved projects & pins, create/update one project, batch create/update/pin up to 30 projects in one call, assign a thread to a project/theme, or delete a custom project" },
         project: { type: "string", maxLength: 80, description: "Project or initiative name (e.g. 'Brex', 'Loopit', 'SEO', 'Videos', 'openAGI')" },
         theme: { type: "string", maxLength: 80, description: "Optional theme/subchannel inside the project (e.g. 'Mobile', 'SEO', 'CI')" },
         alias: { type: "string", maxLength: 80, description: "Optional legacy folder/repo alias to merge into this project (e.g. alias='web-client' into project='WebApp')" },
@@ -1199,6 +1199,26 @@ export function registerFleetTools(registry, supervisor) {
         deadlineAt: { type: ["string", "null"], maxLength: 64, description: "Optional ISO deadline timestamp (e.g. '2026-12-08T17:00:00Z'), or null to clear" },
         goal: { type: ["string", "null"], maxLength: 400, description: "Optional concise finish-line goal for this project/initiative" },
         matchers: { type: "array", maxItems: 12, items: { type: "string", maxLength: 80 }, description: "Optional case-insensitive keywords, customer names, or PR refs (e.g. ['brex', '#11004']) that automatically roll matching sessions, PRs, Active Work goals, and recurring schedules into this project" },
+        projects: {
+          type: "array",
+          maxItems: 30,
+          description: "Required for action='upsert_projects': array of 1-30 project updates to save/pin in one call.",
+          items: {
+            type: "object",
+            properties: {
+              project: { type: "string", maxLength: 80 },
+              name: { type: "string", maxLength: 80 },
+              theme: { type: "string", maxLength: 80 },
+              alias: { type: "string", maxLength: 80 },
+              pinned: { type: "boolean" },
+              priority: { type: "string", enum: ["asap", "high", "normal", "low"] },
+              deadlineAt: { type: ["string", "null"], maxLength: 64 },
+              goal: { type: ["string", "null"], maxLength: 400 },
+              matchers: { type: "array", maxItems: 12, items: { type: "string", maxLength: 80 } }
+            },
+            additionalProperties: false
+          }
+        },
         threadKey: { type: "string", maxLength: KEY_MAX, description: "Required for action='assign_thread': the session key to organize" }
       },
       required: ["action"],
@@ -1206,45 +1226,71 @@ export function registerFleetTools(registry, supervisor) {
     },
     prepareApprovalArgs: (args) => {
       const action = String(args?.action ?? "").trim();
-      const project = typeof args?.project === "string" ? args.project.trim().slice(0, 80) : null;
-      const theme = typeof args?.theme === "string" ? args.theme.trim().slice(0, 80) : null;
-      const alias = typeof args?.alias === "string" ? args.alias.trim().slice(0, 80) : null;
-      const pinned = typeof args?.pinned === "boolean" ? args.pinned : undefined;
-      const priority = typeof args?.priority === "string" ? args.priority.trim().toLowerCase() : undefined;
-      let deadlineAt = undefined;
-      if (args?.deadlineAt === null || args?.deadlineAt === "") {
-        deadlineAt = null;
-      } else if (typeof args?.deadlineAt === "string" && args.deadlineAt.trim()) {
-        const ms = Date.parse(args.deadlineAt.trim());
-        if (!Number.isFinite(ms)) throw new Error("deadlineAt must be a valid ISO timestamp.");
-        deadlineAt = new Date(ms).toISOString();
+      if (action === "list_projects") return { action };
+      const normalizeProjectInput = (src) => {
+        const name = typeof src?.project === "string"
+          ? src.project.trim().slice(0, 80)
+          : (typeof src?.name === "string" ? src.name.trim().slice(0, 80) : null);
+        const theme = typeof src?.theme === "string" ? src.theme.trim().slice(0, 80) : null;
+        const alias = typeof src?.alias === "string" ? src.alias.trim().slice(0, 80) : null;
+        const pinned = typeof src?.pinned === "boolean" ? src.pinned : undefined;
+        const priority = typeof src?.priority === "string" ? src.priority.trim().toLowerCase() : undefined;
+        let deadlineAt = undefined;
+        if (src?.deadlineAt === null || src?.deadlineAt === "") {
+          deadlineAt = null;
+        } else if (typeof src?.deadlineAt === "string" && src.deadlineAt.trim()) {
+          const ms = Date.parse(src.deadlineAt.trim());
+          if (!Number.isFinite(ms)) throw new Error("deadlineAt must be a valid ISO timestamp.");
+          deadlineAt = new Date(ms).toISOString();
+        }
+        const goal = src?.goal === null
+          ? null
+          : (typeof src?.goal === "string" ? src.goal.trim().slice(0, 400) : undefined);
+        const matchers = Array.isArray(src?.matchers)
+          ? [...new Set(src.matchers.map((m) => String(m ?? "").trim().slice(0, 80)).filter(Boolean))].slice(0, 12)
+          : undefined;
+        return {
+          ...(name ? { project: name } : {}),
+          ...(theme ? { theme } : {}),
+          ...(alias ? { alias } : {}),
+          ...(pinned !== undefined ? { pinned } : {}),
+          ...(priority ? { priority } : {}),
+          ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+          ...(goal !== undefined ? { goal } : {}),
+          ...(matchers !== undefined ? { matchers } : {})
+        };
+      };
+      if (action === "upsert_projects") {
+        if (!Array.isArray(args?.projects) || args.projects.length === 0) {
+          throw new Error("Pass a non-empty projects array.");
+        }
+        const projects = args.projects.slice(0, 30).map((item) => {
+          const clean = normalizeProjectInput(item);
+          if (!clean.project) throw new Error("Every project entry must include a project name.");
+          return clean;
+        });
+        return { action, projects };
       }
-      const goal = args?.goal === null
-        ? null
-        : (typeof args?.goal === "string" ? args.goal.trim().slice(0, 400) : undefined);
-      const matchers = Array.isArray(args?.matchers)
-        ? [...new Set(args.matchers.map((m) => String(m ?? "").trim().slice(0, 80)).filter(Boolean))].slice(0, 12)
-        : undefined;
+      const single = normalizeProjectInput(args);
       const threadKey = typeof args?.threadKey === "string" ? args.threadKey.trim().slice(0, KEY_MAX) : null;
-      if (action === "upsert_project" && !project) throw new Error("Pass a project name.");
-      if (action === "delete_project" && !project) throw new Error("Pass a project name or id to delete.");
+      if (action === "upsert_project" && !single.project) throw new Error("Pass a project name.");
+      if (action === "delete_project" && !single.project) throw new Error("Pass a project name or id to delete.");
       if (action === "assign_thread" && !threadKey) throw new Error("Pass threadKey to organize.");
       return {
         action,
-        ...(project ? { project } : {}),
-        ...(theme ? { theme } : {}),
-        ...(alias ? { alias } : {}),
-        ...(pinned !== undefined ? { pinned } : {}),
-        ...(priority ? { priority } : {}),
-        ...(deadlineAt !== undefined ? { deadlineAt } : {}),
-        ...(goal !== undefined ? { goal } : {}),
-        ...(matchers !== undefined ? { matchers } : {}),
+        ...single,
         ...(threadKey ? { threadKey } : {})
       };
     },
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
-    approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.threadKey ?? null])}`,
+    approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.projects ?? null, args.threadKey ?? null])}`,
     summarize: (args) => {
+      if (args.action === "list_projects") return "List saved OpenAGI projects and pins";
+      if (args.action === "upsert_projects") {
+        const names = (args.projects ?? []).map((p) => p.project).slice(0, 5).join(", ");
+        const extra = (args.projects?.length ?? 0) > 5 ? ` +${args.projects.length - 5} more` : "";
+        return `Save ${args.projects?.length ?? 0} OpenAGI projects (${names}${extra})`;
+      }
       if (args.action === "delete_project") return `Delete OpenAGI project "${args.project}"`;
       if (args.action === "assign_thread") {
         const dest = [args.project, args.theme].filter(Boolean).join(" / ") || "auto";
@@ -1259,10 +1305,74 @@ export function registerFleetTools(registry, supervisor) {
       return `Save OpenAGI project "${args.project}"${args.theme ? ` / ${args.theme}` : ""}${badges ? ` (${badges})` : ""}`;
     },
     handler: async (args, context) => {
+      const compactOrgSummary = (org) => {
+        const all = Array.isArray(org?.projects) ? org.projects : [];
+        return {
+          totalProjects: all.length,
+          pinnedProjects: all.filter((p) => p?.pinned === true).map((p) => ({
+            id: p.id,
+            name: p.name,
+            pinned: true,
+            priority: p.priority ?? "normal",
+            ...(p.deadlineAt ? { deadlineAt: p.deadlineAt } : {}),
+            ...(p.goal ? { goal: p.goal } : {})
+          })),
+          projects: all.map((p) => ({
+            id: p.id,
+            name: p.name,
+            pinned: p.pinned === true,
+            priority: p.priority ?? "normal",
+            ...(p.deadlineAt ? { deadlineAt: p.deadlineAt } : {})
+          }))
+        };
+      };
+      if (args.action === "list_projects") {
+        const org = typeof supervisor.getOrganization === "function"
+          ? await supervisor.getOrganization()
+          : (supervisor.getState?.()?.organization ?? { projects: [] });
+        return { ok: true, ...compactOrgSummary(org) };
+      }
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
-      if (args.action === "delete_project") return supervisor.deleteProject(args.project);
-      if (args.action === "assign_thread") return supervisor.organizeThread(args.threadKey, { project: args.project ?? null, theme: args.theme ?? null });
-      return supervisor.upsertProject({
+      if (args.action === "delete_project") {
+        const res = await supervisor.deleteProject(args.project);
+        return { ok: true, deleted: Boolean(res?.deleted), ...compactOrgSummary(res?.organization) };
+      }
+      if (args.action === "assign_thread") {
+        const res = await supervisor.organizeThread(args.threadKey, { project: args.project ?? null, theme: args.theme ?? null });
+        return { ok: true, assignment: res?.assignment ?? null, ...compactOrgSummary(res?.organization) };
+      }
+      if (args.action === "upsert_projects") {
+        const batch = (args.projects ?? []).map((p) => ({
+          name: p.project,
+          theme: p.theme ?? null,
+          alias: p.alias ?? null,
+          ...(p.pinned !== undefined ? { pinned: p.pinned } : {}),
+          ...(p.priority !== undefined ? { priority: p.priority } : {}),
+          ...(p.deadlineAt !== undefined ? { deadlineAt: p.deadlineAt } : {}),
+          ...(p.goal !== undefined ? { goal: p.goal } : {}),
+          ...(p.matchers !== undefined ? { matchers: p.matchers } : {})
+        }));
+        let res;
+        if (typeof supervisor.upsertProjects === "function") {
+          res = await supervisor.upsertProjects(batch);
+        } else {
+          const saved = [];
+          let organization = null;
+          for (const item of batch) {
+            const single = await supervisor.upsertProject(item);
+            if (single?.project) saved.push(single.project);
+            if (single?.organization) organization = single.organization;
+          }
+          res = { projects: saved, organization };
+        }
+        return {
+          ok: true,
+          savedCount: Array.isArray(res?.projects) ? res.projects.length : batch.length,
+          saved: (res?.projects ?? []).map((p) => ({ id: p.id, name: p.name, pinned: p.pinned === true, priority: p.priority ?? "normal" })),
+          ...compactOrgSummary(res?.organization)
+        };
+      }
+      const res = await supervisor.upsertProject({
         name: args.project,
         theme: args.theme ?? null,
         alias: args.alias ?? null,
@@ -1272,6 +1382,11 @@ export function registerFleetTools(registry, supervisor) {
         ...(args.goal !== undefined ? { goal: args.goal } : {}),
         ...(args.matchers !== undefined ? { matchers: args.matchers } : {})
       });
+      return {
+        ok: true,
+        project: res?.project ?? null,
+        ...compactOrgSummary(res?.organization)
+      };
     }
   });
   if (typeof supervisor.paseoSessionSettings === "function") {

@@ -837,6 +837,57 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             return fail(503, "Project organization is not available.");
           }
           const body = await readObject(readBody);
+          if (Array.isArray(body?.projects)) {
+            if (body.projects.length === 0 || body.projects.length > 30) {
+              return fail(400, "projects must contain 1-30 entries.");
+            }
+            const normalizedItems = [];
+            for (const item of body.projects) {
+              const itemName = typeof item?.name === "string" ? item.name.trim() : (typeof item?.project === "string" ? item.project.trim() : "");
+              const itemTheme = typeof item?.theme === "string" ? item.theme.trim() : null;
+              const itemAlias = typeof item?.alias === "string" ? item.alias.trim() : null;
+              const itemPinned = typeof item?.pinned === "boolean" ? item.pinned : undefined;
+              const itemPriority = typeof item?.priority === "string" ? item.priority.trim() : undefined;
+              const itemDeadlineAt = item?.deadlineAt !== undefined ? item.deadlineAt : (item?.deadline !== undefined ? item.deadline : undefined);
+              const itemGoal = item?.goal !== undefined ? (typeof item.goal === "string" ? item.goal.trim() : null) : undefined;
+              const itemMatchers = Array.isArray(item?.matchers) ? item.matchers : undefined;
+              if (!itemName || itemName.length > 80) return fail(400, "Project name must be 1-80 characters.");
+              if (itemTheme && itemTheme.length > 80) return fail(400, "Theme name must be up to 80 characters.");
+              if (itemAlias && itemAlias.length > 80) return fail(400, "Alias must be up to 80 characters.");
+              if (typeof itemGoal === "string" && itemGoal.length > 400) return fail(400, "Goal must be up to 400 characters.");
+              if (typeof itemDeadlineAt === "string" && itemDeadlineAt.trim() && !Number.isFinite(Date.parse(itemDeadlineAt.trim()))) {
+                return fail(400, "deadlineAt must be a valid ISO timestamp.");
+              }
+              normalizedItems.push({
+                name: itemName,
+                theme: itemTheme || null,
+                alias: itemAlias || null,
+                ...(itemPinned !== undefined ? { pinned: itemPinned } : {}),
+                ...(itemPriority !== undefined ? { priority: itemPriority } : {}),
+                ...(itemDeadlineAt !== undefined ? { deadlineAt: itemDeadlineAt } : {}),
+                ...(itemGoal !== undefined ? { goal: itemGoal } : {}),
+                ...(itemMatchers !== undefined ? { matchers: itemMatchers } : {})
+              });
+            }
+            try {
+              let res;
+              if (typeof supervisor.upsertProjects === "function") {
+                res = await supervisor.upsertProjects(normalizedItems);
+              } else {
+                const projects = [];
+                let organization = null;
+                for (const item of normalizedItems) {
+                  const single = await supervisor.upsertProject(item);
+                  if (single?.project) projects.push(single.project);
+                  if (single?.organization) organization = single.organization;
+                }
+                res = { projects, organization };
+              }
+              return ok(remote ? res : { ...res, state: state() });
+            } catch (err) {
+              return fail(400, String(err?.message ?? "Could not save projects.").slice(0, 200));
+            }
+          }
           const name = typeof body?.name === "string" ? body.name.trim() : "";
           const theme = typeof body?.theme === "string" ? body.theme.trim() : null;
           const alias = typeof body?.alias === "string" ? body.alias.trim() : null;
@@ -863,7 +914,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ...(goal !== undefined ? { goal } : {}),
               ...(matchers !== undefined ? { matchers } : {})
             });
-            return ok({ ...res, state: state() });
+            return ok(remote ? res : { ...res, state: state() });
           } catch (err) {
             return fail(400, String(err?.message ?? "Could not save project.").slice(0, 200));
           }
@@ -875,7 +926,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const projId = decodeURIComponent(parts[1]).trim();
           if (!projId || projId.length > 80) return fail(400, "Bad project id.");
           const res = await supervisor.deleteProject(projId);
-          return ok({ ...res, state: state() });
+          return ok(remote ? res : { ...res, state: state() });
         }
         return fail(405, "Use GET, POST, or DELETE.");
       }
@@ -1751,7 +1802,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (theme && theme.length > 80) return fail(400, "theme must be up to 80 characters.");
           try {
             const res = await supervisor.organizeThread(threadKey, { project: project || null, theme: theme || null });
-            return ok({ ...res, state: state() });
+            return ok(remote ? res : { ...res, state: state() });
           } catch (err) {
             return fail(400, String(err?.message ?? "Could not organize thread.").slice(0, 200));
           }

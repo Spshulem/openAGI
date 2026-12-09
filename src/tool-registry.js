@@ -1521,11 +1521,79 @@ export function registerCoreTools(registry, runtime) {
   registry.register({
     name: "list_cron_jobs",
     sideEffects: false,
-    description: "List all scheduled jobs (prompt schedules, autopilot pulses, system tasks). Owner only.",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
+    description: "List scheduled jobs (prompt schedules, autopilot pulses, system tasks) with compact summaries so large schedule lists never truncate. Pass `id`, `project`, `query`, `enabledOnly`, or `includeFullPrompts: true` to filter or inspect full prompt text. Owner only.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Optional exact job id to inspect in full." },
+        project: { type: "string", description: "Optional project name filter (case-insensitive substring)." },
+        query: { type: "string", description: "Optional search query matching id, name, project, or prompt." },
+        enabledOnly: { type: "boolean", description: "When true, only return enabled jobs." },
+        includeFullPrompts: { type: "boolean", description: "When true, include full untruncated prompt text (default false for lists > 5 jobs)." }
+      },
+      additionalProperties: false
+    },
     handler: async (args, context) => {
       requireScheduleOwner(context);
-      return runtime.cron.listJobs().map(job => ({ ...job, schedule: describeSchedule(job) }));
+      const idFilter = typeof args?.id === "string" && args.id.trim() ? args.id.trim() : null;
+      const projectFilter = typeof args?.project === "string" && args.project.trim() ? args.project.trim().toLowerCase() : null;
+      const queryFilter = typeof args?.query === "string" && args.query.trim() ? args.query.trim().toLowerCase() : null;
+      const enabledOnly = args?.enabledOnly === true;
+      const includeFull = args?.includeFullPrompts === true || Boolean(idFilter);
+
+      let jobs = runtime.cron.listJobs();
+      if (idFilter) jobs = jobs.filter((job) => job?.id === idFilter);
+      if (enabledOnly) jobs = jobs.filter((job) => job?.enabled !== false);
+      if (projectFilter) {
+        jobs = jobs.filter((job) => {
+          const p = String(job?.project ?? job?.input?.project ?? "").toLowerCase();
+          return p.includes(projectFilter);
+        });
+      }
+      if (queryFilter) {
+        jobs = jobs.filter((job) => {
+          const hay = [
+            job?.id,
+            job?.name,
+            job?.project ?? job?.input?.project,
+            job?.input?.prompt
+          ].filter(Boolean).join(" ").toLowerCase();
+          return hay.includes(queryFilter);
+        });
+      }
+
+      const compact = !includeFull && jobs.length > 5;
+      return jobs.map((job) => {
+        const schedule = describeSchedule(job);
+        const project = job?.project ?? job?.input?.project ?? null;
+        const rawPrompt = typeof job?.input?.prompt === "string" ? job.input.prompt.trim() : "";
+        if (!compact) {
+          const out = { ...job, ...(project ? { project } : {}), schedule };
+          if (!includeFull && typeof out.lastOutput === "string" && out.lastOutput.length > 1000) {
+            out.lastOutput = `${out.lastOutput.slice(0, 1000)}…`;
+          }
+          return out;
+        }
+        const promptPreview = rawPrompt.length > 160 ? `${rawPrompt.slice(0, 160)}…` : rawPrompt;
+        const rawErr = typeof job?.lastError === "string" && job.lastError.trim() ? job.lastError.trim() : null;
+        return {
+          id: job.id,
+          ...(job.name ? { name: job.name } : {}),
+          task: job.task ?? "prompt",
+          enabled: job.enabled !== false,
+          ...(project ? { project } : {}),
+          schedule,
+          ...(job.dailyAt ? { dailyAt: job.dailyAt } : {}),
+          ...(Array.isArray(job.days) && job.days.length ? { days: job.days } : {}),
+          ...(Number.isFinite(job.intervalMs) && job.intervalMs > 0 ? { intervalMs: job.intervalMs } : {}),
+          nextRunAt: job.nextRunAt ?? null,
+          lastRunAt: job.lastRunAt ?? null,
+          ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+          ...(rawErr ? { lastError: rawErr.slice(0, 140) } : {}),
+          ...(promptPreview ? { promptPreview } : {}),
+          ...(rawPrompt.length > 160 ? { promptTruncated: true } : {})
+        };
+      });
     }
   });
 
