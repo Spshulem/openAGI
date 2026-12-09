@@ -1672,13 +1672,61 @@ export class FleetSupervisor {
     this.sourceHealth.ok("models");
   }
 
+  inferQuestionPrRef(question, knownThread = null) {
+    if (!question) return null;
+    if (question.prRef && parsePrRef(question.prRef)) return question.prRef;
+    let fallbackRepo = knownThread?.repo
+      ?? question.contextSnapshot?.repo
+      ?? parsePrRef(knownThread?.prRefs?.[0])?.repo
+      ?? null;
+    const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo);
+    if (explicitDirect) return explicitDirect;
+    // When a card's title names a repo leaf without owner ("BuildBetter #11195: ..."),
+    // resolve the full owner/repo slug against known repositories so merged-PR
+    // ghost retirement and GitHub state probes still match it.
+    if (!fallbackRepo) {
+      const text = `${String(question.title ?? "")} ${String(question.body ?? "").slice(0, 400)}`;
+      const m = text.match(/\b([A-Za-z0-9_.-]+)\s+#(\d{1,7})\b/);
+      if (m) {
+        const leafLower = m[1].toLowerCase();
+        const candidateRepos = new Set();
+        for (const ref of this.lastPrReads?.keys?.() ?? []) {
+          const r = parsePrRef(ref)?.repo;
+          if (r) candidateRepos.add(r);
+        }
+        for (const ref of Object.keys(this.store?.terminalPrs?.() ?? {})) {
+          const r = parsePrRef(ref)?.repo;
+          if (r) candidateRepos.add(r);
+        }
+        for (const ref of this.repoOpenPrs?.keys?.() ?? []) {
+          const r = parsePrRef(ref)?.repo;
+          if (r) candidateRepos.add(r);
+        }
+        for (const t of this.lastThreads?.values?.() ?? []) {
+          if (t?.repo) candidateRepos.add(t.repo);
+        }
+        for (const t of this.knownThreads?.values?.() ?? []) {
+          if (t?.repo) candidateRepos.add(t.repo);
+        }
+        const matched = [...candidateRepos].filter((slug) => slug.split("/").pop().toLowerCase() === leafLower);
+        if (matched.length === 1) {
+          const inferred = extractExplicitQuestionPrRef(question, matched[0]);
+          if (inferred) return inferred;
+        }
+      }
+    }
+    return knownThread?.prRefs?.[0] ?? null;
+  }
+
   settleMergedMergeCards() {
     const ledger = this.store.terminalPrs();
     for (const question of this.store.openQuestions()) {
-      const entry = mergeCardBlocked(ledger, { ...question, mergeAsk: question.mergeAsk === true });
+      const known = question.threadKey ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null) : null;
+      const inferredRef = this.inferQuestionPrRef(question, known);
+      const entry = mergeCardBlocked(ledger, { ...question, prRef: inferredRef ?? question.prRef, mergeAsk: question.mergeAsk === true });
       if (!entry) continue;
       // The same wording as settledAsk ("#7 merged").
-      const number = parsePrRef(question.prRef)?.number;
+      const number = parsePrRef(inferredRef ?? question.prRef)?.number;
       this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged`);
       this.resolveOutreach(question, "resolved", "dismissed");
     }
@@ -3537,6 +3585,41 @@ export class FleetSupervisor {
     const snoozed = allOpen.filter((question) => !this.awaitingReview.has(question.id) && isQuestionSnoozed(question, now));
     // A read can expire a question too (the /fleet page, the main's refresh)
     // while no tick runs.
+    // Deduplicate overlapping open session-error cards (keep newest per thread)
+    // and duplicate open stuck cards for the exact same PR + head SHA.
+    const openNow = store.openQuestions();
+    const sortNewestFirst = (list) => [...list].reverse().sort((a, b) =>
+      (Date.parse(b.createdAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.createdAt ?? a.updatedAt ?? "") || 0)
+    );
+    const sessionErrorsByThread = new Map();
+    const stuckByPrHead = new Map();
+    for (const q of openNow) {
+      if (q.kind === "session-error" && q.threadKey) {
+        const arr = sessionErrorsByThread.get(q.threadKey) ?? [];
+        arr.push(q);
+        sessionErrorsByThread.set(q.threadKey, arr);
+      } else if (q.kind === "stuck" && q.prRef) {
+        const headMatch = String(q.dedupeKey ?? "").match(/:([0-9a-f]{12,40})$/i);
+        const bucketKey = `${String(q.prRef).toLowerCase()}|${headMatch ? headMatch[1].toLowerCase() : String(q.title ?? "").toLowerCase()}`;
+        const arr = stuckByPrHead.get(bucketKey) ?? [];
+        arr.push(q);
+        stuckByPrHead.set(bucketKey, arr);
+      }
+    }
+    for (const group of sessionErrorsByThread.values()) {
+      if (group.length < 2) continue;
+      for (const older of sortNewestFirst(group).slice(1)) {
+        store.resolveQuestion(older.id, "superseded by newer session-error card for this thread");
+        this.resolveOutreach(older, "resolved", "dismissed");
+      }
+    }
+    for (const group of stuckByPrHead.values()) {
+      if (group.length < 2) continue;
+      for (const older of sortNewestFirst(group).slice(1)) {
+        store.resolveQuestion(older.id, "superseded by newer stuck card for the same PR");
+        this.resolveOutreach(older, "resolved", "dismissed");
+      }
+    }
     this.closeExpired();
     this.wakeSnoozed(allOpen, now);
     const lastTickIso = this.lastTickAt ?? store.snapshot?.at ?? null;
@@ -11967,9 +12050,8 @@ export class FleetSupervisor {
     const threadsByKeyNow = new Map(inScope.map((t) => [t.key, t]));
     const questionPrs = this.store.openQuestions().flatMap((question) => {
       const t = question.threadKey ? (threadsByKeyNow.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
-      const fallbackRepo = t?.repo ?? question.contextSnapshot?.repo ?? parsePrRef(question.prRef)?.repo ?? null;
-      const explicit = extractExplicitQuestionPrRef(question, fallbackRepo);
-      return [explicit, question.prRef].filter(Boolean);
+      const inferred = this.inferQuestionPrRef(question, t);
+      return [inferred, question.prRef].filter(Boolean);
     });
     const contractPrs = inScope
       .map((t) => this.goalContracts?.get?.(t.key))
@@ -15134,7 +15216,7 @@ export class FleetSupervisor {
       // A group member a capped scan left out may still be failing.
       if (!question.threadKey && (question.threadKeys ?? []).some((member) => !byKey.has(member) && cappedKinds.has(String(member).split(":")[0]))) continue;
       if (standing(question) || question.kind === "session-error") {
-        const ref = question.prRef ?? known?.prRefs?.[0] ?? null;
+        const ref = this.inferQuestionPrRef(question, known);
         const prMissing = Boolean(parsePrRef(ref)) && !this.skip.github && !prs.has(ref) && !unreadPrs.has(ref);
         // A PR this scan could not read keeps its last settled read only.
         const notReady = unreadPrs.has(ref) ? null : notReadyBlocker(prs.get(ref));
@@ -15169,6 +15251,41 @@ export class FleetSupervisor {
       if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > STALE_AGENT_ASK_MAX_AGE_MS) {
         store.resolveQuestion(question.id, "stale: agent asked >7d ago with no new activity");
         this.resolveOutreach(question, "expired", "dismissed");
+      }
+    }
+    // Deduplicate overlapping open session-error cards (keep newest per thread)
+    // and duplicate open stuck cards for the exact same PR + head SHA.
+    const openNow = store.openQuestions();
+    const sortNewestFirst = (list) => [...list].reverse().sort((a, b) =>
+      (Date.parse(b.createdAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.createdAt ?? a.updatedAt ?? "") || 0)
+    );
+    const sessionErrorsByThread = new Map();
+    const stuckByPrHead = new Map();
+    for (const q of openNow) {
+      if (q.kind === "session-error" && q.threadKey) {
+        const arr = sessionErrorsByThread.get(q.threadKey) ?? [];
+        arr.push(q);
+        sessionErrorsByThread.set(q.threadKey, arr);
+      } else if (q.kind === "stuck" && q.prRef) {
+        const headMatch = String(q.dedupeKey ?? "").match(/:([0-9a-f]{12,40})$/i);
+        const bucketKey = `${String(q.prRef).toLowerCase()}|${headMatch ? headMatch[1].toLowerCase() : String(q.title ?? "").toLowerCase()}`;
+        const arr = stuckByPrHead.get(bucketKey) ?? [];
+        arr.push(q);
+        stuckByPrHead.set(bucketKey, arr);
+      }
+    }
+    for (const group of sessionErrorsByThread.values()) {
+      if (group.length < 2) continue;
+      for (const older of sortNewestFirst(group).slice(1)) {
+        store.resolveQuestion(older.id, "superseded by newer session-error card for this thread");
+        this.resolveOutreach(older, "resolved", "dismissed");
+      }
+    }
+    for (const group of stuckByPrHead.values()) {
+      if (group.length < 2) continue;
+      for (const older of sortNewestFirst(group).slice(1)) {
+        store.resolveQuestion(older.id, "superseded by newer stuck card for the same PR");
+        this.resolveOutreach(older, "resolved", "dismissed");
       }
     }
     this.closeExpired();

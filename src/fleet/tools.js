@@ -366,7 +366,10 @@ export function registerFleetTools(registry, supervisor) {
     approvalStillValid: (args, action) => fleetSendStillValid(supervisor, args, action),
     // One card per chat, thread and text: a repeated ask reuses it.
     approvalDedupeKey: (args, context) => `fleet-send:${digest([context?.sessionId ?? null, args.key, args.message, args.queue ?? null, args.attachRecentImages === true])}`,
-    summarize: (args) => `Send to ${args.name} (${args.key})${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${sendPreview(args.message)}`,
+    summarize: (args) => {
+      const target = args.name && args.name !== args.key ? `${args.name} (${args.key})` : args.key;
+      return `Send to ${target}${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${sendPreview(args.message)}`;
+    },
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = String(args.key ?? "").startsWith("paseo:") ? resolveFleetTurnImages(args, context) : null;
@@ -1454,13 +1457,22 @@ export function registerFleetTools(registry, supervisor) {
         args.permissions ?? null
       ])}`,
       summarize: (args) => {
+        const cur = args.current && typeof args.current === "object" ? args.current : {};
+        const fmt = (label, nextVal, prevVal) => {
+          if (!nextVal) return null;
+          return prevVal && prevVal !== nextVal ? `${label} ${prevVal} → ${nextVal}` : `${label}=${nextVal}`;
+        };
         const changes = [
-          args.serviceTier ? `serviceTier=${args.serviceTier}` : null,
-          args.model ? `model=${args.model}` : null,
-          args.reasoningEffort ? `reasoningEffort=${args.reasoningEffort}` : null,
-          args.permissions ? `permissions=${args.permissions}` : null
+          fmt("speed tier", args.serviceTier, cur.serviceTier),
+          fmt("model", args.model, cur.model),
+          fmt("reasoning effort", args.reasoningEffort, cur.reasoningEffort),
+          fmt("permissions", args.permissions, cur.permissions)
         ].filter(Boolean).join(", ");
-        return `Update Paseo session settings on ${args.name || args.key} (${args.key}): ${changes}`;
+        const hasTitle = Boolean(args.name && args.name !== args.key);
+        const target = hasTitle
+          ? `"${args.name}"${args.project ? ` (${args.project})` : ""}`
+          : (args.project ? `${args.project} session (${args.key})` : args.key);
+        return `Update session settings on ${target}: ${changes}`;
       },
       handler: async (args = {}, context) => {
         if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
@@ -1515,8 +1527,12 @@ export function registerFleetTools(registry, supervisor) {
       prepareApprovalArgs: (args = {}) => {
         const key = typeof args.key === "string" ? args.key.trim() : "";
         if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
+        const ctx = resolveSessionSummaryContext(supervisor, key);
         return {
           key,
+          ...(ctx.name ? { name: ctx.name } : {}),
+          ...(ctx.project ? { project: ctx.project } : {}),
+          ...(ctx.currentProvider ? { currentProvider: ctx.currentProvider } : {}),
           preferredProviders: Array.isArray(args.preferredProviders) && args.preferredProviders.length
             ? args.preferredProviders
             : ["claude", "antigravity"],
@@ -1525,7 +1541,15 @@ export function registerFleetTools(registry, supervisor) {
       },
       approvalTtlMs: CHAT_APPROVAL_TTL_MS,
       approvalDedupeKey: (args, context) => `fleet-switch-provider:${digest([context?.sessionId ?? null, args.key, args.preferredProviders])}`,
-      summarize: (args) => `Switch Paseo session ${args.key} onto ${args.preferredProviders.join(" / ")}`,
+      summarize: (args) => {
+        const target = args.name && args.name !== args.key
+          ? `"${args.name}"${args.project ? ` (${args.project})` : ""}`
+          : (args.project ? `${args.project} (${args.key})` : args.key);
+        const route = args.currentProvider
+          ? `${args.currentProvider} → ${args.preferredProviders.join(" / ")}`
+          : args.preferredProviders.join(" / ");
+        return `Fail over ${target} (${route})${args.reason ? ` — ${args.reason}` : ""}`;
+      },
       handler: async (args, context) => {
         if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
         const res = await supervisor.switchPaseoProvider(args.key, {
@@ -2014,14 +2038,36 @@ function normalizeSessionSettingsArgs(args = {}) {
   };
 }
 
-async function fleetSessionSettingsTarget(supervisor, args = {}) {
-  const { key, targetFingerprint: callerFingerprint, ...rawPatch } = normalizeSessionSettingsArgs(args);
+function resolveSessionSummaryContext(supervisor, key, extraAgent = null) {
   const state = (() => {
     try { return readState(supervisor); } catch { return null; }
   })();
-  const row = (state?.snapshot?.threads ?? []).find((item) => item?.key === key) ?? null;
-  const name = clip(row?.title || row?.workspace || key, 80);
+  const row = (state?.snapshot?.threads ?? []).find((item) => item?.key === key)
+    ?? supervisor?.lastThreads?.get?.(key)
+    ?? supervisor?.knownThreads?.get?.(key)
+    ?? null;
+  const activeGoal = typeof supervisor?.activeWork?.findActiveGoalForThread === "function"
+    ? (() => { try { return supervisor.activeWork.findActiveGoalForThread(key, row?.prRefs?.[0] ?? null); } catch { return null; } })()
+    : null;
+  const rawTitle = extraAgent?.title || row?.title || activeGoal?.goal || null;
+  const name = rawTitle && String(rawTitle).trim() && String(rawTitle).trim() !== key
+    ? clip(String(rawTitle).trim(), 80)
+    : null;
+  const rawProject = row?.project || row?.workspace || activeGoal?.project || null;
+  const project = rawProject && String(rawProject).trim() && String(rawProject).trim() !== name
+    ? clip(String(rawProject).trim(), 50)
+    : null;
+  const prov = row?.meta?.provider || extraAgent?.provider || null;
+  const mod = row?.meta?.model || extraAgent?.model || null;
+  const currentProvider = prov ? (mod && !String(prov).includes("/") ? `${prov}/${mod}` : String(prov)) : null;
+  return { name, project, currentProvider };
+}
+
+async function fleetSessionSettingsTarget(supervisor, args = {}) {
+  const { key, targetFingerprint: callerFingerprint, ...rawPatch } = normalizeSessionSettingsArgs(args);
+  let ctx = resolveSessionSummaryContext(supervisor, key);
   let targetFingerprint = callerFingerprint ?? null;
+  let current = null;
   const resolved = { ...rawPatch };
   if (typeof supervisor.paseoSessionSettings === "function") {
     const read = await supervisor.paseoSessionSettings(key);
@@ -2029,6 +2075,15 @@ async function fleetSessionSettingsTarget(supervisor, args = {}) {
       throw new Error(`Could not read Paseo session settings (${read?.status ?? "unavailable"}): ${clip(read?.detail ?? "unavailable", 240)}`);
     }
     const settings = read.settings;
+    if (read.agent && !ctx.name) ctx = resolveSessionSummaryContext(supervisor, key, read.agent);
+    if (settings.current && typeof settings.current === "object") {
+      current = {
+        ...(settings.current.model ? { model: settings.current.model } : {}),
+        ...(settings.current.reasoningEffort ? { reasoningEffort: settings.current.reasoningEffort } : {}),
+        ...(settings.current.serviceTier ? { serviceTier: settings.current.serviceTier } : {}),
+        ...(settings.current.permissions ? { permissions: settings.current.permissions } : {})
+      };
+    }
     if (settings.status === "pending") {
       throw new Error("This Paseo session has a pending permission request; answer the permission card before changing settings.");
     }
@@ -2066,7 +2121,9 @@ async function fleetSessionSettingsTarget(supervisor, args = {}) {
   }
   return {
     key,
-    name,
+    name: ctx.name || key,
+    ...(ctx.project ? { project: ctx.project } : {}),
+    ...(current && Object.keys(current).length ? { current } : {}),
     ...resolved,
     ...(targetFingerprint ? { targetFingerprint } : {})
   };

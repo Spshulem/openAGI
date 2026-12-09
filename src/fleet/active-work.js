@@ -3871,9 +3871,29 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
         if (op !== "scan_inventory" && (!args.id || !String(args.id).trim())) {
           throw new Error("Pass id for this Active Work action.");
         }
+        const cleanId = args.id ? String(args.id).trim().slice(0, 80) : null;
+        let itemTitle = null;
+        let itemProject = null;
+        let itemPrRef = null;
+        if (cleanId && typeof supervisor.activeWork?.getActiveWork === "function") {
+          try {
+            const snap = supervisor.activeWork.getActiveWork({ limit: 500 });
+            const hit = (snap?.items ?? []).find((it) => it?.id === cleanId)
+              ?? (snap?.proposals ?? []).find((p) => p?.id === cleanId)
+              ?? null;
+            if (hit) {
+              itemTitle = cleanText(hit.goal || hit.title || hit.summary || "", 120) || null;
+              itemProject = cleanText(hit.project || hit.workspace || hit.theme || "", 60) || null;
+              itemPrRef = hit.prRef ? String(hit.prRef).trim().slice(0, 120) : null;
+            }
+          } catch { /* best-effort context enrichment */ }
+        }
         return {
           op,
-          ...(args.id ? { id: String(args.id).trim().slice(0, 80) } : {}),
+          ...(cleanId ? { id: cleanId } : {}),
+          ...(itemTitle ? { itemTitle } : {}),
+          ...(itemProject ? { itemProject } : {}),
+          ...(itemPrRef ? { itemPrRef } : {}),
           ...(args.targetKey ? { targetKey: String(args.targetKey).trim().slice(0, 200) } : {}),
           ...(args.ownerLabel ? { ownerLabel: cleanText(args.ownerLabel, 100) } : {}),
           ...(args.hours !== undefined ? { hours: Number(args.hours) } : {}),
@@ -3893,10 +3913,47 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
         };
       },
       approvalTtlMs: 2 * 60 * 60_000,
-      approvalDedupeKey: (args, context) => `fleet-act-aw:${shortHash(JSON.stringify([context?.sessionId ?? null, args]))}`,
-      summarize: (args) => args.op === "scan_inventory"
-        ? `Run bounded Active Work inventory pass (pageSize=${args.pageSize ?? 12})`
-        : `Active Work ${args.op} on ${args.id}`,
+      approvalDedupeKey: (args, context) => {
+        const { itemTitle: _t, itemProject: _p, itemPrRef: _pr, ...canonical } = args ?? {};
+        return `fleet-act-aw:${shortHash(JSON.stringify([context?.sessionId ?? null, canonical]))}`;
+      },
+      summarize: (args) => {
+        if (args.op === "scan_inventory") {
+          return `Run bounded Active Work inventory pass (pageSize=${args.pageSize ?? 12})`;
+        }
+        const metaParts = [args.itemProject, args.itemPrRef].filter(Boolean);
+        const targetLabel = args.itemTitle
+          ? `"${cleanText(args.itemTitle, 90)}"${metaParts.length ? ` (${metaParts.join(" · ")})` : ""}`
+          : (metaParts.length ? `${metaParts.join(" · ")} (${args.id})` : String(args.id ?? "Active Work item"));
+        const opLabels = {
+          update_tracking: "Update tracking on",
+          resume_owner: "Resume owner of",
+          assign_orphan: "Assign owner for",
+          confirm_done: "Mark done:",
+          snooze: "Snooze",
+          schedule_recheck: "Schedule recheck for",
+          propose_archive: "Propose archiving",
+          enroll_project: "Enroll project",
+          dismiss_proposal: "Dismiss proposal",
+          ack_owner: "Acknowledge update on"
+        };
+        const verb = opLabels[args.op] ?? `Active Work ${args.op} on`;
+        const details = [];
+        if (args.urgency !== undefined) details.push(`urgency=${args.urgency}`);
+        if (typeof args.pinned === "boolean") details.push(args.pinned ? "pin" : "unpin");
+        if (args.cadence !== undefined) details.push(`cadence=${args.cadence}`);
+        if (args.deadlineAt !== undefined) details.push(args.deadlineAt === null ? "clear deadline" : `deadline=${args.deadlineAt}`);
+        if (args.nextAction !== undefined) details.push(args.nextAction === null ? "clear nextAction" : `nextAction="${cleanText(args.nextAction, 120)}"`);
+        if (args.blocker !== undefined) details.push(args.blocker === null ? "clear blocker" : `blocker="${cleanText(args.blocker, 120)}"`);
+        if (Number.isInteger(args.maxPingsBeforeBackoff)) details.push(`maxPings=${args.maxPingsBeforeBackoff}`);
+        if (args.hours !== undefined) details.push(`for ${args.hours}h`);
+        if (args.delaySeconds !== undefined) details.push(`in ${args.delaySeconds}s`);
+        if (args.ownerLabel) details.push(`owner="${args.ownerLabel}"`);
+        else if (args.targetKey) details.push(`session=${args.targetKey}`);
+        if (args.note) details.push(`note="${cleanText(args.note, 100)}"`);
+        if (args.message) details.push(`message="${cleanText(args.message, 120)}"`);
+        return details.length ? `${verb} ${targetLabel}: ${details.join(", ")}` : `${verb} ${targetLabel}`;
+      },
       handler: async (args, context) => {
         if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
         if (args.op === "scan_inventory") {
