@@ -465,6 +465,20 @@ export class ClaudeCliProvider {
         const attachmentNote = attachments?.length
           ? `\n\n[Note: Owner attached ${attachments.length} image(s).]`
           : "";
+        // Linux enforces MAX_ARG_STRLEN (128 KB per argv entry); large tool-rich
+        // Supervisor system prompts fail with `spawn E2BIG` when passed inline via
+        // `--system-prompt`. Spill prompts >= 32 KB to a 0600 temp file and pass
+        // `--system-prompt-file` instead.
+        let sysTempDir = null;
+        let systemArgs;
+        if (Buffer.byteLength(String(systemPrompt ?? ""), "utf8") >= 32 * 1024) {
+          sysTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-claude-sys-"));
+          const sysPath = path.join(sysTempDir, "system-prompt.txt");
+          fs.writeFileSync(sysPath, String(systemPrompt ?? ""), { encoding: "utf8", mode: 0o600 });
+          systemArgs = ["--system-prompt-file", sysPath];
+        } else {
+          systemArgs = ["--system-prompt", systemPrompt];
+        }
         const cliArgs = [
           "-p",
           "--safe-mode",
@@ -475,15 +489,22 @@ export class ClaudeCliProvider {
           "--strict-mcp-config",
           "--permission-mode", "dontAsk",
           "--no-session-persistence",
-          "--system-prompt", systemPrompt
+          ...systemArgs
         ];
-        const res = await this.run(bin, cliArgs, {
-          cwd: os.tmpdir(),
-          env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude" }),
-          timeoutMs: this.timeoutMs,
-          input: `${userPrompt}${attachmentNote}`,
-          signal
-        });
+        let res;
+        try {
+          res = await this.run(bin, cliArgs, {
+            cwd: os.tmpdir(),
+            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude" }),
+            timeoutMs: this.timeoutMs,
+            input: `${userPrompt}${attachmentNote}`,
+            signal
+          });
+        } finally {
+          if (sysTempDir) {
+            try { fs.rmSync(sysTempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+          }
+        }
         if (res?.timedOut) throw new Error(`Claude CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
         const parsed = parseJsonCandidate(res?.stdout);
         if (res?.error || res?.code !== 0 || !parsed) {
