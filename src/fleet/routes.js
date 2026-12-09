@@ -10,6 +10,7 @@ import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
 import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
 import { summarizeSupervisorActivity } from "./activity-summary.js";
+import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
@@ -439,6 +440,20 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           receipts: pendingActions?.activityReceipts?.() ?? null,
           evidence: supervisor?.activityEvidence?.(now) ?? {},
           days: Number(days), group, project, now
+        }));
+      }
+      if (parts.length === 1 && parts[0] === "load-balancer") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const refreshParam = String(url?.searchParams?.get("refresh") ?? "").toLowerCase();
+        const forceRefresh = refreshParam === "1" || refreshParam === "true";
+        return ok(await collectLoadBalancerStatus({
+          env: supervisor?.deps?.env ?? process.env,
+          ...(supervisor?.deps?.homeDir ? { homeDir: supervisor.deps.homeDir } : {}),
+          fetchImpl: supervisor?.deps?.fetchImpl ?? globalThis.fetch,
+          preferences: supervisor?.store?.preferences?.() ?? null,
+          ...(typeof supervisor?.deps?.listProcesses === "function" ? { listProcesses: supervisor.deps.listProcesses } : {}),
+          ...(typeof supervisor?.now === "function" ? { now: supervisor.now() } : {}),
+          forceRefresh
         }));
       }
       if (!supervisor) return fail(503, "Fleet supervisor is not available.");

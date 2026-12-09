@@ -2629,3 +2629,323 @@ public struct FleetTaskClaimResponse: Decodable, Sendable {
         state = c.lenient(FleetState.self, .state)
     }
 }
+
+// MARK: - GET /fleet/api/load-balancer
+
+public struct LoadBalancerActiveProcesses: Decodable, Sendable, Equatable {
+    public var claude: Int
+    public var codex: Int
+    public var antigravity: Int
+
+    public var total: Int { claude + codex + antigravity }
+
+    private enum CodingKeys: String, CodingKey { case claude, codex, antigravity }
+
+    public init(claude: Int = 0, codex: Int = 0, antigravity: Int = 0) {
+        self.claude = claude
+        self.codex = codex
+        self.antigravity = antigravity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        claude = c.lenient(Int.self, .claude) ?? 0
+        codex = c.lenient(Int.self, .codex) ?? 0
+        antigravity = c.lenient(Int.self, .antigravity) ?? 0
+    }
+}
+
+public struct LoadBalancerAccount: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var email: String?
+    public var organization: String?
+    public var provider: String?
+    public var status: String?
+    public var disabled: Bool
+    public var utilizationPct: Double?
+    public var remainingPct: Double?
+    public var window: String?
+    public var overageReason: String?
+    public var resetAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, email, organization, provider, status, disabled
+        case utilizationPct, remainingPct, window, overageReason, resetAt
+    }
+
+    public init(
+        id: String,
+        email: String? = nil,
+        organization: String? = nil,
+        provider: String? = nil,
+        status: String? = nil,
+        disabled: Bool = false,
+        utilizationPct: Double? = nil,
+        remainingPct: Double? = nil,
+        window: String? = nil,
+        overageReason: String? = nil,
+        resetAt: String? = nil
+    ) {
+        self.id = id
+        self.email = email
+        self.organization = organization
+        self.provider = provider
+        self.status = status
+        self.disabled = disabled
+        self.utilizationPct = utilizationPct
+        self.remainingPct = remainingPct
+        self.window = window
+        self.overageReason = overageReason
+        self.resetAt = resetAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedEmail = c.lenient(String.self, .email)
+        let decodedId = c.lenient(String.self, .id)
+        id = (decodedId?.isEmpty == false ? decodedId! : nil)
+            ?? (decodedEmail?.isEmpty == false ? decodedEmail! : nil)
+            ?? UUID().uuidString
+        email = decodedEmail
+        organization = c.lenient(String.self, .organization)
+        provider = c.lenient(String.self, .provider)
+        status = c.lenient(String.self, .status)
+        disabled = c.lenient(Bool.self, .disabled) ?? false
+        utilizationPct = c.lenient(Double.self, .utilizationPct)
+        remainingPct = c.lenient(Double.self, .remainingPct)
+        window = c.lenient(String.self, .window)
+        overageReason = c.lenient(String.self, .overageReason)
+        resetAt = c.lenient(String.self, .resetAt)
+    }
+
+    public var displayEmail: String {
+        if let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            return email
+        }
+        return id
+    }
+
+    public var normalizedEmailKey: String {
+        displayEmail.lowercased()
+    }
+
+    public var clampedUtilizationPct: Double? {
+        if let utilizationPct {
+            return min(100, max(0, utilizationPct))
+        }
+        if let remainingPct {
+            return min(100, max(0, 100 - remainingPct))
+        }
+        return nil
+    }
+
+    public var normalizedStatus: String {
+        (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public func displayOrganization(forceShow: Bool) -> String? {
+        guard let raw = organization?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if forceShow { return raw }
+        let defaultOrg = "\(displayEmail)'s Organization"
+        if raw.caseInsensitiveCompare(defaultOrg) == .orderedSame
+            || raw.caseInsensitiveCompare(displayEmail) == .orderedSame {
+            return nil
+        }
+        return raw
+    }
+}
+
+public struct LoadBalancerProviderPool: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var label: String?
+    public var activeAccounts: Int
+    public var totalAccounts: Int
+    public var availableModels: Int
+    public var models: [String]
+    public var nextResetAt: String?
+    public var status: String?
+    public var accounts: [LoadBalancerAccount]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, activeAccounts, totalAccounts, availableModels, models, nextResetAt, status, accounts
+    }
+
+    public init(
+        id: String,
+        label: String? = nil,
+        activeAccounts: Int = 0,
+        totalAccounts: Int = 0,
+        availableModels: Int = 0,
+        models: [String] = [],
+        nextResetAt: String? = nil,
+        status: String? = nil,
+        accounts: [LoadBalancerAccount] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.activeAccounts = activeAccounts
+        self.totalAccounts = totalAccounts
+        self.availableModels = availableModels
+        self.models = models
+        self.nextResetAt = nextResetAt
+        self.status = status
+        self.accounts = accounts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId = c.lenient(String.self, .id)
+        let decodedLabel = c.lenient(String.self, .label)
+        id = (decodedId?.isEmpty == false ? decodedId! : nil)
+            ?? (decodedLabel?.lowercased() ?? UUID().uuidString)
+        label = decodedLabel
+        let decodedAccounts = c.lenientList(LoadBalancerAccount.self, .accounts)
+        accounts = decodedAccounts
+        activeAccounts = c.lenient(Int.self, .activeAccounts) ?? 0
+        totalAccounts = c.lenient(Int.self, .totalAccounts) ?? decodedAccounts.count
+        let decodedModels = c.lenientList(String.self, .models)
+        models = decodedModels
+        availableModels = c.lenient(Int.self, .availableModels) ?? decodedModels.count
+        nextResetAt = c.lenient(String.self, .nextResetAt)
+        status = c.lenient(String.self, .status)
+    }
+
+    public var displayLabel: String {
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        return id.capitalized
+    }
+
+    public var normalizedStatus: String {
+        let raw = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !raw.isEmpty { return raw }
+        if totalAccounts == 0 || activeAccounts == 0 { return "exhausted" }
+        if activeAccounts < totalAccounts { return "degraded" }
+        return "healthy"
+    }
+}
+
+public struct LoadBalancerConsumer: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var title: String?
+    public var project: String?
+    public var provider: String?
+    public var turns: Int
+    public var outputTokens: Int64
+    public var cacheCreateTokens: Int64
+    public var cacheReadTokens: Int64
+    public var totalBytes: Int64
+    public var recent48h: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, project, provider, turns
+        case outputTokens, cacheCreateTokens, cacheReadTokens, totalBytes, recent48h
+    }
+
+    public init(
+        id: String,
+        title: String? = nil,
+        project: String? = nil,
+        provider: String? = nil,
+        turns: Int = 0,
+        outputTokens: Int64 = 0,
+        cacheCreateTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        totalBytes: Int64 = 0,
+        recent48h: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.project = project
+        self.provider = provider
+        self.turns = turns
+        self.outputTokens = outputTokens
+        self.cacheCreateTokens = cacheCreateTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.totalBytes = totalBytes
+        self.recent48h = recent48h
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId = c.lenient(String.self, .id)
+        id = (decodedId?.isEmpty == false ? decodedId! : nil) ?? UUID().uuidString
+        title = c.lenient(String.self, .title)
+        project = c.lenient(String.self, .project)
+        provider = c.lenient(String.self, .provider)
+        turns = c.lenient(Int.self, .turns) ?? 0
+        outputTokens = c.lenient(Int64.self, .outputTokens) ?? 0
+        cacheCreateTokens = c.lenient(Int64.self, .cacheCreateTokens) ?? 0
+        cacheReadTokens = c.lenient(Int64.self, .cacheReadTokens) ?? 0
+        totalBytes = c.lenient(Int64.self, .totalBytes) ?? 0
+        recent48h = c.lenient(Bool.self, .recent48h) ?? false
+    }
+
+    public var displayTitle: String {
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return id
+    }
+
+    public var providerLabel: String? {
+        guard let p = provider?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else { return nil }
+        switch p.lowercased() {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "antigravity": return "Antigravity"
+        default: return p.capitalized
+        }
+    }
+}
+
+public struct LoadBalancerStatus: Decodable, Sendable, Equatable {
+    public var ok: Bool
+    public var checkedAt: String?
+    public var proxyBaseUrl: String?
+    public var smartModelRouting: Bool?
+    public var subagentModel: String?
+    public var activeProcesses: LoadBalancerActiveProcesses?
+    public var providers: [LoadBalancerProviderPool]
+    public var topConsumers: [LoadBalancerConsumer]
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, checkedAt, proxyBaseUrl, smartModelRouting, subagentModel
+        case activeProcesses, providers, topConsumers
+    }
+
+    public init(
+        ok: Bool = true,
+        checkedAt: String? = nil,
+        proxyBaseUrl: String? = nil,
+        smartModelRouting: Bool? = nil,
+        subagentModel: String? = nil,
+        activeProcesses: LoadBalancerActiveProcesses? = nil,
+        providers: [LoadBalancerProviderPool] = [],
+        topConsumers: [LoadBalancerConsumer] = []
+    ) {
+        self.ok = ok
+        self.checkedAt = checkedAt
+        self.proxyBaseUrl = proxyBaseUrl
+        self.smartModelRouting = smartModelRouting
+        self.subagentModel = subagentModel
+        self.activeProcesses = activeProcesses
+        self.providers = providers
+        self.topConsumers = topConsumers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, .ok) ?? true
+        checkedAt = c.lenient(String.self, .checkedAt)
+        proxyBaseUrl = c.lenient(String.self, .proxyBaseUrl)
+        smartModelRouting = c.lenient(Bool.self, .smartModelRouting)
+        subagentModel = c.lenient(String.self, .subagentModel)
+        activeProcesses = c.lenient(LoadBalancerActiveProcesses.self, .activeProcesses)
+        providers = c.lenientList(LoadBalancerProviderPool.self, .providers)
+        topConsumers = c.lenientList(LoadBalancerConsumer.self, .topConsumers)
+    }
+}

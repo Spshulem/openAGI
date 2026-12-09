@@ -31,7 +31,7 @@ import { hostApi, isLocalPaseoUrl, paseoThread, withPaseo } from "./sources/pase
 import { listCodingFleetThreads } from "./sources/coding.js";
 import { readWorkbenchTranscript } from "./sources/workbench.js";
 import { createCanonicalId } from "../coding/store.js";
-import { AGENT_LOCATIONS, DEFAULT_PASEO_MODELS, PASEO_EFFORT_LEVELS } from "./preferences.js";
+import { AGENT_LOCATIONS, DEFAULT_PASEO_MODELS, PASEO_EFFORT_LEVELS, ROUTINE_PASEO_MODELS } from "./preferences.js";
 import { canonicalizeProjectName, extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
 import { pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
 
@@ -1353,6 +1353,47 @@ function tokenizeMatchQuery(value) {
 
 const COMPLEX_EFFORT_PROMPT_RE = /\b(?:architect(?:ure|ural)?|root[- ]?cause|security\s+audit|audit|migrat(?:e|ion)|multi[- ]?pr|refactor|investigat(?:e|ion)|reliability\s+incident|deep\s+dive|spec\b|system\s+design|race\s+condition|deadlock)\b/i;
 
+export function isComplexTaskPrompt(prompt = "", title = "") {
+  const combined = [title, prompt].filter(Boolean).join("\n");
+  if (!combined.trim()) return false;
+  return COMPLEX_EFFORT_PROMPT_RE.test(combined);
+}
+
+export function resolveSmartModelForTask({
+  provider,
+  explicitModel = null,
+  prompt = "",
+  title = "",
+  effort = null,
+  preferences = null
+} = {}) {
+  const cleanExplicit = typeof explicitModel === "string" && explicitModel.trim()
+    ? clampText(explicitModel.trim(), 120)
+    : null;
+  if (cleanExplicit) return cleanExplicit;
+
+  const prov = String(provider ?? "").trim().toLowerCase() || "claude";
+  const prefModel = typeof preferences?.defaultModels?.[prov] === "string" && preferences.defaultModels[prov].trim()
+    ? clampText(preferences.defaultModels[prov].trim(), 120)
+    : null;
+  const flagshipModel = prefModel ?? DEFAULT_PASEO_MODELS[prov] ?? DEFAULT_PASEO_MODELS.claude;
+
+  if (preferences?.smartModelRouting === false) {
+    return flagshipModel;
+  }
+
+  const explicitEffort = normalizeEffortId(effort);
+  if (explicitEffort === "xhigh" || explicitEffort === "max") {
+    return flagshipModel;
+  }
+
+  if (isComplexTaskPrompt(prompt, title)) {
+    return flagshipModel;
+  }
+
+  return ROUTINE_PASEO_MODELS[prov] ?? flagshipModel;
+}
+
 const NEGATED_RULE_CLAUSE_RE = /\b(?:never|don['’]?t|do\s+not|not|no|avoid|stop|forbid|prohibit|disable|ban|without|instead\s+of|rather\s+than)\b/i;
 
 function extractOwnerRuleEffort(ownerRules = []) {
@@ -1379,6 +1420,7 @@ function extractOwnerRuleEffort(ownerRules = []) {
 export function resolveEffectiveSessionEffort({
   effort = null,
   prompt = "",
+  title = "",
   preferences = null,
   ownerRules = []
 } = {}) {
@@ -1386,8 +1428,12 @@ export function resolveEffectiveSessionEffort({
   if (explicit) return explicit;
   const fromRule = extractOwnerRuleEffort(ownerRules);
   if (fromRule) return fromRule;
+  const complex = isComplexTaskPrompt(prompt, title);
   const prefEffort = normalizeEffortId(preferences?.defaultEffort) ?? "high";
-  if (prefEffort === "high" && COMPLEX_EFFORT_PROMPT_RE.test(String(prompt ?? ""))) {
+  if (preferences?.smartModelRouting === true && !complex) {
+    return prefEffort === "low" ? "low" : "medium";
+  }
+  if (prefEffort === "high" && complex) {
     return "xhigh";
   }
   return prefEffort;
@@ -1428,11 +1474,14 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   model = null,
   effort = null,
   prompt = "",
+  title = "",
   modeId = null,
   preferences = null,
   ownerRules = []
 } = {}) {
-  const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, preferences, ownerRules });
+  const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, title, preferences, ownerRules });
+  const explicitEffortNorm = normalizeEffortId(effort);
+  const explicitHighEffort = explicitEffortNorm === "xhigh" || explicitEffortNorm === "max";
   const rawProv = typeof provider === "string" ? provider.trim() : "";
   const rawModel = typeof model === "string" ? model.trim() : "";
   const KNOWN_PROVIDERS = new Set(["codex", "claude", "antigravity", "opencode", "gemini", "cursor"]);
@@ -1536,9 +1585,15 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       ?? orderedEntries[0];
     const pickedProviderLower = String(picked?.provider ?? "").toLowerCase();
     const usageCounts = await readHostModelUsageCounts(api);
+    const smartRoutinePreferred = !modelQuery
+      && preferences?.smartModelRouting === true
+      && !explicitHighEffort
+      && !isComplexTaskPrompt(prompt, title)
+      ? (ROUTINE_PASEO_MODELS[pickedProviderLower] ?? null)
+      : null;
     const pickedModel = selectBestPaseoModel(picked, {
       usageCounts,
-      preferredModelId: prefDefaultModels?.[pickedProviderLower] ?? null
+      preferredModelId: smartRoutinePreferred ?? prefDefaultModels?.[pickedProviderLower] ?? null
     });
     if (picked?.provider && (modelQuery || pickedModel?.id)) {
       const chosenModelId = modelQuery || pickedModel.id;
@@ -1568,7 +1623,14 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   const fallbackFamily = explicitFamily
     || modelFamily
     || (KNOWN_PROVIDERS.has(prefDefaultProvider) ? prefDefaultProvider : "claude");
+  const smartFallbackRoutine = !modelQuery
+    && preferences?.smartModelRouting === true
+    && !explicitHighEffort
+    && !isComplexTaskPrompt(prompt, title)
+    ? (ROUTINE_PASEO_MODELS[fallbackFamily] ?? null)
+    : null;
   const defaultFallbackModel = modelQuery
+    || smartFallbackRoutine
     || prefDefaultModels?.[fallbackFamily]
     || BUILTIN_DEFAULT_MODELS[fallbackFamily]
     || null;
@@ -2344,7 +2406,16 @@ function inferProviderFromModelName(rawModel) {
   return null;
 }
 
-function resolveNativeAgentSettings({ provider = null, model = null, effort = null, modeId = null, preferences = null } = {}) {
+function resolveNativeAgentSettings({
+  provider = null,
+  model = null,
+  effort = null,
+  modeId = null,
+  prompt = "",
+  title = "",
+  preferences = null,
+  ownerRules = []
+} = {}) {
   const rawProvStr = typeof provider === "string" ? provider.trim() : "";
   let rawProvPart = rawProvStr;
   let inlineModel = null;
@@ -2364,17 +2435,26 @@ function resolveNativeAgentSettings({ provider = null, model = null, effort = nu
     ?? modelInferredProv
     ?? (prefProv && NATIVE_PROVIDERS.has(prefProv) ? prefProv : "claude");
 
-  const prefModel = typeof preferences?.defaultModels?.[resolvedProvider] === "string" && preferences.defaultModels[resolvedProvider].trim()
-    ? clampText(preferences.defaultModels[resolvedProvider].trim(), 120)
-    : null;
-  const resolvedModel = explicitModel ?? prefModel ?? DEFAULT_PASEO_MODELS[resolvedProvider] ?? DEFAULT_PASEO_MODELS.claude;
+  const resolvedModel = resolveSmartModelForTask({
+    provider: resolvedProvider,
+    explicitModel,
+    prompt,
+    title,
+    effort,
+    preferences
+  });
 
   const validEfforts = new Set(["minimal", ...PASEO_EFFORT_LEVELS]);
-  const explicitEffort = normalizeEffortId(effort);
-  const prefEffort = normalizeEffortId(preferences?.defaultEffort);
-  const resolvedEffort = (explicitEffort && validEfforts.has(explicitEffort))
-    ? explicitEffort
-    : ((prefEffort && validEfforts.has(prefEffort)) ? prefEffort : "medium");
+  const computedEffort = resolveEffectiveSessionEffort({
+    effort,
+    prompt,
+    title,
+    preferences,
+    ownerRules
+  });
+  const resolvedEffort = (computedEffort && validEfforts.has(computedEffort))
+    ? computedEffort
+    : "medium";
 
   const resolvedModeId = typeof modeId === "string" && modeId.trim()
     ? clampText(modeId.trim(), 60)
@@ -2871,12 +2951,16 @@ export async function startNativeCodingSession(supervisor, {
       }
     }
 
+    const ownerRules = ownerStandingRules(supervisor?.runtime?.memory ?? null);
     let agentSettings = resolveNativeAgentSettings({
       provider,
       model,
       effort,
       modeId,
-      preferences: ownerPreferences
+      prompt: cleanPrompt,
+      title: cleanTitle ?? "",
+      preferences: ownerPreferences,
+      ownerRules
     });
 
     const rawProvInput = typeof provider === "string" ? provider.trim() : "";
@@ -3556,6 +3640,7 @@ async function startPaseoSessionDirect(supervisor, {
           model,
           effort,
           prompt: cleanPrompt,
+          title: cleanTitle ?? "",
           modeId,
           preferences: ownerPreferences,
           ownerRules

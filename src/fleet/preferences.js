@@ -20,6 +20,13 @@ export const DEFAULT_PASEO_MODELS = Object.freeze({
   codex: "gpt-6.2-sol",
   antigravity: "gemini-4-carbon-high"
 });
+export const ROUTINE_PASEO_MODELS = Object.freeze({
+  claude: "claude-sonnet-5-5",
+  codex: "gpt-6.1-sol",
+  antigravity: "gemini-4-carbon-high"
+});
+const DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY = 6;
+const MAX_NUDGES_PER_THREAD_PER_DAY_UPPER = 50;
 
 export const DEFAULT_CLOSEOUT_CHECKS = Object.freeze([
   "All code changes and PRs for this chat are merged (or intentionally closed/discarded) with no unpushed local commits.",
@@ -310,6 +317,15 @@ export function defaultPreferences(env = process.env) {
     ?? Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"]));
   const rawAgentLocation = String(env?.OPENAGI_DEFAULT_AGENT_LOCATION ?? "").trim().toLowerCase();
   const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : "openagi";
+  const rawSmartRouting = String(env?.OPENAGI_SMART_MODEL_ROUTING ?? "").trim().toLowerCase();
+  const smartModelRouting = !["0", "false", "no", "off"].includes(rawSmartRouting);
+  const rawMaxNudges = env?.OPENAGI_MAX_NUDGES_PER_THREAD_PER_DAY;
+  const parsedMaxNudges = rawMaxNudges !== undefined && rawMaxNudges !== null && String(rawMaxNudges).trim() !== ""
+    ? Number(rawMaxNudges)
+    : NaN;
+  const maxNudgesPerThreadPerDay = Number.isFinite(parsedMaxNudges) && parsedMaxNudges >= 1
+    ? Math.max(1, Math.min(MAX_NUDGES_PER_THREAD_PER_DAY_UPPER, Math.round(parsedMaxNudges)))
+    : DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY;
   return {
     autoApprove,
     autoApproveCategories: Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((key) => [key, "default"])),
@@ -326,6 +342,8 @@ export function defaultPreferences(env = process.env) {
     defaultPermissionMode: "bypass",
     defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
+    smartModelRouting,
+    maxNudgesPerThreadPerDay,
     sessionCleanup: normalizeSessionCleanup(null),
     autoSlices,
     streaks: {
@@ -392,6 +410,16 @@ export function normalizePreferences(raw) {
       }
     }
   }
+  const smartModelRouting = typeof raw.smartModelRouting === "boolean"
+    ? raw.smartModelRouting
+    : base.smartModelRouting;
+  const rawMaxNudges = raw.maxNudgesPerThreadPerDay;
+  const parsedMaxNudges = rawMaxNudges !== null && rawMaxNudges !== undefined && rawMaxNudges !== ""
+    ? Number(rawMaxNudges)
+    : NaN;
+  const maxNudgesPerThreadPerDay = Number.isFinite(parsedMaxNudges) && parsedMaxNudges >= 1
+    ? Math.max(1, Math.min(MAX_NUDGES_PER_THREAD_PER_DAY_UPPER, Math.round(parsedMaxNudges)))
+    : base.maxNudgesPerThreadPerDay;
   const sessionCleanup = normalizeSessionCleanup(raw.sessionCleanup);
   const autoSlices = { ...base.autoSlices };
   if (isObject(raw.autoSlices)) {
@@ -460,6 +488,8 @@ export function normalizePreferences(raw) {
     defaultPermissionMode,
     defaultEffort,
     defaultModels,
+    smartModelRouting,
+    maxNudgesPerThreadPerDay,
     sessionCleanup,
     autoSlices,
     streaks,
@@ -855,6 +885,22 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
         prefs.defaultModels[key] = clampText(patch.defaultModels[key].trim(), 120);
       }
     }
+  }
+  if (typeof patch.smartModelRouting === "boolean") {
+    prefs.smartModelRouting = patch.smartModelRouting;
+  }
+  if (patch.maxNudgesPerThreadPerDay === null) {
+    prefs.maxNudgesPerThreadPerDay = DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY;
+  } else if (
+    patch.maxNudgesPerThreadPerDay !== undefined
+    && patch.maxNudgesPerThreadPerDay !== ""
+    && Number.isFinite(Number(patch.maxNudgesPerThreadPerDay))
+    && Number(patch.maxNudgesPerThreadPerDay) >= 1
+  ) {
+    prefs.maxNudgesPerThreadPerDay = Math.max(
+      1,
+      Math.min(MAX_NUDGES_PER_THREAD_PER_DAY_UPPER, Math.round(Number(patch.maxNudgesPerThreadPerDay)))
+    );
   }
   if (isObject(patch.sessionCleanup)) {
     const sc = patch.sessionCleanup;
