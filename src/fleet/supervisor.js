@@ -28,7 +28,7 @@ import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
 import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
-import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend } from "./policy.js";
+import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
@@ -363,10 +363,20 @@ const standing = (question) => STANDING_KINDS.has(question.kind) && !String(ques
 // alone, or null. Only what the PR itself says for certain: CI running again,
 // an unread gate or unknown mergeability is no news. A required gate whose
 // latest run was cancelled or timed out is red, like a failed one.
-const NOT_READY = /^(?:CI red: |\d+ open threads$|changes requested$|merge conflicts$|branch behind base$|draft$)|\S (?:failed|cancelled|timed_out)$/;
+const NOT_READY = /^(?:CI red: |\d+ open threads$|changes requested$|merge conflicts$|branch behind base$|draft$|no CI on head$)|\S (?:failed|cancelled|timed_out|error|missing)$/;
+const AGENT_FIXABLE_NOT_READY = /^(?:CI red: |merge conflicts$|branch behind base$|no CI on head$|unpushed commits$|local head differs$|uncommitted work$)|\S (?:failed|cancelled|timed_out|error|missing)$/;
+const DIRECT_CODING_ROUTES = new Set(["coding-send", "paseo-send", "workbench-send"]);
+const SESSION_ERROR_RETRY_PROMPT = "Retry the previous step and continue toward the goal.";
 function notReadyBlocker(pr) {
   if (pr?.state !== "OPEN") return null;
   return prReadiness(pr, null).blockers.find((blocker) => NOT_READY.test(blocker)) ?? null;
+}
+
+function agentFixablePrBlockers(pr) {
+  if (pr?.state !== "OPEN") return [];
+  const blockers = prReadiness(pr, null).blockers;
+  if (!blockers.length || blockers.every((blocker) => sharedBlocker(blocker, pr))) return [];
+  return blockers.filter((blocker) => AGENT_FIXABLE_NOT_READY.test(blocker) && !sharedBlocker(blocker, pr));
 }
 
 // Why an open standing ask no longer needs the owner, or null. The owner's
@@ -391,13 +401,17 @@ const PR_APPROVAL_QUESTION_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)
 const NON_PR_ASK_TOPIC_RE = /\b(?:prod(?:uction)?|credentials?|password|api\s+key|oauth|2fa|billing|migration|sudo|admin[- ]merge)\b|--admin\b/i;
 function isPrMergeOrApprovalQuestion(question) {
   if (!question || question.kind !== "agent-ask") return false;
-  const text = [question.title, question.body, question.askContext].filter(Boolean).join(" ");
+  const headlineText = [question.title, question.body].filter(Boolean).join(" ");
+  const text = [headlineText, question.askContext].filter(Boolean).join(" ");
+  if (/--admin\b|\badmin[- ]merge\b/i.test(text)) return false;
+  if (question.mergeAsk) {
+    return !/\b(?:credentials?|password|api\s+key|2fa|billing|sudo)\b/i.test(headlineText);
+  }
   if (NON_PR_ASK_TOPIC_RE.test(text)) return false;
-  if (question.mergeAsk) return true;
   return Boolean(question.prRef) && PR_APPROVAL_QUESTION_RE.test(text);
 }
 
-export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = null } = {}) {
+export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = null, retriesExhausted = false } = {}) {
   const effectiveAskedAt = Date.parse(
     question.agentAskedAt
     ?? thread?.lastAgentAt
@@ -412,6 +426,7 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
     // OR the PR settled >48h ago with no fresh agent activity in the last 48h (merged-PR ghost).
+    // Session errors tied to a merged/closed PR also settle immediately.
     const settledAt = Date.parse(pr.mergedAt ?? pr.closedAt ?? "");
     const prNum = parsePrRef(pr.ref)?.number;
     const textHay = `${question.title ?? ""} ${question.body ?? ""}`;
@@ -428,6 +443,7 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
       && (now - settledAt) > 48 * 3600_000
       && (!Number.isFinite(recentAgentAt) || (now - recentAgentAt) > 48 * 3600_000);
     const after = question.kind === "ready"
+      || question.kind === "session-error"
       || treatsPrAsOpen
       || staleMergedGhost
       || !Number.isFinite(settledAt)
@@ -435,8 +451,31 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
       || settledAt >= askedAt;
     if (after) return `${prNum ? `#${prNum}` : "PR"} ${pr.state === "MERGED" ? "merged" : "closed"}`;
   }
+  if (question.kind === "session-error") {
+    if (muted) return "muted by owner";
+    if (threadGone) return `thread ${thread?.excluded ?? "left the scan"}`;
+    if (thread) {
+      const healthy = thread.agentStatus !== "error" && !thread.error && thread.meta?.attentionReason !== "error";
+      const errorAt = Date.parse(question.agentAskedAt ?? question.contextSnapshot?.lastAgentAt ?? question.createdAt ?? "");
+      const spokeAt = Date.parse(agentReply(thread).at ?? thread.lastAgentAt ?? "");
+      if (healthy && Number.isFinite(spokeAt) && Number.isFinite(errorAt) && spokeAt > errorAt) {
+        return "session recovered: newer healthy reply";
+      }
+      if (healthy && thread.agentStatus === "running") {
+        const ownerAt = Date.parse(thread.lastUserAt ?? "");
+        if (Number.isFinite(ownerAt) && Number.isFinite(errorAt) && ownerAt > errorAt) {
+          return "session recovered: running after follow-up";
+        }
+      }
+    }
+    return null;
+  }
   if (pr?.state === "OPEN" && question.askedHead && pr.headOid && pr.headOid !== question.askedHead) return `PR head moved past ${String(question.askedHead).slice(0, 10)}`;
-  if ((question.kind === "ready" || isPrMergeOrApprovalQuestion(question)) && notReady) return `PR no longer ready: ${notReady}`;
+  if ((question.kind === "ready" || isPrMergeOrApprovalQuestion(question)) && notReady) {
+    if (!(retriesExhausted && question.kind === "agent-ask" && question.mergeAsk === true)) {
+      return `PR no longer ready: ${notReady}`;
+    }
+  }
   if (question.kind !== "agent-ask") return null;
   if (muted) return "muted by owner";
   // A multi-question ask the owner has started answering stays open until
@@ -4736,9 +4775,12 @@ export class FleetSupervisor {
     // Only on an ask carrying several questions: a native prompt's own
     // "Approve all" button on a single-question card stays a normal answer.
     if (GROUP_OPTION_RE.test(String(answer ?? "")) && isMultiQuestionAsk(question)) return null;
+    const isSessionErrorRetry = question.kind === "session-error"
+      && Boolean(question.threadKey)
+      && (answer === "Retry session" || answer === SESSION_ERROR_RETRY_PROMPT);
     // Every surface (page, outreach, future callers) gets the same check:
     // only the fixed options policy offered can reach an agent.
-    if (!(question.options ?? []).includes(answer)) return null;
+    if (!isSessionErrorRetry && !(question.options ?? []).includes(answer)) return null;
     // Reject stale goal-gate questions whose bound goal has been replaced BEFORE
     // dispatching or queuing any answer to the agent or mutating authorizations.
     if (this.isStaleGoalGateQuestion(question)) {
@@ -4791,6 +4833,7 @@ export class FleetSupervisor {
       // Completed / session-error review cards: "Got it" / "Mark done" / unconfirmed
       // notification taps ONLY clear the notification in OpenAGI. Archiving the
       // underlying Paseo session requires explicit confirmation (`confirmed: true`).
+      // Retrying a session-error card delivers a recovery prompt directly to the chat.
       if (["completed", "session-error"].includes(question.kind)) {
         if (question.threadKey) {
           this.store.markCompletionReviewed(
@@ -4798,7 +4841,9 @@ export class FleetSupervisor {
             question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
           );
         }
-        if (confirmed === true && String(answer).toLowerCase() === "archive" && String(question.threadKey ?? "").startsWith("paseo:")) {
+        if (isSessionErrorRetry) {
+          // Handled by the retry delivery path below so the session actually resumes.
+        } else if (confirmed === true && String(answer).toLowerCase() === "archive" && String(question.threadKey ?? "").startsWith("paseo:")) {
           const parsed = parsePaseoThreadKey(question.threadKey);
           if (parsed) {
             try {
@@ -4956,7 +5001,7 @@ export class FleetSupervisor {
       }
       // An owner answer to the agent's own question, or "retry" after the owner
       // fixed a login/disk/access blocker, is an explicit instruction: every mode.
-      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier) || Boolean(switchedModel);
+      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier) || Boolean(switchedModel) || isSessionErrorRetry;
       if ((question.kind === "agent-ask" || inlineCardAnswer || retry) && question.threadKey && answer !== "open thread") {
         let deliveredChoice = answer;
         if (inlineCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
@@ -4978,7 +5023,9 @@ export class FleetSupervisor {
           ? `Switched model from ${switchedModel.failedModel || "unavailable model"} to ${switchedModel.model} because the previous model was unavailable. Retry: continue where you stopped.`
           : switchedTier
             ? (switchedTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY)
-            : (retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice));
+            : isSessionErrorRetry
+              ? SESSION_ERROR_RETRY_PROMPT
+              : (retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice));
         const sent = await this.deliverToAsker(question, answer, message, { deadlineAt, startedAt, settling, ownerChoice: retry ? null : deliveredChoice, progress, queueIfBusy: true });
         if (sent.queuedBehindTurn) {
           // Answered now; the queued message stays linked to this card and
@@ -9498,9 +9545,9 @@ export class FleetSupervisor {
       const thread = liveEntry?.thread ?? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
       const prRef = q.prRef ?? thread?.prRefs?.[0] ?? null;
       const pr = prRef ? (livePrs.get(prRef) ?? this.lastPrs.get(prRef) ?? null) : null;
-      if (pr && !unreadPrs.has(prRef)) {
-        const notReady = notReadyBlocker(pr);
-        const prSettledReason = settledAsk(q, { thread, pr, notReady, now });
+      if ((pr && !unreadPrs.has(prRef)) || q.kind === "session-error") {
+        const notReady = (pr && !unreadPrs.has(prRef)) ? notReadyBlocker(pr) : null;
+        const prSettledReason = settledAsk(q, { thread, pr: (pr && !unreadPrs.has(prRef)) ? pr : null, notReady, now });
         if (prSettledReason) {
           this.store.resolveQuestion(q.id, prSettledReason);
           this.resolveOutreach(q, "resolved", "dismissed");
@@ -12015,9 +12062,33 @@ export class FleetSupervisor {
       return { ...decision, message: verdict.message, messageHash, judged: true, reason: `${decision.reason}; judge: ${verdict.reason}` };
     }
     const reply = agentReply(thread);
-    const pr = Number(/#(\d+)$/.exec(thread.prRefs?.[0] ?? "")?.[1]);
-    const label = ownerLabel(thread, pr > 0 ? pr : null, parsePrRef(thread.prRefs?.[0] ?? "")?.repo);
+    const prRef = thread.prRefs?.[0] ?? null;
+    const pr = Number(/#(\d+)$/.exec(prRef ?? "")?.[1]);
+    const label = ownerLabel(thread, pr > 0 ? pr : null, parsePrRef(prRef ?? "")?.repo);
     const limits = this.config.limits ?? DEFAULTS;
+    const isMergeVerdict = asksToMerge(verdict.question);
+    if (isMergeVerdict && this.mode === "auto" && item.pr?.state === "OPEN") {
+      const fixable = agentFixablePrBlockers(item.pr);
+      const maxAttempts = limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress;
+      const attempts = Number(item.ledger?.attemptsWithoutProgress ?? 0);
+      const route = decision.route ?? chooseRoute(thread, "auto", this.lastDelivery);
+      if (fixable.length > 0 && attempts < maxAttempts && DIRECT_CODING_ROUTES.has(route)) {
+        const recoveryMsg = `${SUPERVISOR_PREFIX} ${item.pr.ref || label} is not ready to merge yet (${fixable.join("; ")}). Fix the failing checks, rebase or resolve conflicts, push your commits, and verify CI is green before asking to merge.`;
+        const messageHash = shortHash(recoveryMsg);
+        const repeat = repeatsLastSend(thread, item.ledger, messageHash);
+        if (repeat) return judgeWait(decision, `judge: same CI recovery nudge sent at ${repeat.clock}; no reply since`, false, { judgeOutcome: "wait", judgeSource: "judge" });
+        return {
+          ...decision,
+          action: "nudge",
+          playbook: "merge-ready",
+          route,
+          message: recoveryMsg,
+          messageHash,
+          judged: true,
+          reason: `autonomous CI/rebase recovery before merge (${fixable.join("; ")})`
+        };
+      }
+    }
     return {
       ...decision, action: "ask-user", message: null, route: null, reason: `judge: ${verdict.reason}`,
       question: {
@@ -12026,7 +12097,7 @@ export class FleetSupervisor {
         options: verdict.question.options,
         dedupeKey: judgeAskKey(thread, verdict.question),
         kind: "agent-ask",
-        mergeAsk: asksToMerge(verdict.question),
+        mergeAsk: isMergeVerdict,
         askedBy: "judge",
         askContext: clampTail(redactSecrets(reply.text), limits.excerptMax),
         agentAskedAt: reply.at ?? null
@@ -12900,6 +12971,9 @@ export class FleetSupervisor {
       const reviewedMs = store.reviewedCompletionAt(thread.key);
       if (reviewedMs > 0 && stampMs > 0 && reviewedMs >= stampMs - 500) continue;
       const qKind = isErr ? "session-error" : "completed";
+      const threadPrRef = thread.prRefs?.[0] ?? null;
+      const threadPr = threadPrRef ? (prs.get(threadPrRef) ?? null) : null;
+      if (qKind === "session-error" && threadPr && SETTLED_PR_STATES.has(threadPr.state)) continue;
       // Suppress synthetic canary / smoke-test completion cards and never
       // mislabel an unresolved disk failure or active blocker as "finished".
       if (qKind === "completed") {
@@ -12920,17 +12994,17 @@ export class FleetSupervisor {
           kind: qKind,
           dedupeKey: `${qKind}:${thread.key}:${stampIso || "latest"}`,
           threadKey: thread.key,
-          prRef: thread.prRefs?.[0] ?? null,
+          prRef: threadPrRef,
           title: isErr ? `${label}: session hit an error` : `${label}: finished`,
           body: clampTailLines(redactSecrets(bodySource), 900),
-          options: ["Got it"],
+          options: isErr ? ["Retry session", "Got it"] : ["Got it"],
           ...(isErr ? {
             reviewBrief: {
               context: clampText(redactSecrets(label), 200) || null,
               whatChanged: clampText(redactSecrets(bodySource), 360) || null,
               decision: "Session stopped on an error and needs review or retry.",
-              recommendation: "Inspect the error details or retry in Paseo.",
-              suggestedReplies: ["Got it"],
+              recommendation: "Retry the session or inspect the error details in chat.",
+              suggestedReplies: ["Retry session", "Got it"],
               deterministic: true
             }
           } : {}),
@@ -13972,6 +14046,82 @@ export class FleetSupervisor {
       } finally { this.pushing.delete(decision.threadKey); }
     }
 
+    // Autonomous red-CI / rebase / unverified-checks recovery for open premature
+    // merge cards in Auto mode: instead of leaving the owner with a "Have agent
+    // fix CI" card, nudge the idle routable coding session directly within
+    // bounded retry limits and settle the premature merge card until CI is green.
+    if (this.mode === "auto" && sends < config.limits.maxSendsPerTick) {
+      for (const openQ of store.openQuestions()) {
+        if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick) break;
+        if (String(openQ.dedupeKey ?? "").startsWith("held:")) continue;
+        if (!(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
+        if (!openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
+        if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true" || openQ.meta?.ownerBlocker === true) continue;
+        if (attempted.has(openQ.threadKey) || this.pushing.has(openQ.threadKey)) continue;
+        if (store.mutedUntil(openQ.threadKey) || this.ownerAnswerThreads(started).has(openQ.threadKey)) continue;
+        const targetThread = byKey.get(openQ.threadKey)
+          ?? this.lastThreads.get(openQ.threadKey)
+          ?? this.knownThreads.get(openQ.threadKey)
+          ?? this.syntheticCodingThread?.(openQ.threadKey)
+          ?? null;
+        if (!targetThread || targetThread.watchOnly || targetThread.excluded || targetThread.archived) continue;
+        if (targetThread.agentStatus === "running" || targetThread.meta?.paseoClosed) continue;
+        if (!allowsAutonomousPaseoAction(targetThread, config)) continue;
+        const route = chooseRoute(targetThread, "auto", this.lastDelivery);
+        if (!DIRECT_CODING_ROUTES.has(route)) continue;
+        const openPrRef = extractExplicitQuestionPrRef(openQ, targetThread.repo) ?? openQ.prRef ?? targetThread.prRefs?.[0] ?? null;
+        if (!openPrRef || unreadPrs.has(openPrRef)) continue;
+        const openPr = prs.get(openPrRef) ?? null;
+        const fixable = agentFixablePrBlockers(openPr);
+        if (!fixable.length) continue;
+        const ledger = store.ledgerFor(targetThread.key);
+        const maxAttempts = config.limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress;
+        if ((ledger.attemptsWithoutProgress ?? 0) >= maxAttempts) continue;
+        const lastNudgeMs = Math.max(
+          Date.parse(ledger.lastNudgeAt ?? "") || 0,
+          Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
+        );
+        if (lastNudgeMs > 0 && started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+        const recoveryMsg = `${SUPERVISOR_PREFIX} ${openPrRef} is not ready to merge (${fixable.join("; ")}). Please inspect the failing checks, rebase/resolve any conflicts, push your commits, and verify CI turns green before asking to merge.`;
+        const messageHash = shortHash(recoveryMsg);
+        if (repeatsLastSend(targetThread, ledger, messageHash)) continue;
+        const progressMark = { head: openPr.headOid ?? null, unresolved: Number.isFinite(openPr.unresolvedThreads) ? openPr.unresolvedThreads : null };
+        const record = {
+          kind: "nudge",
+          playbook: "merge-ready",
+          threadKey: targetThread.key,
+          targetKey: targetThread.key,
+          route,
+          reason: `autonomous CI/rebase recovery before merge: ${fixable.join("; ")}`,
+          message: recoveryMsg,
+          messageHash,
+          progressMark,
+          prRef: openPrRef
+        };
+        const sentAt = new Date(this.now()).toISOString();
+        attempted.add(targetThread.key);
+        this.pushing.add(targetThread.key);
+        try {
+          const delivery = await this.executor.deliver({
+            thread: targetThread,
+            message: recoveryMsg,
+            route,
+            playbook: "merge-ready"
+          });
+          if (delivery.status !== "blocked") sends += 1;
+          if (!delivery.actionId) store.recordAction({ ...record, status: delivery.status, detail: delivery.detail, at: sentAt });
+          else store.updateAction(delivery.actionId, { reason: record.reason, message: record.message, threadKey: record.threadKey, targetKey: targetThread.key });
+          this.recordSend(record, delivery, sentAt);
+          if (["sent", "queued"].includes(delivery.status)) {
+            store.resolveQuestion(openQ.id, `PR no longer ready (${fixable[0]}); auto-nudged agent to fix`);
+            this.resolveOutreach(openQ, "resolved", "dismissed");
+          }
+        } finally {
+          this.pushing.delete(targetThread.key);
+        }
+      }
+    }
+
     // A planned/proposed action the policy no longer wants is stale.
     // (Storage records its own plans; they are not tick decisions.)
     // A deferred thread's stands only while what discovery shows of it is
@@ -14005,12 +14155,17 @@ export class FleetSupervisor {
       const threadGone = Boolean(question.threadKey) && (known ? Boolean(known.excluded) : !evictable);
       // A group member a capped scan left out may still be failing.
       if (!question.threadKey && (question.threadKeys ?? []).some((member) => !byKey.has(member) && cappedKinds.has(String(member).split(":")[0]))) continue;
-      if (standing(question)) {
+      if (standing(question) || question.kind === "session-error") {
         const ref = question.prRef ?? known?.prRefs?.[0] ?? null;
         const prMissing = Boolean(parsePrRef(ref)) && !this.skip.github && !prs.has(ref) && !unreadPrs.has(ref);
         // A PR this scan could not read keeps its last settled read only.
         const notReady = unreadPrs.has(ref) ? null : notReadyBlocker(prs.get(ref));
-        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady, now: this.now() });
+        const qLedger = question.threadKey ? store.ledgerFor(question.threadKey) : null;
+        const retriesExhausted = Boolean(
+          qLedger
+          && (qLedger.attemptsWithoutProgress ?? 0) >= (config.limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress)
+        );
+        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady, now: this.now(), retriesExhausted });
         if (reason) {
           store.resolveQuestion(question.id, reason);
           this.resolveOutreach(question, "resolved", "dismissed");

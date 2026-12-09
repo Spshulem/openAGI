@@ -361,7 +361,7 @@ export function isQuestionLiveForDeck(question, row, prefs) {
   if (!question || question.status !== "open") return false;
   if (row?.muted) return false;
   const prRef = question.prRef ?? row?.prRef ?? null;
-  if (row?.pr?.state && SETTLED_PR.has(row.pr.state) && (question.kind === "ready" || question.mergeAsk || isMergeReadyQuestion(question, row, prRef))) {
+  if (row?.pr?.state && SETTLED_PR.has(row.pr.state) && (question.kind === "ready" || question.kind === "session-error" || question.mergeAsk || isMergeReadyQuestion(question, row, prRef))) {
     return false;
   }
   if (question.kind === "agent-ask" && !question.mergeAsk && row) {
@@ -439,13 +439,32 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
     };
   }
 
-  if (question.kind === "completed" || question.kind === "session-error") {
+  if (question.kind === "completed") {
     const isPaseo = Boolean(parsePaseoThreadKey(question.threadKey ?? row?.key));
     const extraActions = isPaseo
       ? [{ op: "archive_session", label: "Archive Chat…", value: "archive_session", destructive: true }]
       : [];
     return {
       primaryAction: { op: "open_chat", label: "View Chat", value: "open thread", destructive: false },
+      secondaryAction: { ...DISMISS_ACTION },
+      extraActions
+    };
+  }
+
+  if (question.kind === "session-error") {
+    const threadKey = question.threadKey ?? row?.key ?? null;
+    const isPaseo = Boolean(parsePaseoThreadKey(threadKey));
+    const extraActions = [];
+    if (threadKey) {
+      extraActions.push({ op: "open_chat", label: "View Chat", value: "open thread", destructive: false });
+    }
+    if (isPaseo) {
+      extraActions.push({ op: "archive_session", label: "Archive Chat…", value: "archive_session", destructive: true });
+    }
+    return {
+      primaryAction: threadKey
+        ? { op: "answer", label: "Retry session", value: "Retry the previous step and continue toward the goal.", destructive: false }
+        : { op: "open_chat", label: "View Chat", value: "open thread", destructive: false },
       secondaryAction: { ...DISMISS_ACTION },
       extraActions
     };
@@ -529,7 +548,11 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
 function activeReviewBrief(question) {
   const rb = question?.reviewBrief;
   if (!rb || typeof rb !== "object") return null;
-  return (question?.reviewedAt || rb.deterministic === true) ? rb : null;
+  if (!(question?.reviewedAt || rb.deterministic === true)) return null;
+  if (typeof rb.recommendation === "string" && /inspect the error details or retry in paseo\.?/i.test(rb.recommendation)) {
+    return { ...rb, recommendation: "Retry the session or inspect the error details in chat." };
+  }
+  return rb;
 }
 
 const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|resume(?:\s+working)?\.?$|yes\.?$|no\.?$|ok(?:ay)?\.?$|go ahead\.?$|proceed\.?$|status\??$|what(?:'s| is) the status\??$|done\.?$|got it\.?$|allow\.?$)/i;

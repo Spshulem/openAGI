@@ -370,7 +370,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     if (!answer || answer.length > ANSWER_MAX) return fail(400, "Pick one of the question's options.");
     if (!open) return fail(404, "No open question with that id.");
     const options = Array.isArray(open.options) ? open.options : [];
-    if (answer !== "dismiss" && !options.includes(answer)) return fail(400, "Pick one of the question's options.");
+    const isSessionErrorRetry = open.kind === "session-error"
+      && Boolean(open.threadKey)
+      && (answer === "Retry session" || answer === "Retry the previous step and continue toward the goal.");
+    if (answer !== "dismiss" && !isSessionErrorRetry && !options.includes(answer)) return fail(400, "Pick one of the question's options.");
     if (answer === "Answer question" && typeof body.clarification === "string" && body.clarification.length > 2000) {
       return fail(400, "Provide a clarification of 1 to 2000 characters.");
     }

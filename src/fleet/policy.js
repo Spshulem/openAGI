@@ -1001,7 +1001,7 @@ function sameBlockerSet(a, b) {
 
 // A blocker shared with every PR: main's own health check red here. A
 // required gate is named by its label, any other red check by "CI red:".
-function sharedBlocker(blocker, pr) {
+export function sharedBlocker(blocker, pr) {
   const text = String(blocker ?? "");
   const gates = pr?.gates ?? [];
   const gate = gates.find((item) => text.startsWith(`${item.label || item.name} `));

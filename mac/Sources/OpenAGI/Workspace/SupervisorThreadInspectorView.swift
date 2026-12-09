@@ -343,6 +343,17 @@ struct SupervisorThreadInspectorView: View {
       showConversation = false
       showPlanDetails = false
       expandedDecision = false
+      replyFeedback = nil
+      inlineAnswerDraft = nil
+      pendingAdminMerge = nil
+    }
+    .onChange(of: resolvedQuestion?.id) { _, _ in
+      replyFeedback = nil
+      inlineAnswerDraft = nil
+      pendingAdminMerge = nil
+    }
+    .onChange(of: directThreadKey) { _, _ in
+      replyFeedback = nil
       inlineAnswerDraft = nil
       pendingAdminMerge = nil
     }

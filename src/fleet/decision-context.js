@@ -938,7 +938,9 @@ export function buildDecisionContext({
   }
   const rec = supplied?.recommendation
     || prose(recommendation, 600)
-    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 600) : null)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation
+      ? prose(String(reviewBrief.recommendation).replace(/Inspect the error details or retry in Paseo\.?/i, "Retry the session or inspect the error details in chat."), 600)
+      : null)
     || null;
 
   const sources = [];

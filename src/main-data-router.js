@@ -30,6 +30,16 @@ export function isMainDataRoute(method, pathname, searchParams = null) {
     || pathname === "/coding/api/export"
     || /^\/drafts\/[^/]+\/(approve|discard|stop-asking|send)$/.test(pathname)
     || /^\/proactive\/suggestions\/[^/]+\/(accept|reject|dismiss)$/.test(pathname))) return true;
+  // Every /fleet/api/* request belongs to main's FleetSupervisor. A paired
+  // worker must never fall through to its own stale local fleet state.json on
+  // any /fleet/api/* endpoint (main still enforces auth, actor, and scope on
+  // the forwarded credential).
+  if (typeof pathname === "string"
+    && pathname.startsWith("/fleet/api/")
+    && !pathname.includes("..")
+    && !pathname.includes("//")) {
+    return true;
+  }
   // Main authenticates the phone and selects the configured fleet computer.
   // Hardware capabilities still belong to this worker.
   return isMobileRouteAllowed(method, pathname)
@@ -56,7 +66,7 @@ export function mainDataTimeout(method, pathname, timeoutMs = 15_000) {
   if (pathname === "/settings/models/test") return Math.max(timeoutMs, 90_000);
   if (pathname.startsWith("/coding/api/import/") || pathname === "/coding/api/export") return Math.max(timeoutMs, 180_000);
   if (pathname.startsWith("/fleet/api/")) {
-    const delivering = /^\/fleet\/api\/(send|click|route|cards\/[^/]+\/act|apps\/[^/]+\/[^/]+|questions\/[^/]+|actions\/[^/]+\/send|threads\/[^/]+\/push)$/;
+    const delivering = /^\/fleet\/api\/(send|click|route|cards\/[^/]+\/(?:act|admin-merge)|apps\/[^/]+\/[^/]+|questions\/[^/]+(?:\/answer)?|actions\/[^/]+\/send|threads\/[^/]+\/push)$/;
     return Math.max(timeoutMs, method === "POST" && delivering.test(pathname) ? 300_000 : 120_000);
   }
   return timeoutMs;
