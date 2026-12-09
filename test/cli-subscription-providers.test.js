@@ -163,3 +163,32 @@ test("createModelProvider selects claude-cli and codex-cli when preferred and co
   const x = createModelProvider({ preferred: "codex-cli", mobile: false, codexCli: { env: { PATH: binDir }, homeDir: dir } });
   assert.equal(x.name, "codex-cli");
 });
+
+test("ClaudeCliProvider spills large system prompts (>=32KB) to --system-prompt-file to prevent spawn E2BIG", async () => {
+  let seenArgs = null;
+  let fileContentDuringRun = null;
+  let promptFilePath = null;
+  const bigInstructions = "X".repeat(40 * 1024);
+  const provider = new ClaudeCliProvider({
+    bin: "/fake/claude",
+    run: async (_cmd, args) => {
+      seenArgs = args;
+      const idx = args.indexOf("--system-prompt-file");
+      if (idx >= 0) {
+        promptFilePath = args[idx + 1];
+        fileContentDuringRun = fs.readFileSync(promptFilePath, "utf8");
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "OK", tool_calls: [] } }),
+        stderr: ""
+      };
+    }
+  });
+  const res = await provider.generate({ input: "ping", instructions: bigInstructions, messages: [] });
+  assert.equal(res.text, "OK");
+  assert.ok(seenArgs.includes("--system-prompt-file"), "must use --system-prompt-file for >=32KB prompts");
+  assert.ok(!seenArgs.includes("--system-prompt"), "must not pass huge system prompt inline on argv");
+  assert.ok(fileContentDuringRun && fileContentDuringRun.includes(bigInstructions));
+  assert.equal(fs.existsSync(promptFilePath), false, "temp prompt file must be cleaned up after turn");
+});

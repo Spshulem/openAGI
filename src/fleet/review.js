@@ -664,6 +664,16 @@ export function createClaudeReview({ config, run, env, model }) {
   const timeoutMs = config?.review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
   return async function runClaude({ system, prompt, schema }) {
     try { if (cwd) ensureDir(cwd); } catch { /* the run surfaces a real failure */ }
+    let sysTempDir = null;
+    let systemArgs;
+    if (Buffer.byteLength(String(system ?? ""), "utf8") >= 32 * 1024) {
+      sysTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-review-sys-"));
+      const sysPath = path.join(sysTempDir, "system-prompt.txt");
+      fs.writeFileSync(sysPath, String(system ?? ""), { encoding: "utf8", mode: 0o600 });
+      systemArgs = ["--system-prompt-file", sysPath];
+    } else {
+      systemArgs = ["--system-prompt", system];
+    }
     const args = [
       "-p",
       "--safe-mode",
@@ -674,13 +684,17 @@ export function createClaudeReview({ config, run, env, model }) {
       "--strict-mcp-config",
       "--permission-mode", "dontAsk",
       "--no-session-persistence",
-      "--system-prompt", system
+      ...systemArgs
     ];
     let result;
     try {
       result = await run(config?.bins?.claude ?? "claude", args, { cwd: cwd ?? undefined, env: fleetChildEnv(env, { bins: config?.bins }), timeoutMs, input: prompt, maxBytes: OUTPUT_MAX_BYTES });
     } catch (error) {
       result = { code: null, stdout: "", stderr: "", timedOut: false, error: error?.message ?? String(error) };
+    } finally {
+      if (sysTempDir) {
+        try { fs.rmSync(sysTempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
     if (result?.timedOut) throw new Error(`review timed out after ${Math.round(timeoutMs / 1000)}s`);
     const parsed = parseResult(result?.stdout);
