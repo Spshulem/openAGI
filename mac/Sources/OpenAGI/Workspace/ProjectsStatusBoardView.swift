@@ -469,14 +469,12 @@ enum ProjectsBoardBuilder {
         waitingCI: proj.counts.waitingCi
       )
 
-      let headline = cleaned(proj.headline)
-        ?? cleaned(proj.monitoringHeadline)
-        ?? proj.activeWork.compactMap { cleaned($0.goal) }.first
-        ?? cleaned(proj.goal)
-        ?? cleaned(matchedH?.goal)
-        ?? enrichedQuestions.first?.title
-        ?? proj.threads.first(where: { $0.state.lowercased() == "running" })?.title
-        ?? proj.threads.first?.title
+      let firstActiveGoal: String? = proj.activeWork.compactMap { cleaned($0.goal) }.first
+      let firstRunningTitle: String? = proj.threads.first(where: { $0.state.lowercased() == "running" })?.title
+      let primaryHeadline: String? = cleaned(proj.headline) ?? cleaned(proj.monitoringHeadline) ?? firstActiveGoal
+      let goalHeadline: String? = cleaned(proj.goal) ?? cleaned(matchedH?.goal)
+      let threadHeadline: String? = enrichedQuestions.first?.title ?? firstRunningTitle ?? proj.threads.first?.title
+      let headline: String? = primaryHeadline ?? goalHeadline ?? threadHeadline
 
       let item = ProjectBoardItem(
         id: canonicalKey,
@@ -563,10 +561,13 @@ enum ProjectsBoardBuilder {
       )
       let latestAt = liveThreads.compactMap { $0.lastActivityAt ?? $0.lastAgentAt }.max()
         ?? hp.themes.flatMap(\.sessions).compactMap(\.lastActivityAt).max()
-      let headline = cleaned(hp.goal)
+      let runningLiveTitle: String? = liveThreads.first(where: { ($0.state ?? "").lowercased() == "running" })?.name
+      let fallbackHeadline: String? =
+        cleaned(hp.goal)
         ?? mappedQuestions.first?.title
-        ?? liveThreads.first(where: { ($0.state ?? "").lowercased() == "running" })?.name
+        ?? runningLiveTitle
         ?? liveThreads.first?.name
+      let headline: String? = fallbackHeadline
 
       itemsByKey[nameKey] = ProjectBoardItem(
         id: nameKey,
