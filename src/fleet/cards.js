@@ -376,6 +376,15 @@ export function isQuestionLiveForDeck(question, row, prefs) {
       if (mergedAfterAsk || isPreMergeActionAsk) return false;
     }
   }
+  // Never surface a bogus "Deployment requires owner approval" goal-gate ask
+  // for a draft or explicitly `[do not merge]` PR (nothing is ready to deploy).
+  if (
+    (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+    && /\bdeployment\s+requires\s+owner\s+approval\b/i.test(`${question.body ?? ""} ${question.title ?? ""}`)
+    && (row?.pr?.isDraft === true || /\[\s*do\s+not\s+merge\s*\]/i.test(String(row?.pr?.title ?? "")))
+  ) {
+    return false;
+  }
   if (question.kind === "agent-ask" && !question.mergeAsk && row) {
     const askedMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
     const agentMs = Date.parse(row.lastAgentAt ?? "");
@@ -648,7 +657,20 @@ function buildCurrentStateSummary(question, row, { kind, prMeta = null, thread =
     return `Stopped on a runtime/tool error${prLabel ? ` (${prLabel})` : ""} — waiting on recovery or your direction.`;
   }
   if (kind === "blocker" || ["stuck", "limit", "open", "deliver"].includes(String(question.kind ?? ""))) {
+    if (prLabel && prMeta?.title) {
+      const draftTag = prMeta.isDraft ? "Draft " : "";
+      const ciTag = ci === "FAILURE" || ci === "ERROR" ? " · CI failing" : (ci === "SUCCESS" ? " · CI green" : "");
+      return `${draftTag}${prLabel} ("${clampText(cleanBriefProse(prMeta.title), 90)}")${ciTag} — blocked pending your decision.`;
+    }
     return `Blocked at an external/environment gate${prLabel ? ` (${prLabel})` : ""} — cannot advance without your unblock.`;
+  }
+  if (prLabel && prMeta?.title) {
+    const draftTag = prMeta.isDraft ? "Draft " : "";
+    const failing = (prMeta?.failingChecks ?? row?.pr?.ci?.failing ?? []).slice(0, 2).join(", ");
+    const ciTag = ci === "FAILURE" || ci === "ERROR"
+      ? ` · CI failing${failing ? ` (${failing})` : ""}`
+      : (ci === "PENDING" || ci === "IN_PROGRESS" ? " · CI running" : (ci === "SUCCESS" ? " · CI green" : ""));
+    return `${draftTag}${prLabel}: ${clampText(cleanBriefProse(prMeta.title), 110)}${ciTag}.`;
   }
   return `Paused at a decision checkpoint${prLabel ? ` (${prLabel})` : ""} — waiting for your call before continuing.`;
 }
@@ -844,7 +866,7 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
   const finalGoal = combinedGoalAndStory || cleanRbContext || fallbackContext;
   return {
     context: finalGoal ? clampText(redactSecrets(finalGoal), 420) : null,
-    currentState: currentState ? clampText(redactSecrets(currentState), 240) : null,
+    currentState: currentState ? clampText(redactSecrets(currentState), 420) : null,
     whatChanged: resolvedWhatChanged ? redactSecrets(resolvedWhatChanged) : null,
     decision: redactSecrets(clampTextLines(resolvedDecision, 1100))
   };
@@ -1092,14 +1114,21 @@ function buildResources(question, row, prRef, { openChat = null, sessionTitle = 
 // Folds the decision context into the brief fields every client already
 // renders (Goal / state / what changed / decision), without dropping what the
 // brief already said, and exposes the structured parts beside them.
+const BOILERPLATE_CURRENT_STATE_RE = /^(?:Paused at a decision checkpoint|Blocked at an external\/environment gate|Stopped on a runtime\/tool error)/i;
+
 function enrichBriefWithDecisionContext(brief, ctx) {
   if (!brief || !ctx) return brief;
   if (!brief.context && ctx.goal) brief.context = clampText(ctx.goal, 420);
-  // "Where it stands" is one short status; the longer source text moves to
-  // details for drill-down instead of being stacked into the summary.
+  // "Where it stands" is factual status; never let generic boilerplate
+  // ("Paused at a decision checkpoint...") stand when we have real status.
   const fullDetails = [brief.whatChanged, ctx.details].filter(Boolean).join("\n\n");
-  if (ctx.status) brief.whatChanged = ctx.status;
-  brief.details = fullDetails ? clampTextLines(fullDetails, 2000) : null;
+  if (ctx.status) {
+    if (!brief.currentState || BOILERPLATE_CURRENT_STATE_RE.test(String(brief.currentState).trim())) {
+      brief.currentState = clampText(ctx.status, 480);
+    }
+    brief.whatChanged = ctx.status;
+  }
+  brief.details = fullDetails ? clampTextLines(fullDetails, 2400) : null;
   // The recovered decision replaces a generic one ("Proceed?"): clients and
   // the Fleet tool read brief.decision, not the context.
   const briefFirstLine = String(brief.decision ?? "").split(/\n/)[0].trim();
@@ -1112,7 +1141,7 @@ function enrichBriefWithDecisionContext(brief, ctx) {
   }
   brief.goal = ctx.goal;
   brief.assignment = ctx.assignment;
-  brief.whereItStands = ctx.status;
+  brief.whereItStands = ctx.status || (brief.currentState && !BOILERPLATE_CURRENT_STATE_RE.test(brief.currentState) ? brief.currentState : null);
   brief.verified = ctx.verified;
   brief.blocked = ctx.blocked;
   brief.options = ctx.options;
@@ -1456,9 +1485,18 @@ export function buildSupervisorCard(
     };
     decisionView.unknowns = (decisionView.unknowns ?? []).filter((u) => !/^(?:Decision|Consequences|Recommendation):/.test(u));
   }
-  const cardOptions = Array.isArray(question.options)
+  const rawCardOptions = Array.isArray(question.options)
     ? question.options.filter((o) => !(questionItems && GROUP_OPTION_RE.test(String(o))))
     : [];
+  // Keep card.options aligned with the recommended option first so clients
+  // that render raw options never highlight an unrecommended choice as primary.
+  const recOptVal = decisionView?.recommendation?.option
+    ? String(decisionView.recommendation.option).toLowerCase()
+    : null;
+  const recOptIdx = recOptVal ? rawCardOptions.findIndex((o) => String(o ?? "").toLowerCase() === recOptVal) : -1;
+  const cardOptions = recOptIdx > 0
+    ? [rawCardOptions[recOptIdx], ...rawCardOptions.slice(0, recOptIdx), ...rawCardOptions.slice(recOptIdx + 1)]
+    : rawCardOptions;
   suggestedReplies = cleanSuggestedReplies(suggestedReplies, decisionView);
   for (const field of ["context", "goal", "whatChanged", "whereItStands", "currentState", "decision", "details", "verified", "blocked"]) {
     if (typeof brief[field] === "string" && brief[field]) brief[field] = cleanDecisionProse(brief[field], { max: field === "details" ? 2400 : 1100, keepLines: true }) ?? brief[field];

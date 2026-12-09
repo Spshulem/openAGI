@@ -973,7 +973,10 @@ export function withDeliveryOutcome(delivery) {
 export function clampText(value, max) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   if (!max || text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  const cut = text.slice(0, Math.max(0, max - 1));
+  const at = cut.lastIndexOf(" ");
+  const snapped = at > max * 0.65 ? cut.slice(0, at) : cut;
+  return `${snapped.replace(/[\s,;:]+$/, "").trimEnd()}…`;
 }
 
 const SECRET_PATTERNS = [

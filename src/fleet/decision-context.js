@@ -307,10 +307,10 @@ function buildStatus({ recentMessages, supplied, fallbacks, avoid, nowMs }) {
     if (avoid.some((a) => a && similar(sentence, a))) continue;
     if (out.some((kept) => similar(sentence, kept))) continue;
     out.push(/[.!?…:)]$/.test(sentence) ? sentence : `${sentence}.`);
-    if (out.length === 2) break;
+    if (out.length === 3) break;
   }
   if (!out.length) return null;
-  let text = clampText(out.join(" "), 260);
+  let text = clampText(out.join(" "), 480);
   if (atMs !== null && Number.isFinite(nowMs) && nowMs - atMs > LAST_KNOWN_MS) {
     text = `Last known (${shortDate(atMs)}): ${text}`;
   }
@@ -664,8 +664,17 @@ const OPTION_CONSEQUENCES = [
     }
     return what;
   }],
+  [/^(?:go ahead|proceed|continue)$/i, (c) => {
+    const target = c.prName ? `${c.isDraft ? "draft " : ""}${c.prName}` : "the proposed next step";
+    const summary = c.decisionSummary ? ` (${clampText(c.decisionSummary, 100)})` : "";
+    return `Instructs the agent to move forward on ${target}${summary} now.`;
+  }],
+  [/^(?:unblocked\s*[—–-]\s*resume|unblocked)$/i, (c) => `Tells the agent the blocker on ${c.prName ?? "this task"} is cleared so it resumes work.`],
   [/^(?:deny|no)$/i, () => "The agent skips that step and stays paused until it hears how else to proceed."],
-  [/^(?:later|wait|hold(?: off)?)$/i, () => "Nothing changes now; this stays open and the agent stays paused."],
+  [/^(?:later|wait|hold(?: off)?)$/i, (c) => {
+    const target = c.prName ? `${c.isDraft ? "draft " : ""}${c.prName}` : "this work";
+    return `Keeps ${target} paused with no changes or merge until you decide or checks are ready.`;
+  }],
   [/^snooze$/i, () => "Nothing changes now; this goal is out of view until the snooze ends, then comes back."],
   [/^(?:skip|dismiss)$/i, () => "This ask closes without an answer; the agent is not told to continue."],
   [/^resume (?:existing )?owner$/i, (c) => `${c.ownerName ? `${c.ownerName} is` : "The owning session is"} sent back to finish the remaining work.`],
@@ -816,7 +825,8 @@ export function buildDecisionContext({
   if (supplied?.changed) changedParts.push(supplied.changed);
   if (prName && prTitle) {
     const stat = Number.isFinite(prMeta?.additions) && Number.isFinite(prMeta?.deletions) ? ` (+${prMeta.additions}/-${prMeta.deletions})` : "";
-    changedParts.push(`${prName} "${prTitle}"${stat}.`);
+    const draftLabel = prMeta?.isDraft ? "Draft " : "";
+    changedParts.push(`${draftLabel}${prName} "${prTitle}"${stat}.`);
   }
   if (reviewBrief?.whatChanged) changedParts.push(prose(reviewBrief.whatChanged, 600));
   else if (followUp?.lastMeaningfulProgress?.summary) changedParts.push(`Last progress: ${prose(followUp.lastMeaningfulProgress.summary, 600)}`);
@@ -907,6 +917,9 @@ export function buildDecisionContext({
 
   const consequenceCtx = {
     prName: prName ?? null,
+    prTitle: prTitle ?? null,
+    isDraft: Boolean(prMeta?.isDraft),
+    decisionSummary: decision ? prose(decision, 140) : null,
     command: permission?.command ?? null,
     cwd: permission?.cwd ?? null,
     ownerName: prose(followUp?.owner?.label, 60),
