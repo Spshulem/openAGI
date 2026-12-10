@@ -15,6 +15,14 @@ final class StoreScreenshotTests: XCTestCase {
         "-appearance.accentPalette", "emerald"
     ]
 
+    private static let lightArgs = [
+        "--store-screenshots",
+        "-AppleInterfaceStyle", "Light",
+        "-appearance.theme", "light",
+        "-appearance.surfaceSchema", "pure_white",
+        "-appearance.accentPalette", "emerald"
+    ]
+
     private func capture(_ name: String, app: XCUIApplication) {
         // Let iOS 27 Liquid Glass toolbar/sheet transitions settle before capture.
         RunLoop.current.run(until: Date().addingTimeInterval(0.75))
@@ -28,12 +36,22 @@ final class StoreScreenshotTests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
-    private func tab(_ title: String, app: XCUIApplication) {
+    private func tab(_ title: String, verifyNavBar: Bool = true, app: XCUIApplication) {
         let regular = app.tabBars.buttons[title]
         let target = regular.exists ? regular : app.buttons[title].firstMatch
         XCTAssertTrue(target.waitForExistence(timeout: 10), "Missing tab \(title)")
         target.tap()
-        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 8), "Navigation bar \(title) did not appear")
+        if verifyNavBar {
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 8), "Navigation bar \(title) did not appear")
+        }
+    }
+
+    private func dismissKeyboardTipIfPresent(app: XCUIApplication, timeout: TimeInterval = 0) {
+        let continueButton = app.buttons["Continue"].firstMatch
+        let appeared = timeout > 0 ? continueButton.waitForExistence(timeout: timeout) : continueButton.exists
+        if appeared && continueButton.isHittable {
+            continueButton.tap()
+        }
     }
 
     private func tapRow(_ id: String, in containerID: String, app: XCUIApplication) {
@@ -121,6 +139,7 @@ final class StoreScreenshotTests: XCTestCase {
         let searchInput = app.textFields["mobile-search-input"].firstMatch
         if searchInput.waitForExistence(timeout: 8) {
             searchInput.tap()
+            dismissKeyboardTipIfPresent(app: app, timeout: 1.5)
             searchInput.typeText("cache")
         }
         let searchHit = app.descendants(matching: .any).matching(
@@ -130,6 +149,7 @@ final class StoreScreenshotTests: XCTestCase {
             searchHit.waitForExistence(timeout: 12),
             "Unified search results did not load"
         )
+        dismissKeyboardTipIfPresent(app: app)
         capture("04-coding-search", app: app)
         let cancelSearch = app.buttons["mobile-search-cancel"].firstMatch
         if cancelSearch.exists && cancelSearch.isHittable {
@@ -197,5 +217,61 @@ final class StoreScreenshotTests: XCTestCase {
         XCTAssertTrue(onboardingApp.buttons["setup-on-phone"].waitForExistence(timeout: 5))
         XCTAssertTrue(onboardingApp.buttons["setup-server"].exists)
         capture("07-onboarding", app: onboardingApp)
+        onboardingApp.terminate()
+    }
+
+    func testCaptureAppStore12LightThemeScreens() {
+        continueAfterFailure = false
+
+        // 08: Today Brief in Light mode (OpenAGI Pulse + Live Projects)
+        let app = XCUIApplication()
+        app.launchArguments = Self.lightArgs + ["--store-fleet"]
+        app.launch()
+
+        tab("Today", app: app)
+        XCTAssertTrue(
+            app.staticTexts["OpenAGI Pulse"].waitForExistence(timeout: 12),
+            "OpenAGI Pulse card did not load on Today"
+        )
+        XCTAssertTrue(
+            element("today-all-projects-button", app: app).waitForExistence(timeout: 10),
+            "Live Projects card did not load on Today"
+        )
+        capture("08-today-light", app: app)
+
+        // 09: Supervisor + Needs You decision card + Voice composer button in Light mode
+        // Note: Do not tap `supervisor-voice-start` on Simulator because ChatView.startVoice()
+        // invokes AVAudioApplication.requestRecordPermission() (blocking TCC mic alert) and
+        // opens a live AVAudioEngine + WebSocket to the fictional hub URL.
+        tab("Chat", verifyNavBar: false, app: app)
+        let deck = element("supervisor-card-deck", app: app)
+        if !deck.waitForExistence(timeout: 12) {
+            let expand = element("supervisor-expand-deck", app: app)
+            if expand.waitForExistence(timeout: 5) && expand.isHittable {
+                expand.tap()
+            }
+        }
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "PR #412")).firstMatch.waitForExistence(timeout: 15),
+            "Supervisor Needs You card did not appear in Light mode"
+        )
+        XCTAssertTrue(
+            app.buttons["supervisor-voice-start"].firstMatch.waitForExistence(timeout: 5),
+            "Supervisor Voice Mode button did not appear in composer"
+        )
+        capture("09-supervisor-light", app: app)
+        app.terminate()
+
+        // 10: Personal On-Device Agent with Apple Intelligence in Light mode
+        let localApp = XCUIApplication()
+        localApp.launchArguments = Self.lightArgs + ["--store-local-agent"]
+        localApp.launch()
+        XCTAssertTrue(
+            localApp.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Apple Intelligence")).firstMatch.waitForExistence(timeout: 15),
+            "On-device Apple Intelligence chat did not appear in Light mode"
+        )
+        XCTAssertTrue(element("chat-composer", app: localApp).waitForExistence(timeout: 5), "Chat composer missing")
+        capture("10-local-light", app: localApp)
+        localApp.terminate()
     }
 }
