@@ -1203,6 +1203,74 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetPortfolio.self, from: data)
     }
 
+    public func fleetRequests(limit: Int = 80, status: String? = nil) async throws -> FleetOwnerRequestsSnapshot {
+        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200)))]
+        if let status, !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "status", value: status.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/requests", method: "GET", queryItems: items)
+        request.timeoutInterval = 25
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(FleetOwnerRequestsSnapshot.self, from: data)
+    }
+
+    public func updateFleetRequestStatus(id: String, status: String) async throws {
+        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStatus = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty, !cleanStatus.isEmpty else { throw DaemonError.malformedResponse }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_.")
+        let encodedID = cleanID.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanID
+        var request = try authorizedRequest(path: "/fleet/api/requests/\(encodedID)/status", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["status": cleanStatus])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        _ = try await perform(request)
+    }
+
+    public func updateProjectMeta(name: String, pinned: Bool? = nil, approvedDone: Bool? = nil) async throws {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { throw DaemonError.malformedResponse }
+        var body: [String: Any] = ["name": cleanName]
+        if let pinned { body["pinned"] = pinned }
+        if let approvedDone { body["approvedDone"] = approvedDone }
+        var request = try authorizedRequest(path: "/fleet/api/projects", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        _ = try await perform(request)
+    }
+
+    public func supervisorReasoningEffort(conversationID: String = "main") async throws -> SupervisorReasoningEffortState {
+        let items = conversationID == "main" ? [] : [URLQueryItem(name: "conversationId", value: conversationID)]
+        var request = try authorizedRequest(path: "/conversations/supervisor/reasoning-effort", method: "GET", queryItems: items)
+        request.timeoutInterval = 15
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(SupervisorReasoningEffortState.self, from: data)
+    }
+
+    public func setSupervisorReasoningEffort(_ effort: String?, conversationID: String = "main") async throws -> SupervisorReasoningEffortState {
+        var body: [String: Any] = [:]
+        if let raw = effort?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           raw.lowercased() != "default",
+           raw.lowercased() != "reset",
+           raw.lowercased() != "auto" {
+            body["effort"] = raw.lowercased()
+        } else {
+            body["effort"] = NSNull()
+        }
+        if conversationID != "main" {
+            body["conversationId"] = conversationID
+        }
+        var request = try authorizedRequest(path: "/conversations/supervisor/reasoning-effort", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(SupervisorReasoningEffortState.self, from: data)
+    }
+
     public func fleetUpsertProject(name: String, theme: String? = nil) async throws {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { throw DaemonError.malformedResponse }

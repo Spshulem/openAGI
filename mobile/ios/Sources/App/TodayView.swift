@@ -10,6 +10,7 @@ struct TodayView: View {
     @State private var settingsShown = false
     @State private var searchShown = false
     @State private var showingProjectsBoard = false
+    @State private var showingRequestsSheet = false
 
     private var isUITesting: Bool {
         ProcessInfo.processInfo.arguments.contains("--ui-testing")
@@ -169,7 +170,8 @@ struct TodayView: View {
                 async let todaySync: Void = model.refreshToday()
                 async let fleetSync: Void = model.refreshFleet()
                 async let portfolioSync: Void = model.refreshPortfolio()
-                _ = await (todaySync, fleetSync, portfolioSync)
+                async let requestsSync: Void = model.refreshRequests()
+                _ = await (todaySync, fleetSync, portfolioSync, requestsSync)
             }
             .navigationDestination(isPresented: $showingProjectsBoard) {
                 ProjectsStatusBoardView()
@@ -210,6 +212,10 @@ struct TodayView: View {
             }
             .sheet(isPresented: $searchShown) {
                 MobileSearchSheet()
+                    .environment(model)
+            }
+            .sheet(isPresented: $showingRequestsSheet) {
+                OwnerRequestsSheet()
                     .environment(model)
             }
         }
@@ -321,12 +327,40 @@ struct TodayView: View {
         let board = projectsBoardSnapshot
         let allProjects = board.projects
         let inlineProjects = Array(allProjects.prefix(6))
+        let openRequestsCount = model.latestFleetRequests?.openCount ?? 0
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("Live Projects", systemImage: "folder")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.muted)
                 Spacer()
+                Button {
+                    showingRequestsSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(openRequestsCount > 0 ? "Requests (\(openRequestsCount))" : "Requests")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                    }
+                    .foregroundStyle(openRequestsCount > 0 ? Theme.caution : Theme.ink)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        openRequestsCount > 0 ? Theme.caution.opacity(0.12) : Theme.surfaceFill,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            openRequestsCount > 0 ? Theme.caution.opacity(0.32) : Theme.edge,
+                            lineWidth: Theme.hairlineWidth
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("today-requests-button")
+
                 Button {
                     showingProjectsBoard = true
                 } label: {
@@ -339,6 +373,7 @@ struct TodayView: View {
                     .foregroundStyle(accentPalette.color)
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .accessibilityIdentifier("today-all-projects-button")
             }
 
@@ -347,18 +382,18 @@ struct TodayView: View {
                     Text("\(board.pinnedCount) pinned")
                         .foregroundStyle(board.pinnedCount > 0 ? Theme.ink : Theme.muted)
                     Text("·").foregroundStyle(Theme.muted.opacity(0.55))
-                    Text("\(board.workingCount) working")
-                        .foregroundStyle(board.workingCount > 0 ? accentPalette.color : Theme.muted)
+                    Text("\(board.movingForwardCount) moving")
+                        .foregroundStyle(board.movingForwardCount > 0 ? accentPalette.color : Theme.muted)
                     Text("·").foregroundStyle(Theme.muted.opacity(0.55))
-                    Text("\(board.needsYouCount) needs you")
-                        .foregroundStyle(board.needsYouCount > 0 ? Theme.caution : Theme.muted)
+                    Text("\(board.waitingOnYouCount) waiting on you")
+                        .foregroundStyle(board.waitingOnYouCount > 0 ? Theme.caution : Theme.muted)
                     Text("·").foregroundStyle(Theme.muted.opacity(0.55))
                     Text("\(board.blockedCount) blocked")
                         .foregroundStyle(board.blockedCount > 0 ? Theme.alert : Theme.muted)
                 }
                 .font(.caption2.weight(.medium).monospacedDigit())
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
             }
 
             if inlineProjects.isEmpty {
@@ -427,12 +462,10 @@ struct TodayView: View {
                                                 .background((priority == "ASAP" ? Theme.alert : Theme.caution).opacity(0.14), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
                                         }
                                     }
-                                    if let headline = project.headline, !headline.isEmpty {
-                                        Text(headline)
-                                            .font(.caption2)
-                                            .foregroundStyle(Theme.muted)
-                                            .lineLimit(1)
-                                    }
+                                    Text(project.stageReason)
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.muted)
+                                        .lineLimit(1)
                                 }
                                 Spacer(minLength: 6)
                                 previewStatusLabel(for: project)
@@ -485,27 +518,19 @@ struct TodayView: View {
 
     @ViewBuilder
     private func previewStatusLabel(for project: ProjectBoardItem) -> some View {
-        switch project.status {
-        case .needsYou:
-            Text(project.needsYouCount > 0 ? "\(project.needsYouCount) needs you" : "Needs You")
+        switch project.stage {
+        case .waitingOnYou:
+            Text(project.totalNeedsYou > 0 ? "\(project.totalNeedsYou) waiting" : (project.blockedCount > 0 ? "\(project.blockedCount) blocked" : "Waiting"))
                 .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Theme.caution)
-        case .blocked:
-            Text(project.blockedCount > 0 ? "\(project.blockedCount) blocked" : "Blocked")
-                .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Theme.alert)
-        case .working:
-            Text(project.runningCount > 0 ? "\(project.runningCount) working" : "Working")
+                .foregroundStyle(project.blockedCount > 0 && project.totalNeedsYou == 0 ? Theme.alert : Theme.caution)
+        case .movingForward:
+            Text(project.runningCount > 0 ? "\(project.runningCount) moving" : (project.waitingCiCount > 0 ? "\(project.waitingCiCount) CI" : "Moving"))
                 .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(accentPalette.color)
-        case .waitingCI:
-            Text(project.waitingCiCount > 0 ? "\(project.waitingCiCount) CI" : "Waiting CI")
-                .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
-        case .quiet:
-            Text(project.totalThreads > 0 ? "\(project.totalThreads) chats" : "Quiet")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(Theme.muted)
+        case .done:
+            Text("100% Done")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.green)
         }
     }
 

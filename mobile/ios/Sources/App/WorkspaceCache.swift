@@ -12,6 +12,7 @@ struct WorkspaceSnapshot: Codable, Sendable, Equatable {
     var fleetState: FleetState?
     var fleetHierarchy: FleetHierarchyResponse?
     var fleetPortfolio: FleetPortfolio?
+    var fleetRequests: FleetOwnerRequestsSnapshot?
     var fleetFetchedAt: Date?
 
     init(
@@ -23,6 +24,7 @@ struct WorkspaceSnapshot: Codable, Sendable, Equatable {
         fleetState: FleetState? = nil,
         fleetHierarchy: FleetHierarchyResponse? = nil,
         fleetPortfolio: FleetPortfolio? = nil,
+        fleetRequests: FleetOwnerRequestsSnapshot? = nil,
         fleetFetchedAt: Date? = nil
     ) {
         self.tasks = tasks
@@ -33,12 +35,13 @@ struct WorkspaceSnapshot: Codable, Sendable, Equatable {
         self.fleetState = fleetState
         self.fleetHierarchy = fleetHierarchy
         self.fleetPortfolio = fleetPortfolio
+        self.fleetRequests = fleetRequests
         self.fleetFetchedAt = fleetFetchedAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case tasks, tasksFetchedAt, pendingActions, clarifications, inboxFetchedAt
-        case fleetState, fleetHierarchy, fleetPortfolio, fleetFetchedAt
+        case fleetState, fleetHierarchy, fleetPortfolio, fleetRequests, fleetFetchedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -51,6 +54,7 @@ struct WorkspaceSnapshot: Codable, Sendable, Equatable {
         fleetState = try c.decodeIfPresent(FleetState.self, forKey: .fleetState)
         fleetHierarchy = try c.decodeIfPresent(FleetHierarchyResponse.self, forKey: .fleetHierarchy)
         fleetPortfolio = try c.decodeIfPresent(FleetPortfolio.self, forKey: .fleetPortfolio)
+        fleetRequests = try c.decodeIfPresent(FleetOwnerRequestsSnapshot.self, forKey: .fleetRequests)
         fleetFetchedAt = try c.decodeIfPresent(Date.self, forKey: .fleetFetchedAt)
     }
 }

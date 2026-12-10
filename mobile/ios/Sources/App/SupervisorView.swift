@@ -125,7 +125,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, search
+        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, search, requests
         var id: String { rawValue }
     }
 
@@ -421,7 +421,7 @@ struct SupervisorView: View {
             .animation(.spring(duration: 0.25), value: toastBanner?.id)
             .toolbar {
                 if !isUITesting {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItemGroup(placement: .topBarLeading) {
                         Button {
                             model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
                         } label: {
@@ -431,6 +431,23 @@ struct SupervisorView: View {
                         }
                         .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
                         .accessibilityIdentifier("supervisor-projects-toolbar-button")
+
+                        Button {
+                            activeSheet = .requests
+                        } label: {
+                            let openCount = model.latestFleetRequests?.openCount ?? 0
+                            HStack(spacing: 3) {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: Theme.iconSize, weight: .regular))
+                                if openCount > 0 {
+                                    Text("\(openCount)")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                }
+                            }
+                            .foregroundStyle(openCount > 0 ? Theme.caution : Theme.muted)
+                        }
+                        .accessibilityLabel("Requests")
+                        .accessibilityIdentifier("supervisor-requests-toolbar-button")
                     }
                 }
                 // One home per destination: Conversations and Sessions here;
@@ -525,6 +542,11 @@ struct SupervisorView: View {
                 openDirectConversation(resolved)
             }
         }
+        .onChange(of: model.requestedScrollToServerMessageID, initial: true) { _, serverID in
+            guard let serverID, !serverID.isEmpty else { return }
+            model.requestedScrollToServerMessageID = nil
+            jumpToSupervisorMessage(serverID: serverID)
+        }
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(state?.running == true ? 5 : 25))
@@ -617,6 +639,22 @@ struct SupervisorView: View {
             case .search:
                 MobileSearchSheet()
                     .environment(model)
+            case .requests:
+                OwnerRequestsSheet(
+                    onOpenThread: { threadKey in
+                        activeSheet = nil
+                        let resolved = resolveDirectThread(forKey: threadKey)
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
+                            openDirectConversation(resolved)
+                        }
+                    },
+                    onJumpInSupervisor: { messageID in
+                        activeSheet = nil
+                        jumpToSupervisorMessage(serverID: messageID)
+                    }
+                )
+                .environment(model)
             case .board, .sessions:
                 ActiveSessionsSheet(
                     state: state,
@@ -902,6 +940,10 @@ struct SupervisorView: View {
                                 model.requestedOpenThreadKey = threadKey
                             }
                             model.workspaceChannel = .needsYou
+                        },
+                        onOpenThread: { threadKey in
+                            let resolved = resolveDirectThread(forKey: threadKey)
+                            openDirectConversation(resolved)
                         }
                     )
                 } else if projectsSegment == 1 {
@@ -1357,6 +1399,13 @@ struct SupervisorView: View {
                 Label("Model: \(modelActiveLabel)", systemImage: "cpu")
             }
             .accessibilityIdentifier("supervisor-quick-model-pill")
+
+            Menu {
+                reasoningEffortMenuItems
+            } label: {
+                Label("Effort: \(reasoningEffortActiveLabel)", systemImage: "brain")
+            }
+            .accessibilityIdentifier("supervisor-quick-effort-menu")
 
             Button("Preferences", systemImage: "slider.horizontal.3") {
                 activeSheet = .preferences
@@ -1941,6 +1990,74 @@ struct SupervisorView: View {
         }
     }
 
+    private var reasoningEffortActiveLabel: String {
+        if model.isUpdatingSupervisorReasoningEffort { return "Updating…" }
+        return model.supervisorReasoningEffort?.displayLabel ?? "Default"
+    }
+
+    private var reasoningEffortOptions: [String] {
+        let serverOptions = model.supervisorReasoningEffort?.options ?? []
+        return serverOptions.isEmpty ? SupervisorReasoningEffortState.defaultOptions : serverOptions
+    }
+
+    @ViewBuilder
+    private var reasoningEffortMenuItems: some View {
+        let state = model.supervisorReasoningEffort
+        let currentOverride = state?.effort
+        let isSupported = state?.supported ?? true
+        if !isSupported, let reason = state?.reason, !reason.isEmpty {
+            Text(reason)
+        }
+        Button {
+            Task { await selectSupervisorReasoningEffort(nil) }
+        } label: {
+            let defaultSuffix: String = {
+                if let def = state?.configuredDefault {
+                    return "Default (\(SupervisorReasoningEffortState.label(for: def)))"
+                }
+                return "Default"
+            }()
+            modelMenuRow(defaultSuffix, selected: currentOverride == nil)
+        }
+        .disabled(model.isUpdatingSupervisorReasoningEffort)
+
+        ForEach(reasoningEffortOptions, id: \.self) { opt in
+            Button {
+                Task { await selectSupervisorReasoningEffort(opt) }
+            } label: {
+                modelMenuRow(
+                    SupervisorReasoningEffortState.label(for: opt),
+                    selected: currentOverride?.lowercased() == opt.lowercased()
+                )
+            }
+            .disabled(model.isUpdatingSupervisorReasoningEffort || !isSupported)
+        }
+    }
+
+    private func selectSupervisorReasoningEffort(_ effort: String?) async {
+        let ok = await model.setSupervisorReasoningEffort(effort)
+        if ok {
+            let label = SupervisorReasoningEffortState.label(for: effort)
+            showToast("Supervisor effort: \(label)")
+        } else {
+            showToast("Couldn't update Supervisor reasoning effort.", isError: true)
+        }
+    }
+
+    private func jumpToSupervisorMessage(serverID: String?) {
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
+        directConversationRoute = nil
+        model.workspaceChannel = .general
+        guard let serverID, !serverID.isEmpty else { return }
+        if let match = conversation.messages.first(where: { $0.serverID == serverID }) {
+            selectedMessage = match.id
+        } else if let uuid = UUID(uuidString: serverID) {
+            selectedMessage = uuid
+        }
+    }
+
     private func autonomyBanner(line: String, autonomy: SupervisorAutonomy?) -> some View {
         let latestVetoable = autonomy?.recentActions.first(where: { $0.canVeto && !$0.vetoed })
         return HStack(spacing: 8) {
@@ -2027,7 +2144,7 @@ struct SupervisorView: View {
                         .padding(.horizontal, 12)
                 }
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 SupervisorRecipientLine(
                     recipient: recipient,
                     droppedTitle: droppedCardTitle,
@@ -2040,11 +2157,58 @@ struct SupervisorView: View {
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                supervisorModelComposerPill
+                supervisorEffortComposerPill
                 supervisorDispatchModePill
             }
             .padding(.horizontal, 12)
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
+    }
+
+    private var supervisorModelComposerPill: some View {
+        Menu {
+            modelMenuItems
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(modelActiveLabel)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 4)
+            .background(Theme.surfaceFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel("Model: \(modelActiveLabel)")
+        .accessibilityIdentifier("supervisor-composer-model-pill")
+    }
+
+    private var supervisorEffortComposerPill: some View {
+        let hasOverride = model.supervisorReasoningEffort?.effort != nil
+        return Menu {
+            reasoningEffortMenuItems
+        } label: {
+            HStack(spacing: 3.5) {
+                Text("🧠")
+                    .font(.system(size: 10.5))
+                Text(reasoningEffortActiveLabel)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(hasOverride ? Theme.live : Theme.muted)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 4)
+            .background(Theme.surfaceFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(hasOverride ? Theme.live.opacity(0.45) : Theme.edge, lineWidth: Theme.hairlineWidth))
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel("Reasoning effort: \(reasoningEffortActiveLabel)")
+        .accessibilityIdentifier("supervisor-composer-effort-pill")
     }
 
     private var supervisorDispatchModePill: some View {
@@ -2365,6 +2529,8 @@ struct SupervisorView: View {
         async let freshPortfolio = try? model.client.fleetPortfolio(limit: 60)
         async let freshBudget = try? model.client.budget()
         async let freshWalkthrough = try? model.client.fleetWalkthrough()
+        async let freshRequests: Void = model.refreshRequests(force: false)
+        async let freshEffort: Void = model.refreshSupervisorReasoningEffort()
         do {
             let fresh = try await model.client.fleetState()
             accept(sequence, fresh)
@@ -2388,6 +2554,7 @@ struct SupervisorView: View {
         if let updatedWalkthrough = await freshWalkthrough {
             walkthrough = updatedWalkthrough
         }
+        _ = await (freshRequests, freshEffort)
         await refreshCatchUp()
         WatchBridge.shared.scheduleSnapshot()
     }
@@ -2443,6 +2610,7 @@ struct SupervisorView: View {
         do {
             modelSettings = try await model.client.updateModelSettings(update)
             statusNote = nil
+            await model.refreshSupervisorReasoningEffort()
             showToast("Switched model to \(modelSettings?.active.model ?? preference)")
         } catch let error as DaemonError {
             statusNote = SupervisorFormat.failureNote(error)

@@ -67,12 +67,20 @@ final class AppModel {
     private(set) var isRefreshingInbox = false
     private(set) var isRefreshingFleet = false
     private(set) var isRefreshingPortfolio = false
+    private(set) var isRefreshingRequests = false
+    private(set) var requestsError: String? = nil
+    private(set) var updatingRequestIDs: Set<String> = []
+    private(set) var updatingProjectNames: Set<String> = []
+    private(set) var supervisorReasoningEffort: SupervisorReasoningEffortState? = nil
+    private(set) var isUpdatingSupervisorReasoningEffort = false
     private let workspaceCache: WorkspaceCache
     @ObservationIgnored private var taskRefreshes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var inboxRefresh: Task<Void, Never>?
     @ObservationIgnored private var fleetRefresh: Task<Void, Never>?
     @ObservationIgnored private var portfolioRefresh: Task<Void, Never>?
     @ObservationIgnored private var portfolioFetchedAt: Date?
+    @ObservationIgnored private var requestsRefresh: Task<Void, Never>?
+    @ObservationIgnored private var requestsFetchedAt: Date?
     @ObservationIgnored private var completionDrainTask: Task<Void, Never>?
 
     // Plain UI state, not persisted -- which tab RootTabView's `TabView` is
@@ -83,6 +91,7 @@ final class AppModel {
     var requestedOpenContextCardID: String? = nil
     var requestedOpenThreadKey: String? = nil
     var requestedDirectConversationThreadKey: String? = nil
+    var requestedScrollToServerMessageID: String? = nil
     var workspaceChannel: iOSWorkspaceChannel = .general
     @ObservationIgnored private var isUpdatingFleetCache = false
     var latestFleetState: FleetState? = nil {
@@ -101,6 +110,12 @@ final class AppModel {
         didSet {
             guard !isUpdatingFleetCache, latestFleetPortfolio != oldValue else { return }
             persistPortfolioSnapshot(latestFleetPortfolio)
+        }
+    }
+    var latestFleetRequests: FleetOwnerRequestsSnapshot? = nil {
+        didSet {
+            guard !isUpdatingFleetCache, latestFleetRequests != oldValue else { return }
+            persistRequestsSnapshot(latestFleetRequests)
         }
     }
     // In-memory cache of coding thread transcripts and session settings so
@@ -146,6 +161,7 @@ final class AppModel {
         self.latestFleetState = cachedWorkspace.fleetState
         self.latestFleetHierarchy = cachedWorkspace.fleetHierarchy
         self.latestFleetPortfolio = cachedWorkspace.fleetPortfolio
+        self.latestFleetRequests = cachedWorkspace.fleetRequests
         self.pendingActionsCount = cachedWorkspace.pendingActions?.count ?? 0
         self.clarificationsCount = cachedWorkspace.clarifications?.count ?? 0
         self.agentChat = ChatConversation(thread: .agent, client: client,
@@ -216,8 +232,10 @@ final class AppModel {
         async let agentTasksRefresh: Void = refreshTasks(queue: .agent, force: true)
         async let fleetSync: Void = refreshFleet(force: true)
         async let portfolioSync: Void = refreshPortfolio(force: true)
+        async let requestsSync: Void = refreshRequests(force: true)
+        async let effortSync: Void = refreshSupervisorReasoningEffort()
         await refreshToday()
-        _ = await (inboxRefresh, tasksRefresh, agentTasksRefresh, fleetSync, portfolioSync)
+        _ = await (inboxRefresh, tasksRefresh, agentTasksRefresh, fleetSync, portfolioSync, requestsSync, effortSync)
     }
 
     func refreshToday() async {
@@ -361,6 +379,115 @@ final class AppModel {
         guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
         workspace.fleetPortfolio = portfolio
         try? workspaceCache.save(workspace)
+    }
+
+    private func persistRequestsSnapshot(_ requests: FleetOwnerRequestsSnapshot?) {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        workspace.fleetRequests = requests
+        try? workspaceCache.save(workspace)
+    }
+
+    func refreshRequests(force: Bool = false) async {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        if let running = requestsRefresh {
+            await running.value
+            return
+        }
+        if !force, latestFleetRequests != nil,
+           let fetchedAt = requestsFetchedAt,
+           Date().timeIntervalSince(fetchedAt) < 25 {
+            return
+        }
+        let running = Task {
+            isRefreshingRequests = true
+            defer {
+                isRefreshingRequests = false
+                requestsRefresh = nil
+            }
+            do {
+                let fresh = try await client.fleetRequests(limit: 80)
+                guard isActive, !Task.isCancelled else { return }
+                requestsFetchedAt = Date()
+                requestsError = nil
+                isUpdatingFleetCache = true
+                latestFleetRequests = fresh
+                isUpdatingFleetCache = false
+                persistRequestsSnapshot(fresh)
+            } catch let error as DaemonError {
+                guard isActive, !Task.isCancelled else { return }
+                switch error {
+                case .server(let code) where code == 404 || code == 503:
+                    requestsError = nil
+                default:
+                    requestsError = InboxLoader.message(for: error)
+                }
+            } catch {
+                guard isActive, !Task.isCancelled else { return }
+                requestsError = nil
+            }
+        }
+        requestsRefresh = running
+        await running.value
+    }
+
+    @discardableResult
+    func updateRequestStatus(id: String, status: String) async -> Bool {
+        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStatus = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isActive, !isOnPhone, !cleanID.isEmpty, !cleanStatus.isEmpty else { return false }
+        guard !updatingRequestIDs.contains(cleanID) else { return false }
+        updatingRequestIDs.insert(cleanID)
+        defer { updatingRequestIDs.remove(cleanID) }
+        do {
+            try await client.updateFleetRequestStatus(id: cleanID, status: cleanStatus)
+            await refreshRequests(force: true)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    func updateProjectMeta(name: String, pinned: Bool? = nil, approvedDone: Bool? = nil) async -> Bool {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isActive, !isOnPhone, !cleanName.isEmpty else { return false }
+        let key = cleanName.lowercased()
+        guard !updatingProjectNames.contains(key) else { return false }
+        updatingProjectNames.insert(key)
+        defer { updatingProjectNames.remove(key) }
+        do {
+            try await client.updateProjectMeta(name: cleanName, pinned: pinned, approvedDone: approvedDone)
+            async let portfolioSync: Void = refreshPortfolio(force: true)
+            async let fleetSync: Void = refreshFleet(force: true)
+            _ = await (portfolioSync, fleetSync)
+            bumpFleetGeneration()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func refreshSupervisorReasoningEffort() async {
+        guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
+        if let fresh = try? await client.supervisorReasoningEffort() {
+            guard isActive else { return }
+            supervisorReasoningEffort = fresh
+        }
+    }
+
+    @discardableResult
+    func setSupervisorReasoningEffort(_ effort: String?) async -> Bool {
+        guard isActive, !isOnPhone, !isUpdatingSupervisorReasoningEffort else { return false }
+        isUpdatingSupervisorReasoningEffort = true
+        defer { isUpdatingSupervisorReasoningEffort = false }
+        do {
+            let updated = try await client.setSupervisorReasoningEffort(effort)
+            guard isActive else { return false }
+            supervisorReasoningEffort = updated
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Inbox badge
@@ -590,6 +717,7 @@ final class AppModel {
         inboxRefresh?.cancel()
         fleetRefresh?.cancel()
         portfolioRefresh?.cancel()
+        requestsRefresh?.cancel()
         completionDrainTask?.cancel()
         stopEventStream()
     }
