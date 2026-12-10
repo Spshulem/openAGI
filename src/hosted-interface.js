@@ -31,6 +31,7 @@ import { vocaleoUi } from "./vocaleo-ui.js";
 import { WorkbenchClient } from "./integrations/workbench-client.js";
 import { createWorkbenchRoute } from "./workbench-routes.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
+import { applySessionReasoningEffort, describeSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createSelfUpdateCapability, isSupervisedLinuxService } from "./self-update.js";
 import { CodingStore } from "./coding/store.js";
@@ -208,7 +209,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
   const workbenchClient = options.workbenchClient ?? runtime.workbench ?? new WorkbenchClient({ dataDir });
   const workbenchRoute = createWorkbenchRoute({ runtime, client: workbenchClient });
-  const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, pendingActions: runtime.pendingActions, dataDir });
+  const getSupervisorChatMessages = () => (runtime.agentHost?.store ?? channels?.agentHost?.store)?.getSession?.("devices:supervisor:main")?.messages ?? [];
+  const fleetRoute = createFleetRoute({
+    supervisor: runtime.fleetSupervisor,
+    pendingActions: runtime.pendingActions,
+    dataDir,
+    getSupervisorChatMessages
+  });
   let codingStore = options.codingStore ?? null;
   let codingLeases = null;
   let codingApprovals = null;
@@ -589,7 +596,6 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     || process.env.OPENAGI_ALLOW_INSECURE_NODE_RELAY === "1";
 
   const events = new EventEmitter();
-  const getSupervisorChatMessages = () => (runtime.agentHost?.store ?? channels?.agentHost?.store)?.getSession?.("devices:supervisor:main")?.messages ?? [];
   const proactiveNow = typeof options.proactiveNow === "function" ? options.proactiveNow : () => Date.now();
   const hubProactiveGuard = createHubProactiveGuard({
     getPreferences: () => runtime.fleetSupervisor?.getState?.()?.preferences ?? {},
@@ -2820,6 +2826,53 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         } catch (error) {
           if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
           throw error;
+        }
+      }
+      if ((method === "GET" || method === "POST") && pathname === "/conversations/supervisor/reasoning-effort") {
+        res.setHeader("Cache-Control", "no-store");
+        if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "forbidden_node" });
+        }
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        const provider = runtime.agentHost?.modelProvider ?? channels?.agentHost?.modelProvider ?? null;
+        if (!store) return sendJson(res, 503, { error: "agent-host-disabled" });
+        if (method === "GET") {
+          try {
+            const conversationId = url.searchParams.get("conversationId") ?? "main";
+            const sessionId = sharedSessionId("supervisor", conversationId);
+            return sendJson(res, 200, describeSessionReasoningEffort({ store, provider, sessionId }));
+          } catch (error) {
+            if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+            throw error;
+          }
+        }
+        const body = await readJsonLimited(req, 8 * 1024);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return sendJson(res, 400, { error: "Send a JSON object with { effort } (string or null to reset)." });
+        }
+        try {
+          const conversationId = typeof body.conversationId === "string" ? body.conversationId : (url.searchParams.get("conversationId") ?? "main");
+          const sessionId = sharedSessionId("supervisor", conversationId);
+          let nextEffort;
+          if (body.effort === null || body.effort === undefined || body.effort === "") {
+            nextEffort = null;
+          } else if (typeof body.effort === "string") {
+            const trimmed = body.effort.trim();
+            nextEffort = (!trimmed || /^(?:default|reset|clear|auto)$/i.test(trimmed)) ? null : trimmed;
+          } else {
+            return sendJson(res, 400, { error: "effort must be a string or null to reset." });
+          }
+          const result = applySessionReasoningEffort({
+            store,
+            provider,
+            sessionId,
+            effort: nextEffort,
+            setBy: requestNodeId ? `owner:node:${requestNodeId}` : "owner"
+          });
+          return sendJson(res, 200, result);
+        } catch (error) {
+          if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+          return sendJson(res, 400, { error: String(error?.message ?? "Could not update reasoning effort.").slice(0, 240) });
         }
       }
       if (method === "POST" && pathname === "/conversations/supervisor/append") {
