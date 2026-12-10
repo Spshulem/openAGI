@@ -240,15 +240,15 @@ function deriveProjectStage(bucket) {
       stageReason: "Confirmed 100% done"
     };
   }
-  if (bucket.pinned === true) {
+  if (bucket.pinned === true || (c.activeWork ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0) {
     return {
       stage: "waiting_on_you",
       stageReason: "No active agent — needs direction or confirm 100% done"
     };
   }
   return {
-    stage: "waiting_on_you",
-    stageReason: "No active agent — needs direction or confirm 100% done"
+    stage: "done",
+    stageReason: "No active work"
   };
 }
 
@@ -310,7 +310,10 @@ function deriveProjectHeadline(bucket, configuredGoal = null) {
   if (topThread?.title) {
     return clampText(redactSecrets(topThread.title), 140);
   }
-  return "Quiet — no active threads";
+  if (bucket.stage === "done") {
+    return bucket.approvedDone ? "Confirmed 100% done" : "No active work";
+  }
+  return "No active agent — needs direction or confirm 100% done";
 }
 
 function repoFromConfiguredProject(proj) {
@@ -329,6 +332,115 @@ function repoFromConfiguredProject(proj) {
  * Build the single canonical portfolio view from cached fleet state.
  * Pure, synchronous, and O(threads + questions + activeWork) (<5ms).
  */
+function escapeRegexLiteral(str) {
+  return String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function tokenMatchesText(haystack, token) {
+  const clean = String(token ?? "").trim();
+  if (!clean || clean.length < 2) return false;
+  if (clean.includes("/") || clean.includes("#")) {
+    return haystack.toLowerCase().includes(clean.toLowerCase());
+  }
+  try {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegexLiteral(clean)}(?:$|[^a-z0-9])`, "i").test(haystack);
+  } catch {
+    return haystack.toLowerCase().includes(clean.toLowerCase());
+  }
+}
+
+/**
+ * Route monorepo and cross-workspace threads/items into the most specific pinned
+ * project whose `matchers` (or PR repo) match the item's title, branch,
+ * PR ref/title, or workspace — so customer/product projects like Loopit,
+ * Brex, BoB, Sales, StayVista, SIWC, Strictly, Paid Ads, and AI-SEO receive
+ * their live threads instead of all piling into one generic monorepo bucket.
+ */
+function resolvePinnedProjectForThread(thread, customProjects, defaultName, threadAssignments) {
+  if (thread?.key && typeof threadAssignments?.[thread.key] === "string" && threadAssignments[thread.key].trim()) {
+    return defaultName;
+  }
+  const pinnedList = (Array.isArray(customProjects) ? customProjects : []).filter((p) => p?.pinned === true && p?.name);
+  if (!pinnedList.length) return defaultName;
+
+  const prRef = String(thread?.pr?.ref ?? thread?.prRefs?.[0] ?? "").trim();
+  const prRepo = parsePrRef(prRef)?.repo?.toLowerCase() ?? null;
+  const prNum = parsePrRef(prRef)?.number ?? null;
+
+  // 1. If the attached PR belongs to a specific non-monorepo pinned repo
+  //    (e.g. spshulem/ai-seo#18 on an openAGI workspace thread), route to that repo's project.
+  if (prRepo) {
+    const repoMatch = pinnedList.find((p) => {
+      const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
+      return cfgRepo && cfgRepo === prRepo && cfgRepo !== "buildbetter-app/buildbetter";
+    });
+    if (repoMatch) return repoMatch.name;
+  }
+
+  // Protect dedicated non-monorepo pinned repos (e.g. bb-website, bb-recorder, ai-seo)
+  // from being stolen by generic topic keywords like "Sales" unless the item came from
+  // the monorepo, openAGI, or a generic bucket.
+  const defaultLower = String(defaultName ?? "").trim().toLowerCase();
+  const GENERIC_MONOREPO_IDS = new Set(["buildbetter", "general"]);
+  const threadRepo = String(thread?.repo ?? "").trim().toLowerCase();
+  const dedicatedNonMonorepo = pinnedList.find((p) => {
+    const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
+    return cfgRepo && cfgRepo === threadRepo && cfgRepo !== "buildbetter-app/buildbetter";
+  });
+  if (dedicatedNonMonorepo && !GENERIC_MONOREPO_IDS.has(defaultLower)) {
+    return dedicatedNonMonorepo.name;
+  }
+
+  const alreadyDedicatedPinned = pinnedList.find((p) => {
+    const id = normalizeProjectKey(p.name);
+    return id === defaultLower && !GENERIC_MONOREPO_IDS.has(id);
+  });
+  if (alreadyDedicatedPinned) {
+    return alreadyDedicatedPinned.name;
+  }
+
+  const haystack = [
+    thread?.title,
+    thread?.branch,
+    thread?.pr?.title,
+    prRef,
+    thread?.workspace,
+    defaultName
+  ].filter(Boolean).join(" | ");
+  if (!haystack) return defaultName;
+
+  let best = null;
+  let bestScore = 0;
+  for (const proj of pinnedList) {
+    const projId = normalizeProjectKey(proj.name);
+    const matchers = [
+      ...(Array.isArray(proj.matchers) ? proj.matchers : []),
+      proj.name
+    ].map((m) => String(m ?? "").trim()).filter((m) => m.length >= 2);
+
+    let score = 0;
+    for (const m of matchers) {
+      const ml = m.toLowerCase();
+      // Skip broad repo catch-all matchers when evaluating specific subprojects
+      if (ml === "buildbetter" || ml === "buildbetter-app/buildbetter" || ml === "general") continue;
+      if (prNum && (ml === String(prNum) || ml.endsWith(`#${prNum}`))) {
+        score = Math.max(score, 100);
+      } else if (tokenMatchesText(haystack, m)) {
+        const specificity = GENERIC_MONOREPO_IDS.has(projId) ? 10 : 50 + Math.min(20, m.length);
+        score = Math.max(score, specificity);
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = proj.name;
+    }
+  }
+  if (best && (GENERIC_MONOREPO_IDS.has(defaultLower) || bestScore >= 50)) {
+    return best;
+  }
+  return defaultName;
+}
+
 export function buildCanonicalPortfolio({
   snapshot = null,
   openQuestions = [],
@@ -476,7 +588,8 @@ export function buildCanonicalPortfolio({
 
   for (const t of threads) {
     if (!t?.key || t.excluded) continue;
-    const projName = projectFromThread(t, threadAssignments);
+    const rawProjName = projectFromThread(t, threadAssignments);
+    const projName = resolvePinnedProjectForThread(t, customProjects, rawProjName, threadAssignments);
     const bucket = ensureBucket(projName);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
     if (!bucket.repo && typeof t.repo === "string" && t.repo.includes("/")) {
@@ -583,7 +696,14 @@ export function buildCanonicalPortfolio({
     if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || isQuestionAllMuted(q, muted, now) || attachedOpenQIds.has(q.id)) continue;
     attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
-    const bucket = ensureBucket(prRepo || "General");
+    const rawQProj = prRepo || "General";
+    const resolvedQProj = resolvePinnedProjectForThread(
+      { key: q.threadKey ?? null, title: q.title ?? "", pr: q.prRef ? { ref: q.prRef } : null },
+      customProjects,
+      rawQProj,
+      threadAssignments
+    );
+    const bucket = ensureBucket(resolvedQProj);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
     if (bucketSeenQ.has(q.id)) continue;
     bucketSeenQ.add(q.id);
@@ -606,7 +726,19 @@ export function buildCanonicalPortfolio({
     activeWorkTotal += 1;
     if (!item.owner?.threadKey) activeWorkUnowned += 1;
     const rawProj = item.project || (typeof item.repo === "string" && item.repo.includes("/") ? item.repo.split("/").pop() : "General");
-    const bucket = ensureBucket(rawProj);
+    const resolvedAwProj = resolvePinnedProjectForThread(
+      {
+        key: item.owner?.threadKey ?? null,
+        title: item.goal ?? "",
+        repo: item.repo ?? null,
+        pr: item.prRef ? { ref: item.prRef } : null,
+        workspace: item.repo ?? null
+      },
+      customProjects,
+      rawProj,
+      threadAssignments
+    );
+    const bucket = ensureBucket(resolvedAwProj);
     if (item.pinned === true) bucket.pinned = true;
     if (item.urgency) bucket.priority = higherPriority(bucket.priority, item.urgency);
     if (!bucket.repo && typeof item.repo === "string" && item.repo.includes("/")) {

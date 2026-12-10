@@ -151,15 +151,17 @@ test("Portfolio: blocked excludes idle-no-pr, populates blockedItems & waitingCi
   assert.equal(openagi.waitingCiItems[0].ciState, "PENDING");
   assert.equal(openagi.waitingCiItems[0].prUrl, "https://github.com/Spshulem/openAGI/pull/900");
 
-  // Unpinned empty project with approvedDone=false -> NOT done
+  // Unpinned empty project with 0 active work, 0 open PRs, 0 needsYou, 0 blocked settles into "done"
+  // so historical unpinned repos never inflate the Waiting on You counter.
   const unpinned = portfolio.projects.find((p) => p.id === "unpinned-idle");
-  assert.equal(unpinned.stage, "waiting_on_you");
+  assert.equal(unpinned.stage, "done");
+  assert.match(unpinned.stageReason, /No active work/i);
 
   // Totals include new 3-stage counters
   assert.equal(portfolio.totals.blocked, 4);
-  assert.equal(portfolio.totals.waitingOnYou, 3); // buildbetter, vocaleo, unpinned-idle
+  assert.equal(portfolio.totals.waitingOnYou, 2); // buildbetter, vocaleo
   assert.equal(portfolio.totals.movingForward, 2); // openagi, restarted-proj
-  assert.equal(portfolio.totals.done, 1); // shipped-proj
+  assert.equal(portfolio.totals.done, 2); // shipped-proj, unpinned-idle
   assert.equal(portfolio.totals.pinned, 3); // buildbetter, vocaleo, shipped-proj
 });
 
@@ -526,4 +528,94 @@ test("HTTP API GET/POST /conversations/supervisor/reasoning-effort persists on d
   const instructions = runtime.agentHost.instructionsForAgent({ name: "Supervisor" });
   assert.match(instructions, /Owning-Agent-First Routing Guard/i);
   assert.match(instructions, /NEVER improvise feature lists, launch copy/i);
+});
+
+test("Portfolio: monorepo matchers route Loopit/BoB/Sales/StayVista and cross-workspace PRs without letting dedicated repos steal openAGI threads", () => {
+  const now = Date.parse("2026-12-10T02:30:00.000Z");
+  const portfolio = buildCanonicalPortfolio({
+    now,
+    organization: {
+      projects: [
+        { name: "BuildBetter", pinned: true, priority: "high", repo: "buildbetter-app/buildbetter", matchers: ["BuildBetter"] },
+        { name: "openAGI", pinned: true, priority: "high", repo: "Spshulem/openAGI", matchers: ["openAGI", "Supervisor"] },
+        { name: "AI-SEO", pinned: true, priority: "high", repo: "Spshulem/ai-seo", matchers: ["AI-SEO", "SEO", "AppFolio"] },
+        { name: "bb-website", pinned: true, priority: "high", repo: "buildbetter-app/bb-website", matchers: ["bb-website", "website"] },
+        { name: "Loopit", pinned: true, priority: "high", repo: "buildbetter-app/buildbetter", matchers: ["Loopit"] },
+        { name: "BoB", pinned: true, priority: "high", repo: "buildbetter-app/buildbetter", matchers: ["BoB"] },
+        { name: "StayVista", pinned: true, priority: "high", repo: "buildbetter-app/buildbetter", matchers: ["StayVista"] },
+        { name: "Page Index", pinned: true, priority: "high", matchers: ["Page Index", "PageIndex"] }
+      ]
+    },
+    snapshot: {
+      at: "2026-12-10T02:29:00.000Z",
+      threads: [
+        { key: "paseo:s1.loopit", title: "Fix Loopit call privacy access", repo: "buildbetter-app/buildbetter", state: "running", lastActivityAt: "2026-12-10T02:20:00.000Z" },
+        { key: "paseo:s1.bob", title: "BoB citation click fix", repo: "buildbetter-app/buildbetter", state: "waiting-ci", pr: { ref: "buildbetter-app/buildbetter#11459", number: 11459, state: "OPEN", ci: { state: "PENDING" } } },
+        { key: "paseo:s1.stayvista", title: "StayVista transcript gap", repo: "buildbetter-app/buildbetter", state: "running" },
+        { key: "paseo:s1.cross_seo", title: "Fix canonical tags", repo: "Spshulem/openAGI", state: "stopped", reason: "CI failed", pr: { ref: "Spshulem/ai-seo#18", number: 18, state: "OPEN", ci: { state: "FAILURE" } } },
+        { key: "paseo:s1.openagi_web", title: "Diagnose stale Needs You for website PRs", repo: "Spshulem/openAGI", state: "running" }
+      ]
+    },
+    activeWorkItems: [
+      { id: "aw_appfolio", project: "AppFolio", goal: "Audit AppFolio lifecycle pages", state: "active" }
+    ]
+  });
+
+  assert.equal(portfolio.projects.find((p) => p.id === "loopit").counts.running, 1);
+  assert.equal(portfolio.projects.find((p) => p.id === "bob").counts.waitingCi, 1);
+  assert.equal(portfolio.projects.find((p) => p.id === "stayvista").counts.running, 1);
+  const aiSeo = portfolio.projects.find((p) => p.id === "ai-seo");
+  assert.equal(aiSeo.counts.blocked, 1);
+  assert.equal(aiSeo.counts.activeWork, 1);
+  assert.equal(portfolio.projects.find((p) => p.id === "openagi").counts.running, 1);
+  assert.equal(portfolio.projects.find((p) => p.id === "bb-website").counts.total, 0);
+  const pageIndex = portfolio.projects.find((p) => p.id === "page-index");
+  assert.equal(pageIndex.stage, "waiting_on_you");
+  assert.doesNotMatch(pageIndex.headline, /quiet/i);
+});
+
+test("Requests Ledger: exposes counts.open, correlates parallel replies, filters brief buttons, and marks clean status answers done", () => {
+  const now = Date.parse("2026-12-10T02:30:00.000Z");
+  const messages = [
+    { id: "u_brief", role: "user", createdAt: "2026-12-10T01:00:00.000Z", content: "Give me a concise live portfolio status brief across all pinned projects." },
+    { id: "a_brief", role: "assistant", createdAt: "2026-12-10T01:00:10.000Z", metadata: { replyToMessageId: "u_brief" }, content: "Here is your brief." },
+    { id: "u_p1", role: "user", createdAt: "2026-12-10T01:10:00.000Z", content: "what is the status of the bb recorder mobile release?" },
+    { id: "u_p2", role: "user", createdAt: "2026-12-10T01:10:05.000Z", content: "Check on Red Bull PR #10469 and confirm where it stands" },
+    { id: "a_p2", role: "assistant", createdAt: "2026-12-10T01:10:20.000Z", metadata: { replyToMessageId: "u_p2" }, content: "PR #10469 is still open and awaiting your review." },
+    { id: "a_p1", role: "assistant", createdAt: "2026-12-10T01:10:25.000Z", metadata: { replyToMessageId: "u_p1" }, content: "BB Recorder — iOS: Blocked before TestFlight on Dec 6 archive cancellation." },
+    { id: "u_q", role: "user", createdAt: "2026-12-10T01:20:00.000Z", content: "ads and seo update?" },
+    { id: "a_q", role: "assistant", createdAt: "2026-12-10T01:20:15.000Z", metadata: { replyToMessageId: "u_q" }, content: "Ads and SEO workers are both running on schedule." }
+  ];
+
+  const ledger = buildOwnerRequestsLedger({
+    messages,
+    now,
+    state: {
+      snapshot: {
+        threads: [
+          { key: "paseo:s1.old_web", title: "Old bb-website recorder archive fix", repo: "buildbetter-app/bb-website", state: "done", pr: { ref: "buildbetter-app/bb-website#376", state: "MERGED" } }
+        ]
+      }
+    }
+  });
+
+  assert.equal(ledger.counts.total, 3);
+  assert.equal(ledger.counts.open, ledger.counts.waitingOnYou + ledger.counts.movingForward);
+
+  const rec = ledger.items.find((r) => r.messageId === "u_p1");
+  assert.ok(rec);
+  assert.equal(rec.stage, "done");
+  assert.equal(rec.status, "done");
+  assert.equal(rec.handoffConfirmed, true);
+  assert.equal(rec.prRef, null);
+  assert.match(rec.lastReply, /Blocked before TestFlight/i);
+
+  const redBull = ledger.items.find((r) => r.messageId === "u_p2");
+  assert.ok(redBull);
+  assert.equal(redBull.handoffConfirmed, true);
+  assert.equal(redBull.stage, "waiting_on_you");
+
+  const adsSeo = ledger.items.find((r) => r.messageId === "u_q");
+  assert.ok(adsSeo);
+  assert.equal(adsSeo.stage, "done");
 });
