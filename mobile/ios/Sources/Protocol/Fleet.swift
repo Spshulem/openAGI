@@ -917,6 +917,11 @@ public struct FleetThreadDetail: Decodable, Sendable {
     public struct Message: Decodable, Sendable {
         public let text: String?
         public let at: Date?
+
+        public init(text: String? = nil, at: Date? = nil) {
+            self.text = text
+            self.at = at
+        }
     }
     public let key: String
     public var conversation: FleetConversation?
@@ -925,6 +930,24 @@ public struct FleetThreadDetail: Decodable, Sendable {
     public let lastOwnerAt: Date?
     public let scannedAt: Date?
     public let activityTruncated: Bool?
+
+    public init(
+        key: String,
+        conversation: FleetConversation? = nil,
+        lastAgentMessage: Message? = nil,
+        lastOwnerMessage: Message? = nil,
+        lastOwnerAt: Date? = nil,
+        scannedAt: Date? = nil,
+        activityTruncated: Bool? = nil
+    ) {
+        self.key = key
+        self.conversation = conversation
+        self.lastAgentMessage = lastAgentMessage
+        self.lastOwnerMessage = lastOwnerMessage
+        self.lastOwnerAt = lastOwnerAt
+        self.scannedAt = scannedAt
+        self.activityTruncated = activityTruncated
+    }
 }
 
 // MARK: - Supervisor Duet Cards, Progressive Preferences & Search

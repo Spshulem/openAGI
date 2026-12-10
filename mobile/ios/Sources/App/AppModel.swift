@@ -90,7 +90,15 @@ final class AppModel {
     var requestedFocusCardID: String? = nil
     var requestedOpenContextCardID: String? = nil
     var requestedOpenThreadKey: String? = nil
+    struct DirectConversationPreview: Equatable {
+        let key: String
+        let title: String?
+        let snippet: String?
+        let project: String?
+    }
+
     var requestedDirectConversationThreadKey: String? = nil
+    var requestedDirectConversationPreview: DirectConversationPreview? = nil
     var requestedScrollToServerMessageID: String? = nil
     var workspaceChannel: iOSWorkspaceChannel = .general
     @ObservationIgnored private var isUpdatingFleetCache = false

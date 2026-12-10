@@ -132,7 +132,6 @@ struct SupervisorView: View {
     @AppStorage("supervisor.composerDispatchMode") private var supervisorDispatchMode = "parallel"
 
     @State private var openThread: ThreadPresentation?
-    @State private var directConversationRoute: DirectThreadRoute?
     @State private var projectsSegment: Int = 0
     /// "Review N questions" reached the shared action path: the walkthrough
     /// opens here instead of the action being sent.
@@ -474,14 +473,16 @@ struct SupervisorView: View {
                     overflowMenu
                 }
             }
-            .navigationDestination(item: $directConversationRoute) { route in
-                let liveThread = state?.snapshot?.threads.first(where: { $0.key == route.thread.key }) ?? route.thread
+            .navigationDestination(for: DirectThreadRoute.self) { route in
+                let liveThread = state?.snapshot?.threads.first(where: { $0.key == route.thread.key })
+                    ?? model.latestFleetState?.snapshot?.threads.first(where: { $0.key == route.thread.key })
+                    ?? route.thread
                 FleetConversationView(
                     thread: liveThread,
-                    fallbackSummary: liveThread.lastAgentText,
-                    siblingThreads: state?.snapshot?.threads ?? [],
+                    fallbackSummary: liveThread.lastAgentText ?? route.thread.lastAgentText,
+                    siblingThreads: state?.snapshot?.threads ?? model.latestFleetState?.snapshot?.threads ?? [],
                     onSelectSibling: { sibling in
-                        directConversationRoute = DirectThreadRoute(thread: sibling)
+                        openDirectConversation(sibling)
                     },
                     onShowDetails: {
                         openThread = ThreadPresentation(thread: liveThread)
@@ -1101,7 +1102,6 @@ struct SupervisorView: View {
         if !navPath.isEmpty {
             navPath = NavigationPath()
         }
-        directConversationRoute = nil
         switch channel {
         case .general:
             selectedProjectChannel = nil
@@ -1118,10 +1118,7 @@ struct SupervisorView: View {
     }
 
     private func openDirectConversation(_ thread: FleetThread) {
-        if !navPath.isEmpty {
-            navPath = NavigationPath()
-        }
-        directConversationRoute = DirectThreadRoute(thread: thread)
+        navPath = NavigationPath([DirectThreadRoute(thread: thread)])
         actionNote = nil
     }
 
@@ -1149,7 +1146,27 @@ struct SupervisorView: View {
     }
 
     private func resolveDirectThread(forKey key: String) -> FleetThread {
-        if let existing = state?.snapshot?.threads.first(where: { $0.key == key }) {
+        let preview = (model.requestedDirectConversationPreview?.key == key) ? model.requestedDirectConversationPreview : nil
+        if preview != nil {
+            model.requestedDirectConversationPreview = nil
+        }
+        let existing = state?.snapshot?.threads.first(where: { $0.key == key })
+            ?? model.latestFleetState?.snapshot?.threads.first(where: { $0.key == key })
+        if let existing {
+            if (existing.lastAgentText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let snippet = preview?.snippet, !snippet.isEmpty {
+                return FleetThread(
+                    key: existing.key,
+                    title: existing.title ?? preview?.title,
+                    workspace: existing.workspace ?? preview?.project,
+                    repo: existing.repo,
+                    branch: existing.branch,
+                    state: existing.state,
+                    pr: existing.pr,
+                    lastAgentText: snippet,
+                    live: existing.live
+                )
+            }
             return existing
         }
         if let hierarchy = model.latestFleetHierarchy {
@@ -1158,18 +1175,24 @@ struct SupervisorView: View {
                     if let item = th.sessions.first(where: { $0.key == key }) {
                         return FleetThread(
                             key: item.key,
-                            title: item.title,
+                            title: item.title ?? preview?.title,
                             workspace: proj.name,
                             repo: proj.repo,
                             state: item.state,
                             pr: item.prRefs.first.map { FleetPR(ref: $0) },
+                            lastAgentText: preview?.snippet,
                             live: item.state == "running"
                         )
                     }
                 }
             }
         }
-        return FleetThread(key: key)
+        return FleetThread(
+            key: key,
+            title: preview?.title,
+            workspace: preview?.project,
+            lastAgentText: preview?.snippet
+        )
     }
 
     private var focusedPlaceholder: String {
@@ -1245,7 +1268,6 @@ struct SupervisorView: View {
         if !navPath.isEmpty {
             navPath = NavigationPath()
         }
-        directConversationRoute = nil
         model.workspaceChannel = .general
         selectedProjectChannel = nil
         selectedSubchannel = nil
@@ -1262,7 +1284,6 @@ struct SupervisorView: View {
         }
         openThread = nil
         activeSheet = nil
-        directConversationRoute = nil
         if let card, activeCards.contains(where: { $0.id == card.id }) {
             focusCard(card.id)
         } else {
@@ -1292,9 +1313,11 @@ struct SupervisorView: View {
         if let title = ref.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             dispatchedAgentTitles[ref.threadKey] = title
         }
+        if !navPath.isEmpty {
+            navPath = NavigationPath()
+        }
         openThread = nil
         activeSheet = nil
-        directConversationRoute = nil
         model.workspaceChannel = .general
         deckFocus.focus(threadKey: ref.threadKey)
         applyFocus()
@@ -2054,7 +2077,6 @@ struct SupervisorView: View {
         if !navPath.isEmpty {
             navPath = NavigationPath()
         }
-        directConversationRoute = nil
         model.workspaceChannel = .general
         guard let serverID, !serverID.isEmpty else { return }
         if let match = conversation.messages.first(where: { $0.serverID == serverID }) {

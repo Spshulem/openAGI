@@ -511,6 +511,7 @@ struct MobileSearchSheet: View {
     @State private var isSearchingRemote = false
     @State private var loadingCodingChatID: String?
     @State private var openedCodingRoute: CodingChatRoute?
+    @State private var codingLoadError: String?
     @FocusState private var searchFocused: Bool
 
     private var trimmedQuery: String {
@@ -549,10 +550,33 @@ struct MobileSearchSheet: View {
                 Rectangle()
                     .fill(Theme.edge)
                     .frame(height: Theme.hairlineWidth)
+                if let codingLoadError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Theme.caution)
+                        Text(codingLoadError)
+                            .font(.caption)
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                        Button {
+                            self.codingLoadError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, Theme.gutter)
+                    .padding(.vertical, 8)
+                    .background(Theme.caution.opacity(0.12))
+                }
                 resultsList
             }
             .background(Theme.canvas)
-            .navigationBarHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $openedCodingRoute) { route in
                 CodingChatDetailView(initialChat: route.chat, targetEventId: route.targetEventId)
             }
@@ -848,6 +872,12 @@ struct MobileSearchSheet: View {
         switch item.kind {
         case .session:
             if let key = item.threadKey, !key.isEmpty {
+                model.requestedDirectConversationPreview = AppModel.DirectConversationPreview(
+                    key: key,
+                    title: item.title,
+                    snippet: item.snippet,
+                    project: item.projectName
+                )
                 model.requestedDirectConversationThreadKey = key
                 model.requestedChatThread = .supervisor
                 model.selectedTab = .chat
@@ -884,9 +914,13 @@ struct MobileSearchSheet: View {
     private func openCodingChat(chatId: String, eventId: String?) async {
         guard loadingCodingChatID == nil else { return }
         loadingCodingChatID = chatId
+        codingLoadError = nil
         defer { loadingCodingChatID = nil }
-        if let chat = try? await model.client.codingChat(chatId: chatId) {
+        do {
+            let chat = try await model.client.codingChat(chatId: chatId)
             openedCodingRoute = CodingChatRoute(chat: chat, targetEventId: eventId)
+        } catch {
+            codingLoadError = "Couldn't open that chat (\(error.localizedDescription))."
         }
     }
 }
