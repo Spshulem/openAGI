@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clipToolOutput } from "./context-trim.js";
+import { isTransientProviderError } from "./agent-failure.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
@@ -295,15 +296,110 @@ function clampHops(requested, base = 6) {
   return Number.isSafeInteger(n) && n > 0 ? Math.min(64, n) : Math.min(64, Number(base) || 6);
 }
 
+const CLI_FAILURE_SIGNAL_RE = /\b(?:unexpected status [45]\d\d|HTTP [45]\d\d|status[=: ]+[45]\d\d|server_is_overloaded|service_unavailable(?:_error)?|auth_unavailable|rate[_ -]?limit(?:ed)?|too many requests|insufficient_quota|overloaded|model_not_found|unknown provider for model|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|timed? out|unauthorized|forbidden)\b|^\s*(?:ERROR|Error|FATAL|Fatal)\b[:\s]/i;
+const CLI_STARTUP_NOISE_RE = /^(?:\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(?:WARN\s+codex_mcp_startup|ERROR\s+rmcp::)|WARNING:\s+This thread is configured to ask a human|warning:\s+(?:Codex's Linux sandbox|Model metadata for)|OpenAI Codex v|-{4,}$|workdir:|model:|provider:|approval:|sandbox:|reasoning |session id:)/i;
+
+export function extractCliFailureDetail({ error = null, parsedResult = null, stderr = "", stdout = "" } = {}) {
+  const rawParts = [error, parsedResult, stderr, stdout]
+    .map((v) => String(v ?? "").trim())
+    .filter(Boolean);
+  if (rawParts.length === 0) return { detail: "", status: null };
+
+  const combined = rawParts.join("\n");
+  let status = null;
+  const statusMatches = [
+    ...combined.matchAll(/\b(?:unexpected status|HTTP|status(?:\s+code)?[=:\s]+)\s*([45]\d\d)\b/gi)
+  ];
+  if (statusMatches.length > 0) {
+    const code = Number(statusMatches[statusMatches.length - 1][1]);
+    if (Number.isFinite(code) && code >= 400 && code < 600) status = code;
+  }
+
+  const lines = combined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  // Prefer the last explicit error/HTTP lines so startup warnings (e.g. MCP startup
+  // notices or Codex banners) at the top of stderr never hide the actual 503/429 failure.
+  const errorLines = lines.filter((line) => CLI_FAILURE_SIGNAL_RE.test(line) && !CLI_STARTUP_NOISE_RE.test(line));
+  if (errorLines.length > 0) {
+    const picked = errorLines.slice(-3).join(" | ");
+    return { detail: picked.slice(-420), status };
+  }
+
+  const meaningfulLines = lines.filter((line) => !CLI_STARTUP_NOISE_RE.test(line));
+  const fallbackText = (meaningfulLines.length > 0 ? meaningfulLines.slice(-4).join(" | ") : lines.slice(-3).join(" | ")).trim();
+  return { detail: fallbackText.slice(-420), status };
+}
+
+function buildCliFailureError({ provider, label, res, parsedResult = null }) {
+  const { detail, status } = extractCliFailureDetail({
+    error: res?.error,
+    parsedResult,
+    stderr: res?.stderr,
+    stdout: res?.stdout
+  });
+  const err = new Error(`${label}${detail ? `: ${detail}` : ` (exit ${res?.code ?? "err"})`}.`);
+  err.provider = provider;
+  err.openagiProvider = provider;
+  if (Number.isFinite(status)) err.status = status;
+  return err;
+}
+
+async function sleepWithSignal(ms, signal) {
+  if (!(ms > 0)) return;
+  if (signal?.aborted) {
+    const err = new Error("Request aborted.");
+    err.name = "AbortError";
+    throw err;
+  }
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("Request aborted.");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 class CliTurnRunner {
-  constructor({ name, env, homeDir, timeoutMs, maxToolHops, runImpl, executeSingleTurn }) {
+  constructor({ name, env, homeDir, timeoutMs, maxToolHops, transientRetries = 1, retryDelayMs = 1500, runImpl, executeSingleTurn }) {
     this.name = name;
     this.env = env;
     this.homeDir = homeDir;
     this.timeoutMs = timeoutMs;
     this.maxToolHops = maxToolHops;
+    this.transientRetries = Math.max(0, Number(transientRetries) || 0);
+    this.retryDelayMs = Math.max(0, Number(retryDelayMs) || 0);
     this.runImpl = runImpl;
     this.executeSingleTurn = executeSingleTurn;
+  }
+
+  async runSingleTurnWithRetry(turnArgs) {
+    let attempt = 0;
+    while (true) {
+      attempt += 1;
+      try {
+        return await this.executeSingleTurn(turnArgs);
+      } catch (err) {
+        if (err && typeof err === "object") {
+          if (!err.openagiProvider) err.openagiProvider = this.name;
+          if (!err.provider) err.provider = this.name;
+          err.openagiProviderAttempts = attempt;
+        }
+        if (attempt > this.transientRetries || turnArgs.signal?.aborted || !isTransientProviderError(err)) {
+          throw err;
+        }
+        await sleepWithSignal(this.retryDelayMs * attempt, turnArgs.signal);
+      }
+    }
   }
 
   async generate({
@@ -348,7 +444,7 @@ class CliTurnRunner {
       const systemPrompt = buildSystemPrompt({ baseInstructions: `${baseInstructions}${retryNote}`, toolList: allTools });
       const userPrompt = formatConversationPrompt({ history, latestPrompt, toolSteps });
 
-      const turnOut = await this.executeSingleTurn({
+      const turnOut = await this.runSingleTurnWithRetry({
         model,
         systemPrompt,
         userPrompt,
@@ -408,7 +504,7 @@ class CliTurnRunner {
 
     if (needsFinalAnswer || (!finalReply && toolSteps.length > 0)) {
       safeNotify(onProgress, { stage: "model", provider: this.name, model, hop: maxHops + 1, maxToolHops: maxHops + 1 });
-      const finalOut = await this.executeSingleTurn({
+      const finalOut = await this.runSingleTurnWithRetry({
         model,
         systemPrompt: buildSystemPrompt({ baseInstructions: `${baseInstructions}\n\n${FINAL_ANSWER_NOTE}`, toolList: [] }),
         userPrompt: formatConversationPrompt({ history, latestPrompt, toolSteps }),
@@ -444,6 +540,8 @@ export class ClaudeCliProvider {
     this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
+    this.transientRetries = options.transientRetries ?? 1;
+    this.retryDelayMs = options.retryDelayMs ?? 1500;
     this.run = options.run ?? defaultRunCli;
     this.bin = options.bin ?? null;
   }
@@ -484,6 +582,8 @@ export class ClaudeCliProvider {
       homeDir: this.homeDir,
       timeoutMs: this.timeoutMs,
       maxToolHops: this.maxToolHops,
+      transientRetries: this.transientRetries,
+      retryDelayMs: this.retryDelayMs,
       runImpl: this.run,
       executeSingleTurn: async ({ model, systemPrompt, userPrompt, attachments, signal }) => {
         const attachmentNote = attachments?.length
@@ -530,14 +630,28 @@ export class ClaudeCliProvider {
             try { fs.rmSync(sysTempDir, { recursive: true, force: true }); } catch { /* ignore */ }
           }
         }
-        if (res?.timedOut) throw new Error(`Claude CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
+        if (res?.timedOut) {
+          const err = new Error(`Claude CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
+          err.provider = this.name;
+          err.openagiProvider = this.name;
+          throw err;
+        }
         const parsed = parseJsonCandidate(res?.stdout);
         if (res?.error || res?.code !== 0 || !parsed) {
-          const detail = String(res?.error || parsed?.result || res?.stderr || "").trim().slice(0, 220);
-          throw new Error(`Claude account request failed${detail ? `: ${detail}` : ` (exit ${res?.code ?? "err"})`}.`);
+          throw buildCliFailureError({
+            provider: this.name,
+            label: "Claude account request failed",
+            res,
+            parsedResult: parsed?.result
+          });
         }
         if (parsed.is_error === true || (parsed.subtype && parsed.subtype !== "success")) {
-          throw new Error(`Claude account request failed: ${String(parsed.result || parsed.subtype || "error").slice(0, 220)}`);
+          throw buildCliFailureError({
+            provider: this.name,
+            label: "Claude account request failed",
+            res,
+            parsedResult: parsed.result || parsed.subtype || "error"
+          });
         }
         const structured =
           (parsed.structured_output && typeof parsed.structured_output === "object" ? parsed.structured_output : null)
@@ -563,6 +677,8 @@ export class CodexCliProvider {
     this.model = options.model ?? (String(this.env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
+    this.transientRetries = options.transientRetries ?? 1;
+    this.retryDelayMs = options.retryDelayMs ?? 1500;
     this.run = options.run ?? defaultRunCli;
     this.bin = options.bin ?? null;
   }
@@ -601,6 +717,8 @@ export class CodexCliProvider {
       homeDir: this.homeDir,
       timeoutMs: this.timeoutMs,
       maxToolHops: this.maxToolHops,
+      transientRetries: this.transientRetries,
+      retryDelayMs: this.retryDelayMs,
       runImpl: this.run,
       executeSingleTurn: async ({ model, systemPrompt, userPrompt, attachments, signal }) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-codex-turn-"));
@@ -627,6 +745,7 @@ export class CodexCliProvider {
             "--ephemeral",
             "--skip-git-repo-check",
             "-s", "read-only",
+            "-c", 'approval_policy="never"',
             "-m", model,
             ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
             ...imageArgs,
@@ -641,13 +760,21 @@ export class CodexCliProvider {
             input: combinedPrompt,
             signal
           });
-          if (res?.timedOut) throw new Error(`Codex CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
+          if (res?.timedOut) {
+            const err = new Error(`Codex CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
+            err.provider = this.name;
+            err.openagiProvider = this.name;
+            throw err;
+          }
           let rawOut = "";
           try { rawOut = fs.readFileSync(outPath, "utf8"); } catch { /* checked below */ }
           const parsed = parseJsonCandidate(rawOut) ?? parseJsonCandidate(res?.stdout);
           if (res?.error || (res?.code !== 0 && !parsed) || !parsed) {
-            const detail = String(res?.error || res?.stderr || res?.stdout || "").trim().slice(0, 220);
-            throw new Error(`Codex account request failed${detail ? `: ${detail}` : ` (exit ${res?.code ?? "err"})`}.`);
+            throw buildCliFailureError({
+              provider: this.name,
+              label: "Codex account request failed",
+              res
+            });
           }
           if (typeof parsed.reply !== "string") {
             throw new Error("Codex CLI returned no structured response.");
