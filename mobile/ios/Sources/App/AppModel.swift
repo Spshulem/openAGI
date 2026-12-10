@@ -413,7 +413,7 @@ final class AppModel {
                 requestsRefresh = nil
             }
             do {
-                let fresh = try await client.fleetRequests(limit: 80)
+                let fresh = try await client.fleetRequests(limit: 250)
                 guard isActive, !Task.isCancelled else { return }
                 requestsFetchedAt = Date()
                 requestsError = nil

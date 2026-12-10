@@ -2,9 +2,9 @@ import SupervisorChannelsKit
 import SwiftUI
 
 enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
-    case open = "Open"
-    case waitingOnYou = "Waiting on You"
-    case movingForward = "Moving Forward"
+    case open = "All Open"
+    case waitingOnYou = "Needs You"
+    case movingForward = "In Progress"
     case done = "Done"
 
     var id: String { rawValue }
@@ -55,6 +55,45 @@ struct OwnerRequestsSheet: View {
         }
     }
 
+    private struct RequestBucketSection: Identifiable {
+        let title: String
+        let items: [FleetOwnerRequest]
+        var id: String { title }
+    }
+
+    private static let bucketOrder = ["Today", "Yesterday", "This Week", "Earlier"]
+
+    private static func bucket(for isoDate: String?, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let isoDate, !isoDate.isEmpty, let date = CachedISO8601Parser.parse(isoDate) else {
+            return "Earlier"
+        }
+        if calendar.isDateInToday(date) {
+            return "Today"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "Yesterday"
+        }
+        if let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: now)),
+           date >= sevenDaysAgo {
+            return "This Week"
+        }
+        return "Earlier"
+    }
+
+    private func groupedRequests(_ items: [FleetOwnerRequest]) -> [RequestBucketSection] {
+        var buckets: [String: [FleetOwnerRequest]] = [:]
+        let now = Date()
+        let calendar = Calendar.current
+        for req in items {
+            let key = Self.bucket(for: req.updatedAt ?? req.createdAt, now: now, calendar: calendar)
+            buckets[key, default: []].append(req)
+        }
+        return Self.bucketOrder.compactMap { title in
+            guard let sectionItems = buckets[title], !sectionItems.isEmpty else { return nil }
+            return RequestBucketSection(title: title, items: sectionItems)
+        }
+    }
+
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
@@ -77,26 +116,41 @@ struct OwnerRequestsSheet: View {
                     } else if visible.isEmpty {
                         emptyState
                     } else {
-                        ForEach(visible) { req in
-                            let isUpdating = model.updatingRequestIDs.contains(req.id)
-                            OwnerRequestCardView(
-                                request: req,
-                                isUpdating: isUpdating,
-                                onSendToSupervisor: { prompt in
-                                    sendToSupervisor(prompt)
-                                },
-                                onUpdateStatus: { status in
-                                    Task { @MainActor in
-                                        _ = await model.updateRequestStatus(id: req.id, status: status)
+                        let sections = groupedRequests(visible)
+                        ForEach(sections) { section in
+                            HStack(spacing: 6) {
+                                Text("\(section.title) · \(section.items.count)")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Theme.muted)
+                                    .textCase(.uppercase)
+                                Rectangle()
+                                    .fill(Theme.edge)
+                                    .frame(height: Theme.hairlineWidth)
+                            }
+                            .padding(.top, section.id == sections.first?.id ? 2 : 6)
+                            .padding(.horizontal, 2)
+
+                            ForEach(section.items) { req in
+                                let isUpdating = model.updatingRequestIDs.contains(req.id)
+                                OwnerRequestCardView(
+                                    request: req,
+                                    isUpdating: isUpdating,
+                                    onSendToSupervisor: { prompt in
+                                        sendToSupervisor(prompt)
+                                    },
+                                    onUpdateStatus: { status in
+                                        Task { @MainActor in
+                                            _ = await model.updateRequestStatus(id: req.id, status: status)
+                                        }
+                                    },
+                                    onOpenThread: { threadKey in
+                                        openThread(threadKey)
+                                    },
+                                    onJumpInSupervisor: { messageID in
+                                        jumpInSupervisor(messageID: messageID)
                                     }
-                                },
-                                onOpenThread: { threadKey in
-                                    openThread(threadKey)
-                                },
-                                onJumpInSupervisor: { messageID in
-                                    jumpInSupervisor(messageID: messageID)
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
@@ -215,7 +269,7 @@ struct OwnerRequestsSheet: View {
             .foregroundStyle(Theme.muted)
             .multilineTextAlignment(.center)
             if selectedFilter != .open || !searchText.isEmpty {
-                Button("Show Open Requests") {
+                Button("Show All Open") {
                     selectedFilter = .open
                     searchText = ""
                 }
@@ -302,10 +356,14 @@ private struct OwnerRequestCardView: View {
         }
         switch request.normalizedStage {
         case "moving_forward":
-            return ("Moving Forward", accentPalette.color)
+            return ("In Progress", accentPalette.color)
         default:
-            return ("Waiting on You", Theme.caution)
+            return ("Needs You", Theme.caution)
         }
+    }
+
+    private var isReadyToVerify: Bool {
+        !request.isDone && request.normalizedStage == "moving_forward" && request.readyToVerify == true
     }
 
     private var projectPrefix: String {
@@ -357,6 +415,45 @@ private struct OwnerRequestCardView: View {
 
     private var canSendReply: Bool {
         !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private struct RequestBucketSection: Identifiable {
+        let title: String
+        let items: [FleetOwnerRequest]
+        var id: String { title }
+    }
+
+    private static let bucketOrder = ["Today", "Yesterday", "This Week", "Earlier"]
+
+    private static func bucket(for isoDate: String?, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let isoDate, !isoDate.isEmpty, let date = CachedISO8601Parser.parse(isoDate) else {
+            return "Earlier"
+        }
+        if calendar.isDateInToday(date) {
+            return "Today"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "Yesterday"
+        }
+        if let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: now)),
+           date >= sevenDaysAgo {
+            return "This Week"
+        }
+        return "Earlier"
+    }
+
+    private func groupedRequests(_ items: [FleetOwnerRequest]) -> [RequestBucketSection] {
+        var buckets: [String: [FleetOwnerRequest]] = [:]
+        let now = Date()
+        let calendar = Calendar.current
+        for req in items {
+            let key = Self.bucket(for: req.updatedAt ?? req.createdAt, now: now, calendar: calendar)
+            buckets[key, default: []].append(req)
+        }
+        return Self.bucketOrder.compactMap { title in
+            guard let sectionItems = buckets[title], !sectionItems.isEmpty else { return nil }
+            return RequestBucketSection(title: title, items: sectionItems)
+        }
     }
 
     var body: some View {
@@ -612,124 +709,168 @@ private struct OwnerRequestCardView: View {
     }
 
     private var linksAndStatusRow: some View {
-        HStack(spacing: 7) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if let prURL = request.githubURL {
-                        Link(destination: prURL) {
-                            HStack(spacing: 3.5) {
-                                Image(systemName: "arrow.triangle.pull")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                Text(request.shortPrRef ?? "PR")
-                                    .font(.caption2.weight(.medium).monospacedDigit())
-                                    .lineLimit(1)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                            }
-                            .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4.5)
-                            .background(Color(red: 0.34, green: 0.65, blue: 1.0).opacity(0.12), in: Capsule())
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    if let tk = request.threadKey, !tk.isEmpty {
+        Group {
+            if isReadyToVerify {
+                VStack(alignment: .leading, spacing: 7) {
+                    utilityLinksScrollView
+                    HStack(spacing: 6) {
                         Button {
-                            onOpenThread(tk)
+                            onUpdateStatus("done")
                         } label: {
                             HStack(spacing: 3.5) {
-                                Image(systemName: "terminal")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                Text("Open Chat")
+                                Image(systemName: "checkmark.circle")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("Looks done? Confirm")
                                     .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
                             }
-                            .foregroundStyle(accentPalette.color)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4.5)
-                            .background(accentPalette.color.opacity(0.13), in: Capsule())
+                            .foregroundStyle(Color.green)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 5)
+                            .background(Color.green.opacity(0.11), in: Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(Color.green.opacity(0.28), lineWidth: Theme.hairlineWidth)
+                            )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isUpdating)
                         .fixedSize(horizontal: true, vertical: false)
-                    }
+                        .accessibilityIdentifier("owner-request-confirm-done-\(request.id)")
 
-                    Button {
-                        onJumpInSupervisor(request.messageId)
-                    } label: {
+                        Spacer(minLength: 4)
+
+                        statusActionControls
+                    }
+                }
+            } else {
+                HStack(spacing: 7) {
+                    utilityLinksScrollView
+                    statusActionControls
+                }
+            }
+        }
+    }
+
+    private var utilityLinksScrollView: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if let prURL = request.githubURL {
+                    Link(destination: prURL) {
                         HStack(spacing: 3.5) {
-                            Image(systemName: "arrow.up.left")
+                            Image(systemName: "arrow.triangle.pull")
                                 .font(.system(size: 9.5, weight: .semibold))
-                            Text("Jump")
-                                .font(.caption2.weight(.medium))
+                            Text(request.shortPrRef ?? "PR")
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .lineLimit(1)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 8.5, weight: .semibold))
                         }
-                        .foregroundStyle(Theme.ink)
+                        .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4.5)
-                        .background(Theme.surfaceFill, in: Capsule())
+                        .background(Color(red: 0.34, green: 0.65, blue: 1.0).opacity(0.12), in: Capsule())
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if let tk = request.threadKey, !tk.isEmpty {
+                    Button {
+                        onOpenThread(tk)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Open Chat")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(accentPalette.color)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(accentPalette.color.opacity(0.13), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .fixedSize(horizontal: true, vertical: false)
                 }
-            }
 
-            if isUpdating {
-                ProgressView()
-                    .controlSize(.mini)
-                    .frame(width: 24, height: 24)
-            } else if request.isDone {
                 Button {
-                    onUpdateStatus("open")
+                    onJumpInSupervisor(request.messageId)
                 } label: {
                     HStack(spacing: 3.5) {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.caption2.weight(.bold))
-                        Text("Reopen")
-                            .font(.caption2.weight(.semibold))
+                        Image(systemName: "arrow.up.left")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Jump")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(Theme.surfaceFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusActionControls: some View {
+        if isUpdating {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 24, height: 24)
+        } else if request.isDone {
+            Button {
+                onUpdateStatus("open")
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.caption2.weight(.bold))
+                    Text("Reopen")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(Theme.muted)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Theme.surfaceFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+        } else {
+            HStack(spacing: 5) {
+                Button {
+                    onUpdateStatus("dismissed")
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("Dismiss")
+                            .font(.caption2.weight(.medium))
                     }
                     .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(Theme.surfaceFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
-            } else {
-                HStack(spacing: 5) {
-                    Button {
-                        onUpdateStatus("dismissed")
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
-                            Text("Dismiss")
-                                .font(.caption2.weight(.medium))
-                        }
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Theme.surfaceFill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityIdentifier("owner-request-dismiss-\(request.id)")
+                .accessibilityIdentifier("owner-request-dismiss-\(request.id)")
 
-                    Button {
-                        onUpdateStatus("done")
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: "checkmark")
-                                .font(.caption2.weight(.bold))
-                            Text("Done")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .foregroundStyle(Color.green)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.green.opacity(0.13), in: Capsule())
+                Button {
+                    onUpdateStatus("done")
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "checkmark")
+                            .font(.caption2.weight(.bold))
+                        Text("Done")
+                            .font(.caption2.weight(.semibold))
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(Color.green)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.green.opacity(0.13), in: Capsule())
                 }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }

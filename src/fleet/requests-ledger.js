@@ -11,7 +11,8 @@ import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { clampText, parsePrRef, prUrlForRef, redactSecrets, shortHash } from "./contracts.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const CAPTURED_MAX = 250;
+const CONFIRM_WINDOW_MS = 2 * 60 * 60 * 1000;
+const CAPTURED_MAX = 400;
 const OVERRIDES_MAX = 500;
 
 export const REQUEST_STATUS_VALUES = Object.freeze([
@@ -31,7 +32,10 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
 );
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
 const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+is\s+unavailable|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
-const REPLY_NEEDS_OWNER_RE = /\b(?:waiting\s+on\s+you|needs?\s+your|confirm\s+whether|which\s+option|please\s+confirm|approval\s+(?:needed|required)|reply\s+with|let\s+me\s+know\s+(?:which|if|whether))\b/i;
+const REPLY_NEEDS_OWNER_RE = /\b(?:waiting\s+on\s+you|needs?\s+your|awaiting\s+your|confirm\s+whether|which\s+option|please\s+confirm|approval\s+(?:needed|required)|reply\s+with|let\s+me\s+know\s+(?:which|if|whether)|(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve)\s+\d{2,4}['"`]?)\b/i;
+const REPLY_CONFIRM_CODE_RE = /\b(?:(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve|ok)\s+(\d{2,4})['"`]?|(?:yes|approve|confirm)\s+(\d{2,4}))\b/gi;
+const OWNER_CONFIRM_MSG_RE = /^(?:(?:yes|y|ok|okay|k|yep|yup|sure|approve|approved|go\s+ahead|do\s+it|ship\s+it|proceed|send\s+it|sounds\s+good|confirmed?)(?:\s+\d{1,6})?(?:(?:\s*(?:,|;|\band\b|&)\s*)(?:(?:yes|y|ok|okay|approve|approved|skip)\s+)?\d{1,6})*)[.!?]*$/i;
+const OWNER_AFFIRM_WORD_RE = /\b(?:yes|y|ok|okay|k|yep|yup|sure|approve|approved|go\s+ahead|do\s+it|ship\s+it|proceed|send(?:\s+it)?|confirmed?)\b/i;
 const REPLY_SHIPPED_RE = /\b(?:merged|shipped|live\s+on|deployed|landed|completed\s+cleanly|now\s+live|is\s+live)\b/i;
 const REPLY_HANDED_OFF_RE = /\b(?:sent\s+to|delivered\s+to|nudged|dispatched\s+to|handed\s+off\s+to|queued\s+(?:on|behind|to)|routed\s+to|followed\s+up\s+(?:with|on)|restarted\s+the)\b/i;
 const PURE_STATUS_QUERY_RE = /^(?:(?:so|hey|and|also|ok|okay),?\s+)*(?:what(?:'s| is)\s+(?:the\s+)?(?:status|update|state|latest)\b|where\s+(?:are\s+we|does\s+.*?\s+stand|is\s+.*?\s+at)\b|any\s+update\s+on\b|how(?:'s| is)\s+.*?\s+(?:going|looking|doing)\??$|can\s+you\s+(?:give\s+me\s+an?\s+update|check\s+(?:the\s+)?status|tell\s+me\s+(?:the\s+)?status)\b|did\s+.*?\s+(?:finish|ship|merge|land|deploy|pass|succeed)\b|is\s+.*?\s+(?:done|live|merged|shipped|deployed|ready|fixed)\b|have\s+we\s+(?:shipped|merged|deployed|fixed)\b|[\w\s,/&-]{2,40}\s+update\??$)/i;
@@ -506,6 +510,67 @@ function isPrMerged(prRef, matchedThread, state) {
   return false;
 }
 
+function extractConfirmationCodes(text) {
+  const codes = new Set();
+  const str = String(text ?? "");
+  if (!str) return codes;
+  for (const m of str.matchAll(REPLY_CONFIRM_CODE_RE)) {
+    const code = m[1] || m[2];
+    if (code) codes.add(code);
+  }
+  return codes;
+}
+
+function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null) {
+  const msg = rawList[userIdx];
+  const msgId = msg?.id ?? null;
+  const msgReqId = msg?.requestId ?? msg?.metadata?.requestId ?? null;
+  const replyParts = [];
+  let replyAt = null;
+
+  // Pass 1: exact reply correlation across nearby messages (handles parallel lanes!)
+  if (msgId || msgReqId) {
+    for (let k = userIdx + 1; k < Math.min(rawList.length, userIdx + 12); k += 1) {
+      const cand = rawList[k];
+      if (!cand || cand.role !== "assistant") continue;
+      const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
+      const candReqId = cand.requestId ?? cand.metadata?.requestId ?? null;
+      const exactMatch = (msgId && replyTo && replyTo === msgId) || (msgReqId && candReqId && candReqId === msgReqId);
+      if (exactMatch) {
+        const rText = messageText(cand);
+        if (rText) {
+          replyParts.push(rText);
+          replyAt = messageTimestampIso(cand) ?? replyAt;
+          usedReplyIndices?.add(k);
+        }
+      }
+    }
+  }
+
+  // Pass 2: fallback to immediate assistant replies before the next user turn
+  // (skipping any reply explicitly correlated to a DIFFERENT user message)
+  if (!replyParts.length) {
+    for (let k = userIdx + 1; k < rawList.length && rawList[k]?.role !== "user"; k += 1) {
+      if (usedReplyIndices?.has(k)) continue;
+      const cand = rawList[k];
+      if (!cand || cand.role !== "assistant") continue;
+      const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
+      if (replyTo && msgId && replyTo !== msgId) continue;
+      const rText = messageText(cand);
+      if (rText) {
+        replyParts.push(rText);
+        replyAt = messageTimestampIso(cand) ?? replyAt;
+        usedReplyIndices?.add(k);
+      }
+    }
+  }
+
+  return {
+    replyText: replyParts.join("\n\n"),
+    replyAt
+  };
+}
+
 function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, summary, project, prRef, threadKey }) {
   if (stage === "done") return [];
   const contextParts = [];
@@ -524,7 +589,7 @@ function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, su
       kind: "review_decision",
       prompt: null
     });
-  } else if (!handoffConfirmed || status === "blocked") {
+  } else if (!handoffConfirmed || status === "blocked" || status === "retrying" || status === "unblocking") {
     actions.push({
       id: "retry",
       label: "Retry Handoff",
@@ -564,7 +629,7 @@ export function buildOwnerRequestsLedger({
   portfolio = null,
   activeWork = null,
   overrides = {},
-  limit = 80,
+  limit = 250,
   statusFilter = null,
   windowDays = 14,
   now = Date.now()
@@ -625,57 +690,83 @@ export function buildOwnerRequestsLedger({
     if (!isSubstantiveOwnerRequest(msg, cleaned)) continue;
 
     const msgId = msg.id ?? null;
-    const msgReqId = msg.requestId ?? msg.metadata?.requestId ?? null;
-    const replyParts = [];
-    let replyAt = null;
+    const { replyText, replyAt } = findAssistantReplyForUserIdx(rawList, idx, usedReplyIndices);
 
-    // Pass 1: exact reply correlation across nearby messages (handles parallel lanes!)
-    if (msgId || msgReqId) {
-      for (let k = idx + 1; k < Math.min(rawList.length, idx + 12); k += 1) {
-        const cand = rawList[k];
-        if (!cand || cand.role !== "assistant") continue;
-        const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
-        const candReqId = cand.requestId ?? cand.metadata?.requestId ?? null;
-        const exactMatch = (msgId && replyTo && replyTo === msgId) || (msgReqId && candReqId && candReqId === msgReqId);
-        if (exactMatch) {
-          const rText = messageText(cand);
-          if (rText) {
-            replyParts.push(rText);
-            replyAt = messageTimestampIso(cand) ?? replyAt;
-            usedReplyIndices.add(k);
+    // Track whether a later owner turn confirmed a confirmation/input prompt
+    // (e.g. "Say 'yes 261'" followed by "yes 261", or "yes" / "approved" / "go ahead" / "do it" within 2h).
+    const askedCodes = extractConfirmationCodes(replyText);
+    const askedForOwner = Boolean(replyText && (REPLY_NEEDS_OWNER_RE.test(replyText) || askedCodes.size > 0));
+    let ownerConfirmedAfter = false;
+    let confirmationAt = null;
+    let confirmationReplyText = "";
+    let confirmationReplyAt = null;
+    if (askedForOwner) {
+      const baseMs = toMs(replyAt) ?? tsMs;
+      let allowGenericConfirm = true;
+      for (let cIdx = idx + 1; cIdx < rawList.length; cIdx += 1) {
+        const later = rawList[cIdx];
+        if (!later || later.role !== "user") continue;
+        const laterText = messageText(later).trim();
+        if (!laterText) continue;
+        const laterIso = messageTimestampIso(later);
+        const laterMs = toMs(laterIso);
+        const withinWindow = baseMs === null || laterMs === null
+          ? (cIdx - idx <= 10)
+          : (laterMs >= baseMs && laterMs - baseMs <= CONFIRM_WINDOW_MS);
+        if (!withinWindow) allowGenericConfirm = false;
+
+        let matchedConfirmation = false;
+        if (askedCodes.size > 0) {
+          for (const code of askedCodes) {
+            const negatedRe = new RegExp(`\\b(?:no|nope|n|skip|skipped|cancel|stop|dismiss|dismissed)\\s+${escapeRe(code)}\\b`, "i");
+            if (negatedRe.test(laterText)) continue;
+            const codeRe = new RegExp(`\\b${escapeRe(code)}\\b`);
+            if (codeRe.test(laterText) && (OWNER_CONFIRM_MSG_RE.test(laterText) || OWNER_AFFIRM_WORD_RE.test(laterText))) {
+              matchedConfirmation = true;
+              break;
+            }
           }
         }
-      }
-    }
-
-    // Pass 2: fallback to immediate assistant replies before the next user turn
-    // (skipping any reply explicitly correlated to a DIFFERENT user message)
-    if (!replyParts.length) {
-      for (let k = idx + 1; k < rawList.length && rawList[k]?.role !== "user"; k += 1) {
-        if (usedReplyIndices.has(k)) continue;
-        const cand = rawList[k];
-        if (!cand || cand.role !== "assistant") continue;
-        const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
-        if (replyTo && msgId && replyTo !== msgId) continue;
-        const rText = messageText(cand);
-        if (rText) {
-          replyParts.push(rText);
-          replyAt = messageTimestampIso(cand) ?? replyAt;
-          usedReplyIndices.add(k);
+        if (!matchedConfirmation && allowGenericConfirm && OWNER_CONFIRM_MSG_RE.test(laterText) && !/\d{1,6}/.test(laterText)) {
+          matchedConfirmation = true;
         }
+
+        if (matchedConfirmation) {
+          ownerConfirmedAfter = true;
+          confirmationAt = laterIso;
+          const confirmReply = findAssistantReplyForUserIdx(rawList, cIdx, null);
+          if (confirmReply.replyText) {
+            confirmationReplyText = confirmReply.replyText;
+            confirmationReplyAt = confirmReply.replyAt;
+          }
+          break;
+        }
+
+        // If another substantive request intervened and itself asked for owner input,
+        // stop applying a later generic "yes" to this earlier turn.
+        if (allowGenericConfirm && isSubstantiveOwnerRequest(later, laterText)) {
+          const laterReply = findAssistantReplyForUserIdx(rawList, cIdx, null);
+          if (laterReply.replyText && (REPLY_NEEDS_OWNER_RE.test(laterReply.replyText) || extractConfirmationCodes(laterReply.replyText).size > 0)) {
+            allowGenericConfirm = false;
+          }
+        }
+        if (!allowGenericConfirm && askedCodes.size === 0) break;
       }
     }
 
     const normalizedText = normalizeForDedup(cleaned);
-    const replyText = replyParts.join("\n\n");
     const entry = {
       messageId: msgId,
       createdAt: tsIso ?? new Date(nowMs).toISOString(),
-      updatedAt: replyAt ?? tsIso ?? new Date(nowMs).toISOString(),
+      updatedAt: confirmationReplyAt ?? confirmationAt ?? replyAt ?? tsIso ?? new Date(nowMs).toISOString(),
       text: cleaned,
       normalizedText,
       replyText,
       replyAt,
+      ownerConfirmedAfter,
+      confirmationAt,
+      confirmationReplyText,
+      confirmationReplyAt,
       attempts: 1
     };
 
@@ -749,7 +840,12 @@ export function buildOwnerRequestsLedger({
     const questionId = matchedQuestion?.id ?? null;
 
     const hasReply = Boolean(entry.replyText && entry.replyText.trim());
-    const handoffConfirmed = hasReply && !FAILED_HANDOFF_RE.test(entry.replyText);
+    const confirmReplyHasText = Boolean(entry.confirmationReplyText && entry.confirmationReplyText.trim());
+    const confirmReplyFailed = confirmReplyHasText && FAILED_HANDOFF_RE.test(entry.confirmationReplyText);
+    const handoffConfirmed = entry.ownerConfirmedAfter
+      ? (confirmReplyHasText ? !confirmReplyFailed : true)
+      : (hasReply && !FAILED_HANDOFF_RE.test(entry.replyText));
+    const replyNeedsOwner = Boolean(entry.replyText && (REPLY_NEEDS_OWNER_RE.test(entry.replyText) || extractConfirmationCodes(entry.replyText).size > 0));
 
     const override = overrideMap[id] ?? null;
     const overrideStatus = override ? normalizeOverrideStatus(override.status) : null;
@@ -777,28 +873,36 @@ export function buildOwnerRequestsLedger({
       stage = "waiting_on_you";
       status = "waiting_on_you";
       statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Reopened by owner — needs follow-through";
-    } else if (isPrMerged(prRef, matchedThread, state) && REPLY_SHIPPED_RE.test(entry.replyText)) {
+    } else if (isPrMerged(prRef, matchedThread, state) && (REPLY_SHIPPED_RE.test(entry.replyText) || !questionId)) {
       stage = "done";
       status = "done";
-      statusReason = "Linked PR merged and confirmed shipped";
-    } else if (questionId) {
+      statusReason = REPLY_SHIPPED_RE.test(entry.replyText)
+        ? "Linked PR merged and confirmed shipped"
+        : "Linked PR merged";
+    } else if (questionId != null) {
       stage = "waiting_on_you";
       status = "waiting_on_you";
       statusReason = "Open #needs-you decision waiting on your answer";
-    } else if (!handoffConfirmed) {
-      stage = "waiting_on_you";
-      status = "blocked";
-      statusReason = hasReply
-        ? "Handoff failed or unconfirmed — retry or direct Supervisor"
-        : "No Supervisor reply recorded — retry or verify";
-    } else if (REPLY_NEEDS_OWNER_RE.test(entry.replyText)) {
+    } else if (replyNeedsOwner && !entry.ownerConfirmedAfter) {
       stage = "waiting_on_you";
       status = "waiting_on_you";
       statusReason = "Supervisor reply is waiting on your input or confirmation";
-    } else if (isPureStatusQuery) {
+    } else if (isPureStatusQuery && handoffConfirmed && !replyNeedsOwner) {
       stage = "done";
       status = "done";
       statusReason = "Status question answered by Supervisor";
+    } else if (entry.ownerConfirmedAfter) {
+      stage = "moving_forward";
+      status = handoffConfirmed ? "moving_forward" : "retrying";
+      statusReason = confirmReplyHasText
+        ? clampText(`Confirmed by you — ${summarizeReply(entry.confirmationReplyText)}`, 160)
+        : "Confirmed by you — handed off to agent";
+    } else if (!handoffConfirmed) {
+      stage = "moving_forward";
+      status = "retrying";
+      statusReason = hasReply
+        ? "Supervisor handoff needs retry — tap Retry or let Supervisor follow up"
+        : "No Supervisor reply recorded — tap Retry";
     } else if (matchedThread?.state === "running" || matchedThread?.state === "waiting-ci") {
       stage = "moving_forward";
       status = "moving_forward";
@@ -806,18 +910,29 @@ export function buildOwnerRequestsLedger({
         ? "Linked session is waiting on CI"
         : "Linked session is actively running";
     } else if (matchedThread?.state === "infra-blocked" || matchedThread?.state === "stopped" || matchedThread?.state === "pr-not-ready") {
-      stage = "waiting_on_you";
-      status = "blocked";
-      statusReason = clampText(redactSecrets(matchedThread.reason || "Linked session is blocked"), 140);
+      stage = "moving_forward";
+      status = "unblocking";
+      statusReason = clampText(`Agent snagged — Supervisor unblocking: ${redactSecrets(matchedThread.reason || matchedThread.state)}`, 160);
     } else if (REPLY_HANDED_OFF_RE.test(entry.replyText)) {
       stage = "moving_forward";
       status = "moving_forward";
-      statusReason = "Handed off to owning agent — in progress";
+      statusReason = "Handed off to agent — waiting on agent";
     } else {
-      stage = "waiting_on_you";
-      status = "waiting_on_you";
-      statusReason = "Awaiting follow-through verification — confirm done or nudge";
+      stage = "moving_forward";
+      status = "moving_forward";
+      statusReason = "Waiting on agent follow-through — confirm Done if finished";
     }
+
+    const readyToVerify = stage === "moving_forward"
+      && status === "moving_forward"
+      && matchedThread?.state !== "running"
+      && matchedThread?.state !== "waiting-ci"
+      && Boolean(
+        matchedThread?.state === "idle"
+        || matchedThread?.state === "completed"
+        || REPLY_SHIPPED_RE.test(entry.replyText)
+        || (confirmReplyHasText && REPLY_SHIPPED_RE.test(entry.confirmationReplyText))
+      );
 
     const summary = summarizeRequest(entry.text);
     const suggestedActions = buildSuggestedActions({
@@ -847,12 +962,14 @@ export function buildOwnerRequestsLedger({
       threadTitle,
       questionId,
       handoffConfirmed,
+      readyToVerify,
+      ...(entry.ownerConfirmedAfter ? { ownerConfirmedAfter: true } : {}),
       attempts: entry.attempts,
       stage,
       status,
       statusReason,
       suggestedActions,
-      lastReply: summarizeReply(entry.replyText),
+      lastReply: summarizeReply(confirmReplyHasText ? entry.confirmationReplyText : entry.replyText),
       ...(overrideStatus ? { ownerOverride: { status: overrideStatus, updatedAt: override.updatedAt ?? null, note: override.note ?? null } } : {})
     };
   });
@@ -869,7 +986,10 @@ export function buildOwnerRequestsLedger({
     movingForward: movingForwardCount,
     done: derived.filter((r) => r.stage === "done" && r.status !== "dismissed").length,
     dismissed: derived.filter((r) => r.status === "dismissed").length,
-    blocked: derived.filter((r) => r.status === "blocked").length
+    blocked: derived.filter((r) => r.status === "blocked" || r.status === "retrying" || r.status === "unblocking").length,
+    retrying: derived.filter((r) => r.status === "retrying").length,
+    unblocking: derived.filter((r) => r.status === "unblocking").length,
+    readyToVerify: derived.filter((r) => r.readyToVerify).length
   };
 
   const normFilter = typeof statusFilter === "string" && statusFilter.trim()
@@ -878,11 +998,12 @@ export function buildOwnerRequestsLedger({
   const filtered = normFilter && normFilter !== "all"
     ? derived.filter((r) => {
         if (normFilter === "open" || normFilter === "active") return r.stage !== "done";
+        if (normFilter === "blocked") return r.status === "blocked" || r.status === "retrying" || r.status === "unblocking";
         return r.stage === normFilter || r.status === normFilter;
       })
     : derived;
 
-  const maxItems = Math.max(1, Math.min(200, Number(limit) || 80));
+  const maxItems = Math.max(1, Math.min(400, Number(limit) || 250));
 
   return {
     at: new Date(nowMs).toISOString(),

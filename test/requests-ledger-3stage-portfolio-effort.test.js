@@ -333,8 +333,8 @@ test("Requests Ledger: backfills substantive requests, filters noise, deduplicat
   assert.equal(retryItem.attempts, 3);
   assert.equal(retryItem.project, "Vocaleo");
   assert.equal(retryItem.handoffConfirmed, false);
-  assert.equal(retryItem.stage, "waiting_on_you");
-  assert.equal(retryItem.status, "blocked");
+  assert.equal(retryItem.stage, "moving_forward");
+  assert.equal(retryItem.status, "retrying");
 
   const runningItem = items.find((i) => i.messageId === "m_running");
   assert.ok(runningItem);
@@ -350,7 +350,17 @@ test("Requests Ledger: backfills substantive requests, filters noise, deduplicat
   assert.equal(qItem.questionId, qBilling.id);
   assert.equal(qItem.stage, "waiting_on_you");
 
-  // Filter by status=blocked
+  // Filter by status=retrying (and backwards-compatible status=blocked)
+  const retryingOnly = await route(
+    "GET",
+    "/fleet/api/requests",
+    new URL("http://127.0.0.1/fleet/api/requests?status=retrying"),
+    async () => ({})
+  );
+  assert.equal(retryingOnly.status, 200);
+  assert.equal(retryingOnly.body.items.length, 1);
+  assert.equal(retryingOnly.body.items[0].id, retryItem.id);
+
   const blockedOnly = await route(
     "GET",
     "/fleet/api/requests",
@@ -941,7 +951,8 @@ test("Requests Ledger filters multi-confirmation replies, strips [Replying to: .
   assert.ok(replyOnly);
   assert.match(replyOnly.summary, /^Follow-up on: BuildBetter — QA Agent page overhaul/i);
   assert.doesNotMatch(replyOnly.summary, /\[Replying to:|##|\*\*/);
-  assert.equal(replyOnly.status, "blocked");
+  assert.equal(replyOnly.stage, "moving_forward");
+  assert.equal(replyOnly.status, "retrying");
   assert.equal(replyOnly.suggestedActions[0].id, "retry");
   assert.equal(replyOnly.suggestedActions[0].kind, "retry");
   assert.equal(replyOnly.suggestedActions[0].label, "Retry Handoff");
@@ -1029,4 +1040,234 @@ test("Requests Ledger never attaches unrelated PR chips via weak topic match or 
   const crm = ledger.items.find((r) => r.summary.includes("CRM stuff"));
   assert.ok(crm, "expected CRM status item");
   assert.equal(crm.prRef, null, "multi-PR digest reply + weak topic overlap must NOT attach bb-website#380");
+});
+
+test("Requests Ledger: non-inverted stages, 'yes 261' confirmation follow-up, readyToVerify, and default limit=250", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-req-noninv-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.parse("2026-12-10T06:00:00.000Z");
+  const messages = [
+    // 1. Owner asked something -> Supervisor asked "Say 'yes 261'" -> Owner replied "yes 261" -> Supervisor confirmed delivery
+    //    MUST move out of waiting_on_you into moving_forward!
+    {
+      id: "u_cred",
+      role: "user",
+      createdAt: "2026-12-10T03:00:00.000Z",
+      content: "idk the username and pass per say — check our vault and hand it to the staging setup agent"
+    },
+    {
+      id: "a_cred",
+      role: "assistant",
+      createdAt: "2026-12-10T03:00:20.000Z",
+      metadata: { replyToMessageId: "u_cred" },
+      content: "Awaiting confirmation — Say 'yes 261' to send this handoff via coding-send to coding:staging_setup."
+    },
+    {
+      id: "u_cred_confirm",
+      role: "user",
+      createdAt: "2026-12-10T03:02:00.000Z",
+      content: "yes 261"
+    },
+    {
+      id: "a_cred_confirm",
+      role: "assistant",
+      createdAt: "2026-12-10T03:02:15.000Z",
+      metadata: { replyToMessageId: "u_cred_confirm" },
+      content: "Delivered via coding-send to coding:staging_setup."
+    },
+    // 2. Unconfirmed code prompt ("Say 'yes 305'") with only a mismatched "yes 999" later -> MUST stay in waiting_on_you!
+    {
+      id: "u_unconfirmed",
+      role: "user",
+      createdAt: "2026-12-10T03:10:00.000Z",
+      content: "Rotate the staging API keys and restart the worker pool"
+    },
+    {
+      id: "a_unconfirmed",
+      role: "assistant",
+      createdAt: "2026-12-10T03:10:15.000Z",
+      metadata: { replyToMessageId: "u_unconfirmed" },
+      content: "Please confirm before rotating keys — Say 'yes 305' to proceed."
+    },
+    {
+      id: "u_wrong_code",
+      role: "user",
+      createdAt: "2026-12-10T03:12:00.000Z",
+      content: "yes 999"
+    },
+    // 3. Generic confirmation ("go ahead") within 2 hours moves a non-coded prompt to moving_forward
+    {
+      id: "u_generic_prompt",
+      role: "user",
+      createdAt: "2026-12-10T03:20:00.000Z",
+      content: "Rebuild the macOS DMG with the latest overlay chat fix"
+    },
+    {
+      id: "a_generic_prompt",
+      role: "assistant",
+      createdAt: "2026-12-10T03:20:20.000Z",
+      metadata: { replyToMessageId: "u_generic_prompt" },
+      content: "Please confirm whether you want me to kick off the signed DMG build now."
+    },
+    {
+      id: "u_generic_yes",
+      role: "user",
+      createdAt: "2026-12-10T03:25:00.000Z",
+      content: "go ahead"
+    },
+    // 4. Failed handoff -> moving_forward (status: retrying), NOT waiting_on_you
+    {
+      id: "u_failed",
+      role: "user",
+      createdAt: "2026-12-10T03:30:00.000Z",
+      content: "fix why its rejecting the setup token on onboarding"
+    },
+    {
+      id: "a_failed",
+      role: "assistant",
+      createdAt: "2026-12-10T03:30:10.000Z",
+      metadata: { replyToMessageId: "u_failed" },
+      content: "Couldn't complete the handoff — model provider is unavailable right now."
+    },
+    // 5. Agent snagged (stopped / infra-blocked) -> moving_forward (status: unblocking), NOT waiting_on_you
+    {
+      id: "u_snagged",
+      role: "user",
+      createdAt: "2026-12-10T03:40:00.000Z",
+      content: "why am i getting this error on paseo:s1.auth_snag during login?"
+    },
+    {
+      id: "a_snagged",
+      role: "assistant",
+      createdAt: "2026-12-10T03:40:20.000Z",
+      metadata: { replyToMessageId: "u_snagged" },
+      content: "Checking paseo:s1.auth_snag right now."
+    },
+    // 6. Default follow-through on an idle/completed thread -> moving_forward with readyToVerify: true
+    {
+      id: "u_idle_verify",
+      role: "user",
+      createdAt: "2026-12-10T03:50:00.000Z",
+      content: "Clean up the sidebar spacing in paseo:s1.sidebar_done"
+    },
+    {
+      id: "a_idle_verify",
+      role: "assistant",
+      createdAt: "2026-12-10T03:50:20.000Z",
+      metadata: { replyToMessageId: "u_idle_verify" },
+      content: "Tracked on paseo:s1.sidebar_done."
+    },
+    // 7. Default follow-through with no thread and non-shipped reply -> moving_forward with readyToVerify: false
+    {
+      id: "u_plain_followup",
+      role: "user",
+      createdAt: "2026-12-10T04:00:00.000Z",
+      content: "Audit all broken links in the marketing footer before Friday"
+    },
+    {
+      id: "a_plain_followup",
+      role: "assistant",
+      createdAt: "2026-12-10T04:00:20.000Z",
+      metadata: { replyToMessageId: "u_plain_followup" },
+      content: "Got it — taking a look at the marketing footer audit."
+    }
+  ];
+
+  const ledger = buildOwnerRequestsLedger({
+    messages,
+    now,
+    state: {
+      snapshot: {
+        threads: [
+          {
+            key: "paseo:s1.auth_snag",
+            title: "Login auth error investigation",
+            repo: "buildbetter-app/buildbetter",
+            state: "infra-blocked",
+            reason: "503 upstream timeout"
+          },
+          {
+            key: "paseo:s1.sidebar_done",
+            title: "Sidebar spacing cleanup",
+            repo: "Spshulem/openAGI",
+            state: "completed"
+          }
+        ]
+      },
+      questions: []
+    }
+  });
+
+  // Only u_unconfirmed should be in waiting_on_you!
+  assert.equal(ledger.counts.waitingOnYou, 1);
+
+  const cred = ledger.items.find((r) => r.messageId === "u_cred");
+  assert.ok(cred);
+  assert.equal(cred.stage, "moving_forward", "'yes 261' confirmation moves request into moving_forward");
+  assert.equal(cred.status, "moving_forward");
+  assert.equal(cred.handoffConfirmed, true);
+  assert.equal(cred.ownerConfirmedAfter, true);
+  assert.match(cred.statusReason, /Confirmed by you/i);
+  assert.match(cred.lastReply, /coding-send/i);
+
+  const unconfirmed = ledger.items.find((r) => r.messageId === "u_unconfirmed");
+  assert.ok(unconfirmed);
+  assert.equal(unconfirmed.stage, "waiting_on_you", "mismatched 'yes 999' must not confirm 'yes 305'");
+  assert.equal(unconfirmed.readyToVerify, false);
+
+  const genericConfirmed = ledger.items.find((r) => r.messageId === "u_generic_prompt");
+  assert.ok(genericConfirmed);
+  assert.equal(genericConfirmed.stage, "moving_forward", "generic 'go ahead' within 2h confirms prompt");
+  assert.equal(genericConfirmed.ownerConfirmedAfter, true);
+
+  const failed = ledger.items.find((r) => r.messageId === "u_failed");
+  assert.ok(failed);
+  assert.equal(failed.stage, "moving_forward");
+  assert.equal(failed.status, "retrying");
+  assert.equal(failed.handoffConfirmed, false);
+  assert.equal(failed.readyToVerify, false);
+  assert.match(failed.statusReason, /needs retry/i);
+
+  const snagged = ledger.items.find((r) => r.messageId === "u_snagged");
+  assert.ok(snagged);
+  assert.equal(snagged.stage, "moving_forward");
+  assert.equal(snagged.status, "unblocking");
+  assert.equal(snagged.readyToVerify, false);
+  assert.match(snagged.statusReason, /Agent snagged — Supervisor unblocking/i);
+
+  const idleVerify = ledger.items.find((r) => r.messageId === "u_idle_verify");
+  assert.ok(idleVerify);
+  assert.equal(idleVerify.stage, "moving_forward");
+  assert.equal(idleVerify.status, "moving_forward");
+  assert.equal(idleVerify.readyToVerify, true, "completed/idle thread sets readyToVerify=true");
+  assert.match(idleVerify.statusReason, /Waiting on agent follow-through/i);
+
+  const plainFollowup = ledger.items.find((r) => r.messageId === "u_plain_followup");
+  assert.ok(plainFollowup);
+  assert.equal(plainFollowup.stage, "moving_forward");
+  assert.equal(plainFollowup.readyToVerify, false);
+
+  // Default limit = 250 (and route allows up to 400) so 7-14 days of requests are not cut off at 80
+  const manyMessages = [];
+  for (let i = 0; i < 140; i += 1) {
+    const ts = new Date(now - (140 - i) * 3_600_000).toISOString(); // spans ~5.8 days
+    manyMessages.push(
+      { id: `u_many_${i}`, role: "user", createdAt: ts, content: `Investigate customer workflow ticket number ${1000 + i} end to end` },
+      { id: `a_many_${i}`, role: "assistant", createdAt: ts, metadata: { replyToMessageId: `u_many_${i}` }, content: `Handed off to workflow agent for ticket ${1000 + i}.` }
+    );
+  }
+  const defaultLedger = buildOwnerRequestsLedger({ messages: manyMessages, now });
+  assert.equal(defaultLedger.items.length, 140, "default limit=250 returns all 140 requests across ~6 days instead of capping at 80");
+
+  const sup = new FleetSupervisor({ dataDir: dir, now: () => now, config: { paseo: { enabled: false } } });
+  const route = createFleetRoute({ supervisor: sup, dataDir: dir, getSupervisorChatMessages: () => manyMessages });
+  const routeDefault = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests"), async () => ({}));
+  assert.equal(routeDefault.status, 200);
+  assert.equal(routeDefault.body.items.length, 140, "GET /fleet/api/requests defaults to limit=250");
+
+  const routeMax = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests?limit=400"), async () => ({}));
+  assert.equal(routeMax.status, 200);
+  const routeTooHigh = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests?limit=401"), async () => ({}));
+  assert.equal(routeTooHigh.status, 400);
 });

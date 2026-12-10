@@ -7617,23 +7617,61 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
-  private func jumpToSupervisorMessage(_ messageId: String) {
-    showPulseApprovalsPopover = false
-    showPulseAgentsPopover = false
-    let targetMsg = supervisor.messages.first(where: { $0.id == messageId })
+  private func supervisorMessage(matching messageId: String) -> SyncedSupervisorMessage? {
+    if let exact = supervisor.messages.first(where: { $0.id == messageId }) {
+      return exact
+    }
+    if let userMatch = supervisor.messages.first(where: { $0.requestId == messageId && $0.role == "user" }) {
+      return userMatch
+    }
+    return supervisor.messages.first(where: { $0.requestId == messageId })
+  }
+
+  private func triggerSupervisorMessageJump(resolvedId: String, targetMsg: SyncedSupervisorMessage?) {
     if SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: searchQuery, message: targetMsg) {
       searchQuery = ""
     }
     isSupervisorScrollAtBottom = false
     if activeChannel != .general {
-      requestedScrollMessageID = messageId
+      requestedScrollMessageID = resolvedId
       nav.selectedChannel = .general
     } else {
       // Reset before setting so repeated jumps to the same message always re-trigger.
       requestedScrollMessageID = nil
       Task { @MainActor in
-        requestedScrollMessageID = messageId
+        requestedScrollMessageID = resolvedId
       }
+    }
+  }
+
+  private func jumpToSupervisorMessage(_ messageId: String) {
+    showPulseApprovalsPopover = false
+    showPulseAgentsPopover = false
+    if let existing = supervisorMessage(matching: messageId) {
+      triggerSupervisorMessageJump(resolvedId: existing.id, targetMsg: existing)
+      return
+    }
+    Task { @MainActor in
+      var pagesLoaded = 0
+      while pagesLoaded < 8,
+            supervisorMessage(matching: messageId) == nil,
+            supervisor.hasMoreMessages {
+        if supervisor.loadingEarlierMessages {
+          try? await Task.sleep(nanoseconds: 120_000_000)
+          continue
+        }
+        let beforeCount = supervisor.messages.count
+        await supervisor.loadEarlierMessages()
+        pagesLoaded += 1
+        if supervisor.messages.count == beforeCount && !supervisor.hasMoreMessages {
+          break
+        }
+        if supervisor.messages.count == beforeCount && !supervisor.loadingEarlierMessages {
+          break
+        }
+      }
+      let targetMsg = supervisorMessage(matching: messageId)
+      triggerSupervisorMessageJump(resolvedId: targetMsg?.id ?? messageId, targetMsg: targetMsg)
     }
   }
 

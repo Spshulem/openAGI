@@ -243,21 +243,21 @@ final class OverlayState: ObservableObject {
     let sessionId = supervisor ? AppState.overlaySupervisorSessionId : AppState.overlayTasksSessionId
     let requestId = AppState.shared.beginOverlayAsk(sessionId: sessionId)
     let ctx: ScreenContext?
-    let chatContext: BriefChatContext?
+    var chatContext: BriefChatContext?
     if supervisor {
       // The supervisor chat is about coding agents, not the screen: no capture.
       // Automatically bind the visible focused card (unless explicitly dismissed)
       // so replying in chat resolves the card the owner is looking at.
       ctx = nil
-      let implicitCard: BriefChatContext? = {
-        guard fleetContext == nil,
-              let visible = FleetConsumer.shared.currentQuestion,
-              visible.id != dismissedImplicitCardID else { return nil }
-        return BriefChatContext(question: visible)
-      }()
-      let effective = fleetContext ?? implicitCard
-      chatContext = effective ?? .fleetOverview
-      contextNote = effective.map { "about \($0.title)" } ?? "about the supervisor"
+      var resolvedContext = fleetContext ?? .fleetOverview
+      chatContext = fleetContext ?? .fleetOverview
+      if fleetContext == nil,
+         let visible = FleetConsumer.shared.currentQuestion,
+         visible.id != dismissedImplicitCardID {
+        resolvedContext = BriefChatContext(question: visible)
+        chatContext = resolvedContext
+      }
+      contextNote = (fleetContext ?? (resolvedContext.entityRef != nil ? resolvedContext : nil)).map { "about \($0.title)" } ?? "about the supervisor"
     } else {
       ctx = await ScreenCapturer.shared.captureFocusedText(excludingWindowNumber: OverlayController.shared.panelWindowNumber)
       chatContext = briefContext

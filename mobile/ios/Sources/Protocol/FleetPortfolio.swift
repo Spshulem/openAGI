@@ -991,6 +991,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var createdAt: String?
     public var updatedAt: String?
     public var suggestedActions: [FleetOwnerRequestAction]
+    public var readyToVerify: Bool?
 
     public init(
         id: String,
@@ -1010,7 +1011,8 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         createdAt: String? = nil,
         updatedAt: String? = nil,
         lastReply: String? = nil,
-        suggestedActions: [FleetOwnerRequestAction] = []
+        suggestedActions: [FleetOwnerRequestAction] = [],
+        readyToVerify: Bool? = false
     ) {
         self.id = id
         self.messageId = messageId
@@ -1030,12 +1032,13 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.suggestedActions = suggestedActions
+        self.readyToVerify = readyToVerify
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, messageId, requestId, summary, project, stage, status, statusReason
         case lastReply, threadKey, threadTitle, questionId, prRef, prUrl, handoffConfirmed
-        case createdAt, updatedAt, suggestedActions
+        case createdAt, updatedAt, suggestedActions, readyToVerify
     }
 
     private enum AliasKeys: String, CodingKey {
@@ -1109,6 +1112,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         } else {
             suggestedActions = []
         }
+        readyToVerify = c.lenient(Bool.self, .readyToVerify) ?? false
     }
 
     public var normalizedStage: String {
