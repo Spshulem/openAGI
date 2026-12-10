@@ -1421,15 +1421,31 @@ public struct SupervisorCardBrief: Codable, Sendable, Equatable {
     public var currentState: String?
     public var whatChanged: String?
     public var decision: String?
+    public var details: String?
+    public var verified: String?
+    public var blocked: String?
 
-    public init(context: String? = nil, currentState: String? = nil, whatChanged: String? = nil, decision: String? = nil) {
+    public init(
+        context: String? = nil,
+        currentState: String? = nil,
+        whatChanged: String? = nil,
+        decision: String? = nil,
+        details: String? = nil,
+        verified: String? = nil,
+        blocked: String? = nil
+    ) {
         self.context = context
         self.currentState = currentState
         self.whatChanged = whatChanged
         self.decision = decision
+        self.details = details
+        self.verified = verified
+        self.blocked = blocked
     }
 
-    private enum CodingKeys: String, CodingKey { case context, currentState, whatChanged, decision }
+    private enum CodingKeys: String, CodingKey {
+        case context, currentState, whatChanged, decision, details, verified, blocked
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1437,6 +1453,9 @@ public struct SupervisorCardBrief: Codable, Sendable, Equatable {
         currentState = c.lenient(String.self, .currentState)
         whatChanged = c.lenient(String.self, .whatChanged)
         decision = c.lenient(String.self, .decision)
+        details = c.lenient(String.self, .details)
+        verified = c.lenient(String.self, .verified)
+        blocked = c.lenient(String.self, .blocked)
     }
 }
 

@@ -375,3 +375,77 @@ test("buildCanonicalPortfolio includes 0-thread pinned/configured projects, enri
   assert.equal(docs.status, "quiet");
   assert.equal(docs.headline, "Refresh API docs");
 });
+
+test("buildSupervisorDeck preserves specific decision headlines, avoids empty waiting boilerplate, and shortens 40-char SHAs", () => {
+  const rows = [
+    { key: "coding:chat_desk", repo: "buildbetter-app/buildbetter", title: "Desktop onboarding release", state: "needs-human" },
+    { key: "coding:chat_win", repo: "buildbetter-app/buildbetter", title: "Windows QA #11142", state: "needs-human" },
+    { key: "coding:chat_prev", repo: "buildbetter-app/buildbetter", title: "Preview #10325", state: "needs-human", pr: { ref: "buildbetter-app/buildbetter#10325", number: 10325, state: "OPEN", ci: { state: "SUCCESS" } } }
+  ];
+  const questions = [
+    {
+      id: "fq_desk",
+      status: "open",
+      kind: "agent-ask",
+      threadKey: "coding:chat_desk",
+      title: "BuildBetter workspace: approve desktop release",
+      body: "explicit owner approval to deploy/release the merged desktop build through zeroshot-release.yml; repository verification commands are also hanging before returning output",
+      askContext: "Blocked on: explicit owner approval to deploy/release the merged desktop build through zeroshot-release.yml.",
+      options: ["approve deploy/release", "hold release"],
+      createdAt: "2026-12-10T02:50:00.000Z"
+    },
+    {
+      id: "fq_win",
+      status: "open",
+      kind: "agent-ask",
+      threadKey: "coding:chat_win",
+      title: "BuildBetter #11142: provide Windows QA access",
+      body: "Blocked on Windows QA for #11142: owner must provide SSH account or approved password/login method.",
+      options: ["provide SSH account + key", "provide approved password/login"],
+      createdAt: "2026-12-10T02:40:00.000Z"
+    },
+    {
+      id: "fq_prev",
+      status: "open",
+      kind: "agent-ask",
+      threadKey: "coding:chat_prev",
+      title: "BuildBetter #10325: provide preview access",
+      body: "Blocked on: owner must provide the BuildBot3 preview URL; CI and certificate remain green for `970f5128c77c20cade17ea130038638ccd5511d5`.",
+      options: ["authorize provisioning", "provide BuildBot3 preview URL"],
+      createdAt: "2026-12-10T02:30:00.000Z"
+    },
+    {
+      id: "fq_deliv",
+      status: "open",
+      kind: "deliver",
+      threadKey: null,
+      title: "20 stopped. Nudges can't get through. Nudge them?",
+      body: "Sends keep failing: ai-seo #3 (relay failed: undefined file), BuildBetter #10999 (relay failed).",
+      options: ["done", "skip"],
+      meta: { deliveryUncertain: "true" },
+      createdAt: "2026-12-10T02:20:00.000Z"
+    }
+  ];
+
+  const deck = buildSupervisorDeck({ snapshot: { threads: rows }, questions, actions: [] });
+
+  const desk = deck.cards.find((c) => c.questionId === "fq_desk");
+  assert.ok(desk);
+  assert.equal(desk.decisionHeadline, "BuildBetter workspace: approve desktop release", "must NOT downgrade specific title to generic 'Approve deployment & QA'");
+  assert.doesNotMatch(desk.decisionFact, /agent is waiting for your answer before it can continue/i);
+  assert.match(desk.decisionFact, /zeroshot-release\.yml/i);
+
+  const win = deck.cards.find((c) => c.questionId === "fq_win");
+  assert.ok(win);
+  assert.equal(win.decisionHeadline, "BuildBetter #11142: provide Windows QA access", "must NOT downgrade specific title to generic 'Sign in to the requested portals'");
+
+  const prev = deck.cards.find((c) => c.questionId === "fq_prev");
+  assert.ok(prev);
+  assert.doesNotMatch(prev.decisionFact, /970f5128c77c20cade17ea130038638ccd5511d5/, "40-char commit SHA must be shortened");
+  assert.match(prev.decisionFact, /970f5128/);
+
+  const deliv = deck.cards.find((c) => c.questionId === "fq_deliv");
+  assert.ok(deliv);
+  assert.doesNotMatch(deliv.decisionFact, /agent is waiting for your answer before it can continue/i);
+  assert.match(deliv.decisionFact, /Sends keep failing: ai-seo #3/i);
+});

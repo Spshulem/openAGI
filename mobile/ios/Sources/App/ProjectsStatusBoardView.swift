@@ -1920,9 +1920,69 @@ struct ProjectDetailSheet: View {
         }
     }
 
+    private static let genericCardTitles: Set<String> = [
+        "approve deployment & qa",
+        "approve staging deployment",
+        "authorize the production release",
+        "sign in to the requested portals",
+        "sign in to the publisher portals",
+        "review this decision",
+        "needs your decision"
+    ]
+
+    private static let boilerplateCardFacts: Set<String> = [
+        "the agent is waiting for your answer before it can continue.",
+        "the session is waiting for your authorization before it can continue."
+    ]
+
     private func liveDecisionCard(_ card: SupervisorCard) -> some View {
         let isBusy = busyCardIDs.contains(card.id)
-        let title = card.decisionHeadline ?? card.headline
+        let title: String = {
+            let cleanHeadline = card.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanHeadline.isEmpty, !Self.genericCardTitles.contains(cleanHeadline.lowercased()) {
+                return cleanHeadline
+            }
+            return card.decisionHeadline ?? card.headline
+        }()
+        let goalText: String? = {
+            let g = card.brief?.context?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let g, !g.isEmpty, g.lowercased() != title.lowercased() { return g }
+            return nil
+        }()
+        let whyText: String? = {
+            let candidates: [String?] = [
+                card.summary,
+                card.brief?.currentState,
+                card.brief?.whatChanged,
+                card.brief?.blocked,
+                card.decisionFact
+            ]
+            for raw in candidates {
+                if let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !clean.isEmpty,
+                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
+                   clean.lowercased() != (goalText ?? "").lowercased() {
+                    return clean
+                }
+            }
+            return nil
+        }()
+        let decisionText: String? = {
+            let d = card.brief?.decision?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let d, !d.isEmpty, d.lowercased() != (whyText ?? "").lowercased() { return d }
+            return nil
+        }()
+        let prLink: (label: String, url: URL)? = {
+            if let rawUrl = card.prUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawUrl.isEmpty,
+               let url = URL(string: rawUrl) {
+                if let ref = card.prRef, let idx = ref.lastIndex(of: "#") {
+                    return ("PR \(ref[idx...])", url)
+                }
+                return ("View PR", url)
+            }
+            return nil
+        }()
         let quickAction: SupervisorCardAction? = {
             if let primary = card.primaryAction, !primary.destructive, primary.requiresInput != true {
                 return primary
@@ -1930,49 +1990,94 @@ struct ProjectDetailSheet: View {
             return nil
         }()
 
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 8) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let fact = card.decisionFact ?? card.summary, !fact.isEmpty {
-                Text(fact)
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
+            if let prLink {
+                Link(destination: prLink.url) {
+                    HStack(spacing: 4) {
+                        Text(prLink.label)
+                            .font(.caption2.monospaced().weight(.semibold))
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(accentPalette.color)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(accentPalette.color.opacity(0.12), in: Capsule())
+                }
             }
 
-            HStack(spacing: 8) {
-                if let action = quickAction {
-                    Button {
-                        Task { await executeCardAction(card: card, action: action) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isBusy {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(action.label)
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(accentPalette.onAccentColor)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(accentPalette.color, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
+            if let goalText {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GOAL")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.muted)
+                    Text(goalText)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            }
 
+            if let whyText {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("WHY IT NEEDS YOU")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.muted)
+                    Text(whyText)
+                        .font(.caption)
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let decisionText {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("DECISION")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.muted)
+                    Text(decisionText)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let action = quickAction {
+                Button {
+                    Task { await executeCardAction(card: card, action: action) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isBusy {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(action.label)
+                            .font(.caption.weight(.semibold))
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(accentPalette.onAccentColor)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(accentPalette.color, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
+            }
+
+            HStack(spacing: 10) {
                 Button {
                     onOpenNeedsYou(card.questionId ?? card.id, card.threadKey)
                 } label: {
-                    Text("Review")
+                    Text("Full Review & Options")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.caution)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Theme.caution.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -1983,9 +2088,6 @@ struct ProjectDetailSheet: View {
                         Text("Open Chat")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(Theme.ink)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Theme.surfaceFill, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
