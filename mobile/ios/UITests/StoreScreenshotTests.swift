@@ -16,6 +16,8 @@ final class StoreScreenshotTests: XCTestCase {
     ]
 
     private func capture(_ name: String, app: XCUIApplication) {
+        // Let iOS 27 Liquid Glass toolbar/sheet transitions settle before capture.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.75))
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "store-\(name)"
         attachment.lifetime = .keepAlways
@@ -116,8 +118,16 @@ final class StoreScreenshotTests: XCTestCase {
         if scopeAll.waitForExistence(timeout: 5) && scopeAll.isHittable {
             scopeAll.tap()
         }
+        let searchInput = app.textFields["mobile-search-input"].firstMatch
+        if searchInput.waitForExistence(timeout: 8) {
+            searchInput.tap()
+            searchInput.typeText("cache")
+        }
+        let searchHit = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Streaming Edge Cache")
+        ).firstMatch
         XCTAssertTrue(
-            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Streaming Edge Cache")).firstMatch.waitForExistence(timeout: 10),
+            searchHit.waitForExistence(timeout: 12),
             "Unified search results did not load"
         )
         capture("04-coding-search", app: app)
@@ -134,8 +144,14 @@ final class StoreScreenshotTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8), "Settings did not open")
         tapRow("settings-loadBalancer", in: "settings-form", app: app)
         XCTAssertTrue(app.navigationBars["Load Balancer & Quotas"].waitForExistence(timeout: 10), "Load Balancer screen did not open")
-        XCTAssertTrue(app.staticTexts["Smart Model Routing"].waitForExistence(timeout: 10), "Smart Model Routing did not load")
-        XCTAssertTrue(app.staticTexts["Word of Model"].waitForExistence(timeout: 5), "Word of Model row did not appear")
+        let smartRouting = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Smart Model Routing")
+        ).firstMatch
+        let wordOfModel = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Word of Model")
+        ).firstMatch
+        XCTAssertTrue(smartRouting.waitForExistence(timeout: 10), "Smart Model Routing did not load")
+        XCTAssertTrue(wordOfModel.waitForExistence(timeout: 5), "Word of Model row did not appear")
         capture("05-models-lb", app: app)
     }
 
