@@ -23,47 +23,37 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
     }
 }
 
-struct OwnerRequestsSheet: View {
-    var onOpenThread: ((String) -> Void)? = nil
-    var onJumpInSupervisor: ((String?) -> Void)? = nil
-    var onSendToSupervisor: ((String) -> Void)? = nil
+enum OwnerRequestGroupMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case byProject = "By Project"
+    case byDay = "By Day"
 
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.appCanvas) private var canvas
-    @Environment(\.themeSurfaceSchema) private var surfaceSchema
-    @Environment(\.themeAccentPalette) private var accentPalette
+    var id: String { rawValue }
+}
 
-    @State private var selectedFilter: OwnerRequestFilter = .open
-    @State private var searchText: String = ""
+struct OwnerRequestGroupSection: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let isProjectGroup: Bool
+    let isGeneral: Bool
+    let waitingOnYouCount: Int
+    let items: [FleetOwnerRequest]
+}
 
-    private var allRequests: [FleetOwnerRequest] {
-        model.latestFleetRequests?.requests ?? []
-    }
-
-    private var filteredRequests: [FleetOwnerRequest] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return allRequests.filter { req in
-            guard selectedFilter.matches(req) else { return false }
-            guard !query.isEmpty else { return true }
-            if req.summary.lowercased().contains(query) { return true }
-            if let proj = req.project?.lowercased(), proj.contains(query) { return true }
-            if let reason = req.statusReason?.lowercased(), reason.contains(query) { return true }
-            if let reply = req.lastReply?.lowercased(), reply.contains(query) { return true }
-            if let pr = req.prRef?.lowercased(), pr.contains(query) { return true }
-            return false
-        }
-    }
-
-    private struct RequestBucketSection: Identifiable {
-        let title: String
-        let items: [FleetOwnerRequest]
-        var id: String { title }
-    }
-
+enum OwnerRequestGrouping {
     private static let bucketOrder = ["Today", "Yesterday", "This Week", "Earlier"]
 
-    private static func bucket(for isoDate: String?, now: Date = Date(), calendar: Calendar = .current) -> String {
+    static func canonicalProjectKey(_ raw: String?) -> String {
+        let trimmed = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "general" }
+        let lowered = trimmed.lowercased()
+        if lowered == "general" { return "general" }
+        return lowered
+    }
+
+    static func bucket(for isoDate: String?, now: Date = Date(), calendar: Calendar = .current) -> String {
         guard let isoDate, !isoDate.isEmpty, let date = CachedISO8601Parser.parse(isoDate) else {
             return "Earlier"
         }
@@ -80,17 +70,193 @@ struct OwnerRequestsSheet: View {
         return "Earlier"
     }
 
-    private func groupedRequests(_ items: [FleetOwnerRequest]) -> [RequestBucketSection] {
-        var buckets: [String: [FleetOwnerRequest]] = [:]
-        let now = Date()
-        let calendar = Calendar.current
-        for req in items {
-            let key = Self.bucket(for: req.updatedAt ?? req.createdAt, now: now, calendar: calendar)
-            buckets[key, default: []].append(req)
+    private static func preferredDisplayName(_ current: String, _ candidate: String) -> String {
+        let cur = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cand = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cur.isEmpty { return cand.isEmpty ? "General" : cand }
+        if cand.isEmpty { return cur }
+        let curHasUpper = cur.rangeOfCharacter(from: .uppercaseLetters) != nil
+        let candHasUpper = cand.rangeOfCharacter(from: .uppercaseLetters) != nil
+        if !curHasUpper && candHasUpper { return cand }
+        return cur
+    }
+
+    static func group(
+        _ items: [FleetOwnerRequest],
+        mode: OwnerRequestGroupMode,
+        pinnedProjectKeys: Set<String> = [],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [OwnerRequestGroupSection] {
+        switch mode {
+        case .byDay:
+            var buckets: [String: [FleetOwnerRequest]] = [:]
+            for req in items {
+                let key = bucket(for: req.updatedAt ?? req.createdAt, now: now, calendar: calendar)
+                buckets[key, default: []].append(req)
+            }
+            return bucketOrder.compactMap { title in
+                guard let sectionItems = buckets[title], !sectionItems.isEmpty else { return nil }
+                let waitingCount = sectionItems.filter { !$0.isDone && $0.normalizedStage == "waiting_on_you" }.count
+                return OwnerRequestGroupSection(
+                    id: "day:\(title)",
+                    title: title,
+                    isProjectGroup: false,
+                    isGeneral: false,
+                    waitingOnYouCount: waitingCount,
+                    items: sectionItems
+                )
+            }
+
+        case .byProject:
+            struct GroupDraft {
+                let key: String
+                var displayName: String
+                var items: [FleetOwnerRequest] = []
+                var waitingOnYouCount: Int = 0
+                var openCount: Int = 0
+                var latestDate: Date? = nil
+            }
+
+            let normalizedPinned = Set(pinnedProjectKeys.map { canonicalProjectKey($0) })
+            var byKey: [String: GroupDraft] = [:]
+
+            for req in items {
+                let rawName = (req.project ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = canonicalProjectKey(rawName)
+                let display = key == "general" ? "General" : rawName
+
+                var draft = byKey[key] ?? GroupDraft(key: key, displayName: display)
+                if key != "general" {
+                    draft.displayName = preferredDisplayName(draft.displayName, display)
+                }
+                draft.items.append(req)
+                if !req.isDone {
+                    draft.openCount += 1
+                    if req.normalizedStage == "waiting_on_you" {
+                        draft.waitingOnYouCount += 1
+                    }
+                }
+                if let date = (req.updatedAt ?? req.createdAt).flatMap(CachedISO8601Parser.parse) {
+                    if let existing = draft.latestDate {
+                        if date > existing { draft.latestDate = date }
+                    } else {
+                        draft.latestDate = date
+                    }
+                }
+                byKey[key] = draft
+            }
+
+            let sorted = byKey.values.sorted { lhs, rhs in
+                let lhsGeneral = lhs.key == "general"
+                let rhsGeneral = rhs.key == "general"
+                if lhsGeneral != rhsGeneral { return !lhsGeneral }
+
+                let lhsNeeds = lhs.waitingOnYouCount > 0
+                let rhsNeeds = rhs.waitingOnYouCount > 0
+                if lhsNeeds != rhsNeeds { return lhsNeeds }
+                if lhs.waitingOnYouCount != rhs.waitingOnYouCount {
+                    return lhs.waitingOnYouCount > rhs.waitingOnYouCount
+                }
+
+                let lhsPinned = normalizedPinned.contains(lhs.key)
+                let rhsPinned = normalizedPinned.contains(rhs.key)
+                if lhsPinned != rhsPinned { return lhsPinned }
+
+                let lhsOpen = lhs.openCount > 0
+                let rhsOpen = rhs.openCount > 0
+                if lhsOpen != rhsOpen { return lhsOpen }
+
+                let lhsDate = lhs.latestDate ?? .distantPast
+                let rhsDate = rhs.latestDate ?? .distantPast
+                if lhsDate != rhsDate { return lhsDate > rhsDate }
+
+                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            }
+
+            return sorted.map { draft in
+                OwnerRequestGroupSection(
+                    id: "project:\(draft.key)",
+                    title: draft.displayName,
+                    isProjectGroup: true,
+                    isGeneral: draft.key == "general",
+                    waitingOnYouCount: draft.waitingOnYouCount,
+                    items: draft.items
+                )
+            }
         }
-        return Self.bucketOrder.compactMap { title in
-            guard let sectionItems = buckets[title], !sectionItems.isEmpty else { return nil }
-            return RequestBucketSection(title: title, items: sectionItems)
+    }
+}
+
+struct OwnerRequestsSheet: View {
+    var onOpenThread: ((String) -> Void)? = nil
+    var onJumpInSupervisor: ((String?) -> Void)? = nil
+    var onSendToSupervisor: ((String) -> Void)? = nil
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.appCanvas) private var canvas
+    @Environment(\.themeSurfaceSchema) private var surfaceSchema
+    @Environment(\.themeAccentPalette) private var accentPalette
+
+    @AppStorage("supervisor.requests.groupMode") private var groupMode: OwnerRequestGroupMode = .byProject
+    @State private var selectedFilter: OwnerRequestFilter = .open
+    @State private var searchText: String = ""
+    @State private var collapsedSections: Set<String> = []
+
+    private var allRequests: [FleetOwnerRequest] {
+        model.latestFleetRequests?.requests ?? []
+    }
+
+    private var filteredRequests: [FleetOwnerRequest] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allRequests.filter { req in
+            guard selectedFilter.matches(req) else { return false }
+            guard !query.isEmpty else { return true }
+            if req.summary.lowercased().contains(query) { return true }
+            if let proj = req.project?.lowercased(), proj.contains(query) { return true }
+            if let theme = req.theme?.lowercased(), theme.contains(query) { return true }
+            if let latest = req.latestSummary?.lowercased(), latest.contains(query) { return true }
+            if let reason = req.statusReason?.lowercased(), reason.contains(query) { return true }
+            if let reply = req.lastReply?.lowercased(), reply.contains(query) { return true }
+            if let pr = req.prRef?.lowercased(), pr.contains(query) { return true }
+            if let turns = req.turns, turns.contains(where: { turn in
+                turn.summary.lowercased().contains(query)
+                    || (turn.replySummary?.lowercased().contains(query) ?? false)
+            }) { return true }
+            return false
+        }
+    }
+
+    private var pinnedProjectKeys: Set<String> {
+        var keys = Set<String>()
+        for proj in model.latestFleetPortfolio?.projects ?? [] where proj.pinned == true {
+            keys.insert(OwnerRequestGrouping.canonicalProjectKey(proj.name))
+        }
+        for proj in model.latestFleetHierarchy?.projects ?? [] where proj.pinned {
+            keys.insert(OwnerRequestGrouping.canonicalProjectKey(proj.name))
+        }
+        return keys
+    }
+
+    private func groupedRequests(_ items: [FleetOwnerRequest]) -> [OwnerRequestGroupSection] {
+        OwnerRequestGrouping.group(
+            items,
+            mode: groupMode,
+            pinnedProjectKeys: pinnedProjectKeys
+        )
+    }
+
+    private func toggleSectionCollapse(_ sectionID: String) {
+        withAnimation(.easeOut(duration: 0.15)) {
+            if collapsedSections.contains(sectionID) {
+                collapsedSections.remove(sectionID)
+            } else {
+                collapsedSections.insert(sectionID)
+            }
         }
     }
 
@@ -102,7 +268,7 @@ struct OwnerRequestsSheet: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    filterChipsBar
+                    groupModeAndFilterHeader
 
                     if let err = model.requestsError, !err.isEmpty {
                         Text(err)
@@ -118,38 +284,31 @@ struct OwnerRequestsSheet: View {
                     } else {
                         let sections = groupedRequests(visible)
                         ForEach(sections) { section in
-                            HStack(spacing: 6) {
-                                Text("\(section.title) · \(section.items.count)")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(Theme.muted)
-                                    .textCase(.uppercase)
-                                Rectangle()
-                                    .fill(Theme.edge)
-                                    .frame(height: Theme.hairlineWidth)
-                            }
-                            .padding(.top, section.id == sections.first?.id ? 2 : 6)
-                            .padding(.horizontal, 2)
+                            sectionHeader(section, isFirst: section.id == sections.first?.id)
 
-                            ForEach(section.items) { req in
-                                let isUpdating = model.updatingRequestIDs.contains(req.id)
-                                OwnerRequestCardView(
-                                    request: req,
-                                    isUpdating: isUpdating,
-                                    onSendToSupervisor: { prompt in
-                                        sendToSupervisor(prompt)
-                                    },
-                                    onUpdateStatus: { status in
-                                        Task { @MainActor in
-                                            _ = await model.updateRequestStatus(id: req.id, status: status)
+                            if !collapsedSections.contains(section.id) {
+                                ForEach(section.items) { req in
+                                    let isUpdating = model.updatingRequestIDs.contains(req.id)
+                                    OwnerRequestCardView(
+                                        request: req,
+                                        isGroupedByProject: section.isProjectGroup,
+                                        isUpdating: isUpdating,
+                                        onSendToSupervisor: { prompt in
+                                            sendToSupervisor(prompt)
+                                        },
+                                        onUpdateStatus: { status in
+                                            Task { @MainActor in
+                                                _ = await model.updateRequestStatus(id: req.id, status: status)
+                                            }
+                                        },
+                                        onOpenThread: { threadKey in
+                                            openThread(threadKey)
+                                        },
+                                        onJumpInSupervisor: { messageID in
+                                            jumpInSupervisor(messageID: messageID)
                                         }
-                                    },
-                                    onOpenThread: { threadKey in
-                                        openThread(threadKey)
-                                    },
-                                    onJumpInSupervisor: { messageID in
-                                        jumpInSupervisor(messageID: messageID)
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }
@@ -192,7 +351,110 @@ struct OwnerRequestsSheet: View {
         .accessibilityIdentifier("owner-requests-sheet")
     }
 
-    // MARK: - Filter Chips
+    // MARK: - Group Mode & Filter Chips
+
+    private var groupModeAndFilterHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    ForEach(OwnerRequestGroupMode.allCases) { mode in
+                        let isSelected = groupMode == mode
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                groupMode = mode
+                            }
+                        } label: {
+                            Text(mode.rawValue)
+                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? accentPalette.onAccentColor : Theme.muted)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(isSelected ? accentPalette.color : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier("owner-requests-group-\(mode.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
+                    }
+                }
+                .padding(2.5)
+                .background(Theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+
+                Spacer(minLength: 4)
+            }
+
+            filterChipsBar
+        }
+    }
+
+    private func sectionHeader(_ section: OwnerRequestGroupSection, isFirst: Bool) -> some View {
+        let isCollapsed = collapsedSections.contains(section.id)
+        return Button {
+            toggleSectionCollapse(section.id)
+        } label: {
+            if section.isProjectGroup {
+                HStack(spacing: 7) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 11)
+
+                    Image(systemName: section.isGeneral ? "tray" : "tag.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(section.isGeneral ? Theme.muted : accentPalette.color)
+
+                    Text(section.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+
+                    Text("\(section.items.count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if section.waitingOnYouCount > 0 {
+                        Text("\(section.waitingOnYouCount) needs you")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Theme.caution)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.caution.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.caution.opacity(0.32), lineWidth: Theme.hairlineWidth))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                    Text("\(section.title) · \(section.items.count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .textCase(.uppercase)
+                    Rectangle()
+                        .fill(Theme.edge)
+                        .frame(height: Theme.hairlineWidth)
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.top, isFirst ? 2 : 6)
+    }
 
     private var filterChipsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -333,6 +595,7 @@ struct OwnerRequestsSheet: View {
 
 private struct OwnerRequestCardView: View {
     let request: FleetOwnerRequest
+    let isGroupedByProject: Bool
     let isUpdating: Bool
     let onSendToSupervisor: (String) -> Void
     let onUpdateStatus: (String) -> Void
@@ -345,6 +608,7 @@ private struct OwnerRequestCardView: View {
     @State private var showReplyBox: Bool = false
     @State private var replyDraft: String = ""
     @State private var showFullReply: Bool = false
+    @State private var showTurnsTimeline: Bool = false
     @State private var sentConfirmation: String? = nil
 
     private var stageInfo: (label: String, color: Color) {
@@ -417,45 +681,6 @@ private struct OwnerRequestCardView: View {
         !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private struct RequestBucketSection: Identifiable {
-        let title: String
-        let items: [FleetOwnerRequest]
-        var id: String { title }
-    }
-
-    private static let bucketOrder = ["Today", "Yesterday", "This Week", "Earlier"]
-
-    private static func bucket(for isoDate: String?, now: Date = Date(), calendar: Calendar = .current) -> String {
-        guard let isoDate, !isoDate.isEmpty, let date = CachedISO8601Parser.parse(isoDate) else {
-            return "Earlier"
-        }
-        if calendar.isDateInToday(date) {
-            return "Today"
-        }
-        if calendar.isDateInYesterday(date) {
-            return "Yesterday"
-        }
-        if let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: now)),
-           date >= sevenDaysAgo {
-            return "This Week"
-        }
-        return "Earlier"
-    }
-
-    private func groupedRequests(_ items: [FleetOwnerRequest]) -> [RequestBucketSection] {
-        var buckets: [String: [FleetOwnerRequest]] = [:]
-        let now = Date()
-        let calendar = Calendar.current
-        for req in items {
-            let key = Self.bucket(for: req.updatedAt ?? req.createdAt, now: now, calendar: calendar)
-            buckets[key, default: []].append(req)
-        }
-        return Self.bucketOrder.compactMap { title in
-            guard let sectionItems = buckets[title], !sectionItems.isEmpty else { return nil }
-            return RequestBucketSection(title: title, items: sectionItems)
-        }
-    }
-
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
@@ -471,6 +696,22 @@ private struct OwnerRequestCardView: View {
                 .foregroundStyle(request.isDone ? Theme.muted : Theme.ink)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if !showTurnsTimeline,
+               request.resolvedTurnCount > 1,
+               let latest = request.latestSummary,
+               !latest.isEmpty,
+               latest.caseInsensitiveCompare(request.summary) != .orderedSame {
+                Text("Latest: \(latest)")
+                    .font(.caption)
+                    .foregroundStyle(Theme.ink.opacity(0.76))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if showTurnsTimeline && request.resolvedTurnCount > 1 {
+                turnsTimelineSection
+            }
 
             if let reason = request.statusReason, !reason.isEmpty {
                 Text(reason)
@@ -517,14 +758,75 @@ private struct OwnerRequestCardView: View {
                 .background(info.color.opacity(0.14), in: Capsule())
                 .fixedSize(horizontal: true, vertical: false)
 
-            if let proj = request.project, !proj.isEmpty {
-                Text("#\(proj)")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(Theme.muted)
+            if request.isAutoClosed {
+                HStack(spacing: 3) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 8.5, weight: .semibold))
+                    Text("Auto-closed")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(Theme.muted)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(Theme.surfaceFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            if isGroupedByProject {
+                if let theme = request.theme, !theme.isEmpty {
+                    Text(theme)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .lineLimit(1)
+                }
+            } else {
+                if let proj = request.project, !proj.isEmpty {
+                    Text("#\(proj)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .lineLimit(1)
+                }
+                if let theme = request.theme, !theme.isEmpty {
+                    Text(theme)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2.5)
+                        .background(Theme.surfaceFill.opacity(0.75), in: Capsule())
+                        .lineLimit(1)
+                }
+            }
+
+            if request.resolvedTurnCount > 1 {
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showTurnsTimeline.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("\(request.resolvedTurnCount) turns")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                        Image(systemName: showTurnsTimeline ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(accentPalette.color)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
-                    .background(Theme.surfaceFill, in: Capsule())
-                    .lineLimit(1)
+                    .background(accentPalette.color.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accentPalette.color.opacity(0.3), lineWidth: Theme.hairlineWidth))
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("owner-request-turns-toggle-\(request.id)")
             }
 
             Spacer(minLength: 4)
@@ -536,6 +838,68 @@ private struct OwnerRequestCardView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
+    }
+
+    private var turnsTimelineSection: some View {
+        let items = request.turns ?? []
+        return VStack(alignment: .leading, spacing: 6) {
+            if !items.isEmpty {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, turn in
+                    HStack(alignment: .top, spacing: 7) {
+                        VStack(spacing: 2) {
+                            Circle()
+                                .fill(idx == items.count - 1 ? accentPalette.color : Theme.muted.opacity(0.6))
+                                .frame(width: 5.5, height: 5.5)
+                                .padding(.top, 5)
+                            if idx < items.count - 1 {
+                                Rectangle()
+                                    .fill(Theme.edge)
+                                    .frame(width: 1)
+                                    .frame(maxHeight: .infinity)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text(turn.summary)
+                                    .font(.caption.weight(idx == items.count - 1 ? .medium : .regular))
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                if let age = requestRelativeAge(turn.createdAt) {
+                                    Text(age == "now" ? "now" : age)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(Theme.muted)
+                                }
+                            }
+                            if let reply = turn.replySummary, !reply.isEmpty {
+                                Text("Supervisor: \(reply)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            } else if let latest = request.latestSummary, !latest.isEmpty {
+                Text("Latest follow-up: \(latest)")
+                    .font(.caption)
+                    .foregroundStyle(Theme.ink.opacity(0.84))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Consolidated across \(request.resolvedTurnCount) turns in this request thread.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceFill.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Theme.edge.opacity(0.65), lineWidth: Theme.hairlineWidth)
+        )
     }
 
     private func lastReplySection(_ reply: String) -> some View {

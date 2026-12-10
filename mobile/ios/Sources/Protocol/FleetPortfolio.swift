@@ -159,6 +159,10 @@ public struct FleetPortfolioQuestion: Codable, Sendable, Equatable, Identifiable
     public var threadKey: String?
     public var prRef: String?
     public var createdAt: String?
+    public var body: String?
+    public var goal: String?
+    public var recommendation: String?
+    public var options: [String]?
 
     public init(
         id: String,
@@ -166,7 +170,11 @@ public struct FleetPortfolioQuestion: Codable, Sendable, Equatable, Identifiable
         title: String = "",
         threadKey: String? = nil,
         prRef: String? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        body: String? = nil,
+        goal: String? = nil,
+        recommendation: String? = nil,
+        options: [String]? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -174,21 +182,41 @@ public struct FleetPortfolioQuestion: Codable, Sendable, Equatable, Identifiable
         self.threadKey = threadKey
         self.prRef = prRef
         self.createdAt = createdAt
+        self.body = body
+        self.goal = goal
+        self.recommendation = recommendation
+        self.options = options
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, title, threadKey, prRef, createdAt
+        case id, kind, title, threadKey, prRef, createdAt, body, goal, recommendation, options
+    }
+
+    private enum AliasKeys: String, CodingKey {
+        case context
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let alias = try? decoder.container(keyedBy: AliasKeys.self)
         let decodedID = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .id))
         id = decodedID ?? UUID().uuidString
-        kind = c.lenient(String.self, .kind)
+        kind = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .kind))
         title = c.lenient(String.self, .title) ?? ""
-        threadKey = c.lenient(String.self, .threadKey)
-        prRef = c.lenient(String.self, .prRef)
-        createdAt = c.lenient(String.self, .createdAt)
+        threadKey = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .threadKey))
+        prRef = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .prRef))
+        createdAt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .createdAt))
+        body = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .body))
+        let directGoal = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .goal))
+        let aliasContext = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .context))
+        goal = directGoal ?? aliasContext
+        recommendation = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .recommendation))
+        if c.contains(.options), (try? c.decodeNil(forKey: .options)) != true {
+            options = c.lenientList(String.self, .options)
+                .compactMap { FleetPortfolioLinkHelper.clean($0) }
+        } else {
+            options = nil
+        }
     }
 }
 
@@ -395,6 +423,11 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
     public var lastActivityAt: String?
     public var remediationStatus: String?
     public var failureKind: String?
+    public var goal: String?
+    public var blockerDetail: String?
+    public var supervisorTried: String?
+    public var nextRetryAt: String?
+    public var attempts: Int?
 
     public init(
         threadKey: String? = nil,
@@ -406,7 +439,12 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         recommendedAction: String? = nil,
         lastActivityAt: String? = nil,
         remediationStatus: String? = nil,
-        failureKind: String? = nil
+        failureKind: String? = nil,
+        goal: String? = nil,
+        blockerDetail: String? = nil,
+        supervisorTried: String? = nil,
+        nextRetryAt: String? = nil,
+        attempts: Int? = nil
     ) {
         self.threadKey = threadKey
         self.title = title
@@ -418,16 +456,23 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         self.lastActivityAt = lastActivityAt
         self.remediationStatus = remediationStatus
         self.failureKind = failureKind
+        self.goal = goal
+        self.blockerDetail = blockerDetail
+        self.supervisorTried = supervisorTried
+        self.nextRetryAt = nextRetryAt
+        self.attempts = attempts
     }
 
     private enum CodingKeys: String, CodingKey {
         case threadKey, title, prRef, prUrl, state, reason, recommendedAction, lastActivityAt
         case remediationStatus, failureKind
+        case goal, blockerDetail, supervisorTried, nextRetryAt, attempts
     }
 
     private enum AliasKeys: String, CodingKey {
         case key, name, threadTitle, pr, prURL, status, blocker, summary, detail, nextAction, action, updatedAt, at
         case remediation_status, remediationState, failure_kind
+        case blocker_detail, supervisor_tried, next_retry_at, retryAttempts, retry_attempts
     }
 
     public init(from decoder: Decoder) throws {
@@ -486,6 +531,31 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         let altFailureKindSnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .failure_kind))
         let resolvedFailureKind = rawFailureKind ?? altFailureKindSnake
 
+        let resolvedGoal = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .goal))
+
+        let rawBlockerDetail = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .blockerDetail))
+        let altBlockerDetailSnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .blocker_detail))
+        let resolvedBlockerDetail = rawBlockerDetail ?? altBlockerDetailSnake
+
+        let rawSupervisorTried = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .supervisorTried))
+        let altSupervisorTriedSnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .supervisor_tried))
+        let resolvedSupervisorTried = rawSupervisorTried ?? altSupervisorTriedSnake
+
+        let rawNextRetryAt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .nextRetryAt))
+        let altNextRetryAtSnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .next_retry_at))
+        let numericNextRetryAt = c.lenient(Double.self, .nextRetryAt) ?? alias?.lenient(Double.self, .next_retry_at)
+        let formattedNumericRetry: String? = numericNextRetryAt.flatMap { ms -> String? in
+            guard ms > 0 else { return nil }
+            let seconds = ms > 10_000_000_000 ? ms / 1000.0 : ms
+            return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: seconds))
+        }
+        let resolvedNextRetryAt = rawNextRetryAt ?? altNextRetryAtSnake ?? formattedNumericRetry
+
+        let rawAttempts = c.lenient(Int.self, .attempts)
+        let altRetryAttempts = alias?.lenient(Int.self, .retryAttempts)
+        let altRetryAttemptsSnake = alias?.lenient(Int.self, .retry_attempts)
+        let resolvedAttempts = rawAttempts ?? altRetryAttempts ?? altRetryAttemptsSnake
+
         threadKey = resolvedThreadKey
         title = resolvedTitle
         prRef = resolvedPrRef
@@ -496,26 +566,50 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         lastActivityAt = resolvedLast
         remediationStatus = resolvedRemediation
         failureKind = resolvedFailureKind
+        goal = resolvedGoal
+        blockerDetail = resolvedBlockerDetail
+        supervisorTried = resolvedSupervisorTried
+        nextRetryAt = resolvedNextRetryAt
+        attempts = resolvedAttempts
     }
 
     public var normalizedRemediationStatus: String? {
         FleetPortfolioLinkHelper.clean(remediationStatus)?.lowercased()
     }
 
+    public var isTransientAutoRecoverableFallback: Bool {
+        guard normalizedRemediationStatus == nil else { return false }
+        let st = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if st == "ci-failed" || st == "ci_failed" { return true }
+        let haystack = [blockerDetail, reason, state, failureKind]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        return haystack.contains("503")
+            || haystack.contains("overloaded")
+            || haystack.contains("at capacity")
+            || haystack.contains("rate limit")
+            || haystack.contains("service unavailable")
+    }
+
     public var isAutoRecovering: Bool {
-        guard let st = normalizedRemediationStatus else { return false }
-        return st == "auto_retrying" || st == "switching_model" || st == "auto_recovering" || st == "retrying"
+        if let st = normalizedRemediationStatus {
+            return st == "auto_retrying" || st == "switching_model" || st == "auto_recovering" || st == "retrying"
+        }
+        return isTransientAutoRecoverableFallback
     }
 
     public var autoRecoveryBadgeLabel: String? {
-        switch normalizedRemediationStatus {
-        case "switching_model":
-            return "Switching model"
-        case "auto_retrying", "auto_recovering", "retrying":
-            return "Auto-recovering"
-        default:
-            return nil
+        if let st = normalizedRemediationStatus {
+            switch st {
+            case "switching_model":
+                return "Switching model"
+            case "auto_retrying", "auto_recovering", "retrying":
+                return "Auto-recovering"
+            default:
+                return nil
+            }
         }
+        return isTransientAutoRecoverableFallback ? "Auto-recovering" : nil
     }
 
     public var needsOwnerUnblock: Bool {
@@ -538,7 +632,7 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
                 return true
             }
         }
-        let haystack = [reason, state, recommendedAction]
+        let haystack = [blockerDetail, reason, state, recommendedAction]
             .compactMap { $0?.lowercased() }
             .joined(separator: " ")
         return haystack.contains("503")
@@ -1053,6 +1147,75 @@ public struct FleetOwnerRequestAction: Codable, Sendable, Equatable, Identifiabl
     }
 }
 
+public struct FleetOwnerRequestTurn: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var messageId: String?
+    public var summary: String
+    public var createdAt: String?
+    public var replySummary: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        messageId: String? = nil,
+        summary: String,
+        createdAt: String? = nil,
+        replySummary: String? = nil
+    ) {
+        self.id = id
+        self.messageId = messageId
+        self.summary = summary
+        self.createdAt = createdAt
+        self.replySummary = replySummary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, messageId, summary, createdAt, replySummary
+    }
+
+    private enum AliasKeys: String, CodingKey {
+        case message_id, created_at, reply_summary, lastReply, reply, text, title
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let alias = try? decoder.container(keyedBy: AliasKeys.self)
+
+        let rawMsgId = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .messageId))
+        let altMsgId = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .message_id))
+        let resolvedMsgId = rawMsgId ?? altMsgId
+
+        let rawSummary = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .summary))
+        let altText = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .text))
+        let altTitle = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .title))
+        let resolvedSummary = rawSummary ?? altText ?? altTitle ?? ""
+
+        let rawCreated = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .createdAt))
+        let altCreated = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .created_at))
+        let resolvedCreated = rawCreated ?? altCreated
+
+        let rawReply = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .replySummary))
+        let altReplySnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .reply_summary))
+        let altLastReply = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .lastReply))
+        let altReply = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .reply))
+        let resolvedReply = rawReply ?? altReplySnake ?? altLastReply ?? altReply
+
+        guard !resolvedSummary.isEmpty || resolvedReply != nil else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .summary,
+                in: c,
+                debugDescription: "FleetOwnerRequestTurn requires summary or replySummary"
+            )
+        }
+
+        let decodedID = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .id))
+        id = decodedID ?? resolvedMsgId ?? resolvedCreated ?? UUID().uuidString
+        messageId = resolvedMsgId
+        summary = resolvedSummary.isEmpty ? "(follow-up)" : resolvedSummary
+        createdAt = resolvedCreated
+        replySummary = resolvedReply
+    }
+}
+
 public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var messageId: String?
@@ -1073,6 +1236,13 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var updatedAt: String?
     public var suggestedActions: [FleetOwnerRequestAction]
     public var readyToVerify: Bool?
+    public var theme: String?
+    public var turnCount: Int?
+    public var latestSummary: String?
+    public var rootMessageId: String?
+    public var mergedIds: [String]?
+    public var closedBy: String?
+    public var turns: [FleetOwnerRequestTurn]?
 
     public init(
         id: String,
@@ -1093,7 +1263,14 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         updatedAt: String? = nil,
         lastReply: String? = nil,
         suggestedActions: [FleetOwnerRequestAction] = [],
-        readyToVerify: Bool? = false
+        readyToVerify: Bool? = false,
+        theme: String? = nil,
+        turnCount: Int? = nil,
+        latestSummary: String? = nil,
+        rootMessageId: String? = nil,
+        mergedIds: [String]? = nil,
+        closedBy: String? = nil,
+        turns: [FleetOwnerRequestTurn]? = nil
     ) {
         self.id = id
         self.messageId = messageId
@@ -1114,16 +1291,25 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         self.updatedAt = updatedAt
         self.suggestedActions = suggestedActions
         self.readyToVerify = readyToVerify
+        self.theme = theme
+        self.turnCount = turnCount
+        self.latestSummary = latestSummary
+        self.rootMessageId = rootMessageId
+        self.mergedIds = mergedIds
+        self.closedBy = closedBy
+        self.turns = turns
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, messageId, requestId, summary, project, stage, status, statusReason
         case lastReply, threadKey, threadTitle, questionId, prRef, prUrl, handoffConfirmed
         case createdAt, updatedAt, suggestedActions, readyToVerify
+        case theme, turnCount, latestSummary, rootMessageId, mergedIds, closedBy, turns
     }
 
     private enum AliasKeys: String, CodingKey {
         case title, text, prompt, reason, stageReason, prURL, replyText, reply, actions
+        case turn_count, latest_summary, root_message_id, merged_ids, closed_by
     }
 
     public init(from decoder: Decoder) throws {
@@ -1194,6 +1380,43 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
             suggestedActions = []
         }
         readyToVerify = c.lenient(Bool.self, .readyToVerify) ?? false
+
+        theme = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .theme))
+        turnCount = c.lenient(Int.self, .turnCount) ?? alias?.lenient(Int.self, .turn_count)
+
+        let rawLatest = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .latestSummary))
+        let altLatest = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .latest_summary))
+        latestSummary = rawLatest ?? altLatest
+
+        let rawRoot = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .rootMessageId))
+        let altRoot = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .root_message_id))
+        rootMessageId = rawRoot ?? altRoot
+
+        if c.contains(.mergedIds), (try? c.decodeNil(forKey: .mergedIds)) != true {
+            mergedIds = c.lenientList(String.self, .mergedIds).compactMap { FleetPortfolioLinkHelper.clean($0) }
+        } else if let alias, alias.contains(.merged_ids), (try? alias.decodeNil(forKey: .merged_ids)) != true {
+            mergedIds = alias.lenientList(String.self, .merged_ids).compactMap { FleetPortfolioLinkHelper.clean($0) }
+        } else {
+            mergedIds = nil
+        }
+
+        let rawClosedBy = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .closedBy))
+        let altClosedBy = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .closed_by))
+        closedBy = rawClosedBy ?? altClosedBy
+
+        if c.contains(.turns), (try? c.decodeNil(forKey: .turns)) != true {
+            turns = c.lenientList(FleetOwnerRequestTurn.self, .turns)
+        } else {
+            turns = nil
+        }
+    }
+
+    public var resolvedTurnCount: Int {
+        max(1, turnCount ?? turns?.count ?? 1)
+    }
+
+    public var isAutoClosed: Bool {
+        isDone && (closedBy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("auto_") == true)
     }
 
     public var normalizedStage: String {
@@ -1235,6 +1458,8 @@ public struct FleetOwnerRequestsTotals: Codable, Sendable, Equatable {
     public var done: Int
     public var dismissed: Int
     public var blocked: Int
+    public var autoClosed: Int?
+    public var turnsConsolidated: Int?
 
     public init(
         total: Int = 0,
@@ -1243,7 +1468,9 @@ public struct FleetOwnerRequestsTotals: Codable, Sendable, Equatable {
         movingForward: Int = 0,
         done: Int = 0,
         dismissed: Int = 0,
-        blocked: Int = 0
+        blocked: Int = 0,
+        autoClosed: Int? = nil,
+        turnsConsolidated: Int? = nil
     ) {
         self.total = total
         self.open = open
@@ -1252,14 +1479,22 @@ public struct FleetOwnerRequestsTotals: Codable, Sendable, Equatable {
         self.done = done
         self.dismissed = dismissed
         self.blocked = blocked
+        self.autoClosed = autoClosed
+        self.turnsConsolidated = turnsConsolidated
     }
 
     private enum CodingKeys: String, CodingKey {
         case total, open, waitingOnYou, movingForward, done, dismissed, blocked
+        case autoClosed, turnsConsolidated
+    }
+
+    private enum AliasKeys: String, CodingKey {
+        case auto_closed, turns_consolidated
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let alias = try? decoder.container(keyedBy: AliasKeys.self)
         total = c.lenient(Int.self, .total) ?? 0
         waitingOnYou = c.lenient(Int.self, .waitingOnYou) ?? 0
         movingForward = c.lenient(Int.self, .movingForward) ?? 0
@@ -1267,6 +1502,8 @@ public struct FleetOwnerRequestsTotals: Codable, Sendable, Equatable {
         dismissed = c.lenient(Int.self, .dismissed) ?? 0
         blocked = c.lenient(Int.self, .blocked) ?? 0
         open = c.lenient(Int.self, .open) ?? (waitingOnYou + movingForward)
+        autoClosed = c.lenient(Int.self, .autoClosed) ?? alias?.lenient(Int.self, .auto_closed)
+        turnsConsolidated = c.lenient(Int.self, .turnsConsolidated) ?? alias?.lenient(Int.self, .turns_consolidated)
     }
 }
 

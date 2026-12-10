@@ -417,7 +417,7 @@ test("5. classifyDeliveryFailure, root-cause deliver:group summary (no 'Nudges c
 
 test("6. Honest 4-stage portfolio (idle stage, muted & pr-not-ready excluded from blocked), defaults, and coding routes graceful remote-offline fallback", async (t) => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
-  assert.equal(pkg.version, "0.0.144");
+  assert.equal(pkg.version, "0.0.145");
   assert.equal(DEFAULTS.maxSendsPerTick, 12);
   const prefs = defaultPreferences({});
   assert.equal(prefs.defaultPermittedNudges, "resume_owner");

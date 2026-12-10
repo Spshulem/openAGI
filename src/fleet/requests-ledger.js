@@ -2,18 +2,30 @@
 //
 // Tracks every substantive owner request sent to the Supervisor
 // (`devices:supervisor:main`), pairs it with the immediate Supervisor reply,
-// links it to live projects/PRs/threads/#needs-you questions, flags failed or
-// unconfirmed handoffs as `waiting_on_you`, and persists explicit owner status
-// overrides (`done` / `dismissed` / `reopen`) in `${dataDir}/fleet/requests-ledger.json`.
+// consolidates back-to-back follow-up turns into living request threads,
+// links them to live projects/themes/PRs/threads/Active Work/#needs-you
+// questions, auto-closes completed/shipped/answered requests while always
+// honoring explicit owner overrides (`done` / `dismissed` / `reopen`),
+// and persists overrides in `${dataDir}/fleet/requests-ledger.json`.
 
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { clampText, parsePrRef, prUrlForRef, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULT_PROJECT_ALIASES, normalizeProjectAlias } from "./project-normalize.js";
+import { inferSessionTheme } from "./themes.js";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const CONFIRM_WINDOW_MS = 2 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const CONFIRM_WINDOW_MS = 2 * HOUR_MS;
+const CONSOLIDATE_REPLY_WINDOW_MS = 24 * HOUR_MS;
+const CONSOLIDATE_PR_WINDOW_MS = 72 * HOUR_MS;
+const CONSOLIDATE_THREAD_WINDOW_MS = 48 * HOUR_MS;
+const CONSOLIDATE_BURST_SHORT_MS = 90 * 60 * 1000;
+const CONSOLIDATE_BURST_LONG_MS = 6 * HOUR_MS;
+const STALE_VERIFIED_MS = 72 * HOUR_MS;
 const CAPTURED_MAX = 400;
 const OVERRIDES_MAX = 500;
+const MAX_TURNS_SAVED = 5;
 
 export const REQUEST_STATUS_VALUES = Object.freeze([
   "done",
@@ -31,20 +43,40 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
   "i"
 );
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
-const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+is\s+unavailable|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
-const REPLY_NEEDS_OWNER_RE = /\b(?:waiting\s+on\s+you|needs?\s+your|awaiting\s+your|confirm\s+whether|which\s+option|please\s+confirm|approval\s+(?:needed|required)|reply\s+with|let\s+me\s+know\s+(?:which|if|whether)|(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve)\s+\d{2,4}['"`]?)\b/i;
-const REPLY_CONFIRM_CODE_RE = /\b(?:(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve|ok)\s+(\d{2,4})['"`]?|(?:yes|approve|confirm)\s+(\d{2,4}))\b/gi;
+const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+(?:is\s+unavailable|failed)|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
+
+// Genuine blocking owner asks — excludes polite optional offers ("let me know if you'd like", "feel free to", "if you want me to")
+// and negated phrases ("nothing waiting on you", "can't confirm whether", "don't reply 'yes 77'").
+const REPLY_NEEDS_OWNER_BLOCKING_RE = /\b(?:(?<!(?:not|nothing|no\s+longer|isn'?t|aren'?t|neither)\s+)waiting\s+on\s+you|needs?\s+your\s+(?:approval|decision|input|confirmation|review|sign[- ]?off|answer|choice|ok|okay|call|go[- ]?ahead)|awaiting\s+your|(?:please\s+|can\s+you\s+|need\s+you\s+to\s+)confirm\s+whether|\bconfirm\s+whether\s+you\b|which\s+option|please\s+confirm|approval\s+(?:needed|required)|let\s+me\s+know\s+(?:which|whether)|(?<!(?:don'?t|do\s+not|no\s+need\s+to)\s+)(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve)\s+\d{2,4}['"`]?)\b/i;
+const REPLY_POLITE_OFFER_RE = /\b(?:let\s+me\s+know\s+if\s+you(?:'d|\s+would)?\s+(?:like|want|prefer)|feel\s+free\s+to|if\s+you(?:'d|\s+would)?\s+(?:like|want)\s+me\s+to|happy\s+to\s+\w+\s+if\s+you\s+want)\b/i;
+const REPLY_CONFIRM_CODE_RE = /(?<!(?:don'?t|do\s+not|no\s+need\s+to)\s+)\b(?:(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve|ok)\s+(\d{2,4})['"`]?|(?:yes|approve|confirm)\s+(\d{2,4}))\b/gi;
 const OWNER_CONFIRM_MSG_RE = /^(?:(?:yes|y|ok|okay|k|yep|yup|sure|approve|approved|go\s+ahead|do\s+it|ship\s+it|proceed|send\s+it|sounds\s+good|confirmed?)(?:\s+\d{1,6})?(?:(?:\s*(?:,|;|\band\b|&)\s*)(?:(?:yes|y|ok|okay|approve|approved|skip)\s+)?\d{1,6})*)[.!?]*$/i;
 const OWNER_AFFIRM_WORD_RE = /\b(?:yes|y|ok|okay|k|yep|yup|sure|approve|approved|go\s+ahead|do\s+it|ship\s+it|proceed|send(?:\s+it)?|confirmed?)\b/i;
+
 const REPLY_SHIPPED_RE = /\b(?:merged|shipped|live\s+on|deployed|landed|completed\s+cleanly|now\s+live|is\s+live)\b/i;
-const REPLY_HANDED_OFF_RE = /\b(?:sent\s+to|delivered\s+to|nudged|dispatched\s+to|handed\s+off\s+to|queued\s+(?:on|behind|to)|routed\s+to|followed\s+up\s+(?:with|on)|restarted\s+the)\b/i;
-const PURE_STATUS_QUERY_RE = /^(?:(?:so|hey|and|also|ok|okay),?\s+)*(?:what(?:'s| is)\s+(?:the\s+)?(?:status|update|state|latest)\b|where\s+(?:are\s+we|does\s+.*?\s+stand|is\s+.*?\s+at)\b|any\s+update\s+on\b|how(?:'s| is)\s+.*?\s+(?:going|looking|doing)\??$|can\s+you\s+(?:give\s+me\s+an?\s+update|check\s+(?:the\s+)?status|tell\s+me\s+(?:the\s+)?status)\b|did\s+.*?\s+(?:finish|ship|merge|land|deploy|pass|succeed)\b|is\s+.*?\s+(?:done|live|merged|shipped|deployed|ready|fixed)\b|have\s+we\s+(?:shipped|merged|deployed|fixed)\b|[\w\s,/&-]{2,40}\s+update\??$)/i;
-const IMPERATIVE_ACTION_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|ask|nudge|ping|rewrite|update\s+the|push|open\s+a?\s*pr|spin\s+up|start|run|make\s+sure\s+it|get\s+this|please\s+(?:do|fix|build|send|update|add|push|merge|deploy))\b/i;
+const REPLY_COMPLETED_DIRECTLY_RE = /\b(?:all\s+set|done\s*[—–-]|updated\s+and\s+verified|marked\s+(?:as\s+)?done|closed(?:\s+out)?|resolved|already\s+live|fixed\s+and\s+pushed|pushed\s+and\s+merged|is\s+done\b|are\s+(?:all\s+)?done\b|now\s+closed|took\s+it\s+off|removed\s+from\s+the\s+active|set\s+up\s+(?:a|the)\s+daily|configured\s+and\s+(?:active|live|running)|completed\s+cleanly)\b/i;
+const REPLY_NEGATED_COMPLETION_RE = /\b(?:not|isn'?t|aren'?t|hasn'?t|haven'?t|never|still\s+not|yet\s+to\s+be|not\s+yet|still\s+open|pending\s+merge|before\s+it\s+can\s+be)\s+(?:be\s+)?(?:merged|shipped|deployed|landed|live|done|closed|resolved|fixed|completed|all\s+set)\b/i;
+const REPLY_HANDED_OFF_RE = /\b(?:sent\s+to|delivered\s+to|nudged|dispatched\s+to|handed\s+off\s+to|queued\s+(?:on|behind|to)|routed\s+(?:to|your\s+instructions\s+to)|followed\s+up\s+(?:with|on)|restarted\s+the)\b/i;
+const REPLY_IN_PROGRESS_RE = /^(?:\s*(?:checking|i'?m\s+checking|looking\s+into|i'?m\s+looking\s+into|investigating|running\s+a\s+check|pulling\s+up|fetching)\b)/i;
+
+const INFO_OR_STATUS_QUERY_RE = /^(?:(?:so|hey|and|also|ok|okay|quick\s+question),?\s+)*(?:what(?:'?s|\s+is)\s+(?:the\s+)?(?:status|update|state|latest|next\s+to\s+review|left|missing|the\s+deal|going\s+on|happening|blocking|holding)\b|what\s+(?:happened|are\s+all\s+(?:of\s+)?the\s+projects|needs?\s+me|do\s+you\s+see|did\s+.*?\s+(?:do|say|find|change))\b|where\s+(?:are\s+we|does\s+.*?\s+stand|is\s+.*?\s+at|did\s+.*?\s+go)\b|why\s+(?:new\s+agent|this|that|is|are|did|was|were|do|does|am\s+i|aren'?t|isn'?t|didn'?t|won'?t|can'?t|would|\d+\s+things)\b|any\s+update\s+on\b|status\s+(?:on|of)\b|how(?:'?s|\s+is)\s+.*?\s+(?:going|looking|doing|standing)\??$|how\s+(?:are\s+we\s+ranking|many|much)\b|(?:can|could)\s+you\s+(?:give\s+me\s+(?:a\s+quick\s+concrete\s+status\s+update|an?\s+update)|check\b|tell\s+me\b|show\s+me\b|explain\b|read\s+through\b|go\s+through\b|see\s+(?:if|which|what)\b)|give\s+me\s+a\s+quick\s+concrete\s+status\s+update\s+on\b|read\s+through\s+yo(?:ur|ru)\s+chat\s+history\??|did\s+.*?\s+(?:finish|ship|merge|land|deploy|pass|succeed|fail|work|run)\b|is\s+.*?\s+(?:safe|done|live|merged|shipped|deployed|ready|fixed|working|running|connected)\b|are\s+(?:we|you|they|there)\s+(?:connected|still|moved|doing|using|running|ready|done|live)\b|which\s+(?:pr|prs|branch|branches|ones|agents?|sessions?|projects?)\b|have\s+we\s+(?:shipped|merged|deployed|fixed|moved)\b|out\s+of\s+the\s+\d+\s+things\b|[\w\s,/&-]{2,40}\s+update\??$)/i;
+
+// Only match imperative action verbs at clause start or after "can/could/would you [please]"
+// so bare nouns like "build", "fix", "merge", "deploy" inside a question
+// ("Did the build fix merge?", "Why did the deploy fail?") do NOT falsely trigger imperative mode.
+const IMPERATIVE_ACTION_RE = /(?:(?:^|[.!?\n;]\s*)(?:(?:please|go\s+ahead\s+and)\s+)?(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|open\s+a?\s*pr|spin\s+up|start|run|update|make\s+sure|get\s+this|have\s+the)\b|\b(?:can|could|would)\s+you\s+(?:please\s+)?(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|open\s+a?\s*pr|spin\s+up|start|run|update|make\s+sure)\b)/i;
+
+const EXPLICIT_FOLLOWUP_PREFIX_RE = /^\s*(?:Regarding\s+my\s+earlier\s+request\b|(?:\[#[^\]]+\]\s*)?Re:\s*|(?:Retry\s+and\s+follow\s+through\s+on|Check\s+progress\s+on)\s+my\s+earlier\s+request\b|Give\s+me\s+a\s+quick\s+concrete\s+status\s+update\s+on:|\[Replying\s+to:)/i;
+const STATUS_CHECK_FOLLOWUP_RE = /^\s*(?:Give\s+me\s+a\s+quick\s+concrete\s+status\s+update\s+on:|Check\s+progress\s+on\s+my\s+earlier\s+request\b)/i;
 
 const GITHUB_PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\b/i;
 const EXPLICIT_PR_REF_RE = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)#(\d{1,7})\b/;
 const BARE_PR_NUM_RE = /\b(?:pr\s*#?|#)(\d{2,7})\b/i;
+const EXPLICIT_TICKET_NUM_RE = /\b(?:ticket|issue|case|bug)\s*(?:number|no\.?|#)?\s*(\d{2,8})\b/i;
 const THREAD_KEY_IN_TEXT_RE = /\b((?:paseo|coding|conductor|codex|claude):[A-Za-z0-9_.:-]{3,120})\b/;
+
+const ACTIVE_THREAD_STATES = new Set(["running", "waiting-ci", "needs-human", "ready-needs-human", "infra-blocked", "stopped", "pr-not-ready"]);
+const DONE_THREAD_STATES = new Set(["done", "completed", "archived"]);
 
 const STOP_WORDS = new Set([
   "this", "that", "with", "from", "have", "what", "when", "where", "which", "about",
@@ -56,13 +88,21 @@ const STOP_WORDS = new Set([
   "thing", "things", "stuff", "right", "going", "already", "actually", "really", "maybe",
   "looks", "look", "show", "showing", "tell", "told", "asked", "asking", "give", "getting",
   "project", "projects", "issue", "issues", "change", "changes", "build", "today", "yesterday",
-  "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current"
+  "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current",
+  "earlier", "request", "quick", "concrete", "progress", "retry", "follow", "through", "regarding"
 ]);
 
 function toMs(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   const parsed = Date.parse(String(value ?? ""));
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function slugify(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 }
 
 function stripContextBlock(raw) {
@@ -174,37 +214,110 @@ function escapeRe(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function matchesToken(haystack, token) {
+function findTokenMatchIndex(haystack, token) {
   const clean = String(token ?? "").trim();
-  if (!clean || clean.length < 2) return false;
+  if (!clean || clean.length < 2 || !haystack) return -1;
   try {
-    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRe(clean)}(?:$|[^a-z0-9])`, "i");
-    return re.test(haystack);
+    const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRe(clean)})(?:$|[^a-z0-9])`, "i");
+    const m = re.exec(haystack);
+    if (!m) return -1;
+    const offset = m[0].toLowerCase().indexOf(m[1].toLowerCase());
+    return m.index + (offset >= 0 ? offset : 0);
   } catch {
-    return haystack.toLowerCase().includes(clean.toLowerCase());
+    return haystack.toLowerCase().indexOf(clean.toLowerCase());
+  }
+}
+
+function mergedProjectAliasesMap(portfolio, state) {
+  const out = { ...DEFAULT_PROJECT_ALIASES };
+  const addObj = (obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof k === "string" && k.trim() && typeof v === "string" && v.trim()) {
+        out[k.trim().toLowerCase()] = v.trim();
+      }
+    }
+  };
+  addObj(portfolio?.projectAliases);
+  addObj(state?.organization?.projectAliases);
+  return out;
+}
+
+function addMatcherVariants(set, raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean || clean.length < 2) return;
+  set.add(clean);
+  if (clean.includes("/") && !/\s/.test(clean)) {
+    const leaf = clean.split("/").pop();
+    if (leaf && leaf.length >= 2) set.add(leaf);
+  } else if (/\s+\/\s+/.test(clean)) {
+    for (const part of clean.split(/\s*\/\s*/)) {
+      const p = part.trim();
+      if (p.length >= 3) set.add(p);
+    }
+  }
+  if (clean.includes("-") && !clean.includes("/")) {
+    const spaced = clean.replace(/-/g, " ").replace(/\s+/g, " ").trim();
+    if (spaced.length >= 3) set.add(spaced);
+    const compact = clean.replace(/-/g, "");
+    if (compact.length >= 5) set.add(compact);
+  }
+  if (clean.includes(" ") && !clean.includes("/")) {
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length === 2 && words.every((w) => w.length >= 2)) {
+      const compact = words.join("");
+      if (compact.length >= 6) set.add(compact);
+      const hyphen = words.join("-");
+      if (hyphen.length >= 4) set.add(hyphen);
+    }
   }
 }
 
 function collectProjects(portfolio, state) {
+  const aliasesMap = mergedProjectAliasesMap(portfolio, state);
   const byId = new Map();
   const add = (proj) => {
     if (!proj || typeof proj !== "object") return;
-    const name = String(proj.name ?? "").trim();
-    if (!name || name.toLowerCase() === "general") return;
-    const id = String(proj.id ?? name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const rawName = String(proj.name ?? "").trim();
+    if (!rawName || rawName.toLowerCase() === "general") return;
+    const normalized = normalizeProjectAlias(rawName, aliasesMap) || rawName;
+    // Preserve explicit project casing (e.g. "OpenAGI" vs "openAGI") when configured directly on the project.
+    const name = normalized.toLowerCase() === rawName.toLowerCase() ? rawName : normalized;
+    const id = slugify(proj.id ?? name);
     if (!id || id === "general") return;
     const existing = byId.get(id);
     const matchers = new Set([...(existing?.matchers ?? [])]);
-    matchers.add(name);
+    const exactMatchers = new Set([...(existing?.exactMatchers ?? [])]);
+    addMatcherVariants(matchers, name);
+    addMatcherVariants(exactMatchers, name);
+    if (rawName.toLowerCase() !== name.toLowerCase()) {
+      addMatcherVariants(matchers, rawName);
+      addMatcherVariants(exactMatchers, rawName);
+    }
     matchers.add(id);
+    exactMatchers.add(id);
     if (typeof proj.repo === "string" && proj.repo.includes("/")) {
-      matchers.add(proj.repo.trim());
-      matchers.add(proj.repo.trim().split("/").pop());
+      const repoTrim = proj.repo.trim();
+      matchers.add(repoTrim);
+      exactMatchers.add(repoTrim);
+      const leaf = repoTrim.split("/").pop();
+      if (leaf && leaf.length >= 2) {
+        matchers.add(leaf);
+        exactMatchers.add(leaf);
+      }
     }
     for (const m of Array.isArray(proj.matchers) ? proj.matchers : []) {
       if (typeof m === "string" && m.trim()) {
-        matchers.add(m.trim());
-        if (m.includes("/")) matchers.add(m.trim().split("/").pop());
+        addMatcherVariants(matchers, m);
+        if (m.trim().length >= 5 || m.includes("/") || m.includes("-")) {
+          exactMatchers.add(m.trim());
+        }
+      }
+    }
+    for (const a of Array.isArray(proj.aliases) ? proj.aliases : []) {
+      if (typeof a === "string" && a.trim()) {
+        addMatcherVariants(matchers, a);
+        addMatcherVariants(exactMatchers, a);
       }
     }
     byId.set(id, {
@@ -212,11 +325,28 @@ function collectProjects(portfolio, state) {
       name: existing?.name || name,
       pinned: Boolean(existing?.pinned || proj.pinned === true),
       repo: existing?.repo || (typeof proj.repo === "string" && proj.repo.includes("/") ? proj.repo.trim() : null),
-      matchers: [...matchers].sort((a, b) => b.length - a.length)
+      matchers: [...matchers].sort((a, b) => b.length - a.length),
+      exactMatchers: [...exactMatchers]
     });
   };
   for (const p of Array.isArray(state?.organization?.projects) ? state.organization.projects : []) add(p);
   for (const p of Array.isArray(portfolio?.projects) ? portfolio.projects : []) add(p);
+
+  // Attach projectAliases keys onto their target project's matchers (and ensure canonical targets exist).
+  for (const [alias, canonical] of Object.entries(aliasesMap)) {
+    const canonId = slugify(canonical);
+    if (!canonId || canonId === "general") continue;
+    const target = byId.get(canonId);
+    if (target) {
+      const mSet = new Set(target.matchers);
+      const eSet = new Set(target.exactMatchers);
+      addMatcherVariants(mSet, alias);
+      addMatcherVariants(eSet, alias);
+      target.matchers = [...mSet].sort((a, b) => b.length - a.length);
+      target.exactMatchers = [...eSet];
+    }
+  }
+
   return [...byId.values()].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return b.name.length - a.name.length;
@@ -259,7 +389,37 @@ function collectKnownPrsByNumber({ threads = [], portfolio = null, state = null 
     addRef(q?.prRef);
     addRef(q?.contextSnapshot?.pr?.ref);
   }
+  // Index terminalPrs so bare #N still resolves to merged PRs after they leave openPrs!
+  if (state?.terminalPrs && typeof state.terminalPrs === "object") {
+    for (const ref of Object.keys(state.terminalPrs)) {
+      addRef(ref);
+    }
+  }
   return byNumber;
+}
+
+function collectOpenPrRefSet({ threads = [], portfolio = null } = {}) {
+  const openSet = new Set();
+  const add = (ref) => {
+    const parsed = parsePrRef(ref);
+    if (parsed?.repo && Number.isFinite(parsed.number)) {
+      openSet.add(`${parsed.repo}#${parsed.number}`.toLowerCase());
+    }
+  };
+  for (const t of threads) {
+    if (t?.pr?.ref && String(t.pr.state ?? "OPEN").toUpperCase() === "OPEN") {
+      add(t.pr.ref);
+    }
+  }
+  for (const p of Array.isArray(portfolio?.projects) ? portfolio.projects : []) {
+    for (const pr of Array.isArray(p?.openPrs) ? p.openPrs : []) {
+      if (typeof pr === "string") add(pr);
+      else if (String(pr?.state ?? "OPEN").toUpperCase() === "OPEN") {
+        add(pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
+      }
+    }
+  }
+  return openSet;
 }
 
 function collectKnownRepos(projects, threads, knownPrsByNumber = null) {
@@ -354,40 +514,181 @@ function extractPrFromText(text, knownRepos, projectRepo = null, knownPrsByNumbe
   return { prRef: null, prUrl: null, prNumber: null, fromFallback: false };
 }
 
-function inferProject(text, replyText, projects, matchedThread = null, prRef = null) {
-  // 1. Check pinned projects in request text, then reply text
+function findBestProjectInText(haystack, projects, { maxDistinctProjects = Infinity } = {}) {
+  const str = String(haystack ?? "").trim();
+  if (!str || !projects.length) return null;
+
+  const hits = [];
   for (const p of projects) {
-    if (!p.pinned) continue;
-    if (p.matchers.some((m) => matchesToken(text, m))) return p;
+    let earliestIdx = Infinity;
+    let bestMatcherLen = 0;
+    let exactNameHit = false;
+    let matchCount = 0;
+    const exactSet = new Set((p.exactMatchers ?? []).map((x) => x.toLowerCase()));
+    for (const m of p.matchers ?? []) {
+      const idx = findTokenMatchIndex(str, m);
+      if (idx < 0) continue;
+      matchCount += 1;
+      if (idx < earliestIdx) earliestIdx = idx;
+      if (m.length > bestMatcherLen) bestMatcherLen = m.length;
+      if (exactSet.has(m.toLowerCase())) exactNameHit = true;
+    }
+    if (matchCount > 0) {
+      hits.push({ proj: p, earliestIdx, bestMatcherLen, exactNameHit, matchCount });
+    }
   }
-  for (const p of projects) {
-    if (!p.pinned) continue;
-    if (p.matchers.some((m) => matchesToken(replyText, m))) return p;
+  if (!hits.length) return null;
+  if (hits.length > maxDistinctProjects) return null;
+
+  hits.sort((a, b) => {
+    // When two projects match at the same/overlapping position (e.g. "SEO" vs "AI-SEO", "Videos" vs "YouTube / Videos"),
+    // prefer pinned, longer matcher, exact name hit.
+    if (Math.abs(a.earliestIdx - b.earliestIdx) <= 4) {
+      if (a.proj.pinned !== b.proj.pinned) return a.proj.pinned ? -1 : 1;
+      if (a.bestMatcherLen !== b.bestMatcherLen) return b.bestMatcherLen - a.bestMatcherLen;
+      if (a.exactNameHit !== b.exactNameHit) return a.exactNameHit ? -1 : 1;
+      return b.matchCount - a.matchCount;
+    }
+    // If umbrella monorepo "BuildBetter" appears right next to a specific pinned sub-project in the opening line
+    // (e.g. "## BuildBetter — BoB email incident" or "BuildBetter AI-SEO"), prefer the specific sub-project.
+    if (a.proj.id === "buildbetter" && b.proj.pinned && b.earliestIdx < 100 && a.earliestIdx < 40) return 1;
+    if (b.proj.id === "buildbetter" && a.proj.pinned && a.earliestIdx < 100 && b.earliestIdx < 40) return -1;
+    // Prefer pinned project when both appear in the opening clause (< 90 chars) and one isn't pinned
+    if (a.earliestIdx < 90 && b.earliestIdx < 90 && a.proj.pinned !== b.proj.pinned) {
+      return a.proj.pinned ? -1 : 1;
+    }
+    // Otherwise earliest mention in the text wins!
+    if (a.earliestIdx !== b.earliestIdx) return a.earliestIdx - b.earliestIdx;
+    if (a.proj.pinned !== b.proj.pinned) return a.proj.pinned ? -1 : 1;
+    return b.bestMatcherLen - a.bestMatcherLen;
+  });
+
+  return hits[0].proj;
+}
+
+function resolveProjectByName(rawName, projects, aliasesMap) {
+  const clean = String(rawName ?? "").trim().replace(/^#/, "");
+  if (!clean || clean.toLowerCase() === "general") return null;
+  const canonical = normalizeProjectAlias(clean, aliasesMap) || clean;
+  const canonId = slugify(canonical);
+  const rawId = slugify(clean);
+  const found = projects.find((p) => p.id === canonId || p.id === rawId || p.name.toLowerCase() === canonical.toLowerCase());
+  if (found) return found;
+  return { id: canonId || rawId, name: canonical, pinned: false, repo: null, matchers: [] };
+}
+
+function inferProject(text, replyText, projects, matchedThread = null, prRef = null, { state = null, matchedActiveWork = null, aliasesMap = null } = {}) {
+  const stripped = stripReplyingToPrefix(text).text;
+  const aliases = aliasesMap ?? mergedProjectAliasesMap(null, state);
+
+  // 1. User's own request body (stripped of [Replying to: ...] quote)
+  const fromBody = findBestProjectInText(stripped, projects);
+  if (fromBody) return fromBody;
+
+  // 2. Full user text (including [Replying to: ...] quote)
+  if (text && text !== stripped) {
+    const fromFull = findBestProjectInText(text, projects);
+    if (fromFull) return fromFull;
   }
-  // 2. Check non-pinned projects in request text, then reply text
-  for (const p of projects) {
-    if (p.pinned) continue;
-    if (p.matchers.some((m) => matchesToken(text, m))) return p;
+
+  // 3. Explicit thread assignment in state.organization.threadAssignments
+  const threadKey = matchedThread?.key ?? null;
+  const assignedProj = threadKey ? state?.organization?.threadAssignments?.[threadKey]?.project : null;
+  if (assignedProj) {
+    const resolved = resolveProjectByName(assignedProj, projects, aliases);
+    if (resolved) return resolved;
   }
-  for (const p of projects) {
-    if (p.pinned) continue;
-    if (p.matchers.some((m) => matchesToken(replyText, m))) return p;
-  }
-  // 3. Match via PR repo or thread repo
+
+  // 4. PR repo or Thread repo (with sub-project disambiguation for shared monorepos)
   const prRepo = prRef && prRef.includes("#") ? prRef.split("#")[0].toLowerCase() : null;
   const threadRepo = typeof matchedThread?.repo === "string" ? matchedThread.repo.trim().toLowerCase() : null;
   const candidateRepo = prRepo || threadRepo;
+  const replyFirstLine = String(replyText ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] ?? "";
   if (candidateRepo) {
     const leaf = candidateRepo.includes("/") ? candidateRepo.split("/").pop() : candidateRepo;
-    const byRepo = projects.find((p) => (
+    const repoMatches = projects.filter((p) => (
       (p.repo && p.repo.toLowerCase() === candidateRepo)
       || p.id === leaf
       || p.matchers.some((m) => m.toLowerCase() === candidateRepo || m.toLowerCase() === leaf)
     ));
-    if (byRepo) return byRepo;
-    return { id: leaf, name: leaf, repo: candidateRepo.includes("/") ? candidateRepo : null };
+    // For shared monorepos (e.g. buildbetter-app/buildbetter), check if thread title or reply heading identifies a specific sub-project
+    const threadContext = [matchedThread?.title, replyFirstLine].filter(Boolean).join(" ");
+    if (threadContext && (repoMatches.length > 1 || leaf === "buildbetter")) {
+      const subMatch = findBestProjectInText(threadContext, projects, { maxDistinctProjects: 2 });
+      if (subMatch && subMatch.id !== "buildbetter") return subMatch;
+    }
+    if (repoMatches.length > 0) {
+      const primary = repoMatches.find((p) => p.id === leaf) ?? repoMatches[0];
+      return primary;
+    }
+    const canonLeaf = normalizeProjectAlias(leaf, aliases);
+    return { id: slugify(canonLeaf || leaf), name: canonLeaf || leaf, repo: candidateRepo.includes("/") ? candidateRepo : null };
   }
+
+  // 5. Matched Active Work item's customer / project
+  if (matchedActiveWork) {
+    const awProj = resolveProjectByName(matchedActiveWork.customer || matchedActiveWork.project, projects, aliases);
+    if (awProj) return awProj;
+  }
+
+  // 6. Supervisor reply opening line / heading (max 2 projects so digests don't leak)
+  if (replyFirstLine) {
+    const fromHeading = findBestProjectInText(replyFirstLine, projects, { maxDistinctProjects: 2 });
+    if (fromHeading) return fromHeading;
+  }
+
+  // 7. Full Supervisor reply — ONLY when focused on <= 2 projects (never let a 10-project digest hijack to longest project name!)
+  if (replyText) {
+    const fromReply = findBestProjectInText(replyText, projects, { maxDistinctProjects: 2 });
+    if (fromReply) return fromReply;
+  }
+
+  // 8. Linked thread title fallback (even without repo)
+  if (matchedThread?.title) {
+    const fromThreadTitle = findBestProjectInText(matchedThread.title, projects, { maxDistinctProjects: 2 });
+    if (fromThreadTitle) return fromThreadTitle;
+  }
+
   return null;
+}
+
+function inferRequestTheme({ text, replyText, project, prRef, matchedThread, matchedActiveWork, state, aliasesMap }) {
+  const cleanTheme = (raw) => {
+    const t = String(raw ?? "").trim();
+    if (!t) return null;
+    const lower = t.toLowerCase();
+    if (lower === "general" || lower === "general & standalone" || lower === "standalone") return null;
+    return t;
+  };
+
+  const fromAw = cleanTheme(matchedActiveWork?.theme);
+  if (fromAw) return fromAw;
+
+  const assignedTheme = matchedThread?.key
+    ? cleanTheme(state?.organization?.threadAssignments?.[matchedThread.key]?.theme)
+    : null;
+  if (assignedTheme) return assignedTheme;
+
+  const fromThreadField = cleanTheme(matchedThread?.theme);
+  if (fromThreadField) return fromThreadField;
+
+  if (matchedThread && Array.isArray(matchedThread.paseoLabels) && matchedThread.paseoLabels.length > 0) {
+    const inferredThread = inferSessionTheme(matchedThread, project === "General" ? "" : project, { projectAliases: aliasesMap });
+    const t = cleanTheme(inferredThread?.name);
+    if (t) return t;
+  }
+
+  const stripped = stripReplyingToPrefix(text).text || text;
+  const inferred = inferSessionTheme(
+    {
+      title: stripped,
+      snippet: matchedThread?.title || (project !== "General" ? replyText : "") || "",
+      prRefs: prRef ? [prRef] : []
+    },
+    project === "General" ? "" : project,
+    { projectAliases: aliasesMap }
+  );
+  return cleanTheme(inferred?.name);
 }
 
 function distinctiveWords(text) {
@@ -414,6 +715,75 @@ function prMatches(refA, refB, prNum = null) {
     if (Number.isFinite(num) && num === prNum) return true;
   }
   return false;
+}
+
+function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, activeWorkItems = [], aliasesMap = null }) {
+  if (!Array.isArray(activeWorkItems) || activeWorkItems.length === 0) return null;
+
+  // 1. Exact PR match
+  if (prRef || prNumber) {
+    const byPr = activeWorkItems.find((aw) => {
+      if (!aw) return false;
+      if (aw.prRef && prMatches(prRef, aw.prRef, prNumber)) return true;
+      if (Array.isArray(aw.evidenceLinks)) {
+        return aw.evidenceLinks.some((l) => l?.kind === "pr" && l.ref && prMatches(prRef, l.ref, prNumber));
+      }
+      return false;
+    });
+    if (byPr) return byPr;
+  }
+
+  const reqWords = distinctiveWords(text);
+
+  // 2. Exact threadKey match (never mismatch if both have different explicit PRs)
+  if (threadKey) {
+    const threadMatches = activeWorkItems.filter((aw) => {
+      if (!aw) return false;
+      const ownerKey = aw?.owner?.threadKey ?? aw?.ownerThreadKey ?? null;
+      if (ownerKey !== threadKey) return false;
+      if (prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)) return false;
+      return true;
+    });
+    if (threadMatches.length === 1) return threadMatches[0];
+    if (threadMatches.length > 1) {
+      threadMatches.sort((a, b) => {
+        const aHits = reqWords.filter((w) => String(a.goal ?? "").toLowerCase().includes(w)).length;
+        const bHits = reqWords.filter((w) => String(b.goal ?? "").toLowerCase().includes(w)).length;
+        if (aHits !== bHits) return bHits - aHits;
+        const aDone = a.outcomeVerified === true || a.state === "done" || a.followThroughState === "done" ? 1 : 0;
+        const bDone = b.outcomeVerified === true || b.state === "done" || b.followThroughState === "done" ? 1 : 0;
+        if (aDone !== bDone) return bDone - aDone;
+        return (toMs(b.updatedAt) ?? 0) - (toMs(a.updatedAt) ?? 0);
+      });
+      return threadMatches[0];
+    }
+  }
+
+  // 3. Strong project + goal token overlap
+  if (reqWords.length >= 2) {
+    const projSlug = project && project !== "General" ? slugify(normalizeProjectAlias(project, aliasesMap) || project) : null;
+    let best = null;
+    let bestScore = 0;
+    for (const aw of activeWorkItems) {
+      if (!aw?.goal) continue;
+      if (prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)) continue;
+      const awProj = aw.customer || aw.project || "";
+      const awSlug = awProj ? slugify(normalizeProjectAlias(awProj, aliasesMap) || awProj) : null;
+      const sameProj = Boolean(projSlug && awSlug && projSlug === awSlug);
+      const goalLower = `${aw.goal ?? ""} ${aw.theme ?? ""}`.toLowerCase();
+      const hits = reqWords.filter((w) => goalLower.includes(w)).length;
+      const minHits = sameProj ? 2 : 3;
+      if (hits < minHits) continue;
+      const score = hits * 10 + (sameProj ? 8 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = aw;
+      }
+    }
+    if (best) return best;
+  }
+
+  return null;
 }
 
 function findMatchedThread({ text, replyText, prRef, prNumber, project, threads, threadsByKey, activeWorkItems }) {
@@ -502,7 +872,7 @@ function isPrMerged(prRef, matchedThread, state) {
   if (term && typeof term === "object") {
     const lower = String(prRef).toLowerCase();
     for (const [k, v] of Object.entries(term)) {
-      if (String(k).toLowerCase() === lower && String(v?.state ?? "").toUpperCase() === "MERGED") {
+      if (prMatches(k, lower) && String(v?.state ?? "").toUpperCase() === "MERGED") {
         return true;
       }
     }
@@ -519,6 +889,44 @@ function extractConfirmationCodes(text) {
     if (code) codes.add(code);
   }
   return codes;
+}
+
+function replyActuallyNeedsOwner(replyText) {
+  const raw = String(replyText ?? "").trim();
+  if (!raw) return false;
+  if (extractConfirmationCodes(raw).size > 0) return true;
+  // Strip short quoted phrases like "37 waiting on you" so quoting a status label doesn't false-positive.
+  const withoutQuotes = raw.replace(/["“][^"”\n]{1,90}["”]/g, " ");
+  // Check sentence-by-sentence so a polite optional offer doesn't mask a real blocking ask in another sentence,
+  // and a polite optional offer by itself never triggers waiting_on_you.
+  const segments = withoutQuotes.split(/(?<=[.!?\n])\s+/);
+  for (const seg of segments) {
+    if (!seg.trim()) continue;
+    if (REPLY_POLITE_OFFER_RE.test(seg) && !REPLY_NEEDS_OWNER_BLOCKING_RE.test(seg)) continue;
+    if (REPLY_NEEDS_OWNER_BLOCKING_RE.test(seg)) return true;
+  }
+  return false;
+}
+
+function replyConfirmsCompletion(replyText) {
+  const raw = String(replyText ?? "").trim();
+  if (!raw) return false;
+  if (FAILED_HANDOFF_RE.test(raw)) return false;
+  if (REPLY_IN_PROGRESS_RE.test(raw)) return false;
+  const hasCompletion = REPLY_SHIPPED_RE.test(raw) || REPLY_COMPLETED_DIRECTLY_RE.test(raw);
+  if (!hasCompletion) return false;
+  // Reject when the reply explicitly says it is NOT merged/live/done/resolved yet (unless another sentence clearly confirms completion).
+  const sentences = raw.split(/(?<=[.!?\n])\s+/);
+  let positiveSentence = false;
+  for (const s of sentences) {
+    if (!s.trim()) continue;
+    if (REPLY_NEGATED_COMPLETION_RE.test(s)) continue;
+    if (REPLY_SHIPPED_RE.test(s) || REPLY_COMPLETED_DIRECTLY_RE.test(s)) {
+      positiveSentence = true;
+      break;
+    }
+  }
+  return positiveSentence;
 }
 
 function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null) {
@@ -623,6 +1031,312 @@ function normalizeOverrideStatus(raw) {
   return REQUEST_STATUS_VALUES.includes(clean) ? clean : null;
 }
 
+function resolveBestOverride(mergedIds, overrideMap) {
+  let best = null;
+  let bestMs = -1;
+  for (const mid of mergedIds) {
+    const ov = overrideMap?.[mid];
+    if (!ov) continue;
+    const norm = normalizeOverrideStatus(ov.status);
+    if (!norm) continue;
+    const ms = toMs(ov.updatedAt) ?? 0;
+    if (!best || ms >= bestMs) {
+      best = { ...ov, status: norm };
+      bestMs = ms;
+    }
+  }
+  return best;
+}
+
+function isManuallyClosedBefore(item, candidateCreatedMs, overrideMap) {
+  const ov = resolveBestOverride(item._mergedIds ?? [item.id], overrideMap);
+  if (!ov) return false;
+  if (ov.status !== "done" && ov.status !== "dismissed") return false;
+  const ovMs = toMs(ov.updatedAt);
+  if (ovMs === null || candidateCreatedMs === null) return true;
+  return ovMs <= candidateCreatedMs;
+}
+
+function evaluateLifecycle({
+  entry,
+  prRef,
+  matchedThread,
+  matchQuality,
+  matchedActiveWork,
+  questionId,
+  resolvedQuestionMatched,
+  handoffConfirmed,
+  replyNeedsOwner,
+  override,
+  state,
+  isStatusCheckOnly = false,
+  preserveOngoingWork = false
+}) {
+  const overrideStatus = override ? normalizeOverrideStatus(override.status) : null;
+  const hasReply = Boolean(entry.replyText && entry.replyText.trim());
+  const confirmReplyHasText = Boolean(entry.confirmationReplyText && entry.confirmationReplyText.trim());
+  const effectiveReplyText = confirmReplyHasText ? entry.confirmationReplyText : entry.replyText;
+  const effectiveReplyNeedsOwner = replyNeedsOwner && !entry.ownerConfirmedAfter && !resolvedQuestionMatched;
+
+  const strippedText = stripReplyingToPrefix(entry.text).text;
+  const isInfoOrStatusQuery = (isStatusCheckOnly || INFO_OR_STATUS_QUERY_RE.test(strippedText))
+    && !IMPERATIVE_ACTION_RE.test(strippedText);
+
+  const threadState = String(matchedThread?.state ?? "").toLowerCase();
+  const threadIsLive = ACTIVE_THREAD_STATES.has(threadState);
+  const threadIsDone = Boolean(matchedThread && DONE_THREAD_STATES.has(threadState));
+  const threadCiFailing = String(matchedThread?.pr?.ci?.state ?? "").toUpperCase() === "FAILURE";
+  const reqCreatedMs = toMs(entry.createdAt);
+  const threadLastMs = toMs(matchedThread?.lastActivityAt);
+  const topicThreadFreshEnough = matchQuality !== "topic"
+    || threadLastMs === null
+    || reqCreatedMs === null
+    || threadLastMs >= reqCreatedMs - HOUR_MS;
+
+  const activeWorkDone = Boolean(
+    matchedActiveWork
+    && (matchedActiveWork.outcomeVerified === true
+      || String(matchedActiveWork.state ?? "").toLowerCase() === "done"
+      || String(matchedActiveWork.followThroughState ?? "").toLowerCase() === "done")
+  );
+  const activeWorkRunning = Boolean(
+    matchedActiveWork
+    && !activeWorkDone
+    && String(matchedActiveWork.state ?? "").toLowerCase() === "active"
+  );
+
+  let stage;
+  let status;
+  let statusReason;
+  let closedBy = null;
+
+  // 1. Explicit owner overrides ALWAYS win (including manual reopen!)
+  if (overrideStatus === "done") {
+    stage = "done";
+    status = "done";
+    closedBy = "owner_override";
+    statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Marked done by owner";
+  } else if (overrideStatus === "dismissed") {
+    stage = "done";
+    status = "dismissed";
+    closedBy = "owner_override";
+    statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Dismissed by owner";
+  } else if (overrideStatus === "moving_forward") {
+    stage = "moving_forward";
+    status = "moving_forward";
+    statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Marked moving forward by owner";
+  } else if (overrideStatus === "waiting_on_you" || overrideStatus === "open" || overrideStatus === "reopen") {
+    stage = "waiting_on_you";
+    status = "waiting_on_you";
+    statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Reopened by owner — needs follow-through";
+  } else if (isPrMerged(prRef, matchedThread, state) && (REPLY_SHIPPED_RE.test(effectiveReplyText) || !questionId)) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_pr_merged";
+    statusReason = REPLY_SHIPPED_RE.test(effectiveReplyText)
+      ? "Linked PR merged and confirmed shipped"
+      : "Linked PR merged";
+  } else if (activeWorkDone && !questionId) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_active_work";
+    statusReason = matchedActiveWork.verifiedOutcome
+      ? clampText(`Goal verified: ${redactSecrets(matchedActiveWork.verifiedOutcome)}`, 160)
+      : "Linked Active Work goal completed";
+  } else if (questionId != null) {
+    stage = "waiting_on_you";
+    status = "waiting_on_you";
+    statusReason = "Open #needs-you decision waiting on your answer";
+  } else if (effectiveReplyNeedsOwner) {
+    stage = "waiting_on_you";
+    status = "waiting_on_you";
+    statusReason = "Supervisor reply is waiting on your input or confirmation";
+  } else if (
+    handoffConfirmed
+    && !threadIsLive
+    && (replyConfirmsCompletion(effectiveReplyText) || (confirmReplyHasText && replyConfirmsCompletion(entry.replyText)))
+  ) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_shipped";
+    statusReason = "Completed and confirmed by Supervisor";
+  } else if (
+    threadIsDone
+    && handoffConfirmed
+    && !threadCiFailing
+    && !activeWorkRunning
+    && topicThreadFreshEnough
+  ) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_thread_done";
+    statusReason = `Linked session ${threadState}`;
+  } else if (
+    !preserveOngoingWork
+    && isInfoOrStatusQuery
+    && handoffConfirmed
+    && !threadIsLive
+    && !REPLY_HANDED_OFF_RE.test(effectiveReplyText)
+    && !REPLY_IN_PROGRESS_RE.test(effectiveReplyText)
+  ) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_answered";
+    statusReason = "Answered by Supervisor";
+  } else if (entry.ownerConfirmedAfter) {
+    stage = "moving_forward";
+    status = handoffConfirmed ? "moving_forward" : "retrying";
+    statusReason = confirmReplyHasText
+      ? clampText(`Confirmed by you — ${summarizeReply(entry.confirmationReplyText)}`, 160)
+      : "Confirmed by you — handed off to agent";
+  } else if (!handoffConfirmed) {
+    stage = "moving_forward";
+    status = "retrying";
+    statusReason = hasReply
+      ? "Supervisor handoff needs retry — tap Retry or let Supervisor follow up"
+      : "No Supervisor reply recorded — tap Retry";
+  } else if (threadState === "running" || threadState === "waiting-ci") {
+    stage = "moving_forward";
+    status = "moving_forward";
+    statusReason = threadState === "waiting-ci"
+      ? "Linked session is waiting on CI"
+      : "Linked session is actively running";
+  } else if (threadState === "infra-blocked" || threadState === "stopped" || threadState === "pr-not-ready") {
+    stage = "moving_forward";
+    status = "unblocking";
+    statusReason = clampText(`Agent snagged — Supervisor unblocking: ${redactSecrets(matchedThread.reason || matchedThread.state)}`, 160);
+  } else if (REPLY_HANDED_OFF_RE.test(effectiveReplyText)) {
+    stage = "moving_forward";
+    status = "moving_forward";
+    statusReason = "Handed off to agent — waiting on agent";
+  } else {
+    stage = "moving_forward";
+    status = "moving_forward";
+    statusReason = "Waiting on agent follow-through — confirm Done if finished";
+  }
+
+  const readyToVerify = stage === "moving_forward"
+    && status === "moving_forward"
+    && threadState !== "running"
+    && threadState !== "waiting-ci"
+    && Boolean(
+      threadState === "idle"
+      || threadState === "idle-no-pr"
+      || threadState === "completed"
+      || REPLY_SHIPPED_RE.test(entry.replyText)
+      || (confirmReplyHasText && REPLY_SHIPPED_RE.test(entry.confirmationReplyText))
+    );
+
+  return { stage, status, statusReason, closedBy, readyToVerify };
+}
+
+function overlapCount(wordsA, wordsB) {
+  if (!wordsA.length || !wordsB.length) return 0;
+  const setB = new Set(wordsB);
+  let n = 0;
+  for (const w of wordsA) {
+    if (setB.has(w)) n += 1;
+  }
+  return n;
+}
+
+function findConsolidationTarget(itemB, livingThreads, overrideMap) {
+  const bMs = toMs(itemB.createdAt);
+  const bIsExplicitFollowup = EXPLICIT_FOLLOWUP_PREFIX_RE.test(itemB._rawText);
+  const bReplyTopic = stripReplyingToPrefix(itemB._rawText).replyTopic || "";
+  const bRefWords = distinctiveWords(`${itemB._rawText} ${bReplyTopic}`);
+
+  // Search newest-updated living threads first
+  for (let i = livingThreads.length - 1; i >= 0; i -= 1) {
+    const itemA = livingThreads[i];
+
+    // Hard guardrails: NEVER fold clearly different explicit PRs, threadKeys, or ticket/issue numbers
+    if (itemA.prRef && itemB.prRef && !prMatches(itemA.prRef, itemB.prRef)) continue;
+    if (itemA.threadKey && itemB.threadKey && itemA.threadKey !== itemB.threadKey) continue;
+    const ticketA = String(itemA._rawText ?? "").match(EXPLICIT_TICKET_NUM_RE)?.[1] ?? null;
+    const ticketB = String(itemB._rawText ?? "").match(EXPLICIT_TICKET_NUM_RE)?.[1] ?? null;
+    if (ticketA && ticketB && ticketA !== ticketB) continue;
+
+    // Never fold into a thread manually closed before B arrived
+    if (isManuallyClosedBefore(itemA, bMs, overrideMap)) continue;
+
+    const aRefMs = toMs(itemA.updatedAt) ?? toMs(itemA.createdAt);
+    const gapMs = bMs !== null && aRefMs !== null ? bMs - aRefMs : null;
+    if (gapMs !== null && gapMs < -60_000) continue;
+
+    // Rule 1: Explicit card follow-up / reply-to within 24h
+    if (bIsExplicitFollowup && (gapMs === null || gapMs <= CONSOLIDATE_REPLY_WINDOW_MS)) {
+      const aSummaryLower = String(itemA.summary ?? "").toLowerCase();
+      const bTextLower = String(itemB._rawText ?? "").toLowerCase();
+      const samePr = Boolean(itemA.prRef && itemB.prRef && prMatches(itemA.prRef, itemB.prRef));
+      const sameThread = Boolean(itemA.threadKey && itemB.threadKey && itemA.threadKey === itemB.threadKey);
+      const summaryHit = aSummaryLower.length >= 12 && bTextLower.includes(aSummaryLower.slice(0, 40));
+      const aTopicWords = distinctiveWords(`${itemA.summary} ${itemA._rawText} ${itemA.lastReply ?? ""}`);
+      const wordOverlap = overlapCount(bRefWords, aTopicWords);
+      const sameNamedProj = itemA.project !== "General" && itemA.project === itemB.project;
+      if (samePr || sameThread || summaryHit || wordOverlap >= 2 || (sameNamedProj && !/^\s*\[Replying to:/i.test(itemB._rawText))) {
+        return itemA;
+      }
+    }
+
+    // Rule 2: Same prRef within 72h
+    if (itemA.prRef && itemB.prRef && prMatches(itemA.prRef, itemB.prRef)) {
+      if (gapMs === null || gapMs <= CONSOLIDATE_PR_WINDOW_MS) {
+        return itemA;
+      }
+    }
+
+    const differentNamedProjects = itemA.project !== "General" && itemB.project !== "General" && itemA.project !== itemB.project;
+    if (differentNamedProjects) continue;
+
+    // Rule 3: Same strong threadKey within 48h (never fold weak topic-only thread matches across unrelated asks)
+    if (itemA.threadKey && itemB.threadKey && itemA.threadKey === itemB.threadKey) {
+      const strongThreadMatch = itemA._matchQuality !== "topic" && itemB._matchQuality !== "topic";
+      if (strongThreadMatch && (gapMs === null || gapMs <= CONSOLIDATE_THREAD_WINDOW_MS)) {
+        const bothExact = (itemA._matchQuality === "explicit" || itemA._matchQuality === "pr")
+          && (itemB._matchQuality === "explicit" || itemB._matchQuality === "pr");
+        if (bothExact) return itemA;
+        // When matched via active_work, require same window <= 6h or word overlap so unrelated topics don't chain
+        const aWords = distinctiveWords(`${itemA.summary} ${itemA._rawText}`);
+        const bWords = distinctiveWords(`${itemB.summary} ${itemB._rawText}`);
+        if (overlapCount(aWords, bWords) >= 1 || (gapMs !== null && gapMs <= CONSOLIDATE_BURST_LONG_MS)) {
+          return itemA;
+        }
+      }
+    }
+
+    // Rule 4: Back-to-back burst on same non-"General" project (or same non-null theme)
+    // within 90 min (or <= 6h with >= 2 overlapping distinctive words or same theme).
+    const sameNamedProject = itemA.project !== "General" && itemA.project === itemB.project;
+    const sameTheme = Boolean(itemA.theme && itemB.theme && itemA.theme === itemB.theme);
+    const aStartMs = toMs(itemA.createdAt);
+    const totalSpanMs = bMs !== null && aStartMs !== null ? bMs - aStartMs : null;
+
+    if ((sameNamedProject || sameTheme) && gapMs !== null && gapMs <= CONSOLIDATE_BURST_LONG_MS && (totalSpanMs === null || totalSpanMs <= 12 * HOUR_MS)) {
+      const aWords = distinctiveWords(`${itemA.summary} ${itemA._rawText}`);
+      const bWords = distinctiveWords(`${itemB.summary} ${itemB._rawText}`);
+      const shared = overlapCount(aWords, bWords);
+
+      // Avoid folding an unrelated new work item into an already-shipped/merged task unless words overlap
+      const aAlreadyShipped = itemA.stage === "done"
+        && ["auto_pr_merged", "auto_active_work", "auto_shipped"].includes(itemA.closedBy);
+      if (aAlreadyShipped && shared < 2) continue;
+
+      if (sameNamedProject) {
+        if (gapMs <= CONSOLIDATE_BURST_SHORT_MS) return itemA;
+        if (shared >= 2 || sameTheme) return itemA;
+      } else if (sameTheme) {
+        // When project is General (or one is General and one is named), require genuine topical overlap
+        // so unrelated General items sharing a broad theme don't falsely merge.
+        const bothGeneral = itemA.project === "General" && itemB.project === "General";
+        if (bothGeneral && gapMs <= CONSOLIDATE_BURST_SHORT_MS && shared >= 1) return itemA;
+        if (bothGeneral && shared >= 2) return itemA;
+      }
+    }
+  }
+  return null;
+}
+
 export function buildOwnerRequestsLedger({
   messages = [],
   state = null,
@@ -631,6 +1345,7 @@ export function buildOwnerRequestsLedger({
   overrides = {},
   limit = 250,
   statusFilter = null,
+  projectFilter = null,
   windowDays = 14,
   now = Date.now()
 } = {}) {
@@ -638,7 +1353,9 @@ export function buildOwnerRequestsLedger({
   const days = Math.max(1, Math.min(90, Number(windowDays) || 14));
   const cutoffMs = nowMs - days * DAY_MS;
 
+  const aliasesMap = mergedProjectAliasesMap(portfolio, state);
   const projects = collectProjects(portfolio, state);
+  const projectsById = new Map(projects.map((p) => [p.id, p]));
   const threads = [];
   const threadsByKey = new Map();
   const addThread = (t) => {
@@ -653,15 +1370,25 @@ export function buildOwnerRequestsLedger({
     for (const t of Array.isArray(p?.threads) ? p.threads : []) addThread(t);
   }
   const knownPrsByNumber = collectKnownPrsByNumber({ threads, portfolio, state });
+  const openPrRefSet = collectOpenPrRefSet({ threads, portfolio });
   const knownRepos = collectKnownRepos(projects, threads, knownPrsByNumber);
 
   const openQuestions = [];
-  const seenQ = new Set();
+  const resolvedQuestions = [];
+  const seenOpenQ = new Set();
+  const seenResolvedQ = new Set();
   const addQ = (q) => {
-    if (!q?.id || seenQ.has(q.id)) return;
-    if (q.status && q.status !== "open") return;
-    seenQ.add(q.id);
-    openQuestions.push(q);
+    if (!q?.id) return;
+    const st = String(q.status ?? "open").toLowerCase();
+    if (st === "open") {
+      if (seenOpenQ.has(q.id)) return;
+      seenOpenQ.add(q.id);
+      openQuestions.push(q);
+    } else if (st === "resolved" || st === "answered" || st === "dismissed") {
+      if (seenResolvedQ.has(q.id)) return;
+      seenResolvedQ.add(q.id);
+      resolvedQuestions.push(q);
+    }
   };
   for (const q of Array.isArray(state?.questions) ? state.questions : []) addQ(q);
   for (const p of Array.isArray(portfolio?.projects) ? portfolio.projects : []) {
@@ -695,7 +1422,7 @@ export function buildOwnerRequestsLedger({
     // Track whether a later owner turn confirmed a confirmation/input prompt
     // (e.g. "Say 'yes 261'" followed by "yes 261", or "yes" / "approved" / "go ahead" / "do it" within 2h).
     const askedCodes = extractConfirmationCodes(replyText);
-    const askedForOwner = Boolean(replyText && (REPLY_NEEDS_OWNER_RE.test(replyText) || askedCodes.size > 0));
+    const askedForOwner = Boolean(replyText && (replyActuallyNeedsOwner(replyText) || askedCodes.size > 0));
     let ownerConfirmedAfter = false;
     let confirmationAt = null;
     let confirmationReplyText = "";
@@ -746,7 +1473,7 @@ export function buildOwnerRequestsLedger({
         // stop applying a later generic "yes" to this earlier turn.
         if (allowGenericConfirm && isSubstantiveOwnerRequest(later, laterText)) {
           const laterReply = findAssistantReplyForUserIdx(rawList, cIdx, null);
-          if (laterReply.replyText && (REPLY_NEEDS_OWNER_RE.test(laterReply.replyText) || extractConfirmationCodes(laterReply.replyText).size > 0)) {
+          if (laterReply.replyText && (replyActuallyNeedsOwner(laterReply.replyText) || extractConfirmationCodes(laterReply.replyText).size > 0)) {
             allowGenericConfirm = false;
           }
         }
@@ -784,12 +1511,13 @@ export function buildOwnerRequestsLedger({
 
   const overrideMap = overrides && typeof overrides === "object" ? overrides : {};
 
-  const derived = paired.map((entry) => {
+  // Phase 1: Initial enrichment (chronological oldest -> newest)
+  const enriched = paired.map((entry) => {
     const idSeed = entry.messageId || `${entry.createdAt}|${entry.normalizedText}`;
     const id = `req_${shortHash(String(idSeed))}`;
 
     // Initial project guess (before thread match) to help resolve bare PR #N
-    const initialProj = inferProject(entry.text, entry.replyText, projects, null, null);
+    const initialProj = inferProject(entry.text, entry.replyText, projects, null, null, { state, aliasesMap });
     const prFromReq = extractPrFromText(entry.text, knownRepos, initialProj?.repo ?? null, knownPrsByNumber);
     // Do not scrape a single PR out of a failed reply or a broad multi-PR status digest when the request named no PR.
     const replyIsFailed = Boolean(entry.replyText && FAILED_HANDOFF_RE.test(entry.replyText));
@@ -825,9 +1553,33 @@ export function buildOwnerRequestsLedger({
       prUrl = prUrlForRef(prRef);
     }
 
-    const finalProj = inferProject(entry.text, entry.replyText, projects, matchedThread, prRef);
-    const project = finalProj?.name ?? "General";
     const threadKey = matchedThread?.key ?? null;
+    const matchedActiveWork = findMatchedActiveWork({
+      text: entry.text,
+      prRef,
+      prNumber,
+      threadKey,
+      project: initialProj?.name ?? null,
+      activeWorkItems,
+      aliasesMap
+    });
+
+    const finalProj = inferProject(entry.text, entry.replyText, projects, matchedThread, prRef, {
+      state,
+      matchedActiveWork,
+      aliasesMap
+    });
+    const project = finalProj?.name ?? "General";
+    const theme = inferRequestTheme({
+      text: entry.text,
+      replyText: entry.replyText,
+      project,
+      prRef,
+      matchedThread,
+      matchedActiveWork,
+      state,
+      aliasesMap
+    });
     const threadTitle = matchedThread?.title ? clampText(redactSecrets(matchedThread.title), 120) : null;
 
     const matchedQuestion = openQuestions.find((q) => {
@@ -839,115 +1591,44 @@ export function buildOwnerRequestsLedger({
     }) ?? null;
     const questionId = matchedQuestion?.id ?? null;
 
+    const reqCreatedMs = toMs(entry.createdAt);
+    const resolvedQuestionMatched = !questionId && resolvedQuestions.some((q) => {
+      const matchLink = (threadKey && (q.threadKey === threadKey || (Array.isArray(q.threadKeys) && q.threadKeys.includes(threadKey))))
+        || (prRef && q.prRef && prMatches(prRef, q.prRef, prNumber));
+      if (!matchLink) return false;
+      const resMs = toMs(q.resolvedAt ?? q.answeredAt ?? q.updatedAt ?? q.closedAt);
+      return resMs === null || reqCreatedMs === null || resMs >= reqCreatedMs;
+    });
+
     const hasReply = Boolean(entry.replyText && entry.replyText.trim());
     const confirmReplyHasText = Boolean(entry.confirmationReplyText && entry.confirmationReplyText.trim());
     const confirmReplyFailed = confirmReplyHasText && FAILED_HANDOFF_RE.test(entry.confirmationReplyText);
     const handoffConfirmed = entry.ownerConfirmedAfter
       ? (confirmReplyHasText ? !confirmReplyFailed : true)
       : (hasReply && !FAILED_HANDOFF_RE.test(entry.replyText));
-    const replyNeedsOwner = Boolean(entry.replyText && (REPLY_NEEDS_OWNER_RE.test(entry.replyText) || extractConfirmationCodes(entry.replyText).size > 0));
+    const replyNeedsOwner = Boolean(entry.replyText && replyActuallyNeedsOwner(entry.replyText));
 
-    const override = overrideMap[id] ?? null;
-    const overrideStatus = override ? normalizeOverrideStatus(override.status) : null;
-
-    let stage;
-    let status;
-    let statusReason;
-
-    const strippedText = stripReplyingToPrefix(entry.text).text;
-    const isPureStatusQuery = PURE_STATUS_QUERY_RE.test(strippedText) && !IMPERATIVE_ACTION_RE.test(strippedText);
-
-    if (overrideStatus === "done") {
-      stage = "done";
-      status = "done";
-      statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Marked done by owner";
-    } else if (overrideStatus === "dismissed") {
-      stage = "done";
-      status = "dismissed";
-      statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Dismissed by owner";
-    } else if (overrideStatus === "moving_forward") {
-      stage = "moving_forward";
-      status = "moving_forward";
-      statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Marked moving forward by owner";
-    } else if (overrideStatus === "waiting_on_you" || overrideStatus === "open" || overrideStatus === "reopen") {
-      stage = "waiting_on_you";
-      status = "waiting_on_you";
-      statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Reopened by owner — needs follow-through";
-    } else if (isPrMerged(prRef, matchedThread, state) && (REPLY_SHIPPED_RE.test(entry.replyText) || !questionId)) {
-      stage = "done";
-      status = "done";
-      statusReason = REPLY_SHIPPED_RE.test(entry.replyText)
-        ? "Linked PR merged and confirmed shipped"
-        : "Linked PR merged";
-    } else if (questionId != null) {
-      stage = "waiting_on_you";
-      status = "waiting_on_you";
-      statusReason = "Open #needs-you decision waiting on your answer";
-    } else if (replyNeedsOwner && !entry.ownerConfirmedAfter) {
-      stage = "waiting_on_you";
-      status = "waiting_on_you";
-      statusReason = "Supervisor reply is waiting on your input or confirmation";
-    } else if (isPureStatusQuery && handoffConfirmed && !replyNeedsOwner) {
-      stage = "done";
-      status = "done";
-      statusReason = "Status question answered by Supervisor";
-    } else if (entry.ownerConfirmedAfter) {
-      stage = "moving_forward";
-      status = handoffConfirmed ? "moving_forward" : "retrying";
-      statusReason = confirmReplyHasText
-        ? clampText(`Confirmed by you — ${summarizeReply(entry.confirmationReplyText)}`, 160)
-        : "Confirmed by you — handed off to agent";
-    } else if (!handoffConfirmed) {
-      stage = "moving_forward";
-      status = "retrying";
-      statusReason = hasReply
-        ? "Supervisor handoff needs retry — tap Retry or let Supervisor follow up"
-        : "No Supervisor reply recorded — tap Retry";
-    } else if (matchedThread?.state === "running" || matchedThread?.state === "waiting-ci") {
-      stage = "moving_forward";
-      status = "moving_forward";
-      statusReason = matchedThread.state === "waiting-ci"
-        ? "Linked session is waiting on CI"
-        : "Linked session is actively running";
-    } else if (matchedThread?.state === "infra-blocked" || matchedThread?.state === "stopped" || matchedThread?.state === "pr-not-ready") {
-      stage = "moving_forward";
-      status = "unblocking";
-      statusReason = clampText(`Agent snagged — Supervisor unblocking: ${redactSecrets(matchedThread.reason || matchedThread.state)}`, 160);
-    } else if (REPLY_HANDED_OFF_RE.test(entry.replyText)) {
-      stage = "moving_forward";
-      status = "moving_forward";
-      statusReason = "Handed off to agent — waiting on agent";
-    } else {
-      stage = "moving_forward";
-      status = "moving_forward";
-      statusReason = "Waiting on agent follow-through — confirm Done if finished";
-    }
-
-    const readyToVerify = stage === "moving_forward"
-      && status === "moving_forward"
-      && matchedThread?.state !== "running"
-      && matchedThread?.state !== "waiting-ci"
-      && Boolean(
-        matchedThread?.state === "idle"
-        || matchedThread?.state === "completed"
-        || REPLY_SHIPPED_RE.test(entry.replyText)
-        || (confirmReplyHasText && REPLY_SHIPPED_RE.test(entry.confirmationReplyText))
-      );
+    const override = resolveBestOverride([id], overrideMap);
+    const lifecycle = evaluateLifecycle({
+      entry,
+      prRef,
+      matchedThread,
+      matchQuality,
+      matchedActiveWork,
+      questionId,
+      resolvedQuestionMatched,
+      handoffConfirmed,
+      replyNeedsOwner,
+      override,
+      state
+    });
 
     const summary = summarizeRequest(entry.text);
-    const suggestedActions = buildSuggestedActions({
-      stage,
-      status,
-      questionId,
-      handoffConfirmed,
-      summary,
-      project,
-      prRef,
-      threadKey
-    });
+    const lastReply = summarizeReply(confirmReplyHasText ? entry.confirmationReplyText : entry.replyText);
 
     return {
       id,
+      rootMessageId: entry.messageId,
       messageId: entry.messageId,
       createdAt: entry.createdAt,
       updatedAt: override?.updatedAt && (toMs(override.updatedAt) ?? 0) > (toMs(entry.updatedAt) ?? 0)
@@ -955,23 +1636,264 @@ export function buildOwnerRequestsLedger({
         : entry.updatedAt,
       text: clampText(redactSecrets(entry.text), 1200),
       summary,
+      latestSummary: summary,
       project,
+      theme,
       prRef,
       prUrl,
       threadKey,
       threadTitle,
       questionId,
       handoffConfirmed,
-      readyToVerify,
+      readyToVerify: lifecycle.readyToVerify,
       ...(entry.ownerConfirmedAfter ? { ownerConfirmedAfter: true } : {}),
       attempts: entry.attempts,
-      stage,
-      status,
-      statusReason,
-      suggestedActions,
-      lastReply: summarizeReply(confirmReplyHasText ? entry.confirmationReplyText : entry.replyText),
-      ...(overrideStatus ? { ownerOverride: { status: overrideStatus, updatedAt: override.updatedAt ?? null, note: override.note ?? null } } : {})
+      turnCount: 1,
+      mergedIds: [id],
+      turns: [{
+        id,
+        messageId: entry.messageId,
+        summary,
+        createdAt: entry.createdAt,
+        replySummary: lastReply
+      }],
+      stage: lifecycle.stage,
+      status: lifecycle.status,
+      closedBy: lifecycle.closedBy,
+      statusReason: lifecycle.statusReason,
+      lastReply,
+      ...(override ? { ownerOverride: { status: override.status, updatedAt: override.updatedAt ?? null, note: override.note ?? null } } : {}),
+      // Internal consolidation metadata (stripped before returning)
+      _rawText: entry.text,
+      _entry: entry,
+      _matchedThread: matchedThread,
+      _matchQuality: matchQuality,
+      _matchedActiveWork: matchedActiveWork,
+      _resolvedQuestionMatched: resolvedQuestionMatched,
+      _replyNeedsOwner: replyNeedsOwner,
+      _mergedIds: [id]
     };
+  });
+
+  // Sort chronologically (oldest -> newest) before consolidation
+  enriched.sort((a, b) => (toMs(a.createdAt) ?? 0) - (toMs(b.createdAt) ?? 0));
+
+  // Phase 2: Back-to-back follow-up consolidation into living request threads
+  const living = [];
+  for (const itemB of enriched) {
+    const targetA = findConsolidationTarget(itemB, living, overrideMap);
+    if (!targetA) {
+      living.push(itemB);
+      continue;
+    }
+
+    // Fold B into living thread A
+    targetA._mergedIds.push(itemB.id);
+    targetA.mergedIds = [...targetA._mergedIds];
+    targetA.messageId = itemB.messageId;
+    targetA.turnCount += 1;
+    targetA.latestSummary = itemB.summary;
+    targetA.attempts = Math.max(targetA.attempts, itemB.attempts);
+
+    if ((toMs(itemB.updatedAt) ?? 0) > (toMs(targetA.updatedAt) ?? 0)) {
+      targetA.updatedAt = itemB.updatedAt;
+    }
+    if (targetA.project === "General" && itemB.project !== "General") {
+      targetA.project = itemB.project;
+    }
+    if (!targetA.theme && itemB.theme) {
+      targetA.theme = itemB.theme;
+    }
+    if (!targetA.prRef && itemB.prRef) {
+      targetA.prRef = itemB.prRef;
+      targetA.prUrl = itemB.prUrl;
+    }
+    if (!targetA.threadKey && itemB.threadKey) {
+      targetA.threadKey = itemB.threadKey;
+      targetA.threadTitle = itemB.threadTitle;
+      targetA._matchedThread = itemB._matchedThread;
+      targetA._matchQuality = itemB._matchQuality;
+    } else if (itemB._matchedThread && (!targetA._matchedThread || itemB._matchQuality === "explicit" || itemB._matchQuality === "pr")) {
+      targetA._matchedThread = itemB._matchedThread;
+      targetA._matchQuality = itemB._matchQuality;
+      if (itemB.threadTitle) targetA.threadTitle = itemB.threadTitle;
+    }
+    if (itemB._matchedActiveWork) {
+      targetA._matchedActiveWork = itemB._matchedActiveWork;
+    }
+    targetA.questionId = itemB.questionId ?? targetA.questionId;
+    targetA._resolvedQuestionMatched = Boolean(targetA._resolvedQuestionMatched || itemB._resolvedQuestionMatched);
+    if (itemB.lastReply) {
+      targetA.lastReply = itemB.lastReply;
+    }
+
+    targetA.turns.push({
+      id: itemB.id,
+      messageId: itemB.messageId,
+      summary: itemB.summary,
+      createdAt: itemB.createdAt,
+      replySummary: itemB.lastReply
+    });
+    if (targetA.turns.length > MAX_TURNS_SAVED) {
+      targetA.turns = targetA.turns.slice(-MAX_TURNS_SAVED);
+    }
+
+    // Re-evaluate lifecycle using B as the latest substantive turn:
+    // B resolves any earlier replyNeedsOwner on A, while preventing a pure status-check follow-up B
+    // from falsely auto-closing an ongoing work thread A as "auto_answered".
+    const bIsStatusCheck = STATUS_CHECK_FOLLOWUP_RE.test(itemB._rawText)
+      || (INFO_OR_STATUS_QUERY_RE.test(stripReplyingToPrefix(itemB._rawText).text)
+        && !IMPERATIVE_ACTION_RE.test(stripReplyingToPrefix(itemB._rawText).text));
+    const aWasOngoingWork = targetA.stage === "moving_forward"
+      || Boolean(targetA.prRef && openPrRefSet.has(String(targetA.prRef).toLowerCase()));
+    const mergedOverride = resolveBestOverride(targetA._mergedIds, overrideMap);
+    const effectiveHandoff = bIsStatusCheck && targetA.handoffConfirmed && !itemB.handoffConfirmed
+      ? targetA.handoffConfirmed
+      : itemB.handoffConfirmed;
+
+    const updatedLifecycle = evaluateLifecycle({
+      entry: itemB._entry,
+      prRef: targetA.prRef,
+      matchedThread: targetA._matchedThread,
+      matchQuality: targetA._matchQuality,
+      matchedActiveWork: targetA._matchedActiveWork,
+      questionId: targetA.questionId,
+      resolvedQuestionMatched: targetA._resolvedQuestionMatched,
+      handoffConfirmed: effectiveHandoff,
+      // B is a substantive owner turn, so A's earlier replyNeedsOwner is resolved; only B's counts now!
+      replyNeedsOwner: itemB._replyNeedsOwner,
+      override: mergedOverride,
+      state,
+      isStatusCheckOnly: bIsStatusCheck,
+      preserveOngoingWork: Boolean(bIsStatusCheck && aWasOngoingWork)
+    });
+
+    targetA.handoffConfirmed = effectiveHandoff;
+    targetA.stage = updatedLifecycle.stage;
+    targetA.status = updatedLifecycle.status;
+    targetA.closedBy = updatedLifecycle.closedBy;
+    targetA.statusReason = updatedLifecycle.statusReason;
+    targetA.readyToVerify = updatedLifecycle.readyToVerify;
+    if (itemB.ownerConfirmedAfter) targetA.ownerConfirmedAfter = true;
+    if (mergedOverride) {
+      targetA.ownerOverride = {
+        status: mergedOverride.status,
+        updatedAt: mergedOverride.updatedAt ?? null,
+        note: mergedOverride.note ?? null
+      };
+      if (mergedOverride.updatedAt && (toMs(mergedOverride.updatedAt) ?? 0) > (toMs(targetA.updatedAt) ?? 0)) {
+        targetA.updatedAt = mergedOverride.updatedAt;
+      }
+    } else {
+      delete targetA.ownerOverride;
+    }
+    targetA._entry = itemB._entry;
+    targetA._replyNeedsOwner = itemB._replyNeedsOwner;
+  }
+
+  // Phase 3: Auto-close stale superseded check-ins & >72h inactive readyToVerify threads
+  // (NEVER overriding manual owner overrides!)
+  const latestDoneByThread = new Map();
+  const latestDoneByPr = new Map();
+  for (const item of living) {
+    if (item.stage !== "done") continue;
+    const ms = toMs(item.updatedAt) ?? toMs(item.createdAt) ?? 0;
+    if (item.threadKey) {
+      const prev = latestDoneByThread.get(item.threadKey) ?? -1;
+      if (ms > prev) latestDoneByThread.set(item.threadKey, ms);
+    }
+    if (item.prRef) {
+      const key = String(item.prRef).toLowerCase();
+      const prev = latestDoneByPr.get(key) ?? -1;
+      if (ms > prev) latestDoneByPr.set(key, ms);
+    }
+  }
+
+  for (const item of living) {
+    if (item.stage !== "moving_forward") continue;
+    if (item.ownerOverride) continue;
+    if (item.questionId) continue;
+    const tState = String(item._matchedThread?.state ?? "").toLowerCase();
+    if (tState === "running" || tState === "waiting-ci") continue;
+    const hasOpenPr = Boolean(item.prRef && openPrRefSet.has(String(item.prRef).toLowerCase()));
+    if (hasOpenPr) continue;
+
+    const itemCreatedMs = toMs(item.createdAt) ?? 0;
+    const supersededByThread = Boolean(
+      item.threadKey && (latestDoneByThread.get(item.threadKey) ?? -1) > itemCreatedMs
+    );
+    const supersededByPr = Boolean(
+      item.prRef && (latestDoneByPr.get(String(item.prRef).toLowerCase()) ?? -1) > itemCreatedMs
+    );
+
+    if (supersededByThread || supersededByPr) {
+      item.stage = "done";
+      item.status = "done";
+      item.readyToVerify = false;
+      item.closedBy = "auto_superseded";
+      item.statusReason = "Superseded by newer completed request";
+      continue;
+    }
+
+    if (item.readyToVerify) {
+      const lastActivityMs = Math.max(
+        toMs(item.updatedAt) ?? 0,
+        toMs(item._matchedThread?.lastActivityAt) ?? 0
+      );
+      if (lastActivityMs > 0 && nowMs - lastActivityMs > STALE_VERIFIED_MS) {
+        item.stage = "done";
+        item.status = "done";
+        item.readyToVerify = false;
+        item.closedBy = "auto_verified_stale";
+        item.statusReason = "Completed thread inactive for >72h — auto-closed";
+      }
+    }
+  }
+
+  // Strip internal fields and build final suggestedActions
+  const derived = living.map((item) => {
+    const suggestedActions = buildSuggestedActions({
+      stage: item.stage,
+      status: item.status,
+      questionId: item.questionId,
+      handoffConfirmed: item.handoffConfirmed,
+      summary: item.summary,
+      project: item.project,
+      prRef: item.prRef,
+      threadKey: item.threadKey
+    });
+    const out = {
+      id: item.id,
+      rootMessageId: item.rootMessageId,
+      messageId: item.messageId,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      text: item.text,
+      summary: item.summary,
+      latestSummary: item.latestSummary,
+      project: item.project,
+      theme: item.theme ?? null,
+      prRef: item.prRef,
+      prUrl: item.prUrl,
+      threadKey: item.threadKey,
+      threadTitle: item.threadTitle,
+      questionId: item.questionId,
+      handoffConfirmed: item.handoffConfirmed,
+      readyToVerify: item.readyToVerify,
+      ...(item.ownerConfirmedAfter ? { ownerConfirmedAfter: true } : {}),
+      attempts: item.attempts,
+      turnCount: item.turnCount,
+      mergedIds: item.mergedIds,
+      turns: item.turns,
+      stage: item.stage,
+      status: item.status,
+      closedBy: item.closedBy ?? null,
+      statusReason: item.statusReason,
+      suggestedActions,
+      lastReply: item.lastReply,
+      ...(item.ownerOverride ? { ownerOverride: item.ownerOverride } : {})
+    };
+    return out;
   });
 
   // Sort newest-first
@@ -979,6 +1901,8 @@ export function buildOwnerRequestsLedger({
 
   const waitingOnYouCount = derived.filter((r) => r.stage === "waiting_on_you").length;
   const movingForwardCount = derived.filter((r) => r.stage === "moving_forward").length;
+  const autoClosedCount = derived.filter((r) => r.stage === "done" && typeof r.closedBy === "string" && r.closedBy.startsWith("auto_")).length;
+  const turnsConsolidated = Math.max(0, paired.length - derived.length);
   const counts = {
     total: derived.length,
     open: waitingOnYouCount + movingForwardCount,
@@ -989,19 +1913,87 @@ export function buildOwnerRequestsLedger({
     blocked: derived.filter((r) => r.status === "blocked" || r.status === "retrying" || r.status === "unblocking").length,
     retrying: derived.filter((r) => r.status === "retrying").length,
     unblocking: derived.filter((r) => r.status === "unblocking").length,
-    readyToVerify: derived.filter((r) => r.readyToVerify).length
+    readyToVerify: derived.filter((r) => r.readyToVerify).length,
+    autoClosed: autoClosedCount,
+    turnsConsolidated
   };
 
-  const normFilter = typeof statusFilter === "string" && statusFilter.trim()
+  // Backwards-compatible byProject summary array
+  const byProjectMap = new Map();
+  for (const r of derived) {
+    const pName = r.project || "General";
+    const pId = slugify(pName) || "general";
+    let bucket = byProjectMap.get(pId);
+    if (!bucket) {
+      const meta = projectsById.get(pId);
+      bucket = {
+        id: pId,
+        name: meta?.name || pName,
+        pinned: Boolean(meta?.pinned && pId !== "general"),
+        open: 0,
+        waitingOnYou: 0,
+        movingForward: 0,
+        done: 0,
+        _themeCounts: new Map(),
+        latestUpdatedAt: null
+      };
+      byProjectMap.set(pId, bucket);
+    }
+    if (r.stage === "waiting_on_you") {
+      bucket.waitingOnYou += 1;
+      bucket.open += 1;
+    } else if (r.stage === "moving_forward") {
+      bucket.movingForward += 1;
+      bucket.open += 1;
+    } else if (r.stage === "done") {
+      bucket.done += 1;
+    }
+    if (r.theme) {
+      bucket._themeCounts.set(r.theme, (bucket._themeCounts.get(r.theme) ?? 0) + 1);
+    }
+    if (!bucket.latestUpdatedAt || (toMs(r.updatedAt) ?? 0) > (toMs(bucket.latestUpdatedAt) ?? 0)) {
+      bucket.latestUpdatedAt = r.updatedAt;
+    }
+  }
+  const byProject = [...byProjectMap.values()]
+    .map(({ _themeCounts, ...rest }) => ({
+      ...rest,
+      themes: [..._themeCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 12)
+        .map(([name]) => name)
+    }))
+    .sort((a, b) => {
+      if ((a.id === "general") !== (b.id === "general")) return a.id === "general" ? 1 : -1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.open !== b.open) return b.open - a.open;
+      if (a.waitingOnYou !== b.waitingOnYou) return b.waitingOnYou - a.waitingOnYou;
+      return (toMs(b.latestUpdatedAt) ?? 0) - (toMs(a.latestUpdatedAt) ?? 0);
+    });
+
+  const normStatus = typeof statusFilter === "string" && statusFilter.trim()
     ? statusFilter.trim().toLowerCase()
     : null;
-  const filtered = normFilter && normFilter !== "all"
-    ? derived.filter((r) => {
-        if (normFilter === "open" || normFilter === "active") return r.stage !== "done";
-        if (normFilter === "blocked") return r.status === "blocked" || r.status === "retrying" || r.status === "unblocking";
-        return r.stage === normFilter || r.status === normFilter;
-      })
-    : derived;
+  const normProject = typeof projectFilter === "string" && projectFilter.trim()
+    ? projectFilter.trim().toLowerCase()
+    : null;
+  const normProjectSlug = normProject ? slugify(normalizeProjectAlias(normProject, aliasesMap) || normProject) : null;
+
+  let filtered = derived;
+  if (normStatus && normStatus !== "all") {
+    filtered = filtered.filter((r) => {
+      if (normStatus === "open" || normStatus === "active") return r.stage !== "done";
+      if (normStatus === "blocked") return r.status === "blocked" || r.status === "retrying" || r.status === "unblocking";
+      return r.stage === normStatus || r.status === normStatus;
+    });
+  }
+  if (normProject) {
+    filtered = filtered.filter((r) => {
+      const rLower = String(r.project ?? "").toLowerCase();
+      const rSlug = slugify(r.project);
+      return rLower === normProject || rSlug === normProjectSlug || rLower.includes(normProject);
+    });
+  }
 
   const maxItems = Math.max(1, Math.min(400, Number(limit) || 250));
 
@@ -1009,6 +2001,7 @@ export function buildOwnerRequestsLedger({
     at: new Date(nowMs).toISOString(),
     windowDays: days,
     counts,
+    byProject,
     items: filtered.slice(0, maxItems)
   };
 }
@@ -1066,6 +2059,24 @@ export class RequestsLedgerStore {
       updatedAt: nowIso
     };
     doc.overrides[cleanId] = entry;
+
+    // Persist cleanly across folded/merged IDs if cleanId belongs to a known consolidated thread
+    for (const cap of Object.values(doc.captured ?? {})) {
+      if (!cap || typeof cap !== "object") continue;
+      const merged = Array.isArray(cap.mergedIds) ? cap.mergedIds : null;
+      if (!merged || merged.length <= 1) continue;
+      if (cap.id === cleanId || merged.includes(cleanId)) {
+        if (cap.id && cap.id !== cleanId) {
+          doc.overrides[cap.id] = entry;
+        }
+        for (const mid of merged) {
+          if (mid && mid !== cleanId && doc.overrides[mid]) {
+            doc.overrides[mid] = entry;
+          }
+        }
+      }
+    }
+
     const keys = Object.keys(doc.overrides);
     if (keys.length > OVERRIDES_MAX) {
       keys
@@ -1083,20 +2094,38 @@ export class RequestsLedgerStore {
     let changed = false;
     for (const item of items) {
       if (!item?.id) continue;
+      const mergedIds = Array.isArray(item.mergedIds) && item.mergedIds.length > 1
+        ? item.mergedIds.slice(0, 40)
+        : undefined;
       const next = {
         id: item.id,
         messageId: item.messageId ?? null,
         summary: item.summary ?? null,
         project: item.project ?? "General",
+        theme: item.theme ?? null,
         prRef: item.prRef ?? null,
         threadKey: item.threadKey ?? null,
         stage: item.stage ?? null,
         status: item.status ?? null,
+        closedBy: item.closedBy ?? null,
+        turnCount: item.turnCount ?? 1,
+        ...(mergedIds ? { mergedIds } : {}),
         createdAt: item.createdAt ?? null,
         updatedAt: item.updatedAt ?? null
       };
       const prev = doc.captured[item.id];
-      if (!prev || prev.updatedAt !== next.updatedAt || prev.stage !== next.stage || prev.status !== next.status || prev.project !== next.project) {
+      const prevMergedKey = Array.isArray(prev?.mergedIds) ? prev.mergedIds.join(",") : "";
+      const nextMergedKey = mergedIds ? mergedIds.join(",") : "";
+      if (
+        !prev
+        || prev.updatedAt !== next.updatedAt
+        || prev.stage !== next.stage
+        || prev.status !== next.status
+        || prev.project !== next.project
+        || prev.theme !== next.theme
+        || prev.closedBy !== next.closedBy
+        || prevMergedKey !== nextMergedKey
+      ) {
         doc.captured[item.id] = next;
         changed = true;
       }
