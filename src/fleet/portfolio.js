@@ -500,6 +500,7 @@ export function buildCanonicalPortfolio({
         approvedDone: false,
         priority: null,
         repo: null,
+        charter: null,
         status: "quiet",
         stage: "waiting_on_you",
         stageReason: "No active agent — needs direction or confirm 100% done",
@@ -575,11 +576,15 @@ export function buildCanonicalPortfolio({
     if (proj.pinned === true) bucket.pinned = true;
     if (proj.approvedDone === true) bucket.approvedDone = true;
     bucket.priority = higherPriority(bucket.priority, proj.priority ?? "normal");
+    if (proj.charter && typeof proj.charter === "object") {
+      bucket.charter = structuredClone(proj.charter);
+    }
     const cfgRepo = repoFromConfiguredProject(proj);
     if (cfgRepo && !bucket.repo) bucket.repo = cfgRepo;
     configuredMetaByBucket.set(bucket.id, {
       configured: true,
-      goal: typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null
+      goal: (typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null)
+        ?? (typeof proj.charter?.objective === "string" && proj.charter.objective.trim() ? proj.charter.objective.trim() : null)
     });
   }
 

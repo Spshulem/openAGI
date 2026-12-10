@@ -25,6 +25,7 @@ import {
 } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
+import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
 import { registerVoiceTools } from "./voice-tools.js";
 import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
@@ -1184,12 +1185,105 @@ export function registerFleetTools(registry, supervisor) {
         pinnedAssignments: args.pinnedAssignments
       });
     } });
-  if (typeof supervisor.upsertProject === "function" && typeof supervisor.organizeThread === "function") registry.register({
+  if (typeof supervisor.upsertProject === "function" && typeof supervisor.organizeThread === "function") {
+    const charterFieldSchemas = {
+      mode: { type: "string", enum: [...CHARTER_MODES], description: "Operating mode: continuous_iteration (SEO/Ads/YouTube/growth), milestone_ship (releases/customer deliverables), or ongoing_ops" },
+      strategy: { type: ["string", "null"], maxLength: 800, description: "How the owner thinks about, executes, and iterates on this project" },
+      successCriteria: { type: ["array", "null"], maxItems: 8, items: { type: "string", maxLength: 200 }, description: "Up to 8 concrete finish-line or quality criteria" },
+      metrics: { type: ["array", "null"], maxItems: 8, items: { type: "string", maxLength: 120 }, description: "Up to 8 KPIs / scorecard metrics to track" },
+      safeAutonomy: { type: ["array", "null"], maxItems: 8, items: { type: "string", maxLength: 200 }, description: "Up to 8 safe actions agents may execute autonomously without asking" },
+      approvalGates: { type: ["array", "null"], maxItems: 8, items: { type: "string", maxLength: 200 }, description: "Up to 8 hard approval gates requiring owner sign-off" },
+      cadence: { type: ["string", "null"], enum: [...CHARTER_CADENCES, null], description: "Review/scorecard cadence ('daily', 'weekly', or null)" }
+    };
+    const charterObjectSchema = {
+      type: ["object", "null"],
+      description: "Optional strategic project charter (or null to clear): mode, objective, strategy, successCriteria, metrics, safeAutonomy, approvalGates, cadence, lastScorecardAt.",
+      properties: {
+        ...charterFieldSchemas,
+        objective: { type: ["string", "null"], maxLength: 400, description: "Primary project objective (syncs with project goal)" },
+        lastScorecardAt: { type: ["string", "null"], maxLength: 64, description: "Optional ISO timestamp of the last scorecard" }
+      },
+      additionalProperties: false
+    };
+    const normalizeToolCharterInput = (src) => {
+      if (src?.charter !== undefined && src?.charter !== null && (typeof src.charter !== "object" || Array.isArray(src.charter))) {
+        throw new Error("charter must be an object or null.");
+      }
+      const { hasCharter, charter } = extractCharterInput(src);
+      if (!hasCharter) return { hasCharter: false, charter: undefined };
+      if (charter === null) return { hasCharter: true, charter: null };
+      const clean = {};
+      if (charter.mode !== undefined && charter.mode !== null && charter.mode !== "") {
+        const mode = typeof charter.mode === "string" ? charter.mode.trim().toLowerCase() : "";
+        if (!CHARTER_MODES.includes(mode)) throw new Error(`charter.mode must be one of: ${CHARTER_MODES.join(", ")}.`);
+        clean.mode = mode;
+      }
+      if (charter.objective !== undefined) {
+        clean.objective = charter.objective === null ? null : String(charter.objective ?? "").trim().slice(0, 400) || null;
+      }
+      if (charter.strategy !== undefined) {
+        clean.strategy = charter.strategy === null ? null : String(charter.strategy ?? "").trim().slice(0, 800) || null;
+      }
+      const cleanList = (val, maxChars) => {
+        if (val === null) return [];
+        if (!Array.isArray(val)) throw new Error("Charter list fields must be arrays of strings.");
+        const seen = new Set();
+        const out = [];
+        for (const item of val) {
+          const text = String(item ?? "").trim().slice(0, maxChars);
+          if (!text) continue;
+          const key = text.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(text);
+          if (out.length >= 8) break;
+        }
+        return out;
+      };
+      if (charter.successCriteria !== undefined) clean.successCriteria = cleanList(charter.successCriteria, 200);
+      if (charter.metrics !== undefined) clean.metrics = cleanList(charter.metrics, 120);
+      if (charter.safeAutonomy !== undefined) clean.safeAutonomy = cleanList(charter.safeAutonomy, 200);
+      if (charter.approvalGates !== undefined) clean.approvalGates = cleanList(charter.approvalGates, 200);
+      if (charter.cadence !== undefined) {
+        if (charter.cadence === null || charter.cadence === "") {
+          clean.cadence = null;
+        } else {
+          const cadence = typeof charter.cadence === "string" ? charter.cadence.trim().toLowerCase() : "";
+          if (!CHARTER_CADENCES.includes(cadence)) throw new Error(`charter.cadence must be one of: ${CHARTER_CADENCES.join(", ")}.`);
+          clean.cadence = cadence;
+        }
+      }
+      if (charter.lastScorecardAt !== undefined) {
+        if (charter.lastScorecardAt === null || charter.lastScorecardAt === "") {
+          clean.lastScorecardAt = null;
+        } else {
+          const ms = Date.parse(String(charter.lastScorecardAt).trim());
+          if (!Number.isFinite(ms)) throw new Error("charter.lastScorecardAt must be a valid ISO timestamp.");
+          clean.lastScorecardAt = new Date(ms).toISOString();
+        }
+      }
+      return { hasCharter: true, charter: clean };
+    };
+    const compactCharterSummary = (c) => {
+      if (!c || typeof c !== "object") return null;
+      return {
+        mode: c.mode,
+        ...(c.objective ? { objective: clip(c.objective, 180) } : {}),
+        ...(c.strategy ? { strategy: clip(c.strategy, 200) } : {}),
+        ...(Array.isArray(c.successCriteria) && c.successCriteria.length ? { successCriteria: c.successCriteria } : {}),
+        ...(Array.isArray(c.metrics) && c.metrics.length ? { metrics: c.metrics } : {}),
+        ...(Array.isArray(c.safeAutonomy) && c.safeAutonomy.length ? { safeAutonomy: c.safeAutonomy } : {}),
+        ...(Array.isArray(c.approvalGates) && c.approvalGates.length ? { approvalGates: c.approvalGates } : {}),
+        ...(c.cadence ? { cadence: c.cadence } : {}),
+        ...(c.lastScorecardAt ? { lastScorecardAt: c.lastScorecardAt } : {})
+      };
+    };
+    registry.register({
     name: "fleet_organize_project",
     source: SOURCE,
     needsConfirmation: true,
     supervisorAutoApprove: true,
-    description: "List, create, or update OpenAGI-side Projects/Initiatives (single via `upsert_project` or up to 30 at once via `upsert_projects`, including pinning top initiatives like Brex, Loopit, AI-SEO, or Videos to the top of Projects with priority, deadlineAt, goal, and auto-grouping matchers), assign any coding session to a Project & Theme, or delete a custom project.",
+    description: "List, create, or update OpenAGI-side Projects/Initiatives (single via `upsert_project` or up to 30 at once via `upsert_projects`, including pinning top initiatives like Brex, Loopit, AI-SEO, or Videos to the top of Projects with priority, deadlineAt, goal, auto-grouping matchers, and strategic Project Charter fields `charter` or shorthand `mode`, `strategy`, `successCriteria`, `metrics`, `safeAutonomy`, `approvalGates`, `cadence`), assign any coding session to a Project & Theme, or delete a custom project.",
     parameters: {
       type: "object",
       properties: {
@@ -1202,6 +1296,8 @@ export function registerFleetTools(registry, supervisor) {
         deadlineAt: { type: ["string", "null"], maxLength: 64, description: "Optional ISO deadline timestamp (e.g. '2026-12-08T17:00:00Z'), or null to clear" },
         goal: { type: ["string", "null"], maxLength: 400, description: "Optional concise finish-line goal for this project/initiative" },
         matchers: { type: "array", maxItems: 12, items: { type: "string", maxLength: 80 }, description: "Optional case-insensitive keywords, customer names, or PR refs (e.g. ['brex', '#11004']) that automatically roll matching sessions, PRs, Active Work goals, and recurring schedules into this project" },
+        charter: charterObjectSchema,
+        ...charterFieldSchemas,
         projects: {
           type: "array",
           maxItems: 30,
@@ -1217,7 +1313,9 @@ export function registerFleetTools(registry, supervisor) {
               priority: { type: "string", enum: ["asap", "high", "normal", "low"] },
               deadlineAt: { type: ["string", "null"], maxLength: 64 },
               goal: { type: ["string", "null"], maxLength: 400 },
-              matchers: { type: "array", maxItems: 12, items: { type: "string", maxLength: 80 } }
+              matchers: { type: "array", maxItems: 12, items: { type: "string", maxLength: 80 } },
+              charter: charterObjectSchema,
+              ...charterFieldSchemas
             },
             additionalProperties: false
           }
@@ -1252,6 +1350,7 @@ export function registerFleetTools(registry, supervisor) {
         const matchers = Array.isArray(src?.matchers)
           ? [...new Set(src.matchers.map((m) => String(m ?? "").trim().slice(0, 80)).filter(Boolean))].slice(0, 12)
           : undefined;
+        const parsedCharter = normalizeToolCharterInput(src);
         return {
           ...(name ? { project: name } : {}),
           ...(theme ? { theme } : {}),
@@ -1260,7 +1359,8 @@ export function registerFleetTools(registry, supervisor) {
           ...(priority ? { priority } : {}),
           ...(deadlineAt !== undefined ? { deadlineAt } : {}),
           ...(goal !== undefined ? { goal } : {}),
-          ...(matchers !== undefined ? { matchers } : {})
+          ...(matchers !== undefined ? { matchers } : {}),
+          ...(parsedCharter.hasCharter ? { charter: parsedCharter.charter } : {})
         };
       };
       if (action === "upsert_projects") {
@@ -1286,7 +1386,7 @@ export function registerFleetTools(registry, supervisor) {
       };
     },
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
-    approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.projects ?? null, args.threadKey ?? null])}`,
+    approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.charter ?? null, args.projects ?? null, args.threadKey ?? null])}`,
     summarize: (args) => {
       if (args.action === "list_projects") return "List saved OpenAGI projects and pins";
       if (args.action === "upsert_projects") {
@@ -1303,7 +1403,8 @@ export function registerFleetTools(registry, supervisor) {
       const badges = [
         args.pinned ? "pinned" : null,
         args.priority && args.priority !== "normal" ? args.priority.toUpperCase() : null,
-        args.deadlineAt ? `due ${args.deadlineAt.slice(0, 10)}` : null
+        args.deadlineAt ? `due ${args.deadlineAt.slice(0, 10)}` : null,
+        args.charter === null ? "clear charter" : (args.charter ? (args.charter.mode ? `charter: ${args.charter.mode}` : "charter") : null)
       ].filter(Boolean).join(", ");
       return `Save OpenAGI project "${args.project}"${args.theme ? ` / ${args.theme}` : ""}${badges ? ` (${badges})` : ""}`;
     },
@@ -1318,14 +1419,16 @@ export function registerFleetTools(registry, supervisor) {
             pinned: true,
             priority: p.priority ?? "normal",
             ...(p.deadlineAt ? { deadlineAt: p.deadlineAt } : {}),
-            ...(p.goal ? { goal: p.goal } : {})
+            ...(p.goal ? { goal: p.goal } : {}),
+            ...(p.charter ? { charter: compactCharterSummary(p.charter) } : {})
           })),
           projects: all.map((p) => ({
             id: p.id,
             name: p.name,
             pinned: p.pinned === true,
             priority: p.priority ?? "normal",
-            ...(p.deadlineAt ? { deadlineAt: p.deadlineAt } : {})
+            ...(p.deadlineAt ? { deadlineAt: p.deadlineAt } : {}),
+            ...(p.charter ? { charter: compactCharterSummary(p.charter) } : {})
           }))
         };
       };
@@ -1345,16 +1448,20 @@ export function registerFleetTools(registry, supervisor) {
         return { ok: true, assignment: res?.assignment ?? null, ...compactOrgSummary(res?.organization) };
       }
       if (args.action === "upsert_projects") {
-        const batch = (args.projects ?? []).map((p) => ({
-          name: p.project,
-          theme: p.theme ?? null,
-          alias: p.alias ?? null,
-          ...(p.pinned !== undefined ? { pinned: p.pinned } : {}),
-          ...(p.priority !== undefined ? { priority: p.priority } : {}),
-          ...(p.deadlineAt !== undefined ? { deadlineAt: p.deadlineAt } : {}),
-          ...(p.goal !== undefined ? { goal: p.goal } : {}),
-          ...(p.matchers !== undefined ? { matchers: p.matchers } : {})
-        }));
+        const batch = (args.projects ?? []).map((p) => {
+          const parsedCharter = normalizeToolCharterInput(p);
+          return {
+            name: p.project ?? p.name,
+            theme: p.theme ?? null,
+            alias: p.alias ?? null,
+            ...(p.pinned !== undefined ? { pinned: p.pinned } : {}),
+            ...(p.priority !== undefined ? { priority: p.priority } : {}),
+            ...(p.deadlineAt !== undefined ? { deadlineAt: p.deadlineAt } : {}),
+            ...(p.goal !== undefined ? { goal: p.goal } : {}),
+            ...(p.matchers !== undefined ? { matchers: p.matchers } : {}),
+            ...(parsedCharter.hasCharter ? { charter: parsedCharter.charter } : {})
+          };
+        });
         let res;
         if (typeof supervisor.upsertProjects === "function") {
           res = await supervisor.upsertProjects(batch);
@@ -1371,10 +1478,17 @@ export function registerFleetTools(registry, supervisor) {
         return {
           ok: true,
           savedCount: Array.isArray(res?.projects) ? res.projects.length : batch.length,
-          saved: (res?.projects ?? []).map((p) => ({ id: p.id, name: p.name, pinned: p.pinned === true, priority: p.priority ?? "normal" })),
+          saved: (res?.projects ?? []).map((p) => ({
+            id: p.id,
+            name: p.name,
+            pinned: p.pinned === true,
+            priority: p.priority ?? "normal",
+            ...(p.charter ? { charter: compactCharterSummary(p.charter) } : {})
+          })),
           ...compactOrgSummary(res?.organization)
         };
       }
+      const parsedCharter = normalizeToolCharterInput(args);
       const res = await supervisor.upsertProject({
         name: args.project,
         theme: args.theme ?? null,
@@ -1383,7 +1497,8 @@ export function registerFleetTools(registry, supervisor) {
         ...(args.priority !== undefined ? { priority: args.priority } : {}),
         ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt } : {}),
         ...(args.goal !== undefined ? { goal: args.goal } : {}),
-        ...(args.matchers !== undefined ? { matchers: args.matchers } : {})
+        ...(args.matchers !== undefined ? { matchers: args.matchers } : {}),
+        ...(parsedCharter.hasCharter ? { charter: parsedCharter.charter } : {})
       });
       return {
         ok: true,
@@ -1391,7 +1506,8 @@ export function registerFleetTools(registry, supervisor) {
         ...compactOrgSummary(res?.organization)
       };
     }
-  });
+    });
+  }
   if (typeof supervisor.paseoSessionSettings === "function") {
     registry.register({
       name: "fleet_session_settings",

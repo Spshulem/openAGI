@@ -15,6 +15,7 @@ import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } fr
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
+import { extractCharterInput, normalizeProjectCharter } from "./project-charters.js";
 
 // A question lives this long from when it was first put to the owner, asked
 // again or not; then it expires, and the same ask stays quiet as long again.
@@ -409,6 +410,15 @@ function normalizeOrganization(raw) {
           if (themes.length >= ORG_THEMES_MAX) break;
         }
       }
+      const goal = typeof item.goal === "string" && item.goal.trim() ? clampText(item.goal.trim(), 400) : null;
+      const charter = normalizeProjectCharter(item.charter, {
+        existing: null,
+        fallbackGoal: goal,
+        projectName: name,
+        nowIso: typeof item.charter?.updatedAt === "string"
+          ? item.charter.updatedAt
+          : (typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString())
+      });
       out.projects.push({
         id,
         name,
@@ -417,8 +427,9 @@ function normalizeOrganization(raw) {
         approvedDone: item.approvedDone === true,
         priority: normalizeProjectPriority(item.priority, "normal"),
         deadlineAt: normalizeProjectDeadline(item.deadlineAt ?? item.deadline ?? null),
-        goal: typeof item.goal === "string" && item.goal.trim() ? clampText(item.goal.trim(), 400) : null,
+        goal: goal ?? charter?.objective ?? null,
         matchers: normalizeProjectMatchers(item.matchers),
+        charter,
         createdAt: typeof item.createdAt === "string" ? item.createdAt : null,
         updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : null
       });
@@ -2134,7 +2145,12 @@ export class FleetStore {
   organization() {
     const org = normalizeOrganization(this.state.organization);
     return {
-      projects: org.projects.map((p) => ({ ...p, matchers: [...(p.matchers ?? [])], themes: p.themes.map((t) => ({ ...t })) })),
+      projects: org.projects.map((p) => ({
+        ...p,
+        matchers: [...(p.matchers ?? [])],
+        themes: p.themes.map((t) => ({ ...t })),
+        charter: p.charter ? structuredClone(p.charter) : null
+      })),
       threadAssignments: Object.fromEntries(
         Object.entries(org.threadAssignments).map(([k, v]) => [k, { ...v }])
       ),
@@ -2202,7 +2218,7 @@ export class FleetStore {
     return entry && isObject(entry) ? { ...entry } : null;
   }
 
-  upsertProject({ name, theme = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
+  upsertProject({ name, theme = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined, charter = undefined, ...charterShorthand } = {}) {
     const cleanName = clampText(String(name ?? "").trim().replace(/^#/, ""), 80);
     const id = slugifyOrgName(cleanName);
     if (!cleanName || !id || id === "general") {
@@ -2225,6 +2241,7 @@ export class FleetStore {
         deadlineAt: null,
         goal: null,
         matchers: [],
+        charter: null,
         createdAt: nowIso,
         updatedAt: nowIso
       };
@@ -2243,11 +2260,42 @@ export class FleetStore {
         ? null
         : (normalizeProjectDeadline(deadlineAt) ?? project.deadlineAt ?? null);
     }
-    if (goal !== undefined) {
+    const goalUpdated = goal !== undefined;
+    if (goalUpdated) {
       project.goal = typeof goal === "string" && goal.trim() ? clampText(goal.trim(), 400) : null;
     }
     if (Array.isArray(matchers)) {
       project.matchers = normalizeProjectMatchers(matchers);
+    }
+    const { hasCharter, charter: charterInput } = extractCharterInput({ charter, ...charterShorthand });
+    if (hasCharter) {
+      if (charterInput === null) {
+        project.charter = null;
+      } else {
+        const mergedCharterInput = { ...charterInput };
+        const explicitObjective = Object.prototype.hasOwnProperty.call(mergedCharterInput, "objective") && mergedCharterInput.objective !== undefined;
+        if (goalUpdated && !explicitObjective) {
+          mergedCharterInput.objective = project.goal;
+        }
+        project.charter = normalizeProjectCharter(mergedCharterInput, {
+          existing: project.charter ?? null,
+          fallbackGoal: project.goal ?? null,
+          projectName: project.name,
+          nowIso
+        });
+        if (!goalUpdated) {
+          if (explicitObjective) {
+            project.goal = project.charter?.objective ?? null;
+          } else if (project.charter?.objective && !project.goal) {
+            project.goal = project.charter.objective;
+          }
+        }
+      }
+    } else if (goalUpdated && project.charter) {
+      project.charter = normalizeProjectCharter(
+        { objective: project.goal },
+        { existing: project.charter, fallbackGoal: project.goal, projectName: project.name, nowIso }
+      );
     }
     const cleanTheme = clampText(String(theme ?? "").trim().replace(/^[/#]+/, ""), 80);
     if (cleanTheme) {
@@ -2262,7 +2310,12 @@ export class FleetStore {
       }
     }
     this._save();
-    return { ...project, matchers: [...(project.matchers ?? [])], themes: project.themes.map((t) => ({ ...t })) };
+    return {
+      ...project,
+      matchers: [...(project.matchers ?? [])],
+      themes: project.themes.map((t) => ({ ...t })),
+      charter: project.charter ? structuredClone(project.charter) : null
+    };
   }
 
   deleteProject(projectIdOrName) {

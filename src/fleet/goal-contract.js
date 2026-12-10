@@ -12,6 +12,7 @@ import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { deliberateStop, prReadiness } from "./classify.js";
 import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
 import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
+import { detectPassiveMetricReport } from "./handoff-watch.js";
 
 const CONTRACTS_FILE = "goal-contracts.json";
 const MAX_CONTRACTS = 300;
@@ -109,6 +110,7 @@ export function isExternallyMergedCompleteWithoutDeployAsk(text) {
 }
 
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
+export const CONTINUOUS_ITERATION_RE = /\b(?:self[- ]?improv\w*|self[- ]?iterat\w*|rank(?:ing)?\s*#?1|improvement\s+loop|ad\s+variants?|promote\s*(?:\/|or|and)\s*demote|seo\s+improvement|iterate\s+on|experiment\s+loop)\b/i;
 const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
 const FLAG_ROLLOUT_ACTION_FRAGMENT = String.raw`(?:(?:enabl(?:e|ing)|turn(?:ing)?\s+on|roll(?:ing)?\s*out|launch(?:ing)?|ship(?:ping)?|toggl(?:e|ing)|flipp?(?:ing)?|gat(?:e|ing)\s+behind)\s+(?:(?:the|a|this|our|it)\s+)?(?:feature\s+)?flag|(?:feature\s+)?flag\s+(?:rollout|enablement|launch|change|flip|toggle)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))`;
 const SHIP_AND_QA_RE = new RegExp(
@@ -1876,6 +1878,9 @@ function stagesForWorkflow(workflowKind, { featureFlagRollout = false } = {}) {
   if (workflowKind === "training_benchmark") {
     return ["train_and_eval", "verify_benchmarks"];
   }
+  if (workflowKind === "continuous_iteration") {
+    return ["audit_baseline", "execute_iteration", "report_scorecard"];
+  }
   if (workflowKind === "store_submission") {
     return ["prepare_assets_and_screenshots", "build_and_upload", "submit_for_review", "waiting_for_review"];
   }
@@ -2104,6 +2109,7 @@ export function deriveGoalContract(
     else if (hasAffirmativeActionMatch(intentForWorkflow, STORE_SUBMISSION_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "store_submission";
     else if (hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
+    else if (CONTINUOUS_ITERATION_RE.test(intentForWorkflow)) workflowKind = "continuous_iteration";
     else if (hasAffirmativeActionMatch(intentForWorkflow, SHIP_AND_QA_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
     else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
@@ -2819,6 +2825,11 @@ export function deriveGoalContract(
     && activeGoal?.state !== "paused"
     && existingContract?.autoContinueLockedOff !== true;
 
+  const passiveContinuousIterationReport = workflowKind === "continuous_iteration"
+    && !reportStaleForCurrentContext
+    && Boolean(latestReport)
+    && detectPassiveMetricReport(latestReport, { mode: "continuous_iteration" }).matched;
+
   const completionInvalidated = existingContract?.status === "verified_done" && (
     goalChanged
     || reportPreDatesPrHead
@@ -2830,6 +2841,7 @@ export function deriveGoalContract(
     || Boolean((workflowKind === "code_pr" || workflowKind === "store_submission") && !localOnly && ((requiresPrMerge && pr?.state && pr.state !== "MERGED") || (requiresPrOpen && pr?.state === "CLOSED")))
     || milestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || hasNewOpenOrBlocked
+    || passiveContinuousIterationReport
     || (workflowKind === "ship_and_qa" && !localOnly && ((requiresDeploy && !deployedConfirmed) || !qaConfirmed))
     || (workflowKind === "store_submission" && !storeSubmissionConfirmed)
   );
@@ -2854,7 +2866,9 @@ export function deriveGoalContract(
               ? "Complete all in-scope training runs, benchmarks, and target milestones (or surface the exact owner unlock if blocked)."
               : workflowKind === "store_submission"
                 ? "Prepare required screenshots/assets, complete build/archive/upload, and drive submission through to Waiting for Review (asking owner before public store submission)."
-                : "Complete all in-scope work and verification until ready for owner review/sign-off."),
+                : workflowKind === "continuous_iteration"
+                  ? "Execute the next safe iteration (draft, PR, ad variant, or experiment) and report a scorecard (tested, shipped, metric delta, next step or owner decision) rather than stopping on flat-metrics audits."
+                  : "Complete all in-scope work and verification until ready for owner review/sign-off."),
       280
     ),
     workflowKind,
@@ -2951,6 +2965,9 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
     fix_qa_bugs: "QA uncovered bugs or failures. Diagnose and fix those bugs, re-verify, and re-run QA until everything passes cleanly.",
     train_and_eval: "The previous sub-step finished, but the overall training/benchmark goal is still incomplete.",
     verify_benchmarks: "Verify all remaining in-scope benchmarks and gates end to end.",
+    audit_baseline: "Complete the baseline audit and immediately execute the next safe iteration (draft, PR, ad variant, or experiment) without crossing approval gates.",
+    execute_iteration: "Reporting flat or unchanged metrics is not completion for a continuous-iteration goal. Execute the next highest-leverage safe iteration (draft, PR, ad variant, or experiment) without crossing approval gates, and return a concrete scorecard: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for Spencer.",
+    report_scorecard: "Return a concrete iteration scorecard: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for Spencer.",
     prepare_assets_and_screenshots: localOnlyScope
       ? "Required screenshots, demo recordings, or listing assets for this goal are still incomplete. Capture and verify the missing assets locally before stopping (do NOT upload, push, open a PR, or submit)."
       : "Required screenshots, demo recordings, or listing assets for this submission are still incomplete. Capture, verify, and upload the missing assets before stopping.",
@@ -3052,6 +3069,7 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
   ).targetQa;
   const hasPendingMandatoryStage = (contract?.workflowKind === "ship_and_qa" && !localOnlyScope && !(contract?.deployedConfirmed && contract?.qaConfirmed))
     || (contract?.workflowKind === "store_submission" && !contract?.storeSubmissionConfirmed)
+    || (contract?.workflowKind === "continuous_iteration" && Boolean(effectiveText) && detectPassiveMetricReport(effectiveText, { mode: "continuous_iteration" }).matched)
     || linkedPrNotReady
     || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
     || scopeDeployNotStarted
@@ -3238,6 +3256,35 @@ export function evaluateGoalCompletion(
     || hasUnfinishedProseStatus(relevantEvalText)
     || GENERIC_BLOCKED_RE.test(relevantEvalText)
   );
+  const passiveContinuousIteration = contract.workflowKind === "continuous_iteration" && Boolean(effectiveText)
+    ? detectPassiveMetricReport(effectiveText, { mode: "continuous_iteration" })
+    : { matched: false, reason: null };
+  const goalIncomplete = Boolean(passiveContinuousIteration.matched);
+  if (goalIncomplete) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        goalIncomplete: true,
+        currentStage: "execute_iteration",
+        openMilestones,
+        reason: "continuous-iteration follow-up held under owner's report-only scope"
+      };
+    }
+    return {
+      ...makeContinuationOrEscalate(contract, {
+        currentStage: contract.currentStage || "audit_baseline",
+        nextStage: "execute_iteration",
+        openMilestones: permittedOpenMilestones,
+        maxContinuations,
+        localOnlyScope,
+        reportOnlyScope,
+        prMerged: pr?.state === "MERGED",
+        reason: passiveContinuousIteration.reason || "passive flat-metrics report without an iteration artifact"
+      }),
+      goalIncomplete: true
+    };
+  }
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
@@ -4299,6 +4346,7 @@ export function evaluateGoalCompletion(
   ).targetQa;
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
+    || goalIncomplete
     || linkedPrNotReady
     || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
     || fallbackDeployNotStarted

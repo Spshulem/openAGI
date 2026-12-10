@@ -153,19 +153,30 @@ test("legacy skill-materialize files missing the newline after --- recover clean
   assert.equal(followThrough.body.instructions, "For each owner-directed commitment, identify its existing owner/session.");
   assert.match(duoDesign.body.instructions, /^# OpenAGI iOS \/ Duo Design Audit/);
 
-  // #397 Supervisor procedures section now includes all three supervisor-* skills
+  // #397 Supervisor procedures section now includes all default supervisor-* skills
   const guidance = supervisorSkills(runtime.skills, dir);
   assert.deepEqual(
     guidance.procedures.map((p) => p.name),
-    ["supervisor-briefing", "supervisor-follow-through", "supervisor-merge-review"]
+    [
+      "supervisor-briefing",
+      "supervisor-follow-through",
+      "supervisor-merge-review",
+      "supervisor-strategic-management"
+    ]
   );
 
-  // Boot seed report explicitly records all 3 as kept/already_loaded (never clobbered)
+  // Boot seed report explicitly records the 3 pre-existing legacy skills as kept/already_loaded (never clobbered)
+  // and seeds any newly added default skill (supervisor-strategic-management) cleanly.
   assert.equal(runtime.supervisorSkillSeedReport.length, DEFAULT_SUPERVISOR_SKILLS.length);
   for (const entry of runtime.supervisorSkillSeedReport) {
-    assert.equal(entry.status, "kept");
-    assert.equal(entry.reason, "already_loaded");
     assert.equal(entry.loaded, true);
+    if (entry.name === "supervisor-strategic-management") {
+      assert.equal(entry.status, "created");
+      assert.equal(entry.reason, "missing");
+    } else {
+      assert.equal(entry.status, "kept");
+      assert.equal(entry.reason, "already_loaded");
+    }
   }
 });
 
@@ -219,7 +230,7 @@ test("seedSupervisorSkills converges idempotently across corrupt files, per-skil
   const summary = formatSupervisorSkillSeedSummary(second);
   assert.equal(summary.status, "ok");
   assert.equal(summary.failed.length, 0);
-  assert.equal(summary.kept.length, 3);
+  assert.equal(summary.kept.length, DEFAULT_SUPERVISOR_SKILLS.length);
 
   // 2. Per-skill failure isolation: a regular file blocking skills/supervisor-merge-review never blocks the other two
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-skill-iso-"));

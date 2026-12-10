@@ -13,6 +13,7 @@ import { summarizeSupervisorActivity } from "./activity-summary.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
+import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
@@ -25,6 +26,42 @@ const PREFIX = "/fleet/api/";
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const CARD_ID_PATTERN = /^[A-Za-z0-9:_-]{1,120}$/;
 const ANSWER_MAX = 200;
+
+function parseRouteCharterInput(src) {
+  if (src?.charter !== undefined && src?.charter !== null && (typeof src.charter !== "object" || Array.isArray(src.charter))) {
+    return { error: "charter must be an object or null." };
+  }
+  const { hasCharter, charter } = extractCharterInput(src);
+  if (!hasCharter) return { hasCharter: false, charter: undefined };
+  if (charter === null) return { hasCharter: true, charter: null };
+  if (charter.mode !== undefined && charter.mode !== null && charter.mode !== "") {
+    const mode = typeof charter.mode === "string" ? charter.mode.trim().toLowerCase() : "";
+    if (!CHARTER_MODES.includes(mode)) {
+      return { error: `charter.mode must be one of: ${CHARTER_MODES.join(", ")}.` };
+    }
+  }
+  if (charter.cadence !== undefined && charter.cadence !== null && charter.cadence !== "") {
+    const cadence = typeof charter.cadence === "string" ? charter.cadence.trim().toLowerCase() : "";
+    if (!CHARTER_CADENCES.includes(cadence)) {
+      return { error: `charter.cadence must be one of: ${CHARTER_CADENCES.join(", ")}.` };
+    }
+  }
+  if (typeof charter.objective === "string" && charter.objective.trim().length > 400) {
+    return { error: "charter.objective must be up to 400 characters." };
+  }
+  if (typeof charter.strategy === "string" && charter.strategy.trim().length > 800) {
+    return { error: "charter.strategy must be up to 800 characters." };
+  }
+  if (typeof charter.lastScorecardAt === "string" && charter.lastScorecardAt.trim() && !Number.isFinite(Date.parse(charter.lastScorecardAt.trim()))) {
+    return { error: "charter.lastScorecardAt must be a valid ISO timestamp." };
+  }
+  for (const listField of ["successCriteria", "metrics", "safeAutonomy", "approvalGates"]) {
+    if (charter[listField] !== undefined && charter[listField] !== null && !Array.isArray(charter[listField])) {
+      return { error: `charter.${listField} must be an array of strings.` };
+    }
+  }
+  return { hasCharter: true, charter };
+}
 
 function pathCardId(segment) {
   let id;
@@ -936,6 +973,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               const itemDeadlineAt = item?.deadlineAt !== undefined ? item.deadlineAt : (item?.deadline !== undefined ? item.deadline : undefined);
               const itemGoal = item?.goal !== undefined ? (typeof item.goal === "string" ? item.goal.trim() : null) : undefined;
               const itemMatchers = Array.isArray(item?.matchers) ? item.matchers : undefined;
+              const itemCharter = parseRouteCharterInput(item);
+              if (itemCharter.error) return fail(400, itemCharter.error);
               if (!itemName || itemName.length > 80) return fail(400, "Project name must be 1-80 characters.");
               if (itemTheme && itemTheme.length > 80) return fail(400, "Theme name must be up to 80 characters.");
               if (itemAlias && itemAlias.length > 80) return fail(400, "Alias must be up to 80 characters.");
@@ -952,7 +991,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 ...(itemPriority !== undefined ? { priority: itemPriority } : {}),
                 ...(itemDeadlineAt !== undefined ? { deadlineAt: itemDeadlineAt } : {}),
                 ...(itemGoal !== undefined ? { goal: itemGoal } : {}),
-                ...(itemMatchers !== undefined ? { matchers: itemMatchers } : {})
+                ...(itemMatchers !== undefined ? { matchers: itemMatchers } : {}),
+                ...(itemCharter.hasCharter ? { charter: itemCharter.charter } : {})
               });
             }
             try {
@@ -983,6 +1023,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const deadlineAt = body?.deadlineAt !== undefined ? body.deadlineAt : (body?.deadline !== undefined ? body.deadline : undefined);
           const goal = body?.goal !== undefined ? (typeof body.goal === "string" ? body.goal.trim() : null) : undefined;
           const matchers = Array.isArray(body?.matchers) ? body.matchers : undefined;
+          const parsedCharter = parseRouteCharterInput(body);
+          if (parsedCharter.error) return fail(400, parsedCharter.error);
           if (!name || name.length > 80) return fail(400, "Project name must be 1-80 characters.");
           if (theme && theme.length > 80) return fail(400, "Theme name must be up to 80 characters.");
           if (alias && alias.length > 80) return fail(400, "Alias must be up to 80 characters.");
@@ -1000,7 +1042,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ...(priority !== undefined ? { priority } : {}),
               ...(deadlineAt !== undefined ? { deadlineAt } : {}),
               ...(goal !== undefined ? { goal } : {}),
-              ...(matchers !== undefined ? { matchers } : {})
+              ...(matchers !== undefined ? { matchers } : {}),
+              ...(parsedCharter.hasCharter ? { charter: parsedCharter.charter } : {})
             });
             return ok(remote ? res : { ...res, state: state() });
           } catch (err) {
