@@ -67,10 +67,30 @@ struct WorkspaceSection: View {
     }
 }
 
+// MARK: - Word of Model Preference
+
+enum WordOfModelPreference {
+    static let defaultsKey = "models.wordOfModelEnabled"
+    static let defaultValue = true
+
+    static var isEnabled: Bool {
+        get {
+            guard UserDefaults.standard.object(forKey: defaultsKey) != nil else {
+                return defaultValue
+            }
+            return UserDefaults.standard.bool(forKey: defaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: defaultsKey)
+        }
+    }
+}
+
 // MARK: - Model
 
 struct ModelSettingsView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage(WordOfModelPreference.defaultsKey) private var wordOfModelEnabled = WordOfModelPreference.defaultValue
     @State private var settings: ModelSettings?
     @State private var isLoading = false
     @State private var showingDirectChat = false
@@ -126,7 +146,38 @@ struct ModelSettingsView: View {
                 } footer: {
                     Text(model.isOnPhone
                          ? "Apple Intelligence keeps model requests on this iPhone. Automatic can use saved cloud keys or ChatGPT sign-in. Cloud models send requests to that provider and can fall back to this iPhone when offline."
-                         : "Automatic uses Claude when its key is set, then OpenAI.")
+                         : "Automatic uses Claude, OpenAI, signed-in host accounts, or local Ollama / LM Studio models configured on your hub.")
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { wordOfModelEnabled },
+                        set: { enabled in
+                            wordOfModelEnabled = enabled
+                            if !model.isOnPhone {
+                                Task { _ = try? await model.client.updateModelSettings(ModelSettingsUpdate(wordOfModel: enabled)) }
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("Word of Model")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Read-only · Default")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Theme.live)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Theme.live.opacity(0.14), in: Capsule())
+                            }
+                            Text("Uses read-only benchmarks & peer reviews from word-of-model.com for task-aware model selection (no account needed).")
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .accessibilityIdentifier("model-word-of-model-toggle")
+                } header: {
+                    Text("Model Intelligence")
                 }
 
                 keySection(title: "Claude", configured: settings.providers.anthropic.configured,
@@ -137,7 +188,7 @@ struct ModelSettingsView: View {
 
                 keySection(title: "OpenAI", configured: settings.providers.openai.configured,
                            key: $openaiKey, modelName: $openaiModel,
-                           modelPlaceholder: settings.providers.openai.model ?? "gpt-5",
+                           modelPlaceholder: settings.providers.openai.model ?? "gpt-6.2-sol",
                            keyField: "openaiKey", modelField: "openaiModel",
                            help: "Create a key at platform.openai.com.")
 

@@ -11,15 +11,16 @@ import { applyPreferencePatch, defaultPreferences, parseAutoSlicesEnv } from "..
 import { FleetStore } from "../src/fleet/store.js";
 import { VOICE_PROTOCOL } from "../src/voice/relay.js";
 
-test("parseAutoSlicesEnv and defaultPreferences honor recommended env options while keeping empty-env defaults safe", () => {
+test("parseAutoSlicesEnv and defaultPreferences honor recommended env options while keeping Hard Red Lines safe", () => {
   const baseline = defaultPreferences({});
   assert.deepEqual(baseline.autoSlices, {
-    in_scope_test_fix: "ask",
-    pr_review_followup: "ask",
-    lockfile_rebase: "ask"
+    in_scope_test_fix: "auto",
+    pr_review_followup: "auto",
+    lockfile_rebase: "auto"
   });
   assert.equal(baseline.cadence, "balanced");
-  assert.equal(baseline.defaultPermittedNudges, "propose_only");
+  assert.equal(baseline.defaultPermittedNudges, "resume_owner");
+  assert.equal(baseline.mergePolicy, "manual_confirm");
 
   assert.deepEqual(parseAutoSlicesEnv("all"), {
     in_scope_test_fix: "auto",

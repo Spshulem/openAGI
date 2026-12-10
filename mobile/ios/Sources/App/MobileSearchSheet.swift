@@ -512,6 +512,7 @@ struct MobileSearchSheet: View {
     @State private var loadingCodingChatID: String?
     @State private var openedCodingRoute: CodingChatRoute?
     @State private var codingLoadError: String?
+    @State private var failedCodingTarget: (chatId: String, eventId: String?)?
     @FocusState private var searchFocused: Bool
 
     private var trimmedQuery: String {
@@ -559,9 +560,21 @@ struct MobileSearchSheet: View {
                             .font(.caption)
                             .foregroundStyle(Theme.ink)
                             .lineLimit(2)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 4)
+                        if let failedCodingTarget {
+                            Button("Retry") {
+                                Task { await openCodingChat(chatId: failedCodingTarget.chatId, eventId: failedCodingTarget.eventId) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentPalette.onAccentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(accentPalette.color, in: Capsule())
+                            .buttonStyle(.plain)
+                        }
                         Button {
                             self.codingLoadError = nil
+                            self.failedCodingTarget = nil
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption2.weight(.semibold))
@@ -915,11 +928,16 @@ struct MobileSearchSheet: View {
         guard loadingCodingChatID == nil else { return }
         loadingCodingChatID = chatId
         codingLoadError = nil
+        failedCodingTarget = nil
         defer { loadingCodingChatID = nil }
         do {
             let chat = try await model.client.codingChat(chatId: chatId)
             openedCodingRoute = CodingChatRoute(chat: chat, targetEventId: eventId)
+        } catch let daemonError as DaemonError {
+            failedCodingTarget = (chatId: chatId, eventId: eventId)
+            codingLoadError = "Couldn't open that chat: \(SupervisorFormat.errorCopy(daemonError).headline)"
         } catch {
+            failedCodingTarget = (chatId: chatId, eventId: eventId)
             codingLoadError = "Couldn't open that chat (\(error.localizedDescription))."
         }
     }

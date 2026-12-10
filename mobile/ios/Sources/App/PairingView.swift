@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 #if os(iOS)
 import UIKit
 #endif
@@ -12,6 +13,9 @@ struct PairingView: View {
     @State private var codeText: String
     @State private var isPairing = false
     @State private var didPair = false
+    @State private var pairedServerHost: String?
+    @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var requestingNotifications = false
     @State private var errorHeadline: String?
     @State private var errorDetail: String?
     @State private var discovery = ServerDiscovery()
@@ -47,6 +51,170 @@ struct PairingView: View {
 
     var body: some View {
         NavigationStack {
+            if didPair {
+                pairingReadyView
+            } else {
+                pairingFormView
+            }
+        }
+    }
+
+    private var pairingReadyView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.x5) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(Theme.live)
+                        Text("Hub paired")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(Theme.live.opacity(0.14), in: Capsule())
+                    }
+                    Text("You're connected")
+                        .font(Theme.Typography.screenTitle)
+                        .foregroundStyle(Theme.ink)
+                    if let host = pairedServerHost, !host.isEmpty {
+                        Text(host)
+                            .font(Theme.Typography.dataMono)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Text("Your iPhone is now synced with your OpenAGI 1.2 hub.")
+                        .font(Theme.Typography.secondary)
+                        .foregroundStyle(Theme.muted)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("READY TO USE")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+
+                    readyHighlightRow(
+                        icon: "binoculars",
+                        title: "Supervisor & Needs You",
+                        detail: "Swipeable decision cards, reasoning Effort picker, Catch-Up & Voice Mode."
+                    )
+                    readyHighlightRow(
+                        icon: "folder.badge.gearshape",
+                        title: "Projects & Strategic Charters",
+                        detail: "Live status board, pinned projects, open PRs, CI gates & project goals."
+                    )
+                    readyHighlightRow(
+                        icon: "checklist",
+                        title: "Requests Ledger & Cmd-K Search",
+                        detail: "Track every handoff and search transcripts across all 6 coding harnesses."
+                    )
+                    readyHighlightRow(
+                        icon: "rectangle.split.2x1",
+                        title: "iPhone Duo, iPad & Apple Watch",
+                        detail: "Split-pane workspace, Lock Screen Live Activities & Watch quick decisions."
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: notificationStatus == .authorized ? "bell.badge.fill" : "bell.badge")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(notificationStatus == .authorized ? Theme.live : Theme.caution)
+                        Text("Needs You Alerts & Live Activities")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                        Spacer()
+                        if notificationStatus == .authorized {
+                            Text("Enabled")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Theme.live.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text("Get notified when an agent needs your decision or a PR is ready to merge, with Live Activity updates on your Lock Screen.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if notificationStatus != .authorized {
+                        Button {
+                            Task { await requestPushPermissions() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if requestingNotifications { ProgressView().controlSize(.small) }
+                                Label(notificationStatus == .denied ? "Notifications off in Settings" : "Turn on Push Notifications", systemImage: "bell.and.waves.left.and.right")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(requestingNotifications || notificationStatus == .denied)
+                        .accessibilityIdentifier("pairing-enable-notifications")
+                    }
+                }
+                .padding(14)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+
+                PrimaryButton(title: "Open Supervisor") {
+                    onPaired()
+                }
+                .accessibilityIdentifier("pairing-open-supervisor")
+            }
+            .padding(Theme.gutter)
+            .frame(maxWidth: 600)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Theme.canvas)
+        .accessibilityIdentifier("pairing-ready")
+        .task {
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            notificationStatus = settings.authorizationStatus
+        }
+    }
+
+    private func readyHighlightRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: icon)
+                .font(.system(size: Theme.iconSize, weight: .semibold))
+                .foregroundStyle(Theme.live)
+                .frame(width: 26, height: 26)
+                .background(Theme.live.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    private func requestPushPermissions() async {
+        guard !requestingNotifications else { return }
+        requestingNotifications = true
+        defer { requestingNotifications = false }
+        let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        notificationStatus = settings.authorizationStatus
+        if granted {
+            await PushRegistrar.shared.start()
+        }
+    }
+
+    private var pairingFormView: some View {
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.x6) {
@@ -264,7 +432,6 @@ struct PairingView: View {
                     }
                 }
             }
-        }
     }
 
     private func triggerMacPairingPopup(for server: URL) async {
@@ -308,9 +475,10 @@ struct PairingView: View {
             // by the time the tab bar appears; failure here is not fatal to
             // pairing itself, so it's not surfaced as a pairing error.
             let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token)
+            _ = try? await client.updateModelSettings(ModelSettingsUpdate(wordOfModel: WordOfModelPreference.isEnabled))
             _ = await RefreshCoordinator(client: client).refresh()
+            pairedServerHost = credentials.server.host ?? credentials.server.absoluteString
             didPair = true
-            onPaired()
         } catch let error as DaemonError {
             (errorHeadline, errorDetail) = Self.message(for: error, server: server)
         } catch {

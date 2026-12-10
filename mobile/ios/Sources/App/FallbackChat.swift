@@ -21,9 +21,9 @@ enum FallbackProvider: String, CaseIterable, Identifiable, Codable {
     var defaultModel: String {
         switch self {
         case .local: "apple-foundation-models"
-        case .openAI: "gpt-5-mini"
+        case .openAI: "gpt-6-luna"
         case .anthropic: "claude-sonnet-5-5"
-        case .openRouter: "openai/gpt-5-mini"
+        case .openRouter: "openai/gpt-6-luna"
         case .gemini: "gemini-2.5-flash"
         }
     }

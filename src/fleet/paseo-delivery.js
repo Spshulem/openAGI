@@ -1423,12 +1423,41 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           if (rec.outcome === "inconclusive") return blocked("Previous delivery has no confirmed turn yet; still checking the Paseo timeline, no automatic resend");
           // Unanswered or not found. Age is never evidence of success, and
           // the old message is never replayed. One status check per receipt.
-          if (previous.statusCheck) return blocked("Previous delivery and its one status check are both unconfirmed; held, no automatic resend");
-          const sentMs = Date.parse(previous.sentAt ?? previous.activityAt ?? "");
-          if (!Number.isFinite(sentMs) || Date.now() - sentMs < STATUS_CHECK_MIN_AGE_MS) {
-            return blocked("Previous delivery has no confirmed turn; no automatic resend");
+          // After the hold cooldown, if live status confirms the session is
+          // idle with no active turn, expire the stale hold so the thread is
+          // not permanently bricked.
+          if (previous.statusCheck) {
+            const holdExpiryMs = Number(config?.limits?.unconfirmedHoldExpiryMs) > 0
+              ? Number(config.limits.unconfirmedHoldExpiryMs)
+              : 4 * 60 * 60_000;
+            const holdAtMs = Date.parse(previous.statusCheck.at ?? previous.statusCheck.sentAt ?? previous.sentAt ?? previous.activityAt ?? "");
+            let expiredHold = false;
+            if (Number.isFinite(holdAtMs) && Date.now() - holdAtMs >= holdExpiryMs) {
+              try {
+                await ref.refresh();
+                signal.throwIfAborted();
+                const liveAgent = ref.current();
+                if (
+                  liveAgent
+                  && String(liveAgent.status ?? "").toLowerCase() === "idle"
+                  && !liveAgent.activeTurn
+                  && !(Array.isArray(liveAgent.pendingPermissions) && liveAgent.pendingPermissions.length > 0)
+                ) {
+                  writeJsonAtomic(file, { ...previous, pending: false, holdExpiredAt: new Date().toISOString() });
+                  expiredHold = true;
+                }
+              } catch { /* fall through to held block */ }
+            }
+            if (!expiredHold) {
+              return blocked("Previous delivery and its one status check are both unconfirmed; held, no automatic resend");
+            }
+          } else {
+            const sentMs = Date.parse(previous.sentAt ?? previous.activityAt ?? "");
+            if (!Number.isFinite(sentMs) || Date.now() - sentMs < STATUS_CHECK_MIN_AGE_MS) {
+              return blocked("Previous delivery has no confirmed turn; no automatic resend");
+            }
+            statusCheckFor = { messageId: previous.messageId ?? null, outcome: rec.outcome };
           }
-          statusCheckFor = { messageId: previous.messageId ?? null, outcome: rec.outcome };
         } else if (!priorCheck.confirmed) {
           // Owner explicitly initiated a new send; clear stale unconfirmed marker so older background nudges never brick manual coordination.
           writeJsonAtomic(file, { ...previous, pending: false, delivered: false, clearedForNewSend: true });

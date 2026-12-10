@@ -189,7 +189,7 @@ test("policy.js enables Switch model with modelUnavailable metadata for BOTH cod
       delivery: { mode: "cli", ready: true }
     });
     assert.equal(decision.action, "ask-user", `${kind} thread emits ask-user decision`);
-    assert.deepEqual(decision.question.options, ["Switch model", "wait"], `${kind} thread gets Switch model option`);
+    assert.deepEqual(decision.question.options, ["Switch model", "Try another provider", "Retry", "wait"], `${kind} thread gets Switch model option`);
     assert.equal(decision.question.meta?.modelUnavailable, "true", `${kind} thread sets modelUnavailable`);
     assert.equal(decision.question.meta?.failedModel, "claude-opus-5-5", `${kind} thread records failedModel`);
     assert.equal(decision.question.meta?.failedProvider, "claude", `${kind} thread records failedProvider`);

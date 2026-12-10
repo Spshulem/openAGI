@@ -227,6 +227,8 @@ test("classifyQuestionSlice and MemoryCondenser bridge routine CI/review agent-c
     { source: "supervisor-decision", tier: "medium" }
   );
 
+  // Explicitly opt out to "ask" so we verify MemoryCondenser never silently flips an owner's "ask" slice back to "auto".
+  supervisor.store.savePreferences(applyPreferencePatch(supervisor.store.preferences(), { autoSlices: { in_scope_test_fix: "ask" } }));
   const condenser = new MemoryCondenser({ runtime: { memory, fleetSupervisor: supervisor }, minGroupSize: 10 });
   const res = await condenser.condense();
   assert.deepEqual(res.supervisorSlicesSynced, [{ slice: "in_scope_test_fix", approvals: 3 }]);

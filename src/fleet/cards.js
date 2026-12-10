@@ -680,17 +680,29 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
 
   if (question.kind === "session-error") {
     const threadKey = question.threadKey ?? row?.key ?? null;
+    const keyStr = String(threadKey ?? "");
     const isPaseo = Boolean(parsePaseoThreadKey(threadKey));
+    const isSwitchable = isPaseo || keyStr.startsWith("coding:");
     const extraActions = [];
+    if (isSwitchable) {
+      extraActions.push({ op: "answer", label: "Retry", value: "Retry", destructive: false });
+      extraActions.push({ op: "open_chat", label: "View Chat", value: "open thread", destructive: false });
+      if (isPaseo) {
+        extraActions.push({ op: "archive_session", label: "Archive Chat…", value: "archive_session", destructive: true });
+      }
+      extraActions.push({ ...DISMISS_ACTION });
+      return {
+        primaryAction: { op: "answer", label: "Switch model", value: "Switch model", destructive: false },
+        secondaryAction: { op: "answer", label: "Try another provider", value: "Try another provider", destructive: false },
+        extraActions
+      };
+    }
     if (threadKey) {
       extraActions.push({ op: "open_chat", label: "View Chat", value: "open thread", destructive: false });
     }
-    if (isPaseo) {
-      extraActions.push({ op: "archive_session", label: "Archive Chat…", value: "archive_session", destructive: true });
-    }
     return {
       primaryAction: threadKey
-        ? { op: "answer", label: "Retry session", value: "Retry the previous step and continue toward the goal.", destructive: false }
+        ? { op: "answer", label: "Retry", value: "Retry", destructive: false }
         : { op: "open_chat", label: "View Chat", value: "open thread", destructive: false },
       secondaryAction: { ...DISMISS_ACTION },
       extraActions
@@ -756,16 +768,26 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
     ? makeAnswerAction(second, /^(?:delete|destroy|wipe)$/i)
     : { ...LATER_ACTION };
 
+  const isModelRecoveryCard = ["limit", "infra", "stuck", "deliver"].includes(question.kind)
+    && realOptions.some((opt) => /^(?:Switch model|Try another provider|Switch model & retry)$/i.test(String(opt)));
   const extraActions = realOptions
-    .slice(2, 4)
+    .slice(2, isModelRecoveryCard ? 6 : 4)
     .filter((opt) => !["later", "dismiss"].includes(opt.toLowerCase()))
-    .map((opt) => makeAnswerAction(opt, /^(?:delete|destroy|wipe)$/i));
+    .map((opt) => makeAnswerAction(opt, /^(?:delete|destroy|wipe|stop)$/i));
   const mentionsFixCi = [primaryAction, secondaryAction, ...extraActions]
     .some((a) => a && (a.op === "fix_ci" || /\bfix\s*ci\b/i.test(String(a.label ?? ""))));
   if ((ciState === "FAILURE" || ciState === "ERROR") && prRef && (question.threadKey || row?.key) && !mentionsFixCi && question.kind !== "prompt") {
     extraActions.unshift({ op: "fix_ci", label: "Have agent fix CI", value: "fix_ci", destructive: false });
   }
-  if (second && !["later", "dismiss"].includes(second.toLowerCase())) {
+  if (isModelRecoveryCard) {
+    const threadKey = question.threadKey ?? row?.key ?? null;
+    if (threadKey && !extraActions.some((a) => a.op === "open_chat")) {
+      extraActions.push({ op: "open_chat", label: "View Chat", value: "open thread", destructive: false });
+    }
+    if (!extraActions.some((a) => a.op === "dismiss")) {
+      extraActions.push({ ...DISMISS_ACTION });
+    }
+  } else if (second && !["later", "dismiss"].includes(second.toLowerCase())) {
     extraActions.push({ ...LATER_ACTION });
   }
 

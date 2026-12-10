@@ -22,6 +22,43 @@ import { ClaudeDirectDriver } from "./claude-direct.js";
 import { CodexDirectDriver } from "./codex-direct.js";
 import { provisionDirectWorktree } from "./worktree.js";
 import { takeoverChat as runTakeoverChat } from "../takeover.js";
+import { recordModelTransientFailure } from "../../fleet/proxy-health.js";
+
+const DIRECT_TRANSIENT_OVERLOAD_RE = /\b(?:503|529)\b|503\s+Service\s+Unavailable|\bserver_is_overloaded\b|\bserver_overloaded\b|\bservice_unavailable_error\b|Our servers are currently overloaded|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b/i;
+const DEFAULT_DIRECT_TRANSIENT_RETRIES = 2;
+const DEFAULT_DIRECT_RETRY_DELAYS_MS = Object.freeze([2000, 6000]);
+
+function isDirectTransientOverloadError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.name === "AbortError" || err.code === "OWNER_INTERRUPTED") return false;
+  const status = Number(err.status ?? err.providerStatus);
+  const text = `${err.code ?? ""} ${err.message ?? ""} ${err.cause?.message ?? ""}`;
+  if (/\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b/i.test(text)) return false;
+  if (status === 503 || status === 529) return true;
+  return DIRECT_TRANSIENT_OVERLOAD_RE.test(text);
+}
+
+async function sleepWithAbort(ms, signal) {
+  if (!(ms > 0)) return;
+  if (signal?.aborted) {
+    const err = new Error("Direct turn aborted during retry backoff.");
+    err.name = "AbortError";
+    throw err;
+  }
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("Direct turn aborted during retry backoff.");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export const CODING_DIRECT_CAPABILITY_ID = "coding-direct";
 
@@ -68,6 +105,9 @@ export class DirectRunnerManager {
       localHostNodeId = () => "local",
       nodeDispatch = null,
       remotePollIntervalMs = 25,
+      transientRetries = DEFAULT_DIRECT_TRANSIENT_RETRIES,
+      retryDelayMs = undefined,
+      retryDelaysMs = undefined,
       onEvent = () => {}
     } = options;
     if (!store) throw new Error("DirectRunnerManager requires store.");
@@ -82,6 +122,9 @@ export class DirectRunnerManager {
     this.localHostNodeId = localHostNodeId;
     this.nodeDispatch = nodeDispatch;
     this.remotePollIntervalMs = Math.max(5, Number(remotePollIntervalMs) || 25);
+    this.transientRetries = Math.max(0, Number(transientRetries) || 0);
+    this.retryDelayMs = retryDelayMs !== undefined ? Math.max(0, Number(retryDelayMs) || 0) : null;
+    this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_DIRECT_RETRY_DELAYS_MS;
     this.onEvent = onEvent;
     this.activeTurns = new Map();
     this.unconfirmedRemoteTurns = new Map();
@@ -698,7 +741,16 @@ export class DirectRunnerManager {
       });
     };
 
-    const turnPromise = (async () => {
+    const effectiveModel = binding.model ?? latestChat.model ?? null;
+    const retryDelayForAttempt = (attempt) => {
+      if (this.retryDelayMs !== null) {
+        return this.retryDelayMs * (attempt === 1 ? 1 : Math.min(3, attempt));
+      }
+      const idx = Math.max(0, Math.min(this.retryDelaysMs.length - 1, attempt - 1));
+      return Math.max(0, Number(this.retryDelaysMs[idx]) || 0);
+    };
+
+    const runSingleAttempt = () => {
       if (isRemote && typeof this.nodeDispatch === "function") {
         return this._runRemoteTurn({
           hostNodeId,
@@ -706,8 +758,8 @@ export class DirectRunnerManager {
           provider,
           cwd,
           text: safeUserText,
-          model: binding.model ?? latestChat.model ?? null,
-          nativeSessionId: binding.nativeSessionId ?? null,
+          model: effectiveModel,
+          nativeSessionId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
           requestId,
           signal: turnController.signal,
           emitDelta,
@@ -721,9 +773,9 @@ export class DirectRunnerManager {
         chatId: latestChat.chatId,
         cwd,
         text: safeUserText,
-        threadId: binding.nativeSessionId ?? null,
-        sessionId: binding.nativeSessionId ?? null,
-        model: binding.model ?? latestChat.model ?? null,
+        threadId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
+        sessionId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
+        model: effectiveModel,
         effort: binding.effort ?? latestChat.metadata?.thinkingOptionId ?? null,
         mode: binding.modeId ?? latestChat.metadata?.modeId ?? undefined,
         signal: turnController.signal,
@@ -732,6 +784,39 @@ export class DirectRunnerManager {
         onSession: handleObservedSession,
         onPromptSubmitted
       });
+    };
+
+    const turnPromise = (async () => {
+      let attempt = 0;
+      while (true) {
+        attempt += 1;
+        try {
+          return await runSingleAttempt();
+        } catch (err) {
+          const isOverload = isDirectTransientOverloadError(err);
+          const errText = String(err?.message ?? "");
+          if (isOverload || /\bauth_unavailable\b|\bauth_not_found\b|\bno auth available\b/i.test(errText)) {
+            const kind = /\bauth_unavailable\b|\bauth_not_found\b/i.test(errText)
+              ? "auth_unavailable"
+              : /\bcapacity\b/i.test(errText)
+                ? "capacity"
+                : "overloaded";
+            if (effectiveModel) {
+              recordModelTransientFailure(provider, effectiveModel, kind);
+            }
+          }
+          if (
+            !isOverload
+            || attempt > this.transientRetries
+            || deltas.length > 0
+            || turnController.signal.aborted
+            || this.closed
+          ) {
+            throw err;
+          }
+          await sleepWithAbort(retryDelayForAttempt(attempt), turnController.signal);
+        }
+      }
     })();
 
     const activeEntry = {

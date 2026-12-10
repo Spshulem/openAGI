@@ -2743,13 +2743,14 @@ test("threads nudges can't reach are always one grouped question, so an answer h
   assert.equal(out.length, 1);
   assert.equal(out[0].dedupeKey, "deliver:group");
   assert.deepEqual(out[0].threadKeys, ["codex:a", "codex:b"]);
-  assert.match(out[0].title, /^2 stopped/);
+  assert.match(out[0].title, /^2 threads blocked \(/);
+  assert.doesNotMatch(out[0].title, /Nudges can't get through/);
   // One thread left keeps the same key, so an owner answer still covers it.
   const one = groupQuestions([{ ...ask("codex:b"), reason: "can't deliver: could not verify thread. The app would not show this thread." }], byKey);
   assert.equal(one.length, 1);
   assert.equal(one[0].dedupeKey, "deliver:group");
-  assert.match(one[0].title, /^1 stopped\. .* Nudge it\?$/);
-  assert.match(one[0].body, /\(could not verify thread\. The app would not show this thread\.\)/);
+  assert.match(one[0].title, /^1 thread blocked \(/);
+  assert.match(one[0].body, /could not verify thread\. The app would not show this thread\./);
 });
 
 test("the owner's skip on the delivery group holds after one of its threads recovers", async (t) => {
@@ -5185,7 +5186,7 @@ test("a per-model cap still asks to switch models without sending to the chat", 
   assert.equal(state.snapshot.threads[0].error.kind, "model-limit");
   assert.equal(state.questions.length, 1);
   assert.match(state.questions[0].title, /Fable capped\. Switch model\?/);
-  assert.deepEqual(state.questions[0].options, ["switched", "wait"]);
+  assert.deepEqual(state.questions[0].options, ["Switch model", "Try another provider", "Retry", "wait"]);
   await supervisor.tick({ reason: "test" });
   assert.equal(supervisor.getState().questions.length, 1, "the same failure is deduplicated");
   assert.equal(new Set(notified.map(q => q.id)).size, 1);
@@ -5254,7 +5255,7 @@ test("Paseo auth_not_found is a provider-auth block: one question, no automatic 
   assert.match(open[0].dedupeKey, /^provider-auth:paseo:host\.ads:/);
   assert.match(open[0].title, /no codex auth on the proxy/);
   assert.doesNotMatch(`${open[0].title} ${open[0].body}`, /System Error|503/);
-  assert.deepEqual(open[0].options, ["retry", "later"]);
+  assert.deepEqual(open[0].options, ["Switch model", "Try another provider", "Retry", "later"]);
   assert.equal(new Set(notified.map((q) => q.id)).size, 1, "the owner is told once");
 
   // The owner fixed the proxy and says retry: that one explicit resend goes.
@@ -5327,7 +5328,7 @@ test("Paseo Codex Ultrafast auth_not_found offers Switch to Fast, mutates servic
   assert.equal(threads[0].meta.settings.serviceTier, "ultrafast");
 
   const { supervisor, delivered } = fixture(t, {
-    mode: "auto", review: { enabled: false }, now: () => NOW,
+    mode: "propose", review: { enabled: false }, now: () => NOW,
     env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
     deps: { listPaseoThreads: async () => threads, paseoFactory }
   });
@@ -5336,7 +5337,7 @@ test("Paseo Codex Ultrafast auth_not_found offers Switch to Fast, mutates servic
   await supervisor.tick({ reason: "test" });
   const open = supervisor.getState().questions;
   assert.equal(open.length, 1);
-  assert.deepEqual(open[0].options, ["Switch to Fast", "retry", "later"]);
+  assert.deepEqual(open[0].options, ["Switch to Fast", "Switch model", "Try another provider", "Retry"]);
   assert.match(open[0].title, /Ultrafast unavailable on proxy/);
   assert.equal(delivered.length, 0);
 
@@ -5400,7 +5401,7 @@ test("Paseo Codex Ultrafast Switch to Fast falls back to default tier when prior
   });
   const threads = [paseoThread(agentState, "host", [{ timestamp: ago(2 * MIN), item: { type: "error", message: astraErr } }])];
   const { supervisor, delivered } = fixture(t, {
-    mode: "auto", review: { enabled: false }, now: () => NOW,
+    mode: "propose", review: { enabled: false }, now: () => NOW,
     env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
     deps: { listPaseoThreads: async () => threads, paseoFactory }
   });
@@ -5425,7 +5426,7 @@ test("Paseo Codex Ultrafast Switch to Fast falls back to default tier when prior
   const secondState = { ...agentState, id: "ads3", options: { service_tier: "default" } };
   const secondCalls = [];
   const { supervisor: sup2, delivered: del2 } = fixture(t, {
-    mode: "auto", review: { enabled: false }, now: () => NOW,
+    mode: "propose", review: { enabled: false }, now: () => NOW,
     env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
     deps: {
       listPaseoThreads: async () => secondThreads,

@@ -370,24 +370,48 @@ export function createCodingRoute({
           const isRemote = Boolean(chatHost && chatHost !== "local" && chatHost !== localId);
           if (isRemote) {
             if (typeof nodeDispatch !== "function") {
-              return fail(503, "Remote node dispatch is unavailable for verify-resumable.");
+              return ok({
+                chat,
+                resumable: false,
+                remoteOffline: true,
+                hostNodeId: chatHost,
+                code: "remote_node_offline",
+                detail: `Remote host "${chatHost}" is offline; showing cached chat history.`
+              });
             }
             const workspace = chat.workspaceId
               ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
               : null;
             const runner = chat.executionBinding?.runner ?? chat.provider;
             const matchingProv = (chat.provenance ?? []).find((p) => p.sourceKind === runner && p.sourcePath);
-            const verdict = await nodeDispatch(chatHost, CODING_IMPORT_CAPABILITY_ID, "verify_resumable", {
-              chat: {
-                runner,
-                provider: chat.executionBinding?.provider ?? chat.provider ?? null,
-                externalRef: chat.executionBinding?.externalRef ?? null,
-                sourcePath: matchingProv?.sourcePath ?? null,
-                cwd: workspace?.cwd ?? null,
-                archived: Boolean(chat.archivedAt),
-                metadata: chat.metadata ?? {}
+            let verdict;
+            try {
+              verdict = await nodeDispatch(chatHost, CODING_IMPORT_CAPABILITY_ID, "verify_resumable", {
+                chat: {
+                  runner,
+                  provider: chat.executionBinding?.provider ?? chat.provider ?? null,
+                  externalRef: chat.executionBinding?.externalRef ?? null,
+                  sourcePath: matchingProv?.sourcePath ?? null,
+                  cwd: workspace?.cwd ?? null,
+                  archived: Boolean(chat.archivedAt),
+                  metadata: chat.metadata ?? {}
+                }
+              });
+            } catch (err) {
+              const status = Number(err?.status ?? 0);
+              const msg = String(err?.message ?? "");
+              if (status === 503 || status === 502 || status === 504 || /offline|not connected|unavailable|ECONNREFUSED|unreachable|node.*not.*found/i.test(msg)) {
+                return ok({
+                  chat,
+                  resumable: false,
+                  remoteOffline: true,
+                  hostNodeId: chatHost,
+                  code: "remote_node_offline",
+                  detail: `Remote host "${chatHost}" is offline; showing cached chat history.`
+                });
               }
-            });
+              throw err;
+            }
             if (verdict?.historyOnlyReason === "unsupported_runner" && chat.executionState === "direct_owned") {
               return ok({ chat });
             }
@@ -426,8 +450,28 @@ export function createCodingRoute({
           const localId = typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId);
           const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? localId;
           if (hostNodeId !== localId && hostNodeId !== "local") {
-            if (typeof nodeDispatch !== "function") return fail(503, "Remote node dispatch is unavailable.");
-            const diff = await nodeDispatch(hostNodeId, CODING_DIFF_CAPABILITY_ID, "diff", { cwd: workspace.cwd });
+            if (typeof nodeDispatch !== "function") {
+              return fail(503, `Remote host "${hostNodeId}" is currently offline; live diff is unavailable.`, {
+                code: "remote_node_offline",
+                hostNodeId,
+                remoteOffline: true
+              });
+            }
+            let diff;
+            try {
+              diff = await nodeDispatch(hostNodeId, CODING_DIFF_CAPABILITY_ID, "diff", { cwd: workspace.cwd });
+            } catch (err) {
+              const status = Number(err?.status ?? 0);
+              const msg = String(err?.message ?? "");
+              if (status === 503 || status === 502 || status === 504 || /offline|not connected|unavailable|ECONNREFUSED|unreachable|node.*not.*found/i.test(msg)) {
+                return fail(503, `Remote host "${hostNodeId}" is currently offline; live diff is unavailable.`, {
+                  code: "remote_node_offline",
+                  hostNodeId,
+                  remoteOffline: true
+                });
+              }
+              throw err;
+            }
             return ok({ chatId, ...diff });
           }
           const diff = await readWorktreeDiff({ cwd: workspace.cwd });

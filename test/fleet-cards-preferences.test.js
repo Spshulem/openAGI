@@ -45,14 +45,15 @@ function tempSupervisor({ ghRun = null, executor = null, notifier = null } = {})
   };
 }
 
-test("default preferences start safely with manual_confirm mergePolicy and zero autoSlices", () => {
+test("default preferences start safely with manual_confirm mergePolicy and autonomous safe autoSlices", () => {
   const prefs = defaultPreferences();
   assert.equal(prefs.mergePolicy, "manual_confirm");
   assert.equal(prefs.cadence, "balanced");
+  assert.equal(prefs.defaultPermittedNudges, "resume_owner");
   assert.deepEqual(prefs.autoSlices, {
-    in_scope_test_fix: "ask",
-    pr_review_followup: "ask",
-    lockfile_rebase: "ask"
+    in_scope_test_fix: "auto",
+    pr_review_followup: "auto",
+    lockfile_rebase: "auto"
   });
 });
 
@@ -218,7 +219,7 @@ test("executeSafePrMerge enforces live preflight and never passes --auto under m
 });
 
 test("progressive preference cards appear only after streaks and support 1-tap opt-in and veto", () => {
-  let prefs = defaultPreferences();
+  let prefs = defaultPreferences({ OPENAGI_SUPERVISOR_AUTO_SLICES: "ask" });
   assert.deepEqual(buildProgressivePreferenceCards(prefs), []);
 
   // 3 routine dismissals -> offers cadence preference card
@@ -545,7 +546,10 @@ test("preference card defer/dismiss keeps current setting, quiet_until_ready sup
   const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-remote-hub-"));
   try {
     // 1. Trigger slice preference card (5 consecutive approvals) and verify op: "defer" keeps "ask"
-    let prefs = supervisor.store.preferences();
+    let prefs = {
+      ...supervisor.store.preferences(),
+      autoSlices: { ...supervisor.store.preferences().autoSlices, in_scope_test_fix: "ask" }
+    };
     for (let i = 0; i < 5; i += 1) {
       prefs = recordPreferenceSignal(prefs, {
         type: "answer",

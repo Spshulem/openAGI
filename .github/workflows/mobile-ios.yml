@@ -123,6 +123,7 @@ jobs:
           echo "OPENAGI_EXPANDED_SIM=$simulator_id" >> "$GITHUB_ENV"
           xcrun simctl boot "$simulator_id"
           xcrun simctl bootstatus "$simulator_id" -b
+          xcrun simctl status_bar "$simulator_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
           xcodebuild test \
             -project OpenAGI.xcodeproj \
             -scheme OpenAGI \
@@ -135,6 +136,7 @@ jobs:
             -only-testing:OpenAGIUITests/NativeNavigationTests/testLongLiveDictationStaysInBoundedEditorWithAccessibleControls \
             -only-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
             -only-testing:OpenAGIUITests/NativeNavigationTests/testSelectingVisibleHistoryDoesNotOfferJumpToLatest \
+            -only-testing:OpenAGIUITests/StoreScreenshotTests \
             -retry-tests-on-failure \
             -test-iterations 2 \
             -parallel-testing-enabled NO \

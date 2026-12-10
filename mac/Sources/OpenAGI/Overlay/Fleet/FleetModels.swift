@@ -1840,9 +1840,12 @@ struct FleetPortfolioCounts: Codable, Equatable, Sendable {
   let activeWork: Int
   let openPrs: Int?
   let blocked: Int?
+  let agentWork: Int?
+  let prNotReady: Int?
 
   enum CodingKeys: String, CodingKey {
     case running, waitingCi, needsYou, orphanedNeedsHuman, stalled, done, total, activeWork, openPrs, blocked
+    case agentWork, prNotReady
   }
 
   private enum AltKeys: String, CodingKey {
@@ -1859,7 +1862,9 @@ struct FleetPortfolioCounts: Codable, Equatable, Sendable {
     total: Int = 0,
     activeWork: Int = 0,
     openPrs: Int? = nil,
-    blocked: Int? = nil
+    blocked: Int? = nil,
+    agentWork: Int? = nil,
+    prNotReady: Int? = nil
   ) {
     self.running = running
     self.waitingCi = waitingCi
@@ -1871,6 +1876,8 @@ struct FleetPortfolioCounts: Codable, Equatable, Sendable {
     self.activeWork = activeWork
     self.openPrs = openPrs
     self.blocked = blocked
+    self.agentWork = agentWork
+    self.prNotReady = prNotReady
   }
 
   init(from decoder: Decoder) throws {
@@ -1887,6 +1894,8 @@ struct FleetPortfolioCounts: Codable, Equatable, Sendable {
     openPrs = (try? c.decodeIfPresent(Int.self, forKey: .openPrs))
       ?? alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .openPRs) }
     blocked = try? c.decodeIfPresent(Int.self, forKey: .blocked)
+    agentWork = try? c.decodeIfPresent(Int.self, forKey: .agentWork)
+    prNotReady = try? c.decodeIfPresent(Int.self, forKey: .prNotReady)
   }
 }
 
@@ -2249,13 +2258,17 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
   let prUrl: String?
   let state: String?
   let updatedAt: String?
+  let remediationStatus: String?
+  let failureKind: String?
 
   enum CodingKeys: String, CodingKey {
     case id, threadKey, title, reason, recommendedAction, prRef, prUrl, state, updatedAt
+    case remediationStatus, failureKind
   }
 
   private enum AltKeys: String, CodingKey {
     case key, name, threadTitle, blocker, summary, detail, nextAction, action, pr, prURL, status, lastActivityAt, at
+    case remediation_status, remediationState, failure_kind
   }
 
   init(
@@ -2267,7 +2280,9 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     prRef: String? = nil,
     prUrl: String? = nil,
     state: String? = nil,
-    updatedAt: String? = nil
+    updatedAt: String? = nil,
+    remediationStatus: String? = nil,
+    failureKind: String? = nil
   ) {
     self.id = id
     self.threadKey = threadKey
@@ -2278,6 +2293,8 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     self.prUrl = prUrl
     self.state = state
     self.updatedAt = updatedAt
+    self.remediationStatus = remediationStatus
+    self.failureKind = failureKind
   }
 
   init(from decoder: Decoder) throws {
@@ -2323,6 +2340,13 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     let altLastAct: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .lastActivityAt) }
     let altAt: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .at) }
 
+    let rawRemediation: String? = try? c.decodeIfPresent(String.self, forKey: .remediationStatus)
+    let altRemediationSnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .remediation_status) }
+    let altRemediationState: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .remediationState) }
+
+    let rawFailureKind: String? = try? c.decodeIfPresent(String.self, forKey: .failureKind)
+    let altFailureKindSnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .failure_kind) }
+
     id = resolvedId
     threadKey = resolvedThreadKey
     title = resolvedTitle
@@ -2334,11 +2358,67 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     prUrl = Self.clean(rawPrUrl) ?? Self.clean(altPrURL)
     state = Self.clean(rawState) ?? Self.clean(altStatus)
     updatedAt = Self.clean(rawUpdated) ?? Self.clean(altLastAct) ?? Self.clean(altAt)
+    remediationStatus = Self.clean(rawRemediation) ?? Self.clean(altRemediationSnake) ?? Self.clean(altRemediationState)
+    failureKind = Self.clean(rawFailureKind) ?? Self.clean(altFailureKindSnake)
   }
 
   private static func clean(_ raw: String?) -> String? {
     guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
     return s
+  }
+
+  var normalizedRemediationStatus: String? {
+    Self.clean(remediationStatus)?.lowercased()
+  }
+
+  var isAutoRecovering: Bool {
+    guard let st = normalizedRemediationStatus else { return false }
+    return st == "auto_retrying" || st == "switching_model" || st == "auto_recovering" || st == "retrying"
+  }
+
+  var autoRecoveryBadgeLabel: String? {
+    switch normalizedRemediationStatus {
+    case "switching_model":
+      return "Switching model"
+    case "auto_retrying", "auto_recovering", "retrying":
+      return "Auto-recovering"
+    default:
+      return nil
+    }
+  }
+
+  var needsOwnerUnblock: Bool {
+    normalizedRemediationStatus == "needs_owner"
+  }
+
+  var isModelOrCapacityError: Bool {
+    if let fk = Self.clean(failureKind)?.lowercased() {
+      if fk == "model_capacity_or_503"
+        || fk == "provider_auth"
+        || fk == "auth_unavailable"
+        || fk == "unknown_provider"
+        || fk.contains("503")
+        || fk.contains("capacity")
+        || fk.contains("overloaded")
+        || fk.contains("provider_auth")
+        || fk.contains("auth_unavailable")
+        || fk.contains("unknown_provider")
+      {
+        return true
+      }
+    }
+    let haystack = [reason, state, recommendedAction]
+      .compactMap { $0?.lowercased() }
+      .joined(separator: " ")
+    return haystack.contains("503")
+      || haystack.contains("overloaded")
+      || haystack.contains("at capacity")
+      || haystack.contains("auth_unavailable")
+      || haystack.contains("unknown provider")
+      || haystack.contains("provider auth")
+      || haystack.contains("model unavailable")
+      || haystack.contains("service unavailable")
+      || haystack.contains("rate limit")
   }
 
   var shortPrRef: String? {

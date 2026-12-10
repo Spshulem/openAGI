@@ -113,25 +113,19 @@ test("Portfolio: blocked excludes idle-no-pr, populates blockedItems & waitingCi
 
   const bb = portfolio.projects.find((p) => p.id === "buildbetter");
   assert.ok(bb);
-  // 20 idle-no-pr + 1 muted pr-not-ready MUST NOT be counted as blocked/stalled
-  assert.equal(bb.counts.blocked, 4, "counts only infra-blocked, stopped, and unmuted pr-not-ready");
-  assert.equal(bb.counts.stalled, 4, "stalled also excludes idle-no-pr");
-  assert.equal(bb.blockedItems.length, 4);
-  // Newest-first ordering
+  // 20 idle-no-pr + 1 muted pr-not-ready + routine pr-not-ready + auto-recovering stopped MUST NOT inflate blocked
+  assert.equal(bb.counts.blocked, 1, "counts only genuine unmuted infra-blocked/error/exhausted blockers");
+  assert.equal(bb.counts.prNotReady, 2, "tracks unmuted routine pr-not-ready separately");
+  assert.equal(bb.counts.agentWork, 3, "tracks routine pr-not-ready and auto-recovering stopped in agentWork");
+  assert.equal(bb.blockedItems.length, 1);
   assert.equal(bb.blockedItems[0].threadKey, "paseo:s1.infra");
-  assert.equal(bb.blockedItems[1].threadKey, "paseo:s1.conflict");
-  assert.equal(bb.blockedItems[2].threadKey, "paseo:s1.ci_red");
-  assert.equal(bb.blockedItems[3].threadKey, "paseo:s1.stopped");
-  assert.match(bb.blockedItems[1].recommendedAction, /Rebase PR #459 onto main/i);
-  assert.match(bb.blockedItems[2].recommendedAction, /Fix failing CI checks on PR #458/i);
-  assert.equal(bb.blockedItems[2].prUrl, "https://github.com/buildbetter-app/buildbetter/pull/458");
-  assert.match(bb.blockedItems[3].recommendedAction, /Unblock or retry the stopped session/i);
+  assert.equal(bb.blockedItems[0].remediationStatus, "needs_owner");
   assert.equal(bb.stage, "waiting_on_you");
 
-  // Pinned with no active agents and approvedDone=false -> waiting_on_you with explicit non-"quiet" reason
+  // Pinned with no active agents and approvedDone=false -> honest idle stage (NOT waiting_on_you!)
   const vocaleo = portfolio.projects.find((p) => p.id === "vocaleo");
-  assert.equal(vocaleo.stage, "waiting_on_you");
-  assert.equal(vocaleo.stageReason, "No active agent — needs direction or confirm 100% done");
+  assert.equal(vocaleo.stage, "idle");
+  assert.equal(vocaleo.stageReason, "Quiet — no active work or pending decisions");
   assert.equal(vocaleo.approvedDone, false);
 
   // approvedDone=true with 0 active/waiting/needsYou/blocked -> done!
@@ -153,17 +147,17 @@ test("Portfolio: blocked excludes idle-no-pr, populates blockedItems & waitingCi
   assert.equal(openagi.waitingCiItems[0].ciState, "PENDING");
   assert.equal(openagi.waitingCiItems[0].prUrl, "https://github.com/Spshulem/openAGI/pull/900");
 
-  // Unpinned empty project with 0 active work, 0 open PRs, 0 needsYou, 0 blocked settles into "done"
-  // so historical unpinned repos never inflate the Waiting on You counter.
+  // Unpinned empty project with 0 active work, 0 open PRs, 0 needsYou, 0 blocked settles into "idle"
   const unpinned = portfolio.projects.find((p) => p.id === "unpinned-idle");
-  assert.equal(unpinned.stage, "done");
-  assert.match(unpinned.stageReason, /No active work/i);
+  assert.equal(unpinned.stage, "idle");
+  assert.equal(unpinned.stageReason, "Quiet — no active work or pending decisions");
 
-  // Totals include new 3-stage counters
-  assert.equal(portfolio.totals.blocked, 4);
-  assert.equal(portfolio.totals.waitingOnYou, 2); // buildbetter, vocaleo
+  // Totals include honest 4-stage counters
+  assert.equal(portfolio.totals.blocked, 1);
+  assert.equal(portfolio.totals.waitingOnYou, 1); // buildbetter
   assert.equal(portfolio.totals.movingForward, 2); // openagi, restarted-proj
-  assert.equal(portfolio.totals.done, 2); // shipped-proj, unpinned-idle
+  assert.equal(portfolio.totals.idle, 2); // vocaleo, unpinned-idle
+  assert.equal(portfolio.totals.done, 1); // shipped-proj
   assert.equal(portfolio.totals.pinned, 3); // buildbetter, vocaleo, shipped-proj
 });
 
@@ -176,7 +170,7 @@ test("Portfolio: blockedItems and waitingCiItems cap at 12 and POST /fleet/api/p
     key: `paseo:s1.b_${i}`,
     title: `Blocked ${i}`,
     repo: "Spshulem/openAGI",
-    state: "stopped",
+    state: "infra-blocked",
     lastActivityAt: new Date(now - i * 60_000).toISOString()
   }));
   const manyCi = Array.from({ length: 15 }, (_, i) => ({
@@ -564,7 +558,7 @@ test("Portfolio: monorepo matchers route Loopit/BoB/Sales/StayVista and cross-wo
         { key: "paseo:s1.loopit", title: "Fix Loopit call privacy access", repo: "buildbetter-app/buildbetter", state: "running", lastActivityAt: "2026-12-10T02:20:00.000Z" },
         { key: "paseo:s1.bob", title: "BoB citation click fix", repo: "buildbetter-app/buildbetter", state: "waiting-ci", pr: { ref: "buildbetter-app/buildbetter#11459", number: 11459, state: "OPEN", ci: { state: "PENDING" } } },
         { key: "paseo:s1.stayvista", title: "StayVista transcript gap", repo: "buildbetter-app/buildbetter", state: "running" },
-        { key: "paseo:s1.cross_seo", title: "Fix canonical tags", repo: "Spshulem/openAGI", state: "stopped", reason: "CI failed", pr: { ref: "Spshulem/ai-seo#18", number: 18, state: "OPEN", ci: { state: "FAILURE" } } },
+        { key: "paseo:s1.cross_seo", title: "Fix canonical tags", repo: "Spshulem/openAGI", state: "infra-blocked", reason: "CI failed", pr: { ref: "Spshulem/ai-seo#18", number: 18, state: "OPEN", ci: { state: "FAILURE" } } },
         { key: "paseo:s1.openagi_web", title: "Diagnose stale Needs You for website PRs", repo: "Spshulem/openAGI", state: "running" }
       ]
     },
@@ -582,8 +576,8 @@ test("Portfolio: monorepo matchers route Loopit/BoB/Sales/StayVista and cross-wo
   assert.equal(portfolio.projects.find((p) => p.id === "openagi").counts.running, 1);
   assert.equal(portfolio.projects.find((p) => p.id === "bb-website").counts.total, 0);
   const pageIndex = portfolio.projects.find((p) => p.id === "page-index");
-  assert.equal(pageIndex.stage, "waiting_on_you");
-  assert.doesNotMatch(pageIndex.headline, /quiet/i);
+  assert.equal(pageIndex.stage, "idle");
+  assert.equal(pageIndex.stageReason, "Quiet — no active work or pending decisions");
 });
 
 test("Requests Ledger: exposes counts.open, correlates parallel replies, filters brief buttons, and marks clean status answers done", () => {

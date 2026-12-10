@@ -3,6 +3,7 @@ import SwiftUI
 struct LoadBalancerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.appCanvas) private var canvas
+    @AppStorage(WordOfModelPreference.defaultsKey) private var wordOfModelEnabled = WordOfModelPreference.defaultValue
 
     @State private var status: LoadBalancerStatus?
     @State private var isLoading = false
@@ -108,6 +109,25 @@ struct LoadBalancerView: View {
                                 .foregroundStyle(Theme.muted)
                         }
                     }
+                }
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "chart.bar.doc.horizontal")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(wordOfModelEnabled ? Theme.live : Theme.muted)
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Word of Model")
+                            .font(Theme.Typography.body.weight(.medium))
+                            .foregroundStyle(Theme.ink)
+                        Spacer()
+                        pill(wordOfModelEnabled ? "Enabled" : "Off", tint: wordOfModelEnabled ? Theme.live : Theme.muted)
+                    }
+                    Text("Task-aware routing via word-of-model.com (read-only)")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.muted)
                 }
             }
 

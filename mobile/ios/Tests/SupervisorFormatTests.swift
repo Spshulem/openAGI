@@ -333,4 +333,33 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertEqual(card.recentMessages.count, 2)
         XCTAssertEqual(card.openChat?.serverId, "srv_4x2crHynU7yi")
     }
+
+    func test503ErrorCopyDistinguishesSupervisorDisabledFromRealServerReasons() {
+        // Explicit supervisor disabled -> "Supervisor isn't running on this daemon."
+        let disabled = DaemonError.server(503, "Fleet supervisor is not available.")
+        XCTAssertTrue(SupervisorFormat.isUnavailable(disabled))
+        XCTAssertEqual(SupervisorFormat.errorCopy(disabled).headline, "Supervisor isn't running on this daemon.")
+
+        let agentDisabled = DaemonError.server(503, "agent-host-disabled")
+        XCTAssertTrue(SupervisorFormat.isUnavailable(agentDisabled))
+        XCTAssertEqual(SupervisorFormat.errorCopy(agentDisabled).headline, "Supervisor isn't running on this daemon.")
+
+        // Remote node offline -> clear host offline copy, NOT "Supervisor isn't running"!
+        let offline = DaemonError.server(503, "remote_node_offline: Mac Studio unreachable")
+        XCTAssertFalse(SupervisorFormat.isUnavailable(offline))
+        XCTAssertNotEqual(SupervisorFormat.errorCopy(offline).headline, "Supervisor isn't running on this daemon.")
+        XCTAssertTrue(SupervisorFormat.errorCopy(offline).headline.lowercased().contains("offline"))
+
+        // Overloaded / 503 -> clear overload copy
+        let overloaded = DaemonError.server(503, "Upstream model overloaded (503)")
+        XCTAssertFalse(SupervisorFormat.isUnavailable(overloaded))
+        XCTAssertTrue(SupervisorFormat.errorCopy(overloaded).headline.lowercased().contains("overloaded"))
+
+        // Specific server error -> surfaces exact message and LocalizedError never prints raw enum debug
+        let specific = DaemonError.server(503, "Transcript reading is not available.")
+        XCTAssertFalse(SupervisorFormat.isUnavailable(specific))
+        XCTAssertEqual(SupervisorFormat.errorCopy(specific).headline, "Transcript reading is not available.")
+        XCTAssertEqual(specific.localizedDescription, "Transcript reading is not available.")
+        XCTAssertFalse(specific.localizedDescription.contains("DaemonError"))
+    }
 }

@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { clipToolOutput } from "./context-trim.js";
 import { isTransientProviderError } from "./agent-failure.js";
+import { recordModelTransientFailure } from "./fleet/proxy-health.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
@@ -369,17 +370,29 @@ async function sleepWithSignal(ms, signal) {
   });
 }
 
+const DEFAULT_CLI_TRANSIENT_RETRIES = 2;
+const DEFAULT_CLI_RETRY_DELAYS_MS = Object.freeze([2000, 6000]);
+
 class CliTurnRunner {
-  constructor({ name, env, homeDir, timeoutMs, maxToolHops, transientRetries = 1, retryDelayMs = 1500, runImpl, executeSingleTurn }) {
+  constructor({ name, env, homeDir, timeoutMs, maxToolHops, transientRetries = DEFAULT_CLI_TRANSIENT_RETRIES, retryDelayMs = undefined, retryDelaysMs = undefined, runImpl, executeSingleTurn }) {
     this.name = name;
     this.env = env;
     this.homeDir = homeDir;
     this.timeoutMs = timeoutMs;
     this.maxToolHops = maxToolHops;
     this.transientRetries = Math.max(0, Number(transientRetries) || 0);
-    this.retryDelayMs = Math.max(0, Number(retryDelayMs) || 0);
+    this.retryDelayMs = retryDelayMs !== undefined ? Math.max(0, Number(retryDelayMs) || 0) : null;
+    this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_CLI_RETRY_DELAYS_MS;
     this.runImpl = runImpl;
     this.executeSingleTurn = executeSingleTurn;
+  }
+
+  _delayForAttempt(attempt) {
+    if (this.retryDelayMs !== null) {
+      return this.retryDelayMs * (attempt === 1 ? 1 : Math.min(3, attempt));
+    }
+    const idx = Math.max(0, Math.min(this.retryDelaysMs.length - 1, attempt - 1));
+    return Math.max(0, Number(this.retryDelaysMs[idx]) || 0);
   }
 
   async runSingleTurnWithRetry(turnArgs) {
@@ -394,10 +407,15 @@ class CliTurnRunner {
           if (!err.provider) err.provider = this.name;
           err.openagiProviderAttempts = attempt;
         }
-        if (attempt > this.transientRetries || turnArgs.signal?.aborted || !isTransientProviderError(err)) {
+        const isTransient = isTransientProviderError(err);
+        if (isTransient && turnArgs?.model) {
+          const provFamily = this.name.startsWith("claude") ? "claude" : this.name.startsWith("codex") ? "codex" : this.name;
+          recordModelTransientFailure(provFamily, turnArgs.model, err?.status === 503 ? "503" : "overloaded");
+        }
+        if (attempt > this.transientRetries || turnArgs.signal?.aborted || !isTransient) {
           throw err;
         }
-        await sleepWithSignal(this.retryDelayMs * attempt, turnArgs.signal);
+        await sleepWithSignal(this._delayForAttempt(attempt), turnArgs.signal);
       }
     }
   }
@@ -540,8 +558,9 @@ export class ClaudeCliProvider {
     this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
-    this.transientRetries = options.transientRetries ?? 1;
-    this.retryDelayMs = options.retryDelayMs ?? 1500;
+    this.transientRetries = options.transientRetries ?? DEFAULT_CLI_TRANSIENT_RETRIES;
+    this.retryDelayMs = options.retryDelayMs;
+    this.retryDelaysMs = options.retryDelaysMs;
     this.run = options.run ?? defaultRunCli;
     this.bin = options.bin ?? null;
   }
@@ -584,6 +603,7 @@ export class ClaudeCliProvider {
       maxToolHops: this.maxToolHops,
       transientRetries: this.transientRetries,
       retryDelayMs: this.retryDelayMs,
+      retryDelaysMs: this.retryDelaysMs,
       runImpl: this.run,
       executeSingleTurn: async ({ model, systemPrompt, userPrompt, attachments, signal }) => {
         const attachmentNote = attachments?.length
@@ -677,8 +697,9 @@ export class CodexCliProvider {
     this.model = options.model ?? (String(this.env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
-    this.transientRetries = options.transientRetries ?? 1;
-    this.retryDelayMs = options.retryDelayMs ?? 1500;
+    this.transientRetries = options.transientRetries ?? DEFAULT_CLI_TRANSIENT_RETRIES;
+    this.retryDelayMs = options.retryDelayMs;
+    this.retryDelaysMs = options.retryDelaysMs;
     this.run = options.run ?? defaultRunCli;
     this.bin = options.bin ?? null;
   }
@@ -719,6 +740,7 @@ export class CodexCliProvider {
       maxToolHops: this.maxToolHops,
       transientRetries: this.transientRetries,
       retryDelayMs: this.retryDelayMs,
+      retryDelaysMs: this.retryDelaysMs,
       runImpl: this.run,
       executeSingleTurn: async ({ model, systemPrompt, userPrompt, attachments, signal }) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-codex-turn-"));

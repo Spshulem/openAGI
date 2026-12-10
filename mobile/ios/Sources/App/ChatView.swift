@@ -1525,7 +1525,10 @@ enum ChatErrorCopy {
             return "This chat feature isn't available on the server. Check its OpenAGI version, then refresh. Your saved connection was kept."
         case .conflict:
             return "The server couldn't accept this turn yet. Refresh the conversation before sending again."
-        case .server(let status):
+        case .server(let status, let message):
+            if let clean = message?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+                return "The server returned error \(status): \(clean). Check the conversation before sending again."
+            }
             return "The server returned error \(status). Check the conversation before sending again."
         case .malformedResponse:
             return "The server returned an unexpected chat response. Check its OpenAGI version, then refresh the conversation."
