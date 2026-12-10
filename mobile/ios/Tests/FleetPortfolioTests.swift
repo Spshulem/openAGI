@@ -35,11 +35,11 @@ final class FleetPortfolioTests: XCTestCase {
         )
     }
 
-    func testPortfolioDecodesFullEnrichedAndResilientPayloads() throws {
+    func testPortfolioDecodesThreeStageBlockedAndWaitingCIAndRoundTrips() throws {
         let enrichedJSON = Data(#"""
         {
-          "at": "2026-12-09T22:00:00Z",
-          "snapshotAt": "2026-12-09T21:59:50Z",
+          "at": "2026-12-10T01:00:00Z",
+          "snapshotAt": "2026-12-10T00:59:50Z",
           "totals": {
             "projects": 2,
             "threads": 5,
@@ -51,43 +51,72 @@ final class FleetPortfolioTests: XCTestCase {
             "activeWorkItems": 2,
             "activeWorkUnowned": 0,
             "pinned": 1,
-            "blocked": 0,
-            "working": 1
+            "blocked": 1,
+            "working": 1,
+            "waitingOnYou": 1,
+            "movingForward": 1,
+            "done": 0
           },
           "projects": [
             {
               "id": "openagi",
               "name": "openAGI",
               "pinned": true,
+              "approvedDone": false,
               "priority": "ASAP",
               "repo": "spencer/openAGI",
-              "status": "needs_you",
+              "status": "needs-you",
+              "stage": "waiting_on_you",
+              "stageReason": "1 decision waiting on you",
               "headline": "Approve iOS release PR",
               "counts": {
                 "running": 2,
                 "waitingCi": 1,
                 "needsYou": 1,
                 "orphanedNeedsHuman": 0,
+                "blocked": 1,
                 "stalled": 0,
                 "done": 1,
                 "total": 4,
                 "activeWork": 1,
                 "openPrs": 2
               },
-              "latestActivityAt": "2026-12-09T21:58:00Z",
+              "latestActivityAt": "2026-12-10T00:58:00Z",
               "openQuestions": [
                 {
                   "id": "q_approve_1",
                   "kind": "approval",
-                  "title": "Ship build 2185?",
+                  "title": "Ship build 2186?",
                   "threadKey": "codex:ios-board",
                   "prRef": "spencer/openAGI#420"
+                }
+              ],
+              "blockedItems": [
+                {
+                  "threadKey": "paseo:runner-1",
+                  "title": "Xcode archive runner",
+                  "prRef": "spencer/openAGI#421",
+                  "prUrl": "https://github.com/spencer/openAGI/pull/421",
+                  "state": "infra-blocked",
+                  "reason": "Provisioning profile expired",
+                  "recommendedAction": "Renew profile and retry archive",
+                  "lastActivityAt": "2026-12-10T00:55:00Z"
+                }
+              ],
+              "waitingCiItems": [
+                {
+                  "threadKey": "codex:ios-board",
+                  "title": "iOS Projects v2",
+                  "prRef": "spencer/openAGI#420",
+                  "prUrl": "https://github.com/spencer/openAGI/pull/420",
+                  "ciState": "PENDING",
+                  "lastActivityAt": "2026-12-10T00:58:00Z"
                 }
               ],
               "activeWork": [
                 {
                   "id": "aw_1",
-                  "goal": "Ship Projects Status Board",
+                  "goal": "Ship Projects Status Board v2",
                   "nextAction": "Merge iOS PR",
                   "ownerThreadKey": "codex:ios-board",
                   "prRef": "#420"
@@ -101,17 +130,17 @@ final class FleetPortfolioTests: XCTestCase {
                   "prRef": "spencer/openAGI#420",
                   "hasOpenQuestion": true,
                   "muted": false,
-                  "lastActivityAt": "2026-12-09T21:58:00Z"
+                  "lastActivityAt": "2026-12-10T00:58:00Z"
                 }
               ],
               "openPrs": [
                 {
                   "ref": "spencer/openAGI#420",
                   "number": 420,
-                  "title": "Add Projects Status Board",
+                  "title": "Add Projects Status Board v2",
                   "url": "https://github.com/spencer/openAGI/pull/420",
                   "state": "OPEN",
-                  "ciStatus": "passing"
+                  "ciStatus": "pending"
                 },
                 "spencer/openAGI#421"
               ]
@@ -128,18 +157,27 @@ final class FleetPortfolioTests: XCTestCase {
         let decoded = try ProtocolDecoder.json.decode(FleetPortfolio.self, from: enrichedJSON)
         XCTAssertEqual(decoded.totals.projects, 2)
         XCTAssertEqual(decoded.totals.pinned, 1)
+        XCTAssertEqual(decoded.totals.blocked, 1)
+        XCTAssertEqual(decoded.totals.waitingOnYou, 1)
+        XCTAssertEqual(decoded.totals.movingForward, 1)
+        XCTAssertEqual(decoded.totals.done, 0)
         XCTAssertEqual(decoded.projects.count, 2)
 
         let first = try XCTUnwrap(decoded.projects.first)
         XCTAssertEqual(first.name, "openAGI")
         XCTAssertEqual(first.pinned, true)
-        XCTAssertEqual(first.priority, "ASAP")
-        XCTAssertEqual(first.repo, "spencer/openAGI")
-        XCTAssertEqual(first.status, "needs_you")
-        XCTAssertEqual(first.headline, "Approve iOS release PR")
+        XCTAssertEqual(first.approvedDone, false)
+        XCTAssertEqual(first.stage, "waiting_on_you")
+        XCTAssertEqual(first.stageReason, "1 decision waiting on you")
+        XCTAssertEqual(first.blockedItems?.count, 1)
+        XCTAssertEqual(first.blockedItems?.first?.reason, "Provisioning profile expired")
+        XCTAssertEqual(first.blockedItems?.first?.recommendedAction, "Renew profile and retry archive")
+        XCTAssertEqual(first.blockedItems?.first?.githubURL?.absoluteString, "https://github.com/spencer/openAGI/pull/421")
+        XCTAssertEqual(first.waitingCiItems?.count, 1)
+        XCTAssertEqual(first.waitingCiItems?.first?.ciState, "PENDING")
+        XCTAssertEqual(first.waitingCiItems?.first?.shortPrRef, "PR #420")
+        XCTAssertEqual(first.waitingCiItems?.first?.githubURL?.absoluteString, "https://github.com/spencer/openAGI/pull/420")
         XCTAssertEqual(first.openPrs?.count, 2)
-        XCTAssertEqual(first.openPrs?.first?.number, 420)
-        XCTAssertEqual(first.openPrs?.last?.ref, "spencer/openAGI#421")
 
         // Round-trip Codable for WorkspaceCache persistence
         let encoded = try JSONEncoder().encode(decoded)
@@ -152,11 +190,137 @@ final class FleetPortfolioTests: XCTestCase {
         XCTAssertEqual(empty.totals.projects, 0)
     }
 
-    func testDaemonClientFleetPortfolioBuildsQueryAndDecodes() async throws {
-        let client = makeClient()
-        let payload = Data(#"""
+    func testOwnerRequestsSnapshotDecodesBothItemsAndRequestsArraysAndRoundTrips() throws {
+        // Hub shape uses `items` + `counts`
+        let hubJSON = Data(#"""
         {
-          "at": "2026-12-09T22:00:00Z",
+          "at": "2026-12-10T01:15:00Z",
+          "windowDays": 14,
+          "counts": {
+            "total": 2,
+            "waitingOnYou": 1,
+            "movingForward": 0,
+            "done": 1,
+            "dismissed": 0,
+            "blocked": 1
+          },
+          "items": [
+            {
+              "id": "req_abc123",
+              "messageId": "msg_99",
+              "summary": "Ship iOS Projects v2 and Requests ledger",
+              "project": "openAGI",
+              "stage": "waiting_on_you",
+              "status": "blocked",
+              "statusReason": "Handoff failed or unconfirmed — retry",
+              "threadKey": "paseo:ios-1",
+              "prRef": "spencer/openAGI#606",
+              "prUrl": "https://github.com/spencer/openAGI/pull/606",
+              "handoffConfirmed": false,
+              "createdAt": "2026-12-10T00:30:00Z",
+              "updatedAt": "2026-12-10T01:10:00Z"
+            },
+            {
+              "id": "req_done1",
+              "summary": "Merge Mac v0.0.138",
+              "project": "openAGI",
+              "stage": "done",
+              "status": "done",
+              "statusReason": "Marked done by owner"
+            }
+          ]
+        }
+        """#.utf8)
+
+        let decodedHub = try ProtocolDecoder.json.decode(FleetOwnerRequestsSnapshot.self, from: hubJSON)
+        XCTAssertEqual(decodedHub.requests.count, 2)
+        XCTAssertEqual(decodedHub.openCount, 1)
+        XCTAssertEqual(decodedHub.totals?.waitingOnYou, 1)
+        XCTAssertEqual(decodedHub.totals?.done, 1)
+        XCTAssertEqual(decodedHub.requests[0].id, "req_abc123")
+        XCTAssertEqual(decodedHub.requests[0].messageId, "msg_99")
+        XCTAssertEqual(decodedHub.requests[0].normalizedStage, "waiting_on_you")
+        XCTAssertFalse(decodedHub.requests[0].isDone)
+        XCTAssertEqual(decodedHub.requests[0].shortPrRef, "PR #606")
+        XCTAssertEqual(decodedHub.requests[0].githubURL?.absoluteString, "https://github.com/spencer/openAGI/pull/606")
+        XCTAssertTrue(decodedHub.requests[1].isDone)
+
+        let encoded = try JSONEncoder().encode(decodedHub)
+        let roundTripped = try JSONDecoder().decode(FleetOwnerRequestsSnapshot.self, from: encoded)
+        XCTAssertEqual(roundTripped, decodedHub)
+
+        // Alternate shape using `requests` + `totals`
+        let altJSON = Data(#"""
+        {
+          "totals": { "total": 1, "open": 1, "movingForward": 1 },
+          "requests": [
+            {
+              "id": "req_alt",
+              "title": "Run nightly build",
+              "stage": "moving_forward",
+              "reason": "Linked session is actively running"
+            }
+          ]
+        }
+        """#.utf8)
+        let decodedAlt = try ProtocolDecoder.json.decode(FleetOwnerRequestsSnapshot.self, from: altJSON)
+        XCTAssertEqual(decodedAlt.requests.count, 1)
+        XCTAssertEqual(decodedAlt.requests[0].summary, "Run nightly build")
+        XCTAssertEqual(decodedAlt.requests[0].normalizedStage, "moving_forward")
+        XCTAssertEqual(decodedAlt.requests[0].statusReason, "Linked session is actively running")
+    }
+
+    func testSupervisorReasoningEffortStateDecodesAndRoundTrips() throws {
+        let hubJSON = Data(#"""
+        {
+          "sessionId": "devices:supervisor:main",
+          "provider": "openai",
+          "model": "gpt-6.2-sol",
+          "supported": true,
+          "options": ["low", "medium", "high", "xhigh"],
+          "sessionOverride": "xhigh",
+          "effective": "xhigh"
+        }
+        """#.utf8)
+
+        let decoded = try ProtocolDecoder.json.decode(SupervisorReasoningEffortState.self, from: hubJSON)
+        XCTAssertTrue(decoded.supported)
+        XCTAssertEqual(decoded.provider, "openai")
+        XCTAssertEqual(decoded.model, "gpt-6.2-sol")
+        XCTAssertEqual(decoded.effort, "xhigh")
+        XCTAssertEqual(decoded.displayLabel, "Extra High")
+        XCTAssertEqual(decoded.options, ["low", "medium", "high", "xhigh"])
+
+        let encoded = try JSONEncoder().encode(decoded)
+        let roundTripped = try JSONDecoder().decode(SupervisorReasoningEffortState.self, from: encoded)
+        XCTAssertEqual(roundTripped, decoded)
+
+        // Default / unsupported shape
+        let defaultJSON = Data(#"""
+        {
+          "supported": false,
+          "provider": "local",
+          "model": "llama",
+          "sessionOverride": null,
+          "effective": "provider default",
+          "options": [],
+          "unavailableReason": "Model does not support reasoning effort."
+        }
+        """#.utf8)
+        let decodedDefault = try ProtocolDecoder.json.decode(SupervisorReasoningEffortState.self, from: defaultJSON)
+        XCTAssertFalse(decodedDefault.supported)
+        XCTAssertNil(decodedDefault.effort)
+        XCTAssertEqual(decodedDefault.displayLabel, "Default")
+        XCTAssertEqual(decodedDefault.reason, "Model does not support reasoning effort.")
+    }
+
+    func testDaemonClientFleetPortfolioRequestsMetaAndEffortEndpoints() async throws {
+        let client = makeClient()
+
+        // 1. GET /fleet/api/portfolio
+        let portfolioPayload = Data(#"""
+        {
+          "at": "2026-12-10T01:00:00Z",
           "totals": { "projects": 1, "running": 1 },
           "projects": [
             {
@@ -169,40 +333,108 @@ final class FleetPortfolioTests: XCTestCase {
         }
         """#.utf8)
         StubProtocol.handler = { req in
-            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, portfolioPayload)
         }
-
         let portfolio = try await client.fleetPortfolio(project: "Paseo", limit: 200)
-        let req = try XCTUnwrap(StubProtocol.lastRequest)
+        var req = try XCTUnwrap(StubProtocol.lastRequest)
         XCTAssertEqual(req.url?.path, "/fleet/api/portfolio")
         XCTAssertEqual(req.httpMethod, "GET")
         let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         XCTAssertEqual(query.first(where: { $0.name == "limit" })?.value, "100")
         XCTAssertEqual(query.first(where: { $0.name == "project" })?.value, "Paseo")
         XCTAssertEqual(portfolio.projects.first?.name, "Paseo")
-        XCTAssertEqual(portfolio.projects.first?.pinned, true)
-    }
 
-    @MainActor
-    func testAppModelRefreshPortfolioPersistsAndHydratesFromCache() async throws {
-        let payload = Data(#"""
+        // 2. GET /fleet/api/requests
+        let requestsPayload = Data(#"""
         {
-          "at": "2026-12-09T22:00:00Z",
-          "totals": { "projects": 1, "running": 2 },
-          "projects": [
-            {
-              "id": "openagi",
-              "name": "openAGI",
-              "pinned": true,
-              "priority": "HIGH",
-              "headline": "2 agents working",
-              "counts": { "running": 2, "total": 2 }
-            }
-          ]
+          "counts": { "total": 1, "waitingOnYou": 1 },
+          "items": [ { "id": "req_1", "summary": "Verify build", "stage": "waiting_on_you" } ]
         }
         """#.utf8)
         StubProtocol.handler = { req in
-            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, requestsPayload)
+        }
+        let requests = try await client.fleetRequests(limit: 50, status: "open")
+        req = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(req.url?.path, "/fleet/api/requests")
+        XCTAssertEqual(req.httpMethod, "GET")
+        let reqQuery = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(reqQuery.first(where: { $0.name == "limit" })?.value, "50")
+        XCTAssertEqual(reqQuery.first(where: { $0.name == "status" })?.value, "open")
+        XCTAssertEqual(requests.requests.first?.id, "req_1")
+
+        // 3. POST /fleet/api/requests/:id/status
+        StubProtocol.handler = { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        try await client.updateFleetRequestStatus(id: "req_1", status: "done")
+        req = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(req.url?.path, "/fleet/api/requests/req_1/status")
+        XCTAssertEqual(req.httpMethod, "POST")
+
+        // 4. POST /fleet/api/projects
+        try await client.updateProjectMeta(name: "openAGI", pinned: true, approvedDone: false)
+        req = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(req.url?.path, "/fleet/api/projects")
+        XCTAssertEqual(req.httpMethod, "POST")
+
+        // 5. GET & POST /conversations/supervisor/reasoning-effort
+        let effortPayload = Data(#"""
+        {
+          "supported": true,
+          "provider": "openai",
+          "model": "gpt-6.2-sol",
+          "sessionOverride": "high",
+          "options": ["low", "medium", "high", "xhigh"]
+        }
+        """#.utf8)
+        StubProtocol.handler = { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, effortPayload)
+        }
+        let effort = try await client.supervisorReasoningEffort()
+        req = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(req.url?.path, "/conversations/supervisor/reasoning-effort")
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(effort.effort, "high")
+
+        let updatedEffort = try await client.setSupervisorReasoningEffort("high")
+        req = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(req.url?.path, "/conversations/supervisor/reasoning-effort")
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(updatedEffort.effort, "high")
+    }
+
+    @MainActor
+    func testAppModelRefreshPortfolioAndRequestsPersistAndHydrateFromCache() async throws {
+        StubProtocol.handler = { req in
+            if req.url?.path == "/fleet/api/requests" {
+                let payload = Data(#"""
+                {
+                  "counts": { "total": 1, "waitingOnYou": 1 },
+                  "items": [ { "id": "req_cached", "summary": "Check iOS release", "stage": "waiting_on_you" } ]
+                }
+                """#.utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+            }
+            let payload = Data(#"""
+            {
+              "at": "2026-12-10T01:00:00Z",
+              "totals": { "projects": 1, "running": 2 },
+              "projects": [
+                {
+                  "id": "openagi",
+                  "name": "openAGI",
+                  "pinned": true,
+                  "priority": "HIGH",
+                  "stage": "moving_forward",
+                  "stageReason": "2 running",
+                  "headline": "2 agents working",
+                  "counts": { "running": 2, "total": 2 }
+                }
+              ]
+            }
+            """#.utf8)
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
         }
 
         let app = AppModel(
@@ -213,7 +445,9 @@ final class FleetPortfolioTests: XCTestCase {
             chatDirectory: directory
         )
         await app.refreshPortfolio(force: true)
+        await app.refreshRequests(force: true)
         XCTAssertEqual(app.latestFleetPortfolio?.projects.first?.name, "openAGI")
+        XCTAssertEqual(app.latestFleetRequests?.requests.first?.id, "req_cached")
 
         let relaunched = AppModel(
             credentials: credentials,
@@ -224,16 +458,21 @@ final class FleetPortfolioTests: XCTestCase {
         )
         XCTAssertEqual(relaunched.latestFleetPortfolio?.projects.first?.name, "openAGI")
         XCTAssertEqual(relaunched.latestFleetPortfolio?.projects.first?.priority, "HIGH")
+        XCTAssertEqual(relaunched.latestFleetRequests?.requests.first?.id, "req_cached")
     }
 
-    func testBoardSnapshotMergesPinnedZeroSessionProjectsAndResolvesPRLinks() throws {
+    func testBoardSnapshotThreeStageDerivationIgnoresBogusStalledAndFiltersWaitingCI() throws {
         let portfolio = FleetPortfolio(
-            totals: FleetPortfolioTotals(projects: 2, threads: 3, running: 1, needsYou: 1),
+            totals: FleetPortfolioTotals(projects: 4, threads: 6, running: 1, waitingCi: 1, needsYou: 1),
             projects: [
+                // 1. Pinned project with open decision + open PR -> Waiting on You
                 FleetPortfolioProject(
                     id: "openagi",
                     name: "openagi",
                     repo: "spencer/openAGI",
+                    stage: "waiting_on_you",
+                    stageReason: "1 decision waiting on you",
+                    approvedDone: false,
                     headline: "Waiting on release approval",
                     counts: FleetPortfolioCounts(running: 1, waitingCi: 0, needsYou: 1, total: 2),
                     openQuestions: [
@@ -246,12 +485,55 @@ final class FleetPortfolioTests: XCTestCase {
                         FleetPortfolioPR(ref: "#77", number: 77, title: "iOS board", state: "OPEN", ciStatus: "passing")
                     ]
                 ),
+                // 2. Waiting on CI + bogus historical stalled=4 (NO real blocked!) -> Moving Forward, blockedCount == 0
+                FleetPortfolioProject(
+                    id: "ci-runner",
+                    name: "CIRunner",
+                    repo: "spencer/ci-runner",
+                    stage: "moving_forward",
+                    approvedDone: false,
+                    counts: FleetPortfolioCounts(running: 0, waitingCi: 1, stalled: 4, total: 5),
+                    waitingCiItems: [
+                        FleetPortfolioWaitingCIItem(
+                            threadKey: "paseo:ci-1",
+                            title: "Build pipeline PR",
+                            prRef: "spencer/ci-runner#88",
+                            prUrl: "https://github.com/spencer/ci-runner/pull/88",
+                            ciState: "PENDING"
+                        )
+                    ]
+                ),
+                // 3. Real blocker item -> Waiting on You with blockedCount == 1
                 FleetPortfolioProject(
                     id: "infra",
                     name: "Infra",
-                    status: "blocked",
-                    headline: "Runner disk full",
-                    counts: FleetPortfolioCounts(running: 0, stalled: 1, total: 1)
+                    approvedDone: false,
+                    counts: FleetPortfolioCounts(running: 0, stalled: 1, total: 1, blocked: 1),
+                    blockedItems: [
+                        FleetPortfolioBlockedItem(
+                            threadKey: "paseo:infra-1",
+                            title: "Runner host",
+                            state: "infra-blocked",
+                            reason: "Runner disk full",
+                            recommendedAction: "Free disk space on Mac runner"
+                        )
+                    ]
+                ),
+                // 4. Approved 100% Done with no active work -> 100% Done
+                FleetPortfolioProject(
+                    id: "shipped-app",
+                    name: "ShippedApp",
+                    stage: "done",
+                    approvedDone: true,
+                    counts: FleetPortfolioCounts(running: 0, done: 3, total: 3)
+                ),
+                // 5. Claims hub stage="done" WITHOUT approvedDone=true -> MUST NOT be .done!
+                FleetPortfolioProject(
+                    id: "unapproved-done",
+                    name: "UnapprovedDone",
+                    stage: "done",
+                    approvedDone: false,
+                    counts: FleetPortfolioCounts(running: 0, done: 1, total: 1)
                 )
             ]
         )
@@ -273,11 +555,10 @@ final class FleetPortfolioTests: XCTestCase {
               "themes": []
             },
             {
-              "id": "pinned-quiet",
-              "name": "PinnedQuiet",
+              "id": "pinned-idle",
+              "name": "PinnedIdle",
               "pinned": true,
               "priority": "HIGH",
-              "monitoringHeadline": "All green",
               "counts": { "running": 0, "idle": 0, "sleeping": 0, "total": 0 },
               "needsYouCount": 0,
               "themes": []
@@ -289,25 +570,55 @@ final class FleetPortfolioTests: XCTestCase {
 
         let board = ProjectStatusBoardSnapshot.build(portfolio: portfolio, hierarchy: hierarchy, fleetState: nil)
 
-        // All 3 projects appear (including PinnedQuiet with 0 sessions), deduplicated by key
-        XCTAssertEqual(board.projects.count, 3)
+        XCTAssertEqual(board.projects.count, 6)
         XCTAssertEqual(board.pinnedCount, 2)
-        XCTAssertEqual(board.needsYouCount, 1)
-        XCTAssertEqual(board.workingCount, 1)
+        XCTAssertEqual(board.movingForwardCount, 1)
+        XCTAssertEqual(board.doneCount, 1)
+        XCTAssertEqual(board.waitingOnYouCount, 4)
+        // Bogus stalled=4 on CIRunner is NOT counted; only real blocker on Infra counts!
         XCTAssertEqual(board.blockedCount, 1)
 
-        // Order: pinned + needsYou (openAGI), then pinned quiet (PinnedQuiet), then blocked non-pinned (Infra)
-        XCTAssertEqual(board.projects.map(\.name), ["openAGI", "PinnedQuiet", "Infra"])
-        XCTAssertEqual(board.projects[0].status, .needsYou)
-        XCTAssertEqual(board.projects[0].openPrs.first?.url?.absoluteString, "https://github.com/spencer/openAGI/pull/77")
-        XCTAssertEqual(board.projects[1].status, .quiet)
-        XCTAssertEqual(board.projects[1].isPinned, true)
-        XCTAssertEqual(board.projects[2].status, .blocked)
+        let byName = Dictionary(uniqueKeysWithValues: board.projects.map { ($0.name, $0) })
+
+        // openAGI: pinned + Waiting on You + GitHub PR URL resolved
+        let openagi = try XCTUnwrap(byName["openAGI"])
+        XCTAssertEqual(openagi.stage, .waitingOnYou)
+        XCTAssertTrue(openagi.isPinned)
+        XCTAssertEqual(openagi.openPrs.first?.url?.absoluteString, "https://github.com/spencer/openAGI/pull/77")
+
+        // PinnedIdle: pinned with 0 sessions -> Waiting on You (NEVER "Quiet"!)
+        let pinnedIdle = try XCTUnwrap(byName["PinnedIdle"])
+        XCTAssertEqual(pinnedIdle.stage, .waitingOnYou)
+        XCTAssertTrue(pinnedIdle.isPinned)
+        XCTAssertFalse(pinnedIdle.stageReason.lowercased().hasPrefix("quiet"))
+
+        // CIRunner: Moving Forward, blockedCount == 0 despite stalled == 4, hasWaitingCI == true
+        let ciRunner = try XCTUnwrap(byName["CIRunner"])
+        XCTAssertEqual(ciRunner.stage, .movingForward)
+        XCTAssertEqual(ciRunner.blockedCount, 0)
+        XCTAssertTrue(ciRunner.hasWaitingCI)
+        XCTAssertEqual(ciRunner.waitingCiItems.first?.githubURL?.absoluteString, "https://github.com/spencer/ci-runner/pull/88")
+
+        // Infra: real blocker
+        let infra = try XCTUnwrap(byName["Infra"])
+        XCTAssertEqual(infra.stage, .waitingOnYou)
+        XCTAssertEqual(infra.blockedCount, 1)
+        XCTAssertEqual(infra.blockedItems.first?.reason, "Runner disk full")
+
+        // ShippedApp: approvedDone == true -> .done
+        let shipped = try XCTUnwrap(byName["ShippedApp"])
+        XCTAssertEqual(shipped.stage, .done)
+        XCTAssertTrue(shipped.approvedDone)
+
+        // UnapprovedDone: hubStage == "done" but approvedDone == false -> .waitingOnYou!
+        let unapproved = try XCTUnwrap(byName["UnapprovedDone"])
+        XCTAssertEqual(unapproved.stage, .waitingOnYou)
 
         // Filters & search
-        XCTAssertEqual(board.filtered(by: .pinned, query: "").map(\.name), ["openAGI", "PinnedQuiet"])
-        XCTAssertEqual(board.filtered(by: .needsYou, query: "").map(\.name), ["openAGI"])
-        XCTAssertEqual(board.filtered(by: .blocked, query: "").map(\.name), ["Infra"])
+        XCTAssertEqual(board.filtered(by: .pinned, query: "").map(\.name), ["openAGI", "PinnedIdle"])
+        XCTAssertEqual(board.filtered(by: .movingForward, query: "").map(\.name), ["CIRunner"])
+        XCTAssertEqual(board.filtered(by: .waitingCI, query: "").map(\.name), ["CIRunner"])
+        XCTAssertEqual(board.filtered(by: .done, query: "").map(\.name), ["ShippedApp"])
         XCTAssertEqual(board.filtered(by: .all, query: "disk").map(\.name), ["Infra"])
         XCTAssertEqual(board.filtered(by: .all, query: "#77").map(\.name), ["openAGI"])
     }

@@ -2466,6 +2466,7 @@ public struct FleetProjectGroup: Codable, Sendable, Equatable, Identifiable {
     public var supervisorTitle: String
     public var repo: String?
     public var pinned: Bool
+    public var approvedDone: Bool?
     public var priority: String?
     public var deadlineAt: String?
     public var goal: String?
@@ -2478,7 +2479,7 @@ public struct FleetProjectGroup: Codable, Sendable, Equatable, Identifiable {
     public var themes: [FleetThemeGroup]
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, supervisorTitle, repo, pinned, priority, deadlineAt, goal, monitoringHeadline, counts, needsYouCount, prSummary, activeWork, schedules, themes
+        case id, name, supervisorTitle, repo, pinned, approvedDone, priority, deadlineAt, goal, monitoringHeadline, counts, needsYouCount, prSummary, activeWork, schedules, themes
     }
 
     public init(from decoder: Decoder) throws {
@@ -2489,6 +2490,7 @@ public struct FleetProjectGroup: Codable, Sendable, Equatable, Identifiable {
         supervisorTitle = c.lenient(String.self, .supervisorTitle) ?? "\(resolvedName) Supervisor"
         repo = c.lenient(String.self, .repo)
         pinned = c.lenient(Bool.self, .pinned) ?? false
+        approvedDone = c.lenient(Bool.self, .approvedDone)
         priority = c.lenient(String.self, .priority)
         deadlineAt = c.lenient(String.self, .deadlineAt)
         goal = c.lenient(String.self, .goal)

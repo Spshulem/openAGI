@@ -1,50 +1,91 @@
 import SupervisorChannelsKit
 import SwiftUI
 
-enum ProjectBoardStatus: String, Equatable, Hashable, Sendable {
-    case needsYou
-    case blocked
-    case working
-    case waitingCI
-    case quiet
+// MARK: - 3-Stage Project Lifecycle Model
+
+/// Spencer's 3-stage project lifecycle model:
+/// - `waitingOnYou`: pending decisions, real blockers, or idle/pinned work not yet approved 100% done
+/// - `movingForward`: agents actively executing, CI checks running, or open PRs/active work advancing
+/// - `done`: ONLY when `approvedDone == true` and nothing pending/blocked/running
+enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
+    case waitingOnYou = "waiting_on_you"
+    case movingForward = "moving_forward"
+    case done = "done"
 
     var label: String {
         switch self {
-        case .needsYou: return "Needs You"
-        case .blocked: return "Blocked"
-        case .working: return "Working"
-        case .waitingCI: return "Waiting CI"
-        case .quiet: return "Quiet"
+        case .waitingOnYou: return "Waiting on You"
+        case .movingForward: return "Moving Forward"
+        case .done: return "100% Done"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .waitingOnYou: return "Waiting on You"
+        case .movingForward: return "Moving Forward"
+        case .done: return "100% Done"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .needsYou: return "exclamationmark.circle.fill"
-        case .blocked: return "exclamationmark.triangle.fill"
-        case .working: return "bolt.fill"
-        case .waitingCI: return "clock.fill"
-        case .quiet: return "moon.zzz"
+        case .waitingOnYou: return "exclamationmark.circle.fill"
+        case .movingForward: return "bolt.fill"
+        case .done: return "checkmark.circle.fill"
+        }
+    }
+
+    /// Higher number = higher urgency when sorting rows within a tier.
+    var urgencyRank: Int {
+        switch self {
+        case .waitingOnYou: return 3
+        case .movingForward: return 2
+        case .done: return 1
+        }
+    }
+
+    static func fromHubStage(_ raw: String?) -> ProjectBoardStage? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "waiting_on_you", "waiting-on-you", "waitingonyou",
+             "needs_you", "needs-you", "needsyou", "attention", "needs_decision",
+             "blocked", "error", "red", "failed", "infra-blocked":
+            return .waitingOnYou
+        case "moving_forward", "moving-forward", "movingforward",
+             "working", "running", "active", "in_progress", "in-progress",
+             "waiting_ci", "waiting-ci", "waitingci", "ci":
+            return .movingForward
+        case "done", "100_done", "100-done", "approved_done", "approved-done", "completed":
+            return .done
+        default:
+            return nil
         }
     }
 }
 
-enum ProjectBoardFilter: String, CaseIterable, Identifiable, Sendable {
+enum ProjectBoardFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
     case all = "All"
     case pinned = "Pinned"
-    case needsYou = "Needs You"
-    case working = "Working"
-    case blocked = "Blocked"
+    case waitingOnYou = "Waiting on You"
+    case movingForward = "Moving Forward"
+    case waitingCI = "Waiting CI"
+    case done = "100% Done"
 
     var id: String { rawValue }
 }
 
 struct ProjectBoardPR: Identifiable, Equatable, Sendable {
     let id: String
+    let ref: String?
     let label: String
     let title: String?
     let url: URL?
     let ciStatus: String?
+    let threadKey: String?
 }
 
 struct ProjectBoardDecision: Identifiable, Equatable, Sendable {
@@ -59,8 +100,10 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
     let name: String
     let repo: String?
     let isPinned: Bool
+    let approvedDone: Bool
     let priority: String?
-    let status: ProjectBoardStatus
+    let stage: ProjectBoardStage
+    let stageReason: String
     let headline: String?
     let activeGoal: String?
     let nextAction: String?
@@ -72,6 +115,10 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
     let openPrs: [ProjectBoardPR]
     let openPrCount: Int
     let decisions: [ProjectBoardDecision]
+    let blockedItems: [FleetPortfolioBlockedItem]
+    let waitingCiItems: [FleetPortfolioWaitingCIItem]
+    let activeWork: [FleetPortfolioActiveWork]
+    let threads: [FleetPortfolioThread]
     let latestActivityAt: Date?
 
     var priorityRank: Int {
@@ -92,33 +139,101 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
         return upper
     }
 
+    var totalNeedsYou: Int {
+        max(needsYouCount, decisions.count)
+    }
+
+    var hasWaitingCI: Bool {
+        if waitingCiCount > 0 || !waitingCiItems.isEmpty { return true }
+        return openPrs.contains { Self.isPendingCIState($0.ciStatus) }
+    }
+
     var isWorking: Bool {
-        runningCount > 0 || status == .working
+        stage == .movingForward || runningCount > 0
     }
 
     var isBlocked: Bool {
-        blockedCount > 0 || status == .blocked
+        blockedCount > 0 || !blockedItems.isEmpty
     }
 
     var needsAttention: Bool {
-        needsYouCount > 0 || status == .needsYou
+        stage == .waitingOnYou
+    }
+
+    var compactCountsSummary: String {
+        var parts: [String] = []
+        if totalNeedsYou > 0 {
+            parts.append("\(totalNeedsYou) decision\(totalNeedsYou == 1 ? "" : "s")")
+        }
+        if blockedCount > 0 {
+            parts.append("\(blockedCount) blocked")
+        }
+        if runningCount > 0 {
+            parts.append("\(runningCount) running")
+        }
+        if waitingCiCount > 0 {
+            parts.append("\(waitingCiCount) CI")
+        } else if openPrCount > 0 && parts.count < 2 {
+            parts.append("\(openPrCount) PR\(openPrCount == 1 ? "" : "s")")
+        }
+        if parts.isEmpty {
+            if approvedDone && stage == .done { return "Approved done" }
+            if totalThreads > 0 { return "\(totalThreads) chat\(totalThreads == 1 ? "" : "s")" }
+            return "No active agent"
+        }
+        return parts.prefix(2).joined(separator: " · ")
+    }
+
+    static func isPendingCIState(_ state: String?) -> Bool {
+        guard let s = state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty else {
+            return false
+        }
+        return s.contains("pend") || s.contains("run") || s.contains("queue") || s.contains("progress") || s == "waiting"
+    }
+
+    static func isFailingCIState(_ state: String?) -> Bool {
+        guard let s = state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty else {
+            return false
+        }
+        return s.contains("fail") || s.contains("error") || s == "red"
+    }
+
+    static func isRunningThreadState(_ state: String?) -> Bool {
+        let s = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return s == "running" || s == "local-verify" || s == "initializing"
+    }
+
+    static func isWaitingCIThreadState(_ state: String?) -> Bool {
+        let s = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return s == "waiting-ci" || s == "waiting_ci"
+    }
+
+    /// Real blocker thread states ONLY (never historical `idle-no-pr` or generic `stalled`).
+    static func isRealBlockedThreadState(_ state: String?) -> Bool {
+        let s = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return s == "infra-blocked" || s == "failed" || s == "error" || s == "blocked" || s == "stopped" || s == "pr-not-ready"
     }
 }
 
 struct ProjectStatusBoardSnapshot: Equatable, Sendable {
     let projects: [ProjectBoardItem]
     let pinnedCount: Int
-    let workingCount: Int
-    let needsYouCount: Int
+    let waitingOnYouCount: Int
+    let movingForwardCount: Int
+    let waitingCiCount: Int
+    let doneCount: Int
     let blockedCount: Int
+    let needsYouCount: Int
+    let runningAgentsCount: Int
 
     func count(for filter: ProjectBoardFilter) -> Int {
         switch filter {
         case .all: return projects.count
         case .pinned: return pinnedCount
-        case .needsYou: return needsYouCount
-        case .working: return workingCount
-        case .blocked: return blockedCount
+        case .waitingOnYou: return waitingOnYouCount
+        case .movingForward: return movingForwardCount
+        case .waitingCI: return projects.filter(\.hasWaitingCI).count
+        case .done: return doneCount
         }
     }
 
@@ -129,25 +244,138 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 switch filter {
                 case .all: return true
                 case .pinned: return item.isPinned
-                case .needsYou: return item.needsAttention
-                case .working: return item.isWorking
-                case .blocked: return item.isBlocked
+                case .waitingOnYou: return item.stage == .waitingOnYou
+                case .movingForward: return item.stage == .movingForward
+                case .waitingCI: return item.hasWaitingCI
+                case .done: return item.stage == .done
                 }
             }()
             guard matchesFilter else { return false }
             guard !trimmed.isEmpty else { return true }
             if item.name.lowercased().contains(trimmed) { return true }
+            if item.stageReason.lowercased().contains(trimmed) { return true }
             if let repo = item.repo?.lowercased(), repo.contains(trimmed) { return true }
             if let headline = item.headline?.lowercased(), headline.contains(trimmed) { return true }
             if let goal = item.activeGoal?.lowercased(), goal.contains(trimmed) { return true }
             if let next = item.nextAction?.lowercased(), next.contains(trimmed) { return true }
             if item.decisions.contains(where: { $0.title.lowercased().contains(trimmed) }) { return true }
+            if item.blockedItems.contains(where: { b in
+                b.title.lowercased().contains(trimmed)
+                    || (b.reason?.lowercased().contains(trimmed) ?? false)
+                    || (b.prRef?.lowercased().contains(trimmed) ?? false)
+            }) { return true }
+            if item.waitingCiItems.contains(where: { ci in
+                ci.title.lowercased().contains(trimmed)
+                    || (ci.prRef?.lowercased().contains(trimmed) ?? false)
+            }) { return true }
             if item.openPrs.contains(where: {
                 $0.label.lowercased().contains(trimmed)
+                    || ($0.ref?.lowercased().contains(trimmed) ?? false)
                     || ($0.title?.lowercased().contains(trimmed) ?? false)
             }) { return true }
             return false
         }
+    }
+
+    /// Derives Spencer's exact 3-stage lifecycle for a project.
+    /// `.done` is ONLY returned when `approvedDone == true` and nothing is pending, blocked, or running.
+    static func deriveStage(
+        hubStage: String?,
+        approvedDone: Bool,
+        isPinned: Bool,
+        needsYou: Int,
+        decisionsCount: Int,
+        blockedCount: Int,
+        running: Int,
+        waitingCI: Int,
+        hasOpenPRs: Bool,
+        activeWorkCount: Int
+    ) -> ProjectBoardStage {
+        if needsYou > 0 || decisionsCount > 0 {
+            return .waitingOnYou
+        }
+        if blockedCount > 0 {
+            return .waitingOnYou
+        }
+        if running > 0 || waitingCI > 0 {
+            return .movingForward
+        }
+        if approvedDone {
+            return .done
+        }
+        if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
+            if explicit == .done {
+                // Never allow an unapproved project to appear 100% Done.
+                return .waitingOnYou
+            }
+            if explicit == .movingForward {
+                return .movingForward
+            }
+            return .waitingOnYou
+        }
+        if isPinned {
+            return .waitingOnYou
+        }
+        if hasOpenPRs || activeWorkCount > 0 {
+            return .movingForward
+        }
+        return .waitingOnYou
+    }
+
+    static func synthesizeStageReason(
+        explicitReason: String?,
+        stage: ProjectBoardStage,
+        isPinned: Bool,
+        approvedDone: Bool,
+        decisions: [ProjectBoardDecision],
+        blockedItems: [FleetPortfolioBlockedItem],
+        waitingCiItems: [FleetPortfolioWaitingCIItem],
+        openPrs: [ProjectBoardPR],
+        activeGoal: String?,
+        runningCount: Int,
+        waitingCiCount: Int,
+        blockedCount: Int,
+        headline: String?
+    ) -> String {
+        if let explicit = nonEmpty(explicitReason) {
+            return explicit
+        }
+        if let firstDecision = decisions.first {
+            return firstDecision.title
+        }
+        if let firstBlock = blockedItems.first {
+            let detail = nonEmpty(firstBlock.reason) ?? firstBlock.title
+            return "Blocked: \(detail)"
+        }
+        if blockedCount > 0 {
+            return "\(blockedCount) blocker\(blockedCount == 1 ? "" : "s") need attention"
+        }
+        if runningCount > 0 {
+            if let goal = nonEmpty(activeGoal) { return goal }
+            return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
+        }
+        if let firstCI = waitingCiItems.first {
+            if let ref = firstCI.shortPrRef {
+                return "Waiting on CI · \(ref)"
+            }
+            return "Waiting on CI · \(firstCI.title)"
+        }
+        if waitingCiCount > 0 {
+            return "\(waitingCiCount) check\(waitingCiCount == 1 ? "" : "s") waiting on CI"
+        }
+        if stage == .done && approvedDone {
+            return "Confirmed 100% done"
+        }
+        if let firstPR = openPrs.first {
+            return "Open PR · \(firstPR.label)"
+        }
+        if isPinned {
+            return "Pinned · no active agent — needs direction or confirm done"
+        }
+        if let h = nonEmpty(headline), !h.lowercased().hasPrefix("quiet") {
+            return h
+        }
+        return "No active agent — needs direction or confirm 100% done"
     }
 
     static func build(
@@ -160,7 +388,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var name: String
             var repo: String?
             var isPinned: Bool = false
+            var approvedDone: Bool = false
             var priority: String?
+            var explicitStage: String?
+            var explicitStageReason: String?
             var explicitStatus: String?
             var explicitHeadline: String?
             var monitoringHeadline: String?
@@ -170,7 +401,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var runningCount: Int = 0
             var waitingCiCount: Int = 0
             var needsYouCount: Int = 0
-            var blockedCount: Int = 0
+            var explicitBlockedCount: Int? = nil
             var totalThreads: Int = 0
             var reportedOpenPrCount: Int = 0
             var fallbackThreadTitle: String?
@@ -180,6 +411,14 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var seenDecisionIDs: Set<String> = []
             var prs: [ProjectBoardPR] = []
             var seenPRKeys: Set<String> = []
+            var blockedItems: [FleetPortfolioBlockedItem] = []
+            var seenBlockedKeys: Set<String> = []
+            var waitingCiItems: [FleetPortfolioWaitingCIItem] = []
+            var seenWaitingCiKeys: Set<String> = []
+            var activeWork: [FleetPortfolioActiveWork] = []
+            var seenActiveWorkIDs: Set<String> = []
+            var threads: [FleetPortfolioThread] = []
+            var seenThreadKeys: Set<String> = []
 
             mutating func preferName(_ candidate: String) {
                 let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,7 +451,14 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 ))
             }
 
-            mutating func addPR(ref: String?, number: Int?, title: String?, explicitURL: String?, ciStatus: String?) {
+            mutating func addPR(
+                ref: String?,
+                number: Int?,
+                title: String?,
+                explicitURL: String?,
+                ciStatus: String?,
+                threadKey: String? = nil
+            ) {
                 let trimmedRef = (ref ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let effectiveRef: String? = {
                     if !trimmedRef.isEmpty { return trimmedRef }
@@ -240,11 +486,36 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 guard !dedupeKey.isEmpty, seenPRKeys.insert(dedupeKey).inserted else { return }
                 prs.append(ProjectBoardPR(
                     id: dedupeKey,
+                    ref: effectiveRef,
                     label: label,
                     title: ProjectStatusBoardSnapshot.nonEmpty(title),
                     url: resolvedURL,
-                    ciStatus: ProjectStatusBoardSnapshot.nonEmpty(ciStatus)
+                    ciStatus: ProjectStatusBoardSnapshot.nonEmpty(ciStatus),
+                    threadKey: ProjectStatusBoardSnapshot.nonEmpty(threadKey)
                 ))
+            }
+
+            mutating func addBlockedItem(_ item: FleetPortfolioBlockedItem) {
+                let key = (item.threadKey ?? item.prRef ?? item.id).lowercased()
+                guard !key.isEmpty, seenBlockedKeys.insert(key).inserted else { return }
+                blockedItems.append(item)
+            }
+
+            mutating func addWaitingCIItem(_ item: FleetPortfolioWaitingCIItem) {
+                let key = (item.prRef ?? item.threadKey ?? item.id).lowercased()
+                guard !key.isEmpty, seenWaitingCiKeys.insert(key).inserted else { return }
+                waitingCiItems.append(item)
+            }
+
+            mutating func addActiveWork(_ item: FleetPortfolioActiveWork) {
+                guard !item.id.isEmpty, seenActiveWorkIDs.insert(item.id).inserted else { return }
+                activeWork.append(item)
+            }
+
+            mutating func addThread(_ item: FleetPortfolioThread) {
+                let k = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty, seenThreadKeys.insert(k).inserted else { return }
+                threads.append(item)
             }
         }
 
@@ -279,7 +550,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 var draft = ensureDraft(key: resolved.key, display: resolved.display)
                 if draft.repo == nil, let r = nonEmpty(proj.repo) { draft.repo = r }
                 if proj.pinned == true { draft.isPinned = true }
+                if proj.approvedDone == true { draft.approvedDone = true }
                 if draft.priority == nil, let p = nonEmpty(proj.priority) { draft.priority = p }
+                if draft.explicitStage == nil, let st = nonEmpty(proj.stage) { draft.explicitStage = st }
+                if draft.explicitStageReason == nil, let sr = nonEmpty(proj.stageReason) { draft.explicitStageReason = sr }
                 if draft.explicitStatus == nil, let s = nonEmpty(proj.status) { draft.explicitStatus = s }
                 if draft.explicitHeadline == nil, let h = nonEmpty(proj.headline) { draft.explicitHeadline = h }
                 if draft.goal == nil, let g = nonEmpty(proj.goal) { draft.goal = g }
@@ -288,8 +562,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 draft.waitingCiCount = max(draft.waitingCiCount, proj.counts.waitingCi)
                 let portfolioNeedsYou = max(proj.counts.needsYou + proj.counts.orphanedNeedsHuman, proj.openQuestions.count)
                 draft.needsYouCount = max(draft.needsYouCount, portfolioNeedsYou)
-                let portfolioBlocked = max(proj.counts.blocked ?? 0, proj.counts.stalled)
-                draft.blockedCount = max(draft.blockedCount, portfolioBlocked)
+                // Real blocked count ONLY (NEVER historical `idle-no-pr` `stalled`!).
+                if let explicitBlocked = proj.counts.blocked {
+                    draft.explicitBlockedCount = max(draft.explicitBlockedCount ?? 0, explicitBlocked)
+                }
                 draft.totalThreads = max(draft.totalThreads, max(proj.counts.total, proj.threads.count))
                 if let reportedPRs = proj.counts.openPrs {
                     draft.reportedOpenPrCount = max(draft.reportedOpenPrCount, reportedPRs)
@@ -302,11 +578,20 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 for q in proj.openQuestions {
                     draft.addDecision(id: q.id, title: q.title, threadKey: q.threadKey, kind: q.kind)
                     if let prRef = nonEmpty(q.prRef) {
-                        draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil)
+                        draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil, threadKey: q.threadKey)
                     }
                 }
 
+                for blocker in proj.blockedItems ?? [] {
+                    draft.addBlockedItem(blocker)
+                }
+
+                for ciItem in proj.waitingCiItems ?? [] {
+                    draft.addWaitingCIItem(ciItem)
+                }
+
                 for work in proj.activeWork {
+                    draft.addActiveWork(work)
                     if draft.activeGoal == nil, let g = nonEmpty(work.goal) {
                         draft.activeGoal = g
                     }
@@ -314,13 +599,19 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                         draft.nextAction = n
                     }
                     if let blocker = nonEmpty(work.blocker) {
-                        draft.blockedCount = max(draft.blockedCount, 1)
-                        if draft.explicitHeadline == nil {
-                            draft.explicitHeadline = "Blocked: \(blocker)"
-                        }
+                        draft.addBlockedItem(FleetPortfolioBlockedItem(
+                            threadKey: work.ownerThreadKey,
+                            title: nonEmpty(work.goal) ?? "Active goal blocked",
+                            prRef: work.prRef,
+                            prUrl: nil,
+                            state: "blocked",
+                            reason: blocker,
+                            recommendedAction: "Inspect blocker or ask Supervisor to unblock",
+                            lastActivityAt: nil
+                        ))
                     }
                     if let prRef = nonEmpty(work.prRef) {
-                        draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil)
+                        draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil, threadKey: work.ownerThreadKey)
                     }
                 }
 
@@ -334,12 +625,35 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                             number: pr.number,
                             title: pr.title,
                             explicitURL: pr.url,
-                            ciStatus: pr.ciStatus
+                            ciStatus: pr.ciStatus,
+                            threadKey: pr.threadKey
                         )
+                        if ProjectBoardItem.isPendingCIState(pr.ciStatus) {
+                            draft.addWaitingCIItem(FleetPortfolioWaitingCIItem(
+                                threadKey: pr.threadKey,
+                                title: nonEmpty(pr.title) ?? pr.shortRef ?? "Waiting on CI",
+                                prRef: pr.ref,
+                                prUrl: pr.url,
+                                ciState: pr.ciStatus ?? "PENDING",
+                                lastActivityAt: nil
+                            ))
+                        } else if ProjectBoardItem.isFailingCIState(pr.ciStatus) {
+                            draft.addBlockedItem(FleetPortfolioBlockedItem(
+                                threadKey: pr.threadKey,
+                                title: nonEmpty(pr.title) ?? pr.shortRef ?? "PR CI Failing",
+                                prRef: pr.ref,
+                                prUrl: pr.url,
+                                state: "ci-failed",
+                                reason: "CI failing on \(pr.shortRef ?? "PR")",
+                                recommendedAction: "Inspect failing CI checks or ask Supervisor to fix",
+                                lastActivityAt: nil
+                            ))
+                        }
                     }
                 }
 
                 for th in proj.threads {
+                    draft.addThread(th)
                     if let iso = nonEmpty(th.lastActivityAt) {
                         draft.recordActivity(CachedISO8601Parser.parse(iso))
                     }
@@ -347,7 +661,28 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                         draft.fallbackThreadTitle = title
                     }
                     if let prRef = nonEmpty(th.prRef) {
-                        draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil)
+                        draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil, threadKey: th.key)
+                    }
+                    if ProjectBoardItem.isWaitingCIThreadState(th.state) {
+                        draft.addWaitingCIItem(FleetPortfolioWaitingCIItem(
+                            threadKey: th.key,
+                            title: nonEmpty(th.title) ?? th.key,
+                            prRef: th.prRef,
+                            prUrl: nil,
+                            ciState: "PENDING",
+                            lastActivityAt: th.lastActivityAt
+                        ))
+                    } else if ProjectBoardItem.isRealBlockedThreadState(th.state), !th.muted, (proj.blockedItems ?? []).isEmpty {
+                        draft.addBlockedItem(FleetPortfolioBlockedItem(
+                            threadKey: th.key,
+                            title: nonEmpty(th.title) ?? th.key,
+                            prRef: th.prRef,
+                            prUrl: nil,
+                            state: th.state,
+                            reason: nonEmpty(th.reason) ?? "Session \(th.state ?? "blocked")",
+                            recommendedAction: "Inspect session or ask Supervisor to unblock",
+                            lastActivityAt: th.lastActivityAt
+                        ))
                     }
                 }
 
@@ -362,6 +697,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 var draft = ensureDraft(key: resolved.key, display: resolved.display)
                 if draft.repo == nil, let r = nonEmpty(proj.repo) { draft.repo = r }
                 if proj.pinned { draft.isPinned = true }
+                if proj.approvedDone == true { draft.approvedDone = true }
                 if draft.priority == nil, let p = nonEmpty(proj.priority) { draft.priority = p }
                 if draft.monitoringHeadline == nil, let h = nonEmpty(proj.monitoringHeadline) { draft.monitoringHeadline = h }
                 if draft.goal == nil, let g = nonEmpty(proj.goal) { draft.goal = g }
@@ -373,15 +709,25 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 if let prSummary = proj.prSummary {
                     draft.reportedOpenPrCount = max(draft.reportedOpenPrCount, prSummary.open)
                     if prSummary.blocked > 0 || prSummary.ciFailing > 0 {
-                        draft.blockedCount = max(draft.blockedCount, prSummary.blocked + prSummary.ciFailing)
+                        let prBlockTotal = prSummary.blocked + prSummary.ciFailing
+                        draft.explicitBlockedCount = max(draft.explicitBlockedCount ?? 0, prBlockTotal)
                     }
                 }
 
                 if let activeWork = proj.activeWork {
                     if activeWork.blocked > 0 {
-                        draft.blockedCount = max(draft.blockedCount, activeWork.blocked)
+                        draft.explicitBlockedCount = max(draft.explicitBlockedCount ?? 0, activeWork.blocked)
                     }
                     for item in activeWork.items {
+                        draft.addActiveWork(FleetPortfolioActiveWork(
+                            id: item.id,
+                            goal: item.goal,
+                            nextAction: item.nextAction,
+                            prRef: item.prRef,
+                            state: item.state,
+                            blocker: item.blocker,
+                            urgency: item.urgency
+                        ))
                         if draft.activeGoal == nil, let g = nonEmpty(item.goal) {
                             draft.activeGoal = g
                         }
@@ -432,35 +778,63 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 )
                 draft.needsYouCount = max(draft.needsYouCount, draft.decisions.count)
                 if let prRef = nonEmpty(card.prRef) {
-                    draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil)
+                    draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: card.prUrl, ciStatus: card.ciState, threadKey: card.threadKey)
                 }
                 drafts[resolved.key] = draft
             }
 
             let threads = fleetState.snapshot?.threads ?? []
             if !threads.isEmpty {
-                var threadTotalsByKey: [String: (running: Int, waitingCi: Int, blocked: Int, total: Int)] = [:]
+                var threadTotalsByKey: [String: (running: Int, waitingCi: Int, total: Int)] = [:]
                 for thread in threads {
                     guard let resolved = canonicalKey(explicit: thread.project, repo: thread.repo, workspace: thread.workspace) else { continue }
                     var draft = ensureDraft(key: resolved.key, display: resolved.display)
                     if draft.repo == nil, let r = nonEmpty(thread.repo) { draft.repo = r }
                     draft.recordActivity(thread.lastActivityAt)
 
-                    var counts = threadTotalsByKey[resolved.key] ?? (0, 0, 0, 0)
+                    let threadTitle = SupervisorFormat.name(thread).trimmingCharacters(in: .whitespacesAndNewlines)
+                    draft.addThread(FleetPortfolioThread(
+                        key: thread.key,
+                        title: threadTitle.isEmpty ? thread.key : threadTitle,
+                        state: thread.state,
+                        reason: thread.reason,
+                        prRef: thread.pr?.ref,
+                        hasOpenQuestion: false,
+                        muted: false,
+                        lastActivityAt: nil
+                    ))
+
+                    var counts = threadTotalsByKey[resolved.key] ?? (0, 0, 0)
                     counts.total += 1
                     let st = (thread.state ?? "").lowercased()
-                    if thread.live || st == "running" || st == "local-verify" || st == "initializing" {
+                    if thread.live || ProjectBoardItem.isRunningThreadState(st) {
                         counts.running += 1
-                    } else if st == "waiting-ci" {
+                    } else if ProjectBoardItem.isWaitingCIThreadState(st) {
                         counts.waitingCi += 1
-                    } else if st == "infra-blocked" || st == "failed" || st == "error" || st == "stalled" || st == "pr-not-ready" {
-                        counts.blocked += 1
+                        draft.addWaitingCIItem(FleetPortfolioWaitingCIItem(
+                            threadKey: thread.key,
+                            title: threadTitle.isEmpty ? thread.key : threadTitle,
+                            prRef: thread.pr?.ref,
+                            prUrl: thread.pr?.url,
+                            ciState: thread.pr?.ci?.state ?? "PENDING",
+                            lastActivityAt: nil
+                        ))
+                    } else if ProjectBoardItem.isRealBlockedThreadState(st) {
+                        draft.addBlockedItem(FleetPortfolioBlockedItem(
+                            threadKey: thread.key,
+                            title: threadTitle.isEmpty ? thread.key : threadTitle,
+                            prRef: thread.pr?.ref,
+                            prUrl: thread.pr?.url,
+                            state: thread.state,
+                            reason: nonEmpty(thread.reason) ?? "Session \(thread.state ?? "blocked")",
+                            recommendedAction: "Inspect session or ask Supervisor to unblock",
+                            lastActivityAt: nil
+                        ))
                     }
                     threadTotalsByKey[resolved.key] = counts
 
-                    if draft.fallbackThreadTitle == nil {
-                        let name = SupervisorFormat.name(thread).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !name.isEmpty { draft.fallbackThreadTitle = name }
+                    if draft.fallbackThreadTitle == nil && !threadTitle.isEmpty {
+                        draft.fallbackThreadTitle = threadTitle
                     }
 
                     if let pr = thread.pr {
@@ -471,8 +845,30 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                 number: nil,
                                 title: pr.title,
                                 explicitURL: pr.url,
-                                ciStatus: pr.ci?.state
+                                ciStatus: pr.ci?.state,
+                                threadKey: thread.key
                             )
+                            if ProjectBoardItem.isPendingCIState(pr.ci?.state) {
+                                draft.addWaitingCIItem(FleetPortfolioWaitingCIItem(
+                                    threadKey: thread.key,
+                                    title: nonEmpty(pr.title) ?? threadTitle,
+                                    prRef: pr.ref,
+                                    prUrl: pr.url,
+                                    ciState: pr.ci?.state ?? "PENDING",
+                                    lastActivityAt: nil
+                                ))
+                            } else if ProjectBoardItem.isFailingCIState(pr.ci?.state) {
+                                draft.addBlockedItem(FleetPortfolioBlockedItem(
+                                    threadKey: thread.key,
+                                    title: nonEmpty(pr.title) ?? threadTitle,
+                                    prRef: pr.ref,
+                                    prUrl: pr.url,
+                                    state: "ci-failed",
+                                    reason: "CI failing on \(pr.ref ?? "PR")",
+                                    recommendedAction: "Inspect failing CI check or ask Supervisor to fix",
+                                    lastActivityAt: nil
+                                ))
+                            }
                         }
                     }
 
@@ -483,7 +879,6 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                     guard var draft = drafts[key] else { continue }
                     draft.runningCount = max(draft.runningCount, counts.running)
                     draft.waitingCiCount = max(draft.waitingCiCount, counts.waitingCi)
-                    draft.blockedCount = max(draft.blockedCount, counts.blocked)
                     draft.totalThreads = max(draft.totalThreads, counts.total)
                     drafts[key] = draft
                 }
@@ -491,21 +886,31 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         }
 
         let items: [ProjectBoardItem] = drafts.values.compactMap { draft in
+            let realBlockedCount = draft.explicitBlockedCount ?? draft.blockedItems.count
+            let effectiveBlockedCount = max(realBlockedCount, draft.blockedItems.count)
+            let effectiveWaitingCiCount = max(draft.waitingCiCount, draft.waitingCiItems.count)
+
             let hasActivity = draft.totalThreads > 0
                 || draft.runningCount > 0
-                || draft.waitingCiCount > 0
+                || effectiveWaitingCiCount > 0
                 || draft.needsYouCount > 0
-                || draft.blockedCount > 0
+                || effectiveBlockedCount > 0
                 || draft.activeGoal != nil
                 || !draft.prs.isEmpty
+                || draft.approvedDone
             guard draft.isPinned || hasActivity else { return nil }
 
-            let status = resolveStatus(
-                explicit: draft.explicitStatus,
+            let stage = deriveStage(
+                hubStage: draft.explicitStage ?? draft.explicitStatus,
+                approvedDone: draft.approvedDone,
+                isPinned: draft.isPinned,
                 needsYou: draft.needsYouCount,
-                blocked: draft.blockedCount,
+                decisionsCount: draft.decisions.count,
+                blockedCount: effectiveBlockedCount,
                 running: draft.runningCount,
-                waitingCi: draft.waitingCiCount
+                waitingCI: effectiveWaitingCiCount,
+                hasOpenPRs: !draft.prs.isEmpty,
+                activeWorkCount: draft.activeWork.count
             )
 
             let headline: String? = {
@@ -518,6 +923,22 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 return draft.fallbackThemeName
             }()
 
+            let stageReason = synthesizeStageReason(
+                explicitReason: draft.explicitStageReason,
+                stage: stage,
+                isPinned: draft.isPinned,
+                approvedDone: draft.approvedDone,
+                decisions: draft.decisions,
+                blockedItems: draft.blockedItems,
+                waitingCiItems: draft.waitingCiItems,
+                openPrs: draft.prs,
+                activeGoal: draft.activeGoal ?? draft.goal,
+                runningCount: draft.runningCount,
+                waitingCiCount: effectiveWaitingCiCount,
+                blockedCount: effectiveBlockedCount,
+                headline: headline
+            )
+
             let openPrCount = max(draft.prs.count, draft.reportedOpenPrCount)
 
             return ProjectBoardItem(
@@ -525,72 +946,61 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 name: draft.name,
                 repo: draft.repo,
                 isPinned: draft.isPinned,
+                approvedDone: draft.approvedDone,
                 priority: draft.priority,
-                status: status,
+                stage: stage,
+                stageReason: stageReason,
                 headline: headline,
                 activeGoal: draft.activeGoal ?? draft.goal,
                 nextAction: draft.nextAction,
                 runningCount: draft.runningCount,
-                waitingCiCount: draft.waitingCiCount,
-                needsYouCount: draft.needsYouCount,
-                blockedCount: draft.blockedCount,
+                waitingCiCount: effectiveWaitingCiCount,
+                needsYouCount: max(draft.needsYouCount, draft.decisions.count),
+                blockedCount: effectiveBlockedCount,
                 totalThreads: draft.totalThreads,
                 openPrs: draft.prs,
                 openPrCount: openPrCount,
                 decisions: draft.decisions,
+                blockedItems: draft.blockedItems,
+                waitingCiItems: draft.waitingCiItems,
+                activeWork: draft.activeWork,
+                threads: draft.threads,
                 latestActivityAt: draft.latestActivityAt
             )
         }.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-            if lhs.needsAttention != rhs.needsAttention { return lhs.needsAttention }
-            if lhs.needsYouCount != rhs.needsYouCount { return lhs.needsYouCount > rhs.needsYouCount }
-            if lhs.isBlocked != rhs.isBlocked { return lhs.isBlocked }
+            if lhs.stage.urgencyRank != rhs.stage.urgencyRank { return lhs.stage.urgencyRank > rhs.stage.urgencyRank }
+            if lhs.totalNeedsYou != rhs.totalNeedsYou { return lhs.totalNeedsYou > rhs.totalNeedsYou }
+            if lhs.blockedCount != rhs.blockedCount { return lhs.blockedCount > rhs.blockedCount }
             if lhs.priorityRank != rhs.priorityRank { return lhs.priorityRank > rhs.priorityRank }
             if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
             if lhs.waitingCiCount != rhs.waitingCiCount { return lhs.waitingCiCount > rhs.waitingCiCount }
-            if lhs.totalThreads != rhs.totalThreads { return lhs.totalThreads > rhs.totalThreads }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
+        let pinnedCount = items.filter(\.isPinned).count
+        let waitingOnYouCount = items.filter { $0.stage == .waitingOnYou }.count
+        let movingForwardCount = items.filter { $0.stage == .movingForward }.count
+        let doneCount = items.filter { $0.stage == .done }.count
+        let blockedTotal = items.reduce(0) { $0 + $1.blockedCount }
+        let needsYouTotal = items.reduce(0) { $0 + $1.totalNeedsYou }
+        let waitingCiTotal = items.reduce(0) { $0 + $1.waitingCiCount }
+        let runningAgentsTotal = items.reduce(0) { $0 + $1.runningCount }
+
         return ProjectStatusBoardSnapshot(
             projects: items,
-            pinnedCount: items.filter(\.isPinned).count,
-            workingCount: items.filter(\.isWorking).count,
-            needsYouCount: items.filter(\.needsAttention).count,
-            blockedCount: items.filter(\.isBlocked).count
+            pinnedCount: pinnedCount,
+            waitingOnYouCount: waitingOnYouCount,
+            movingForwardCount: movingForwardCount,
+            waitingCiCount: waitingCiTotal,
+            doneCount: doneCount,
+            blockedCount: blockedTotal,
+            needsYouCount: needsYouTotal,
+            runningAgentsCount: runningAgentsTotal
         )
     }
 
-    private static func resolveStatus(
-        explicit: String?,
-        needsYou: Int,
-        blocked: Int,
-        running: Int,
-        waitingCi: Int
-    ) -> ProjectBoardStatus {
-        if needsYou > 0 { return .needsYou }
-        if let raw = nonEmpty(explicit)?.lowercased().replacingOccurrences(of: "-", with: "_") {
-            switch raw {
-            case "needs_you", "needs_human", "attention", "waiting_user": return .needsYou
-            case "blocked", "stalled", "failed", "error", "infra_blocked": return .blocked
-            case "working", "running", "active", "in_progress": return .working
-            case "waiting_ci", "ci", "checks": return .waitingCI
-            case "quiet", "idle", "done":
-                if blocked > 0 { return .blocked }
-                if running > 0 { return .working }
-                if waitingCi > 0 { return .waitingCI }
-                return .quiet
-            default: break
-            }
-        }
-        if blocked > 0 && running == 0 { return .blocked }
-        if running > 0 { return .working }
-        if waitingCi > 0 { return .waitingCI }
-        if blocked > 0 { return .blocked }
-        return .quiet
-    }
-
-    private static func nonEmpty(_ value: String?) -> String? {
+    static func nonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
@@ -598,10 +1008,13 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
     }
 }
 
+// MARK: - Compact 3-Stage Projects Status Board View
+
 struct ProjectsStatusBoardView: View {
     var embedded: Bool = false
     var onSelectProject: ((String) -> Void)? = nil
     var onOpenNeedsYou: ((String?, String?) -> Void)? = nil
+    var onOpenThread: ((String) -> Void)? = nil
 
     @Environment(AppModel.self) private var model
     @Environment(\.appCanvas) private var canvas
@@ -610,6 +1023,7 @@ struct ProjectsStatusBoardView: View {
 
     @State private var selectedFilter: ProjectBoardFilter = .all
     @State private var searchText: String = ""
+    @State private var inspectedProjectID: String? = nil
 
     private var snapshot: ProjectStatusBoardSnapshot {
         ProjectStatusBoardSnapshot.build(
@@ -625,6 +1039,11 @@ struct ProjectsStatusBoardView: View {
             && model.latestFleetState == nil
     }
 
+    private var inspectedProject: ProjectBoardItem? {
+        guard let id = inspectedProjectID else { return nil }
+        return snapshot.projects.first { $0.id == id }
+    }
+
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
@@ -638,12 +1057,38 @@ struct ProjectsStatusBoardView: View {
                 boardContent(snapshot: currentSnapshot, visibleProjects: visibleProjects)
                     .navigationTitle("Projects")
                     .navigationBarTitleDisplayMode(.inline)
-                    .searchable(text: $searchText, prompt: "Search projects, goals, PRs")
+                    .searchable(text: $searchText, prompt: "Search projects, blockers, PRs")
             }
         }
         .background(canvas)
         .task {
             await refreshBoard(force: false)
+        }
+        .sheet(isPresented: Binding(
+            get: { inspectedProject != nil },
+            set: { if !$0 { inspectedProjectID = nil } }
+        )) {
+            if let item = inspectedProject {
+                ProjectDetailSheet(
+                    item: item,
+                    onOpenProject: { projectName in
+                        inspectedProjectID = nil
+                        openProject(projectName)
+                    },
+                    onOpenNeedsYou: { questionID, threadKey in
+                        inspectedProjectID = nil
+                        openNeedsYou(questionID: questionID, threadKey: threadKey)
+                    },
+                    onOpenThread: { threadKey in
+                        inspectedProjectID = nil
+                        openThread(threadKey)
+                    },
+                    onClose: {
+                        inspectedProjectID = nil
+                    }
+                )
+                .environment(model)
+            }
         }
         .accessibilityIdentifier("projects-status-board")
     }
@@ -653,8 +1098,8 @@ struct ProjectsStatusBoardView: View {
         visibleProjects: [ProjectBoardItem]
     ) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                summaryBar(currentSnapshot)
+            LazyVStack(alignment: .leading, spacing: 10) {
+                summaryStrip(currentSnapshot)
 
                 if embedded {
                     inlineSearchBar
@@ -663,12 +1108,14 @@ struct ProjectsStatusBoardView: View {
                 filterChipsBar(currentSnapshot)
 
                 if isInitialLoading {
-                    loadingPlaceholderCards
+                    loadingPlaceholderRows
                 } else if visibleProjects.isEmpty {
                     emptyBoardState(totalProjects: currentSnapshot.projects.count)
                 } else {
-                    ForEach(visibleProjects) { item in
-                        projectCard(item)
+                    VStack(spacing: 6) {
+                        ForEach(visibleProjects) { item in
+                            compactProjectRow(item)
+                        }
                     }
                 }
             }
@@ -681,47 +1128,107 @@ struct ProjectsStatusBoardView: View {
         }
     }
 
-    private func summaryBar(_ current: ProjectStatusBoardSnapshot) -> some View {
-        HStack(spacing: 8) {
+    // MARK: - Interactive Summary Strip (Waiting CI tappable!)
+
+    private func summaryStrip(_ current: ProjectStatusBoardSnapshot) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                summaryStatText("\(current.pinnedCount) pinned", color: current.pinnedCount > 0 ? Theme.ink : Theme.muted)
-                summaryDot
-                summaryStatText("\(current.workingCount) working", color: current.workingCount > 0 ? accentPalette.color : Theme.muted)
-                summaryDot
-                summaryStatText("\(current.needsYouCount) needs you", color: current.needsYouCount > 0 ? Theme.caution : Theme.muted)
-                summaryDot
-                summaryStatText("\(current.blockedCount) blocked", color: current.blockedCount > 0 ? Theme.alert : Theme.muted)
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+                summaryPill(
+                    label: "Waiting on You",
+                    value: current.waitingOnYouCount,
+                    tint: current.waitingOnYouCount > 0 ? Theme.caution : Theme.muted,
+                    isActive: selectedFilter == .waitingOnYou,
+                    id: "projects-summary-waiting-on-you"
+                ) {
+                    toggleFilter(.waitingOnYou)
+                }
 
-            Spacer(minLength: 4)
+                summaryPill(
+                    label: "Moving Forward",
+                    value: current.movingForwardCount,
+                    tint: current.movingForwardCount > 0 ? accentPalette.color : Theme.muted,
+                    isActive: selectedFilter == .movingForward,
+                    id: "projects-summary-moving-forward"
+                ) {
+                    toggleFilter(.movingForward)
+                }
 
-            if model.isRefreshingPortfolio || model.isRefreshingFleet {
-                ProgressView()
-                    .controlSize(.mini)
+                summaryPill(
+                    label: "Waiting CI",
+                    value: current.waitingCiCount,
+                    tint: current.waitingCiCount > 0 ? Color(red: 0.34, green: 0.65, blue: 1.0) : Theme.muted,
+                    isActive: selectedFilter == .waitingCI,
+                    id: "projects-summary-waiting-ci"
+                ) {
+                    toggleFilter(.waitingCI)
+                }
+
+                summaryPill(
+                    label: "Pinned",
+                    value: current.pinnedCount,
+                    tint: current.pinnedCount > 0 ? Theme.ink : Theme.muted,
+                    isActive: selectedFilter == .pinned,
+                    id: "projects-summary-pinned"
+                ) {
+                    toggleFilter(.pinned)
+                }
+
+                summaryPill(
+                    label: "100% Done",
+                    value: current.doneCount,
+                    tint: current.doneCount > 0 ? Color.green : Theme.muted,
+                    isActive: selectedFilter == .done,
+                    id: "projects-summary-done"
+                ) {
+                    toggleFilter(.done)
+                }
+
+                if model.isRefreshingPortfolio || model.isRefreshingFleet {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .padding(.leading, 4)
+                }
             }
+            .padding(.vertical, 1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-        )
         .accessibilityIdentifier("projects-board-summary")
     }
 
-    private var summaryDot: some View {
-        Text("·")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Theme.muted.opacity(0.6))
+    private func summaryPill(
+        label: String,
+        value: Int,
+        tint: Color,
+        isActive: Bool,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text("\(value)")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(tint)
+                Text(label)
+                    .font(.caption2.weight(isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? Theme.ink : Theme.muted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(isActive ? Theme.surfaceActive : Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                    .strokeBorder(isActive ? tint.opacity(0.55) : Theme.edge, lineWidth: isActive ? 1 : Theme.hairlineWidth)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier(id)
     }
 
-    private func summaryStatText(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption.weight(.medium).monospacedDigit())
-            .foregroundStyle(color)
+    private func toggleFilter(_ filter: ProjectBoardFilter) {
+        withAnimation(.easeOut(duration: 0.15)) {
+            selectedFilter = (selectedFilter == filter) ? .all : filter
+        }
     }
 
     private var inlineSearchBar: some View {
@@ -729,7 +1236,7 @@ struct ProjectsStatusBoardView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: Theme.compactIconSize, weight: .regular))
                 .foregroundStyle(Theme.muted)
-            TextField("Search projects, goals, PRs", text: $searchText)
+            TextField("Search projects, blockers, PRs", text: $searchText)
                 .font(.subheadline)
                 .foregroundStyle(Theme.ink)
                 .textInputAutocapitalization(.never)
@@ -757,7 +1264,7 @@ struct ProjectsStatusBoardView: View {
 
     private func filterChipsBar(_ current: ProjectStatusBoardSnapshot) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ForEach(ProjectBoardFilter.allCases) { filter in
                     let isSelected = selectedFilter == filter
                     let count = current.count(for: filter)
@@ -769,11 +1276,12 @@ struct ProjectsStatusBoardView: View {
                         HStack(spacing: 5) {
                             Text(filter.rawValue)
                                 .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .lineLimit(1)
                             Text("\(count)")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .opacity(isSelected ? 0.9 : 0.7)
                         }
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .foregroundStyle(isSelected ? accentPalette.onAccentColor : Theme.ink)
                         .background(
@@ -788,6 +1296,7 @@ struct ProjectsStatusBoardView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityIdentifier("projects-board-filter-\(filter.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
                 }
             }
@@ -795,248 +1304,147 @@ struct ProjectsStatusBoardView: View {
         }
     }
 
-    private func projectCard(_ item: ProjectBoardItem) -> some View {
-        let statusTint = statusColor(item.status)
-        let showActiveGoalBlock: Bool = {
-            guard let goal = item.activeGoal, !goal.isEmpty else { return false }
-            if let headline = item.headline, headline.caseInsensitiveCompare(goal) == .orderedSame {
-                return item.nextAction != nil
-            }
-            return true
-        }()
+    // MARK: - Compact 1-Line Project Row
 
-        return VStack(alignment: .leading, spacing: 10) {
+    private func compactProjectRow(_ item: ProjectBoardItem) -> some View {
+        let tint = stageColor(item.stage)
+        let showWaitingCIPRs = selectedFilter == .waitingCI && (!item.waitingCiItems.isEmpty || !item.openPrs.isEmpty)
+
+        return VStack(alignment: .leading, spacing: 6) {
             Button {
-                openProject(item.name)
+                inspectedProjectID = item.id
             } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    // Top row: Pin + Project name + Priority + Live Status Pill
+                VStack(alignment: .leading, spacing: 4) {
+                    // Line 1: [Stage Dot] Name [Pin] [Priority] ... [Stage Pill]
                     HStack(alignment: .center, spacing: 6) {
-                        if item.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(accentPalette.color)
-                        }
-                        Text("#\(item.name)")
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 7.5, height: 7.5)
+
+                        Text(item.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.ink)
                             .lineLimit(1)
+
+                        if item.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(accentPalette.color)
+                        }
+
                         if let priority = item.displayPriority {
                             priorityBadge(priority)
                         }
+
                         Spacer(minLength: 6)
-                        statusPill(item.status, tint: statusTint)
+
+                        stagePill(item.stage, tint: tint)
                     }
 
-                    // 1-2 line live status headline
-                    if let headline = item.headline, !headline.isEmpty {
-                        Text(headline)
-                            .font(.footnote)
-                            .foregroundStyle(Theme.ink.opacity(0.86))
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if let repo = item.repo, !repo.isEmpty {
-                        Text(repo)
+                    // Line 2: [1-line status reason] · [Compact counts]
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(item.stageReason)
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
-                    }
+                            .truncationMode(.tail)
 
-                    // Active work goal / next action
-                    if showActiveGoalBlock {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if let goal = item.activeGoal,
-                               !goal.isEmpty,
-                               item.headline?.caseInsensitiveCompare(goal) != .orderedSame {
-                                HStack(alignment: .top, spacing: 5) {
-                                    Image(systemName: "scope")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(Theme.muted)
-                                        .padding(.top, 2)
-                                    Text(goal)
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.muted)
-                                        .lineLimit(2)
-                                }
-                            }
-                            if let next = item.nextAction, !next.isEmpty {
-                                HStack(alignment: .top, spacing: 5) {
-                                    Image(systemName: "arrow.right.circle")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(accentPalette.color)
-                                        .padding(.top, 2)
-                                    Text("Next: \(next)")
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.muted)
-                                        .lineLimit(2)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
+                        Spacer(minLength: 6)
 
-                    // Metrics row + activity age + chevron
-                    HStack(spacing: 8) {
-                        metricsStrip(item)
-                        Spacer(minLength: 4)
-                        if let age = relativeAge(item.latestActivityAt) {
-                            Text(age)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(Theme.muted)
-                        }
+                        Text(item.compactCountsSummary)
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(item.totalNeedsYou > 0 ? Theme.caution : (item.blockedCount > 0 ? Theme.alert : Theme.muted))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
                         Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.muted.opacity(0.65))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Theme.muted.opacity(0.6))
                     }
                 }
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
 
-            // Pending decision quick-jump row (separate button so tap targets never conflict)
-            if let firstDecision = item.decisions.first {
-                Button {
-                    openNeedsYou(questionID: firstDecision.id, threadKey: firstDecision.threadKey)
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(Theme.caution)
-                        Text(firstDecision.title)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                        if item.decisions.count > 1 {
-                            Text("+\(item.decisions.count - 1)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(Theme.caution)
-                        }
-                        Spacer(minLength: 4)
-                        Text("Review")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.caution)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Theme.caution)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.caution.opacity(0.11), in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                            .strokeBorder(Theme.caution.opacity(0.32), lineWidth: Theme.hairlineWidth)
-                    )
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-            }
-
-            // Tappable GitHub PR chips
-            if !item.openPrs.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(item.openPrs) { pr in
-                            prChip(pr)
-                        }
-                    }
-                }
+            // When filtered to Waiting CI, surface clickable GitHub PR links right on the row!
+            if showWaitingCIPRs {
+                waitingCIPRStrip(item)
             }
         }
-        .padding(13)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                 .strokeBorder(
-                    item.needsAttention ? Theme.caution.opacity(0.35) : Theme.edge,
+                    item.stage == .waitingOnYou && (item.totalNeedsYou > 0 || item.blockedCount > 0)
+                        ? tint.opacity(0.32)
+                        : Theme.edge,
                     lineWidth: Theme.hairlineWidth
                 )
         )
         .accessibilityIdentifier("projects-board-card-\(item.id)")
     }
 
-    @ViewBuilder
-    private func metricsStrip(_ item: ProjectBoardItem) -> some View {
-        let parts = metricSegments(item)
-        if parts.isEmpty {
-            Text(item.totalThreads > 0 ? "\(item.totalThreads) chats" : "No active threads")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(Theme.muted)
-        } else {
+    private func waitingCIPRStrip(_ item: ProjectBoardItem) -> some View {
+        let ciRefs = Set(item.waitingCiItems.compactMap { $0.prRef?.lowercased() })
+        let extraPendingPRs = item.openPrs.filter { pr in
+            let refKey = (pr.ref ?? "").lowercased()
+            return !ciRefs.contains(refKey) && (ProjectBoardItem.isPendingCIState(pr.ciStatus) || item.waitingCiItems.isEmpty)
+        }
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
-                    if index > 0 {
-                        Text("·")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.muted.opacity(0.5))
-                    }
-                    Text(part.text)
-                        .font(.caption2.weight(part.emphasized ? .semibold : .regular).monospacedDigit())
-                        .foregroundStyle(part.color)
+                ForEach(item.waitingCiItems) { ci in
+                    waitingCIChip(ci)
+                }
+                ForEach(extraPendingPRs) { pr in
+                    prLinkChip(pr)
                 }
             }
-            .lineLimit(1)
         }
-    }
-
-    private func metricSegments(_ item: ProjectBoardItem) -> [(text: String, color: Color, emphasized: Bool)] {
-        var out: [(String, Color, Bool)] = []
-        if item.runningCount > 0 {
-            out.append(("\(item.runningCount) running", accentPalette.color, true))
-        }
-        if item.waitingCiCount > 0 {
-            out.append(("\(item.waitingCiCount) CI", Color(red: 0.34, green: 0.65, blue: 1.0), false))
-        }
-        if item.needsYouCount > 0 {
-            out.append(("\(item.needsYouCount) needs you", Theme.caution, true))
-        }
-        if item.blockedCount > 0 {
-            out.append(("\(item.blockedCount) blocked", Theme.alert, true))
-        }
-        if item.openPrCount > 0 {
-            out.append(("\(item.openPrCount) \(item.openPrCount == 1 ? "PR" : "PRs")", Theme.muted, false))
-        }
-        return out
-    }
-
-    private func priorityBadge(_ priority: String) -> some View {
-        let tint: Color = {
-            switch priority {
-            case "ASAP", "P0", "URGENT", "CRITICAL": return Theme.alert
-            case "HIGH", "P1": return Theme.caution
-            default: return Theme.muted
-            }
-        }()
-        return Text(priority)
-            .font(.system(size: 9.5, weight: .bold))
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-    }
-
-    private func statusPill(_ status: ProjectBoardStatus, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: status.systemImage)
-                .font(.system(size: 9, weight: .semibold))
-            Text(status.label)
-                .font(.caption2.weight(.semibold))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .foregroundStyle(tint)
-        .background(tint.opacity(0.14), in: Capsule())
     }
 
     @ViewBuilder
-    private func prChip(_ pr: ProjectBoardPR) -> some View {
+    private func waitingCIChip(_ ci: FleetPortfolioWaitingCIItem) -> some View {
+        let ciBlue = Color(red: 0.34, green: 0.65, blue: 1.0)
+        let label = HStack(spacing: 4) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(ciBlue)
+            Text(ci.shortPrRef ?? ci.title)
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+            if ci.githubURL != nil {
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(ciBlue)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(ciBlue.opacity(0.11), in: Capsule())
+        .overlay(Capsule().strokeBorder(ciBlue.opacity(0.3), lineWidth: Theme.hairlineWidth))
+
+        if let url = ci.githubURL {
+            Link(destination: url) { label }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+        } else if let tk = ci.threadKey {
+            Button { openThread(tk) } label: { label }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+        } else {
+            label.fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    @ViewBuilder
+    private func prLinkChip(_ pr: ProjectBoardPR) -> some View {
         let label = HStack(spacing: 4) {
             Image(systemName: "arrow.triangle.pull")
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(prCIColor(pr.ciStatus))
+                .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
             Text(pr.label)
                 .font(.caption2.weight(.medium).monospacedDigit())
                 .foregroundStyle(Theme.ink)
@@ -1048,67 +1456,78 @@ struct ProjectsStatusBoardView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
         .background(Theme.surfaceFill, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
 
         if let url = pr.url {
-            Link(destination: url) {
-                label
-            }
-            .buttonStyle(.plain)
+            Link(destination: url) { label }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
         } else {
-            label
+            label.fixedSize(horizontal: true, vertical: false)
         }
     }
 
-    private func statusColor(_ status: ProjectBoardStatus) -> Color {
-        switch status {
-        case .needsYou: return Theme.caution
-        case .blocked: return Theme.alert
-        case .working: return accentPalette.color
-        case .waitingCI: return Color(red: 0.34, green: 0.65, blue: 1.0)
-        case .quiet: return Theme.muted
+    private func priorityBadge(_ priority: String) -> some View {
+        let tint: Color = {
+            switch priority {
+            case "ASAP", "P0", "URGENT", "CRITICAL": return Theme.alert
+            case "HIGH", "P1": return Theme.caution
+            default: return Theme.muted
+            }
+        }()
+        return Text(priority)
+            .font(.system(size: 9, weight: .bold))
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .foregroundStyle(tint)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func stagePill(_ stage: ProjectBoardStage, tint: Color) -> some View {
+        HStack(spacing: 3.5) {
+            Image(systemName: stage.systemImage)
+                .font(.system(size: 8.5, weight: .semibold))
+            Text(stage.shortLabel)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 2.5)
+        .foregroundStyle(tint)
+        .background(tint.opacity(0.14), in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func stageColor(_ stage: ProjectBoardStage) -> Color {
+        switch stage {
+        case .waitingOnYou: return Theme.caution
+        case .movingForward: return accentPalette.color
+        case .done: return Color.green
         }
     }
 
-    private func prCIColor(_ ciStatus: String?) -> Color {
-        switch (ciStatus ?? "").lowercased() {
-        case "passing", "success", "green": return accentPalette.color
-        case "failing", "failure", "error", "red": return Theme.alert
-        case "pending", "running", "in_progress": return Theme.caution
-        default: return Theme.muted
-        }
-    }
-
-    private func relativeAge(_ date: Date?) -> String? {
-        guard let date else { return nil }
-        let minutes = max(0, Int(Date().timeIntervalSince(date) / 60))
-        return RelativeTime.compact(minutes: minutes)
-    }
-
-    private var loadingPlaceholderCards: some View {
-        VStack(spacing: 10) {
-            ForEach(0..<4, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: 8) {
+    private var loadingPlaceholderRows: some View {
+        VStack(spacing: 8) {
+            ForEach(0..<5, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         RoundedRectangle(cornerRadius: 4)
                             .fill(Theme.surfaceFill)
-                            .frame(width: 130, height: 14)
+                            .frame(width: 120, height: 13)
                         Spacer()
                         RoundedRectangle(cornerRadius: 8)
                             .fill(Theme.surfaceFill)
-                            .frame(width: 68, height: 18)
+                            .frame(width: 82, height: 18)
                     }
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Theme.surfaceFill)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 12)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(Theme.surfaceFill)
-                        .frame(width: 160, height: 10)
+                        .frame(height: 11)
                 }
-                .padding(14)
+                .padding(12)
                 .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
@@ -1124,7 +1543,7 @@ struct ProjectsStatusBoardView: View {
             Image(systemName: totalProjects == 0 ? "folder" : "line.3.horizontal.decrease.circle")
                 .font(.title2)
                 .foregroundStyle(Theme.muted)
-            Text(totalProjects == 0 ? "No active or pinned projects yet" : "No projects match this filter")
+            Text(totalProjects == 0 ? "No active or pinned projects yet" : "No projects match \"\(selectedFilter.rawValue)\"")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(Theme.ink)
             Text(totalProjects == 0
@@ -1180,9 +1599,830 @@ struct ProjectsStatusBoardView: View {
         model.selectedTab = .chat
     }
 
+    private func openThread(_ threadKey: String) {
+        if let onOpenThread {
+            onOpenThread(threadKey)
+            return
+        }
+        model.requestedDirectConversationThreadKey = threadKey
+        model.requestedChatThread = .supervisor
+        model.selectedTab = .chat
+    }
+
     private func refreshBoard(force: Bool) async {
         async let portfolioSync: Void = model.refreshPortfolio(force: force)
         async let fleetSync: Void = model.refreshFleet(force: force)
         _ = await (portfolioSync, fleetSync)
+    }
+}
+
+// MARK: - Inline Project Detail Sheet (Stay on Board)
+
+struct ProjectDetailSheet: View {
+    let item: ProjectBoardItem
+    let onOpenProject: (String) -> Void
+    let onOpenNeedsYou: (String?, String?) -> Void
+    let onOpenThread: (String) -> Void
+    let onClose: () -> Void
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.appCanvas) private var canvas
+    @Environment(\.themeAccentPalette) private var accentPalette
+
+    @State private var supervisorPromptDraft: String = ""
+    @State private var sentConfirmation: String? = nil
+    @State private var busyCardIDs: Set<String> = []
+    @State private var actionFeedback: String? = nil
+
+    private var isUpdatingMeta: Bool {
+        model.updatingProjectNames.contains(item.name.lowercased())
+    }
+
+    private var stageColor: Color {
+        switch item.stage {
+        case .waitingOnYou: return Theme.caution
+        case .movingForward: return accentPalette.color
+        case .done: return Color.green
+        }
+    }
+
+    private var liveCardsForProject: [SupervisorCard] {
+        guard let state = model.latestFleetState else { return [] }
+        let allCards = SupervisorFormat.resolvedCards(state)
+        let targetKey = item.id.lowercased()
+        let knownDecisionIDs = Set(item.decisions.map(\.id))
+        let knownThreadKeys = Set(item.threads.map(\.key))
+        return allCards.filter { card in
+            if knownDecisionIDs.contains(card.id) { return true }
+            if let qid = card.questionId, knownDecisionIDs.contains(qid) { return true }
+            if let tk = card.threadKey, knownThreadKeys.contains(tk) { return true }
+            if card.threadKeys.contains(where: { knownThreadKeys.contains($0) }) { return true }
+            let norm = SupervisorChannelGrouping.normalizeProject(
+                explicit: card.project,
+                repo: card.repo,
+                workspace: card.workspace
+            ).lowercased()
+            return norm == targetKey
+        }
+    }
+
+    private var orphanedDecisions: [ProjectBoardDecision] {
+        let liveIDs = Set(liveCardsForProject.flatMap { [$0.id, $0.questionId].compactMap { $0 } })
+        return item.decisions.filter { !liveIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        headerCard
+                        actionButtonsRow
+
+                        if let feedback = actionFeedback {
+                            Text(feedback)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(accentPalette.color)
+                        }
+
+                        if !liveCardsForProject.isEmpty || !orphanedDecisions.isEmpty {
+                            pendingDecisionsSection
+                        }
+
+                        if !item.blockedItems.isEmpty {
+                            blockedItemsSection
+                        }
+
+                        if !item.waitingCiItems.isEmpty || !item.openPrs.isEmpty {
+                            waitingCIAndPRsSection
+                        }
+
+                        if !item.activeWork.isEmpty {
+                            activeGoalsSection
+                        }
+
+                        if !item.threads.isEmpty {
+                            agentChatsSection
+                        }
+
+                        if liveCardsForProject.isEmpty && orphanedDecisions.isEmpty
+                            && item.blockedItems.isEmpty && item.waitingCiItems.isEmpty
+                            && item.openPrs.isEmpty && item.threads.isEmpty {
+                            emptyDetailCard
+                        }
+                    }
+                    .padding(.horizontal, Theme.gutter)
+                    .padding(.top, 12)
+                    .padding(.bottom, 16)
+                }
+
+                Rectangle()
+                    .fill(Theme.edge)
+                    .frame(height: Theme.hairlineWidth)
+
+                messageSupervisorBar
+            }
+            .background(canvas)
+            .navigationTitle("#\(item.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", action: onClose)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .accessibilityIdentifier("project-detail-sheet")
+    }
+
+    // MARK: - Header & Actions
+
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Circle().fill(stageColor).frame(width: 8, height: 8)
+                Text("#\(item.name)")
+                    .font(.headline)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                if item.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentPalette.color)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    Image(systemName: item.stage.systemImage)
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(item.stage.label)
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(stageColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(stageColor.opacity(0.14), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            if let repo = item.repo, !repo.isEmpty {
+                Text(repo)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+            }
+
+            Text(item.stageReason)
+                .font(.subheadline)
+                .foregroundStyle(Theme.ink.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    private var actionButtonsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        let ok = await model.updateProjectMeta(name: item.name, pinned: !item.isPinned)
+                        if ok {
+                            actionFeedback = item.isPinned ? "Unpinned #\(item.name)" : "Pinned #\(item.name)"
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: item.isPinned ? "pin.slash" : "pin.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(item.isPinned ? "Unpin" : "Pin")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(item.isPinned ? accentPalette.color : Theme.ink)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(isUpdatingMeta)
+                .accessibilityIdentifier("project-detail-pin-button")
+
+                Button {
+                    Task {
+                        let nextDone = !item.approvedDone
+                        let ok = await model.updateProjectMeta(name: item.name, approvedDone: nextDone)
+                        if ok {
+                            actionFeedback = nextDone ? "Marked #\(item.name) 100% Done" : "Reopened #\(item.name)"
+                        }
+                    }
+                } label: {
+                    let tint: Color = item.approvedDone ? Theme.caution : Color.green
+                    HStack(spacing: 5) {
+                        Image(systemName: item.approvedDone ? "arrow.uturn.backward" : "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(item.approvedDone ? "Reopen" : "Mark 100% Done")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            .strokeBorder(tint.opacity(0.35), lineWidth: Theme.hairlineWidth)
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(isUpdatingMeta)
+                .accessibilityIdentifier("project-detail-done-button")
+
+                Button {
+                    onOpenProject(item.name)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("Open #\(item.name)")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "arrow.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(accentPalette.onAccentColor)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(accentPalette.color, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("project-detail-open-channel-button")
+
+                if isUpdatingMeta {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+        }
+    }
+
+    // MARK: - Pending Decisions
+
+    private var pendingDecisionsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader(
+                title: "Pending Decisions (\(liveCardsForProject.count + orphanedDecisions.count))",
+                icon: "exclamationmark.circle.fill",
+                tint: Theme.caution
+            )
+
+            ForEach(liveCardsForProject) { card in
+                liveDecisionCard(card)
+            }
+
+            ForEach(orphanedDecisions) { decision in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(decision.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.ink)
+                    HStack(spacing: 8) {
+                        Button("Review in #needs-you") {
+                            onOpenNeedsYou(decision.id, decision.threadKey)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.caution)
+                        .buttonStyle(.plain)
+
+                        if let tk = decision.threadKey, !tk.isEmpty {
+                            Button("Open Chat") {
+                                onOpenThread(tk)
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(accentPalette.color)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                        .strokeBorder(Theme.caution.opacity(0.3), lineWidth: Theme.hairlineWidth)
+                )
+            }
+        }
+    }
+
+    private func liveDecisionCard(_ card: SupervisorCard) -> some View {
+        let isBusy = busyCardIDs.contains(card.id)
+        let title = card.decisionHeadline ?? card.headline
+        let quickAction: SupervisorCardAction? = {
+            if let primary = card.primaryAction, !primary.destructive, primary.requiresInput != true {
+                return primary
+            }
+            return nil
+        }()
+
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let fact = card.decisionFact ?? card.summary, !fact.isEmpty {
+                Text(fact)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 8) {
+                if let action = quickAction {
+                    Button {
+                        Task { await executeCardAction(card: card, action: action) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isBusy {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(action.label)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(accentPalette.onAccentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(accentPalette.color, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+
+                Button {
+                    onOpenNeedsYou(card.questionId ?? card.id, card.threadKey)
+                } label: {
+                    Text("Review")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.caution)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Theme.caution.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
+                    Button {
+                        onOpenThread(tk)
+                    } label: {
+                        Text("Open Chat")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.ink)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Theme.surfaceFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.caution.opacity(0.32), lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    private func executeCardAction(card: SupervisorCard, action: SupervisorCardAction) async {
+        guard !busyCardIDs.contains(card.id) else { return }
+        busyCardIDs.insert(card.id)
+        defer { busyCardIDs.remove(card.id) }
+        do {
+            let result = try await model.client.fleetActCard(
+                id: card.id,
+                op: action.op,
+                value: action.value,
+                confirmed: false
+            )
+            if let fresh = result.state {
+                model.latestFleetState = fresh
+            }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Sent \"\(action.label)\" ✓"
+        } catch {
+            actionFeedback = "Couldn't send action — tap Review to answer in #needs-you."
+        }
+    }
+
+    // MARK: - What's Blocked
+
+    private var blockedItemsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader(
+                title: "What's Blocked (\(item.blockedItems.count))",
+                icon: "exclamationmark.octagon.fill",
+                tint: Theme.alert
+            )
+            ForEach(item.blockedItems) { blocker in
+                blockedItemCard(blocker)
+            }
+        }
+    }
+
+    private func blockedItemCard(_ blocker: FleetPortfolioBlockedItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Text(blocker.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if let st = blocker.state, !st.isEmpty {
+                    Text(st)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Theme.alert)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.alert.opacity(0.13), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            if let reason = blocker.reason, !reason.isEmpty {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(Theme.ink.opacity(0.86))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let rec = blocker.recommendedAction, !rec.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                        .padding(.top, 2)
+                    Text(rec)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    if let url = blocker.githubURL {
+                        Link(destination: url) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.pull")
+                                    .font(.caption2.weight(.semibold))
+                                Text(blocker.shortPrRef ?? "PR")
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color(red: 0.34, green: 0.65, blue: 1.0).opacity(0.12), in: Capsule())
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if let tk = blocker.threadKey, !tk.isEmpty {
+                        Button {
+                            onOpenThread(tk)
+                        } label: {
+                            Text("Open Chat")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Theme.surfaceFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Button {
+                        let detail = blocker.reason.map { " (\($0))" } ?? ""
+                        sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+                    } label: {
+                        Text("Ask Supervisor to Unblock")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentPalette.onAccentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(accentPalette.color, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.alert.opacity(0.07), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.alert.opacity(0.28), lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    // MARK: - Waiting on CI & Open PRs
+
+    private var waitingCIAndPRsSection: some View {
+        let ciBlue = Color(red: 0.34, green: 0.65, blue: 1.0)
+        let ciRefs = Set(item.waitingCiItems.compactMap { $0.prRef?.lowercased() })
+        let remainingPRs = item.openPrs.filter { pr in
+            let key = (pr.ref ?? "").lowercased()
+            return key.isEmpty || !ciRefs.contains(key)
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionHeader(
+                title: "Waiting on CI & Open PRs (\(item.waitingCiItems.count + remainingPRs.count))",
+                icon: "arrow.triangle.pull",
+                tint: ciBlue
+            )
+
+            ForEach(item.waitingCiItems) { ci in
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ciBlue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ci.shortPrRef ?? ci.title)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Text("\(ci.title) · \((ci.ciState ?? "pending").lowercased())")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if let url = ci.githubURL {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.subheadline)
+                                .foregroundStyle(ciBlue)
+                        }
+                    }
+                    if let tk = ci.threadKey, !tk.isEmpty {
+                        Button("Chat") { onOpenThread(tk) }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                        .strokeBorder(ciBlue.opacity(0.28), lineWidth: Theme.hairlineWidth)
+                )
+            }
+
+            ForEach(remainingPRs) { pr in
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.pull")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(prCIColor(pr.ciStatus))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pr.label)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        if let title = pr.title, !title.isEmpty {
+                            Text(title)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if let ci = pr.ciStatus, !ci.isEmpty {
+                        Text(ci.lowercased())
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(prCIColor(ci))
+                    }
+                    if let url = pr.url {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.subheadline)
+                                .foregroundStyle(ciBlue)
+                        }
+                    }
+                    if let tk = pr.threadKey, !tk.isEmpty {
+                        Button("Chat") { onOpenThread(tk) }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+            }
+        }
+    }
+
+    // MARK: - Active Goals & Agent Chats
+
+    private var activeGoalsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader(title: "Active Goals (\(item.activeWork.count))", icon: "scope", tint: accentPalette.color)
+            ForEach(item.activeWork) { work in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(work.goal)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.ink)
+                    if let next = work.nextAction, !next.isEmpty {
+                        Text("Next: \(next)")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    if let tk = work.ownerThreadKey, !tk.isEmpty {
+                        Button("Open Agent Chat →") { onOpenThread(tk) }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+            }
+        }
+    }
+
+    private var agentChatsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(title: "Agent Chats (\(item.threads.count))", icon: "terminal", tint: Theme.muted)
+            ForEach(Array(item.threads.prefix(8))) { thread in
+                Button {
+                    onOpenThread(thread.key)
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(ProjectBoardItem.isRunningThreadState(thread.state)
+                                  ? accentPalette.color
+                                  : (ProjectBoardItem.isWaitingCIThreadState(thread.state) ? Color(red: 0.34, green: 0.65, blue: 1.0) : Theme.muted))
+                            .frame(width: 6.5, height: 6.5)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(thread.title ?? thread.key)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            if let st = thread.state, !st.isEmpty {
+                                Text(st)
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.muted)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted.opacity(0.6))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var emptyDetailCard: some View {
+        VStack(spacing: 6) {
+            Image(systemName: item.approvedDone ? "checkmark.seal.fill" : "sparkles")
+                .font(.title3)
+                .foregroundStyle(item.approvedDone ? Color.green : Theme.muted)
+            Text(item.approvedDone ? "Confirmed 100% Done" : "No active agents or open PRs")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+            Text(item.approvedDone
+                 ? "Tap Reopen above if new work starts on this project."
+                 : "Message Supervisor below to kick off work or check status on #\(item.name).")
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
+        .padding(.horizontal, 14)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    // MARK: - Quick Message Supervisor Bar
+
+    private var messageSupervisorBar: some View {
+        let canSend = !supervisorPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            if let sentConfirmation {
+                Text(sentConfirmation)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(accentPalette.color)
+            }
+            HStack(spacing: 8) {
+                TextField("Message Supervisor about #\(item.name)…", text: $supervisorPromptDraft)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.ink)
+                    .submitLabel(.send)
+                    .onSubmit { submitProjectPrompt() }
+                    .accessibilityIdentifier("project-detail-supervisor-input")
+
+                Button {
+                    submitProjectPrompt()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(canSend ? accentPalette.onAccentColor : Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .background(canSend ? accentPalette.color : Theme.surfaceFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityIdentifier("project-detail-supervisor-send")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+        }
+        .padding(.horizontal, Theme.gutter)
+        .padding(.vertical, 10)
+        .background(canvas)
+    }
+
+    private func submitProjectPrompt() {
+        let trimmed = supervisorPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        supervisorPromptDraft = ""
+        sendToSupervisor("[#\(item.name)] \(trimmed)")
+    }
+
+    private func sendToSupervisor(_ text: String) {
+        let supervisorConv = model.conversations.selected(.supervisor)
+        Task {
+            await supervisorConv.send(text)
+        }
+        sentConfirmation = "Sent to Supervisor ✓"
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
+            if sentConfirmation == "Sent to Supervisor ✓" {
+                sentConfirmation = nil
+            }
+        }
+    }
+
+    private func sectionHeader(title: String, icon: String, tint: Color) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+        }
+    }
+
+    private func prCIColor(_ ciStatus: String?) -> Color {
+        if ProjectBoardItem.isFailingCIState(ciStatus) { return Theme.alert }
+        if ProjectBoardItem.isPendingCIState(ciStatus) { return Color(red: 0.34, green: 0.65, blue: 1.0) }
+        switch (ciStatus ?? "").lowercased() {
+        case "passing", "success", "green": return accentPalette.color
+        default: return Theme.muted
+        }
     }
 }
