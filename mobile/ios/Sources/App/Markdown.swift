@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // DESIGN.md's Chat section: "Assistant replies render Markdown -- bold,
 // inline code, fenced code blocks, bullet and numbered lists, links. A reply
@@ -12,12 +13,23 @@ import SwiftUI
 // missing block layer by hand: split the raw text into ordered blocks first,
 // then hand each block's inline text to `AttributedString(markdown:)` for
 // bold/code/link spans only.
-public enum MarkdownBlock: Equatable {
+public struct MarkdownListItem: Equatable, Sendable {
+    public let depth: Int
+    public let text: String
+
+    public init(depth: Int, text: String) {
+        self.depth = depth
+        self.text = text
+    }
+}
+
+public enum MarkdownBlock: Equatable, Sendable {
     case paragraph(String)
     // "## Plan" -- models reach for headings to structure longer replies;
     // shown as bold section text rather than a literal run of #'s.
     case heading(level: Int, text: String)
     case bulletList([String])
+    case nestedBulletList([MarkdownListItem])
     case numberedList([String])
     case blockquote(String)
     case thematicBreak
@@ -26,13 +38,15 @@ public enum MarkdownBlock: Equatable {
 }
 
 public enum MarkdownParser {
-    // Line-based block splitter covering paragraphs, headings, lists,
-    // blockquotes, thematic breaks, GFM pipe tables, and fenced code blocks.
+    // Line-based block splitter covering paragraphs, headings, lists (including
+    // nested indented bullets), blockquotes, thematic breaks, GFM pipe tables,
+    // and fenced code blocks.
     public static func parse(_ text: String) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         let lines = text.components(separatedBy: "\n")
         var paragraphLines: [String] = []
-        var listItems: [String] = []
+        var bulletItems: [MarkdownListItem] = []
+        var orderedItems: [String] = []
         var listIsOrdered = false
 
         func flushParagraph() {
@@ -42,9 +56,19 @@ public enum MarkdownParser {
             paragraphLines.removeAll()
         }
         func flushList() {
-            guard !listItems.isEmpty else { return }
-            blocks.append(listIsOrdered ? .numberedList(listItems) : .bulletList(listItems))
-            listItems.removeAll()
+            if listIsOrdered {
+                guard !orderedItems.isEmpty else { return }
+                blocks.append(.numberedList(orderedItems))
+                orderedItems.removeAll()
+            } else {
+                guard !bulletItems.isEmpty else { return }
+                if bulletItems.contains(where: { $0.depth > 0 }) {
+                    blocks.append(.nestedBulletList(bulletItems))
+                } else {
+                    blocks.append(.bulletList(bulletItems.map(\.text)))
+                }
+                bulletItems.removeAll()
+            }
         }
 
         var index = 0
@@ -110,11 +134,11 @@ public enum MarkdownParser {
                 continue
             }
 
-            if let item = bulletItemText(line) {
+            if let item = bulletItem(rawLine) {
                 flushParagraph()
                 if listIsOrdered { flushList() }
                 listIsOrdered = false
-                listItems.append(item)
+                bulletItems.append(item)
                 index += 1
                 continue
             }
@@ -123,7 +147,7 @@ public enum MarkdownParser {
                 flushParagraph()
                 if !listIsOrdered { flushList() }
                 listIsOrdered = true
-                listItems.append(item)
+                orderedItems.append(item)
                 index += 1
                 continue
             }
@@ -231,9 +255,25 @@ public enum MarkdownParser {
         return text.isEmpty ? nil : (hashes, text)
     }
 
-    private static func bulletItemText(_ line: String) -> String? {
-        for marker in ["- ", "* ", "+ "] where line.hasPrefix(marker) {
-            return String(line.dropFirst(marker.count))
+    private static func bulletItem(_ rawLine: String) -> MarkdownListItem? {
+        var leadingSpaces = 0
+        var idx = rawLine.startIndex
+        while idx < rawLine.endIndex {
+            let ch = rawLine[idx]
+            if ch == " " {
+                leadingSpaces += 1
+            } else if ch == "\t" {
+                leadingSpaces += 2
+            } else {
+                break
+            }
+            idx = rawLine.index(after: idx)
+        }
+        let trimmed = rawLine[idx...]
+        for marker in ["- ", "* ", "+ "] where trimmed.hasPrefix(marker) {
+            let text = String(trimmed.dropFirst(marker.count)).trimmingCharacters(in: .whitespaces)
+            let depth = min(3, leadingSpaces / 2)
+            return MarkdownListItem(depth: depth, text: text)
         }
         return nil
     }
@@ -249,9 +289,115 @@ public enum MarkdownParser {
 
     // Inline-only: bold, italic, inline code spans, and links. Never touches
     // block structure -- that has already been decided above.
-    public static func inline(_ raw: String) -> AttributedString {
+    public static func inline(_ raw: String, codeFontSize: CGFloat? = nil) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: raw, options: options)) ?? AttributedString(raw)
+        guard var parsed = try? AttributedString(markdown: raw, options: options) else {
+            return AttributedString(raw)
+        }
+        let codeBackground = Color(uiColor: UIColor.label.withAlphaComponent(0.13))
+        let codeFont: Font
+        if let codeFontSize {
+            codeFont = Font.system(size: codeFontSize, design: .monospaced)
+        } else {
+            codeFont = Font.system(.footnote, design: .monospaced)
+        }
+        let codeRanges: [Range<AttributedString.Index>] = parsed.runs.compactMap { run in
+            guard run.inlinePresentationIntent?.contains(.code) == true else { return nil }
+            return run.range
+        }
+        for range in codeRanges {
+            parsed[range][AttributeScopes.SwiftUIAttributes.FontAttribute.self] = codeFont
+            parsed[range][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = codeBackground
+        }
+        return parsed
+    }
+}
+
+// Shared message cleanup and collapse rules for full-width user cards and
+// borderless assistant turns across ChatView and FleetConversationView.
+enum ChatMessageDisplay {
+    static let collapseNewlineThreshold = 7
+    static let collapseCharThreshold = 480
+    static let collapsedLineLimit = 6
+    static let collapsedPreviewCharLimit = 420
+
+    // Cleanly unwrap raw `<paseo-system ...>...</paseo-system>` and
+    // `<agent-response ...>...</agent-response>` XML wrappers when present,
+    // preserving the inner readable text.
+    static func unwrapSystemWrappers(_ raw: String) -> String {
+        guard raw.contains("<") else { return raw }
+        var text = raw
+
+        for _ in 0..<2 {
+            let before = text
+            text = text.replacingOccurrences(
+                of: #"(?is)<paseo-system\b[^>]*>([\s\S]*?)</paseo-system>"#,
+                with: "$1",
+                options: .regularExpression
+            )
+            text = text.replacingOccurrences(
+                of: #"(?is)<agent-response\b[^>]*>([\s\S]*?)</agent-response>"#,
+                with: "$1",
+                options: .regularExpression
+            )
+            if text == before { break }
+        }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.range(of: #"^(?is)<(?:paseo-system|agent-response)\b[^>]*>"#, options: .regularExpression) != nil {
+            text = trimmed
+                .replacingOccurrences(
+                    of: #"^(?is)<(?:paseo-system|agent-response)\b[^>]*>"#,
+                    with: "",
+                    options: .regularExpression
+                )
+                .replacingOccurrences(
+                    of: #"(?is)</(?:paseo-system|agent-response)>\s*$"#,
+                    with: "",
+                    options: .regularExpression
+                )
+        }
+
+        if text != raw {
+            text = text
+                .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    static func shouldCollapseUserMessage(_ text: String) -> Bool {
+        if text.count > collapseCharThreshold { return true }
+        var newlineCount = 0
+        for ch in text where ch == "\n" {
+            newlineCount += 1
+            if newlineCount > collapseNewlineThreshold { return true }
+        }
+        return false
+    }
+
+    static func collapsedPreview(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        var preview: String
+        var truncated = false
+        if lines.count > collapsedLineLimit {
+            preview = lines.prefix(collapsedLineLimit).joined(separator: "\n")
+            truncated = true
+        } else {
+            preview = text
+        }
+        if preview.count > collapsedPreviewCharLimit {
+            let endIdx = preview.index(preview.startIndex, offsetBy: collapsedPreviewCharLimit)
+            var slice = String(preview[..<endIdx])
+            if let lastSpace = slice.lastIndex(where: { $0 == " " || $0 == "\n" }),
+               slice.distance(from: slice.startIndex, to: lastSpace) > collapsedPreviewCharLimit / 2 {
+                slice = String(slice[..<lastSpace])
+            }
+            preview = slice
+            truncated = true
+        }
+        let cleaned = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        return truncated ? (cleaned + "…") : cleaned
     }
 }
 
@@ -266,14 +412,21 @@ struct CodeBlockView: View {
     let code: String
 
     var body: some View {
+        let monoSize = (size * 0.82).rounded()
         ScrollView(.horizontal, showsIndicators: false) {
             Text(code)
-                .font(.system(size: (size * 0.8).rounded(), design: .monospaced))
+                .font(.system(size: monoSize, design: .monospaced))
                 .foregroundStyle(Theme.ink)
                 .padding(Theme.Spacing.x3)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.edge)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceFill)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
         .contextMenu {
             Button {
                 UIPasteboard.general.string = code
@@ -291,11 +444,15 @@ struct MarkdownContent: View {
     @Environment(\.chatFontSize) private var size
     let blocks: [MarkdownBlock]
 
+    private var inlineCodeSize: CGFloat {
+        (size * 0.88).rounded()
+    }
+
     var body: some View {
-        // Compact, even rhythm: about 1.4 line height and 10pt between blocks.
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                blockView(block)
+        // Paseo-grade reading rhythm: generous line height and 12pt between blocks.
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { offset, block in
+                blockView(block, isFirst: offset == 0)
             }
         }
         .lineSpacing(MarkdownMetrics.lineSpacing(size))
@@ -304,26 +461,36 @@ struct MarkdownContent: View {
     }
 
     @ViewBuilder
-    private func blockView(_ block: MarkdownBlock) -> some View {
+    private func blockView(_ block: MarkdownBlock, isFirst: Bool) -> some View {
         switch block {
         case .paragraph(let raw):
-            Text(MarkdownParser.inline(raw))
+            Text(MarkdownParser.inline(raw, codeFontSize: inlineCodeSize))
                 .font(chatFont)
                 .foregroundStyle(Theme.ink)
         case .heading(let level, let raw):
-            Text(MarkdownParser.inline(raw))
-                .font(.system(size: MarkdownMetrics.headingSize(level: level, body: size), weight: .semibold))
+            let headingSize = MarkdownMetrics.headingSize(level: level, body: size)
+            let headingCodeSize = (headingSize * 0.88).rounded()
+            Text(MarkdownParser.inline(raw, codeFontSize: headingCodeSize))
+                .font(.system(size: headingSize, weight: .semibold))
                 .foregroundStyle(Theme.ink)
+                .padding(.top, isFirst ? 0 : 6)
         case .bulletList(let items):
-            VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    listRow(marker: "\u{2022}", raw: item)
+                    listRow(marker: "\u{2022}", raw: item, depth: 0)
+                }
+            }
+        case .nestedBulletList(let items):
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    let marker = item.depth >= 1 ? "\u{25E6}" : "\u{2022}"
+                    listRow(marker: marker, raw: item.text, depth: item.depth)
                 }
             }
         case .numberedList(let items):
-            VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                    listRow(marker: "\(index + 1).", raw: item)
+                    listRow(marker: "\(index + 1).", raw: item, depth: 0)
                 }
             }
         case .blockquote(let raw):
@@ -331,7 +498,7 @@ struct MarkdownContent: View {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(Theme.live.opacity(0.65))
                     .frame(width: 3)
-                Text(MarkdownParser.inline(raw))
+                Text(MarkdownParser.inline(raw, codeFontSize: inlineCodeSize))
                     .font(chatFont)
                     .foregroundStyle(Theme.ink.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
@@ -344,23 +511,32 @@ struct MarkdownContent: View {
                 .frame(height: 1)
                 .padding(.vertical, 4)
         case .table(let headers, let rows):
-            MarkdownTableView(headers: headers, rows: rows, font: .system(size: MarkdownMetrics.tableSize(size)))
+            let tableFontSize = MarkdownMetrics.tableSize(size)
+            let tableCodeSize = (tableFontSize * 0.88).rounded()
+            MarkdownTableView(
+                headers: headers,
+                rows: rows,
+                font: .system(size: tableFontSize),
+                codeFontSize: tableCodeSize
+            )
         case .codeBlock(_, let code):
             CodeBlockView(code: code)
         }
     }
 
-    private func listRow(marker: String, raw: String) -> some View {
-        HStack(alignment: .top, spacing: Theme.Spacing.x2) {
+    private func listRow(marker: String, raw: String, depth: Int) -> some View {
+        let leadingIndent = CGFloat(max(0, depth)) * 16
+        return HStack(alignment: .top, spacing: Theme.Spacing.x2) {
             Text(marker)
                 .font(chatFont)
                 .foregroundStyle(Theme.muted)
-            Text(MarkdownParser.inline(raw))
+            Text(MarkdownParser.inline(raw, codeFontSize: inlineCodeSize))
                 .font(chatFont)
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(.leading, leadingIndent)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -376,7 +552,7 @@ enum MarkdownMetrics {
         default: return body
         }
     }
-    static func lineSpacing(_ body: CGFloat) -> CGFloat { (body * 0.2).rounded() }
+    static func lineSpacing(_ body: CGFloat) -> CGFloat { (body * 0.28).rounded() }
     static func tableSize(_ body: CGFloat) -> CGFloat { (body * 0.93).rounded() }
 }
 
@@ -418,13 +594,14 @@ private struct MarkdownTableView: View {
     let headers: [String]
     let rows: [[String]]
     let font: Font
+    let codeFontSize: CGFloat
     @State private var available: CGFloat = 0
 
     private var cellMax: CGFloat { MarkdownTableLayout.cellMaxWidth(available: available, columns: headers.count) }
 
     private func cell(_ raw: String, header: Bool) -> some View {
         CappedWidth(maxWidth: cellMax) {
-            Text(MarkdownParser.inline(raw))
+            Text(MarkdownParser.inline(raw, codeFontSize: codeFontSize))
                 .font(header ? font.weight(.semibold) : font)
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)

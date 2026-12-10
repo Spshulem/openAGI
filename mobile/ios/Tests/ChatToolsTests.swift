@@ -73,7 +73,7 @@ final class ChatToolsTests: XCTestCase {
         XCTAssertEqual(MarkdownMetrics.headingSize(level: 2, body: 15), 17)
         XCTAssertEqual(MarkdownMetrics.headingSize(level: 4, body: 15), 15)
         XCTAssertEqual(MarkdownMetrics.tableSize(15), 14)
-        XCTAssertEqual(MarkdownMetrics.lineSpacing(15), 3)
+        XCTAssertEqual(MarkdownMetrics.lineSpacing(15), 4)
     }
 
     func testToolsSurviveARelaunchAndComeFromHistory() throws {

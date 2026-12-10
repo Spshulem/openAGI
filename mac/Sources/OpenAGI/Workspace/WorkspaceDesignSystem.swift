@@ -686,10 +686,16 @@ struct WorkspaceHairline: View {
 
 // MARK: - Native Markdown Rendering (Shared with mobile/ios DESIGN.md)
 
+struct WorkspaceMarkdownBulletItem: Equatable {
+  let depth: Int
+  let text: String
+}
+
 enum WorkspaceMarkdownBlock: Equatable {
   case paragraph(String)
   case heading(level: Int, text: String)
   case bulletList([String])
+  case nestedBulletList([WorkspaceMarkdownBulletItem])
   case numberedList([String])
   case blockquote(String)
   case thematicBreak
@@ -733,8 +739,8 @@ enum WorkspaceMarkdownParser {
     var blocks: [WorkspaceMarkdownBlock] = []
     let lines = text.components(separatedBy: "\n")
     var paragraphLines: [String] = []
-    var listItems: [String] = []
-    var listIsOrdered = false
+    var bulletItems: [WorkspaceMarkdownBulletItem] = []
+    var numberedItems: [String] = []
 
     func flushParagraph() {
       guard !paragraphLines.isEmpty else { return }
@@ -744,9 +750,18 @@ enum WorkspaceMarkdownParser {
     }
 
     func flushList() {
-      guard !listItems.isEmpty else { return }
-      blocks.append(listIsOrdered ? .numberedList(listItems) : .bulletList(listItems))
-      listItems.removeAll()
+      if !bulletItems.isEmpty {
+        if bulletItems.contains(where: { $0.depth > 0 }) {
+          blocks.append(.nestedBulletList(bulletItems))
+        } else {
+          blocks.append(.bulletList(bulletItems.map(\.text)))
+        }
+        bulletItems.removeAll()
+      }
+      if !numberedItems.isEmpty {
+        blocks.append(.numberedList(numberedItems))
+        numberedItems.removeAll()
+      }
     }
 
     var index = 0
@@ -812,20 +827,18 @@ enum WorkspaceMarkdownParser {
         continue
       }
 
-      if let item = bulletItemText(line) {
+      if let item = bulletItem(from: rawLine) {
         flushParagraph()
-        if listIsOrdered { flushList() }
-        listIsOrdered = false
-        listItems.append(item)
+        if !numberedItems.isEmpty { flushList() }
+        bulletItems.append(item)
         index += 1
         continue
       }
 
       if let item = numberedItemText(line) {
         flushParagraph()
-        if !listIsOrdered { flushList() }
-        listIsOrdered = true
-        listItems.append(item)
+        if !bulletItems.isEmpty { flushList() }
+        numberedItems.append(item)
         index += 1
         continue
       }
@@ -936,6 +949,27 @@ enum WorkspaceMarkdownParser {
     return text.isEmpty ? nil : (hashes, text)
   }
 
+  private static func bulletItem(from rawLine: String) -> WorkspaceMarkdownBulletItem? {
+    var columns = 0
+    var idx = rawLine.startIndex
+    while idx < rawLine.endIndex {
+      let ch = rawLine[idx]
+      if ch == " " {
+        columns += 1
+        idx = rawLine.index(after: idx)
+      } else if ch == "\t" {
+        columns += 2
+        idx = rawLine.index(after: idx)
+      } else {
+        break
+      }
+    }
+    let trimmed = String(rawLine[idx...])
+    guard let text = bulletItemText(trimmed) else { return nil }
+    let depth = min(columns / 2, 4)
+    return WorkspaceMarkdownBulletItem(depth: depth, text: text)
+  }
+
   private static func bulletItemText(_ line: String) -> String? {
     for marker in ["- ", "* ", "+ "] where line.hasPrefix(marker) {
       return String(line.dropFirst(marker.count))
@@ -963,6 +997,9 @@ enum WorkspaceMarkdownParser {
     return c
   }()
 
+  private static let inlineCodeFont = Font.system(size: 12.5, design: .monospaced)
+  private static let inlineCodeBackground = Color(nsColor: NSColor.labelColor.withAlphaComponent(0.13))
+
   static func inline(_ raw: String) -> AttributedString {
     if raw.isEmpty { return AttributedString() }
     let cacheable = raw.utf8.count <= 16_384
@@ -970,7 +1007,15 @@ enum WorkspaceMarkdownParser {
     if let key, let cached = inlineCache.object(forKey: key) {
       return cached.attributed
     }
-    let parsed = (try? AttributedString(markdown: raw, options: inlineOptions)) ?? AttributedString(raw)
+    var parsed = (try? AttributedString(markdown: raw, options: inlineOptions)) ?? AttributedString(raw)
+    let codeRanges = parsed.runs.compactMap { run in
+      run.inlinePresentationIntent?.contains(.code) == true ? run.range : nil
+    }
+    for range in codeRanges {
+      parsed[range].font = inlineCodeFont
+      parsed[range].backgroundColor = inlineCodeBackground
+      parsed[range].foregroundColor = WorkspaceTheme.ink
+    }
     if let key {
       inlineCache.setObject(ParsedInlineMarkdownBox(parsed), forKey: key, cost: max(1, raw.utf8.count))
     }
@@ -1012,6 +1057,7 @@ struct WorkspaceCodeBlockView: View {
       ScrollView(.horizontal, showsIndicators: false) {
         Text(code)
           .font(WorkspaceTheme.Typography.dataMono)
+          .lineSpacing(2)
           .foregroundStyle(WorkspaceTheme.ink)
           .textSelection(.enabled)
           .padding(WorkspaceTheme.Spacing.x3)
@@ -1040,11 +1086,12 @@ struct WorkspaceMarkdownContent: View {
   var textColor: Color = WorkspaceTheme.ink
 
   var body: some View {
-    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+    VStack(alignment: .leading, spacing: 11) {
       ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
         blockView(block)
       }
     }
+    .lineSpacing(4.5)
     .lineLimit(nil)
     .fixedSize(horizontal: false, vertical: true)
   }
@@ -1059,18 +1106,25 @@ struct WorkspaceMarkdownContent: View {
         .textSelection(.enabled)
     case let .heading(level, raw):
       Text(WorkspaceMarkdownParser.inline(raw))
-        .font(level <= 2 ? WorkspaceTheme.Typography.section : bodyFont.weight(.semibold))
+        .font(headingFont(for: level))
         .foregroundStyle(textColor)
         .textSelection(.enabled)
-        .padding(.top, 2)
+        .padding(.top, 8)
     case let .bulletList(items):
-      VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x1) {
+      VStack(alignment: .leading, spacing: 6) {
         ForEach(Array(items.enumerated()), id: \.offset) { _, item in
           listRow(marker: "\u{2022}", raw: item)
         }
       }
+    case let .nestedBulletList(items):
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+          listRow(marker: item.depth == 0 ? "\u{2022}" : "\u{25E6}", raw: item.text)
+            .padding(.leading, CGFloat(item.depth * 18))
+        }
+      }
     case let .numberedList(items):
-      VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x1) {
+      VStack(alignment: .leading, spacing: 6) {
         ForEach(Array(items.enumerated()), id: \.offset) { index, item in
           listRow(marker: "\(index + 1).", raw: item)
         }
@@ -1096,6 +1150,15 @@ struct WorkspaceMarkdownContent: View {
     case let .codeBlock(language, code):
       WorkspaceCodeBlockView(language: language, code: code)
     }
+  }
+
+  private func headingFont(for level: Int) -> Font {
+    if level <= 2 {
+      return Font.system(size: 16, weight: .semibold)
+    } else if level == 3 {
+      return Font.system(size: 14.5, weight: .semibold)
+    }
+    return bodyFont.weight(.semibold)
   }
 
   private func listRow(marker: String, raw: String) -> some View {

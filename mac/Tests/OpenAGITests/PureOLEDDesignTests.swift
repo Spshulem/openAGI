@@ -118,9 +118,9 @@ final class PureOLEDDesignTests: XCTestCase {
     XCTAssertFalse(model.isOpen)
   }
 
-  // MARK: - 3. FleetConsumer.readDetail 25s timeout & error surfacing
+  // MARK: - 3. FleetConsumer.readDetail 45s timeout, auto-retry & error surfacing
 
-  func testReadDetailUses25SecondTimeoutAndSurfacesThenClearsErrors() async {
+  func testReadDetailUses45SecondTimeoutAutoRetriesAndClearsErrors() async {
     var observedTimeouts: [TimeInterval] = []
     var attempt = 0
 
@@ -128,9 +128,9 @@ final class PureOLEDDesignTests: XCTestCase {
       observedTimeouts.append(request.timeoutInterval)
       attempt += 1
       switch attempt {
-      case 1:
+      case 1, 2:
         throw URLError(.timedOut)
-      case 2:
+      case 3, 4:
         let body = Data(#"{"error":"Hub proxy timed out fetching remote session."}"#.utf8)
         return (body, HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!)
       default:
@@ -139,14 +139,14 @@ final class PureOLEDDesignTests: XCTestCase {
       }
     })
 
-    // 1. Timeout sets a clear error in detailErrors[key] and uses 25s timeout.
+    // 1. Timeout retries once using 45s timeout, then sets a clear error in detailErrors[key].
     await consumer.loadDetail("paseo:srv.a1")
-    XCTAssertEqual(observedTimeouts.first, 25)
+    XCTAssertEqual(observedTimeouts, [45, 45])
     XCTAssertNotNil(consumer.detailErrors["paseo:srv.a1"])
     XCTAssertTrue(consumer.detailErrors["paseo:srv.a1"]?.localizedCaseInsensitiveContains("timed out") == true)
     XCTAssertNil(consumer.details["paseo:srv.a1"])
 
-    // 2. HTTP 503 surfaces the server error message.
+    // 2. HTTP 503 retries once, then surfaces the server error message.
     await consumer.retryLoadDetail("paseo:srv.a1")
     XCTAssertEqual(consumer.detailErrors["paseo:srv.a1"], "Hub proxy timed out fetching remote session.")
 

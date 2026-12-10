@@ -68,7 +68,8 @@ final class FleetConsumer: ObservableObject {
   @Published var loadingOlderDetail: Set<String> = []
   /// Per-thread detail fetch error message (timeout, offline, HTTP failure), cleared on reload/success.
   @Published private(set) var detailErrors: [String: String] = [:]
-  nonisolated static let detailTimeoutSeconds: TimeInterval = 25
+  nonisolated static let detailTimeoutSeconds: TimeInterval = 45
+  nonisolated static let detailRetryBackoffNanoseconds: UInt64 = 1_200_000_000
   /// Per-thread Paseo/agent session settings (`GET/POST /fleet/api/threads/:key/settings`).
   @Published private(set) var sessionSettings: [String: FleetSessionSettings] = [:]
   @Published private(set) var sessionSettingsLoading: Set<String> = []
@@ -1336,7 +1337,7 @@ final class FleetConsumer: ObservableObject {
     }
     repeat {
       pendingDetails.remove(key)
-      await readDetail(key)
+      await readDetail(key, silent: silent)
     } while pendingDetails.contains(key)
   }
 
@@ -1349,45 +1350,81 @@ final class FleetConsumer: ObservableObject {
     await loadDetail(key)
   }
 
-  private func readDetail(_ key: String) async {
+  private func readDetail(_ key: String, silent: Bool = false) async {
     let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
-    do {
-      let (data, response) = try await fetchDetail(req)
-      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-      switch code {
-      case 200..<300:
-        let detail = await Task.detached(priority: .userInitiated) {
-          FleetThreadDetail.decodeResponse(data)
-        }.value
-        if let detail {
-          if detailErrors[key] != nil {
-            detailErrors[key] = nil
+    for attempt in 0...1 {
+      let canRetry = attempt == 0
+      let hasExistingMessages = !(details[key]?.conversation?.messages.isEmpty ?? true)
+      do {
+        let (data, response) = try await fetchDetail(req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch code {
+        case 200..<300:
+          let detail = await Task.detached(priority: .userInitiated) {
+            FleetThreadDetail.decodeResponse(data)
+          }.value
+          if let detail {
+            if detailErrors[key] != nil {
+              detailErrors[key] = nil
+            }
+            storeDetail(detail, for: key)
+          } else if !silent || !hasExistingMessages {
+            detailErrors[key] = "Couldn't read transcript response from the hub."
           }
-          storeDetail(detail, for: key)
-        } else {
-          detailErrors[key] = "Couldn't read transcript response from the hub."
+          return
+        case 401:
+          if !silent || !hasExistingMessages {
+            detailErrors[key] = "Daemon sign-in failed while loading transcript."
+          }
+          return
+        case 404:
+          if silent && hasExistingMessages {
+            return
+          }
+          // Not in the last scan any more.
+          details[key] = nil
+          detailAccessOrder.removeAll { $0 == key }
+          detailErrors[key] = nil
+          loadingOlderDetail.remove(key)
+          return
+        case 502, 503, 504:
+          if canRetry {
+            try? await Task.sleep(nanoseconds: Self.detailRetryBackoffNanoseconds)
+            if Task.isCancelled { return }
+            continue
+          }
+          if !silent || !hasExistingMessages {
+            detailErrors[key] = Self.serverError(data) ?? (code == 504
+              ? "Timed out fetching remote conversation from the hub."
+              : "Hub or agent host is currently unreachable.")
+          }
+          return
+        default:
+          if !silent || !hasExistingMessages {
+            detailErrors[key] = Self.serverError(data) ?? "Couldn't load full conversation (HTTP \(code))."
+          }
+          return
         }
-      case 401:
-        detailErrors[key] = "Daemon sign-in failed while loading transcript."
-      case 404:
-        // Not in the last scan any more.
-        details[key] = nil
-        detailAccessOrder.removeAll { $0 == key }
-        detailErrors[key] = nil
-        loadingOlderDetail.remove(key)
-      case 503:
-        detailErrors[key] = Self.serverError(data) ?? "Hub or agent host is currently unreachable."
-      default:
-        detailErrors[key] = Self.serverError(data) ?? "Couldn't load full conversation (HTTP \(code))."
+      } catch is CancellationError {
+        return
+      } catch let error as URLError where error.code == .cancelled {
+        return
+      } catch let error as URLError where error.code == .timedOut {
+        if canRetry {
+          try? await Task.sleep(nanoseconds: Self.detailRetryBackoffNanoseconds)
+          if Task.isCancelled { return }
+          continue
+        }
+        if !silent || !hasExistingMessages {
+          detailErrors[key] = "Timed out loading full conversation from the hub."
+        }
+        return
+      } catch {
+        if !silent || !hasExistingMessages {
+          detailErrors[key] = "Couldn't reach the hub to load this conversation."
+        }
+        return
       }
-    } catch is CancellationError {
-      return
-    } catch let error as URLError where error.code == .cancelled {
-      return
-    } catch let error as URLError where error.code == .timedOut {
-      detailErrors[key] = "Timed out loading full conversation from the hub."
-    } catch {
-      detailErrors[key] = "Couldn't reach the hub to load this conversation."
     }
   }
 

@@ -378,16 +378,13 @@ struct ChatConversationView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { historyHeaderHeight = $0 }
-            GeometryReader { geometry in
-                messageScroll(width: geometry.size.width)
-                    // Short histories may not scroll far enough to dismiss the keyboard.
-                    // Attach to the transcript only so tapping top chrome never blurs focus.
-                    .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
-            }
+            messageScroll
+                // Short histories may not scroll far enough to dismiss the keyboard.
+                // Attach to the transcript only so tapping top chrome never blurs focus.
+                .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
         }
-        // Lines meet the edges of the pane (a reply on the left, your
-        // message on the right) on phones and the Duo; only a very wide
-        // window keeps a centered reading column.
+        // Messages expand across the full reading column on iPhone and Duo;
+        // only a very wide window keeps a centered reading column.
         .frame(maxWidth: ChatColumn.maxWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -416,7 +413,7 @@ struct ChatConversationView: View {
         }
     }
 
-    private func messageScroll(width: CGFloat) -> some View {
+    private var messageScroll: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -443,7 +440,7 @@ struct ChatConversationView: View {
                         if !starters.isEmpty { starterButtons }
                     }
                     ForEach(MessageGrouping.displayItems(for: messages), id: \.message.id) { item in
-                        messageItemView(item, width: width)
+                        messageItemView(item)
                     }
                     ForEach(raisedApprovals) { action in
                         ChatApprovalCard(action: action, onReview: { reviewingApproval = action },
@@ -611,9 +608,11 @@ struct ChatConversationView: View {
     // DESIGN.md: "Consecutive messages from the same speaker tighten to 2pt
     // apart; a change of speaker opens to 12... a centred `caption` in
     // `muted` between the two groups" for a >15-minute gap.
-    private func messageItemView(_ item: MessageGrouping.DisplayItem, width: CGFloat) -> some View {
+    private func messageItemView(_ item: MessageGrouping.DisplayItem) -> some View {
         let isUser = item.message.role == .user
-        return VStack(alignment: isUser ? .trailing : .leading, spacing: Theme.Spacing.x1) {
+        let isLatestReply = item.message.id == latestFinishedReplyID
+        let approvalItems = ApprovalCodeParser.extractAll(from: item.message.text)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
             if let dividerText = item.timestampDividerText {
                 Text(dividerText)
                     .font(Theme.Typography.caption)
@@ -639,10 +638,9 @@ struct ChatConversationView: View {
                         .accessibilityIdentifier("chat-message-image")
                     }
                 }
-                .frame(width: min(width * 0.78, 320))
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            let isLatestReply = item.message.id == latestFinishedReplyID
-            MessageBubbleRow(message: item.message, maxContainerWidth: width, showsActions: isLatestReply)
+            MessageBubbleRow(message: item.message, showsActions: isLatestReply)
             if conversation.thread == .supervisor,
                item.message.role == .assistant,
                let agents = item.message.dispatchedAgents,
@@ -655,7 +653,6 @@ struct ChatConversationView: View {
                     onReply: { replyToDispatchedAgent($0) }
                 )
             }
-            let approvalItems = ApprovalCodeParser.extractAll(from: item.message.text)
             if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty {
                 ChatConfirmationCodeBar(items: approvalItems, conversation: conversation)
             }
@@ -688,7 +685,7 @@ struct ChatConversationView: View {
                 .accessibilityIdentifier("chat-retry")
             }
         }
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, item.spacingBefore)
         .id(item.message.id)
     }
@@ -1621,48 +1618,84 @@ private struct ChatConfirmationCodeBar: View {
 
 private struct MessageBubbleRow: View {
     @Environment(\.chatFont) private var chatFont
+    @Environment(\.chatFontSize) private var chatFontSize
+    @State private var isExpanded = false
     let message: ChatMessage
-    let maxContainerWidth: CGFloat
     var showsActions = false
+
+    private var cleanedText: String {
+        let unwrapped = ChatMessageDisplay.unwrapSystemWrappers(message.text)
+        return unwrapped.isEmpty ? message.text : unwrapped
+    }
 
     var body: some View {
         if message.role == .user {
-            HStack {
-                Spacer(minLength: Theme.Spacing.x8)
-                IntrinsicBubbleLayout(maxWidth: max(0, maxContainerWidth - 2 * Theme.gutter) * 0.78) {
-                    userBubble
-                }
-            }
+            userCard
         } else {
             reply
         }
     }
 
-    private var userBubble: some View {
-        Text(message.text)
-            .font(chatFont)
-            .foregroundStyle(Theme.ink)
-            .textSelection(.enabled)
-            .lineLimit(nil)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, Theme.Spacing.x4)
-            .padding(.vertical, Theme.Spacing.x3)
-            .background(Color(uiColor: .tertiarySystemFill), in: .rect(cornerRadius: 20, style: .continuous))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("chat-bubble-user")
-            .contextMenu { copyButton }
+    private var userCard: some View {
+        let fullText = cleanedText
+        let isCollapsible = ChatMessageDisplay.shouldCollapseUserMessage(fullText)
+        let isCollapsed = isCollapsible && !isExpanded
+        let shownText = isCollapsed ? ChatMessageDisplay.collapsedPreview(fullText) : fullText
+        let lineSpacing = MarkdownMetrics.lineSpacing(chatFontSize)
+
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+            Text(shownText)
+                .font(chatFont)
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(lineSpacing)
+                .textSelection(.enabled)
+                .lineLimit(isCollapsed ? ChatMessageDisplay.collapsedLineLimit + 1 : nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isCollapsible {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isExpanded ? "Show less" : "Show more")
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat-user-message-toggle")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.x4)
+        .padding(.vertical, Theme.Spacing.x3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat-bubble-user")
+        .contextMenu { copyButton }
     }
 
     private var reply: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+        let displayText = cleanedText
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
             if message.isFailed {
-                Text(message.text)
+                Text(displayText)
                     .font(chatFont)
                     .foregroundStyle(Theme.alert)
                     .accessibilityIdentifier("chat-send-failed")
             } else if message.deliveryUnknown {
                 // Not a failure: sent, and being checked against OpenAGI.
-                Label(message.text, systemImage: "clock.arrow.circlepath")
+                Label(displayText, systemImage: "clock.arrow.circlepath")
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(Theme.muted)
                     .accessibilityIdentifier("chat-delivery-unknown")
@@ -1672,8 +1705,10 @@ private struct MessageBubbleRow: View {
                 // the row's.
                 let finished = ChatToolSummary.finishedSteps(message)
                 if !finished.isEmpty { ChatToolsRow(steps: finished) }
-                if !message.text.isEmpty {
-                    MarkdownContent(blocks: MarkdownParser.parse(message.text))
+                if !displayText.isEmpty {
+                    MarkdownContent(blocks: MarkdownParser.parse(displayText))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             if message.isStreaming {
@@ -1691,15 +1726,16 @@ private struct MessageBubbleRow: View {
 
     // Copy and Share under the newest reply.
     private var actions: some View {
-        HStack(spacing: Theme.Spacing.x1) {
+        let copyText = cleanedText
+        return HStack(spacing: Theme.Spacing.x1) {
             Button {
-                UIPasteboard.general.string = message.text
+                UIPasteboard.general.string = copyText
             } label: {
                 Image(systemName: "doc.on.doc").frame(width: 36, height: 36)
             }
             .accessibilityLabel("Copy reply")
             .accessibilityIdentifier("chat-reply-copy")
-            ShareLink(item: message.text) {
+            ShareLink(item: copyText) {
                 Image(systemName: "square.and.arrow.up").frame(width: 36, height: 36)
             }
             .accessibilityLabel("Share reply")
@@ -1711,8 +1747,9 @@ private struct MessageBubbleRow: View {
     }
 
     private var copyButton: some View {
-        Button {
-            UIPasteboard.general.string = message.text
+        let copyText = cleanedText
+        return Button {
+            UIPasteboard.general.string = copyText
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
@@ -1860,29 +1897,6 @@ struct ChatHomeSuggestion: Identifiable {
                            detail: "Search across every repo, PR and transcript", prompt: "Find the session working on ")
     ]
 }
-
-// Measure short replies at their natural width, then cap longer content at
-// the available column width. A maxWidth frame around Text can stretch a
-// one-word reply on an expanded display.
-private struct IntrinsicBubbleLayout: Layout {
-    var maxWidth: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let width = min(maxWidth, proposal.width ?? maxWidth, content.sizeThatFits(.unspecified).width)
-        let size = content.sizeThatFits(.init(width: width, height: nil))
-        // The bubble's own size: a message that wraps is narrower than the
-        // cap, and reporting the cap left the bubble at the box's leading
-        // edge, short of the right edge (it looked centered).
-        return CGSize(width: min(width, size.width), height: size.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
-                             proposal: .init(width: bounds.width, height: bounds.height))
-    }
-}
-
 
 struct ChatScrollGeometry: Equatable {
     let contentHeight: CGFloat

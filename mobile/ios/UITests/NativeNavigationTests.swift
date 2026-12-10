@@ -582,7 +582,7 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertTrue(yes.waitForExistence(timeout: 10))
         let bubble = element(app, "chat-bubble-user")
         XCTAssertTrue(bubble.exists)
-        XCTAssertLessThan(bubble.frame.width, 120, "A short answer must use its natural bubble width")
+        XCTAssertGreaterThan(bubble.frame.width, 200, "User messages now span the full reading column width")
         let text = "This synthetic list item explains the context of a decision in enough detail to wrap naturally across several lines on a phone, including a cover display or one page of a book layout. The entire explanation must remain readable before anyone makes a decision."
         // XCTest's identifier subscript rejects strings over 128 characters.
         // Match the full label without shortening the content under test.
