@@ -2464,24 +2464,180 @@ private struct ProjectInlineDecisionCard: View {
   @ObservedObject var appearance: WorkspaceAppearanceStore
   let onOpenThread: (String) -> Void
 
+  @State private var showFullDetails = false
   @State private var showReplyBox = false
+  @State private var replyPromptHint: String? = nil
   @State private var replyDraft = ""
   @State private var sendingReply = false
+
+  private static let genericHeadlines: Set<String> = [
+    "approve deployment & qa",
+    "approve staging deployment",
+    "authorize the production release",
+    "sign in to the requested portals",
+    "sign in to the publisher portals",
+    "review this decision",
+    "needs your decision",
+    "needs your call",
+    "approval needed"
+  ]
+
+  private static let boilerplateFacts: Set<String> = [
+    "the agent is waiting for your answer before it can continue.",
+    "the session is waiting for your authorization before it can continue."
+  ]
 
   private var busy: Bool {
     fleet.inFlight.contains(question.id) || fleet.stillSending.contains(question.id) || sendingReply
   }
 
+  private static func cleanProse(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let trimmed = FleetDecisionPresentation.displayText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    // Shorten 40-char git SHAs so they don't dominate narrow inspector cards.
+    if let re = try? NSRegularExpression(pattern: "\\b([0-9a-fA-F]{40})\\b") {
+      let ns = trimmed as NSString
+      let range = NSRange(location: 0, length: ns.length)
+      let matches = re.matches(in: trimmed, range: range).reversed()
+      var result = trimmed
+      for m in matches {
+        if let swiftRange = Range(m.range, in: result) {
+          let shortSha = String(result[swiftRange].prefix(8))
+          result.replaceSubrange(swiftRange, with: shortSha)
+        }
+      }
+      return result
+    }
+    return trimmed
+  }
+
+  private static func isBoilerplate(_ text: String) -> Bool {
+    boilerplateFacts.contains(text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))
+  }
+
+  private static func isDuplicate(_ candidate: String, of existing: [String]) -> Bool {
+    let norm = candidate.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !norm.isEmpty else { return true }
+    for other in existing {
+      let otherNorm = other.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if norm == otherNorm || otherNorm.contains(norm) || norm.contains(otherNorm) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private func resolvedHeadline(card: FleetCardBrief?) -> String {
+    let candidates: [String?] = [
+      card?.headline,
+      question.title,
+      question.decisionHeadline
+    ]
+    for raw in candidates {
+      if let clean = Self.cleanProse(raw), !Self.genericHeadlines.contains(clean.lowercased()) {
+        return clean
+      }
+    }
+    return Self.cleanProse(question.decisionHeadline) ?? Self.cleanProse(question.title) ?? "Needs decision"
+  }
+
+  private func resolvedPRInfo(card: FleetCardBrief?, thread: FleetThread?) -> (ref: String, url: URL)? {
+    let rawRef = card?.prRef ?? question.prRef ?? thread?.prRef ?? thread?.pr?.ref
+    let rawUrl = card?.prUrl ?? thread?.prURL ?? thread?.pr?.url
+    if let urlStr = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty, let url = URL(string: urlStr) {
+      let label: String = {
+        if let r = rawRef, let hash = r.lastIndex(of: "#") {
+          return "PR \(r[hash...])"
+        }
+        return rawRef ?? "View PR"
+      }()
+      return (label, url)
+    }
+    if let r = rawRef?.trimmingCharacters(in: .whitespacesAndNewlines), r.contains("/"), r.contains("#") {
+      let parts = r.split(separator: "#", maxSplits: 1)
+      if parts.count == 2, let url = URL(string: "https://github.com/\(parts[0])/pull/\(parts[1])") {
+        return ("PR #\(parts[1])", url)
+      }
+    }
+    return nil
+  }
+
   var body: some View {
     let card = fleet.cardBriefs[question.id]
+    let thread = question.threadKey.flatMap { tk in fleet.threads.first(where: { $0.key == tk }) }
     let presentation = question.decisionPresentation(card: card)
-    let headline = question.decisionHeadline ?? question.title
-    let detailText = question.decisionFact ?? card?.recommendation ?? (question.body.isEmpty ? nil : question.body)
+    let headline = resolvedHeadline(card: card)
+    let prInfo = resolvedPRInfo(card: card, thread: thread)
+    let ciState = card?.ciState ?? thread?.pr?.ci?.state
 
-    VStack(alignment: .leading, spacing: 7) {
+    // Assemble structured, non-redundant decision context so the owner can actually decide.
+    var seenTexts: [String] = [headline]
+    let goalText: String? = {
+      for raw in [card?.context, card?.decisionView?.goal.text] {
+        if let clean = Self.cleanProse(raw), !Self.isBoilerplate(clean), !Self.isDuplicate(clean, of: seenTexts) {
+          seenTexts.append(clean)
+          return clean
+        }
+      }
+      return nil
+    }()
+
+    let whyText: String? = {
+      let ordered: [String?] = [
+        card?.summary,
+        card?.currentState,
+        card?.whatChanged,
+        card?.blocked,
+        question.body.isEmpty ? nil : question.body,
+        question.decisionFact
+      ]
+      for raw in ordered {
+        if let clean = Self.cleanProse(raw), !Self.isBoilerplate(clean), !Self.isDuplicate(clean, of: seenTexts) {
+          seenTexts.append(clean)
+          return clean
+        }
+      }
+      return nil
+    }()
+
+    let decisionText: String? = {
+      for raw in [card?.decision, card?.decisionView?.decision.question] {
+        if let clean = Self.cleanProse(raw), !Self.isBoilerplate(clean), !Self.isDuplicate(clean, of: seenTexts) {
+          seenTexts.append(clean)
+          return clean
+        }
+      }
+      return nil
+    }()
+
+    let recommendationText: String? = {
+      if let clean = Self.cleanProse(card?.recommendation), !Self.isBoilerplate(clean), !Self.isDuplicate(clean, of: seenTexts) {
+        seenTexts.append(clean)
+        return clean
+      }
+      return nil
+    }()
+
+    let extraDetailsText: String? = {
+      var parts: [String] = []
+      if let details = Self.cleanProse(card?.details), !Self.isDuplicate(details, of: seenTexts) {
+        parts.append(details)
+      }
+      if let body = Self.cleanProse(question.body), !Self.isBoilerplate(body), !Self.isDuplicate(body, of: seenTexts + parts) {
+        parts.append(body)
+      }
+      if let verified = Self.cleanProse(card?.verified), !Self.isDuplicate(verified, of: seenTexts + parts) {
+        parts.append("Verified: \(verified)")
+      }
+      return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }()
+
+    VStack(alignment: .leading, spacing: 8) {
+      // Header: Specific Title + Age
       HStack(alignment: .top, spacing: 6) {
         Text(headline)
-          .font(.system(size: 12, weight: .semibold))
+          .font(.system(size: 12.5, weight: .semibold))
           .foregroundStyle(appearance.ink)
           .fixedSize(horizontal: false, vertical: true)
         Spacer(minLength: 4)
@@ -2492,100 +2648,243 @@ private struct ProjectInlineDecisionCard: View {
         }
       }
 
-      if let detailText, !detailText.isEmpty {
-        Text(FleetDecisionPresentation.displayText(detailText))
-          .font(.system(size: 11))
-          .foregroundStyle(appearance.inkSecondary)
-          .lineLimit(3)
+      // Context metadata chips: PR link + CI state + Session title
+      if prInfo != nil || thread?.title != nil {
+        HStack(spacing: 6) {
+          if let prInfo {
+            Button {
+              NSWorkspace.shared.open(prInfo.url)
+            } label: {
+              HStack(spacing: 4) {
+                if let ci = ciState, !ci.isEmpty {
+                  let ciLower = ci.lowercased()
+                  let dotColor: Color = ciLower.contains("fail") || ciLower.contains("err")
+                    ? appearance.alert
+                    : (ciLower.contains("pass") || ciLower.contains("success") ? appearance.accent : Color.blue)
+                  Circle().fill(dotColor).frame(width: 5, height: 5)
+                }
+                Text(prInfo.ref)
+                  .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                Image(systemName: "arrow.up.right")
+                  .font(.system(size: 8.5, weight: .bold))
+              }
+              .foregroundStyle(appearance.ink)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 3)
+              .background(appearance.surfaceActive, in: Capsule())
+              .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .help("Open \(prInfo.ref) on GitHub")
+          }
+          if let thTitle = thread?.title, !thTitle.isEmpty, let tk = question.threadKey {
+            Button {
+              onOpenThread(tk)
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                  .font(.system(size: 9))
+                Text(thTitle)
+                  .font(.system(size: 10.5, weight: .medium))
+                  .lineLimit(1)
+              }
+              .foregroundStyle(appearance.inkSecondary)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 3)
+              .background(appearance.surface, in: Capsule())
+              .overlay(Capsule().strokeBorder(appearance.edge, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .help("Open session: \(thTitle)")
+          }
+        }
+      }
+
+      // Structured Decision Brief (never silently truncated to 3 lines)
+      VStack(alignment: .leading, spacing: 5) {
+        if let goalText {
+          decisionField(label: "Goal", text: goalText, tone: appearance.inkSecondary)
+        }
+        if let whyText {
+          decisionField(label: "Why it needs you", text: whyText, tone: appearance.ink)
+        }
+        if let decisionText {
+          decisionField(label: "Decision", text: decisionText, tone: appearance.inkSecondary)
+        }
+        if let recommendationText {
+          decisionField(label: "Recommended", text: recommendationText, tone: appearance.accent)
+        }
+      }
+
+      if let extraDetailsText {
+        VStack(alignment: .leading, spacing: 5) {
+          Button {
+            withAnimation(.easeInOut(duration: 0.15)) {
+              showFullDetails.toggle()
+            }
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: showFullDetails ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+              Text(showFullDetails ? "Hide full details" : "Show full details")
+                .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(appearance.accent)
+          }
+          .buttonStyle(.plain)
+
+          if showFullDetails {
+            Text(extraDetailsText)
+              .font(.system(size: 11))
+              .foregroundStyle(appearance.inkSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .textSelection(.enabled)
+              .padding(8)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(appearance.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+              .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+          }
+        }
       }
 
       if let note = fleet.notes[question.id] {
         Text(note.text)
           .font(.system(size: 10.5, weight: .medium))
           .foregroundStyle(note.isError ? appearance.alert : appearance.accent)
+          .fixedSize(horizontal: false, vertical: true)
       }
 
-      // Action buttons (Approve / Answer / Merge / Dismiss / Custom Reply)
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          if let presentation, !presentation.buttons.isEmpty {
-            ForEach(Array(presentation.buttons.prefix(3))) { btn in
-              Button {
-                if btn.needsCustomInput {
-                  showReplyBox = true
-                } else {
-                  Task { await fleet.answerQuestion(question, option: btn.value) }
-                }
-              } label: {
+      // Primary decision option buttons — stacked full-width so long labels NEVER clip
+      VStack(alignment: .leading, spacing: 5) {
+        if let presentation, !presentation.buttons.isEmpty {
+          ForEach(Array(presentation.buttons.prefix(4))) { btn in
+            Button {
+              if btn.needsCustomInput {
+                replyPromptHint = "Enter details for \"\(btn.label)\"…"
+                showReplyBox = true
+              } else {
+                Task { await fleet.answerQuestion(question, option: btn.value) }
+              }
+            } label: {
+              HStack(spacing: 6) {
                 Text(btn.label)
-                  .font(.system(size: 11, weight: btn.recommended ? .semibold : .medium))
-                  .lineLimit(1)
-              }
-              .buttonStyle(.borderedProminent)
-              .tint(btn.recommended ? appearance.accent : appearance.surfaceActive)
-              .controlSize(.small)
-              .disabled(busy)
-              .fixedSize(horizontal: true, vertical: false)
-            }
-          } else {
-            ForEach(Array(question.tappableOptions.prefix(3).enumerated()), id: \.offset) { idx, opt in
-              let label = question.label(for: opt)
-              Button {
-                if opt == "Answer question" {
-                  showReplyBox = true
-                } else if let mergeOp = SupervisorThreadInspectorView.mergeOp(option: opt, card: card) {
-                  Task { await fleet.actOnCard(question, op: mergeOp, value: opt) }
-                } else {
-                  Task { await fleet.answerQuestion(question, option: opt) }
+                  .font(.system(size: 11.5, weight: btn.recommended ? .semibold : .medium))
+                  .multilineTextAlignment(.leading)
+                  .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if btn.needsCustomInput {
+                  Image(systemName: "text.bubble")
+                    .font(.system(size: 10))
+                    .opacity(0.8)
                 }
-              } label: {
-                Text(label)
-                  .font(.system(size: 11, weight: idx == 0 ? .semibold : .medium))
-                  .lineLimit(1)
               }
-              .buttonStyle(.bordered)
-              .controlSize(.small)
-              .disabled(busy)
-              .fixedSize(horizontal: true, vertical: false)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 9)
+              .padding(.vertical, 6)
+              .foregroundStyle(btn.recommended ? appearance.accentForeground : appearance.ink)
+              .background(
+                btn.recommended ? appearance.accent : appearance.surfaceActive,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+              )
+              .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                  .strokeBorder(btn.recommended ? appearance.accent : appearance.edgeStrong, lineWidth: 0.5)
+              )
             }
+            .buttonStyle(.plain)
+            .disabled(busy)
           }
-
-          Button("Reply") {
-            showReplyBox.toggle()
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .disabled(busy)
-          .fixedSize(horizontal: true, vertical: false)
-
-          Button("Dismiss") {
-            Task { await fleet.dismiss(question) }
-          }
-          .buttonStyle(.borderless)
-          .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(appearance.muted)
-          .disabled(busy)
-          .fixedSize(horizontal: true, vertical: false)
-
-          if let tk = question.threadKey {
-            Button("Chat") {
-              onOpenThread(tk)
+        } else {
+          ForEach(Array(question.tappableOptions.prefix(4).enumerated()), id: \.offset) { idx, opt in
+            let label = question.label(for: opt)
+            let isPrimary = idx == 0
+            Button {
+              if opt == "Answer question" {
+                replyPromptHint = "Custom reply…"
+                showReplyBox = true
+              } else if let mergeOp = SupervisorThreadInspectorView.mergeOp(option: opt, card: card) {
+                Task { await fleet.actOnCard(question, op: mergeOp, value: opt) }
+              } else {
+                Task { await fleet.answerQuestion(question, option: opt) }
+              }
+            } label: {
+              Text(label)
+                .font(.system(size: 11.5, weight: isPrimary ? .semibold : .medium))
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .foregroundStyle(isPrimary ? appearance.accentForeground : appearance.ink)
+                .background(
+                  isPrimary ? appearance.accent : appearance.surfaceActive,
+                  in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                  RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isPrimary ? appearance.accent : appearance.edgeStrong, lineWidth: 0.5)
+                )
             }
-            .buttonStyle(.borderless)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(appearance.inkSecondary)
-            .fixedSize(horizontal: true, vertical: false)
-          }
-
-          if busy {
-            ProgressView().controlSize(.mini)
+            .buttonStyle(.plain)
+            .disabled(busy)
           }
         }
       }
 
+      // Utility footer row: Reply · Open Chat · View PR · Dismiss (never clipped)
+      HStack(spacing: 10) {
+        Button {
+          replyPromptHint = nil
+          showReplyBox.toggle()
+        } label: {
+          Label("Reply", systemImage: "arrowshape.turn.up.left")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(appearance.inkSecondary)
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+
+        if let tk = question.threadKey {
+          Button {
+            onOpenThread(tk)
+          } label: {
+            Label("Open Chat", systemImage: "bubble.left")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(appearance.inkSecondary)
+          }
+          .buttonStyle(.plain)
+        }
+
+        if let prInfo {
+          Button {
+            NSWorkspace.shared.open(prInfo.url)
+          } label: {
+            Label("GitHub", systemImage: "arrow.up.right.square")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(appearance.inkSecondary)
+          }
+          .buttonStyle(.plain)
+        }
+
+        Spacer(minLength: 4)
+
+        if busy {
+          ProgressView().controlSize(.mini)
+        }
+
+        Button("Dismiss") {
+          Task { await fleet.dismiss(question) }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(appearance.muted)
+        .disabled(busy)
+      }
+      .padding(.top, 2)
+
       if showReplyBox {
         HStack(spacing: 6) {
-          TextField("Custom reply…", text: $replyDraft)
+          TextField(replyPromptHint ?? "Custom reply…", text: $replyDraft)
             .textFieldStyle(.plain)
             .font(.system(size: 11.5))
             .foregroundStyle(appearance.ink)
@@ -2603,10 +2902,24 @@ private struct ProjectInlineDecisionCard: View {
         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
       }
     }
-    .padding(9)
+    .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(appearance.caution.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.caution.opacity(0.28), lineWidth: 0.5))
+  }
+
+  private func decisionField(label: String, text: String, tone: Color) -> some View {
+    VStack(alignment: .leading, spacing: 1.5) {
+      Text(label.uppercased())
+        .font(.system(size: 9.5, weight: .bold))
+        .foregroundStyle(appearance.muted)
+        .tracking(0.3)
+      Text(text)
+        .font(.system(size: 11.5))
+        .foregroundStyle(tone)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
   }
 
   private func sendCustomReply() {
@@ -2618,6 +2931,7 @@ private struct ProjectInlineDecisionCard: View {
       let note = await fleet.sendWorkspaceQuestionReply(question, message: text)
       if !note.isError {
         replyDraft = ""
+        replyPromptHint = nil
         showReplyBox = false
       }
     }

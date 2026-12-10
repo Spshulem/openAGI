@@ -194,8 +194,14 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
 const OWNER_BLOCKER_RE = /\b(?:you|your|owner)\b[^.?!\n]{0,80}\b(?:decision|call|approv\w*|authori[sz]\w*|sign[ -]?off|credentials?|sign[ -]?in|log[ -]?in|choice|pick|go[ -]?ahead)\b|\b(?:explicit|owner|your)\s+(?:release\s+)?(?:authorization|approval|sign[ -]?off)\b/i;
 const NO_ACTION_COMPLETION_RE = /\b(?:nothing|no action|all done|completed successfully|finished successfully|done)\b[^.?!\n]{0,80}\b(?:needed|required|left|else|more)\b/i;
 
+const GENERIC_QUESTION_TITLE_RE = /^(?:needs?\s+your\s+(?:call|decision|approval|input)|review\s+this\s+decision|approval\s+(?:needed|required)|action\s+(?:needed|required)|decision\s+(?:needed|required)|question\s+\d+|approve\s+deployment\s*&\s*qa|sign\s+in\s+to\s+the\s+(?:requested|publisher)\s+portals?)[.?!:\s]*$/i;
+
+function shortenLongShas(text) {
+  return String(text ?? "").replace(/\b([0-9a-f]{40})\b/gi, (_, sha) => sha.slice(0, 8));
+}
+
 function cleanOwnerCopy(value, max = 220) {
-  return clampText(redactSecrets(cleanBriefProse(String(value ?? ""))), max) || null;
+  return clampText(shortenLongShas(redactSecrets(cleanBriefProse(String(value ?? "")))), max) || null;
 }
 
 function firstUsefulSentence(value) {
@@ -210,8 +216,22 @@ function ownerActionHeadline(question, { kind = null } = {}) {
   const activeItem = Array.isArray(question?.meta?.items) && question?.meta?.itemId != null
     ? question.meta.items.find((item) => String(item?.itemId ?? "") === String(question.meta.itemId))
     : null;
-  const source = cleanOwnerCopy(activeItem?.question, 360) || `${title ?? ""} ${body ?? ""}`.trim();
+  const itemQuestion = cleanOwnerCopy(activeItem?.question, 360);
+  const source = itemQuestion || `${title ?? ""} ${body ?? ""}`.trim();
   if (!source) return "Review this decision";
+
+  // Preserve a specific question title (e.g. "BuildBetter workspace: approve desktop release",
+  // "BuildBetter #11142: provide Windows QA access") instead of downgrading it to a generic
+  // label like "Approve deployment & QA" or "Sign in to the requested portals".
+  const specificCandidate = (itemQuestion || title || "")
+    .replace(/^(?:please|can you|could you|would you)\s+/i, "")
+    .replace(/\s*\(\d+\s+open\)\s*$/i, "")
+    .replace(/^(?:question\s+\d+|needs? your (?:call|decision))[: -]*/i, "")
+    .trim();
+  if (specificCandidate && !GENERIC_QUESTION_TITLE_RE.test(specificCandidate)) {
+    return clampText(specificCandidate, 120);
+  }
+
   const signIn = /\b(?:browser\s+)?sign[ -]?ins?\b|\blog(?:ged)?[ -]?in\b|\bportals?\b/i.test(source);
   if (signIn) return /\b(?:publisher|listing|submission)s?\b/i.test(source)
     ? "Sign in to the publisher portals"
@@ -230,7 +250,7 @@ function ownerActionHeadline(question, { kind = null } = {}) {
     if (targetsStaging) return "Approve staging deployment";
     return "Approve deployment & QA";
   }
-  const stripped = (title || firstUsefulSentence(body) || "Review this decision")
+  const stripped = (firstUsefulSentence(body) || "Review this decision")
     .replace(/^(?:please|can you|could you|would you)\s+/i, "")
     .replace(/\s*\(\d+\s+open\)\s*$/i, "")
     .replace(/^(?:question\s+\d+|needs? your (?:call|decision))[: -]*/i, "")
@@ -241,13 +261,18 @@ function ownerActionHeadline(question, { kind = null } = {}) {
 function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = false } = {}) {
   const body = cleanOwnerCopy(question?.body, 500);
   const context = cleanOwnerCopy(question?.askContext, 500);
-  const source = body || context;
-  if (source) {
+  const candidates = [body, context].filter(Boolean);
+  for (const source of candidates) {
     const sentences = source.split(/(?<=[.!?])\s+/).map((part) => part.trim()).filter(Boolean);
-    const consequence = sentences.find((part) => /\b(?:can't|cannot|won't|stops?|blocked|paused|waiting|until|requires?|needs?)\b/i.test(part));
-    if (consequence) return clampText(consequence, 220);
-    if (hasVerifiedOwnerBlocker) return "The session is waiting for your authorization before it can continue.";
+    const consequence = sentences.find((part) => /\b(?:can't|cannot|won't|stops?|blocked|paused|waiting|until|requires?|needs?|failing|failed|error|hanging|approval|approve|confirm|provide)\b/i.test(part));
+    if (consequence) return clampText(consequence, 260);
   }
+  // Never replace substantive body/askContext prose with empty generic boilerplate.
+  const bestSource = body || context;
+  if (bestSource && bestSource.length >= 12) {
+    return clampText(bestSource, 260);
+  }
+  if (hasVerifiedOwnerBlocker) return "The session is waiting for your authorization before it can continue.";
   if (kind === "prompt" || kind === "agent-card") return "The agent is paused on this permission card; your choice controls the next action.";
   if (kind === "merge_ready") return "This decision changes the repository; the current checks and head are shown in Context.";
   if (kind === "ci_failed") return "The pull request cannot move forward until the failing checks or rebase are resolved.";

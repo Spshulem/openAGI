@@ -772,10 +772,15 @@ struct FleetCardBrief: Decodable, Equatable {
   let questionId: String?
   let needsYou: Bool
   let kind: String?
+  var headline: String? = nil
+  var summary: String? = nil
   let context: String?
   let currentState: String?
   let whatChanged: String?
   let decision: String?
+  var details: String? = nil
+  var verified: String? = nil
+  var blocked: String? = nil
   let recommendation: String?
   let prRef: String?
   let prUrl: String?
@@ -819,14 +824,16 @@ struct FleetCardBrief: Decodable, Equatable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, questionId, needsYou, kind, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
+    case id, questionId, needsYou, kind, headline, summary, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
     case questionItems, questionItemsSummary, mergeAttempt
   }
-  private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision }
+  private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision, details, verified, blocked }
 
   init(id: String, questionId: String? = nil, needsYou: Bool = true, kind: String? = nil,
+       headline: String? = nil, summary: String? = nil,
        context: String? = nil, currentState: String? = nil, whatChanged: String? = nil, decision: String? = nil,
+       details: String? = nil, verified: String? = nil, blocked: String? = nil,
        recommendation: String? = nil, prRef: String? = nil, prUrl: String? = nil, ciState: String? = nil,
        adminMergeEligible: Bool = false,
        decisionView: FleetDecisionView? = nil, primaryAction: FleetCardAction? = nil, secondaryAction: FleetCardAction? = nil,
@@ -837,10 +844,15 @@ struct FleetCardBrief: Decodable, Equatable {
     self.questionId = questionId
     self.needsYou = needsYou
     self.kind = kind
+    self.headline = headline
+    self.summary = summary
     self.context = context
     self.currentState = currentState
     self.whatChanged = whatChanged
     self.decision = decision
+    self.details = details
+    self.verified = verified
+    self.blocked = blocked
     self.recommendation = recommendation
     self.prRef = prRef
     self.prUrl = prUrl
@@ -862,16 +874,24 @@ struct FleetCardBrief: Decodable, Equatable {
     questionId = try? c.decodeIfPresent(String.self, forKey: .questionId)
     needsYou = (try? c.decodeIfPresent(Bool.self, forKey: .needsYou)) ?? true
     kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    headline = try? c.decodeIfPresent(String.self, forKey: .headline)
+    summary = try? c.decodeIfPresent(String.self, forKey: .summary)
     if let b = try? c.nestedContainer(keyedBy: BriefKeys.self, forKey: .brief) {
       context = try? b.decodeIfPresent(String.self, forKey: .context)
       currentState = try? b.decodeIfPresent(String.self, forKey: .currentState)
       whatChanged = try? b.decodeIfPresent(String.self, forKey: .whatChanged)
       decision = try? b.decodeIfPresent(String.self, forKey: .decision)
+      details = try? b.decodeIfPresent(String.self, forKey: .details)
+      verified = try? b.decodeIfPresent(String.self, forKey: .verified)
+      blocked = try? b.decodeIfPresent(String.self, forKey: .blocked)
     } else {
       context = nil
       currentState = nil
       whatChanged = nil
       decision = nil
+      details = nil
+      verified = nil
+      blocked = nil
     }
     recommendation = try? c.decodeIfPresent(String.self, forKey: .recommendation)
     prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
