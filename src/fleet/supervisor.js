@@ -51,7 +51,7 @@ import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } fro
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
-import { mergeCardBlocked, reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
+import { mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
@@ -88,6 +88,11 @@ import {
   hasAffirmativeDeployAuthorization,
   inspectPrVerificationStatus,
   isAlreadyDeployedAndVerified,
+  isDeployApprovalGoalGate,
+  isExternallyMergedCompleteWithoutDeployAsk,
+  isGoalGateQuestion,
+  isNonDeployGoalGate,
+  isNonDeployPrTitle,
   isReportOnlyOrStoppedInstruction
 } from "./goal-contract.js";
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
@@ -575,6 +580,21 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
     // Session errors tied to a merged/closed PR also settle immediately.
     const settledAt = Date.parse(pr.mergedAt ?? pr.closedAt ?? "");
     const prNum = parsePrRef(pr.ref)?.number;
+    if (isGoalGateQuestion(question)) {
+      if (isNonDeployGoalGate(question)) {
+        return `${prNum ? `#${prNum}` : "PR"} ${pr.state === "MERGED" ? "merged" : "closed"}`;
+      }
+      if (isDeployApprovalGoalGate(question)) {
+        if (pr.state === "CLOSED") return `${prNum ? `#${prNum}` : "PR"} closed`;
+        if (pr.state === "MERGED") {
+          if (isNonDeployPrTitle(pr.title)) return `${prNum ? `#${prNum}` : "PR"} merged (non-deploy PR)`;
+          const replyText = thread?.lastAgentFull || thread?.lastAgentText || question.askContext || "";
+          if (replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText)) {
+            return `${prNum ? `#${prNum}` : "PR"} complete and merged externally`;
+          }
+        }
+      }
+    }
     const textHay = `${question.title ?? ""} ${question.body ?? ""}`;
     const treatsPrAsOpen = Boolean(
       !/\bmerged\b/i.test(textHay)
@@ -729,13 +749,29 @@ export function withDeliveryCertainty(question, store) {
   return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }
 
-export function groupQuestions(asks, byKey) {
+export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
   const out = [];
   const titles = new Set();
   const groups = { limit: [], open: [], deliver: [] };
+  const allKnownRepos = new Set(knownRepos ?? []);
+  for (const t of byKey?.values?.() ?? []) {
+    if (t?.repo) allKnownRepos.add(t.repo);
+    for (const ref of t?.prRefs ?? []) {
+      const r = parsePrRef(ref)?.repo;
+      if (r) allKnownRepos.add(r);
+    }
+  }
+  for (const d of asks ?? []) {
+    const r = parsePrRef(d?.question?.prRef)?.repo ?? d?.question?.contextSnapshot?.repo ?? null;
+    if (r) allKnownRepos.add(r);
+  }
   const single = (decision) => {
     const thread = decision.threadKey ? byKey.get(decision.threadKey) : null;
-    const explicitPrRef = extractExplicitQuestionPrRef(decision.question, thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null);
+    const explicitPrRef = extractExplicitQuestionPrRef(
+      decision.question,
+      thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null,
+      { knownRepos: allKnownRepos }
+    );
     return {
       ...decision.question,
       threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
@@ -1707,7 +1743,50 @@ export class FleetSupervisor {
         }
       }
     }
+    for (const q of this.store?.openQuestions?.() ?? []) {
+      const qRepo = parsePrRef(q?.prRef)?.repo
+        ?? q?.contextSnapshot?.repo
+        ?? parsePrRef(q?.contextSnapshot?.pr?.ref)?.repo
+        ?? null;
+      if (qRepo && /^[^/\s]+\/[^/\s]+$/.test(String(qRepo).trim())) {
+        candidateRepos.add(String(qRepo).trim());
+      }
+    }
     return candidateRepos;
+  }
+
+  resolveKnownPrForQuestion(question, known = null, inferredRef = null) {
+    const prRef = inferredRef ?? question?.prRef ?? null;
+    const prRefLower = prRef ? String(prRef).trim().toLowerCase() : null;
+    const ledger = this.store?.terminalPrs?.() ?? {};
+    const term = prRef ? terminalEntry(ledger, prRef) : null;
+    const lookupMapCI = (map) => {
+      if (!prRef || !map?.get) return null;
+      const exact = map.get(prRef);
+      if (exact) return exact;
+      for (const [k, v] of map.entries?.() ?? []) {
+        if (String(k ?? "").trim().toLowerCase() === prRefLower) return v;
+      }
+      return null;
+    };
+    const liveRead = lookupMapCI(this.lastPrs) ?? lookupMapCI(this.lastPrReads) ?? null;
+    const rowPrRaw = question?.threadKey ? (this.knownRows?.get?.(question.threadKey)?.pr ?? null) : null;
+    const rowPr = rowPrRaw && (!prRefLower || !rowPrRaw.ref || String(rowPrRaw.ref).trim().toLowerCase() === prRefLower)
+      ? rowPrRaw
+      : null;
+    const snapPrRaw = question?.contextSnapshot?.pr ?? null;
+    const snapPr = snapPrRaw && (!prRefLower || !snapPrRaw.ref || String(snapPrRaw.ref).trim().toLowerCase() === prRefLower)
+      ? snapPrRaw
+      : null;
+    const knownPrRaw = known?.pr ?? null;
+    const knownPr = knownPrRaw && (!prRefLower || !knownPrRaw.ref || String(knownPrRaw.ref).trim().toLowerCase() === prRefLower)
+      ? knownPrRaw
+      : null;
+    return {
+      ref: prRef ?? liveRead?.ref ?? rowPr?.ref ?? snapPr?.ref ?? knownPr?.ref ?? null,
+      state: term?.state ?? liveRead?.state ?? rowPr?.state ?? snapPr?.state ?? knownPr?.state ?? null,
+      title: liveRead?.title ?? rowPr?.title ?? snapPr?.title ?? knownPr?.title ?? null
+    };
   }
 
   inferQuestionPrRef(question, knownThread = null) {
@@ -1739,19 +1818,39 @@ export class FleetSupervisor {
     const ledger = this.store.terminalPrs();
     for (const question of this.store.openQuestions()) {
       const known = question.threadKey ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null) : null;
-      // Auto-resolve any open `deploy_approval` goal-gate ask whose thread's
-      // latest agent reply already confirms the merge is deployed & verified live.
-      const isDeployGate = (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
-        && (question.meta?.ownerGate === "deploy_approval" || String(question.dedupeKey ?? "").includes(":deploy_approval:"));
-      if (isDeployGate) {
-        const replyText = known?.lastAgentFull || known?.lastAgentText || question.askContext || "";
-        if (replyText && isAlreadyDeployedAndVerified(replyText)) {
-          this.store.resolveQuestion(question.id, "already deployed and verified live");
+      const inferredRef = this.inferQuestionPrRef(question, known);
+      if (isGoalGateQuestion(question)) {
+        const prInfo = this.resolveKnownPrForQuestion(question, known, inferredRef);
+        const number = parsePrRef(prInfo.ref ?? inferredRef ?? question.prRef)?.number;
+        if (isNonDeployGoalGate(question) && (prInfo.state === "MERGED" || prInfo.state === "CLOSED")) {
+          this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} ${prInfo.state.toLowerCase()}`);
           this.resolveOutreach(question, "resolved", "dismissed");
           continue;
         }
+        if (isDeployApprovalGoalGate(question)) {
+          const replyText = known?.lastAgentFull || known?.lastAgentText || question.askContext || "";
+          if (replyText && isAlreadyDeployedAndVerified(replyText)) {
+            this.store.resolveQuestion(question.id, "already deployed and verified live");
+            this.resolveOutreach(question, "resolved", "dismissed");
+            continue;
+          }
+          if (prInfo.state === "CLOSED") {
+            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} closed`);
+            this.resolveOutreach(question, "resolved", "dismissed");
+            continue;
+          }
+          if (prInfo.state === "MERGED" && isNonDeployPrTitle(prInfo.title)) {
+            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged (non-deploy PR)`);
+            this.resolveOutreach(question, "resolved", "dismissed");
+            continue;
+          }
+          if (prInfo.state !== "OPEN" && replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText)) {
+            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} complete and merged externally`);
+            this.resolveOutreach(question, "resolved", "dismissed");
+            continue;
+          }
+        }
       }
-      const inferredRef = this.inferQuestionPrRef(question, known);
       const entry = mergeCardBlocked(ledger, { ...question, prRef: inferredRef ?? question.prRef, mergeAsk: question.mergeAsk === true });
       if (!entry) continue;
       // The same wording as settledAsk ("#7 merged").
@@ -5210,16 +5309,30 @@ export class FleetSupervisor {
 
   isStaleGoalGateQuestion(question, key = null) {
     if (!question) return false;
-    const isGoalGate = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
-    if (!isGoalGate) return false;
+    if (!isGoalGateQuestion(question)) return false;
     const targetKeys = key ? [key] : (question.threadKeys ?? (question.threadKey ? [question.threadKey] : []));
+    const primaryThreadKey = targetKeys[0] ?? question.threadKey ?? null;
+    const primaryThread = primaryThreadKey
+      ? (this.lastThreads?.get?.(primaryThreadKey) ?? this.knownThreads?.get?.(primaryThreadKey) ?? this.knownRows?.get?.(primaryThreadKey) ?? null)
+      : null;
+    const inferredRef = this.inferQuestionPrRef(question, primaryThread);
+    const prInfo = this.resolveKnownPrForQuestion(question, primaryThread, inferredRef);
+    const isDeployGateQuestion = isDeployApprovalGoalGate(question);
+    if (isNonDeployGoalGate(question) && (prInfo.state === "MERGED" || prInfo.state === "CLOSED")) {
+      return true;
+    }
+    if (isDeployGateQuestion) {
+      if (prInfo.state === "CLOSED") return true;
+      if (prInfo.state === "MERGED" && isNonDeployPrTitle(prInfo.title)) return true;
+      const fallbackReply = primaryThread?.lastAgentFull || primaryThread?.lastAgentText || question.askContext || "";
+      if (fallbackReply && isAlreadyDeployedAndVerified(fallbackReply)) return true;
+      if (prInfo.state !== "OPEN" && fallbackReply && isExternallyMergedCompleteWithoutDeployAsk(fallbackReply)) return true;
+    }
     const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
     const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
     const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
     for (const tk of targetKeys) {
       const currentContract = this.goalContracts?.get?.(tk) ?? null;
-      const isDeployGateQuestion = question.meta?.ownerGate === "deploy_approval"
-        || String(question.dedupeKey ?? "").includes(":deploy_approval:");
       if (isDeployGateQuestion) {
         const liveThread = this.lastThreads?.get?.(tk)
           ?? this.knownThreads?.get?.(tk)
@@ -5227,6 +5340,9 @@ export class FleetSupervisor {
           ?? null;
         const latestAgentReply = liveThread?.lastAgentFull || liveThread?.lastAgentText || "";
         if (latestAgentReply && isAlreadyDeployedAndVerified(latestAgentReply)) {
+          return true;
+        }
+        if (prInfo.state !== "OPEN" && latestAgentReply && isExternallyMergedCompleteWithoutDeployAsk(latestAgentReply)) {
           return true;
         }
       }

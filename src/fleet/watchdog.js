@@ -8,7 +8,7 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 export const DEFAULT_LIVE_STALL_MS = 2 * HOUR;
-export const DEFAULT_SNAG_MAX_AGE_MS = 24 * HOUR;
+export const DEFAULT_SNAG_MAX_AGE_MS = 7 * 24 * HOUR;
 
 const LONG_HORIZON_WORK_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|benchmark\w*|eval(?:uation)?|overnight|soak|full[- ]?suite|notari[sz]\w*|archive)\b/i;
 
@@ -198,10 +198,27 @@ const AUTH_RESOLVED_RE = new RegExp([
   String.raw`\b(?:successfully\s+(?:authenticated|logged\s+in|signed\s+in|authorized|applied\s+(?:the\s+)?(?:shared\s+)?(?:pulumi|terraform|infra)|verified\s+(?:aws|gcp|iam|auth))|successful\s+(?:auth(?:entication)?|aws|gcp|pulumi|terraform|iam)\s+\w+|(?:aws|gcp|auth|login)\s+check\s+(?:passed|succeeded))\b`
 ].join("|"), "i");
 
+const PHYSICAL_DEVICE_WALL_RE = new RegExp([
+  String.raw`\b(?:couldn['’]?t|could\s+not|cannot|can['’]?t|unable\s+to|failed\s+to)\s+(?:discover|find|detect|connect\s+to|reach|pair(?:\s+with)?)\s+(?:the\s+|your\s+)?(?:(?:android|ios|physical|test)\s+)?(?:phone|device|handset|pixel|galaxy(?:\s+fold)?|iphone|ipad)\b(?:\s+over\s+adb)?`,
+  String.raw`\badb\b[^.!?\n]{0,80}\bwireless\s+debugging\b|\bwireless\s+debugging\b[^.!?\n]{0,80}\badb\b`,
+  String.raw`\breconnect\s+(?:the\s+|your\s+)?(?:(?:android|ios|physical|test)\s+)?(?:phone|device|handset|galaxy(?:\s+fold)?|iphone|ipad)\b`,
+  String.raw`\b(?:the\s+)?(?:phone|device)\s+is\s+the\s+only\s+thing\s+blocking\b`,
+  String.raw`\b(?:no\s+)?devices\/emulators\s+found\b|\badb\s+device\s+(?:is\s+)?(?:offline|unauthorized)\b`,
+  String.raw`\bgalaxy\s+fold\b[^.!?\n]{0,80}\b(?:adb|not\s+discovered|offline|reconnect|disconnected|unreachable)\b`
+].join("|"), "i");
+
+const PHYSICAL_DEVICE_RESOLVED_RE = new RegExp([
+  String.raw`(?<!\b(?:not|never|isn['’]?t|wasn['’]?t|hasn['’]?t|still\s+not|not\s+yet|be|being|get|stay)\s+)\b(?:reconnected|adb\s+(?:re)?connected|device\s+(?:is\s+|was\s+|now\s+)?discovered|(?:phone|device|handset|galaxy(?:\s+fold)?)\s+(?:is\s+|was\s+|now\s+)?(?:reconnected|connected|discovered|back\s+online|online))\b`,
+  String.raw`\b(?:on[- ]device\s+|device\s+)?smoke\s+tests?\s+(?:passed|succeeded|green|completed)\b`
+].join("|"), "i");
+
 const ENV_OR_TOOL_SNAG_RE = new RegExp([
   String.raw`\b(?:couldn['’]?t|could not|unable to|failed to)\s+(?:get past|complete|finish|run|execute|connect|reach|resolve|build|compile|install|push|rebase|start)\b`,
   String.raw`\b(?:hit a wall|stuck (?:on|at)|cannot get past|can['’]?t get past)\b`,
-  String.raw`\b(?:database is locked|err_sqlite_error|err_module_not_found|cannot find package|address already in use|eaddrinuse|merge conflicts?|command failed|api error:\s*[45]\d\d)\b`
+  String.raw`\b(?:database is locked|err_sqlite_error|err_module_not_found|cannot find package|address already in use|eaddrinuse|merge conflicts?|command failed|api error:\s*[45]\d\d)\b`,
+  String.raw`\b(?:build\s+was\s+cancel(?:l)?ed|cancel(?:l)?ed\s+during\s+xcode|before\s+it\s+could\s+create\s+an\s+archive|rerun\s+the\s+archive)\b`,
+  String.raw`\bno\s+space\s+left\s+on\s+device\b`,
+  String.raw`\b(?:archive\s+failed|xcodebuild\b[^.!?\n]{0,80}\bfailed|runner\s+unavailable)\b`
 ].join("|"), "i");
 
 export function formatDurationCompact(ms) {
@@ -400,6 +417,7 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
   if (
     CLEAN_COMPLETION_RE.test(closingJoined)
     && !HUMAN_AUTH_WALL_RE.test(closingJoined)
+    && !PHYSICAL_DEVICE_WALL_RE.test(closingJoined)
     && !OPERATOR_INFRA_WALL_RE.test(closingJoined)
     && !DEPENDENCY_BLOCKER_RE.test(closingJoined)
     && !ENV_OR_TOOL_SNAG_RE.test(closingJoined)
@@ -431,6 +449,41 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
       snagLabel: "login or access wall",
       summary: clampText(redactSecrets(stripMarkdown(authLine)), 220),
       options: ["retry", "later"],
+      ownerBlocker: true
+    };
+  }
+
+  // 2a. Physical device / ADB / wireless debugging wall (e.g. phone offline or
+  // not discovered over ADB, requiring the owner to reconnect the handset).
+  // Honor subsequent non-conditional resolution statements so already-resolved
+  // device issues never false-trigger.
+  let deviceIdx = -1;
+  for (let i = 0; i < statements.length; i += 1) {
+    if (PHYSICAL_DEVICE_WALL_RE.test(statements[i])) {
+      deviceIdx = i;
+    }
+  }
+  const deviceLine = deviceIdx >= 0 ? statements[deviceIdx] : null;
+  let deviceResolvedAfter = false;
+  if (deviceIdx >= 0) {
+    const wallGlobal = new RegExp(PHYSICAL_DEVICE_WALL_RE.source, "gi");
+    let lastWallEnd = 0;
+    for (const m of statements[deviceIdx].matchAll(wallGlobal)) {
+      lastWallEnd = m.index + m[0].length;
+    }
+    const sameLineTail = statements[deviceIdx].slice(lastWallEnd);
+    deviceResolvedAfter = statements.slice(deviceIdx + 1).some((line) => matchNonConditionalResolution(line, PHYSICAL_DEVICE_RESOLVED_RE))
+      || matchNonConditionalResolution(sameLineTail, PHYSICAL_DEVICE_RESOLVED_RE);
+  }
+  if (deviceLine && !deviceResolvedAfter) {
+    return {
+      kind: "owner-wall",
+      subkind: "physical-device",
+      resolution: "ask-owner",
+      topic: "device",
+      snagLabel: "physical device connection wall",
+      summary: clampText(redactSecrets(stripMarkdown(deviceLine)), 220),
+      options: ["Reconnected — retry", "Skip device QA", "Later"],
       ownerBlocker: true
     };
   }
@@ -527,7 +580,8 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
     };
   }
 
-  const envSnagLine = closing.find((line) => ENV_OR_TOOL_SNAG_RE.test(line));
+  const isResolvedDeviceLine = (line) => Boolean(deviceResolvedAfter && PHYSICAL_DEVICE_WALL_RE.test(line));
+  const envSnagLine = closing.find((line) => !isResolvedDeviceLine(line) && ENV_OR_TOOL_SNAG_RE.test(line));
   if (envSnagLine) {
     return {
       kind: "agent-snag",

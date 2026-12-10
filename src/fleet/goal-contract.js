@@ -61,6 +61,53 @@ export function isAlreadyDeployedAndVerified(text) {
   return !hasExplicitNotStarted;
 }
 
+export function isGoalGateQuestion(question) {
+  return Boolean(question?.meta?.goalContractId) || String(question?.dedupeKey ?? "").startsWith("goal-gate:");
+}
+
+export function isDeployApprovalGoalGate(question) {
+  if (!isGoalGateQuestion(question)) return false;
+  return question?.meta?.ownerGate === "deploy_approval"
+    || /:deploy_approval(?::|$)/.test(String(question?.dedupeKey ?? ""));
+}
+
+export function isNonDeployGoalGate(question) {
+  if (!isGoalGateQuestion(question)) return false;
+  if (isDeployApprovalGoalGate(question)) return false;
+  const ownerGate = String(question?.meta?.ownerGate ?? "");
+  const dedupeKey = String(question?.dedupeKey ?? "");
+  if (
+    ownerGate === "global_flag_rollout"
+    || ownerGate === "store_submit"
+    || /:(?:global_flag_rollout|store_submit)(?::|$)/.test(dedupeKey)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const NON_DEPLOY_PR_TITLE_RE = /^\s*(?:chore(?:\([^)]*\))?|ci(?:\([^)]*\))?|docs(?:\([^)]*\))?|tests?(?:\([^)]*\))?|style(?:\([^)]*\))?)\s*!?:/i;
+const EXPLICIT_CI_DOCS_TEST_PR_TITLE_RE = /^\s*(?:chore\s*\(\s*(?:ci|docs|tests?|workflows?|lint|github)\s*\)|ci(?:\([^)]*\))?|docs(?:\([^)]*\))?|tests?(?:\([^)]*\))?)\s*!?:/i;
+const PROD_DEPLOY_HINT_RE = /\b(?:deploy(?:ment)?|release|migration|prod(?:uction)?|rollout|infra(?:structure)?|terraform|pulumi|helm|k8s|kubernetes)\b/i;
+
+export function isNonDeployPrTitle(title) {
+  const s = String(title ?? "").trim();
+  if (!s || !NON_DEPLOY_PR_TITLE_RE.test(s)) return false;
+  if (EXPLICIT_CI_DOCS_TEST_PR_TITLE_RE.test(s)) return true;
+  return !PROD_DEPLOY_HINT_RE.test(s);
+}
+
+const EXTERNALLY_MERGED_COMPLETE_RE = /\b(?:(?:is|was)\s+(?:already\s+)?(?:complete(?:d)?|done|finished)\b[^.!?\n]{0,60}\bmerged\s+(?:externally|outside|already|by\s+(?:you|the\s+owner|someone\s+else))|merged\s+(?:externally|outside|by\s+(?:you|the\s+owner))[^.!?\n]{0,80}\b(?:i\s+did\s+not\s+merge|already\s+(?:complete(?:d)?|done)|is\s+(?:complete(?:d)?|done)|nothing\s+(?:else|more|left)\s+(?:to\s+do|needed|required)|no\s+further\s+action)|(?:pr\s*)?#\d+\s+(?:is\s+complete\s+and\s+)?was\s+merged\s+externally)\b/i;
+const ASKS_OR_AWAITS_DEPLOY_RE = /\b(?:ready\s+to\s+deploy|should\s+i\s+deploy|want\s+me\s+to\s+deploy|waiting\s+(?:on|for)\b[^.!?\n]{0,40}\bdeploy|pending\s+deploy|still\s+need(?:s)?\s+(?:to\s+)?deploy|needs?\s+(?:your\s+)?(?:approval|go[- ]?ahead|ok)\s+to\s+deploy|approve\s+(?:the\s+)?deploy(?:ment)?)\b|\bdeploy\b[^.!?\n]{0,60}\?/i;
+
+export function isExternallyMergedCompleteWithoutDeployAsk(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  if (!EXTERNALLY_MERGED_COMPLETE_RE.test(s)) return false;
+  if (ASKS_OR_AWAITS_DEPLOY_RE.test(s)) return false;
+  return true;
+}
+
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
 const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
 const FLAG_ROLLOUT_ACTION_FRAGMENT = String.raw`(?:(?:enabl(?:e|ing)|turn(?:ing)?\s+on|roll(?:ing)?\s*out|launch(?:ing)?|ship(?:ping)?|toggl(?:e|ing)|flipp?(?:ing)?|gat(?:e|ing)\s+behind)\s+(?:(?:the|a|this|our|it)\s+)?(?:feature\s+)?flag|(?:feature\s+)?flag\s+(?:rollout|enablement|launch|change|flip|toggle)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))`;

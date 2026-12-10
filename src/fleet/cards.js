@@ -13,7 +13,14 @@ import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
 import { buildDecisionContext, groupItemName, isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
-import { isAlreadyDeployedAndVerified } from "./goal-contract.js";
+import {
+  isAlreadyDeployedAndVerified,
+  isDeployApprovalGoalGate,
+  isExternallyMergedCompleteWithoutDeployAsk,
+  isGoalGateQuestion,
+  isNonDeployGoalGate,
+  isNonDeployPrTitle
+} from "./goal-contract.js";
 
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -44,12 +51,13 @@ function buildKnownRepoByLeaf(knownRepos = null) {
     const slug = typeof raw === "string" ? raw.trim() : "";
     if (!/^[^/\s]+\/[^/\s]+$/.test(slug)) continue;
     const leaf = slug.split("/").pop().toLowerCase();
-    let set = byLeaf.get(leaf);
-    if (!set) {
-      set = new Set();
-      byLeaf.set(leaf, set);
+    let map = byLeaf.get(leaf);
+    if (!map) {
+      map = new Map();
+      byLeaf.set(leaf, map);
     }
-    set.add(slug);
+    const slugLower = slug.toLowerCase();
+    if (!map.has(slugLower)) map.set(slugLower, slug);
   }
   return byLeaf;
 }
@@ -145,7 +153,7 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
       }
       const matchedKnown = knownRepoByLeaf.get(prefixLower);
       if (matchedKnown && matchedKnown.size === 1) {
-        const candidate = `${[...matchedKnown][0]}#${num}`;
+        const candidate = `${[...matchedKnown.values()][0]}#${num}`;
         if (parsePrRef(candidate)) return candidate;
       }
       // Explicitly named another repository leaf that does not match `fallbackRepo`:
@@ -473,10 +481,11 @@ function classifyCardKind(question, row = null, prRef = null, prMeta = null) {
 
 // Filters questions whose underlying condition resolved since the question
 // was opened, or routine updates suppressed by "quiet_until_ready" cadence.
-export function isQuestionLiveForDeck(question, row, prefs) {
+export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) {
   if (!question || question.status !== "open") return false;
   if (row?.muted) return false;
-  const prRef = question.prRef ?? row?.prRef ?? null;
+  const prRef = question.prRef ?? row?.prRef ?? pr?.ref ?? null;
+  const effectivePr = pr ?? row?.pr ?? question.contextSnapshot?.pr ?? null;
   if (row?.pr?.state && SETTLED_PR.has(row.pr.state)) {
     const isPrBoundMergeOrError = question.kind === "ready"
       || question.kind === "session-error"
@@ -494,22 +503,29 @@ export function isQuestionLiveForDeck(question, row, prefs) {
   }
   // Never surface a bogus "Deployment requires owner approval" goal-gate ask
   // for a draft or explicitly `[do not merge]` PR (nothing is ready to deploy),
-  // or when the agent's latest turn already confirms the merge is deployed and
-  // verified live in production.
-  const isGoalGateQuestion = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
-  if (
-    isGoalGateQuestion
-    && /\bdeployment\s+requires\s+owner\s+approval\b/i.test(`${question.body ?? ""} ${question.title ?? ""}`)
-    && (row?.pr?.isDraft === true || /\[\s*do\s+not\s+merge\s*\]/i.test(String(row?.pr?.title ?? "")))
-  ) {
-    return false;
-  }
-  if (
-    isGoalGateQuestion
-    && (question.meta?.ownerGate === "deploy_approval" || String(question.dedupeKey ?? "").includes(":deploy_approval:"))
-    && isAlreadyDeployedAndVerified(row?.lastAgentFull || row?.lastAgentText || question.askContext || "")
-  ) {
-    return false;
+  // a non-deploy goal-gate (e.g. implement_and_verify) whose PR is already
+  // MERGED/CLOSED, a deploy_approval gate on a CI/chore/docs/test-only merged
+  // PR, or when the agent's latest turn already confirms the merge is deployed
+  // live or completed & merged externally without asking to deploy.
+  if (isGoalGateQuestion(question)) {
+    const prState = effectivePr?.state ?? null;
+    const prTitle = effectivePr?.title ?? null;
+    if (isNonDeployGoalGate(question) && prState && SETTLED_PR.has(prState)) {
+      return false;
+    }
+    if (
+      /\bdeployment\s+requires\s+owner\s+approval\b/i.test(`${question.body ?? ""} ${question.title ?? ""}`)
+      && (effectivePr?.isDraft === true || /\[\s*do\s+not\s+merge\s*\]/i.test(String(prTitle ?? "")))
+    ) {
+      return false;
+    }
+    if (isDeployApprovalGoalGate(question)) {
+      const replyText = row?.lastAgentFull || row?.lastAgentText || question.askContext || "";
+      if (isAlreadyDeployedAndVerified(replyText)) return false;
+      if (prState === "CLOSED") return false;
+      if (prState === "MERGED" && isNonDeployPrTitle(prTitle)) return false;
+      if (prState !== "OPEN" && isExternallyMergedCompleteWithoutDeployAsk(replyText)) return false;
+    }
   }
   if (question.kind === "agent-ask" && !question.mergeAsk && row) {
     const askedMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
@@ -1437,9 +1453,19 @@ export function buildSupervisorCard(
   const candidatePrRef = preferExplicitPr
     ? explicitPrRef
     : (rawPrConflictsWithNamedRepo ? null : rawCandidatePrRef);
-  const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref === candidatePrRef));
+  const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
-  const livePr = (candidatePrRef ? prsByKey.get(candidatePrRef) : null) ?? (matchesPrRef(threadKeyedPr) ? threadKeyedPr : null) ?? null;
+  let candidatePrLookup = candidatePrRef ? prsByKey.get(candidatePrRef) : null;
+  if (!candidatePrLookup && candidatePrRef && prsByKey?.entries) {
+    const lowerTarget = candidatePrRef.toLowerCase();
+    for (const [k, v] of prsByKey.entries()) {
+      if (String(k ?? "").toLowerCase() === lowerTarget || String(v?.ref ?? "").toLowerCase() === lowerTarget) {
+        candidatePrLookup = v;
+        break;
+      }
+    }
+  }
+  const livePr = candidatePrLookup ?? (matchesPrRef(threadKeyedPr) ? threadKeyedPr : null) ?? null;
   const rowPr = matchesPrRef(row?.pr) ? row.pr : null;
   const snapPr = matchesPrRef(snap?.pr) ? snap.pr : null;
   const prState = livePr?.state ?? rowPr?.state ?? snapPr?.state ?? null;
@@ -2236,26 +2262,76 @@ export function buildSupervisorDeck(
   const questions = Array.isArray(state?.questions) ? state.questions : [];
   const aliasOverride = projectAliases ? { projectAliases } : null;
 
+  const deckKnownRepos = new Set(knownRepos ?? []);
+  const prsByLowerRef = new Map();
+  for (const [k, v] of prsByKey ?? []) {
+    const ref = v?.ref ?? (parsePrRef(k) ? k : null);
+    if (ref) {
+      prsByLowerRef.set(String(ref).trim().toLowerCase(), v);
+      const r = parsePrRef(ref)?.repo;
+      if (r) deckKnownRepos.add(r);
+    }
+  }
+  for (const r of rowsByKey?.values?.() ?? []) {
+    if (r?.repo) deckKnownRepos.add(r.repo);
+    const prRepo = parsePrRef(r?.pr?.ref)?.repo;
+    if (prRepo) deckKnownRepos.add(prRepo);
+  }
+  for (const t of threadsByKey?.values?.() ?? []) {
+    if (t?.repo) deckKnownRepos.add(t.repo);
+    for (const ref of t?.prRefs ?? []) {
+      const prRepo = parsePrRef(ref)?.repo;
+      if (prRepo) deckKnownRepos.add(prRepo);
+    }
+  }
+  for (const q of questions) {
+    const qRepo = parsePrRef(q?.prRef)?.repo
+      ?? q?.contextSnapshot?.repo
+      ?? parsePrRef(q?.contextSnapshot?.pr?.ref)?.repo
+      ?? null;
+    if (qRepo) deckKnownRepos.add(qRepo);
+  }
+
+  const questionById = new Map(questions.filter((q) => q?.id).map((q) => [q.id, q]));
   const allQuestionCards = questions
-    .filter((q) => isQuestionLiveForDeck(q, q.threadKey ? rowsByKey.get(q.threadKey) : null, prefs))
+    .filter((q) => {
+      const row = q.threadKey ? rowsByKey.get(q.threadKey) : null;
+      const thread = q.threadKey ? threadsByKey.get(q.threadKey) : null;
+      const fallbackRepo = row?.repo ?? thread?.repo ?? q.contextSnapshot?.repo ?? parsePrRef(q.prRef ?? row?.pr?.ref)?.repo ?? null;
+      const explicitRef = extractExplicitQuestionPrRef(q, fallbackRepo, { knownRepos: deckKnownRepos });
+      const lookupRef = explicitRef ?? q.prRef ?? row?.pr?.ref ?? null;
+      const livePr = (lookupRef ? prsByLowerRef.get(String(lookupRef).trim().toLowerCase()) : null) ?? row?.pr ?? null;
+      return isQuestionLiveForDeck(q, row, prefs, { pr: livePr });
+    })
     // One card that cannot be built is left out (onCardError hears why);
     // it never takes the whole deck, and the state route, down with it.
     .flatMap((q) => {
       try {
-        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, knownRepos, actions, prefs, blockingResolver, activeGoalResolver, now })];
+        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, knownRepos: deckKnownRepos, actions, prefs, blockingResolver, activeGoalResolver, now })];
       } catch (error) {
         if (!onCardError) throw error;
         onCardError(q, error);
         return [];
       }
     })
-    .sort((a, b) => a.rank - b.rank || String(b.noticedAt ?? "").localeCompare(String(a.noticedAt ?? "")));
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      const qA = questionById.get(a?.questionId ?? a?.id);
+      const qB = questionById.get(b?.questionId ?? b?.id);
+      const aLow = qA?.kind === "stuck" || qA?.kind === "deliver" ? 1 : 0;
+      const bLow = qB?.kind === "stuck" || qB?.kind === "deliver" ? 1 : 0;
+      if (aLow !== bLow) return aLow - bLow;
+      return String(b.noticedAt ?? "").localeCompare(String(a.noticedAt ?? ""));
+    });
 
   // Deduplicate actionable non-permission cards that point to the exact same
   // canonical PR (e.g. duplicate ready/follow-up cards for buildbetter#10878
-  // across threads or duplicate lifecycle cards for the same PR), AND collapse
-  // duplicate `stuck` / `deliver` cards sharing `(normalizedProject, normalizedSnagKey)`
-  // or `(prRef)` into a single card listing the affected thread count & titles.
+  // across threads or duplicate lifecycle cards for the same PR), suppress any
+  // redundant lower-priority `stuck` / `deliver` card when an actionable
+  // `agent-ask` / `approval` / `merge` card already covers the same PR, AND
+  // collapse duplicate `stuck` / `deliver` cards sharing `(normalizedProject,
+  // normalizedSnagKey)` or `(prRef)` into a single card listing the affected
+  // thread count & titles.
   const normalizeSnagKeyForCard = (srcQ, card) => {
     const kind = String(srcQ?.kind ?? "").toLowerCase();
     if (kind !== "stuck" && kind !== "deliver") return null;
@@ -2277,9 +2353,9 @@ export function buildSupervisorDeck(
     return stripped ? `${kind}:${stripped.slice(0, 80)}` : null;
   };
 
-  const questionById = new Map(questions.filter((q) => q?.id).map((q) => [q.id, q]));
   const seenLifecyclePrs = new Set();
   const seenPrThreads = new Map();
+  const actionableCardByPr = new Map(); // canonicalPr -> richer actionable card
   const seenSnagGroups = new Map(); // groupKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
@@ -2290,17 +2366,42 @@ export function buildSupervisorDeck(
     const isPrLifecycleCard = ["merge_ready", "pr_ready", "ci_failed"].includes(card?.kind)
       || srcQ?.kind === "ready"
       || srcQ?.mergeAsk === true;
+    const isActionablePrAsk = !isPermissionPrompt
+      && !isStructuredChoice
+      && !isStuckOrDeliver
+      && (isPrLifecycleCard || srcQ?.kind === "agent-ask" || card?.kind === "approval");
     const hasExplicitPrRef = Boolean(srcQ?.prRef && parsePrRef(srcQ.prRef));
+    const cardHasValidPrRef = typeof card?.prRef === "string" && Boolean(parsePrRef(card.prRef));
     const canonicalPr = card?.needsYou !== false
       && !isPermissionPrompt
       && !isStructuredChoice
-      && (isPrLifecycleCard || hasExplicitPrRef || isStuckOrDeliver)
-      && typeof card?.prRef === "string"
-      && parsePrRef(card.prRef)
+      && (isPrLifecycleCard || hasExplicitPrRef || isStuckOrDeliver || isActionablePrAsk)
+      && cardHasValidPrRef
       ? card.prRef.trim().toLowerCase()
       : null;
     if (canonicalPr) {
       const cardThreadKey = card?.threadKey || srcQ?.threadKey || null;
+      if (isStuckOrDeliver && actionableCardByPr.has(canonicalPr)) {
+        const richer = actionableCardByPr.get(canonicalPr);
+        const extraKeys = Array.isArray(card.threadKeys) && card.threadKeys.length
+          ? card.threadKeys
+          : (cardThreadKey ? [cardThreadKey] : []);
+        if (extraKeys.length) {
+          const mergedKeys = new Set([
+            ...(Array.isArray(richer.threadKeys) ? richer.threadKeys : (richer.threadKey ? [richer.threadKey] : [])),
+            ...extraKeys
+          ].filter(Boolean));
+          if (mergedKeys.size > 0) richer.threadKeys = [...mergedKeys];
+        }
+        if (card.questionId) {
+          const mergedQids = new Set([
+            ...(Array.isArray(richer.collapsedQuestionIds) ? richer.collapsedQuestionIds : (richer.questionId ? [richer.questionId] : [])),
+            card.questionId
+          ].filter(Boolean));
+          richer.collapsedQuestionIds = [...mergedQids];
+        }
+        continue;
+      }
       if (isPrLifecycleCard || isStuckOrDeliver) {
         if (seenLifecyclePrs.has(canonicalPr)) {
           if (isStuckOrDeliver) {
@@ -2316,10 +2417,12 @@ export function buildSupervisorDeck(
         }
         seenLifecyclePrs.add(canonicalPr);
         if (cardThreadKey && !seenPrThreads.has(canonicalPr)) seenPrThreads.set(canonicalPr, cardThreadKey);
+        if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       } else {
         const primaryThreadKey = seenPrThreads.get(canonicalPr) ?? null;
         if (primaryThreadKey && cardThreadKey && primaryThreadKey !== cardThreadKey) continue;
         if (!primaryThreadKey && cardThreadKey) seenPrThreads.set(canonicalPr, cardThreadKey);
+        if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       }
     }
     if (isStuckOrDeliver && !isPermissionPrompt && !isStructuredChoice) {

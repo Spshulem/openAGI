@@ -791,7 +791,11 @@ function agentAskIntent(ctx) {
     };
   }
   const topicTitle = ask.wall
-    ? (ask.blockerKind === "operator-or-infra-wall" ? "blocked on operator or infra action. Unblock?" : "hit an access or login wall. Unblock?")
+    ? (ask.blockerKind === "operator-or-infra-wall"
+      ? "blocked on operator or infra action. Unblock?"
+      : ask.blockerKind === "physical-device"
+        ? "blocked on physical device connection. Reconnect?"
+        : "hit an access or login wall. Unblock?")
     : (TOPIC_TITLES[ask.topic] ?? "asks you. Answer?");
   // A "Blocked on:" ask brings its own answers ("open thread" at least).
   const options = ask.structured || ask.blocked || ask.wall ? ask.options : ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["yes", "no"];
