@@ -15,13 +15,78 @@ final class GitHubPRLinkTests: XCTestCase {
         XCTAssertEqual(bare?.absoluteString, "https://github.com/acme/atlas/pull/412")
     }
 
-    func testExplicitURLTakesPrecedenceWhenValid() {
+    func testExplicitURLTakesPrecedenceWhenPRNumberMatches() {
         let url = GitHubPRLink.url(
-            fromRef: "#99",
+            fromRef: "#412",
             fallbackRepo: "other/repo",
             explicitURL: "https://github.com/acme/atlas/pull/412"
         )
         XCTAssertEqual(url?.absoluteString, "https://github.com/acme/atlas/pull/412")
+
+        let fromExplicitOnly = GitHubPRLink.url(
+            fromRef: nil,
+            fallbackRepo: "other/repo",
+            explicitURL: "https://github.com/acme/atlas/pull/412"
+        )
+        XCTAssertEqual(fromExplicitOnly?.absoluteString, "https://github.com/acme/atlas/pull/412")
+    }
+
+    func testQualifiedRefOverridesStaleOrWrongRepoExplicitURL() {
+        let wrongRepoSameNumber = GitHubPRLink.url(
+            fromRef: "buildbetter-app/bb-website#376",
+            fallbackRepo: "Spshulem/ai-seo",
+            explicitURL: "https://github.com/Spshulem/ai-seo/pull/376"
+        )
+        XCTAssertEqual(wrongRepoSameNumber?.absoluteString, "https://github.com/buildbetter-app/bb-website/pull/376")
+
+        let wrongRepoDifferentNumber = GitHubPRLink.url(
+            fromRef: "buildbetter-app/bb-website#376",
+            fallbackRepo: "Spshulem/ai-seo",
+            explicitURL: "https://github.com/Spshulem/ai-seo/pull/18"
+        )
+        XCTAssertEqual(wrongRepoDifferentNumber?.absoluteString, "https://github.com/buildbetter-app/bb-website/pull/376")
+
+        let sameRepoAndNumber = GitHubPRLink.url(
+            fromRef: "buildbetter-app/bb-website#376",
+            fallbackRepo: "Spshulem/ai-seo",
+            explicitURL: "https://github.com/buildbetter-app/bb-website/pull/376"
+        )
+        XCTAssertEqual(sameRepoAndNumber?.absoluteString, "https://github.com/buildbetter-app/bb-website/pull/376")
+    }
+
+    func testBareNumberIgnoresMismatchedExplicitURLAndUsesFallbackRepo() {
+        let url = GitHubPRLink.url(
+            fromRef: "#376",
+            fallbackRepo: "buildbetter-app/bb-website",
+            explicitURL: "https://github.com/Spshulem/ai-seo/pull/18"
+        )
+        XCTAssertEqual(url?.absoluteString, "https://github.com/buildbetter-app/bb-website/pull/376")
+
+        let noFallback = GitHubPRLink.url(
+            fromRef: "#376",
+            fallbackRepo: nil,
+            explicitURL: "https://github.com/Spshulem/ai-seo/pull/18"
+        )
+        XCTAssertNil(noFallback)
+    }
+
+    func testMarkdownRespectsCrossRepoPrecedence() {
+        XCTAssertEqual(
+            GitHubPRLink.markdown(
+                ref: "buildbetter-app/bb-website#376",
+                fallbackRepo: "Spshulem/ai-seo",
+                explicitURL: "https://github.com/Spshulem/ai-seo/pull/376"
+            ),
+            "Pull request [buildbetter-app/bb-website#376](https://github.com/buildbetter-app/bb-website/pull/376)"
+        )
+        XCTAssertEqual(
+            GitHubPRLink.markdown(
+                ref: "#376",
+                fallbackRepo: "buildbetter-app/bb-website",
+                explicitURL: "https://github.com/Spshulem/ai-seo/pull/18"
+            ),
+            "Pull request [#376](https://github.com/buildbetter-app/bb-website/pull/376)"
+        )
     }
 
     func testInvalidOrUnsafeInputsReturnNil() {

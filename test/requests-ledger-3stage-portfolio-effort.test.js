@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildCanonicalPortfolio } from "../src/fleet/portfolio.js";
-import { buildOwnerRequestsLedger, RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
+import { buildOwnerRequestsLedger, isSubstantiveOwnerRequest, RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
+import { buildDecisionView } from "../src/fleet/decision-view.js";
+import { buildSupervisorDeck } from "../src/fleet/cards.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
@@ -618,4 +620,353 @@ test("Requests Ledger: exposes counts.open, correlates parallel replies, filters
   const adsSeo = ledger.items.find((r) => r.messageId === "u_q");
   assert.ok(adsSeo);
   assert.equal(adsSeo.stage, "done");
+});
+
+test("Cross-repo PR #376 in AI-SEO request resolves to fleet buildbetter-app/bb-website#376 and not Spshulem/ai-seo#376", () => {
+  const now = Date.parse("2026-12-10T03:00:00.000Z");
+  const messages = [
+    {
+      id: "u_cross_pr",
+      role: "user",
+      createdAt: "2026-12-10T02:40:00.000Z",
+      content: "For AI-SEO, make sure PR #376 updates the canonical landing copy before launch"
+    },
+    {
+      id: "a_cross_pr",
+      role: "assistant",
+      createdAt: "2026-12-10T02:41:00.000Z",
+      metadata: { replyToMessageId: "u_cross_pr" },
+      content: "Checking PR #376 status and coordinating with the website owner."
+    },
+    {
+      id: "u_unknown_pr",
+      role: "user",
+      createdAt: "2026-12-10T02:42:00.000Z",
+      content: "For AI-SEO, review PR #9991 before we publish"
+    },
+    {
+      id: "a_unknown_pr",
+      role: "assistant",
+      createdAt: "2026-12-10T02:43:00.000Z",
+      metadata: { replyToMessageId: "u_unknown_pr" },
+      content: "Queued on AI-SEO reviewer."
+    },
+    {
+      id: "u_ambig_pr",
+      role: "user",
+      createdAt: "2026-12-10T02:44:00.000Z",
+      content: "For AI-SEO, check PR #42 metadata updates"
+    },
+    {
+      id: "a_ambig_pr",
+      role: "assistant",
+      createdAt: "2026-12-10T02:45:00.000Z",
+      metadata: { replyToMessageId: "u_ambig_pr" },
+      content: "Handed off to AI-SEO session."
+    }
+  ];
+
+  const ledger = buildOwnerRequestsLedger({
+    messages,
+    now,
+    portfolio: {
+      projects: [
+        {
+          id: "ai-seo",
+          name: "AI-SEO",
+          pinned: true,
+          repo: "Spshulem/ai-seo",
+          matchers: ["AI-SEO", "Spshulem/ai-seo"],
+          openPrs: [{ ref: "Spshulem/ai-seo#42", number: 42, repo: "Spshulem/ai-seo", state: "OPEN" }]
+        },
+        {
+          id: "bb-website",
+          name: "bb-website",
+          pinned: true,
+          repo: "buildbetter-app/bb-website",
+          matchers: ["bb-website", "buildbetter-app/bb-website"],
+          openPrs: [{ ref: "buildbetter-app/bb-website#376", number: 376, repo: "buildbetter-app/bb-website", state: "OPEN" }]
+        }
+      ]
+    },
+    state: {
+      snapshot: {
+        threads: [
+          {
+            key: "paseo:s1.other42",
+            title: "Other repo PR 42",
+            repo: "buildbetter-app/bb-website",
+            state: "running",
+            pr: { ref: "buildbetter-app/bb-website#42", state: "OPEN" }
+          }
+        ]
+      }
+    }
+  });
+
+  const cross = ledger.items.find((r) => r.messageId === "u_cross_pr");
+  assert.ok(cross);
+  assert.equal(cross.project, "AI-SEO");
+  assert.equal(cross.prRef, "buildbetter-app/bb-website#376");
+  assert.equal(cross.prUrl, "https://github.com/buildbetter-app/bb-website/pull/376");
+
+  // Unknown PR number still falls back to projectRepo
+  const unknown = ledger.items.find((r) => r.messageId === "u_unknown_pr");
+  assert.ok(unknown);
+  assert.equal(unknown.prRef, "Spshulem/ai-seo#9991");
+  assert.equal(unknown.prUrl, "https://github.com/Spshulem/ai-seo/pull/9991");
+
+  // Multiple fleet PRs with same number resolve to projectRepo when it matches one of them
+  const ambig = ledger.items.find((r) => r.messageId === "u_ambig_pr");
+  assert.ok(ambig);
+  assert.equal(ambig.prRef, "Spshulem/ai-seo#42");
+  assert.equal(ambig.prUrl, "https://github.com/Spshulem/ai-seo/pull/42");
+});
+
+test("decision-view and cards qualify bare cross-repo #376 via fleet knownPrRefs instead of workspace repo", () => {
+  const view = buildDecisionView({
+    ctx: {
+      goal: "Publish updated SEO landing page",
+      decision: "Approve PR #376 for deploy?"
+    },
+    options: ["Approve", "Wait"],
+    agentTexts: [
+      "| PR | CI | Status |\n|---|---|---|\n| #376 QA landing page | passed | Ready |"
+    ],
+    knownPrRefs: ["buildbetter-app/bb-website#376", "Spshulem/ai-seo#18"]
+  });
+  assert.equal(view.status.prs.length, 1);
+  assert.equal(view.status.prs[0].ref, "buildbetter-app/bb-website#376");
+
+  // Ambiguous fleet refs for the same number stay bare instead of guessing
+  const ambigView = buildDecisionView({
+    ctx: { goal: "Check PR #42", decision: "Merge?" },
+    options: ["Merge", "Wait"],
+    agentTexts: ["| PR | CI |\n|---|---|\n| #42 | passed |"],
+    knownPrRefs: ["buildbetter-app/bb-website#42", "Spshulem/ai-seo#42"]
+  });
+  assert.equal(ambigView.status.prs[0].ref, "#42");
+
+  // End-to-end through buildSupervisorDeck: an AI-SEO thread card mentioning bare #376
+  // qualifies to buildbetter-app/bb-website#376 from snapshot.threads.
+  const deck = buildSupervisorDeck({
+    snapshot: {
+      threads: [
+        {
+          key: "paseo:s1.aiseo",
+          title: "AI-SEO landing review",
+          repo: "Spshulem/ai-seo",
+          state: "needs-human",
+          lastAgentFull: "| PR | CI |\n|---|---|\n| #376 Landing overhaul | passed |\n\nApprove deploy for PR #376?"
+        },
+        {
+          key: "paseo:s1.bbweb",
+          title: "bb-website overhaul",
+          repo: "buildbetter-app/bb-website",
+          state: "running",
+          pr: { ref: "buildbetter-app/bb-website#376", state: "OPEN", title: "QA landing overhaul" }
+        }
+      ]
+    },
+    questions: [
+      {
+        id: "q_cross_376",
+        kind: "agent-ask",
+        status: "open",
+        threadKey: "paseo:s1.aiseo",
+        title: "Approve PR #376 landing page deploy?",
+        body: "PR #376 has passing CI and is ready to ship.",
+        options: ["Approve", "Wait"],
+        createdAt: "2026-12-10T02:50:00.000Z"
+      }
+    ]
+  });
+
+  const card = deck.cards.find((c) => c.questionId === "q_cross_376");
+  assert.ok(card);
+  assert.equal(card.prRef, "buildbetter-app/bb-website#376");
+  assert.equal(card.prUrl, "https://github.com/buildbetter-app/bb-website/pull/376");
+  assert.ok(card.decisionView.status.prs.some((p) => p.ref === "buildbetter-app/bb-website#376"));
+});
+
+test("Requests Ledger filters multi-confirmation replies, strips [Replying to: ...] cleanly, and populates suggestedActions", () => {
+  // Multi-confirmation noise replies must all be filtered out
+  for (const noise of [
+    "yes 77, yes 70, yes 15",
+    "yes 41 and yes 42",
+    "ok 12, 13",
+    "approve 5, skip 8",
+    "no 3",
+    "done 1, dismiss 2, and skip 4."
+  ]) {
+    assert.equal(
+      isSubstantiveOwnerRequest({ role: "user", content: noise }),
+      false,
+      `expected multi-confirmation reply to be filtered: ${noise}`
+    );
+  }
+  assert.equal(isSubstantiveOwnerRequest({ role: "user", content: "Ship #10603?" }), true);
+
+  const now = Date.parse("2026-12-10T03:00:00.000Z");
+  const messages = [
+    { id: "m_multi_1", role: "user", createdAt: "2026-12-10T02:00:00.000Z", content: "yes 77, yes 70, yes 15" },
+    { id: "m_multi_2", role: "user", createdAt: "2026-12-10T02:01:00.000Z", content: "yes 41 and yes 42" },
+    { id: "m_multi_3", role: "user", createdAt: "2026-12-10T02:02:00.000Z", content: "ok 12, 13" },
+    { id: "m_multi_4", role: "user", createdAt: "2026-12-10T02:03:00.000Z", content: "approve 5, skip 8" },
+    { id: "m_multi_5", role: "user", createdAt: "2026-12-10T02:04:00.000Z", content: "no 3" },
+    // 1. Multi-line / quoted [Replying to: "..."] with follow-up text after wrapper -> waiting_on_you (nudge + ask_update)
+    {
+      id: "m_reply_body",
+      role: "user",
+      createdAt: "2026-12-10T02:10:00.000Z",
+      content: '[Replying to: "## BuildBetter — [QA] Agent page overhaul\n- **Status:** I found the \\"likely\\" root cause"]\nPush the QA overhaul fix to staging and verify the screenshots'
+    },
+    {
+      id: "a_reply_body",
+      role: "assistant",
+      createdAt: "2026-12-10T02:11:00.000Z",
+      metadata: { replyToMessageId: "m_reply_body" },
+      content: "Noted — let me know which staging URL you want tested first."
+    },
+    // 2. [Replying to: "..."] with nothing remaining after stripping -> clean "Follow-up on: ..." + blocked (retry)
+    {
+      id: "m_reply_only",
+      role: "user",
+      createdAt: "2026-12-10T02:15:00.000Z",
+      content: '[Replying to: "## BuildBetter — QA Agent page overhaul - **Status:** I found the likel..."]'
+    },
+    {
+      id: "a_reply_only",
+      role: "assistant",
+      createdAt: "2026-12-10T02:16:00.000Z",
+      metadata: { replyToMessageId: "m_reply_only" },
+      content: "Couldn't complete the handoff — model provider is unavailable right now."
+    },
+    // 3. Open #needs-you question -> review_decision + ask_update
+    {
+      id: "m_open_q",
+      role: "user",
+      createdAt: "2026-12-10T02:20:00.000Z",
+      content: "Make sure buildbetter-app/buildbetter#11200 ships after QA review"
+    },
+    {
+      id: "a_open_q",
+      role: "assistant",
+      createdAt: "2026-12-10T02:21:00.000Z",
+      metadata: { replyToMessageId: "m_open_q" },
+      content: "Sent to paseo:s1.qa11200 for final checks."
+    },
+    // 4. Moving forward -> ask_update
+    {
+      id: "m_moving",
+      role: "user",
+      createdAt: "2026-12-10T02:25:00.000Z",
+      content: "Implement the new retry actions in openAGI Hub requests ledger"
+    },
+    {
+      id: "a_moving",
+      role: "assistant",
+      createdAt: "2026-12-10T02:26:00.000Z",
+      metadata: { replyToMessageId: "m_moving" },
+      content: "Handed off to paseo:s1.openagi_req — running now."
+    },
+    // 5. Done request -> empty suggestedActions
+    {
+      id: "m_done_q",
+      role: "user",
+      createdAt: "2026-12-10T02:30:00.000Z",
+      content: "what is the status of the mobile release pipeline?"
+    },
+    {
+      id: "a_done_q",
+      role: "assistant",
+      createdAt: "2026-12-10T02:31:00.000Z",
+      metadata: { replyToMessageId: "m_done_q" },
+      content: "The mobile release pipeline is green on main."
+    }
+  ];
+
+  const ledger = buildOwnerRequestsLedger({
+    messages,
+    now,
+    state: {
+      snapshot: {
+        threads: [
+          {
+            key: "paseo:s1.qa11200",
+            title: "QA review PR 11200",
+            repo: "buildbetter-app/buildbetter",
+            state: "needs-human",
+            pr: { ref: "buildbetter-app/buildbetter#11200", state: "OPEN" }
+          },
+          {
+            key: "paseo:s1.openagi_req",
+            title: "Requests ledger actions",
+            repo: "Spshulem/openAGI",
+            state: "running"
+          }
+        ]
+      },
+      questions: [
+        {
+          id: "q_11200",
+          status: "open",
+          threadKey: "paseo:s1.qa11200",
+          prRef: "buildbetter-app/buildbetter#11200",
+          title: "Approve #11200?"
+        }
+      ]
+    }
+  });
+
+  // All 5 multi-confirmation replies filtered out -> only 5 substantive items remain
+  assert.equal(ledger.items.length, 5);
+
+  // [Replying to: ...] with body strips prefix cleanly
+  const replyBody = ledger.items.find((r) => r.messageId === "m_reply_body");
+  assert.ok(replyBody);
+  assert.equal(replyBody.summary, "Push the QA overhaul fix to staging and verify the screenshots");
+  assert.doesNotMatch(replyBody.summary, /\[Replying to:/i);
+  assert.equal(replyBody.stage, "waiting_on_you");
+  assert.equal(replyBody.suggestedActions[0].id, "nudge");
+  assert.equal(replyBody.suggestedActions[0].kind, "nudge");
+  assert.equal(replyBody.suggestedActions[0].label, "Nudge Supervisor");
+  assert.match(replyBody.suggestedActions[0].prompt, /Check progress on my earlier request/i);
+  assert.equal(replyBody.suggestedActions[1].id, "ask_update");
+  assert.equal(replyBody.suggestedActions[1].kind, "nudge");
+  assert.equal(replyBody.suggestedActions[1].label, "Ask for Status");
+
+  // [Replying to: ...] with nothing left falls back to clean "Follow-up on: <inner topic>"
+  const replyOnly = ledger.items.find((r) => r.messageId === "m_reply_only");
+  assert.ok(replyOnly);
+  assert.match(replyOnly.summary, /^Follow-up on: BuildBetter — QA Agent page overhaul/i);
+  assert.doesNotMatch(replyOnly.summary, /\[Replying to:|##|\*\*/);
+  assert.equal(replyOnly.status, "blocked");
+  assert.equal(replyOnly.suggestedActions[0].id, "retry");
+  assert.equal(replyOnly.suggestedActions[0].kind, "retry");
+  assert.equal(replyOnly.suggestedActions[0].label, "Retry Handoff");
+  assert.match(replyOnly.suggestedActions[0].prompt, /Retry and follow through on my earlier request/i);
+  assert.equal(replyOnly.suggestedActions[1].id, "ask_update");
+
+  // Open #needs-you question -> review_decision primary action
+  const openQ = ledger.items.find((r) => r.messageId === "m_open_q");
+  assert.ok(openQ);
+  assert.equal(openQ.questionId, "q_11200");
+  assert.equal(openQ.suggestedActions[0].id, "review");
+  assert.equal(openQ.suggestedActions[0].kind, "review_decision");
+  assert.equal(openQ.suggestedActions[0].label, "Review Decision");
+  assert.equal(openQ.suggestedActions[0].prompt, null);
+  assert.equal(openQ.suggestedActions[1].id, "ask_update");
+
+  // Moving forward -> ask_update action
+  const moving = ledger.items.find((r) => r.messageId === "m_moving");
+  assert.ok(moving);
+  assert.equal(moving.stage, "moving_forward");
+  assert.ok(moving.suggestedActions.some((a) => a.id === "ask_update" && a.kind === "nudge"));
+
+  // Done -> empty suggestedActions array
+  const doneItem = ledger.items.find((r) => r.messageId === "m_done_q");
+  assert.ok(doneItem);
+  assert.equal(doneItem.stage, "done");
+  assert.deepEqual(doneItem.suggestedActions, []);
 });

@@ -182,7 +182,7 @@ const PR_REF_RE = /#(\d{1,7})\b/;
 const QUALIFIED_PR_RE = /(?:\b([\w.-]+\/[\w.-]+))?#(\d{1,7})\b/;
 
 // Per-PR facts recovered from the agent's tables and the card's PR context.
-function prFacts({ texts = [], prContext = null, prRef = null }) {
+function prFacts({ texts = [], prContext = null, prRef = null, knownPrRefs = [] }) {
   // Keyed by the repository-qualified reference when the source gives one
   // (acme/api#123 and acme/web#123 are two PRs); a bare #123 joins the one
   // qualified PR with that number, if there is exactly one.
@@ -191,6 +191,27 @@ function prFacts({ texts = [], prContext = null, prRef = null }) {
     const m = QUALIFIED_PR_RE.exec(String(text ?? ""));
     return m ? (m[1] ? `${m[1]}#${m[2]}` : `#${m[2]}`) : null;
   };
+  const fleetByBare = new Map();
+  for (const raw of knownPrRefs ?? []) {
+    const m = QUALIFIED_PR_RE.exec(String(raw ?? ""));
+    if (!m || !m[1]) continue;
+    const bareKey = `#${m[2]}`;
+    const qualifiedRef = `${m[1]}#${m[2]}`;
+    const lower = qualifiedRef.toLowerCase();
+    let set = fleetByBare.get(bareKey);
+    if (!set) {
+      set = new Set();
+      fleetByBare.set(bareKey, set);
+    }
+    let exists = false;
+    for (const existing of set) {
+      if (existing.toLowerCase() === lower) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) set.add(qualifiedRef);
+  }
   // One value per PR and column: sources are read oldest to newest (saved
   // snapshot, ask, live agent message, then live PR state), so a newer
   // value replaces an older one instead of sitting beside it.
@@ -227,11 +248,17 @@ function prFacts({ texts = [], prContext = null, prRef = null }) {
   for (const [key, entry] of [...byRef]) {
     if (!key.startsWith("#")) continue;
     const qualified = [...byRef.keys()].filter((k) => !k.startsWith("#") && k.endsWith(key));
-    if (qualified.length !== 1) continue;
-    const target = byRef.get(qualified[0]);
-    if (entry.title && !target.title) target.title = entry.title;
-    for (const [column, value] of entry.facts) if (!target.facts.has(column)) target.facts.set(column, value);
-    byRef.delete(key);
+    if (qualified.length === 1) {
+      const target = byRef.get(qualified[0]);
+      if (entry.title && !target.title) target.title = entry.title;
+      for (const [column, value] of entry.facts) if (!target.facts.has(column)) target.facts.set(column, value);
+      byRef.delete(key);
+    } else if (qualified.length === 0) {
+      const fleetCandidates = fleetByBare.get(key);
+      if (fleetCandidates && fleetCandidates.size === 1) {
+        entry.ref = [...fleetCandidates][0];
+      }
+    }
   }
   return [...byRef.values()].slice(0, 6).map((entry) => ({
     ...entry,
@@ -372,7 +399,7 @@ function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
   return items;
 }
 
-export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], itemName = null } = {}) {
+export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], itemName = null, knownPrRefs = [] } = {}) {
   const unknowns = [];
 
   // 1. Goal.
@@ -416,7 +443,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     .filter((s) => !/\?\s*$/.test(s));
   
 
-  const prs = prFacts({ texts: agentTexts, prContext, prRef });
+  const prs = prFacts({ texts: agentTexts, prContext, prRef, knownPrRefs });
   // A PR's table row is shown once, as that PR's facts.
   const isPrRow = (s) => prs.some((p) => [p.ref, `#${p.ref.split("#")[1]}`].some((r) => s.startsWith(`${r} `) || s.startsWith(`${r}:`)) && /:\s/.test(s));
   const blockedList = uniq([

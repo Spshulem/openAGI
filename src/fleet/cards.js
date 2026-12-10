@@ -62,6 +62,31 @@ function buildKnownRepoByLeaf(knownRepos = null) {
   return byLeaf;
 }
 
+function addKnownPrRef(targetSet, rawRef) {
+  const parsed = parsePrRef(rawRef);
+  if (!parsed?.repo || !parsed.repo.includes("/") || !Number.isFinite(parsed.number)) return;
+  targetSet.add(`${parsed.repo}#${parsed.number}`);
+}
+
+function buildKnownPrByNumber(knownPrRefs = null) {
+  const byNumber = new Map();
+  if (!knownPrRefs) return byNumber;
+  for (const raw of knownPrRefs) {
+    const parsed = parsePrRef(raw);
+    if (!parsed?.repo || !parsed.repo.includes("/") || !Number.isFinite(parsed.number)) continue;
+    const num = String(parsed.number);
+    const canonical = `${parsed.repo}#${parsed.number}`;
+    let map = byNumber.get(num);
+    if (!map) {
+      map = new Map();
+      byNumber.set(num, map);
+    }
+    const lower = canonical.toLowerCase();
+    if (!map.has(lower)) map.set(lower, canonical);
+  }
+  return byNumber;
+}
+
 function isLikelyRepoLeafPrefix(prefix, { text = "", matchIndex = 0, fallbackLeaf = null, knownRepoByLeaf = null } = {}) {
   const clean = String(prefix ?? "").trim();
   if (!clean) return false;
@@ -114,7 +139,7 @@ export function hasConflictingNamedRepoPr(question, prRef) {
 // Ignores issue-qualified numbers (e.g. "Resolve issue #123"), never slaps an
 // unrelated workspace fallback repo onto an explicitly named `<otherRepo> #N`,
 // and resolves `<repoLeaf> #N` against known org/repo slugs when available.
-export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null } = {}) {
+export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null, knownPrRefs = null } = {}) {
   const title = String(question?.title ?? "");
   const body = String(question?.body ?? "").slice(0, 600);
   const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
@@ -122,7 +147,20 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
     : null;
   const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
   const knownRepoByLeaf = buildKnownRepoByLeaf(knownRepos);
+  const knownPrByNumber = buildKnownPrByNumber(knownPrRefs);
   const conflictingNumbers = new Set();
+  const resolveBarePrNumber = (num) => {
+    const fleetMatches = knownPrByNumber.get(num);
+    if (fleetMatches && fleetMatches.size === 1) {
+      return [...fleetMatches.values()][0];
+    }
+    if (fleetMatches && fleetMatches.size > 1 && repoSlug) {
+      const targetLower = `${repoSlug}#${num}`.toLowerCase();
+      if (fleetMatches.has(targetLower)) return fleetMatches.get(targetLower);
+      return null;
+    }
+    return repoSlug ? `${repoSlug}#${num}` : null;
+  };
 
   // Pass 1a: Explicit `owner/repo#N` across title then body.
   for (const text of [title, body]) {
@@ -163,29 +201,27 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
   }
 
   // Pass 1c: Explicit `PR #N` / `pull request #N` / `pull #N`.
-  if (repoSlug) {
-    for (const text of [title, body]) {
-      if (!text) continue;
-      for (const named of text.matchAll(/\b(?:pr|pull\s+request|pull)\s+#(\d{1,7})\b/gi)) {
-        const num = named[1];
-        if (conflictingNumbers.has(num)) continue;
-        const candidate = `${repoSlug}#${num}`;
-        if (parsePrRef(candidate)) return candidate;
-      }
+  for (const text of [title, body]) {
+    if (!text) continue;
+    for (const named of text.matchAll(/\b(?:pr|pull\s+request|pull)\s+#(\d{1,7})\b/gi)) {
+      const num = named[1];
+      if (conflictingNumbers.has(num)) continue;
+      const candidate = resolveBarePrNumber(num);
+      if (candidate && parsePrRef(candidate)) return candidate;
     }
   }
 
   // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue
   // keywords and NOT explicitly attributed to a different repository leaf.
-  if (repoSlug && title) {
+  if (title) {
     for (const bare of title.matchAll(/(?:^|[\s(:])#(\d{1,7})\b/g)) {
       const num = bare[1];
       if (conflictingNumbers.has(num)) continue;
       const hashPos = bare.index + bare[0].indexOf("#");
       const before = title.slice(Math.max(0, hashPos - 24), hashPos);
       if (ISSUE_PREFIX_RE.test(before)) continue;
-      const candidate = `${repoSlug}#${num}`;
-      if (parsePrRef(candidate)) return candidate;
+      const candidate = resolveBarePrNumber(num);
+      if (candidate && parsePrRef(candidate)) return candidate;
     }
   }
   return null;
@@ -1436,32 +1472,52 @@ function redactStringsInPlace(value) {
 
 export function buildSupervisorCard(
   question,
-  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, now = Date.now() } = {}
+  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
   const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
   const allKnownRepos = new Set(knownRepos ?? []);
+  const allKnownPrRefs = new Set();
+  for (const ref of knownPrRefs ?? []) addKnownPrRef(allKnownPrRefs, ref);
   for (const [k, v] of prsByKey ?? []) {
-    const r = parsePrRef(v?.ref ?? k)?.repo;
+    const ref = v?.ref ?? k;
+    addKnownPrRef(allKnownPrRefs, ref);
+    const r = parsePrRef(ref)?.repo;
     if (r) allKnownRepos.add(r);
   }
   for (const r of rowsByKey?.values?.() ?? []) {
     if (r?.repo) allKnownRepos.add(r.repo);
+    addKnownPrRef(allKnownPrRefs, r?.pr?.ref);
     const prRepo = parsePrRef(r?.pr?.ref)?.repo;
     if (prRepo) allKnownRepos.add(prRepo);
+    for (const ref of r?.prRefs ?? []) {
+      addKnownPrRef(allKnownPrRefs, ref);
+      const pRepo = parsePrRef(ref)?.repo;
+      if (pRepo) allKnownRepos.add(pRepo);
+    }
+    for (const pr of r?.openPrs ?? []) {
+      const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
+      addKnownPrRef(allKnownPrRefs, ref);
+      const pRepo = parsePrRef(ref)?.repo;
+      if (pRepo) allKnownRepos.add(pRepo);
+    }
   }
   for (const t of threadsByKey?.values?.() ?? []) {
     if (t?.repo) allKnownRepos.add(t.repo);
+    addKnownPrRef(allKnownPrRefs, t?.pr?.ref);
+    const tPrRepo = parsePrRef(t?.pr?.ref)?.repo;
+    if (tPrRepo) allKnownRepos.add(tPrRepo);
     for (const ref of t?.prRefs ?? []) {
+      addKnownPrRef(allKnownPrRefs, ref);
       const prRepo = parsePrRef(ref)?.repo;
       if (prRepo) allKnownRepos.add(prRepo);
     }
   }
   const rawCandidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
   const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
-  const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos: allKnownRepos });
+  const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs });
   const rawPrConflictsWithNamedRepo = Boolean(rawCandidatePrRef && hasConflictingNamedRepoPr(question, rawCandidatePrRef));
   const rawThreadPr = primaryKey ? prsByKey.get(primaryKey) : null;
   const rawPrState = (rawCandidatePrRef ? prsByKey.get(rawCandidatePrRef)?.state : null)
@@ -1474,7 +1530,7 @@ export function buildSupervisorCard(
     && (
       !rawCandidatePrRef
       || rawPrConflictsWithNamedRepo
-      || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo, { knownRepos: allKnownRepos })))
+      || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs })))
     )
   );
   const candidatePrRef = preferExplicitPr
@@ -1732,6 +1788,7 @@ export function buildSupervisorCard(
     recommendation: decisionContext.recommendation || recommendation,
     prContext,
     prRef,
+    knownPrRefs: allKnownPrRefs,
     // Redacted like every other owner-facing field: transcript text never
     // reaches the decision view with credentials in it.
     // Oldest to newest (saved snapshot, ask, live message), so newer facts
@@ -2278,7 +2335,7 @@ export function computeBlockingImpact({
 
 export function buildSupervisorDeck(
   state,
-  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), knownRepos = null, blockingResolver = null, projectAliases = null, activeGoalResolver = null, onCardError = null } = {}
+  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), knownRepos = null, knownPrRefs = null, blockingResolver = null, projectAliases = null, activeGoalResolver = null, onCardError = null } = {}
 ) {
   const prefs = normalizePreferences(preferences ?? state?.preferences);
   const snapshot = state?.snapshot ?? null;
@@ -2290,28 +2347,55 @@ export function buildSupervisorDeck(
   const aliasOverride = projectAliases ? { projectAliases } : null;
 
   const deckKnownRepos = new Set(knownRepos ?? []);
+  const deckKnownPrRefs = new Set();
+  for (const ref of knownPrRefs ?? []) addKnownPrRef(deckKnownPrRefs, ref);
   const prsByLowerRef = new Map();
   for (const [k, v] of prsByKey ?? []) {
     const ref = v?.ref ?? (parsePrRef(k) ? k : null);
     if (ref) {
       prsByLowerRef.set(String(ref).trim().toLowerCase(), v);
+      addKnownPrRef(deckKnownPrRefs, ref);
       const r = parsePrRef(ref)?.repo;
       if (r) deckKnownRepos.add(r);
     }
   }
   for (const r of rowsByKey?.values?.() ?? []) {
     if (r?.repo) deckKnownRepos.add(r.repo);
+    addKnownPrRef(deckKnownPrRefs, r?.pr?.ref);
     const prRepo = parsePrRef(r?.pr?.ref)?.repo;
     if (prRepo) deckKnownRepos.add(prRepo);
+    for (const ref of r?.prRefs ?? []) {
+      addKnownPrRef(deckKnownPrRefs, ref);
+      const pRepo = parsePrRef(ref)?.repo;
+      if (pRepo) deckKnownRepos.add(pRepo);
+    }
+    for (const pr of r?.openPrs ?? []) {
+      const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
+      addKnownPrRef(deckKnownPrRefs, ref);
+      const pRepo = parsePrRef(ref)?.repo;
+      if (pRepo) deckKnownRepos.add(pRepo);
+    }
   }
   for (const t of threadsByKey?.values?.() ?? []) {
     if (t?.repo) deckKnownRepos.add(t.repo);
+    addKnownPrRef(deckKnownPrRefs, t?.pr?.ref);
+    const tPrRepo = parsePrRef(t?.pr?.ref)?.repo;
+    if (tPrRepo) deckKnownRepos.add(tPrRepo);
     for (const ref of t?.prRefs ?? []) {
+      addKnownPrRef(deckKnownPrRefs, ref);
       const prRepo = parsePrRef(ref)?.repo;
       if (prRepo) deckKnownRepos.add(prRepo);
     }
   }
+  for (const pr of [...(Array.isArray(snapshot?.openPrs) ? snapshot.openPrs : []), ...(Array.isArray(state?.openPrs) ? state.openPrs : [])]) {
+    const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
+    addKnownPrRef(deckKnownPrRefs, ref);
+    const pRepo = parsePrRef(ref)?.repo;
+    if (pRepo) deckKnownRepos.add(pRepo);
+  }
   for (const q of questions) {
+    addKnownPrRef(deckKnownPrRefs, q?.prRef);
+    addKnownPrRef(deckKnownPrRefs, q?.contextSnapshot?.pr?.ref);
     const qRepo = parsePrRef(q?.prRef)?.repo
       ?? q?.contextSnapshot?.repo
       ?? parsePrRef(q?.contextSnapshot?.pr?.ref)?.repo
@@ -2325,7 +2409,7 @@ export function buildSupervisorDeck(
       const row = q.threadKey ? rowsByKey.get(q.threadKey) : null;
       const thread = q.threadKey ? threadsByKey.get(q.threadKey) : null;
       const fallbackRepo = row?.repo ?? thread?.repo ?? q.contextSnapshot?.repo ?? parsePrRef(q.prRef ?? row?.pr?.ref)?.repo ?? null;
-      const explicitRef = extractExplicitQuestionPrRef(q, fallbackRepo, { knownRepos: deckKnownRepos });
+      const explicitRef = extractExplicitQuestionPrRef(q, fallbackRepo, { knownRepos: deckKnownRepos, knownPrRefs: deckKnownPrRefs });
       const lookupRef = explicitRef ?? q.prRef ?? row?.pr?.ref ?? null;
       const livePr = (lookupRef ? prsByLowerRef.get(String(lookupRef).trim().toLowerCase()) : null) ?? row?.pr ?? null;
       return isQuestionLiveForDeck(q, row, prefs, { pr: livePr });
@@ -2334,7 +2418,7 @@ export function buildSupervisorDeck(
     // it never takes the whole deck, and the state route, down with it.
     .flatMap((q) => {
       try {
-        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, knownRepos: deckKnownRepos, actions, prefs, blockingResolver, activeGoalResolver, now })];
+        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, knownRepos: deckKnownRepos, knownPrRefs: deckKnownPrRefs, actions, prefs, blockingResolver, activeGoalResolver, now })];
       } catch (error) {
         if (!onCardError) throw error;
         onCardError(q, error);

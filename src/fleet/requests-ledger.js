@@ -24,6 +24,11 @@ export const REQUEST_STATUS_VALUES = Object.freeze([
 ]);
 
 const NOISE_ONLY_RE = /^(?:yes|no|y|n|ok|okay|k|yep|yup|nope|sure|thanks|thank you|thx|got it|sounds good|continue|keep going|go ahead|try again|try now|retry|retry please|do it|ship it|approve|approved|cancel|stop|nevermind|never mind|get this moving|you can do both[\w\s']{0,30})(?:\s+\d{1,6})?[.!?]*$/i;
+const CONFIRM_VERB_PART = "(?:yes|no|y|n|ok|okay|k|yep|yup|nope|approve|approved|skip|skipped|done|dismiss|dismissed)";
+const MULTI_CONFIRM_REPLY_RE = new RegExp(
+  `^${CONFIRM_VERB_PART}[ \\t]+\\d{1,6}(?:(?:[ \\t]*(?:,|;|\\r?\\n|\\band\\b|&)[ \\t]*)+(?:${CONFIRM_VERB_PART}[ \\t]+)?\\d{1,6})*[.!?]*$`,
+  "i"
+);
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
 const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+is\s+unavailable|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
 const REPLY_NEEDS_OWNER_RE = /\b(?:waiting\s+on\s+you|needs?\s+your|confirm\s+whether|which\s+option|please\s+confirm|approval\s+(?:needed|required)|reply\s+with|let\s+me\s+know\s+(?:which|if|whether))\b/i;
@@ -86,20 +91,68 @@ export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (origin === "cron" || origin === "autopilot" || origin === "scheduled" || origin === "system") return false;
   const text = cleanedText !== null ? cleanedText : messageText(msg);
   if (!text) return false;
-  if (SCHEDULED_OR_SYSTEM_PREFIX_RE.test(text)) return false;
-  if (NOISE_ONLY_RE.test(text)) return false;
-  const hasPrOrQuestion = /#\d+/.test(text) || text.includes("?");
-  if (text.length < 18 && !hasPrOrQuestion) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (SCHEDULED_OR_SYSTEM_PREFIX_RE.test(trimmed)) return false;
+  if (NOISE_ONLY_RE.test(trimmed)) return false;
+  if (MULTI_CONFIRM_REPLY_RE.test(trimmed)) return false;
+  const hasPrOrQuestion = /#\d+/.test(trimmed) || trimmed.includes("?");
+  if (trimmed.length < 18 && !hasPrOrQuestion) return false;
   return true;
 }
 
+function cleanInnerReplyTopic(raw) {
+  const lines = String(raw ?? "")
+    .replace(/^["“”'\s]+|["“”'\s]+$/g, "")
+    .split(/\r?\n/)
+    .map((line) => line
+      .replace(/^\s*#{1,6}\s+/, "")
+      .replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, "")
+      .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*/g, "$1")
+      .replace(/(^|\s)__(?=\S)([^_\n]*?\S)__(?=$|\s|[.,;:!?)])/g, "$1$2")
+      .replace(/`/g, "")
+      .replace(/\s+/g, " ")
+      .trim())
+    .filter(Boolean);
+  return lines[0] ?? "";
+}
+
+function stripReplyingToPrefix(text) {
+  let rest = String(text ?? "");
+  let inner = null;
+  while (/^\s*\[Replying to:/i.test(rest)) {
+    const quoted = /^\s*\[Replying to:\s*"([\s\S]*?)"\]\s*/i.exec(rest);
+    if (quoted) {
+      if (inner === null) inner = quoted[1];
+      rest = rest.slice(quoted[0].length);
+      continue;
+    }
+    const bracketed = /^\s*\[Replying to:\s*([^\]]*)\]\s*/i.exec(rest);
+    if (bracketed) {
+      if (inner === null) inner = bracketed[1];
+      rest = rest.slice(bracketed[0].length);
+      continue;
+    }
+    const unterminated = /^\s*\[Replying to:\s*([\s\S]*)$/i.exec(rest);
+    if (unterminated) {
+      if (inner === null) inner = unterminated[1];
+      rest = "";
+    }
+    break;
+  }
+  return {
+    text: rest.trim(),
+    replyTopic: inner !== null ? cleanInnerReplyTopic(inner) : null
+  };
+}
+
 function summarizeRequest(text) {
-  const withoutQuote = String(text ?? "").replace(/^\s*\[Replying to:[\s\S]*?\]\s*/i, "").trim();
+  const { text: withoutQuote, replyTopic } = stripReplyingToPrefix(text);
   const lines = withoutQuote
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, "").trim())
     .filter(Boolean);
-  const first = lines[0] ?? withoutQuote;
+  const first = lines[0] || (replyTopic ? `Follow-up on: ${replyTopic}` : withoutQuote);
   return clampText(redactSecrets(first.replace(/\s+/g, " ")), 110);
 }
 
@@ -166,7 +219,46 @@ function collectProjects(portfolio, state) {
   });
 }
 
-function collectKnownRepos(projects, threads) {
+function collectKnownPrsByNumber({ threads = [], portfolio = null, state = null } = {}) {
+  const byNumber = new Map();
+  const addRef = (rawRef) => {
+    const parsed = parsePrRef(rawRef);
+    if (!parsed?.repo || !parsed.repo.includes("/") || !Number.isFinite(parsed.number)) return;
+    const canonical = `${parsed.repo}#${parsed.number}`;
+    const lower = canonical.toLowerCase();
+    let set = byNumber.get(parsed.number);
+    if (!set) {
+      set = new Set();
+      byNumber.set(parsed.number, set);
+    }
+    for (const existing of set) {
+      if (existing.toLowerCase() === lower) return;
+    }
+    set.add(canonical);
+  };
+  for (const t of threads) {
+    addRef(t?.pr?.ref);
+    if (Array.isArray(t?.prRefs)) {
+      for (const ref of t.prRefs) addRef(ref);
+    }
+  }
+  for (const p of Array.isArray(portfolio?.projects) ? portfolio.projects : []) {
+    for (const pr of Array.isArray(p?.openPrs) ? p.openPrs : []) {
+      if (typeof pr === "string") addRef(pr);
+      else addRef(pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
+    }
+    for (const q of Array.isArray(p?.openQuestions) ? p.openQuestions : []) {
+      addRef(q?.prRef);
+    }
+  }
+  for (const q of Array.isArray(state?.questions) ? state.questions : []) {
+    addRef(q?.prRef);
+    addRef(q?.contextSnapshot?.pr?.ref);
+  }
+  return byNumber;
+}
+
+function collectKnownRepos(projects, threads, knownPrsByNumber = null) {
   const repos = new Set();
   for (const p of projects) {
     if (p.repo && p.repo.includes("/")) repos.add(p.repo);
@@ -178,6 +270,14 @@ function collectKnownRepos(projects, threads) {
     if (typeof t?.repo === "string" && t.repo.includes("/")) repos.add(t.repo.trim());
     const parsed = parsePrRef(t?.pr?.ref);
     if (parsed?.repo) repos.add(parsed.repo);
+  }
+  if (knownPrsByNumber instanceof Map) {
+    for (const refs of knownPrsByNumber.values()) {
+      for (const ref of refs) {
+        const parsed = parsePrRef(ref);
+        if (parsed?.repo) repos.add(parsed.repo);
+      }
+    }
   }
   return [...repos];
 }
@@ -191,32 +291,47 @@ function resolveRepoLeaf(leafOrFull, knownRepos) {
   return matched ?? clean;
 }
 
-function extractPrFromText(text, knownRepos, projectRepo = null) {
+function extractPrFromText(text, knownRepos, projectRepo = null, knownPrsByNumber = null) {
   const str = String(text ?? "");
   const urlMatch = str.match(GITHUB_PR_URL_RE);
   if (urlMatch) {
     const ref = `${urlMatch[1]}#${urlMatch[2]}`;
-    return { prRef: ref, prUrl: urlMatch[0], prNumber: Number(urlMatch[2]) };
+    return { prRef: ref, prUrl: urlMatch[0], prNumber: Number(urlMatch[2]), fromFallback: false };
   }
-  const explicitMatch = str.match(EXPLICIT_PR_REF_RE);
-  if (explicitMatch) {
-    const resolvedRepo = resolveRepoLeaf(explicitMatch[1], knownRepos);
+  for (const explicitMatch of str.matchAll(new RegExp(EXPLICIT_PR_REF_RE.source, "g"))) {
+    const prefix = explicitMatch[1];
+    if (!prefix.includes("/") && /^(?:pr|pull|issue|bug|ticket|no|num|number)$/i.test(prefix)) continue;
+    const resolvedRepo = resolveRepoLeaf(prefix, knownRepos);
     const ref = `${resolvedRepo}#${explicitMatch[2]}`;
     return {
       prRef: ref,
       prUrl: resolvedRepo.includes("/") ? prUrlForRef(ref) : null,
-      prNumber: Number(explicitMatch[2])
+      prNumber: Number(explicitMatch[2]),
+      fromFallback: false
     };
   }
   const bareMatch = str.match(BARE_PR_NUM_RE);
-  if (bareMatch && projectRepo && projectRepo.includes("/")) {
-    const ref = `${projectRepo}#${bareMatch[1]}`;
-    return { prRef: ref, prUrl: prUrlForRef(ref), prNumber: Number(bareMatch[1]) };
-  }
   if (bareMatch) {
-    return { prRef: null, prUrl: null, prNumber: Number(bareMatch[1]) };
+    const num = Number(bareMatch[1]);
+    const candidates = knownPrsByNumber instanceof Map ? [...(knownPrsByNumber.get(num) ?? [])] : [];
+    if (candidates.length === 1) {
+      const ref = candidates[0];
+      return { prRef: ref, prUrl: prUrlForRef(ref), prNumber: num, fromFallback: false };
+    }
+    if (candidates.length > 1 && projectRepo && projectRepo.includes("/")) {
+      const projLower = projectRepo.toLowerCase();
+      const matched = candidates.find((ref) => ref.split("#")[0].toLowerCase() === projLower);
+      if (matched) {
+        return { prRef: matched, prUrl: prUrlForRef(matched), prNumber: num, fromFallback: false };
+      }
+    }
+    if (candidates.length === 0 && projectRepo && projectRepo.includes("/")) {
+      const ref = `${projectRepo}#${bareMatch[1]}`;
+      return { prRef: ref, prUrl: prUrlForRef(ref), prNumber: num, fromFallback: true };
+    }
+    return { prRef: null, prUrl: null, prNumber: num, fromFallback: false };
   }
-  return { prRef: null, prUrl: null, prNumber: null };
+  return { prRef: null, prUrl: null, prNumber: null, fromFallback: false };
 }
 
 function inferProject(text, replyText, projects, matchedThread = null, prRef = null) {
@@ -272,8 +387,9 @@ function prMatches(refA, refB, prNum = null) {
     const aLeaf = a.includes("/") ? a.split("/").pop() : a;
     const bLeaf = b.includes("/") ? b.split("/").pop() : b;
     if (aLeaf === bLeaf) return true;
+    return false;
   }
-  if (prNum && refB) {
+  if (!refA && prNum && refB) {
     const num = Number(String(refB).split("#").pop());
     if (Number.isFinite(num) && num === prNum) return true;
   }
@@ -374,6 +490,52 @@ function isPrMerged(prRef, matchedThread, state) {
   return false;
 }
 
+function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, summary, project, prRef, threadKey }) {
+  if (stage === "done") return [];
+  const contextParts = [];
+  if (summary) contextParts.push(`"${summary}"`);
+  if (project && project !== "General") contextParts.push(`project: ${project}`);
+  if (prRef) contextParts.push(`PR: ${prRef}`);
+  if (threadKey) contextParts.push(`thread: ${threadKey}`);
+  const contextSuffix = contextParts.length > 0 ? `: ${contextParts.join(" · ")}` : ".";
+  const topicLabel = summary || prRef || (project && project !== "General" ? project : "this request");
+
+  const actions = [];
+  if (questionId) {
+    actions.push({
+      id: "review",
+      label: "Review Decision",
+      kind: "review_decision",
+      prompt: null
+    });
+  } else if (!handoffConfirmed || status === "blocked") {
+    actions.push({
+      id: "retry",
+      label: "Retry Handoff",
+      kind: "retry",
+      prompt: `Retry and follow through on my earlier request${contextSuffix}`
+    });
+  } else if (stage === "waiting_on_you") {
+    actions.push({
+      id: "nudge",
+      label: "Nudge Supervisor",
+      kind: "nudge",
+      prompt: `Check progress on my earlier request and push the owning agent forward${contextSuffix}`
+    });
+  }
+
+  if (stage === "moving_forward" || stage === "waiting_on_you") {
+    actions.push({
+      id: "ask_update",
+      label: "Ask for Status",
+      kind: "nudge",
+      prompt: `Give me a quick concrete status update on: ${topicLabel}${prRef && !topicLabel.includes(prRef) ? ` (${prRef})` : ""}`
+    });
+  }
+
+  return actions;
+}
+
 function normalizeOverrideStatus(raw) {
   const clean = String(raw ?? "").trim().toLowerCase();
   if (clean === "reopened") return "reopen";
@@ -409,7 +571,8 @@ export function buildOwnerRequestsLedger({
   for (const p of Array.isArray(portfolio?.projects) ? portfolio.projects : []) {
     for (const t of Array.isArray(p?.threads) ? p.threads : []) addThread(t);
   }
-  const knownRepos = collectKnownRepos(projects, threads);
+  const knownPrsByNumber = collectKnownPrsByNumber({ threads, portfolio, state });
+  const knownRepos = collectKnownRepos(projects, threads, knownPrsByNumber);
 
   const openQuestions = [];
   const seenQ = new Set();
@@ -520,11 +683,12 @@ export function buildOwnerRequestsLedger({
 
     // Initial project guess (before thread match) to help resolve bare PR #N
     const initialProj = inferProject(entry.text, entry.replyText, projects, null, null);
-    const prFromReq = extractPrFromText(entry.text, knownRepos, initialProj?.repo ?? null);
-    const prFromReply = extractPrFromText(entry.replyText, knownRepos, initialProj?.repo ?? null);
-    let prRef = prFromReq.prRef ?? prFromReply.prRef ?? null;
-    let prUrl = prFromReq.prUrl ?? prFromReply.prUrl ?? null;
-    const prNumber = prFromReq.prNumber ?? prFromReply.prNumber ?? null;
+    const prFromReq = extractPrFromText(entry.text, knownRepos, initialProj?.repo ?? null, knownPrsByNumber);
+    const prFromReply = extractPrFromText(entry.replyText, knownRepos, initialProj?.repo ?? null, knownPrsByNumber);
+    const preferReplyPr = Boolean(prFromReq.fromFallback && prFromReply.prRef && !prFromReply.fromFallback);
+    let prRef = (preferReplyPr ? prFromReply.prRef : (prFromReq.prRef ?? prFromReply.prRef)) ?? null;
+    let prUrl = (preferReplyPr ? prFromReply.prUrl : (prFromReq.prUrl ?? prFromReply.prUrl)) ?? null;
+    const prNumber = (preferReplyPr ? prFromReply.prNumber : (prFromReq.prNumber ?? prFromReply.prNumber)) ?? null;
 
     const threadMatch = findMatchedThread({
       text: entry.text,
@@ -574,7 +738,7 @@ export function buildOwnerRequestsLedger({
     let status;
     let statusReason;
 
-    const strippedText = entry.text.replace(/^\[Replying to:\s*[^\]]*\]\s*/i, "").trim();
+    const strippedText = stripReplyingToPrefix(entry.text).text;
     const isPureStatusQuery = PURE_STATUS_QUERY_RE.test(strippedText) && !IMPERATIVE_ACTION_RE.test(strippedText);
 
     if (overrideStatus === "done") {
@@ -635,6 +799,18 @@ export function buildOwnerRequestsLedger({
       statusReason = "Awaiting follow-through verification — confirm done or nudge";
     }
 
+    const summary = summarizeRequest(entry.text);
+    const suggestedActions = buildSuggestedActions({
+      stage,
+      status,
+      questionId,
+      handoffConfirmed,
+      summary,
+      project,
+      prRef,
+      threadKey
+    });
+
     return {
       id,
       messageId: entry.messageId,
@@ -643,7 +819,7 @@ export function buildOwnerRequestsLedger({
         ? override.updatedAt
         : entry.updatedAt,
       text: clampText(redactSecrets(entry.text), 1200),
-      summary: summarizeRequest(entry.text),
+      summary,
       project,
       prRef,
       prUrl,
@@ -655,6 +831,7 @@ export function buildOwnerRequestsLedger({
       stage,
       status,
       statusReason,
+      suggestedActions,
       lastReply: summarizeReply(entry.replyText),
       ...(overrideStatus ? { ownerOverride: { status: overrideStatus, updatedAt: override.updatedAt ?? null, note: override.note ?? null } } : {})
     };
