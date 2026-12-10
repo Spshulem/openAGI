@@ -13,8 +13,15 @@ import { clipToolOutput } from "./context-trim.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
+const CLAUDE_CLI_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
 // What the CLI's config accepts AND the target model takes.
 const codexEffortsForModel = (model) => reasoningEffortsForModel(model).filter((e) => CODEX_CLI_EFFORTS.includes(e));
+const claudeEffortsForModel = (model) => {
+  const id = String(model ?? "").trim().toLowerCase();
+  if (!id) return [...CLAUDE_CLI_EFFORTS];
+  if (/\bhaiku\b|^claude-3(?:\.|-)5?\b|^claude-2\b/.test(id)) return [];
+  return [...CLAUDE_CLI_EFFORTS];
+};
 
 const MAX_CLI_OUTPUT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT_MS = 120_000;
@@ -454,10 +461,23 @@ export class ClaudeCliProvider {
     return model || this.model;
   }
 
+  reasoningEffortSupport() {
+    const options = claudeEffortsForModel(this.model);
+    return {
+      supported: options.length > 0,
+      provider: this.name,
+      model: this.model,
+      options,
+      configuredDefault: null,
+      ...(options.length > 0 ? {} : { reason: `${this.model} does not take a reasoning-effort setting.` })
+    };
+  }
+
   async generate(args = {}) {
     const bin = this.resolveBinary();
     if (!bin) throw new Error("Claude Code CLI ('claude') was not found on this host.");
     const chosenModel = this.resolveModel(args);
+    const effort = claudeEffortsForModel(chosenModel).includes(args.reasoningEffort) ? args.reasoningEffort : null;
     const runner = new CliTurnRunner({
       name: this.name,
       env: this.env,
@@ -487,6 +507,7 @@ export class ClaudeCliProvider {
           "-p",
           "--safe-mode",
           "--model", model,
+          ...(effort ? ["--effort", effort] : []),
           "--output-format", "json",
           "--json-schema", JSON.stringify(CLI_TURN_SCHEMA),
           "--tools", "",

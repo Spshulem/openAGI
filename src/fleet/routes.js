@@ -12,6 +12,8 @@ import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } 
 import { summarizeSupervisorActivity } from "./activity-summary.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
+import { buildCanonicalPortfolio } from "./portfolio.js";
+import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -244,10 +246,11 @@ export function slimHttpState(raw) {
   return out;
 }
 
-export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  const requestsLedger = new RequestsLedgerStore({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   // Every card carries its `revision`, so a device can say which decision it
   // showed and the hub can tell at send time whether it is still that one.
   const state = () => slimHttpState(withCardRevisions(supervisor.getState()));
@@ -578,6 +581,87 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
       }
+      if (parts[0] === "requests" && (parts.length === 1 || (parts.length === 3 && parts[2] === "status"))) {
+        const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now());
+        if (parts.length === 1) {
+          if (method !== "GET") return fail(405, "Use GET.");
+          const limit = Number(url?.searchParams?.get("limit") ?? 80);
+          const windowDays = Number(url?.searchParams?.get("windowDays") ?? 14);
+          const status = (url?.searchParams?.get("status") ?? "").trim();
+          if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+            return fail(400, "Pass a limit of 1-200.");
+          }
+          if (!Number.isInteger(windowDays) || windowDays < 1 || windowDays > 90) {
+            return fail(400, "Pass windowDays of 1-90.");
+          }
+          if (status.length > 40) {
+            return fail(400, "Pass status up to 40 characters.");
+          }
+          if (typeof getSupervisorChatMessages === "function" || typeof supervisor.getRequests !== "function") {
+            const messages = typeof getSupervisorChatMessages === "function"
+              ? (getSupervisorChatMessages() ?? [])
+              : (typeof supervisor.getSupervisorChatMessages === "function" ? supervisor.getSupervisorChatMessages() : []);
+            const currentState = supervisor.getState();
+            let portfolio = null;
+            if (typeof supervisor.getPortfolio === "function") {
+              try { portfolio = await supervisor.getPortfolio(); } catch { portfolio = null; }
+            }
+            if (!portfolio) {
+              portfolio = buildCanonicalPortfolio({
+                snapshot: currentState?.snapshot ?? null,
+                openQuestions: currentState?.questions ?? [],
+                organization: currentState?.organization ?? null,
+                now: clock()
+              });
+            }
+            let activeWork = null;
+            if (typeof supervisor.getActiveWork === "function") {
+              try { activeWork = await supervisor.getActiveWork({ limit: 100 }); } catch { activeWork = null; }
+            }
+            const ledger = buildOwnerRequestsLedger({
+              messages,
+              state: currentState,
+              portfolio,
+              activeWork,
+              overrides: requestsLedger.getOverrides(),
+              limit,
+              statusFilter: status || null,
+              windowDays,
+              now: clock()
+            });
+            requestsLedger.recordCaptured(ledger.items);
+            return ok(ledger);
+          }
+          return ok(await supervisor.getRequests({ limit, status: status || null, windowDays }));
+        }
+        if (parts.length === 3 && parts[2] === "status") {
+          if (method !== "POST") return fail(405, "Use POST.");
+          const reqId = parts[1];
+          if (!ID_PATTERN.test(reqId)) return fail(400, "Bad request id.");
+          const body = await readObject(readBody);
+          const rawStatus = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "";
+          const normStatus = rawStatus === "reopened" ? "reopen" : rawStatus;
+          if (!normStatus || !REQUEST_STATUS_VALUES.includes(normStatus)) {
+            return fail(400, `Pass { status } as one of: ${REQUEST_STATUS_VALUES.join(", ")}.`);
+          }
+          const note = typeof body?.note === "string" ? body.note.trim() : null;
+          if (note && note.length > 200) return fail(400, "note must be up to 200 characters.");
+          if (typeof getSupervisorChatMessages === "function" || typeof supervisor.updateRequestStatus !== "function") {
+            const override = requestsLedger.setStatus(reqId, {
+              status: normStatus,
+              note,
+              updatedBy: resolvedActor,
+              now: clock()
+            });
+            return ok({ ok: true, id: reqId, override });
+          }
+          return ok(await supervisor.updateRequestStatus(reqId, {
+            status: normStatus,
+            note,
+            updatedBy: resolvedActor
+          }));
+        }
+      }
       // Catch-up on open (phone and Watch): verified outcomes, what the
       // Supervisor did, and decisions new or changed since the owner last
       // looked. `seen` records that look, for every device.
@@ -847,6 +931,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               const itemTheme = typeof item?.theme === "string" ? item.theme.trim() : null;
               const itemAlias = typeof item?.alias === "string" ? item.alias.trim() : null;
               const itemPinned = typeof item?.pinned === "boolean" ? item.pinned : undefined;
+              const itemApprovedDone = typeof item?.approvedDone === "boolean" ? item.approvedDone : undefined;
               const itemPriority = typeof item?.priority === "string" ? item.priority.trim() : undefined;
               const itemDeadlineAt = item?.deadlineAt !== undefined ? item.deadlineAt : (item?.deadline !== undefined ? item.deadline : undefined);
               const itemGoal = item?.goal !== undefined ? (typeof item.goal === "string" ? item.goal.trim() : null) : undefined;
@@ -863,6 +948,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 theme: itemTheme || null,
                 alias: itemAlias || null,
                 ...(itemPinned !== undefined ? { pinned: itemPinned } : {}),
+                ...(itemApprovedDone !== undefined ? { approvedDone: itemApprovedDone } : {}),
                 ...(itemPriority !== undefined ? { priority: itemPriority } : {}),
                 ...(itemDeadlineAt !== undefined ? { deadlineAt: itemDeadlineAt } : {}),
                 ...(itemGoal !== undefined ? { goal: itemGoal } : {}),
@@ -892,6 +978,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const theme = typeof body?.theme === "string" ? body.theme.trim() : null;
           const alias = typeof body?.alias === "string" ? body.alias.trim() : null;
           const pinned = typeof body?.pinned === "boolean" ? body.pinned : undefined;
+          const approvedDone = typeof body?.approvedDone === "boolean" ? body.approvedDone : undefined;
           const priority = typeof body?.priority === "string" ? body.priority.trim() : undefined;
           const deadlineAt = body?.deadlineAt !== undefined ? body.deadlineAt : (body?.deadline !== undefined ? body.deadline : undefined);
           const goal = body?.goal !== undefined ? (typeof body.goal === "string" ? body.goal.trim() : null) : undefined;
@@ -909,6 +996,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               theme: theme || null,
               alias: alias || null,
               ...(pinned !== undefined ? { pinned } : {}),
+              ...(approvedDone !== undefined ? { approvedDone } : {}),
               ...(priority !== undefined ? { priority } : {}),
               ...(deadlineAt !== undefined ? { deadlineAt } : {}),
               ...(goal !== undefined ? { goal } : {}),

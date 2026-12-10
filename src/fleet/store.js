@@ -414,6 +414,7 @@ function normalizeOrganization(raw) {
         name,
         themes,
         pinned: item.pinned === true,
+        approvedDone: item.approvedDone === true,
         priority: normalizeProjectPriority(item.priority, "normal"),
         deadlineAt: normalizeProjectDeadline(item.deadlineAt ?? item.deadline ?? null),
         goal: typeof item.goal === "string" && item.goal.trim() ? clampText(item.goal.trim(), 400) : null,
@@ -2201,7 +2202,7 @@ export class FleetStore {
     return entry && isObject(entry) ? { ...entry } : null;
   }
 
-  upsertProject({ name, theme = null, pinned = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
+  upsertProject({ name, theme = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
     const cleanName = clampText(String(name ?? "").trim().replace(/^#/, ""), 80);
     const id = slugifyOrgName(cleanName);
     if (!cleanName || !id || id === "general") {
@@ -2219,6 +2220,7 @@ export class FleetStore {
         name: cleanName,
         themes: [],
         pinned: false,
+        approvedDone: false,
         priority: "normal",
         deadlineAt: null,
         goal: null,
@@ -2232,6 +2234,7 @@ export class FleetStore {
       project.updatedAt = nowIso;
     }
     if (typeof pinned === "boolean") project.pinned = pinned;
+    if (typeof approvedDone === "boolean") project.approvedDone = approvedDone;
     if (priority !== undefined && priority !== null) {
       project.priority = normalizeProjectPriority(priority, project.priority ?? "normal");
     }

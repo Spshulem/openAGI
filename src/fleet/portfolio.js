@@ -162,12 +162,102 @@ function higherPriority(a, b) {
   return (PRIORITY_RANK[nb] ?? 0) > (PRIORITY_RANK[na] ?? 0) ? nb : na;
 }
 
+function recommendedActionForBlocked(thread) {
+  const reason = String(thread?.reason ?? "").trim();
+  const state = String(thread?.state ?? "").trim();
+  const prRef = thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const parsedPr = parsePrRef(prRef);
+  const prNum = Number.isFinite(Number(thread?.pr?.number)) && Number(thread.pr.number) > 0
+    ? Number(thread.pr.number)
+    : (parsedPr?.number ?? null);
+  const ci = String(thread?.pr?.ci?.state ?? (typeof thread?.pr?.ci === "string" ? thread.pr.ci : "") ?? thread?.pr?.ciState ?? "").toUpperCase();
+
+  if (ci === "FAILURE" || ci === "ERROR" || /\b(?:ci\b.*fail|checks?\s+fail|tests?\s+fail|red\s+ci|build\s+fail)/i.test(reason)) {
+    return prNum
+      ? `Fix failing CI checks on PR #${prNum} and rerun verification.`
+      : "Fix failing CI checks and rerun verification.";
+  }
+  if (/\b(?:conflicts?|merge\s+conflicts?|rebase|behind\s+main|dirty)\b/i.test(reason)) {
+    return prNum
+      ? `Rebase PR #${prNum} onto main to resolve merge conflicts.`
+      : "Rebase onto main to resolve merge conflicts.";
+  }
+  if (/\bdraft\b/i.test(reason)) {
+    return prNum
+      ? `Finish implementation and mark PR #${prNum} ready for review.`
+      : "Finish implementation and mark the draft PR ready for review.";
+  }
+  if (/\b(?:changes\s+requested|review|approval)\b/i.test(reason)) {
+    return prNum
+      ? `Address review feedback on PR #${prNum} and request re-review.`
+      : "Address review feedback and request re-review.";
+  }
+  if (state === "infra-blocked" || /\b(?:auth|token|rate\s*limit|quota|offline|unreachable|infra|503|401)\b/i.test(reason)) {
+    return reason
+      ? `Resolve infrastructure blocker (${clampText(redactSecrets(reason), 90)}) and retry.`
+      : "Resolve the infrastructure or provider blocker and retry the session.";
+  }
+  if (state === "stopped") {
+    return "Unblock or retry the stopped session so it can complete its task.";
+  }
+  return prNum
+    ? `Inspect PR #${prNum} blockers (${clampText(redactSecrets(reason || "not ready"), 80)}) and push a fix.`
+    : "Inspect the blocker on this session and push a fix or retry.";
+}
+
+function deriveProjectStage(bucket) {
+  const c = bucket.counts;
+  const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
+  const blockedCount = c.blocked ?? 0;
+  const runningCount = c.running ?? 0;
+  const waitingCiCount = c.waitingCi ?? 0;
+  const approvedDone = bucket.approvedDone === true;
+
+  if (needsCount > 0) {
+    return {
+      stage: "waiting_on_you",
+      stageReason: `${needsCount} decision${needsCount === 1 ? "" : "s"} waiting on you`
+    };
+  }
+  if (blockedCount > 0) {
+    return {
+      stage: "waiting_on_you",
+      stageReason: `${blockedCount} blocked session${blockedCount === 1 ? "" : "s"} need${blockedCount === 1 ? "s" : ""} unblocking`
+    };
+  }
+  if (runningCount > 0 || waitingCiCount > 0) {
+    const parts = [];
+    if (runningCount > 0) parts.push(`${runningCount} running`);
+    if (waitingCiCount > 0) parts.push(`${waitingCiCount} waiting on CI`);
+    return {
+      stage: "moving_forward",
+      stageReason: parts.join(" · ")
+    };
+  }
+  if (approvedDone) {
+    return {
+      stage: "done",
+      stageReason: "Confirmed 100% done"
+    };
+  }
+  if (bucket.pinned === true) {
+    return {
+      stage: "waiting_on_you",
+      stageReason: "No active agent — needs direction or confirm 100% done"
+    };
+  }
+  return {
+    stage: "waiting_on_you",
+    stageReason: "No active agent — needs direction or confirm 100% done"
+  };
+}
+
 function deriveProjectStatus(bucket) {
   const c = bucket.counts;
   if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0) return "needs-you";
   const hasFailingPr = Array.isArray(bucket.openPrs)
     && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
-  if ((c.stalled ?? 0) > 0 || hasFailingPr) return "blocked";
+  if ((c.blocked ?? 0) > 0 || hasFailingPr) return "blocked";
   if ((c.running ?? 0) > 0) return "working";
   if ((c.waitingCi ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0 || (c.activeWork ?? 0) > 0) return "waiting";
   return "quiet";
@@ -185,7 +275,7 @@ function deriveProjectHeadline(bucket, configuredGoal = null) {
   }
   const failingPr = (bucket.openPrs ?? []).find((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
   if (failingPr) {
-    return clampText(`PR #${failingPr.number} CI failing${c.stalled > 0 ? ` · ${c.stalled} stalled` : ""}`, 140);
+    return clampText(`PR #${failingPr.number} CI failing${c.blocked > 0 ? ` · ${c.blocked} blocked` : ""}`, 140);
   }
   if (c.running > 0) {
     const runningThread = (bucket.threads ?? []).find((t) => t.state === "running" && t.title);
@@ -196,10 +286,10 @@ function deriveProjectHeadline(bucket, configuredGoal = null) {
       140
     );
   }
-  if (c.stalled > 0) {
-    const stalledThread = (bucket.threads ?? []).find((t) => ["stopped", "idle-no-pr", "pr-not-ready", "infra-blocked"].includes(t.state));
-    const detail = stalledThread?.reason || stalledThread?.title || null;
-    return clampText(redactSecrets(detail ? `${c.stalled} blocked — ${detail}` : `${c.stalled} blocked session${c.stalled === 1 ? "" : "s"}`), 140);
+  if (c.blocked > 0) {
+    const blockedItem = bucket.blockedItems?.[0] ?? null;
+    const detail = blockedItem?.reason || blockedItem?.title || null;
+    return clampText(redactSecrets(detail ? `${c.blocked} blocked — ${detail}` : `${c.blocked} blocked session${c.blocked === 1 ? "" : "s"}`), 140);
   }
   if (bucket.activeWork?.length > 0 && bucket.activeWork[0].goal) {
     return clampText(redactSecrets(bucket.activeWork[0].goal), 140);
@@ -295,16 +385,22 @@ export function buildCanonicalPortfolio({
         id,
         name: String(resolvedName ?? "").trim() || id,
         pinned: false,
+        approvedDone: false,
         priority: null,
         repo: null,
         status: "quiet",
+        stage: "waiting_on_you",
+        stageReason: "No active agent — needs direction or confirm 100% done",
         headline: "Quiet — no active threads",
         openPrs: [],
+        blockedItems: [],
+        waitingCiItems: [],
         counts: {
           running: 0,
           waitingCi: 0,
           needsYou: 0,
           orphanedNeedsHuman: 0,
+          blocked: 0,
           stalled: 0,
           done: 0,
           total: 0,
@@ -365,6 +461,7 @@ export function buildCanonicalPortfolio({
     if (!proj?.name) continue;
     const bucket = ensureBucket(proj.name);
     if (proj.pinned === true) bucket.pinned = true;
+    if (proj.approvedDone === true) bucket.approvedDone = true;
     bucket.priority = higherPriority(bucket.priority, proj.priority ?? "normal");
     const cfgRepo = repoFromConfiguredProject(proj);
     if (cfgRepo && !bucket.repo) bucket.repo = cfgRepo;
@@ -415,9 +512,21 @@ export function buildCanonicalPortfolio({
     }
 
     const threadMuted = isMutedThread(muted, t.key, now);
+    const threadPrRef = t.pr?.ref ?? t.prRefs?.[0] ?? null;
+    const threadPrUrl = (typeof t.pr?.url === "string" && t.pr.url.trim() ? t.pr.url.trim() : null) ?? (threadPrRef ? prUrlForRef(threadPrRef) : null);
     if (t.state === "running") bucket.counts.running += 1;
-    else if (t.state === "waiting-ci") bucket.counts.waitingCi += 1;
-    else if (t.state === "done") bucket.counts.done += 1;
+    else if (t.state === "waiting-ci") {
+      bucket.counts.waitingCi += 1;
+      const rawCi = t.pr?.ci?.state ?? (typeof t.pr?.ci === "string" ? t.pr.ci : null) ?? t.pr?.ciState ?? "PENDING";
+      bucket.waitingCiItems.push({
+        threadKey: t.key,
+        title: clampText(redactSecrets(t.title ?? t.key), 140),
+        prRef: threadPrRef,
+        prUrl: threadPrUrl,
+        ciState: String(rawCi).toUpperCase(),
+        lastActivityAt: actAt
+      });
+    } else if (t.state === "done") bucket.counts.done += 1;
     else if (needsHumanThread(t)) {
       if (
         qList.length === 0
@@ -433,7 +542,7 @@ export function buildCanonicalPortfolio({
           title: clampText(t.title ?? t.key, 140),
           state: t.state,
           reason: clampText(t.reason ?? "needs owner decision", 160),
-          prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
+          prRef: threadPrRef,
           lastAgentAt: t.lastAgentAt ?? null,
           lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
           lastUserAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
@@ -442,8 +551,19 @@ export function buildCanonicalPortfolio({
         bucket.orphanedDecisions.push(orphan);
         orphanedDecisions.push(orphan);
       }
-    } else if (t.state === "stopped" || t.state === "idle-no-pr" || t.state === "pr-not-ready" || t.state === "infra-blocked") {
+    } else if (t.state === "infra-blocked" || t.state === "stopped" || (t.state === "pr-not-ready" && !threadMuted)) {
+      bucket.counts.blocked += 1;
       bucket.counts.stalled += 1;
+      bucket.blockedItems.push({
+        threadKey: t.key,
+        title: clampText(redactSecrets(t.title ?? t.key), 140),
+        prRef: threadPrRef,
+        prUrl: threadPrUrl,
+        state: t.state,
+        reason: clampText(redactSecrets(t.reason ?? t.state), 180),
+        recommendedAction: clampText(recommendedActionForBlocked(t), 180),
+        lastActivityAt: actAt
+      });
     }
 
     bucket.threads.push({
@@ -503,9 +623,17 @@ export function buildCanonicalPortfolio({
     });
   }
 
+  const byNewestActivity = (a, b) => (toMs(b?.lastActivityAt) ?? 0) - (toMs(a?.lastActivityAt) ?? 0);
   for (const bucket of buckets.values()) {
     const prMap = openPrsByBucket.get(bucket.id);
     bucket.openPrs = prMap ? [...prMap.values()] : [];
+    bucket.blockedItems.sort(byNewestActivity);
+    if (bucket.blockedItems.length > 12) bucket.blockedItems = bucket.blockedItems.slice(0, 12);
+    bucket.waitingCiItems.sort(byNewestActivity);
+    if (bucket.waitingCiItems.length > 12) bucket.waitingCiItems = bucket.waitingCiItems.slice(0, 12);
+    const { stage, stageReason } = deriveProjectStage(bucket);
+    bucket.stage = stage;
+    bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
     bucket.headline = deriveProjectHeadline(bucket, configuredMetaByBucket.get(bucket.id)?.goal ?? null);
   }
@@ -553,7 +681,12 @@ export function buildCanonicalPortfolio({
     waitingCi: matchingProjects.reduce((sum, p) => sum + p.counts.waitingCi, 0),
     needsYou: uniqueNeedsYouIds.size,
     orphanedNeedsHuman: scopedOrphaned.length,
+    blocked: matchingProjects.reduce((sum, p) => sum + p.counts.blocked, 0),
     stalled: matchingProjects.reduce((sum, p) => sum + p.counts.stalled, 0),
+    waitingOnYou: matchingProjects.filter((p) => p.stage === "waiting_on_you").length,
+    movingForward: matchingProjects.filter((p) => p.stage === "moving_forward").length,
+    done: matchingProjects.filter((p) => p.stage === "done").length,
+    pinned: matchingProjects.filter((p) => p.pinned === true).length,
     activeWorkItems: scopedActiveWorkTotal,
     activeWorkUnowned: scopedActiveWorkUnowned
   };

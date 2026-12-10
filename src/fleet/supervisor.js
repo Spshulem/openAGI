@@ -49,6 +49,7 @@ import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
+import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
 import { mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
@@ -8959,12 +8960,49 @@ export class FleetSupervisor {
     return { ...rec, reminded };
   }
 
+  get requestsLedger() {
+    this._requestsLedger ??= new RequestsLedgerStore({ dataDir: this.dataDir });
+    return this._requestsLedger;
+  }
+
+  getSupervisorChatMessages() {
+    if (typeof this.deps?.getSupervisorChatMessages === "function") {
+      try { return this.deps.getSupervisorChatMessages() ?? []; } catch { return []; }
+    }
+    return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
+  }
+
+  getRequests({ limit = 80, status = null, windowDays = 14, messages = null } = {}) {
+    const msgs = Array.isArray(messages) ? messages : this.getSupervisorChatMessages();
+    const portfolio = this.getPortfolio();
+    const activeWork = typeof this.getActiveWork === "function" ? this.getActiveWork({ limit: 100 }) : null;
+    const ledger = buildOwnerRequestsLedger({
+      messages: msgs,
+      state: this.getState(),
+      portfolio,
+      activeWork,
+      overrides: this.requestsLedger.getOverrides(),
+      limit,
+      statusFilter: status,
+      windowDays,
+      now: this.now()
+    });
+    this.requestsLedger.recordCaptured(ledger.items);
+    return ledger;
+  }
+
+  updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
+    const override = this.requestsLedger.setStatus(id, { status, note, updatedBy, now: this.now() });
+    this.emitFleet("requests-updated");
+    return { ok: true, id: override.id, override };
+  }
+
   getOrganization() {
     return this.store.organization();
   }
 
-  upsertProject({ name, theme = null, alias = null, pinned = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
-    const project = this.store.upsertProject({ name, theme, pinned, priority, deadlineAt, goal, matchers });
+  upsertProject({ name, theme = null, alias = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
+    const project = this.store.upsertProject({ name, theme, pinned, approvedDone, priority, deadlineAt, goal, matchers });
     if (typeof alias === "string" && alias.trim()) {
       this.store.setProjectAlias(alias, project.name);
     }
@@ -8986,6 +9024,7 @@ export class FleetSupervisor {
         name,
         theme: item?.theme ?? null,
         pinned: item?.pinned,
+        approvedDone: item?.approvedDone,
         priority: item?.priority,
         deadlineAt: item?.deadlineAt,
         goal: item?.goal,
