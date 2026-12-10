@@ -11,7 +11,15 @@ import { BudgetGuard, normalizeUsage } from "../src/budget-guard.js";
 import { CreditLedger } from "../src/credit-ledger.js";
 import { ModelRouter, renderModelPlan } from "../src/model-router.js";
 import { AnthropicProvider, OpenAIResponsesProvider, turnSpendStopMessage } from "../src/model-provider.js";
-import { itemChars } from "../src/context-trim.js";
+import {
+  AnthropicToolLoopContext,
+  DEFAULT_LOCAL_MAX_INPUT_TOKENS,
+  DEFAULT_MAX_INPUT_TOKENS,
+  ToolLoopContext,
+  itemChars,
+  maxInputTokensFromEnv
+} from "../src/context-trim.js";
+import { LocalModelProvider } from "../src/local-model-provider.js";
 import { classifyAgentFailure } from "../src/agent-failure.js";
 import { SkillRegistry } from "../src/skills.js";
 
@@ -602,4 +610,74 @@ test("provider sends the task's reasoning effort, falling back to the global one
   await noGlobal.generate({ input: "hi", agent, messages: [], task: "observer" });
   await noGlobal.generate({ input: "hi", agent, messages: [], task: "chat" });
   assert.deepEqual(efforts, ["high", "medium", null, "high"]);
+});
+
+test("default input budget accommodates 126-tool Supervisor schemas while local models keep a smaller fallback", () => {
+  assert.equal(DEFAULT_MAX_INPUT_TOKENS, 160_000);
+  assert.equal(DEFAULT_LOCAL_MAX_INPUT_TOKENS, 60_000);
+  assert.equal(maxInputTokensFromEnv({}), 160_000);
+  assert.equal(maxInputTokensFromEnv({}, DEFAULT_LOCAL_MAX_INPUT_TOKENS), 60_000);
+  assert.equal(maxInputTokensFromEnv({ OPENAGI_MAX_INPUT_TOKENS: "90000" }, DEFAULT_LOCAL_MAX_INPUT_TOKENS), 90_000);
+
+  const saved = process.env.OPENAGI_MAX_INPUT_TOKENS;
+  delete process.env.OPENAGI_MAX_INPUT_TOKENS;
+  try {
+    assert.equal(new OpenAIResponsesProvider({ apiKey: "k" }).maxInputTokens, 160_000);
+    assert.equal(new AnthropicProvider({ apiKey: "k" }).maxInputTokens, 160_000);
+    assert.equal(new LocalModelProvider({ model: "llama3" }).maxInputTokens, 60_000);
+  } finally {
+    if (saved === undefined) delete process.env.OPENAGI_MAX_INPUT_TOKENS;
+    else process.env.OPENAGI_MAX_INPUT_TOKENS = saved;
+  }
+
+  // Simulate Supervisor with ~55k fixed schema+instructions tokens + 10 large fleet tool calls.
+  const ctx = new ToolLoopContext();
+  const input = [ctx.mark({ role: "user", content: "audit all templates ".repeat(120) }, { kind: "anchor" })];
+  for (let hop = 0; hop < 10; hop += 1) {
+    input.push(ctx.mark({ type: "function_call", call_id: `c${hop}`, name: "fleet_read_chat", arguments: JSON.stringify({ id: `chat-${hop}` }) }, { kind: "call", hop }));
+    input.push(ctx.mark({ type: "function_call_output", call_id: `c${hop}`, output: "x".repeat(18_000) }, { kind: "output", tool: "fleet_read_chat", hop }));
+  }
+  const stats = ctx.fit(input, { fixedChars: 220_000 });
+  assert.ok(stats.estimatedTokens <= DEFAULT_MAX_INPUT_TOKENS);
+});
+
+test("last-resort clipping trims the newest large tool output instead of aborting mid-turn on both providers", () => {
+  // OpenAI Responses shape: 20,000-char cap (5,000 tokens), 14,000 fixed chars,
+  // 15,000-char newest fleet_read_chat output leaves ~5,800 chars of usable headroom.
+  const oai = new ToolLoopContext({ maxInputTokens: 5_000 });
+  const oaiInput = [
+    oai.mark({ role: "user", content: "check thread" }, { kind: "anchor" }),
+    oai.mark({ type: "function_call", call_id: "c1", name: "fleet_read_chat", arguments: "{}" }, { kind: "call", hop: 0 }),
+    oai.mark({ type: "function_call_output", call_id: "c1", output: "HEAD-" + "a".repeat(15_000) }, { kind: "output", tool: "fleet_read_chat", hop: 0 })
+  ];
+  const oaiStats = oai.fit(oaiInput, { fixedChars: 14_000 });
+  assert.equal(oaiStats.clipped, 1);
+  assert.ok(oaiStats.estimatedTokens <= 5_000);
+  assert.ok(oaiInput[2].output.startsWith("HEAD-"));
+  assert.match(oaiInput[2].output, /\[tool output clipped: fleet_read_chat /);
+
+  // Anthropic tool_result shape behaves identically.
+  const anth = new AnthropicToolLoopContext({ maxInputTokens: 5_000 });
+  const anthResult = anth.mark({ type: "tool_result", tool_use_id: "t1", content: "HEAD-" + "b".repeat(15_000) }, { kind: "output", tool: "fleet_read_chat", hop: 0 });
+  const anthMessages = [
+    { role: "user", content: "check thread" },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "fleet_read_chat", input: {} }] },
+    { role: "user", content: [anthResult] }
+  ];
+  const anthStats = anth.fit(anthMessages, { fixedChars: 14_000 });
+  assert.equal(anthStats.clipped, 1);
+  assert.ok(anthStats.estimatedTokens <= 5_000);
+  assert.ok(anthResult.content.startsWith("HEAD-"));
+  assert.match(anthResult.content, /\[tool output clipped: fleet_read_chat /);
+
+  // When fixedChars leaves < 1,000 chars of headroom, throw INPUT_CONTEXT_TOO_LARGE with exact counts.
+  const tight = new ToolLoopContext({ maxInputTokens: 5_000 });
+  const tightInput = [
+    tight.mark({ role: "user", content: "check thread" }, { kind: "anchor" }),
+    tight.mark({ type: "function_call_output", call_id: "c1", output: "z".repeat(4_000) }, { kind: "output", tool: "fleet_read_chat", hop: 0 })
+  ];
+  assert.throws(
+    () => tight.fit(tightInput, { fixedChars: 19_500 }),
+    (err) => err.code === "INPUT_CONTEXT_TOO_LARGE" && err.maxInputTokens === 5_000 && err.estimatedTokens > 5_000
+  );
 });

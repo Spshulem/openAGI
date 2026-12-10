@@ -7,19 +7,21 @@
 //                plus a note, before it ever enters the conversation.
 //   • rolling  — large outputs older than the most recent few become a short
 //                stub ("[tool output trimmed: <tool> <N> chars]").
-//   • hard cap — an estimated per-call input ceiling (chars/4, default 60k
+//   • hard cap — an estimated per-call input ceiling (chars/4, default 160k
 //                tokens, OPENAGI_MAX_INPUT_TOKENS): stub oldest tool outputs,
-//                then drop oldest chat turns. Never the system prompt, the
-//                latest user message, or a function_call item — stubbing
-//                keeps each function_call_output (and its call_id) in place,
-//                so the call/result pairing the API requires survives.
+//                drop oldest chat turns, and as a last resort clip the newest
+//                oversized tool output when meaningful headroom remains. Never
+//                the system prompt, the latest user message, or a function_call
+//                item — stubbing/clipping keeps each function_call_output (and
+//                its call_id) in place, so the call/result pairing survives.
 //
 // Prompt caching only pays on an unchanged PREFIX, so trimming is monotonic
 // (a stubbed item stays stubbed) and batched with slack: the rolling stub
 // waits until twice the keep count has piled up, and the hard cap trims to
 // 75% of the ceiling. The prefix is rewritten every few hops, not every hop.
 
-export const DEFAULT_MAX_INPUT_TOKENS = 60_000;
+export const DEFAULT_MAX_INPUT_TOKENS = 160_000;
+export const DEFAULT_LOCAL_MAX_INPUT_TOKENS = 60_000;
 export const TOOL_OUTPUT_MAX_CHARS = 20_000;
 export const KEEP_RECENT_TOOL_OUTPUTS = 3;
 // Stubbing a short output saves nothing and loses information the model may
@@ -27,6 +29,10 @@ export const KEEP_RECENT_TOOL_OUTPUTS = 3;
 const STUB_MIN_CHARS = 1_000;
 // The hard cap stubs smaller outputs too, but never one shorter than its stub.
 const HARD_CAP_STUB_MIN_CHARS = 100;
+// Last-resort clipping of the newest tool output only runs when at least this
+// many characters of real tool output still fit within the cap; otherwise the
+// budget is genuinely too tight and the turn should fail cleanly.
+const MIN_CLIPPED_OUTPUT_CHARS = 1_000;
 // A screenshot is billed by image size, not by its base64 length; chars/4 on
 // a data URL would overstate it ~100x. A typical screen tile count lands near
 // this many tokens.
@@ -34,9 +40,9 @@ const IMAGE_TOKEN_ESTIMATE = 1_500;
 const CHARS_PER_TOKEN = 4;
 const HARD_CAP_TARGET = 0.75;
 
-export function maxInputTokensFromEnv(env = process.env) {
+export function maxInputTokensFromEnv(env = process.env, fallback = DEFAULT_MAX_INPUT_TOKENS) {
   const value = Number(env.OPENAGI_MAX_INPUT_TOKENS);
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_MAX_INPUT_TOKENS;
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
 
 export function trimmedToolStub(tool, chars) {
@@ -71,7 +77,7 @@ export class ToolLoopContext {
   // Mutates `input` in place so trims carry over to later hops. `fixedChars`
   // is the untrimmable part of the request (instructions + tool schemas).
   fit(input, { fixedChars = 0 } = {}) {
-    const stats = { stubbed: 0, dropped: 0 };
+    const stats = { stubbed: 0, dropped: 0, clipped: 0 };
     const outputs = () => input.filter((item) => {
       const info = this.meta.get(item);
       return info && (info.kind === "output" || info.kind === "image") && !info.stubbed;
@@ -119,11 +125,35 @@ export class ToolLoopContext {
         total -= this.stub(item);
         stats.stubbed += 1;
       }
+      // 4. If a single large newest string tool output is what pushes the call
+      // over the ceiling, clip its tail to fit the remaining headroom rather
+      // than aborting the whole multi-tool turn mid-flight.
+      if (total > limitChars) {
+        const newest = outputs().at(-1);
+        const info = newest ? this.meta.get(newest) : null;
+        if (newest && info?.kind === "output") {
+          const key = newest.type === "tool_result" ? "content" : (info.contentKey ?? "output");
+          const body = newest[key];
+          if (typeof body === "string") {
+            const before = itemChars(newest);
+            const otherChars = total - before;
+            const noteBudget = `\n[tool output clipped: ${info.tool ?? "tool"} ${body.length} chars, first ${body.length} kept]`.length;
+            const maxKeep = limitChars - otherChars - noteBudget;
+            if (maxKeep >= MIN_CLIPPED_OUTPUT_CHARS && maxKeep < body.length) {
+              newest[key] = clipToolOutput(body, info.tool, maxKeep);
+              total = otherChars + itemChars(newest);
+              stats.clipped += 1;
+            }
+          }
+        }
+      }
     }
     stats.estimatedTokens = estimateTokens(total);
     if (total > limitChars) {
       const error = new Error(`Input exceeds OPENAGI_MAX_INPUT_TOKENS (${stats.estimatedTokens} estimated tokens; limit ${this.maxInputTokens}). Shorten the latest message or increase the configured input limit.`);
       error.code = "INPUT_CONTEXT_TOO_LARGE";
+      error.estimatedTokens = stats.estimatedTokens;
+      error.maxInputTokens = this.maxInputTokens;
       throw error;
     }
     return stats;

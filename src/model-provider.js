@@ -1530,7 +1530,10 @@ function fitOrStop(window, input, options, progress) {
   try { window.fit(input, options); }
   catch (error) {
     if (error.code !== "INPUT_CONTEXT_TOO_LARGE" || !progress.toolCalls.length) throw error;
-    const stopReason = 'I stopped before the next model call because its input exceeds OPENAGI_MAX_INPUT_TOKENS. Shorten the context or edit that value in .env and restart before continuing.';
+    const detail = Number.isFinite(error.estimatedTokens) && Number.isFinite(error.maxInputTokens)
+      ? ` (~${error.estimatedTokens.toLocaleString()} estimated tokens vs ${error.maxInputTokens.toLocaleString()} limit)`
+      : "";
+    const stopReason = `I stopped before the next model call because its input exceeds OPENAGI_MAX_INPUT_TOKENS${detail}. Shorten the context or edit that value in .env and restart before continuing.`;
     return { ...progress, stoppedAtInputLimit: true,
       text: turnSpendStopMessage(0, 0, { toolCalls: progress.toolCalls, stopReason }),
       displayText: turnSpendStopSummary(0, 0, { toolCalls: progress.toolCalls, stopReason }) };

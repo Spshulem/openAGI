@@ -1,6 +1,6 @@
 import { imageContent, imageHistory } from "./message-attachments.js";
 import { buildDefaultInstructions, buildTurnContext, toolResultImage } from "./model-provider.js";
-import { ToolLoopContext, clipToolOutput, maxInputTokensFromEnv } from "./context-trim.js";
+import { DEFAULT_LOCAL_MAX_INPUT_TOKENS, ToolLoopContext, clipToolOutput, maxInputTokensFromEnv } from "./context-trim.js";
 
 // Ollama and LM Studio expose Chat Completions, not OpenAI's Responses API.
 export class LocalModelProvider {
@@ -12,7 +12,7 @@ export class LocalModelProvider {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 120_000;
     this.maxToolHops = options.maxToolHops ?? 6;
-    this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv();
+    this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv(process.env, DEFAULT_LOCAL_MAX_INPUT_TOKENS);
   }
 
   isConfigured() { return Boolean(this.model.trim()); }
