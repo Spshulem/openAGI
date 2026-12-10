@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { paseoThread } from "../src/fleet/sources/paseo.js";
-import { failoverPaseoSessionProvider } from "../src/fleet/paseo-delivery.js";
+import { failoverPaseoSessionProvider, formatFailoverExcerpt, buildFailoverPriorTail } from "../src/fleet/paseo-delivery.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { clearLoadBalancerStatusCache, readExhaustedLoadBalancerProviders } from "../src/fleet/lb-status.js";
 
@@ -325,4 +325,85 @@ test("cross-provider failover archives a dead supervisor-created intermediate cl
     assert.equal(archivedCalls, isSupervisorClone ? 1 : 0);
     assert.equal(Boolean(res.archivedSource), isSupervisorClone);
   }
+});
+
+test("failover handoff preserves full Goal/Definition of Done/title, strips supervisor nudge spam, and never clips mid-word", async () => {
+  const longTitle = "Scope a BuildBetter Knowledge feature: Connect GitHub -> Convert to Knowledge Index & Code Retrieval Benchmark";
+  const longGoal = "Benchmark code retrieval on the BuildBetter repo with the existing Knowledge index and implement the simplest measurable winner with complete telemetry and rollback safety.";
+  const longDone = "Reproducible benchmark on a pinned BuildBetter snapshot compares current Knowledge search, PageIndex, Graphify and a permissive alternative where runnable; reports quality, latency, refresh and footprint, license and exact blockers. Verify a tested default-off feature flag and complete rollout instructions.";
+  const longAssistantReply = "I have verified the candidate implementations before rerunning anything: PageIndex is MIT and builds hierarchical document trees, while Graphify is Apache-2.0 and performs local Tree-sitter extraction plus graph edges. Neither is a drop-in code parser for BuildBetter's existing page/index contracts. I am now recording the implementation plan and will benchmark both against the same synthetic code fixture before wiring the extractor into the pipeline and validating all edge cases.";
+
+  const timelineEntries = [
+    { item: { type: "user_message", text: "Compare PageIndex and Graphify on BuildBetter." } },
+    { item: { type: "assistant_message", text: longAssistantReply } },
+    { item: { type: "user_message", text: "[OpenAGI supervisor] continue — get this across the finish line to merge." } },
+    { item: { type: "user_message", text: "[OpenAGI supervisor] continue — get this across the finish line to merge." } },
+    { item: { type: "user_message", text: "[OpenAGI supervisor] continue — get this across the finish line to merge." } },
+    { item: { type: "assistant_message", text: "[System Error] 503 overloaded" } }
+  ];
+
+  // 1. Supervisor nudge spam and [System Error] are stripped; full assistant reply (>420 chars) stays intact.
+  const tail = buildFailoverPriorTail(timelineEntries, []);
+  assert.doesNotMatch(tail, /\[OpenAGI supervisor\]/);
+  assert.doesNotMatch(tail, /\[System Error\]/);
+  assert.match(tail, /Compare PageIndex and Graphify on BuildBetter\./);
+  assert.match(tail, /validating all edge cases\./);
+
+  // 2. Word-boundary truncation never cuts mid-word like "default-of...".
+  const clipped = formatFailoverExcerpt("Verify a tested default-off feature flag cleanly", 26);
+  assert.ok(!clipped.includes("default-of"), `expected word boundary, got: ${clipped}`);
+  assert.ok(clipped.endsWith("…"));
+
+  // 3. End-to-end cross-provider failover prompt preserves full title, Goal, and Definition of Done (>260 chars).
+  let createdPrompt = null;
+  const agent = {
+    id: "ag_claude_quota",
+    status: "error",
+    cwd: "/home/dev/buildbetter",
+    title: longTitle,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    updatedAt: "2026-12-10T01:00:00.000Z"
+  };
+  const api = {
+    agents: {
+      ref: () => ({
+        current: () => agent,
+        refresh: async () => ({ agent }),
+        timeline: { refetch: async () => ({ entries: timelineEntries }) }
+      }),
+      list: async () => ({ entries: [{ agent }] }),
+      create: async (opts) => {
+        createdPrompt = opts.prompt;
+        return { id: "ag_codex_new" };
+      }
+    },
+    providers: {
+      waitForReady: async () => ({
+        entries: [
+          { provider: "claude", status: "ready", models: [{ id: "claude-opus-5-5" }] },
+          { provider: "codex", status: "ready", models: [{ id: "gpt-6.2-sol" }] }
+        ]
+      })
+    }
+  };
+  const res = await failoverPaseoSessionProvider({
+    config: { paseo: { enabled: true } },
+    thread: {
+      kind: "paseo",
+      id: agent.id,
+      key: `paseo:srv_local.${agent.id}`,
+      title: longTitle,
+      error: { kind: "quota", text: "weekly quota exhausted", at: agent.updatedAt },
+      meta: { serverId: "srv_local", paseoCwd: agent.cwd, provider: "claude", model: "claude-opus-5-5" }
+    },
+    reason: "weekly quota exhausted",
+    goalContext: { goal: longGoal, doneCriteria: longDone },
+    factory: makeFactory(api)
+  });
+  assert.equal(res.ok, true);
+  assert.ok(createdPrompt.includes(longTitle), "full title should not be cut mid-word");
+  assert.ok(createdPrompt.includes("Verify a tested default-off feature flag and complete rollout instructions."), "Definition of Done must not be cut off");
+  assert.ok(createdPrompt.includes("validating all edge cases."), "assistant message must not be cut off at 420 chars");
+  assert.doesNotMatch(createdPrompt, /Owner: \[OpenAGI supervisor\]/, "repeated supervisor nudges must not pollute priorTail");
 });
