@@ -241,9 +241,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 prs.append(ProjectBoardPR(
                     id: dedupeKey,
                     label: label,
-                    title: nonEmpty(title),
+                    title: ProjectStatusBoardSnapshot.nonEmpty(title),
                     url: resolvedURL,
-                    ciStatus: nonEmpty(ciStatus)
+                    ciStatus: ProjectStatusBoardSnapshot.nonEmpty(ciStatus)
                 ))
             }
         }
