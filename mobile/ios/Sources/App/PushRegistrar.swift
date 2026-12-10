@@ -94,13 +94,12 @@ final class PushRegistrar {
         // Phone-only mode has no push service: nothing leaves the phone.
         guard let credentials = Credentials.load(), !credentials.isEmbedded else { return }
         SupervisorCategories.register(SupervisorCategories.base())
+        SupervisorCategories.register(SupervisorCategories.approval())
         // Not awaited: whatever the answer, the device token is asked for. A
         // Live Activity started by push needs no notification permission.
         // The answer changes `alerts`, so it is reported once given; the sync
         // below runs before the owner has tapped Allow.
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
-            Task { @MainActor in await PushRegistrar.shared.sync() }
-        }
+        Self.requestNotificationAuthorization()
         UIApplication.shared.registerForRemoteNotifications()
         observeStartTokens()
         observeActivities()
@@ -352,6 +351,21 @@ final class PushRegistrar {
         switch status {
         case .authorized, .provisional, .ephemeral: return true
         default: return false
+        }
+    }
+
+    // Completion-handler API: UserNotifications invokes this on a background
+    // XPC queue, so keep it `nonisolated` + `@Sendable` under Swift 6.
+    nonisolated static func requestNotificationAuthorization(
+        request: (UNAuthorizationOptions, @escaping @Sendable (Bool, (any Error)?) -> Void) -> Void = { options, completion in
+            UNUserNotificationCenter.current().requestAuthorization(options: options, completionHandler: completion)
+        },
+        onComplete: @escaping @Sendable () -> Void = {
+            Task { @MainActor in await PushRegistrar.shared.sync() }
+        }
+    ) {
+        request([.alert, .sound, .badge]) { @Sendable _, _ in
+            onComplete()
         }
     }
 

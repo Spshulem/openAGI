@@ -9,6 +9,54 @@ struct WorkspaceSnapshot: Codable, Sendable, Equatable {
     var pendingActions: [PendingAction]?
     var clarifications: [Clarification]?
     var inboxFetchedAt: Date?
+    var fleetState: FleetState?
+    var fleetHierarchy: FleetHierarchyResponse?
+    var fleetPortfolio: FleetPortfolio?
+    var fleetRequests: FleetOwnerRequestsSnapshot?
+    var fleetFetchedAt: Date?
+
+    init(
+        tasks: [String: [TaskRecord]] = [:],
+        tasksFetchedAt: [String: Date] = [:],
+        pendingActions: [PendingAction]? = nil,
+        clarifications: [Clarification]? = nil,
+        inboxFetchedAt: Date? = nil,
+        fleetState: FleetState? = nil,
+        fleetHierarchy: FleetHierarchyResponse? = nil,
+        fleetPortfolio: FleetPortfolio? = nil,
+        fleetRequests: FleetOwnerRequestsSnapshot? = nil,
+        fleetFetchedAt: Date? = nil
+    ) {
+        self.tasks = tasks
+        self.tasksFetchedAt = tasksFetchedAt
+        self.pendingActions = pendingActions
+        self.clarifications = clarifications
+        self.inboxFetchedAt = inboxFetchedAt
+        self.fleetState = fleetState
+        self.fleetHierarchy = fleetHierarchy
+        self.fleetPortfolio = fleetPortfolio
+        self.fleetRequests = fleetRequests
+        self.fleetFetchedAt = fleetFetchedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tasks, tasksFetchedAt, pendingActions, clarifications, inboxFetchedAt
+        case fleetState, fleetHierarchy, fleetPortfolio, fleetRequests, fleetFetchedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tasks = try c.decodeIfPresent([String: [TaskRecord]].self, forKey: .tasks) ?? [:]
+        tasksFetchedAt = try c.decodeIfPresent([String: Date].self, forKey: .tasksFetchedAt) ?? [:]
+        pendingActions = try c.decodeIfPresent([PendingAction].self, forKey: .pendingActions)
+        clarifications = try c.decodeIfPresent([Clarification].self, forKey: .clarifications)
+        inboxFetchedAt = try c.decodeIfPresent(Date.self, forKey: .inboxFetchedAt)
+        fleetState = try c.decodeIfPresent(FleetState.self, forKey: .fleetState)
+        fleetHierarchy = try c.decodeIfPresent(FleetHierarchyResponse.self, forKey: .fleetHierarchy)
+        fleetPortfolio = try c.decodeIfPresent(FleetPortfolio.self, forKey: .fleetPortfolio)
+        fleetRequests = try c.decodeIfPresent(FleetOwnerRequestsSnapshot.self, forKey: .fleetRequests)
+        fleetFetchedAt = try c.decodeIfPresent(Date.self, forKey: .fleetFetchedAt)
+    }
 }
 
 struct WorkspaceCache: Sendable {

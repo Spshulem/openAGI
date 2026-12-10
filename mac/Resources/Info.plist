@@ -27,7 +27,7 @@
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
-  <true/>
+  <false/>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -71,6 +71,13 @@
       <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
       <key>fe80::/10</key>
       <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+      <!-- Tailscale MagicDNS hostnames (e.g. main.tail1234.ts.net) for paired
+           hubs; NSAllowsLocalNetworking only covers unqualified/.local/IPs. -->
+      <key>ts.net</key>
+      <dict>
+        <key>NSIncludesSubdomains</key><true/>
+        <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+      </dict>
     </dict>
   </dict>
   <key>NSLocalNetworkUsageDescription</key>
@@ -78,7 +85,15 @@
 
   <!-- Capture permission usage strings. macOS shows these when prompting. -->
   <key>NSMicrophoneUsageDescription</key>
-  <string>OpenAGI sends your speech to your paired hub when you use the voice mic button or hold-to-talk hotkey.</string>
+  <string>OpenAGI sends your speech to your Supervisor hub only while you use Talk or hold the voice shortcut.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>OpenAGI uses free on-device speech recognition only when you enable Local Wake Word in On Call, so no audio leaves your Mac until you say a wake keyword.</string>
+  <key>NSFocusStatusUsageDescription</key>
+  <string>OpenAGI checks whether notifications are silenced before speaking a Supervisor decision alert.</string>
+  <key>NSUserActivityTypes</key>
+  <array>
+    <string>INShareFocusStatusIntent</string>
+  </array>
   <key>NSAppleEventsUsageDescription</key>
   <string>OpenAGI uses AppleEvents to read window titles for ambient activity tracking. No keystrokes are captured.</string>
   <key>NSAccessibilityUsageDescription</key>

@@ -56,6 +56,23 @@ The page choice is saved and wins over the env value.
 Questions reach you in every mode. Your answer to an agent's own question is
 sent to that thread in every mode, when a route exists.
 
+## Scan coverage
+
+Each scan evaluates at most 150 eligible threads by default. A quarter of the
+slots keep the most recently active chats visible; the remaining slots rotate
+through the least recently scanned chats. Quiet conversations therefore receive
+fresh checks even when newer conversations keep changing. Open permission cards
+are still included beyond that limit. Excluded or unavailable histories remain
+excluded, and every nudge still passes the existing policy and delivery checks.
+
+`GET /fleet/api/state` reports `snapshot.counts.eligible`, `inScope`, and
+`deferred`: available threads, threads evaluated in this scan, and available
+threads waiting for another scan. `threads` also includes excluded discoveries,
+so it is not the review backlog. Rotation starts over when the supervisor
+restarts. The model review and send limits are separate: being scanned does not
+mean a nudge was sent or its task completed. Quiet hours limit phone pushes,
+not background conversation review.
+
 ## Env vars
 
 | Var | Default | Means |
@@ -65,6 +82,10 @@ sent to that thread in every mode, when a route exists.
 | `OPENAGI_FLEET_PUSH` | off | `buzzkit` pushes needs-you items to the phone (uses `~/.claude/buzz/endpoint`). Quiet 22:00-08:00, max 3/hour |
 | `OPENAGI_FLEET_LOOKBACK_HOURS` | `48` | Threads active this recently are in scope |
 | `OPENAGI_FLEET_TICK_MS` | `300000` | Time between scans (5 min) |
+| `OPENAGI_FLEET_GITHUB_POLL_MS` | `300000` | How often a PR something waits on (CI running, merge state unknown, Codex not yet on the head, an open question) gets a cheap GitHub change probe, whatever the scan interval. Minimum 1 min |
+| `OPENAGI_FLEET_GITHUB_IDLE_POLL_MS` | `900000` | The same probe for an open PR nothing waits on (15 min). Merged and closed PRs are never re-read |
+| `OPENAGI_FLEET_GITHUB_FULL_REFRESH_MS` / `_MAX` | `7200000` / `5` | Sparse catch-up: per probe poll, up to 5 open PRs whose full read is older than 2 h are read in full again |
+| `OPENAGI_FLEET_GITHUB_PR_CACHE` | on | `0` reads every linked PR in full on every scan (the earlier behaviour; about one GraphQL point per PR per scan) |
 | `OPENAGI_FLEET_BB3_HOST` | unset (probe off) | Build-box SSH target, e.g. `build@192.0.2.10` (read-only probe, never docker). Unset: reported as not configured |
 | `OPENAGI_FLEET_LB_URL` | unset (check off) | codex-lb base URL, e.g. `http://192.0.2.10:2455`; `/health` is checked. Unset: reported as not configured |
 | `OPENAGI_FLEET_BB3_MANAGER` | unset (no escalations) | Conductor session id or workspace name that gets build-box / LB escalations |
@@ -72,6 +93,7 @@ sent to that thread in every mode, when a route exists.
 | `OPENAGI_FLEET_DELIVERY` | `cli` | `cli`, `computer-use`, `computer-use-first`. See [Computer-use delivery](#computer-use-delivery) |
 | `OPENAGI_FLEET_OCU_PATH` | `open-computer-use` on `PATH` | Open Computer Use binary for computer-use delivery |
 | `OPENAGI_FLEET_BACKGROUND_ROUTES` | none | `codex-exec`, `peer-relay`, or both: routes an app send may take while you are at the Mac. See [While you work](#while-you-work) |
+| `OPENAGI_FLEET_AUTO_APPROVE` | none | `codex`: in Auto mode, click Allow on the approval cards Codex raises (it can ask even with full access). The chats its sidebar marks "Awaiting approval" are opened when you are away, and each card gets the narrowest grant shown ("Allow this conversation", then "Allow once"), never "Always allow" |
 | `OPENAGI_FLEET_IDLE_DRAIN` | on | `0` turns off the [idle watcher](#while-you-work) |
 | `OPENAGI_FLEET_IDLE_POLL_MS` | `15000` | How often the idle watcher reads idle time while sends wait |
 | `OPENAGI_FLEET_REVIEW` | on with the supervisor | `0` turns off the [review of the needs-you list](#the-supervisor-reviews-its-own-list) |
@@ -145,6 +167,62 @@ To keep these files in version control, make `~/.openagi/skills` its own private
 - Deletes files only through the [storage manager](#storage) rules, and asks
   first for anything not clearly regenerable.
 - Agent text is untrusted: shown as plain text, never forwarded to other agents.
+
+## Merge and Admin Merge
+
+A card's **Merge** (and Merge & Deploy) checks the PR live first: open, not a
+draft, the reviewed head, no conflicts, checks green. It never bypasses a
+branch rule. A PR that GitHub holds only for its required review halts with
+`review_required` and points to Admin Merge.
+
+**Admin Merge** is a separate owner-only control on the `/fleet` page. It shows
+only on an open PR that GitHub reports as `BLOCKED` with `REVIEW_REQUIRED`. It
+waives exactly that required review through GitHub's own
+`gh pr merge --admin`, and only where the repo's rules and the signed-in `gh`
+identity already allow it.
+
+1. **Preview** (`POST /fleet/api/cards/:id/admin-merge` `{ "preview": true }`)
+   is read-only. It checks the PR live, then lists what would be waived, what
+   stays enforced, the GitHub login, and the exact command. It returns a
+   single-use consent bound to the card, repo, PR number, full head SHA, base
+   branch and the `admin_merge` action. The consent is valid for 5 minutes.
+2. **Confirm** (`{ "consent": … }`, exactly as the preview returned it) runs
+   every check again. It records the owner's intent, then makes one
+   `gh pr merge <n> --admin --squash --match-head-commit <sha>` call, and
+   records GitHub's answer on the same `pr-admin-merge` action.
+
+Before anything is merged, every one of these must hold. If any fails, the
+merge halts:
+
+- The PR is open and not a draft.
+- The head and base branch are unchanged since the preview. The head is also
+  unchanged since the reviewed commit if the card pinned one.
+- There are no conflicts, the PR is not behind its base, and GitHub knows
+  whether it can merge. When the branch requires being up to date, Admin
+  Merge compares base and head itself, because GitHub can report such a PR
+  as review-blocked instead of behind.
+- No check is failing or pending.
+- Every check the branch's rulesets and protection require has passed on that
+  exact head. Where a rule names the app that must post a check, the check must
+  come from that app. A required check that never reported stops the merge.
+- No changes were requested.
+- The base branch has no rule beyond review, status checks, linear history,
+  signatures, creation, deletion and non-fast-forward. Every page of its
+  rulesets is read. Any other rule (merge queue, deployments from a ruleset
+  or classic protection, push restrictions, `enforce_admins`, a locked
+  branch, a disallowed squash) stops it. If a classic protection setting
+  can't be read, the merge stops.
+- Required conversations are resolved.
+- If the branch requires signed commits, every commit on the PR has a
+  signature GitHub verified. GitHub signing the squash commit does not count.
+
+If GitHub refuses the bypass, the card shows GitHub's exact message and stays
+open. There is no retry, force push, auto-merge or fallback. Supervisor never
+changes rulesets, protection or credentials, and Admin Merge never triggers a
+deploy.
+
+Admin Merge is reachable only from the owner's session. Agent tools, batch
+actions, `cards/:id/act`, and paired-phone credentials cannot reach it.
 
 ## Antigravity
 
@@ -230,7 +308,9 @@ added. Buttons: **Delete N (X GB)** checks every pinned item again (still
 there, same file, not a symlink, not in use right now, still idle, still clean
 and pushed) and deletes only those that pass, in the background. A card for an
 older list (another count) cannot answer a newer one. **Keep** leaves those
-items out of asks for 30 days. **Later**, or dismissing it, asks again in 24 h.
+items out of asks for 30 days. Answering **Later**, or dismissing it, asks
+again in 24 h; the card's **Later** button snoozes it instead (4 h by
+default) and it comes back on its own.
 Below 15 GB free one more ask comes: **Disk almost full: N GB left** with
 **Clean safe now** (runs the safe cleanup at once, any mode) and **Later**.
 Your answers act in every mode; Observe and Propose only log what Auto would
@@ -529,7 +609,7 @@ and at 55 minutes.
 |---|---|---|
 | `OPENAGI_VOICE` | off | `1` opens the voice relay on main |
 | `OPENAGI_VOICE_MODEL` | `gpt-realtime-2.1` | Realtime model (mini models are refused) |
-| `OPENAGI_VOICE_DAILY_USD` | `5` | Daily voice spend cap; the ledger channel is `voice` |
+| `OPENAGI_VOICE_DAILY_USD` | unset (no separate cap) | Optional extra voice-only daily cap. Voice always reserves and records against the shared `OPENAGI_DAILY_USD_LIMIT` budget; the ledger channel is `voice` |
 
 The cap includes conservative reservations for audio and pending responses.
 Reservations are saved before work reaches OpenAI and settled when usage is
@@ -647,9 +727,14 @@ are never probed through local git or filesystem scans. Migration aliases
 suppress duplicate legacy supervision.
 
 Structured Paseo error events and a failed agent's current `lastError` feed the
-same error policy as other sources. A model-capacity failure appears as red
-`infra-blocked` / `model-limit` and asks the owner to switch models or wait;
-the supervisor does not change models or repeatedly send “continue.” Error
+same error policy as other sources. A model-capacity failure ("Selected
+model is at capacity", Codex's `server_overloaded`) is transient: it appears
+as red `infra-blocked` / `overloaded`, backs off (5, 15, then 30 minutes, or
+longer if the provider's own Retry-After asks for it, up to an hour) and
+resumes, at most `maxNudgesWithoutProgress` times before the owner hears it
+once. A per-model cap ("You've reached your … limit") is `model-limit` and
+asks the owner to switch models or wait. The supervisor never changes models
+itself, and a transient failure never starts a provider failover. Error
 notices stay separate from assistant replies and judge conversation. A new
 active turn or later message clears a historical timeline error. Unknown
 history still excludes the chat from actions. This detects the failure; it

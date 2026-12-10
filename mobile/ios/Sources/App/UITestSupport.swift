@@ -9,12 +9,20 @@ import os
 @MainActor
 struct UITestRoot: View {
     @State private var model = UITestProtocol.makeModel()
+    @State private var session = AppSession.shared
 
     var body: some View {
         Group {
-            if ProcessInfo.processInfo.arguments.contains("--ui-guided-setup") {
+            if session.phase == .pairing {
+                PairingView(prefillServer: session.pairingServer,
+                            onCancel: { session.goBack() }, onPaired: { session.paired() })
+            } else if ProcessInfo.processInfo.arguments.contains("--ui-guided-setup") {
                 WelcomeView(availability: .unsupported, prefersChat: true)
-            } else { RootTabView(testingModel: model) }
+            } else if StoreScreenshotProtocol.isOnboardingMode {
+                WelcomeView(availability: .available, prefersChat: false)
+            } else {
+                RootTabView(testingModel: model)
+            }
         }
         .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--ui-dark") ? .dark : nil)
     }
@@ -24,8 +32,33 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
     static var isEnabled: Bool {
         ProcessInfo.processInfo.arguments.contains("--ui-testing") || StoreScreenshotProtocol.isEnabled
     }
+
+    /// XCTest launches the app with OS_ACTIVITY_DT_MODE=YES and
+    /// OS_ACTIVITY_MODE=info, so every log line is mirrored to stdout and
+    /// stderr: a pseudo-terminal that xcodebuild drains. UI queries are
+    /// evaluated on the app's main thread, and XCTest logs several lines for
+    /// every accessibility attribute a query reads (about 60,000 lines in one
+    /// long chat test). On a loaded CI runner the terminal fills, and the main
+    /// thread blocks in write(2): idle waits hit their 60 s limit and queries
+    /// fail with "Timed out while evaluating UI query". Send the UI-test
+    /// console to a file in the app's temporary directory instead, where a
+    /// write never waits on another process.
+    static func divertConsoleOutput() {
+        let path = FileManager.default.temporaryDirectory.appending(path: "ui-testing-console.log").path(percentEncoded: false)
+        let descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard descriptor >= 0 else { return }
+        dup2(descriptor, STDOUT_FILENO)
+        dup2(descriptor, STDERR_FILENO)
+        close(descriptor)
+    }
     private static let decidedActions = OSAllocatedUnfairLock(initialState: Set<String>())
+    private struct BudgetFixtureState: Sendable {
+        var dailyLimit: Double = 10.0
+        var bonusToday: Double = 0.0
+        var spent: Double = 2.5
+    }
     private static let preference = OSAllocatedUnfairLock(initialState: "auto")
+    private static let budgetState = OSAllocatedUnfairLock(initialState: BudgetFixtureState())
     private static let integrationKeySaved = OSAllocatedUnfairLock(initialState: false)
     private struct ChatLine: Sendable {
         let id: String
@@ -50,6 +83,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
     @MainActor
     static func makeModel() -> AppModel {
         if StoreScreenshotProtocol.isEnabled { return StoreScreenshotProtocol.makeModel() }
+        if let hub = hubModel() { return hub }
         let directory = FileManager.default.temporaryDirectory.appending(path: "ui-test-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let credentials = Credentials(server: URL(string: "https://daemon.example.com")!,
@@ -63,6 +97,37 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                         chatDirectory: directory)
     }
 
+    // App-to-hub smoke (qa/supervisor-continuity): the real app and transport
+    // against an isolated QA hub with synthetic fixtures, instead of this
+    // interceptor. The hub's address and the phone's test-only credential
+    // come from the launch environment. The chat cache lives in Caches, so a
+    // relaunch reopens the same conversation; `--ui-hub-reset` starts empty.
+    @MainActor
+    private static func hubModel() -> AppModel? {
+        let env = ProcessInfo.processInfo.environment
+        guard ProcessInfo.processInfo.arguments.contains("--ui-hub"),
+              let server = env["OPENAGI_UI_HUB_URL"].flatMap(URL.init(string:)),
+              let nodeID = env["OPENAGI_UI_HUB_NODE"], let token = env["OPENAGI_UI_HUB_TOKEN"] else { return nil }
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let directory = base.appending(path: "ui-hub-smoke")
+        if ProcessInfo.processInfo.arguments.contains("--ui-hub-reset") { try? FileManager.default.removeItem(at: directory) }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let credentials = Credentials(server: server, nodeID: nodeID, token: token)
+        let client = DaemonClient(server: server, nodeID: nodeID, token: token, session: URLSession(configuration: .ephemeral))
+        // `--ui-pending-answer=<questionId>|<answer>`: as if that answer
+        // button was tapped on a notification (the confirm sheet opens).
+        if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-pending-answer=") }) {
+            let parts = arg.dropFirst("--ui-pending-answer=".count).split(separator: "|", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                PushRouter.shared.pendingNotificationAction = .answer(questionId: parts[0], answer: parts[1])
+            }
+        }
+        return AppModel(credentials: credentials, client: client,
+                        store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
+                        chatDirectory: directory)
+    }
+
+    private static let firstRequestUptime = ProcessInfo.processInfo.systemUptime
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -71,6 +136,19 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
         guard let url = request.url else { return }
         if ProcessInfo.processInfo.arguments.contains("--ui-unauthorized") {
             finish(status: 401, object: ["error": "unauthorized"])
+            return
+        }
+        // --ui-offline: OpenAGI can't be reached at all (QA of every
+        // "can't reach" state).
+        if ProcessInfo.processInfo.arguments.contains("--ui-offline") {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        // --ui-offline-briefly: unreachable for the first 10 seconds after the
+        // first request, then back (QA of error recovery with Retry).
+        if ProcessInfo.processInfo.arguments.contains("--ui-offline-briefly"),
+           ProcessInfo.processInfo.systemUptime - Self.firstRequestUptime < 10 {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
         if url.path == "/message" {
@@ -118,12 +196,19 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
             deliver(status: 200, data: Data(stream.utf8), contentType: "text/event-stream")
             return
         }
+        // Send Now in a fixture chat: the running tool hop has to finish
+        // first, as main answers while a tool runs.
+        if url.path == "/conversations/agent/interrupt" || url.path == "/conversations/supervisor/interrupt" {
+            let requestId = Self.body(request).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["requestId"] as? String ?? ""
+            finish(status: 200, object: ["status": "stopping", "tool": "fleet_status", "requestId": requestId])
+            return
+        }
         let empty = ProcessInfo.processInfo.arguments.contains("--ui-empty-today")
         let tasks = [Self.task(id: "demo-one", title: "Plan a synthetic demo"),
                      Self.task(id: "demo-two", title: "Review a synthetic demo")]
         switch url.path {
         case "/mobile/capabilities":
-            finish(object: ["protocol": 1, "imageAttachments": true, "conversationCatalog": true])
+            finish(object: ["protocol": 1, "imageAttachments": true, "maxImageAttachments": 20, "conversationCatalog": true])
         case "/conversations":
             if request.httpMethod == "POST" {
                 guard let body = Self.body(request), let payload = try? JSONSerialization.jsonObject(with: body) as? [String: String],
@@ -180,6 +265,30 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                                           "chatgpt": ["signedIn": false]]])
         case "/settings/models/test":
             finish(object: ["ok": true, "model": "demo-model"])
+        case "/budget":
+            if request.httpMethod == "POST", let body = Self.body(request),
+               let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                let limit = (payload["dailyUsdLimit"] as? NSNumber)?.doubleValue
+                let resetBonus = payload["resetTodayBonus"] as? Bool == true
+                let addBonus = (payload["addUsdToday"] as? NSNumber)?.doubleValue
+                Self.budgetState.withLock { state in
+                    if let limit { state.dailyLimit = limit }
+                    if resetBonus { state.bonusToday = 0 }
+                    if let addBonus { state.bonusToday += addBonus }
+                }
+            }
+            let current = Self.budgetState.withLock { $0 }
+            let effective = current.dailyLimit + current.bonusToday
+            finish(object: [
+                "today": "2026-10-18",
+                "dailyUsdLimit": current.dailyLimit,
+                "bonusUsdToday": current.bonusToday,
+                "effectiveLimitUsd": effective,
+                "spentUsd": current.spent,
+                "remainingUsd": effective - current.spent,
+                "exceeded": current.spent >= effective,
+                "calls": 14
+            ])
         case "/workspace/persona":
             finish(object: ["markdown": "Synthetic instructions for the UI test."])
         case "/workspace/skills": finish(object: ["skills": []])
@@ -192,6 +301,24 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                                                "configured": saved, "apiKeySaved": saved]]])
         case "/workspace/integrations/linear/sync":
             finish(object: ["ok": true, "created": 1, "updated": 0, "completed": 0])
+        case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-question-items-fixture"):
+            finish(object: UITestQuestionItemsFixture.state())
+        case let path where path.hasPrefix("/fleet/api/threads/") && ProcessInfo.processInfo.arguments.contains("--ui-question-items-fixture"):
+            // Not in the latest scan: the Thread sheet shows the card's saved context.
+            finish(status: 404, object: ["error": "Thread not found"])
+        case let path where path.hasPrefix("/fleet/api/cards/") && path.hasSuffix("/act")
+            && ProcessInfo.processInfo.arguments.contains("--ui-question-items-fixture"):
+            let cardID = path.dropFirst("/fleet/api/cards/".count).dropLast("/act".count)
+            let body = Self.body(request).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let reply = UITestQuestionItemsFixture.act(cardID: String(cardID), body: body)
+            finish(status: reply.status, object: reply.object)
+        case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-decision-view-fixture"):
+            deliver(status: 200, data: Data(UITestNeedsYouFixture.decisionViewStateJSON.utf8), contentType: "application/json")
+        case let path where path.hasPrefix("/fleet/api/threads/") && ProcessInfo.processInfo.arguments.contains("--ui-decision-view-fixture"):
+            // Not in the latest scan: the Thread sheet shows the card's saved context.
+            finish(status: 404, object: ["error": "Thread not found"])
+        case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-needs-you-fixture"):
+            deliver(status: 200, data: Data(UITestNeedsYouFixture.stateJSON.utf8), contentType: "application/json")
         case "/fleet/api/state":
             finish(object: ["mode": "observe", "enabled": false, "running": false,
                             "snapshot": ["at": Self.date, "threads": [["key": "codex:fixture", "title": "Synthetic review thread", "workspace": "Demo workspace", "state": "needs-human"]]],
@@ -235,6 +362,44 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
             }
             if ProcessInfo.processInfo.arguments.contains("--ui-empty-chat") {
                 finish(object: ["thread": thread, "messages": sent])
+                return
+            }
+            if ProcessInfo.processInfo.arguments.contains("--ui-queue-chat") {
+                // A long hub queue: one message running from another device
+                // and several waiting, two of them long. Synthetic.
+                let long = "Synthetic queued follow-up that is long enough to wrap across several lines on a phone, so the queue's height and its readability can be checked at every text size."
+                let items: [[String: Any]] = [
+                    ["requestId": "qa-running-0001", "text": "Synthetic message running now from the Mac", "state": "running",
+                     "source": ["device": "mac", "name": "Mac"], "mine": false, "position": 0, "revision": 1],
+                    ["requestId": "qa-queued-00002", "text": long, "state": "queued", "mine": true, "position": 1, "revision": 1],
+                    ["requestId": "qa-queued-00003", "text": "Second synthetic queued message", "state": "queued", "mine": true, "position": 2, "revision": 1],
+                    ["requestId": "qa-queued-00004", "text": long, "state": "queued", "source": ["device": "g2", "name": "G2"], "mine": false, "position": 3, "revision": 1],
+                    ["requestId": "qa-queued-00005", "text": "Fourth synthetic queued message", "state": "queued", "mine": true, "position": 4, "revision": 1]
+                ]
+                finish(object: ["thread": thread, "messages": [
+                    ["id": "queue-one", "role": "user", "text": "Earlier synthetic question", "at": Self.date],
+                    ["id": "queue-two", "role": "assistant", "text": "Earlier synthetic answer", "at": Self.date]
+                ] + sent, "nextBefore": NSNull(),
+                    "inFlight": [["requestId": "qa-running-0001", "stage": "model"]],
+                    "queue": ["revision": 3, "items": items, "ended": []]])
+                return
+            }
+            if ProcessInfo.processInfo.arguments.contains("--ui-rich-chat") {
+                // A compact reply: the tools it used, a table that has to
+                // fit a phone, a list and a code block. Synthetic.
+                let reply = "## Fleet summary\n\nTwo sessions need you; the rest are green.\n\n"
+                    + "| Session | State | Next step |\n|---|---|---|\n"
+                    + "| docs-build | Waiting on CI | Merge once the synthetic docs check passes and the preview link opens |\n"
+                    + "| qa-bucket | Needs you | Approve the rename of the synthetic staging bucket |\n"
+                    + "| api-tests | Green | Nothing to do |\n\n"
+                    + "- Review **qa-bucket** first.\n- Then merge `docs-build`.\n\n"
+                    + "```\nopenagi fleet status --synthetic\n```"
+                finish(object: ["thread": "agent", "messages": [
+                    ["id": "rich-one", "role": "user", "text": "How is the fleet?", "at": Self.date],
+                    ["id": "rich-two", "role": "assistant", "text": reply, "at": Self.date,
+                     "tools": [["name": "fleet_status", "ok": true], ["name": "github_pr_checks", "ok": true],
+                               ["name": "github_pr_checks", "ok": true], ["name": "web_search", "ok": false]]]
+                ]])
                 return
             }
             if ProcessInfo.processInfo.arguments.contains("--ui-long-chat") {

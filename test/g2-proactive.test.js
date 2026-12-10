@@ -341,10 +341,10 @@ test("answering a supervisor question from the glasses uses its fixed choices", 
   call({ op: "configure", settings: { enabled: true } });
   await assert.rejects(store.answerFleet("one", { id: "o-fleet", answer: "Enterprise" }), /choices/);
   // Not delivered yet: the question stays open and on the glasses.
-  assert.deepEqual(await store.answerFleet("one", { id: "o-fleet", answer: "Starter" }), { ok: false, detail: "owner using Conductor" });
+  assert.deepEqual(await store.answerFleet("one", { id: "o-fleet", answer: "Starter" }), { ok: false, outcome: "refused", retry: true, detail: "owner using Conductor" });
   assert.ok(call({ op: "feed" }).items.some(i => i.id === "o-fleet"));
   open = false;
-  assert.deepEqual(await store.answerFleet("one", { id: "o-fleet", answer: "Starter" }), { ok: true, detail: "typed into Conductor" });
+  assert.deepEqual(await store.answerFleet("one", { id: "o-fleet", answer: "Starter" }), { ok: true, outcome: "delivered", retry: false, detail: "typed into Conductor" });
   assert.deepEqual(answered, [["fq_1", "Starter"], ["fq_1", "Starter"]]);
   assert.deepEqual(resolved, [["o-fleet", "Starter", "acted"]]);
   assert.equal(call({ op: "feed" }).items.some(i => i.id === "o-fleet"), false);
@@ -352,6 +352,44 @@ test("answering a supervisor question from the glasses uses its fixed choices", 
   assert.deepEqual(status.counts, { red: 1, yellow: 1, green: 1, gray: 0 });
   assert.deepEqual(status.threads.map(r => r.name), ["apia", "cairo"]);
   assert.equal(status.needsYou, 1);
+});
+
+test("walkthrough identities remain actionable after their mirrored alert is snoozed", async (t) => {
+  const { store, runtime, call, outreach, now } = fixture(t);
+  const at = new Date(now()).toISOString();
+  outreach.push({ id: "o-walk", status: "unseen", createdAt: at, sourceRef: { kind: "fleet", id: "fq_walk" },
+    title: "Choose a branch", summary: "The Supervisor is waiting.", needsDecision: true, actions: ["feature", "main", "dismiss"] });
+  let answered = null;
+  runtime.fleetSupervisor = {
+    getState: () => ({ questions: [{ id: "fq_walk", title: "Choose a branch", body: "Pick one", options: ["feature", "main"] }], cards: [] }),
+    answerQuestion: async (id, answer) => { answered = [id, answer]; return { question: { status: "answered" }, delivery: { detail: "saved" } }; }
+  };
+  call({ op: "configure", settings: { supervisorOnly: true } });
+  const started = call({ op: "walkthrough", command: "start" }).walkthrough;
+  assert.equal(started.currentId, "fq_walk");
+  call({ op: "snooze", id: "o-walk" });
+  assert.deepEqual(call({ op: "feed" }).items, []);
+  assert.deepEqual(await store.answerFleet("one", { id: "question:fq_walk", answer: "feature" }), { ok: true, outcome: "delivered", retry: false, detail: "saved" });
+  assert.deepEqual(answered, ["fq_walk", "feature"]);
+});
+
+test("walkthrough card identities reach the normal preflight gate after snooze", async (t) => {
+  const { store, runtime, call, outreach, now } = fixture(t);
+  const at = new Date(now()).toISOString();
+  outreach.push({ id: "o-card-walk", status: "unseen", createdAt: at, sourceRef: { kind: "fleet", id: "fq_card_walk" },
+    title: "PR ready", summary: "CI is green", needsDecision: true, actions: ["merged", "dismiss"] });
+  let acted = null;
+  runtime.fleetSupervisor = {
+    getState: () => ({ questions: [{ id: "fq_card_walk", title: "Merge?", options: ["merged"] }], cards: [{ id: "q:fq_card_walk", kind: "merge_ready", questionId: "fq_card_walk", headline: "PR ready", decisionFact: "CI is green" }] }),
+    actCard: async (id, payload) => { acted = [id, payload.op]; return { ok: true, status: "merged", detail: "merged" }; }
+  };
+  call({ op: "configure", settings: { supervisorOnly: true } });
+  const started = call({ op: "walkthrough", command: "start" }).walkthrough;
+  assert.equal(started.currentId, "q:fq_card_walk");
+  call({ op: "snooze", id: "o-card-walk" });
+  assert.deepEqual(call({ op: "feed" }).items, []);
+  assert.deepEqual(await store.actFleetCard("one", { id: "card:q:fq_card_walk", cardOp: "primary" }), { ok: true, status: "merged", detail: "merged" });
+  assert.deepEqual(acted, ["q:fq_card_walk", "primary"]);
 });
 
 test("dismissing a supervisor question on the glasses closes it on the fleet computer; snooze stays local", async (t) => {
@@ -380,6 +418,26 @@ test("dismissing a supervisor question on the glasses closes it on the fleet com
   runtime.fleetSupervisor = { dismissQuestion: () => { throw new Error("store busy"); } };
   assert.equal(call({ op: "dismiss", id: "o-3" }).ok, true);
   assert.deepEqual(call({ op: "feed" }).items.map(i => i.id), []);
+});
+
+// Defer on the hub is now a reversible Later snooze: the glasses' Dismiss
+// must say dismiss, or the card comes back after the glasses dropped it.
+test("dismissing a supervisor card on the glasses dismisses it on the hub, never a Later snooze", async (t) => {
+  const { runtime, call } = fixture(t);
+  const acted = [];
+  runtime.fleetSupervisor = {
+    getState: () => ({
+      cards: [{ id: "fq_card", questionId: "fq_card", kind: "decision", headline: "Pick a plan?",
+        primaryAction: { op: "answer", label: "Starter", value: "Starter" }, secondaryAction: { op: "defer", label: "Later", value: null } }],
+      questions: [], snapshot: { threads: [] }
+    }),
+    actCard: async (id, payload) => { acted.push([id, payload]); return { ok: true, kind: "defer", status: "dismissed" }; }
+  };
+  call({ op: "configure", settings: { supervisorOnly: true } });
+  assert.ok(call({ op: "feed" }).items.some(i => i.id === "card:fq_card"));
+  assert.equal(call({ op: "dismiss", id: "card:fq_card" }).ok, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(acted, [["fq_card", { op: "dismiss" }]]);
 });
 
 test("a long-lived supervisor question stays on the glasses past 200 newer resolved items and its first week", (t) => {
@@ -516,4 +574,43 @@ test("supervisor PM cards surface concise brief + actFleetCard halts on failing 
   const status = store.fleetStatus();
   assert.equal(status.cardsCount, 2);
   assert.match(status.catchUpSummary, /2 sessions need you/);
+});
+
+// Owner report: a G2 answer tap said "Not sent yet. The question stays open.
+// Try again later." for an answer the hub had queued behind the agent's
+// messages, inviting a duplicate. Synthetic question only.
+test("G2 answers report delivered, queued, ambiguous, refused and closed, and a retried tap never delivers twice", async (t) => {
+  const { store, runtime, call, outreach, now } = fixture(t);
+  outreach.push({ id: "o-mock", status: "unseen", createdAt: new Date(now()).toISOString(), sourceRef: { kind: "fleet", id: "fq_mock" }, title: "Mock decision?", summary: "", needsDecision: true, actions: ["Yes", "No", "dismiss"] });
+  runtime.outreach.get = (id) => outreach.find(i => i.id === id);
+  runtime.outreach.resolve = () => {};
+  let next = null;
+  const answered = [];
+  runtime.fleetSupervisor = { getState: () => ({ questions: [{}], snapshot: { threads: [] } }), answerQuestion: async (id, answer) => { answered.push(answer); return next; } };
+  call({ op: "configure", settings: { enabled: true } });
+  const answer = (requestId, value = "Yes") => store.answerFleet("one", { id: "o-mock", answer: value, ...(requestId ? { requestId } : {}) });
+
+  next = { question: { status: "open" }, delivery: { status: "queued", detail: "" } };
+  assert.deepEqual(await answer("req-queued-1"), { ok: true, outcome: "queued", retry: false, detail: "Queued; it sends when the agent's thread is free." });
+  // The same tap retried (offline, timeout) returns the first receipt; nothing is delivered again.
+  assert.deepEqual((await answer("req-queued-1")).outcome, "queued");
+  assert.equal(answered.length, 1);
+  await assert.rejects(answer("req-queued-1", "No"), { status: 409 });
+
+  next = { question: { status: "open" }, delivery: { status: "sent", unconfirmed: true, detail: "turn not confirmed" } };
+  assert.deepEqual(await answer("req-ambiguous"), { ok: false, outcome: "ambiguous", retry: false, detail: "turn not confirmed" });
+
+  next = { question: { status: "open" }, delivery: { status: "blocked", detail: "agent offline" } };
+  assert.deepEqual(await answer("req-refused"), { ok: false, outcome: "refused", retry: true, detail: "agent offline" });
+  // Refused sent nothing, so the same request may try again and now deliver.
+  next = { question: { status: "answered" }, delivery: { status: "sent", detail: "typed" } };
+  assert.deepEqual(await answer("req-refused"), { ok: true, outcome: "delivered", retry: false, detail: "typed" });
+  assert.equal(answered.length, 4);
+
+  // Closed elsewhere while the tap was in flight.
+  outreach.push({ id: "o-mock2", status: "unseen", createdAt: new Date(now()).toISOString(), sourceRef: { kind: "fleet", id: "fq_mock2" }, title: "Second mock?", summary: "", needsDecision: true, actions: ["Yes", "No"] });
+  next = null;
+  assert.deepEqual(await store.answerFleet("one", { id: "o-mock2", answer: "Yes", requestId: "req-closed" }), { ok: false, outcome: "closed", retry: false, detail: "This question was already answered or closed." });
+  // An answered item is gone from the glasses' list.
+  await assert.rejects(answer("req-after"), { status: 404 });
 });

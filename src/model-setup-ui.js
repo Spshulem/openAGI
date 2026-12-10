@@ -1,11 +1,51 @@
 import { designTokens } from "./app-shell.js";
+import { DEFAULT_OPENAI_MODEL } from "./model-router.js";
+import { parseAutoSlicesEnv } from "./fleet/preferences.js";
 
 const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 
-export function renderModelSetup({ proposedToken, existingEnv = {} }) {
+export function renderModelSetup({ proposedToken, existingEnv = {}, existingFleet = null }) {
   const value = (key, fallback = "") => escape(existingEnv[key] ?? fallback);
   const saved = key => existingEnv[key] ? '<span class="saved">Saved key · leave blank to keep</span>' : '';
-  const selected = ['anthropic','openai','local','on-device','chatgpt'].includes(existingEnv.OPENAGI_PROVIDER)
+  const hasExistingInstall = Boolean((existingEnv.OPENAGI_AUTH_TOKEN ?? '').trim() || existingFleet);
+  const savedPrefs = existingFleet?.preferences ?? null;
+  const savedMode = typeof existingFleet?.mode === 'string' && ['observe', 'propose', 'auto'].includes(existingFleet.mode) ? existingFleet.mode : null;
+  const envFleetMode = ['observe', 'propose', 'auto'].includes(String(existingEnv.OPENAGI_FLEET_MODE ?? '').trim().toLowerCase())
+    ? String(existingEnv.OPENAGI_FLEET_MODE).trim().toLowerCase() : null;
+  const initialFleetMode = savedMode ?? envFleetMode ?? 'auto';
+  const rawAutoApprove = String(existingEnv.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? '').trim().toLowerCase();
+  const initialAutoApprove = typeof savedPrefs?.autoApprove === 'boolean'
+    ? (savedPrefs.autoApprove ? 'true' : 'false')
+    : (['false', '0', 'no', 'off', 'ask'].includes(rawAutoApprove) ? 'false' : 'true');
+  const sliceMap = savedPrefs?.autoSlices && typeof savedPrefs.autoSlices === 'object'
+    ? savedPrefs.autoSlices
+    : parseAutoSlicesEnv(existingEnv.OPENAGI_SUPERVISOR_AUTO_SLICES);
+  const sliceKeys = ['in_scope_test_fix', 'pr_review_followup', 'lockfile_rebase'];
+  const enabledSlices = sliceMap
+    ? sliceKeys.filter(k => sliceMap[k] === 'auto')
+    : (hasExistingInstall ? [] : sliceKeys);
+  const initialAutoSlices = enabledSlices.length === sliceKeys.length
+    ? 'all'
+    : (enabledSlices.length === 0 ? 'none' : enabledSlices.join(','));
+  const savedCadence = typeof savedPrefs?.cadence === 'string' && ['off', 'quiet_until_ready', 'balanced', 'detailed'].includes(savedPrefs.cadence)
+    ? savedPrefs.cadence : null;
+  const envCadence = ['off', 'quiet_until_ready', 'balanced', 'detailed'].includes(String(existingEnv.OPENAGI_SUPERVISOR_CADENCE ?? '').trim().toLowerCase())
+    ? String(existingEnv.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase() : null;
+  const initialCadence = savedCadence ?? envCadence ?? (hasExistingInstall ? 'balanced' : 'quiet_until_ready');
+  const savedNudges = typeof savedPrefs?.defaultPermittedNudges === 'string' && ['none', 'propose_only', 'resume_owner'].includes(savedPrefs.defaultPermittedNudges)
+    ? savedPrefs.defaultPermittedNudges : null;
+  const envNudges = ['none', 'propose_only', 'resume_owner'].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? '').trim().toLowerCase())
+    ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase() : null;
+  const initialNudges = savedNudges ?? envNudges ?? (hasExistingInstall ? 'propose_only' : 'resume_owner');
+  const rawVoice = String(existingEnv.OPENAGI_VOICE ?? '').trim().toLowerCase();
+  const initialVoice = rawVoice === ''
+    ? (hasExistingInstall ? '0' : '1')
+    : (['1', 'true', 'on', 'yes'].includes(rawVoice) ? '1' : '0');
+  const isConservative = initialFleetMode !== 'auto' && initialAutoApprove === 'false' && initialAutoSlices === 'none';
+  // claude-cli / codex-cli: a subscription signed in through the local CLI
+  // (`claude auth login`, `codex login`), e.g. by `openagi provider use`. Keep
+  // it selected so saving the dashboard login never asks for another model.
+  const selected = ['anthropic','openai','local','on-device','chatgpt','claude-cli','codex-cli'].includes(existingEnv.OPENAGI_PROVIDER)
     ? existingEnv.OPENAGI_PROVIDER : existingEnv.ANTHROPIC_API_KEY ? 'anthropic' : existingEnv.OPENAI_API_KEY ? 'openai' : 'anthropic';
   const choice = (id, name, description, badge) => `<label class="model-choice"><input type="radio" name="OPENAGI_PROVIDER" value="${id}" ${id === selected ? 'checked' : ''}><span><strong>${name}</strong><small>${description}</small></span><span class="choice-badge">${badge}</span></label>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect your model · OpenAGI</title><style>
@@ -35,7 +75,7 @@ a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:under
 .model-choice small { display:block; color:var(--muted); font-size:12px; margin-top:3px; }
 .choice-badge { font-size:10px; color:var(--muted); margin-left:auto; white-space:nowrap; }
 .field { display:block; font-size:12px; font-weight:600; margin:20px 0 7px; }
-input[type=password],input[type=text],input[type=url],input[type=number] { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:11px 12px; color:var(--text); font-size:13px; }
+input[type=password],input[type=text],input[type=url],input[type=number],select { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:11px 12px; color:var(--text); font-size:13px; }
 .saved { color:var(--muted); display:block; font-size:11px; font-weight:400; margin:4px 0; }
 .hint { color:var(--muted); font-size:12px; margin:8px 0; }
 .note { background:var(--panel); border-radius:8px; padding:16px; margin:20px 0; color:var(--muted); font-size:12px; line-height:1.7; }
@@ -59,15 +99,18 @@ button:disabled { opacity:.55; cursor:wait; } .actions .back { border:0; padding
 <ol class="setup-steps" aria-label="Setup progress"><li aria-current="step"><span>1</span>Choose</li><li><span>2</span>Connect</li><li><span>3</span>Start</li></ol><p class="hint">Keys stay on your agent’s host. Requests go to the model you choose.</p></aside>
 <div><form class="setup-card" id="form" data-selected="${selected}" data-has-auth="${Boolean(existingEnv.OPENAGI_AUTH_TOKEN)}"><input type="hidden" name="OPENAGI_AUTH_TOKEN" id="tokenInput" value="${escape(proposedToken)}">
 <section data-step="0"><h2>Choose your model</h2><p class="subtext">Use a cloud provider or keep inference on your device.</p><div class="model-options">
-${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account','Sign in')}
+${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account','Sign in')}${choice('claude-cli','Claude Code','Your Claude subscription, signed in with the claude CLI','Subscription')}${choice('codex-cli','Codex','Your ChatGPT/Codex subscription, signed in with the codex CLI','Subscription')}
 </div><div class="actions"><span class="hint">You can change this later.</span><button class="primary" type="button" id="chooseNext">Continue →</button></div></section>
 <section data-step="1" hidden><h2 id="connectTitle">Connect your model</h2><p class="subtext" id="connectDescription">We’ll check the connection before you start chatting.</p>
-<fieldset data-provider="anthropic" disabled hidden><label class="field" for="anthropicKey">Anthropic API key ${saved('ANTHROPIC_API_KEY')}</label><input id="anthropicKey" data-saved-key="${Boolean(existingEnv.ANTHROPIC_API_KEY)}" aria-describedby="output" name="ANTHROPIC_API_KEY" type="password" autocomplete="off" placeholder="sk-ant-…"><p class="hint">Get a key at <a href="https://console.anthropic.com/" target="_blank" rel="noopener noreferrer">console.anthropic.com ↗</a>. API usage is billed separately from a Claude subscription.</p><details><summary>Model options</summary><label class="field" for="anthropicModel">Model</label><input id="anthropicModel" name="ANTHROPIC_MODEL" type="text" value="${value('ANTHROPIC_MODEL','claude-sonnet-4-6')}"></details></fieldset>
-<fieldset data-provider="openai" disabled hidden><label class="field" for="openaiKey">OpenAI API key ${saved('OPENAI_API_KEY')}</label><input id="openaiKey" data-saved-key="${Boolean(existingEnv.OPENAI_API_KEY)}" aria-describedby="output" name="OPENAI_API_KEY" type="password" autocomplete="off" placeholder="sk-…"><p class="hint">Get a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com ↗</a>. API usage is billed separately from ChatGPT. To use an eligible ChatGPT subscription, choose ChatGPT plan instead.</p><details><summary>Model options</summary><label class="field" for="openaiModel">Model</label><input id="openaiModel" name="OPENAI_MODEL" type="text" value="${value('OPENAI_MODEL','gpt-5')}"><label class="field" for="openaiBaseUrl">Responses-compatible base URL</label><input id="openaiBaseUrl" name="OPENAI_BASE_URL" type="url" value="${value('OPENAI_BASE_URL','https://api.openai.com/v1')}"><p class="hint">Use the endpoint and model supplied by your provider. An OpenRouter key cannot use the default OpenAI endpoint.</p></details></fieldset>
+<fieldset data-provider="anthropic" disabled hidden><label class="field" for="anthropicKey">Anthropic API key ${saved('ANTHROPIC_API_KEY')}</label><input id="anthropicKey" data-saved-key="${Boolean(existingEnv.ANTHROPIC_API_KEY)}" aria-describedby="output" name="ANTHROPIC_API_KEY" type="password" autocomplete="off" placeholder="sk-ant-…"><p class="hint">Get a key at <a href="https://console.anthropic.com/" target="_blank" rel="noopener noreferrer">console.anthropic.com ↗</a>. API usage is billed separately from a Claude subscription.</p><details><summary>Model options</summary><label class="field" for="anthropicModel">Model</label><input id="anthropicModel" name="ANTHROPIC_MODEL" type="text" value="${value('ANTHROPIC_MODEL','claude-sonnet-5-5')}"></details></fieldset>
+<fieldset data-provider="openai" disabled hidden><label class="field" for="openaiKey">OpenAI API key ${saved('OPENAI_API_KEY')}</label><input id="openaiKey" data-saved-key="${Boolean(existingEnv.OPENAI_API_KEY)}" aria-describedby="output" name="OPENAI_API_KEY" type="password" autocomplete="off" placeholder="sk-…"><p class="hint">Get a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com ↗</a>. API usage is billed separately from ChatGPT. To use an eligible ChatGPT subscription, choose ChatGPT plan instead.</p><details><summary>Model options</summary><label class="field" for="openaiModel">Model</label><input id="openaiModel" name="OPENAI_MODEL" type="text" value="${value('OPENAI_MODEL',DEFAULT_OPENAI_MODEL)}"><label class="field" for="openaiBaseUrl">Responses-compatible base URL</label><input id="openaiBaseUrl" name="OPENAI_BASE_URL" type="url" value="${value('OPENAI_BASE_URL','https://api.openai.com/v1')}"><p class="hint">Use the endpoint and model supplied by your provider. An OpenRouter key cannot use the default OpenAI endpoint.</p></details></fieldset>
 <fieldset data-provider="local" disabled hidden><label class="field" for="localUrl">Model server URL</label><input id="localUrl" name="OPENAGI_LOCAL_BASE_URL" type="url" value="${value('OPENAGI_LOCAL_BASE_URL','http://localhost:11434/v1')}" required><label class="field" for="localModel">Installed model name</label><input id="localModel" name="OPENAGI_LOCAL_MODEL" type="text" value="${value('OPENAGI_LOCAL_MODEL')}" placeholder="e.g. llama3.2" required><div class="note"><strong>Using Ollama?</strong><br>Start <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">Ollama</a>, run <code>ollama pull llama3.2</code>, then enter <code>llama3.2</code> above. For LM Studio, start its local server and use its URL ending in <code>/v1</code>.<br>Choose a model with tool support to let your agent take actions. Screen tools also require a model with vision support.</div><details><summary>Server authentication (optional)</summary><label class="field" for="localKey">Server API key ${saved('OPENAGI_LOCAL_API_KEY')}</label><input id="localKey" name="OPENAGI_LOCAL_API_KEY" type="password" autocomplete="off" placeholder="Only if your server requires one"></details></fieldset>
 <fieldset data-provider="on-device" disabled hidden><div class="note"><strong>Apple Intelligence</strong><p id="appleAvailability">Checking the native model connection…</p>Requires the OpenAGI Mac or iPhone app, macOS 26 or iOS 26, a compatible device, and Apple Intelligence enabled with its model downloaded. Small on-device models have a shorter context and a smaller tool set.</div><p class="hint">No API key or cloud model account is required.</p></fieldset>
+<fieldset data-provider="claude-cli" disabled hidden><div class="note">Uses your Claude Code sign-in on this computer. No API key. In a terminal, as the same user OpenAGI runs as, run <code>claude auth login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.</div><p class="hint">Already set up with <code>openagi provider use claude-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
+<fieldset data-provider="codex-cli" disabled hidden><div class="note">Uses your Codex sign-in on this computer. No API key. In a terminal, as the same user OpenAGI runs as, run <code>codex login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.</div><p class="hint">Already set up with <code>openagi provider use codex-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
 <fieldset data-provider="chatgpt" disabled hidden><div class="note">Sign in to connect your eligible ChatGPT plan. No API key required. Your plan’s usage limits apply.</div><button type="button" id="chatgptSignIn">Continue with ChatGPT</button><p class="hint" id="signInStatus">Return here after signing in, then check the connection.</p></fieldset>
 ${!existingEnv.OPENAGI_AUTH_TOKEN ? `<details id="bootstrapAccess" hidden open><summary>Save your dashboard login</summary><p class="hint">Native models and ChatGPT sign-in need a dashboard login before model verification. Copy this token now so you can return even if the connection fails. Keep it private.</p><div class="token-actions"><input type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button type="button" data-copy-token>Copy</button></div></details>` : ''}
+<div class="note"><strong>Supervisor autonomy &amp; shared Hub Voice</strong><br>Choose how much routine work runs automatically and whether Voice is shared across all paired Macs, phones, and Even G2 glasses. <strong>Hard Red Lines</strong> (PR merges, deploys, external sends, spend, destructive deletes, credentials) always ask first.<label class="field" for="setupPreset" style="margin-top:12px;">Default profile</label><select id="setupPreset"><option value="recommended" ${!isConservative ? 'selected' : ''}>Recommended — Autonomous routine fixes, quiet-until-ready &amp; shared Hub Voice</option><option value="conservative" ${isConservative ? 'selected' : ''}>Conservative — Ask before every follow-up &amp; Hub Voice off</option></select><details style="margin-top:12px;"><summary>Customize autonomy &amp; voice options</summary><label class="field" for="setupFleetMode">Background scans</label><select id="setupFleetMode" name="OPENAGI_FLEET_MODE"><option value="auto" ${initialFleetMode === 'auto' ? 'selected' : ''}>Auto (Recommended)</option><option value="propose" ${initialFleetMode === 'propose' ? 'selected' : ''}>Propose</option><option value="observe" ${initialFleetMode === 'observe' ? 'selected' : ''}>Observe (read-only)</option></select><label class="field" for="setupAutoApprove">Direct chat actions</label><select id="setupAutoApprove" name="OPENAGI_SUPERVISOR_AUTO_APPROVE"><option value="true" ${initialAutoApprove === 'true' ? 'selected' : ''}>Auto (Recommended — no 'yes NN')</option><option value="false" ${initialAutoApprove === 'false' ? 'selected' : ''}>Ask ('yes NN' confirmation)</option></select><label class="field" for="setupAutoSlices">Routine auto-fixes (CI/tests, PR review, lockfile rebases)</label><select id="setupAutoSlices" name="OPENAGI_SUPERVISOR_AUTO_SLICES"><option value="all" ${initialAutoSlices === 'all' ? 'selected' : ''}>Auto for all 3 routine slices (Recommended)</option>${!['all', 'none'].includes(initialAutoSlices) ? `<option value="${escape(initialAutoSlices)}" selected>Custom (${escape(initialAutoSlices)})</option>` : ''}<option value="none" ${initialAutoSlices === 'none' ? 'selected' : ''}>Ask before routine fixes</option></select><label class="field" for="setupNudges">Default nudges for new goals</label><select id="setupNudges" name="OPENAGI_SUPERVISOR_NUDGES"><option value="resume_owner" ${initialNudges === 'resume_owner' ? 'selected' : ''}>Auto-resume new goals (Recommended)</option><option value="propose_only" ${initialNudges === 'propose_only' ? 'selected' : ''}>Propose only for new goals</option><option value="none" ${initialNudges === 'none' ? 'selected' : ''}>Off for new goals (existing goals keep their setting)</option></select><label class="field" for="setupCadence">Check-in cadence</label><select id="setupCadence" name="OPENAGI_SUPERVISOR_CADENCE"><option value="quiet_until_ready" ${initialCadence === 'quiet_until_ready' ? 'selected' : ''}>Quiet until ready (Recommended)</option><option value="balanced" ${initialCadence === 'balanced' ? 'selected' : ''}>Balanced</option><option value="detailed" ${initialCadence === 'detailed' ? 'selected' : ''}>Detailed</option><option value="off" ${initialCadence === 'off' ? 'selected' : ''}>Off</option></select><label class="field" for="setupHubVoice">Shared Hub Voice (Mac, iPhone, Android &amp; Even G2)</label><select id="setupHubVoice" name="OPENAGI_VOICE"><option value="1" ${initialVoice === '1' ? 'selected' : ''}>On (Recommended — shared across paired devices)</option><option value="0" ${initialVoice === '0' ? 'selected' : ''}>Off</option></select></details></div>
 <div class="actions"><button class="back" type="button" id="connectBack">← Back</button><button class="primary" type="submit" id="saveBtn">Connect & verify →</button></div><p class="hint">Verification sends one short test message to your selected model.</p></section>
 <section data-step="2" hidden><div class="ready-mark" aria-hidden="true">✓</div><h2>Your agent is ready.</h2><p class="subtext" id="verifiedModel"></p><div class="ready-list"><div><strong>Start with one useful result</strong>Tell your agent what you’re working on. It will guide you from there.</div><div><strong>Make it yours over time</strong>Add memory, tools, coding agents, or other devices when you need them.</div></div><details open><summary>Save your dashboard access</summary><p class="hint">We auto-generated a strong one for this dashboard. Save this token to sign in from another browser. Keep it private; don’t paste it into chat. You can find it again in Model &amp; settings while signed in.</p><div class="token-actions"><input id="tokenView" type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button id="copyToken" data-copy-token type="button">Copy</button></div></details><div class="actions"><button class="back" type="button" id="readyBack">← Change model</button><a class="primary-link" href="/?tab=chat&onboarding=1">Meet your agent →</a></div></section>
 <div id="output" role="status" aria-live="polite" hidden></div></form><p class="footnote">Screen access and connected accounts are optional.</p>${existingEnv.OPENAGI_AUTH_TOKEN ? '<p class="footnote"><a href="/">Back to workspace</a> · <a href="/setup?advanced=1">Advanced settings</a></p>' : ''}</div></main>
@@ -112,7 +155,7 @@ function setupClient() {
     const p = provider();
     const access = document.getElementById('bootstrapAccess');
     if (access) access.hidden = !['on-device','chatgpt'].includes(p);
-    const names = { anthropic:'Anthropic', openai:'OpenAI', local:'your local model', 'on-device':'Apple Intelligence', chatgpt:'your ChatGPT plan' };
+    const names = { anthropic:'Anthropic', openai:'OpenAI', local:'your local model', 'on-device':'Apple Intelligence', chatgpt:'your ChatGPT plan', 'claude-cli':'Claude Code', 'codex-cli':'Codex' };
     document.getElementById('connectTitle').textContent = 'Connect ' + names[p];
     form.querySelectorAll('[data-provider]').forEach(el => { el.hidden = el.dataset.provider !== p; el.disabled = el.hidden; });
     show(1);
@@ -129,6 +172,19 @@ function setupClient() {
   document.getElementById('chooseNext').onclick = configure;
   document.getElementById('connectBack').onclick = () => { if (!busy) show(0); };
   document.getElementById('readyBack').onclick = () => show(0);
+  const setupPreset = document.getElementById('setupPreset');
+  if (setupPreset) {
+    setupPreset.onchange = () => {
+      const rec = setupPreset.value !== 'conservative';
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      setVal('setupFleetMode', rec ? 'auto' : 'propose');
+      setVal('setupAutoApprove', rec ? 'true' : 'false');
+      setVal('setupAutoSlices', rec ? 'all' : 'none');
+      setVal('setupNudges', rec ? 'resume_owner' : 'propose_only');
+      setVal('setupCadence', rec ? 'quiet_until_ready' : 'balanced');
+      setVal('setupHubVoice', rec ? '1' : '0');
+    };
+  }
   form.querySelectorAll('h2').forEach(el => { el.tabIndex = -1; });
   form.onsubmit = async event => {
     event.preventDefault(); if (busy) return;

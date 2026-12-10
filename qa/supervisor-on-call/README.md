@@ -1,0 +1,20 @@
+# macOS Supervisor On Call verification
+
+From **Supervisor** chat, choose **Start On Call**. The global voice shortcut is Option–Shift–Space by default; hold until the menu bar or composer says **Listening**, then release to send. **Talk** / **Send voice** also works in the frontmost chat window. On Call is off at app launch and stays active when the chat window closes. The menu offers **Mute Supervisor** and **End On Call**. Waking or unlocking leaves the session muted until you unmute it and start a new hold.
+
+In the composer, **Needs You** defaults to **Off**. **Ping** uses an ordinary macOS notification; click it to attach that decision for voice follow-up. **Speak** reads a short prompt with a local system voice when macOS shares an unsilenced Focus status. If Focus is silencing notifications, its status is unavailable, or another question is already attached, the app uses the ordinary system notification instead. A spoken prompt attaches its decision after it finishes. The composer shows the selected decision and lets you clear it. Only new, deduplicated outreach decisions that still need the owner are eligible, and the hub's quiet hours apply. Decisions suppressed during quiet hours remain in Needs You.
+
+Voice uses the same hub as the Mac Supervisor workspace. The microphone is off between holds, including during replies. After 20 seconds of Standby, the Realtime session closes. The next hold reconnects with the selected decision and recent context from the shared Supervisor conversation. No wake phrase is offered: the shared relay requires an explicit activation gesture, and On Call does not listen in the background. App and hub retain chat text rather than storing raw voice recordings.
+
+## Automated on macOS
+
+Run `npm ci --ignore-scripts` once, then `qa/supervisor-on-call/run-loopback.sh`. It starts an isolated loopback fixture with the production voice relay and broker and a simulated upstream. No installed app, live hub, hardware access, provider key, or preference changes are needed. The test sends synthetic PCM over a native Mac WebSocket, verifies decision and coding thread IDs on both sides of an idle disconnect, and checks that all four turns land in `devices:supervisor:main`. The other tests exercise microphone and socket ownership with fakes, macOS notification handler logic for lock/sleep, alert eligibility, quiet hours, Focus fallback, and spoken follow-up targeting.
+
+## Hands-on smoke to run on a dedicated QA Mac
+
+1. Open the packaged app against a QA hub with voice already configured. Start On Call in Supervisor chat. Minimize, close the window, and switch to another app. Verify the menu state and global shortcut still work without opening any window.
+2. Observe the macOS microphone privacy indicator: off in standby, on only during a hold, off when released. While holding, choose **Mute Supervisor**, then try **End On Call** in a separate hold. Repeat with a screen lock and sleep. Verify no capture resumes after unlocking, waking, or unmuting until a new hold.
+3. With **Speak** selected and Focus status available and unsilenced, create two synthetic decisions on the QA hub (plus a routine status update and a rewording). Verify only a genuine decision is spoken, the prompt itself does not open the microphone, and a spoken follow-up lands in the shared Supervisor conversation with that decision's ID and thread key. Verify a subsequent unrelated alert cannot replace the pinned target. Repeat with Do Not Disturb and hub quiet hours.
+4. Ask for a gated action against dummy data. Verify the spoken answer and local alert cannot execute it. Verify a fresh matching confirmation after the hub readback is required. Check permission denial and input device removal without changing a real user's settings.
+
+Coverage limit: the loopback and XCTest runs do not verify the packaged app in a live macOS console, the visible hardware mic indicator, real lock/sleep delivery, Focus permission UI, or an audible alert followed by real speech on a QA hub.

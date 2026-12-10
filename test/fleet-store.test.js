@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { FleetStore } from "../src/fleet/store.js";
+import { FleetStore, isQuestionSnoozed, snoozeUntilFor } from "../src/fleet/store.js";
+import { UsageMeter } from "../src/fleet/usage-meter.js";
 
 const HOUR = 60 * 60 * 1000;
 const T0 = Date.parse("2026-09-26T12:00:00.000Z");
@@ -23,6 +24,75 @@ function clock(start = T0) {
 
 test("FleetStore requires a dir", () => {
   assert.throws(() => new FleetStore({}), /dir/);
+});
+
+test("failover claims consume owner approval and can replace a verified archived link", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.source";
+  store.setFailoverIntent(source, { status: "owner-approved" });
+  assert.equal(store.claimFailoverIntent(source).claimed, true);
+  assert.equal(store.failoverIntent(source)?.status, "pending");
+
+  store.clearFailoverIntent(source);
+  store.recordProviderFailover(source, { newKey: "paseo:srv.archived", failureSig: "old" });
+  assert.equal(store.claimFailoverIntent(source).claimed, false);
+  assert.equal(store.claimFailoverIntent(source, { replaceArchived: true, archivedLinkKey: "paseo:srv.archived" }).claimed, true);
+  assert.equal(store.providerFailoverFor(source), null);
+});
+
+test("an archived replacement claim cannot delete a newer live link", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.race";
+  store.recordProviderFailover(source, { newKey: "paseo:srv.old", failureSig: "old" });
+  assert.equal(store.claimFailoverIntent(source, {
+    replaceArchived: true,
+    archivedLinkKey: "paseo:srv.other"
+  }).status, "linked");
+  assert.equal(store.providerFailoverFor(source)?.newKey, "paseo:srv.old");
+});
+
+test("an archived replacement claim validates the terminal continuation in a chain", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.chain-a";
+  store.recordProviderFailover(source, { newKey: "paseo:srv.chain-b", failureSig: "a" });
+  store.recordProviderFailover("paseo:srv.chain-b", { newKey: "paseo:srv.chain-c", failureSig: "b" });
+  assert.equal(store.claimFailoverIntent(source, {
+    replaceArchived: true,
+    archivedLinkKey: "paseo:srv.chain-c"
+  }).claimed, true);
+  assert.equal(store.providerFailoverFor(source), null);
+});
+
+test("refreshing a failover claim preserves sourceHealth and usage references", (t) => {
+  const dir = tempDir(t);
+  const first = new FleetStore({ dir });
+  first.sourceHealthState().buildbot = { checkedAt: "before" };
+  first.usageState().codex = { used: 1 };
+  first.saveSoon();
+  const healthRef = first.sourceHealthState();
+  const usageRef = first.usageState();
+  assert.equal(first.claimFailoverIntent("paseo:srv.refs").claimed, true);
+  assert.equal(first.sourceHealthState(), healthRef);
+  assert.equal(first.usageState(), usageRef);
+  assert.deepEqual(healthRef.buildbot, { checkedAt: "before" });
+  assert.deepEqual(usageRef.codex, { used: 1 });
+});
+
+test("refreshing a failover claim keeps unflushed usage increments", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  store.saveSoon();
+  const usage = store.usageState();
+  const meter = new UsageMeter({ state: usage, autoFlushMs: 0, save: () => store.saveSoon() });
+  meter.model("route", { calls: 1, items: 1, model: "gpt-6.2-sol" });
+  assert.equal(meter.counters().modelCalls, 1);
+  assert.equal(store.claimFailoverIntent("paseo:srv.dirty").claimed, true);
+  assert.equal(store.usageState().lifetime.modelCalls, 1);
+  meter.flush();
+  assert.equal(new FleetStore({ dir }).usageState().lifetime.modelCalls, 1);
 });
 
 test("mode is null until set, rejects unknown modes, and survives reload", (t) => {
@@ -106,13 +176,13 @@ test("questions dedupe by key, clamp text, and answer once", (t) => {
   const store = new FleetStore({ dir: tempDir(t), now });
   const first = store.upsertQuestion({
     dedupeKey: "model-limit:codex:a", threadKey: "codex:a", prRef: "o/r#5",
-    title: `madrid: Fable capped. Switch model? ${"x".repeat(200)}`, body: "b".repeat(400),
+    title: `madrid: Fable capped. Switch model? ${"x".repeat(200)}`, body: "b".repeat(1200),
     options: ["yes", "no"], playbook: "resume"
   });
   assert.match(first.id, /^fq_/);
   assert.equal(first.status, "open");
   assert.ok(first.title.length <= 100);
-  assert.ok(first.body.length <= 220);
+  assert.ok(first.body.length <= 900);
   assert.deepEqual(first.options, ["yes", "no"]);
 
   now.advance(5 * 60 * 1000);
@@ -776,6 +846,22 @@ test("a question reopened after a failed answer delivery gets a fresh day", (t) 
   assert.deepEqual(store.openQuestions().map((one) => one.id), [q.id]);
 });
 
+// PR #278 Bugbot: an immediate owner reply keeps its newlines; the same
+// reply kept for when the Mac can type must not arrive as one line.
+test("a queued owner reply keeps its line breaks, still bounded in length", (t) => {
+  const store = new FleetStore({ dir: tempDir(t), now: clock() });
+  const ask = { kind: "agent-ask", threadKey: "conductor:x", title: "Ship it?", options: ["yes", "no"], agentAskedAt: new Date(T0 - 1000).toISOString() };
+  const q = store.upsertQuestion({ ...ask, dedupeKey: "ask:conductor:x:aaaa" });
+  const message = "Owner says:\r\nFirst do the tests.\n\n\n\n- then  ship\n- then tag";
+  store.queueAnswer(q.id, "reply", message, { messageMax: message.length });
+  assert.equal(store.queuedAnswers()[0].pendingDelivery.message, "Owner says:\nFirst do the tests.\n\n- then ship\n- then tag");
+  const long = store.upsertQuestion({ ...ask, threadKey: "conductor:y", dedupeKey: "ask:conductor:y:bbbb" });
+  store.queueAnswer(long.id, "reply", `line one\n${"x".repeat(20000)}`, { messageMax: 3000 });
+  const kept = store.queuedAnswers().find((one) => one.id === long.id).pendingDelivery.message;
+  assert.ok(kept.startsWith("line one\n"));
+  assert.ok(kept.length <= 3000 && kept.endsWith("…"));
+});
+
 // milan 1941cea4 asked "who gets the free Coda token?" at 04:38Z. A new
 // decision from the same agent 23 h later took that open question over with
 // its push spent and its day nearly gone: it expired an hour later, never
@@ -857,4 +943,107 @@ test("mode write failure does not acknowledge Auto or change the effective mode"
   store.statePath = originalPath;
   assert.equal(store.setMode("auto"), "auto");
   assert.equal(new FleetStore({ dir }).mode, "auto");
+});
+
+// ─── Later: a snooze that brings the question back ───────────────────────
+// How this breaks: the snooze is not saved, so a restart shows the card
+// again or loses its time; a snoozed question expires mid-snooze and comes
+// back as a new question that pushes; an answer or a dismissal leaves the
+// snooze on, so an answer put back after a failed delivery stays hidden; a
+// time past the caps is taken as given.
+
+test("a snooze survives a reload, keeps the question open, and outlives its 24 h expiry", (t) => {
+  const dir = tempDir(t);
+  const now = clock();
+  const store = new FleetStore({ dir, now });
+  const q = store.upsertQuestion({ dedupeKey: "ask:a", kind: "agent-ask", threadKey: "codex:a", title: "Ship it?", options: ["yes", "no"] });
+  now.advance(20 * HOUR);
+  const until = T0 + 20 * HOUR + 3 * 24 * HOUR;
+  const snoozed = store.snoozeQuestion(q.id, until);
+  assert.equal(snoozed.status, "open");
+  assert.equal(snoozed.id, q.id);
+  assert.equal(snoozed.snoozedUntil, new Date(until).toISOString());
+  assert.equal(snoozed.snoozedAt, new Date(T0 + 20 * HOUR).toISOString());
+  assert.equal(isQuestionSnoozed(snoozed, now()), true);
+  assert.equal(store.openQuestions().some((open) => open.id === q.id), true, "still open: the scan keeps one question for the ask");
+
+  // A restart keeps it.
+  const reloaded = new FleetStore({ dir, now });
+  assert.equal(reloaded.question(q.id).snoozedUntil, snoozed.snoozedUntil);
+  assert.equal(isQuestionSnoozed(reloaded.question(q.id), now()), true);
+  // Asked again by a scan: still the same snoozed record.
+  const asked = reloaded.upsertQuestion({ dedupeKey: "ask:a", kind: "agent-ask", threadKey: "codex:a", title: "Ship it?", options: ["yes", "no"] });
+  assert.equal(asked.id, q.id);
+  assert.equal(asked.snoozedUntil, snoozed.snoozedUntil);
+  // Past the question's own day: still open while snoozed.
+  now.advance(2 * 24 * HOUR);
+  assert.equal(reloaded.question(q.id).status, "open");
+  // The snooze ends: open and shown again, with a day from its return.
+  now.advance(24 * HOUR + 1);
+  assert.equal(isQuestionSnoozed(reloaded.question(q.id), now()), false);
+  assert.equal(reloaded.question(q.id).status, "open");
+  now.advance(23 * HOUR);
+  assert.equal(reloaded.question(q.id).status, "open", "a day after it came back, not before");
+  now.advance(2 * HOUR);
+  assert.equal(reloaded.question(q.id).status, "expired");
+});
+
+test("answering or dismissing a snoozed question closes it and drops the snooze", (t) => {
+  const now = clock();
+  const store = new FleetStore({ dir: tempDir(t), now });
+  const a = store.upsertQuestion({ dedupeKey: "ask:a", kind: "agent-ask", threadKey: "codex:a", title: "A?", options: ["yes", "no"] });
+  const b = store.upsertQuestion({ dedupeKey: "ask:b", kind: "agent-ask", threadKey: "codex:b", title: "B?", options: ["yes", "no"] });
+  store.snoozeQuestion(a.id, T0 + 4 * HOUR);
+  store.snoozeQuestion(b.id, T0 + 4 * HOUR);
+  const answered = store.answerQuestion(a.id, "yes");
+  assert.equal(answered.status, "answered");
+  assert.equal(answered.snoozedUntil, undefined);
+  // An answer that never reached the agent is put back: shown, not hidden
+  // by the snooze it had before the answer.
+  const reopened = store.reopenQuestion(a.id, []);
+  assert.equal(reopened.status, "open");
+  assert.equal(isQuestionSnoozed(reopened, now()), false);
+  const dismissed = store.dismissQuestion(b.id);
+  assert.equal(dismissed.status, "dismissed");
+  assert.equal(dismissed.snoozedUntil, undefined);
+  assert.equal(store.snoozeQuestion(b.id, T0 + HOUR), null, "a closed question is not snoozed");
+  assert.equal(store.snoozeQuestion(a.id, T0 - HOUR), null, "a time already past is no snooze");
+  assert.equal(store.snoozeQuestion("fq_missing", T0 + HOUR), null);
+});
+
+test("a different ask that takes a snoozed question's place is not snoozed", (t) => {
+  const now = clock();
+  const store = new FleetStore({ dir: tempDir(t), now });
+  const first = store.upsertQuestion({ dedupeKey: "ask:codex:a:1", kind: "agent-ask", threadKey: "codex:a", title: "Rotate the key?", body: "Rotate the key?", options: ["yes", "no"], agentAskedAt: new Date(T0 - HOUR).toISOString() });
+  store.snoozeQuestion(first.id, T0 + 4 * HOUR);
+  now.advance(HOUR);
+  const restated = store.upsertQuestion({ dedupeKey: "ask:codex:a:2", kind: "agent-ask", threadKey: "codex:a", title: "Rotate the key?", body: "Rotate the key?", options: ["yes", "no"], agentAskedAt: new Date(T0).toISOString() });
+  assert.equal(restated.id, first.id);
+  assert.equal(isQuestionSnoozed(restated, now()), true, "the same ask restated keeps the owner's Later");
+  now.advance(HOUR);
+  const different = store.upsertQuestion({ dedupeKey: "ask:codex:a:3", kind: "agent-ask", threadKey: "codex:a", title: "Drop the table?", body: "Drop the table?", options: ["yes", "no"], agentAskedAt: new Date(T0 + HOUR).toISOString() });
+  assert.equal(different.id, first.id);
+  assert.equal(isQuestionSnoozed(different, now()), false, "a new decision is shown");
+  assert.equal(different.snoozedAt, undefined);
+});
+
+test("Later's time: 4 h by default, an ISO time or hours when given, never past 7 days", () => {
+  const DAY = 24 * HOUR;
+  for (const value of [null, undefined, "", "  ", "dismiss", "later", "Later", "soon", "0", "-2", "0h", "NaN",
+    "2026-09-26T11:00:00.000Z", "2026-09-27T12:00:00", "26/09/2026", 0, -3, Number.NaN, Infinity]) {
+    assert.equal(snoozeUntilFor(value, T0), T0 + 4 * HOUR, String(value));
+  }
+  assert.equal(snoozeUntilFor("2026-09-27T09:30:00.000Z", T0), Date.parse("2026-09-27T09:30:00.000Z"));
+  assert.equal(snoozeUntilFor("2026-09-27T09:30:00+02:00", T0), Date.parse("2026-09-27T09:30:00+02:00"));
+  assert.equal(snoozeUntilFor("2026-12-01T00:00:00Z", T0), T0 + 7 * DAY, "an ISO time is capped at 7 days");
+  assert.equal(snoozeUntilFor("2", T0), T0 + 2 * HOUR);
+  assert.equal(snoozeUntilFor(" 1.5 ", T0), T0 + 1.5 * HOUR);
+  assert.equal(snoozeUntilFor(36, T0), T0 + 36 * HOUR);
+  assert.equal(snoozeUntilFor("500", T0), T0 + 168 * HOUR, "hours are capped at 168");
+  assert.equal(snoozeUntilFor(168, T0), T0 + 7 * DAY);
+  assert.equal(isQuestionSnoozed({ status: "open", snoozedUntil: new Date(T0 + 1).toISOString() }, T0), true);
+  assert.equal(isQuestionSnoozed({ status: "open", snoozedUntil: new Date(T0).toISOString() }, T0), false, "back at the time itself");
+  assert.equal(isQuestionSnoozed({ status: "answered", snoozedUntil: new Date(T0 + HOUR).toISOString() }, T0), false);
+  assert.equal(isQuestionSnoozed({ status: "open" }, T0), false);
+  assert.equal(isQuestionSnoozed({ status: "open", snoozedUntil: "garbage" }, T0), false);
 });

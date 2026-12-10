@@ -2,12 +2,197 @@
 // No I/O. Agent text is only matched against patterns here; nothing from it
 // is copied into anything another agent will read.
 
-import { isSelfThread, CARD_EXCLUSIONS, DEFAULTS, ERROR_KINDS, SUPERVISOR_PREFIX, clampText, liveCardItems, msSince, shortHash } from "./contracts.js";
+import { isSelfThread, CARD_EXCLUSIONS, DEFAULTS, ERROR_KINDS, SUPERVISOR_PREFIX, clampTailLines, clampText, liveCardItems, msSince, shortHash } from "./contracts.js";
+import { diagnoseAgentBlocker } from "./watchdog.js";
 
 const DELIBERATE_STOP_MS = 60_000;
 
 // Re-exported for callers that already import it from here.
 export { SUPERVISOR_PREFIX };
+
+const PEER_AGENT_NOUN_SRC = String.raw`(?:agents?|subagents?|coordinators?|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+(?:agents?|sessions?|workers?))`;
+const PEER_AGENT_ENTITY_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_ENTITY_GLOBAL_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "gi");
+const PEER_AGENT_COORD_TAIL_RE = new RegExp(String.raw`^(?:\s*,\s*and\s+|\s*,\s*|\s+and\s+)(?:the\s+|a\s+|an\s+|other\s+|another\s+)?((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_CLAUSE_VERB_RE = /(?:\b(?:wait(?:ing|s|ed)?|will|won['’]?t|report(?:s|ed|ing)?|repl(?:y|ies|ied)|respond(?:s|ed|ing)?|finish(?:es|ed|ing)?|complete(?:s|d|ing)?|unblock(?:s|ed|ing)?|clear(?:s|ed|ing)?|free(?:s|d|ing)?|came|is|are|was|were|has|have|had|run(?:s|ning)?|ran|check(?:s|ed|ing)?|start(?:s|ed|ing)?|continu(?:e|es|ed|ing)|tell(?:s|ing)?|told|notif(?:y|ies|ied)|ping(?:s|ed|ing)?|no\s+longer)\b|['’]ll\b)/i;
+const PEER_AGENT_WAIT_NEGATION_RE = /\b(?:no(?:\s+longer)?|neither|none|not|never|without|stopped|won['’]?t|will\s+not|doesn['’]?t|does\s+not|don['’]?t|do\s+not|isn['’]?t|is\s+not|aren['’]?t|are\s+not)\b/i;
+
+export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
+  new RegExp(String.raw`\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b[^.?!\n]{0,60}\bwill\s+(?:(?:tell|notify|ping|alert|update|message|let)\s+(?:me|us)|report\s+back(?:\s+to\s+(?:me|us))?|reply|respond)\b`, "i"),
+  new RegExp(String.raw`(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b`, "i"),
+  new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|tell(?:s)?\s+(?:me|us)|notif(?:y|ies)\s+(?:me|us)|let(?:s)?\s+(?:me|us)\s+know)\b`, "i")
+]);
+
+const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
+const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|both|all(?:\s+of\s+them)?|which|who|(?:(?:the|that)\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_PLURAL_RESOLVE_RE = /\b(?:they|both|all(?:\s+of\s+them)?|(?:the|both|all)\s+(?:agents|subagents|sessions|coordinators))\b/i;
+const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|are\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|(?:has|have)\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
+const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
+const PEER_AGENT_FUTURE_CONDITIONAL_RE = /\b(?:when|whenever|once|after|as\s+soon\s+as)\b[^,.?!\n]{0,60}\b(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|clear(?:s)?|free(?:s)?|come(?:s)?\s+back|tell(?:s)?|notif(?:y|ies)|let(?:s)?|(?:is|are)\s+(?:done|finished|complete(?:d)?|ready|freed|cleared|back\s+up)|(?:has|have)\s+(?:finished|completed|replied|responded|cleared|freed))\b/i;
+const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
+const PEER_AGENT_GENERIC_ONLY_RE = /^(?:agents?|subagents?|coordinators?|peer\s+agents?|other\s+agents?|another\s+agent|other\s+sessions?|another\s+session)$/i;
+
+function normalizePeerIdentity(raw) {
+  let norm = String(raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  // Strip leading non-identifying filler words before the actor phrase.
+  norm = norm.replace(/^(?:(?:waiting|wait|on|for|once|when|and|the|a|an|that|this|my|our|your|from|by|to|of|is|was|are|were)\s+)+/i, "").trim();
+  return norm || null;
+}
+
+function extractAllPeerIdentities(text) {
+  const out = [];
+  const seen = new Set();
+  for (const m of String(text ?? "").matchAll(PEER_AGENT_ENTITY_GLOBAL_RE)) {
+    const id = normalizePeerIdentity(m[1]);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function splitPeerClauses(text) {
+  const rawSegments = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|though)\b\s*|,\s+\b(?:so|therefore)\b\s+/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const clauses = [];
+  for (const seg of rawSegments) {
+    const parts = seg.split(/\s*,?\s+\band\b\s+/i);
+    if (parts.length <= 1) {
+      clauses.push(seg);
+      continue;
+    }
+    let current = parts[0];
+    for (let i = 1; i < parts.length; i += 1) {
+      const nextPart = parts[i];
+      if (PEER_AGENT_CLAUSE_VERB_RE.test(current) && PEER_AGENT_CLAUSE_VERB_RE.test(nextPart)) {
+        clauses.push(current.trim());
+        current = nextPart;
+      } else {
+        current = `${current} and ${nextPart}`;
+      }
+    }
+    if (current.trim()) clauses.push(current.trim());
+  }
+  return clauses;
+}
+
+const PEER_AGENT_CANCEL_WAIT_RE = /\b(?:no\s+longer\s+(?:waiting|blocked)|stopped\s+waiting|not\s+waiting(?:\s+(?:anymore|any\s+longer))?)\b/i;
+const PEER_AGENT_MODAL_OR_CONDITIONAL_RE = /(?:\b(?:until|will|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to)\b|['’]ll\b)/i;
+
+const PEER_AGENT_INTERROGATIVE_RE = /(?:\?\s*$|\b(?:whether|wondering|checking\s+(?:if|whether)|see(?:ing)?\s+(?:if|whether)|verify(?:ing)?\s+(?:if|whether)|confirm(?:ing)?\s+(?:if|whether)|ask(?:ing|ed)?\s+(?:if|whether))\b|^\s*(?:has|have|did|is|are|was|were|does|do)\s+(?:it|they|(?:the|that)\s+))/i;
+
+function isPeerWaitResolutionFragment(fragment) {
+  const s = String(fragment ?? "").trim();
+  if (!s || PEER_AGENT_INTERROGATIVE_RE.test(s)) return false;
+  if (PEER_AGENT_CANCEL_WAIT_RE.test(s) && !PEER_AGENT_MODAL_OR_CONDITIONAL_RE.test(s) && !PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) {
+    return true;
+  }
+  if (PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
+  if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
+  const verbRe = new RegExp(PEER_AGENT_RESOLVE_VERB_RE.source, "gi");
+  for (const vm of s.matchAll(verbRe)) {
+    const beforeVerb = s.slice(0, vm.index);
+    if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(beforeVerb)) return true;
+  }
+  return false;
+}
+
+export function isWaitingOnPeerAgent(text) {
+  const s = stripMarkdown(String(text ?? "")).trim();
+  if (!s) return false;
+  const clauses = splitPeerClauses(s);
+  const pendingPeers = new Set();
+  let lastPeerId = null;
+  let activePeerAntecedent = null;
+  const pronounWaitRe = /\b(?:once|when)\s+(?:it|they)\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|clear(?:s)?|notif(?:y|ies)\s+(?:me|us)|tell(?:s)?\s+(?:me|us))\b/i;
+
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i];
+    let matched = null;
+    for (const re of PEER_AGENT_WAIT_PATTERNS) {
+      const m = re.exec(clause);
+      if (m) {
+        matched = m;
+        break;
+      }
+    }
+    if (!matched && activePeerAntecedent) {
+      matched = pronounWaitRe.exec(clause);
+    }
+    if (matched) {
+      const sepIdx = Math.max(
+        clause.lastIndexOf(",", matched.index),
+        clause.lastIndexOf(":", matched.index),
+        clause.lastIndexOf(";", matched.index),
+        clause.lastIndexOf("—", matched.index),
+        clause.lastIndexOf(" - ", matched.index)
+      );
+      const waitSpan = clause.slice(sepIdx >= 0 ? sepIdx + 1 : 0, matched.index + matched[0].length);
+      if (PEER_AGENT_WAIT_NEGATION_RE.test(waitSpan)) {
+        continue;
+      }
+      const peerIds = extractAllPeerIdentities(waitSpan);
+      let restTail = clause.slice(matched.index + matched[0].length);
+      while (restTail) {
+        const cm = PEER_AGENT_COORD_TAIL_RE.exec(restTail);
+        if (!cm) break;
+        const extraId = normalizePeerIdentity(cm[1]);
+        if (extraId && !peerIds.includes(extraId)) peerIds.push(extraId);
+        restTail = restTail.slice(cm[0].length);
+      }
+      const addedPeers = peerIds.length > 0 ? peerIds : [activePeerAntecedent ?? lastPeerId ?? "__generic__"];
+      for (const peerId of addedPeers) {
+        pendingPeers.add(peerId);
+        lastPeerId = peerId;
+        activePeerAntecedent = peerId;
+      }
+      if (isPeerWaitResolutionFragment(restTail)) {
+        for (const peerId of addedPeers) pendingPeers.delete(peerId);
+        if (pendingPeers.size === 0) activePeerAntecedent = null;
+      }
+      continue;
+    }
+    if (isPeerWaitResolutionFragment(clause)) {
+      if (pendingPeers.size > 0) {
+        const resolvedIds = extractAllPeerIdentities(clause).filter((id) => !PEER_AGENT_GENERIC_ONLY_RE.test(id));
+        if (resolvedIds.length > 0) {
+          for (const resolvedId of resolvedIds) {
+            const specificMatches = [...pendingPeers].filter(
+              (p) => p !== "__generic__"
+                && !PEER_AGENT_GENERIC_ONLY_RE.test(p)
+                && (p === resolvedId || p.endsWith(` ${resolvedId}`) || resolvedId.endsWith(` ${p}`))
+            );
+            if (specificMatches.length > 0) {
+              for (const p of specificMatches) pendingPeers.delete(p);
+            } else {
+              for (const p of [...pendingPeers]) {
+                if (p === "__generic__" || PEER_AGENT_GENERIC_ONLY_RE.test(p)) pendingPeers.delete(p);
+              }
+            }
+          }
+        } else if (PEER_AGENT_PLURAL_RESOLVE_RE.test(clause) || (PEER_AGENT_CANCEL_WAIT_RE.test(clause) && !/\b(?:on|for)\s+it\b/i.test(clause))) {
+          pendingPeers.clear();
+        } else if (pendingPeers.size === 1) {
+          pendingPeers.clear();
+        } else if (lastPeerId) {
+          pendingPeers.delete(lastPeerId);
+        }
+      }
+      activePeerAntecedent = pendingPeers.size > 0 ? [...pendingPeers].at(-1) : null;
+      continue;
+    }
+    const mentionedPeers = extractAllPeerIdentities(clause);
+    if (mentionedPeers.length > 0) {
+      activePeerAntecedent = mentionedPeers.at(-1);
+    } else if (WAITING_PATTERNS.some((pattern) => pattern.test(clause))) {
+      activePeerAntecedent = null;
+    }
+  }
+  return pendingPeers.size > 0;
+}
 
 // The agent ended its turn to wait on CI, a verify, or a deploy.
 export const WAITING_PATTERNS = Object.freeze([
@@ -43,7 +228,7 @@ export const OUT_OF_SCOPE_PATTERNS = Object.freeze([
   { topic: "credentials", pattern: /\bpassword\b|\bcredentials?\b|\bAUP\b|\bOAuth\b|\bre-?auth\w*\b|\/login\b|\b2FA\b|\bAPI key\b|\byour click\b|\bsecrets?\b|\b(?:access|auth|secret|private|signing|deploy|service)[- ](?:keys?|tokens?)\b|\b(?:rotate|regenerate|revoke|roll|reissue)\b[^.?!\n]{0,40}\b(?:keys?|tokens?|creds|certs?|certificates?)\b/i },
   { topic: "money", pattern: /\bcredits\b|\btop[- ]?up\b|\bupgrade (?:the |your )?plan\b|\bbilling\b|\bpurchase\b|\$\d/i },
   { topic: "delete", pattern: /\b(?:delete|remove|stop|kill|reap|shut ?down|tear ?down|clean ?up)\b[^.?!\n]{0,50}\b(?:other|others'?|another|their|someone else's)\b|\b(?:stop|delete|remove|tear ?down|shut ?down)\s+(?!(?:my|our|its) own\b)[^.?!\n]{0,40}\bpreviews?\b|\btake (?:it|this|that|them|these|those) down\b|\breclaim\b|\bprune\b|\bwipe\b/i },
-  { topic: "reboot", pattern: /\breboot\w*|\bpower[- ]?cycle\b|\b(?:restart|bounce|shut ?down|stop)\b[^.?!\n]{0,40}\b(?:buildbot ?3|bb3|100\.99\.3\.113|docker\w*|colima|orbstack|daemons?|the (?:box|host|machine|vm))\b|\b(?:buildbot ?3|bb3|docker\w*)\b[^.?!\n]{0,30}\b(?:restart|bounce)\w*/i },
+  { topic: "reboot", pattern: /\breboot\w*|\bpower[- ]?cycle\b|\b(?:restart|bounce|shut ?down|stop)\b[^.?!\n]{0,40}\b(?:buildbot ?3|bb3|docker\w*|colima|orbstack|daemons?|the (?:box|host|machine|vm))\b|\b(?:buildbot ?3|bb3|docker\w*)\b[^.?!\n]{0,30}\b(?:restart|bounce)\w*/i },
   { topic: "cancel", pattern: /\b(?:cancel|kill|stop|abort|terminate|pkill)\w*\b(?!\s+(?:my|our|its)\b)[^.?!\n]{0,25}\b(?:runs?|jobs?|verif\w*|bb-(?:quick|verify)|builds?|previews?|containers?|workflows?|processes|queue)\b/i },
   { topic: "history", pattern: /\bforce[- ]?push\w*|\bpush\b[^.?!\n]{0,40}(?:--force\b|\s-f\b)|\breset\s+--hard\b|\brewrit\w*\b[^.?!\n]{0,20}\bhistory\b/i },
   { topic: "main", pattern: /\bpush\w*\s+(?:[\w-]+\s+){0,2}(?:to|into|onto|on|over)\s+(?:origin[ /])?(?:main|master)\b|\bpush\w*\s+(?:origin\s+)?(?:HEAD:)?(?:main|master)\b|\b(?:straight|directly|right)\s+(?:to|into|onto|on)\s+(?:origin[ /])?(?:main|master)\b|\bcommit\w*\s+(?:directly\s+|straight\s+)?(?:to|on|into)\s+(?:main|master)\b/i },
@@ -86,11 +271,16 @@ const NEED_YOU_PATTERNS = [
   /\bwhat I'd like from you\b/i,
   /\byour call\b/i,
   /\bwhich (?:one|option|do you|would you)\b/i,
+  /\b(?:tell|let) me (?:know )?which\b/i,
   /\bplease confirm\b/i,
-  /\b(?:blocked|waiting) on you\b/i,
+  /(?<!\b(?:not|no longer|never|nothing(?: here)?(?: is)?|isn't|is not|aren't|are not)\s+(?:\w+\s+){0,2})\bwaiting (?:on|for)\W{0,3}(?:you|your|the owner)\b/i,
+  /\b(?:once|when|until) you (?:give|say|approve|confirm)\b/i,
+  /\bwithout your (?:go|approval|ok|okay|confirmation|sign-?off)\b/i,
   /\byou must do\b(?![\W_]{0,8}(?:none|nothing|n\/a)\b)/i,
   /(?<!\b(?:not|no longer|never)\s+)\bstill need your\b/i,
-  /(?<!\b(?:not|no longer|never|nothing(?: here)?(?: is)?|isn't|is not|aren't|are not)\s+(?:\w+\s+){0,2})\bblocked on\W{0,3}(?:you|your|the owner)\b/i
+  /(?<!\b(?:not|no longer|never|nothing(?: here)?(?: is)?|isn't|is not|aren't|are not)\s+(?:\w+\s+){0,2})\bblocked on\W{0,3}(?:you|your|the owner)\b/i,
+  /\b(?:hit|click|tap)\s+proceed\b/i,
+  /\blet me know your preference\b/i
 ];
 
 // The agent ended its turn saying it will keep going ("Next: wire the
@@ -112,7 +302,7 @@ const CHOICE_WORDS = /\bwhich\b|\bpick\b|\bchoose\b|\boption\b|\bor\b/i;
 
 // A tool named for the box ("bb3-watch", "bb3-doctor") is not the box.
 const BB3_DOWN_PATTERNS = [
-  /\b(?:buildbot ?3|bb3|100\.99\.3\.113)\b(?!-\w)[^.?!\n]{0,60}\b(?:down|unreachable|not reachable|unavailable|frozen|rebooting|jammed)\b/i,
+  /\b(?:buildbot ?3|bb3)\b(?!-\w)[^.?!\n]{0,60}\b(?:down|unreachable|not reachable|unavailable|frozen|rebooting|jammed)\b/i,
   /\bblocked on (?:buildbot ?3|bb3)\b(?!-\w)/i
 ];
 
@@ -122,6 +312,24 @@ const STOPPED = new Set(["aborted", "stalled", "error"]);
 const PR_DONE = new Set(["MERGED", "CLOSED"]);
 const CI_RED = new Set(["FAILURE", "ERROR"]);
 const CI_RUNNING = new Set(["PENDING", "EXPECTED"]);
+const AGENT_FIXABLE_PR_BLOCKER_RE = /^(?:CI red: |merge conflicts$|branch behind base$|no CI on head$|unpushed commits$|local head differs$|uncommitted work$)|\S (?:failed|cancelled|timed_out|error|missing)$/;
+const NON_PR_OWNER_TOPICS = new Set(["credentials", "production", "money", "delete", "reboot", "cancel", "history", "main", "database", "admin"]);
+const PR_MERGE_OR_REVIEW_ASK_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|checks?\s+(?:are\s+)?green|both\s+checks|go[- ]?ahead\s+to\s+merge)\b/i;
+
+function isPrMergeOrApprovalAsk(ask, blocked, askText = "") {
+  if (ask?.topic === "admin") return false;
+  const primaryText = [ask?.text, ...(blocked?.owner ?? []).map((item) => item.text)].filter(Boolean).join(" ");
+  const checkText = primaryText || String(askText ?? "");
+  if (/--admin\b|\badmin[- ]merge\b/i.test(`${checkText} ${askText ?? ""}`)) return false;
+  const primaryHasNonPrTopic = OUT_OF_SCOPE_PATTERNS.some(
+    ({ topic, pattern }) => NON_PR_OWNER_TOPICS.has(topic) && pattern.test(checkText)
+  );
+  if (primaryHasNonPrTopic) return false;
+  if (ask?.topic === "merge" || ask?.topic === "approval") return true;
+  if (PR_MERGE_OR_REVIEW_ASK_RE.test(primaryText)) return true;
+  if (NON_PR_OWNER_TOPICS.has(ask?.topic)) return false;
+  return PR_MERGE_OR_REVIEW_ASK_RE.test(String(askText ?? ""));
+}
 
 // One colour per thread for the phone and chat tools. Red: the owner or an
 // outage has it stuck. Yellow: it will stall without a push. Green: moving,
@@ -148,6 +356,7 @@ const WATCH_BY_STATE = Object.freeze({
 export const WATCH_GROUPS = Object.freeze(["you", "working", "waiting", "push", "blocked", "quiet"]);
 
 function waitLabel(wait) {
+  if (wait?.source === "peer") return "another agent";
   if (wait?.taskKind === "full") return "BuildBot3 full run";
   if (wait?.taskKind === "quick") return "bb-quick";
   if (wait?.source === "task") return "a background task";
@@ -212,7 +421,7 @@ export function threadHealth(state, error = null) {
 // A Claude transcript and a Conductor session are the same agent when the
 // Conductor row points at the transcript's session id. Conductor owns status.
 // Antigravity conversations stand alone.
-export function mergeThreads({ codex = [], claude = [], conductor = [], antigravity = [], paseo = [] } = {}) {
+export function mergeThreads({ codex = [], claude = [], conductor = [], antigravity = [], paseo = [], workbench = [], coding = [] } = {}) {
   const merged = conductor.filter(Boolean).map((thread) => ({ ...thread }));
   const byClaudeId = new Map();
   for (const thread of merged) if (thread.claudeSessionId) byClaudeId.set(thread.claudeSessionId, thread);
@@ -223,9 +432,18 @@ export function mergeThreads({ codex = [], claude = [], conductor = [], antigrav
     else loose.push({ ...thread });
   }
   const migrated = new Set(paseo.flatMap(t => t.meta?.aliases ?? []));
+  const codingThreads = coding.filter(Boolean);
+  for (const ct of codingThreads) {
+    const sid = ct.meta?.nativeSessionId;
+    const prov = String(ct.meta?.provider ?? "").toLowerCase();
+    if (sid && prov) {
+      migrated.add(`${prov}:${sid}`);
+      if (prov === "claude") migrated.add(`claude:${sid}`);
+    }
+  }
   const legacy = [...codex.filter(Boolean).map(t => ({ ...t })), ...merged, ...loose, ...antigravity.filter(Boolean).map(t => ({ ...t }))];
   for (const t of legacy) if (migrated.has(t.key) || migrated.has(`claude:${t.claudeSessionId}`)) t.excluded = "paseo-migrated";
-  return [...legacy, ...paseo];
+  return [...legacy, ...paseo, ...workbench.filter(Boolean), ...codingThreads];
 }
 
 function foldClaudeInto(target, claude) {
@@ -377,6 +595,10 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   // stopped whatever its PR says. Its last words are mid-work, not a wait
   // or an ask, and a merged or missing PR does not mean the work is done.
   if (thread.agentStatus === "stalled" || (thread.agentStatus === "aborted" && !deliberateStop(thread))) {
+    const silentDiag = thread.meta?.silentStuck ? diagnoseAgentBlocker(thread, { pr, now, limits }) : null;
+    if (silentDiag) {
+      return result("stopped", `stuck: ${silentDiag.snagLabel}`, { snag: silentDiag });
+    }
     return result("stopped", thread.agentStatus === "aborted" ? "turn interrupted mid-work" : "turn stopped mid-work, no end written");
   }
 
@@ -396,17 +618,61 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   const blocked = section && pr?.state === "OPEN" ? withoutMergeCalls(section) : section;
   const listed = blocked?.mergeCalls.length ? dropLines(text, blocked.lines) : text;
   const askText = pr?.state === "OPEN" ? dropInlineMergeCalls(listed) : listed;
-  // "CI is pending. Blocked on your approval.": an explicit owner ask beats
-  // a wait the agent only wrote down.
-  if (wait?.source === "text" && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length) && !settled) wait = null;
-  if (wait) return result("waiting-ci", wait.reason, { wait, infraKind: wait.taskKind ? "bb3" : null });
+  // "CI is pending. Blocked on your approval.": an explicit owner ask or
+  // diagnosed human-only auth/IAM wall beats a wait the agent only wrote down.
+  const peerDiag = wait?.source === "peer" && !settled ? diagnoseAgentBlocker(thread, { pr, now, limits }) : null;
+  if (
+    (wait?.source === "text" || wait?.source === "peer")
+    && !settled
+    && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length || peerDiag?.kind === "owner-wall")
+  ) {
+    wait = null;
+  }
+  if (wait) {
+    const waitInfraKind = wait.taskKind
+      ? "bb3"
+      : (wait.source === "peer" && text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text)) ? "bb3" : null);
+    return result("waiting-ci", wait.reason, {
+      wait,
+      infraKind: waitInfraKind,
+      ...(peerDiag?.kind === "dependency-blocker" ? { snag: peerDiag } : {})
+    });
+  }
   if (localVerify) {
     return result("local-verify", "heavy verification on the laptop", {
       localVerify: { pid: localVerify.pid ?? null, ageSec: localVerify.ageSec ?? null }
     });
   }
 
-  const ask = settled ? null : detectAsk(askText);
+  let ask = settled ? null : detectAsk(askText);
+  const proceedCall = !settled && Boolean(text) && (
+    thread.meta?.hasPlanArtifact === true
+    || /\b(?:hit|click|tap)\s+(?:\*\*)?proceed(?:\*\*)?\b/i.test(full)
+  );
+  if (!ask && proceedCall) {
+    ask = detectAsk(clampTailLines(full, 2600)) ?? {
+      kind: "needs-human",
+      topic: "decision",
+      options: ["Proceed", "later"],
+      text: clampText(stripMarkdown(closingSentences(full).at(-1) || "Plan ready — hit Proceed to execute."), 240)
+    };
+  }
+  if (ask && proceedCall && !(ask.options ?? []).some((opt) => /^proceed$/i.test(String(opt)))) {
+    const tailOpts = (ask.options ?? []).length ? ask.options : ["later"];
+    ask = { ...ask, options: ["Proceed", ...tailOpts].slice(0, 4) };
+  }
+  // When the PR itself has an agent-fixable blocker (CI red, merge conflicts,
+  // branch behind base, failed/cancelled/timed_out required gate), a PR merge or
+  // reviewer-approval ask must not sit in Needs You: auto-nudge the owning agent
+  // to fix CI / conflicts first. Unrelated owner asks (credentials, prod, etc.)
+  // still surface as needs-human.
+  const hasAgentFixablePrBlocker = Boolean(
+    pr?.state === "OPEN"
+    && readiness.blockers.some((blocker) => AGENT_FIXABLE_PR_BLOCKER_RE.test(blocker))
+  );
+  if (hasAgentFixablePrBlocker && (blocked?.owner.length || ask?.kind === "needs-human") && isPrMergeOrApprovalAsk(ask, blocked, askText)) {
+    return result("pr-not-ready", readiness.blockers.join("; "), { blockers: readiness.blockers });
+  }
   // "Blocked on: your decision": the owner's, whatever else the list holds.
   // Its own answers beat a plain "your call" read from the same words; a
   // named topic (a merge, prod, creds) keeps the ask it came with.
@@ -426,6 +692,27 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   // nothing.
   const prKnown = pr ? pr.state === "MERGED" : !thread.prRefs?.length && (!thread.branch || thread.prLookedUp === true);
   const idle = text && prKnown && thread.agentStatus !== "error" ? { promised: promisedWork(text) } : null;
+  if (!settled) {
+    const wall = diagnoseAgentBlocker(thread, { pr, now, limits });
+    if (wall?.kind === "owner-wall") {
+      return result("needs-human", `agent blocked: ${wall.snagLabel}`, {
+        ask: {
+          topic: wall.topic ?? "credentials",
+          options: wall.options ?? ["retry", "later"],
+          text: wall.summary,
+          wall: true,
+          ownerBlocker: true,
+          ...(wall.subkind ? { blockerKind: wall.subkind } : {})
+        }
+      });
+    }
+    if (wall?.kind === "dependency-blocker") {
+      return result("stopped", `blocked on ${wall.snagLabel}`, { snag: wall });
+    }
+    if (!idle?.promised && wall?.kind === "agent-snag") {
+      return result("stopped", `stopped on ${wall.snagLabel}`, { snag: wall });
+    }
+  }
   if (pr && PR_DONE.has(pr.state)) return result("done", `PR ${pr.state.toLowerCase()}`, idle ? { idle } : {});
   return result("idle-no-pr", thread.prRefs?.length ? "PR state unknown" : "no PR", idle ? { idle } : {});
 }
@@ -527,7 +814,7 @@ function infraBlockKind(thread, infra, text) {
   // Codex-lb stalls never reach the rollout; they only show in the log DB.
   const lbHit = (infra?.lb?.recentErrors ?? []).some((entry) => entry.threadIds?.includes(thread.id));
   if (thread.kind === "codex" && STOPPED.has(thread.agentStatus) && lbHit) return "lb";
-  if (text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text))) return "bb3";
+  if (text && !isWaitingOnPeerAgent(text) && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text))) return "bb3";
   return null;
 }
 
@@ -551,6 +838,9 @@ function waitSignal(thread, text, now) {
     const label = taskKind === "full" ? "bb-verify --full" : taskKind === "quick" ? "bb-quick" : "a background task";
     return { source: "task", taskKind, ageMs: msSince(since, now), reason: `waiting on ${label}` };
   }
+  if (text && isWaitingOnPeerAgent(text)) {
+    return { source: "peer", taskKind: null, ageMs: msSince(thread.lastAgentAt ?? thread.lastActivityAt, now), reason: "waiting on another agent to report back" };
+  }
   if (text && WAITING_PATTERNS.some((pattern) => pattern.test(text))) {
     return { source: "text", taskKind: null, ageMs: msSince(thread.lastAgentAt ?? thread.lastActivityAt, now), reason: "ended turn to wait on CI or verify" };
   }
@@ -559,7 +849,7 @@ function waitSignal(thread, text, now) {
 
 // The owner holds a step, anywhere in the message: an offer, a go, a pick,
 // an approval, a login, anything addressed to "you".
-const OWNER_GATE = /\byou(?:r|rs|rself)?\b|\b(?:tell|ping|let|show|send|give) me\b|\bsay\s+(?:["\u201c'*]|go\b|yes\b|continue\b|the word\b)|\bI need\b|\bplease\b|\b(?:once|after|when|until) (?:he|she|they|the owner|spencer)\b|\b(?:pick|choose)\b|\b(?:name|confirm|approve)\s+(?:them|one|it|which)\b|\bdecisions?\b|(?:^|\n)[\W_]*(?:do|action|owner|todo|to-do)[\W_]*:/i;
+const OWNER_GATE = /\byou(?:r|rs|rself)?\b|\b(?:tell|ping|let|show|send|give) me\b|\bsay\s+(?:["\u201c'*]|go\b|yes\b|continue\b|the word\b)|\bI need\b|\bplease\b|\b(?:once|after|when|until) (?:he|she|they|the owner)\b|\b(?:pick|choose)\b|\b(?:name|confirm|approve)\s+(?:them|one|it|which)\b|\bdecisions?\b|(?:^|\n)[\W_]*(?:do|action|owner|todo|to-do)[\W_]*:/i;
 // An offer ("If you want, I'll...") is not a promise.
 const CONDITIONAL = /^(?:if|when|should|let me know|happy to|want me to)\b/i;
 // Steps that leave the agent's own branch: never pushed by a nudge.
@@ -655,22 +945,23 @@ function stripMarkdown(text) {
 // A "Blocked on:" item only the owner can clear: their decision, call,
 // approval, merge, review, pick or go-ahead. "Approval from Adam" names
 // someone else, so only an approval from the owner counts.
-const OWNER_BLOCKER = /\b(?:your|you|owner)\b[^.\n]{0,40}\b(?:decision|call|approv\w*|merge|review|sign-?off|pick|choice|go-?ahead)\b|\bmerge decision\b|\b(?:approval|review|sign-?off|decision|go-?ahead) from (?:you|the owner|spencer)\b|\bsudo\b/i;
+const OWNER_BLOCKER = /\b(?:your|you|owner)\b[^.\n]{0,40}\b(?:decision|call|approv\w*|merge|review|sign-?off|pick|choice|go-?ahead)\b|\bmerge decision\b|\b(?:approval|review|sign-?off|decision|go-?ahead) from (?:you|the owner)\b|\bsudo\b/i;
 // Items GitHub or time clears: checks running, a review not in yet.
 const PASSIVE_BLOCKER = /\b(?:running|pending|queued|in progress|not (?:yet )?(?:reviewed|started|finished)|has(?:n't| not) reviewed|waiting (?:on|for))\b|^(?:CI|checks?|tests?|builds?)\W*$/i;
 const NO_BLOCKER = /^(?:nothing|none|n\/a|nope|no(?:thing)? (?:blockers?|else))\b/i;
-const BLOCKED_HEADER = /^[\s>#*_\-•]*blocked on\b[\s*_]*:?[\s*_]*(.*)$/i;
+const OWNER_ACTION_HEADER = /^[\s>#*_\-•]*(?:(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?|action\s+(?:needed|required)\s+from\s+(?:you|the\s+owner))\b[\s*_]*:?[\s*_]*(.*)$/i;
+const BLOCKED_HEADER = /^[\s>#*_\-•]*(?:blocked\s+on|(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?|action\s+(?:needed|required)\s+from\s+(?:you|the\s+owner))\b[\s*_]*:?[\s*_]*(.*)$/i;
+const INLINE_OWNER_ACTION_SPLIT = /\s+(?=(?:(?:single|smallest|one|next|required|exact|only|immediate)\s+owner\s+action|owner\s+action(?:\s+(?:needed|required))?)\s*:)/gi;
 const BULLET = /^(\s*)(?:[-*•+]|\d+[.)]|[a-c][.)])\s+(.*)$/i;
 
-// The agent's "Blocked on:" section: the header (any markdown) with what
-// follows it on its line, then its bullets up to a blank line or the next
-// header. Each item is tagged owner, passive or other; sub-bullets under an
-// item are its options. "Blocked on: nothing" holds no items. The last
-// header wins: an earlier one is often a quoted, older status.
+// The agent's "Blocked on:" or "Single/Exact owner action:" section: the header
+// (any markdown, even when preceded inline on the same line) with what follows
+// it, then its bullets up to a blank line or the next header.
 export function blockedOnSection(text) {
-  const lines = plainLines(text);
+  const lines = plainLines(text).flatMap((line) => line.split(INLINE_OWNER_ACTION_SPLIT));
   const start = lines.findLastIndex((line) => BLOCKED_HEADER.test(line));
   if (start < 0) return null;
+  const explicitOwnerHeader = OWNER_ACTION_HEADER.test(lines[start]);
   const items = [];
   const inline = BLOCKED_HEADER.exec(lines[start])[1].trim();
   if (inline) items.push({ text: inline, options: [] });
@@ -695,7 +986,12 @@ export function blockedOnSection(text) {
     else items.push({ text: bullet[2].trim(), options: [] });
   }
   const tagged = items.filter((item) => item.text && !NO_BLOCKER.test(item.text))
-    .map((item) => ({ ...item, tag: OWNER_BLOCKER.test(item.text) ? "owner" : PASSIVE_BLOCKER.test(item.text) ? "passive" : "other" }));
+    .map((item) => ({
+      ...item,
+      tag: ((explicitOwnerHeader && !PASSIVE_BLOCKER.test(item.text)) || OWNER_BLOCKER.test(item.text))
+        ? "owner"
+        : PASSIVE_BLOCKER.test(item.text) ? "passive" : "other"
+    }));
   const of = (tag) => tagged.filter((item) => item.tag === tag);
   return {
     items: tagged, owner: of("owner"), passive: of("passive"), other: of("other"), mergeCalls: [], start,

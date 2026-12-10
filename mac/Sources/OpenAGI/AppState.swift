@@ -36,6 +36,22 @@ final class AppState: ObservableObject {
   @Published var tasksUnavailable = false
   @Published var paused: Bool = false
 
+  nonisolated static let showsInDockDefaultsKey = "openagi.mac.showsInDock"
+  @Published var showsInDock: Bool = AppState.defaultShowsInDock()
+
+  nonisolated static func defaultShowsInDock(defaults: UserDefaults = .standard) -> Bool {
+    guard let stored = defaults.object(forKey: showsInDockDefaultsKey) as? Bool else {
+      return true
+    }
+    return stored
+  }
+
+  func setShowsInDock(_ enabled: Bool, defaults: UserDefaults = .standard) {
+    showsInDock = enabled
+    defaults.set(enabled, forKey: Self.showsInDockDefaultsKey)
+    AppDelegate.applyActivationPolicy(showsInDock: enabled)
+  }
+
   // Remote "main" pointer for proactive outreach. When set, OutreachConsumer
   // points at this URL/token (a separate host from the local daemon above) and
   // durably pulls the outreach feed. Persisted in UserDefaults; the wizard or a
@@ -143,7 +159,11 @@ final class AppState: ObservableObject {
     if !captureURL.isEmpty {
       return try VoiceConnection(base: captureURL, token: captureRemoteToken)
     }
-    return try VoiceConnection(base: outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines), token: outreachToken)
+    let outreachURL = outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !outreachURL.isEmpty && !outreachToken.isEmpty {
+      return try VoiceConnection(base: outreachURL, token: outreachToken)
+    }
+    return try VoiceConnection(base: baseURL.absoluteString, token: authToken() ?? "")
   }
 
   static func readEnvFile() -> [String: String] {
@@ -238,8 +258,8 @@ final class AppState: ObservableObject {
       }
       if h.firstRun == true && !offeredSetupThisLaunch {
         offeredSetupThisLaunch = true
-        notify(title: "Welcome to OpenAGI", body: "Two minutes of setup and your agent is live.", path: "/setup")
-        openDashboard(path: "/setup")
+        notify(title: "Welcome to OpenAGI", body: "Set up your look, harnesses, and model right inside OpenAGI.", path: "/")
+        SupervisorWindowController.shared.showOnboarding()
       } else if h.firstRun != true && providerSetupStatus == .needsSetup && !offeredSetupThisLaunch {
         // Partially-configured install (auth token saved, model key missing —
         // isFirstRun() is false but the agent can't think). Nudge once per
@@ -436,6 +456,9 @@ final class AppState: ObservableObject {
     // The brief is server-composed, so a change to any of its sources means the
     // ranking may have moved — refetch rather than mutating local state.
     if Self.briefRelevantEvents.contains(event) { scheduleBriefRefresh() }
+    if event.hasPrefix("outreach"), data.contains("fleet-question") {
+      SupervisorOnCall.shared.outreachChanged()
+    }
     // Supervisor questions: a finished tick, a question's outreach copy
     // opening or closing, or an approved fleet_answer_question.
     if event == "fleet"
@@ -458,6 +481,12 @@ final class AppState: ObservableObject {
         return name
       }()
       notify(title: title, body: body, path: "/?tab=skills")
+    }
+    if event == "pair-phone-requested" {
+      let device = parseField(data, "deviceName") ?? "Your phone"
+      NSApp.activate(ignoringOtherApps: true)
+      PhonePairingWindowController.shared.show(state: self)
+      notify(title: "Connect a phone", body: "\(device) requested a pairing code — check the OpenAGI window.", path: "/phone-pairing")
     }
     if event == "task-reminder" {
       // Morning digest or due-date reminder — fire native notification.
@@ -524,6 +553,9 @@ final class AppState: ObservableObject {
     }
     if event == "pending-action-resolved" {
       Task { await PendingApprovalConsumer.shared.refresh() }
+    }
+    if event == "conversation.updated" {
+      Task { await SharedSupervisorClient.shared.refreshMessages() }
     }
     if event == "computer-use" {
       PendingApprovalConsumer.shared.handleComputerUseEvent(data)
@@ -695,7 +727,74 @@ final class AppState: ObservableObject {
       "metadata": meta
     ]
     let body = try JSONSerialization.data(withJSONObject: payload)
-    return try await streamOverlayMessage(body: body, onProgress: onProgress, onTextDelta: onTextDelta)
+    do {
+      return try await streamOverlayMessage(body: body, onProgress: onProgress, onTextDelta: onTextDelta)
+    } catch {
+      let ns = error as NSError
+      if ns.domain == "OpenAGI",
+         ns.code == 400,
+         ns.localizedDescription.localizedCaseInsensitiveContains("unsupported fields") {
+        let fallback = Self.workerFallbackOverlayPayload(
+          text: text,
+          sessionId: sessionId,
+          screenContext: screenContext,
+          briefContext: briefContext
+        )
+        let fallbackBody = try JSONSerialization.data(withJSONObject: fallback)
+        return try await streamOverlayMessage(body: fallbackBody, onProgress: onProgress, onTextDelta: onTextDelta)
+      }
+      throw error
+    }
+  }
+
+  /// Build an allowlisted `/message` body when a paired worker rejects
+  /// `channel` / `agentId` / `metadata` via main's `requestNodeId` gate.
+  nonisolated static func workerFallbackOverlayPayload(
+    text: String,
+    sessionId: String,
+    screenContext: ScreenContext?,
+    briefContext: BriefChatContext?
+  ) -> [String: Any] {
+    let isSupervisor = (sessionId == overlaySupervisorSessionId)
+    var contextLines: [String] = []
+    if let brief = briefContext {
+      let title = brief.title.trimmingCharacters(in: .whitespacesAndNewlines)
+      let why = brief.why.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !title.isEmpty {
+        if !why.isEmpty && why != title {
+          contextLines.append("Context (\(brief.kind)): \(title) — \(why)")
+        } else {
+          contextLines.append("Context (\(brief.kind)): \(title)")
+        }
+      }
+    }
+    if let s = screenContext {
+      let trimmedScreen = s.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmedScreen.isEmpty {
+        let header: String
+        if let w = s.window, !w.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          header = "\(s.app) — \(w)"
+        } else {
+          header = s.app
+        }
+        contextLines.append("Active screen (\(header)):\n\(String(trimmedScreen.prefix(4000)))")
+      }
+    }
+    var effectiveText = contextLines.isEmpty
+      ? text
+      : "\(text)\n\n[\(contextLines.joined(separator: "\n"))]"
+    if effectiveText.utf8.count > 60_000 {
+      var trimmed = String(effectiveText.prefix(20_000))
+      while trimmed.utf8.count > 60_000, !trimmed.isEmpty {
+        trimmed.removeLast(min(256, trimmed.count))
+      }
+      effectiveText = trimmed
+    }
+    return [
+      "text": effectiveText,
+      "thread": isSupervisor ? "supervisor" : "agent",
+      "from": isSupervisor ? "mac-supervisor" : "mac-overlay"
+    ]
   }
 
   /// Consume POST /message's opt-in SSE response. Status and heartbeat frames
@@ -736,7 +835,7 @@ final class AppState: ObservableObject {
     }
 
     var parser = ServerSentEventParser()
-    for try await line in bytes.lines {
+    for try await line in ServerSentEventParser.lines(of: bytes) {
       guard let event = parser.consume(line: line) else { continue }
       let data = Data(event.data.utf8)
       switch event.name {
@@ -950,15 +1049,26 @@ final class AppState: ObservableObject {
     return out
   }
 
+  /// Extract a readable error string from daemon JSON error payloads (`message` / `error`).
+  nonisolated static func extractErrorMessage(_ data: Data) -> String {
+    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      let msg = (obj["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let err = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !msg.isEmpty { return msg }
+      if !err.isEmpty { return err }
+    }
+    return (String(data: data.prefix(300), encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   /// Throw on any non-2xx so callers see a real error instead of decoding
   /// an error body into nil and rendering it as "(no reply)".
   nonisolated static func ensureOK(_ resp: URLResponse, _ data: Data) throws {
     guard let http = resp as? HTTPURLResponse else { return }
     guard (200..<300).contains(http.statusCode) else {
       if let error = MainConnectionError.decode(statusCode: http.statusCode, data: data) { throw error }
-      let snippet = String(data: data.prefix(300), encoding: .utf8) ?? ""
+      let detail = Self.extractErrorMessage(data)
       throw NSError(domain: "OpenAGI", code: http.statusCode, userInfo: [
-        NSLocalizedDescriptionKey: "HTTP \(http.statusCode)\(snippet.isEmpty ? "" : ": \(snippet)")"
+        NSLocalizedDescriptionKey: "HTTP \(http.statusCode)\(detail.isEmpty ? "" : ": \(detail)")"
       ])
     }
   }
@@ -966,7 +1076,7 @@ final class AppState: ObservableObject {
   /// `timeout` is opt-in: only /health passes one. The other polls are allowed
   /// URLSession's default, because a slow /audit on a big store is still a
   /// working daemon and capping it would turn slowness into a false error.
-  private func get<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
+  func get<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
     var req = URLRequest(url: Self.buildURL(base: baseURL, path: path))
     if let timeout { req.timeoutInterval = timeout }
     if let token = authToken() { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }

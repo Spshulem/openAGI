@@ -1,5 +1,7 @@
 import SwiftUI
+import SupervisorChannelsKit
 import PhotosUI
+import UIKit
 import UniformTypeIdentifiers
 
 // Native SwiftUI navigation, text entry and controls. Conversation state stays
@@ -10,12 +12,13 @@ struct ChatView: View {
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var compactColumn: NavigationSplitViewColumn = .detail
     @State private var thread: ConversationThread = .agent
+    @State private var didResolveInitialThread = false
     @State private var destination: ChatSheet?
     @State private var selectedMessage: UUID?
     var onClose: (() -> Void)? = nil
 
     private enum ChatSheet: String, Identifiable {
-        case model, settings, fallback, conversations
+        case model, budget, settings, fallback, conversations
         var id: String { rawValue }
     }
 
@@ -40,6 +43,11 @@ struct ChatView: View {
                     ModelSettingsView()
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { destination = nil } } }
                 }
+            case .budget:
+                NavigationStack {
+                    BudgetSettingsView()
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { destination = nil } } }
+                }
             case .settings: SettingsView(onRevoked: { AppSession.shared.revoked() })
             case .fallback: FallbackChatView()
             case .conversations:
@@ -53,6 +61,37 @@ struct ChatView: View {
             }
         }
         .task { await model.conversations.refresh() }
+        .onAppear {
+            if !didResolveInitialThread {
+                didResolveInitialThread = true
+                if let requested = model.requestedChatThread {
+                    thread = requested
+                    model.requestedChatThread = nil
+                } else if !ProcessInfo.processInfo.arguments.contains("--ui-testing") && !model.isOnPhone {
+                    thread = .supervisor
+                }
+            }
+        }
+        .onChange(of: model.requestedChatThread, initial: true) { _, requested in
+            guard let requested else { return }
+            didResolveInitialThread = true
+            thread = requested
+            model.requestedChatThread = nil
+        }
+        .onChange(of: model.requestedDirectConversationThreadKey, initial: true) { _, threadKey in
+            guard let threadKey, !threadKey.isEmpty else { return }
+            didResolveInitialThread = true
+            thread = .supervisor
+            compactColumn = .detail
+            withAnimation(.easeInOut(duration: 0.2)) {
+                columns = .detailOnly
+            }
+        }
+        .onChange(of: model.isOnPhone) { _, isOnPhone in
+            if !didResolveInitialThread && !ProcessInfo.processInfo.arguments.contains("--ui-testing") {
+                thread = isOnPhone ? .agent : .supervisor
+            }
+        }
     }
 
     // Unfolded like a book, the conversation list fills the leading page
@@ -66,11 +105,33 @@ struct ChatView: View {
                 ConversationBrowser(thread: $thread) { message in
                     selectedMessage = message
                     compactColumn = .detail
+                    if model.requestedDirectConversationThreadKey != nil {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            columns = .detailOnly
+                        }
+                    }
                 }
-                .navigationSplitViewColumnWidth(min: page ?? 220, ideal: page ?? 270, max: page ?? 320)
+                .navigationSplitViewColumnWidth(min: page ?? 220, ideal: page ?? 260, max: page ?? 300)
             } detail: {
-                conversationNavigation
+                chatDetailView
             }
+            .navigationSplitViewStyle(.balanced)
+        }
+    }
+
+    @ViewBuilder
+    private var chatDetailView: some View {
+        if thread == .supervisor && !model.isOnPhone && onClose == nil {
+            SupervisorView(
+                navigationTitle: "Supervisor chat",
+                externalScrollToMessageID: selectedMessage,
+                onExternalScrollConsumed: { selectedMessage = nil },
+                onOpenConversations: { destination = .conversations },
+                onOpenModel: { destination = .model },
+                onOpenSettings: { destination = .settings }
+            )
+        } else {
+            conversationNavigation
         }
     }
 
@@ -83,20 +144,23 @@ struct ChatView: View {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button("Conversations", systemImage: "text.bubble") { destination = .conversations }
                             .accessibilityIdentifier("chat-conversations")
-                        Button("Model", systemImage: "cpu") { destination = .model }
-                            .accessibilityIdentifier("chat-model")
+                        // Model, Budget and Settings live in this one More menu.
                         Menu {
+                            Button("Model", systemImage: "cpu") { destination = .model }
+                                .accessibilityIdentifier("chat-model")
                             if onClose != nil {
                                 Picker("Conversation", selection: $thread) {
                                     Text("Agent").tag(ConversationThread.agent)
                                     Text("Supervisor").tag(ConversationThread.supervisor)
                                 }
                             }
+                            Button("Budget", systemImage: "dollarsign.circle") { destination = .budget }
                             Button("Settings", systemImage: "gearshape") { destination = .settings }
                             if !model.isOnPhone {
                                 Button("Chat without server", systemImage: "network.slash") { destination = .fallback }
                             }
                         } label: { Label("Chat options", systemImage: "ellipsis") }
+                        .accessibilityIdentifier("chat-options")
                         if let onClose {
                             Button("Close chat", systemImage: "xmark", action: onClose)
                                 .accessibilityIdentifier("close-chat-pane")
@@ -125,13 +189,30 @@ struct ChatConversationView: View {
     var starters: [String] = []
     var placeholder = "Message OpenAGI"
     var emptyDetail = "OpenAGI reads this the same way it reads everything else you tell it."
-    var topAccessory: AnyView? = nil
+    var topAccessory: ((Bool) -> AnyView)? = nil
+    // The host (the Supervisor) already says OpenAGI can't be reached in its
+    // own banner: the chat doesn't say it a second time.
+    var hostShowsUnreachable = false
     var composerAccessory: ((Bool) -> AnyView)? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
+    var onOpenAgentThread: ((FleetThread) -> Void)? = nil
+    var onReplyToAgent: ((DispatchedAgentRef) -> Void)? = nil
+
+    private struct DirectAgentRoute: Identifiable, Hashable {
+        let thread: FleetThread
+        var id: String { thread.key }
+        static func == (lhs: DirectAgentRoute, rhs: DirectAgentRoute) -> Bool {
+            lhs.thread.key == rhs.thread.key
+        }
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(thread.key)
+        }
+    }
 
     @State private var scrollPosition = ScrollPosition(idType: UUID.self)
     @State private var isPinnedToBottom = true
+    @State private var historyHeaderHeight: CGFloat = 0
     @State private var hasContentBelow = false
     @State private var isBottomVisible = false
     @State private var userIsScrolling = false
@@ -142,10 +223,30 @@ struct ChatConversationView: View {
     @State private var attachmentError: String?
     @State private var selectedAttachment: ChatAttachment?
     @State private var reviewingApproval: PendingAction?
+    @State private var showingBudgetSheet = false
+    @State private var showingWaitingPulseSheet = false
+    @State private var showingAgentsPulseSheet = false
+    @State private var directAgentRoute: DirectAgentRoute?
     // Cards put away in this chat. The approval stays in the Inbox.
     @State private var hiddenApprovals: Set<String> = []
     @State private var dictation = ChatDictation()
+    // Voice Mode in the Supervisor chat: one continuous spoken conversation
+    // through the hub. Both sides land in this same thread, so typing after
+    // it continues the same history.
+    @State private var voice: VoiceSession?
+    // A voice start waiting on microphone permission; any stop invalidates it.
+    @State private var pendingVoiceStart: UUID?
+    @State private var voiceNote: String?
     @FocusState private var composerFocused: Bool
+    @FocusState private var queuedEditFocused: Bool
+    // The queue tray: folded to one line, or open (and then capped, so it
+    // never pushes the conversation and the composer off screen). Nil: the
+    // default for its length (open for one or two, folded for more).
+    @State private var queueOpen: Bool?
+    @State private var queueContentHeight: CGFloat = 0
+    @ScaledMetric(relativeTo: .footnote) private var queueMaxHeight: CGFloat = 200
+    // Observed so the composer's busy line follows Settings at once.
+    @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -157,7 +258,8 @@ struct ChatConversationView: View {
             // arrangement can put it behind the message scroll view, where
             // it is visible but cannot receive taps or keyboard focus.
             ConversationLayout(division: DuoLayout.division(in: geometry, layoutDirection: layoutDirection),
-                               rightToLeft: layoutDirection == .rightToLeft) {
+                               rightToLeft: layoutDirection == .rightToLeft,
+                               reservedHistoryHeight: historyHeaderHeight) {
                 conversationContent
                 inputBar
             }
@@ -188,6 +290,62 @@ struct ChatConversationView: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { reviewingApproval = nil } } }
             }
         }
+        .sheet(isPresented: $showingBudgetSheet) {
+            NavigationStack {
+                BudgetSettingsView()
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingBudgetSheet = false } } }
+            }
+        }
+        .sheet(isPresented: $showingWaitingPulseSheet) {
+            PendingApprovalsPulseSheet(
+                items: pendingPulseApprovals,
+                onApproveAll: {
+                    let promptItems = pendingPulseApprovals.map { ApprovalCodePromptItem(code: $0.code, label: $0.label) }
+                    guard !promptItems.isEmpty else { return }
+                    Task { await conversation.send(ApprovalCodeParser.approveAllCommand(for: promptItems)) }
+                },
+                onCancelAll: {
+                    let promptItems = pendingPulseApprovals.map { ApprovalCodePromptItem(code: $0.code, label: $0.label) }
+                    guard !promptItems.isEmpty else { return }
+                    Task { await conversation.send(ApprovalCodeParser.cancelAllCommand(for: promptItems)) }
+                },
+                onApprove: { item in
+                    Task { await conversation.send("yes \(item.code)") }
+                },
+                onCancel: { item in
+                    Task { await conversation.send("no \(item.code)") }
+                },
+                onJump: { item in
+                    isPinnedToBottom = false
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollPosition.scrollTo(id: item.messageID, anchor: .center)
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showingAgentsPulseSheet) {
+            DispatchedAgentsPulseSheet(
+                entries: dispatchedAgentEntries,
+                liveThreads: liveFleetThreads,
+                hierarchy: model.latestFleetHierarchy,
+                onOpen: { thread in openDispatchedAgent(thread) },
+                onReply: { ref in replyToDispatchedAgent(ref) }
+            )
+        }
+        .navigationDestination(item: $directAgentRoute) { route in
+            let liveThread = liveFleetThreads.first(where: { $0.key == route.thread.key }) ?? route.thread
+            FleetConversationView(
+                thread: liveThread,
+                fallbackSummary: liveThread.lastAgentText,
+                siblingThreads: liveFleetThreads,
+                onSelectSibling: { sibling in
+                    directAgentRoute = DirectAgentRoute(thread: sibling)
+                }
+            )
+        }
+        .onChange(of: conversation.queuedSubmissions.isEmpty) { _, isEmpty in
+            if isEmpty { queueOpen = nil }
+        }
         .navigationTitle(showsTitle ? title : "")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: composerFocused) { _, focused in
@@ -197,9 +355,12 @@ struct ChatConversationView: View {
             }
             onComposerFocusChanged(focused)
         }
-        .task(id: conversation.identity) { await conversation.refresh() }
-        .onDisappear { dictation.stop() }
-        .onChange(of: conversation.identity) { _, _ in dictation.stop() }
+        .task(id: conversation.identity) { await conversation.resume() }
+        .onDisappear { dictation.stop(); stopVoice() }
+        .onChange(of: conversation.identity) { _, _ in dictation.stop(); stopVoice() }
+        // "This" means the card on screen now, not the one voice started on.
+        .onChange(of: conversation.focusedCardID) { _, _ in voice?.setFocus(voiceFocus) }
+        .onChange(of: conversation.focusedThreadKey) { _, _ in voice?.setFocus(voiceFocus) }
         .onChange(of: conversation.composerFocusRequest) { _, _ in composerFocused = true }
         .onChange(of: conversation.isSending) { _, sending in
             if !sending {
@@ -209,24 +370,33 @@ struct ChatConversationView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await conversation.refresh() } }
-            else { dictation.stop() }
+            // Catching up on return (and pausing while away) is app-wide, for
+            // every open chat: see ConversationLibrary.resumeOpenChats.
+            // Voice never listens in the background.
+            if phase != .active { dictation.stop(); stopVoice() }
         }
     }
 
     private var conversationContent: some View {
         VStack(spacing: 0) {
-            if let topAccessory { topAccessory }
-            header
-            GeometryReader { geometry in
-                messageScroll(width: geometry.size.width)
+            // The fixed part above the messages keeps its full height, and
+            // the composer area never covers it (ConversationLayout).
+            VStack(spacing: 0) {
+                if let topAccessory { topAccessory(composerFocused) }
+                header
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { historyHeaderHeight = $0 }
+            messageScroll
+                // Short histories may not scroll far enough to dismiss the keyboard.
+                // Attach to the transcript only so tapping top chrome never blurs focus.
+                .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
         }
-        .frame(maxWidth: 600)
+        // Messages expand across the full reading column on iPhone and Duo;
+        // only a very wide window keeps a centered reading column.
+        .frame(maxWidth: ChatColumn.maxWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Short histories may not scroll far enough to dismiss the keyboard.
-        // A normal tap keeps the draft and restores the system navigation.
-        .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+        .clipped()
     }
 
     @ViewBuilder
@@ -236,13 +406,15 @@ struct ChatConversationView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding()
-        } else if conversation.historyStatus == .offline || conversation.historyStatus == .needsPairing {
+        } else if conversation.historyStatus == .needsPairing
+                    || (conversation.historyStatus == .offline && !hostShowsUnreachable) {
             VStack(alignment: .leading, spacing: 8) {
                 Label(conversation.historyStatus == .needsPairing
                       ? "Connect to your main again in Settings to load chat history."
                       : "Couldn't load chat history. Saved messages are still available.",
                       systemImage: "exclamationmark.bubble")
-                Button("Retry") { Task { await conversation.refresh() } }
+                Button("Retry", systemImage: "arrow.clockwise") { Task { await conversation.refresh() } }
+                    .foregroundStyle(Theme.live)
                     .disabled(conversation.isRefreshingHistory)
             }
             .font(.footnote)
@@ -250,7 +422,7 @@ struct ChatConversationView: View {
         }
     }
 
-    private func messageScroll(width: CGFloat) -> some View {
+    private var messageScroll: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -277,7 +449,7 @@ struct ChatConversationView: View {
                         if !starters.isEmpty { starterButtons }
                     }
                     ForEach(MessageGrouping.displayItems(for: messages), id: \.message.id) { item in
-                        messageItemView(item, width: width)
+                        messageItemView(item)
                     }
                     ForEach(raisedApprovals) { action in
                         ChatApprovalCard(action: action, onReview: { reviewingApproval = action },
@@ -310,11 +482,12 @@ struct ChatConversationView: View {
                                    offset: geometry.contentOffset.y, bottomInset: geometry.contentInsets.bottom)
             } action: { previous, geometry in
                 hasContentBelow = !geometry.isAtBottom
-                // Keyboard dismissal and fold changes resize the viewport
-                // after Send has already moved to the reply. Resolve the
-                // message again at that size, rather than retaining a lazy
-                // stack's estimated bottom offset.
-                if previous.viewportHeight != geometry.viewportHeight && isPinnedToBottom && !userIsScrolling {
+                // Keyboard dismissal, fold changes and lazy multi-line row
+                // measurement resize the scroll geometry after an initial or
+                // post-send scroll. Settle again while pinned to the bottom.
+                if (previous.viewportHeight != geometry.viewportHeight
+                    || (previous.contentHeight != geometry.contentHeight && !geometry.isAtBottom))
+                    && isPinnedToBottom && !userIsScrolling {
                     scrollToLatest()
                 }
                 // Loading history, streaming and keyboard resizing must
@@ -338,8 +511,30 @@ struct ChatConversationView: View {
                 if let first = old.first?.id, first != new.first?.id, old.last?.id == new.last?.id {
                     // Keep the message the reader was looking at in place
                     // when an earlier page is inserted above it.
+                    isPinnedToBottom = false
                     scrollPosition.scrollTo(id: first, anchor: .top)
-                } else if isPinnedToBottom || isBottomVisible { scrollToLatest() }
+                } else if !new.isEmpty && (isPinnedToBottom || isBottomVisible) {
+                    isPinnedToBottom = true
+                    scrollToLatest()
+                    // Lazy message rows resolve their wrapped height after
+                    // materializing; settle onto the true end once laid out.
+                    // Only when history first loads: on an ordinary append
+                    // (a send and its reply) a short pane keeps the sent
+                    // message in view instead of snapping past it.
+                    guard old.isEmpty else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        if !messages.isEmpty && isPinnedToBottom && !userIsScrolling {
+                            scrollToLatest()
+                        }
+                        try? await Task.sleep(for: .milliseconds(120))
+                        if !messages.isEmpty && isPinnedToBottom && !userIsScrolling && !isBottomVisible {
+                            withAnimation(nil) {
+                                scrollPosition.scrollTo(id: Self.endOfConversation, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
             }
             .onAppear {
                 if let id = scrollToMessageID {
@@ -422,9 +617,11 @@ struct ChatConversationView: View {
     // DESIGN.md: "Consecutive messages from the same speaker tighten to 2pt
     // apart; a change of speaker opens to 12... a centred `caption` in
     // `muted` between the two groups" for a >15-minute gap.
-    private func messageItemView(_ item: MessageGrouping.DisplayItem, width: CGFloat) -> some View {
+    private func messageItemView(_ item: MessageGrouping.DisplayItem) -> some View {
         let isUser = item.message.role == .user
-        return VStack(alignment: isUser ? .trailing : .leading, spacing: Theme.Spacing.x1) {
+        let isLatestReply = item.message.id == latestFinishedReplyID
+        let approvalItems = ApprovalCodeParser.extractAll(from: item.message.text)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
             if let dividerText = item.timestampDividerText {
                 Text(dividerText)
                     .font(Theme.Typography.caption)
@@ -450,22 +647,54 @@ struct ChatConversationView: View {
                         .accessibilityIdentifier("chat-message-image")
                     }
                 }
-                .frame(width: min(width * 0.78, 320))
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            MessageBubbleRow(message: item.message, maxContainerWidth: width,
-                             showsActions: item.message.id == latestFinishedReplyID)
-            // Offer a resend only when the daemon rejected the turn before
-            // it ran. A lost stream can hide a completed action.
-            if item.message.isFailed && item.message.retrySafe {
-                Button("Try again") {
+            MessageBubbleRow(message: item.message, showsActions: isLatestReply)
+            if conversation.thread == .supervisor,
+               item.message.role == .assistant,
+               let agents = item.message.dispatchedAgents,
+               !agents.isEmpty {
+                DispatchedAgentCardsList(
+                    agents: agents,
+                    liveThreads: liveFleetThreads,
+                    hierarchy: model.latestFleetHierarchy,
+                    onOpen: { openDispatchedAgent($0) },
+                    onReply: { replyToDispatchedAgent($0) }
+                )
+            }
+            if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty {
+                ChatConfirmationCodeBar(items: approvalItems, conversation: conversation)
+            }
+            if item.message.id == messages.last?.id, !conversation.isReadOnly,
+               BudgetLimitPrompt.isBudgetExceeded(item.message) {
+                ChatBudgetExceededBar(
+                    message: item.message,
+                    conversation: conversation,
+                    onOpenBudgetSettings: { showingBudgetSheet = true }
+                )
+            }
+            // One tap resends it in place, only when that cannot run a turn
+            // twice: main rejected it before it ran, main never got it, or
+            // delivery is unknown -- the resend keeps the same turn id, so
+            // main replays or follows a turn it already has.
+            if (item.message.isFailed || item.message.deliveryUnknown) && item.message.retrySafe {
+                Button {
                     Task { await conversation.retry(item.message) }
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(Theme.Typography.secondary.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .contentShape(.rect)
                 }
+                .buttonStyle(.borderless)
                 .disabled(conversation.isSending)
-                .font(Theme.Typography.secondary)
-                .foregroundStyle(Theme.alert)
+                .foregroundStyle(item.message.isFailed ? Theme.alert : Theme.live)
+                .accessibilityLabel("Retry sending")
+                .accessibilityHint("Sends your message again. OpenAGI acts on it at most once.")
+                .accessibilityIdentifier("chat-retry")
             }
         }
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, item.spacingBefore)
         .id(item.message.id)
     }
@@ -493,8 +722,8 @@ struct ChatConversationView: View {
                                     // A main that predates shared threads runs
                                     // phone chats under other session ids; keep
                                     // showing every recent approval there.
-                                    scopedToSession: conversation.historyStatus != .needsUpdate)
-            .filter { !hiddenApprovals.contains($0.id) }
+                                    scopedToSession: conversation.historyStatus != .needsUpdate,
+                                    excluding: hiddenApprovals)
     }
 
     private var chatHome: some View {
@@ -551,6 +780,16 @@ struct ChatConversationView: View {
     private var inputBar: some View {
         VStack(spacing: 8) {
             if let composerAccessory { composerAccessory(composerFocused) }
+            // Idle voice lives in the composer (no extra height on small
+            // screens); the status row with Stop appears only while voice runs
+            // or has something to say, such as an error or setup note.
+            if supportsVoice, showsVoiceBar {
+                SupervisorVoiceBar(status: voice?.status ?? VoiceStatus(), note: voiceNote,
+                                   onDismiss: {
+                                       voiceNote = nil
+                                       voice?.dismissMessage()
+                                   })
+            }
             if conversation.isReadOnly {
                 Text("Web conversation · Continue in a new chat with its latest 50 messages.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -561,6 +800,42 @@ struct ChatConversationView: View {
                 .accessibilityIdentifier("chat-continue-web")
                 if let error = model.conversations.error { Text(error).font(.footnote).foregroundStyle(.red) }
             } else {
+            // Where the current turn stands when no reply streams here (a
+            // queued follow-up running on main, another device's turn, a
+            // dropped stream, main out of reach). Same model as the Mac.
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let status = conversation.turnStatus(now: context.date)
+                // Out of reach with no turn involved is the host's banner to
+                // say, when it has one; a reply that may still be running
+                // keeps its line.
+                let saidByHost = hostShowsUnreachable && (status.kind == .offline || status.kind == .reconnecting) && status.requestId == nil
+                if status.isActive && !conversation.isStreamingHere && !saidByHost {
+                    // Left-aligned with the conversation, not centered.
+                    ChatTurnStatusLine(status: status)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if conversation.thread == .supervisor && !conversation.isReadOnly {
+                SupervisorChatPulseBar(
+                    waitingCount: pendingPulseApprovals.count,
+                    workingAgentsCount: workingDispatchedAgentsCount,
+                    onTapWaiting: { showingWaitingPulseSheet = true },
+                    onTapAgents: { showingAgentsPulseSheet = true }
+                )
+                if composerAccessory == nil,
+                   conversation.focusedCardID == nil,
+                   let focusedKey = conversation.focusedThreadKey {
+                    StandaloneAgentReplyChip(
+                        agentTitle: standaloneReplyAgentTitle(forKey: focusedKey),
+                        onClear: {
+                            conversation.focusedThreadKey = nil
+                            conversation.saveComposerState()
+                        }
+                    )
+                }
+            }
+            if !conversation.queuedSubmissions.isEmpty { queuedSubmissionsTray }
             if !conversation.draftAttachments.isEmpty { attachmentStrip }
             if isPreparingImages { ProgressView("Preparing images…").font(.caption) }
             if let attachmentError {
@@ -568,6 +843,7 @@ struct ChatConversationView: View {
                     .accessibilityIdentifier("chat-attachment-error")
             }
             if let error = dictation.error { Text(error).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("chat-dictation-error") }
+            if conversation.isBusy && canSend { busySendChoice }
             composerBar
             }
         }
@@ -577,12 +853,15 @@ struct ChatConversationView: View {
     // the microphone and Send. Glass belongs to the pill, not each button.
     @ViewBuilder
     private var composerBar: some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.composerRadius + 4, style: .continuous)
         let pill = composerLayout {
             attachmentMenu.buttonStyle(.plain).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
             composerField
             dictationButton.buttonStyle(.plain).foregroundStyle(dictation.isListening ? Theme.alert : Theme.muted)
                 .frame(width: 44, height: 44)
+            if supportsVoice {
+                voiceButton.buttonStyle(.plain).frame(width: 44, height: 44)
+            }
             sendButton.buttonStyle(.plain).frame(width: 44, height: 44)
         }
         .padding(.horizontal, 4).padding(.vertical, 2)
@@ -590,8 +869,8 @@ struct ChatConversationView: View {
             if #available(iOS 26, *) {
                 pill.glassEffect(.regular, in: shape)
             } else {
-                pill.background(.background.secondary, in: shape)
-                    .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: 1))
+                pill.background(Theme.surface, in: shape)
+                    .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: Theme.hairlineWidth))
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -604,24 +883,99 @@ struct ChatConversationView: View {
                        rightToLeft: layoutDirection == .rightToLeft)
     }
 
+    // The hub runs voice; a phone-only agent and read-only web chats have none.
+    // The hub records voice turns in the main Supervisor conversation only, so
+    // voice is offered only there, where the spoken turns will appear.
+    private var supportsVoice: Bool {
+        conversation.thread == .supervisor && conversation.conversationID == "main"
+            && !conversation.isReadOnly && !model.isOnPhone
+    }
+
+    private func stopVoice() {
+        pendingVoiceStart = nil
+        voice?.stop()
+    }
+
+    private func startVoice() {
+        voiceNote = nil
+        voice?.dismissMessage()
+        dictation.stop()
+        composerFocused = false
+        let attempt = UUID()
+        pendingVoiceStart = attempt
+        let identity = conversation.identity
+        Task {
+            let allowed = await VoiceAudio.requestPermission()
+            // Leaving the chat, switching chats, dictating, backgrounding or
+            // Stop while permission was pending must not start recording.
+            guard pendingVoiceStart == attempt, conversation.identity == identity, scenePhase == .active else { return }
+            pendingVoiceStart = nil
+            guard allowed else {
+                voiceNote = "Voice needs the microphone. Allow it in Settings › OpenAGI."
+                return
+            }
+            let session = voice ?? VoiceSession(server: model.credentials.server, token: model.credentials.token, audio: VoiceAudio())
+            session.onTurnSaved = { [conversation] in Task { await conversation.refresh() } }
+            session.setFocus(voiceFocus)
+            voice = session
+            session.handsFree(true)
+        }
+    }
+
+    // The item the composer names: a decision, or a coding thread asked
+    // about from its detail view. Voice hears "this" the same way.
+    private var voiceFocus: VoiceFocus {
+        VoiceFocus(threadKey: conversation.focusedCardID == nil ? conversation.focusedThreadKey : nil,
+                   questionId: conversation.focusedCardID)
+    }
+
+    private var voiceActive: Bool { (voice?.status.phase ?? .idle) != .idle || pendingVoiceStart != nil }
+    private var showsVoiceBar: Bool {
+        pendingVoiceStart != nil || SupervisorVoiceBar.shows(status: voice?.status ?? VoiceStatus(), note: voiceNote)
+    }
+
+    // One composer icon starts and stops voice, so voice never costs the
+    // chat a full-width row. Live, it turns into a filled Stop in the alert
+    // colour, and VoiceOver hears the state ("Listening").
+    private var voiceButton: some View {
+        Button {
+            if voiceActive { stopVoice() } else { startVoice() }
+        } label: {
+            composerIcon(voiceActive ? "stop.fill" : "waveform")
+                .background {
+                    if voiceActive { Circle().fill(Theme.alert.opacity(0.16)).frame(width: 34, height: 34) }
+                }
+        }
+        .foregroundStyle(voiceActive ? Theme.alert : Theme.live)
+        .accessibilityLabel(voiceActive ? "Stop voice" : "Talk with Supervisor")
+        .accessibilityValue(SupervisorVoiceBar.stateLabel(voice?.status ?? VoiceStatus()) ?? (pendingVoiceStart != nil ? "Starting" : ""))
+        .accessibilityHint(voiceActive
+            ? "Ends the spoken conversation with Supervisor."
+            : "Starts a spoken conversation with Supervisor. Your words and replies are saved in this chat.")
+        .accessibilityIdentifier(voiceActive ? "supervisor-voice-stop" : "supervisor-voice-start")
+    }
+
     private var dictationButton: some View {
         Button {
             if dictation.isListening || dictation.isStarting { dictation.stop() }
             else {
                 composerFocused = false
+                stopVoice()
                 Task { await dictation.start(draft: conversation.draft) { text in conversation.draft = text } }
             }
         } label: { composerIcon(dictation.isListening ? "stop.fill" : "mic") }
         .accessibilityLabel(dictation.isListening || dictation.isStarting ? "Stop dictation" : "Dictate message")
         .accessibilityValue(dictation.isListening ? "Listening" : "")
         .accessibilityHint("Dictation appears in the message field. Review it before sending.")
-        .disabled(conversation.isSending)
         .accessibilityIdentifier("chat-dictation")
     }
 
     private var attachmentMenu: some View {
         Menu {
             Button("Photo Library", systemImage: "photo.on.rectangle") { showingPhotos = true }
+            Button("Paste Image", systemImage: "doc.on.clipboard") {
+                Task { await pasteImagesFromClipboard() }
+            }
             Button("Choose Image File", systemImage: "folder") { showingFiles = true }
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--ui-attachment-fixture") {
@@ -635,6 +989,233 @@ struct ChatConversationView: View {
         .menuIndicator(.hidden)
         .accessibilityIdentifier("chat-attach")
         .disabled(isPreparingImages || conversation.draftAttachments.count >= ChatAttachment.maximumCount)
+    }
+
+    // Messages sent while a reply runs. Each row: Edit (inline; Save never
+    // sends), Send now (interrupts the running reply, then sends this next)
+    // and Remove. The status line says only what main confirmed.
+    private var queuedSubmissionsTray: some View {
+        let items = conversation.queuedSubmissions
+        let editing = conversation.editingQueuedID != nil
+        let open = ChatQueueTray.isOpen(choice: queueOpen, count: items.count, editing: editing)
+        let collapsedHint = ChatQueueTray.collapsedHint(count: items.count, open: open, editing: editing)
+        let boundedMaxHeight = min(queueMaxHeight, 200)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { queueOpen = !open }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock").font(.footnote).foregroundStyle(Theme.live)
+                    Text(ChatQueueTray.title(count: items.count, editing: editing && items.first?.id == conversation.editingQueuedID))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    if let collapsedHint {
+                        Text("· \(collapsedHint)")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    } else if !open, let next = items.first {
+                        Text(next.text)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .rotationEffect(.degrees(open ? 0 : 180))
+                }
+                .padding(.horizontal, open ? 2 : 12)
+                .frame(minHeight: open ? 36 : 40)
+                .background {
+                    if !open {
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .fill(Theme.surface)
+                    }
+                }
+                .overlay {
+                    if !open {
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(editing)
+            .accessibilityLabel(ChatQueueTray.title(count: items.count, editing: false))
+            .accessibilityValue(open ? "Shown" : "Hidden")
+            .accessibilityHint(open ? "Folds the queue" : "Shows each queued message")
+            .accessibilityIdentifier("chat-queue-toggle")
+            if open {
+                if let running = conversation.hubRunning, running.mine != true {
+                    Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("chat-queue-running")
+                }
+                // Capped and scrolling: the conversation and the composer
+                // always keep their room.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if conversation.editingQueuedID == item.id {
+                                queuedEditor(item)
+                            } else {
+                                queuedRow(item, position: index + 1, of: items.count)
+                            }
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { queueContentHeight = $0 }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(max(queueContentHeight, 1), boundedMaxHeight))
+            }
+        }
+        .padding(.horizontal, 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat-queue")
+    }
+
+    private func queuedRow(_ item: QueuedChatSubmission, position: Int, of total: Int) -> some View {
+        let canSendNow = conversation.canSendQueuedNow(id: item.id)
+        let sendNowLabel = conversation.isSending ? "Interrupt & send" : "Send now"
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Group {
+                    if item.sendNow == .requesting { ProgressView().controlSize(.mini) }
+                    else { Image(systemName: item.sendNow == nil ? "clock" : "arrow.up.to.line") }
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.live)
+                .accessibilityHidden(true)
+                Text(item.text)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("Queued message \(position) of \(total): \(item.text)")
+                    .accessibilityIdentifier("chat-queued-text")
+                if !item.attachments.isEmpty {
+                    Text("\(item.attachments.count) img")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                }
+                Button {
+                    if conversation.beginEditingQueued(id: item.id) { queuedEditFocused = true }
+                } label: {
+                    Text("Edit").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Theme.live)
+                .buttonStyle(.plain)
+                .disabled(conversation.editingQueuedID != nil || item.origin?.heldBy != nil)
+                .accessibilityLabel("Edit queued message")
+                .accessibilityIdentifier("chat-queued-edit")
+                Button {
+                    Task { await conversation.sendQueuedNow(id: item.id) }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.body)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(canSendNow ? Theme.live : Theme.muted)
+                .disabled(!canSendNow)
+                .accessibilityLabel(conversation.isSending ? "Interrupt reply and send this now" : "Send this next")
+                .accessibilityIdentifier("chat-queued-send-now")
+                .help(sendNowLabel)
+                Button {
+                    conversation.removeQueuedSubmission(id: item.id)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(item.origin?.heldBy != nil)
+                .accessibilityLabel("Remove queued message")
+                .accessibilityIdentifier("chat-queued-remove")
+            }
+            if let origin = item.origin {
+                // Where this message is on the hub's shared queue.
+                let notes = [
+                    origin.mine ? nil : "From \(origin.sourceName ?? "another device")",
+                    origin.heldBy.map { "Being edited on \($0)" },
+                    origin.pendingUpload && origin.error == nil
+                        ? (origin.uploadAttempted ? "Checking whether main got this; Edit opens once it answers" : "Not on main yet; sends when connected") : nil
+                ].compactMap { $0 }
+                if !notes.isEmpty {
+                    Text(notes.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .accessibilityIdentifier("chat-queued-origin")
+                }
+                if let error = origin.error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(Theme.caution)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("chat-queued-error")
+                }
+            }
+            if let state = item.sendNow {
+                Text(state.label)
+                    .font(.caption)
+                    .foregroundStyle(state.isError ? Theme.caution : Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("chat-queued-status")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.edge, lineWidth: 1))
+        // Each control stays its own element, so VoiceOver, Voice Control
+        // ("Tap Edit") and Full Keyboard Access reach every one.
+        .accessibilityElement(children: .contain)
+    }
+
+    // Inline editor. Return adds a line; only Save changes the message, and
+    // Save never sends it -- the queue continues by itself afterwards.
+    private func queuedEditor(_ item: QueuedChatSubmission) -> some View {
+        @Bindable var conversation = conversation
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Queued message", text: $conversation.queuedEditDraft, axis: .vertical)
+                .font(Theme.Typography.caption)
+                .lineLimit(1...6)
+                .focused($queuedEditFocused)
+                .accessibilityLabel("Edit queued message")
+                .accessibilityIdentifier("chat-queued-edit-field")
+            HStack {
+                Text("The queue waits here until you save.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                Spacer()
+                Button("Cancel", role: .cancel) {
+                    conversation.cancelQueuedEdit()
+                    queuedEditFocused = false
+                }
+                .font(.caption.weight(.semibold))
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("chat-queued-cancel")
+                Button("Save") {
+                    if conversation.saveQueuedEdit() { queuedEditFocused = false }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.live)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(conversation.queuedEditDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && item.attachments.isEmpty)
+                .accessibilityHint("Saves the change. It does not send.")
+                .accessibilityIdentifier("chat-queued-save")
+            }
+        }
+        .padding(10)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.live.opacity(0.6), lineWidth: 1))
     }
 
     private var attachmentStrip: some View {
@@ -658,7 +1239,7 @@ struct ChatConversationView: View {
 
     private func appendImages(_ images: [ChatAttachment]) {
         guard conversation.draftAttachments.count + images.count <= ChatAttachment.maximumCount else {
-            attachmentError = "Attach up to four images per message."
+            attachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
             return
         }
         conversation.draftAttachments.append(contentsOf: images)
@@ -687,11 +1268,38 @@ struct ChatConversationView: View {
         do {
             let urls = try result.get()
             guard urls.count + conversation.draftAttachments.count <= ChatAttachment.maximumCount else {
-                attachmentError = "Attach up to four images per message."
+                attachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
                 return
             }
             var prepared: [ChatAttachment] = []
             for url in urls { prepared.append(try await ChatAttachmentPreparation.file(url)) }
+            appendImages(prepared)
+        } catch { attachmentError = error.localizedDescription }
+    }
+
+    private func pasteImagesFromClipboard() async {
+        guard !isPreparingImages else { return }
+        let remaining = ChatAttachment.maximumCount - conversation.draftAttachments.count
+        guard remaining > 0 else {
+            attachmentError = "Attach up to \(ChatAttachment.maximumCount) images per message."
+            return
+        }
+        let rawImages: [UIImage] = UIPasteboard.general.images ?? (UIPasteboard.general.image.map { [$0] } ?? [])
+        guard !rawImages.isEmpty else {
+            attachmentError = "Clipboard doesn't contain an image."
+            return
+        }
+        isPreparingImages = true
+        attachmentError = nil
+        defer { isPreparingImages = false }
+        do {
+            var prepared: [ChatAttachment] = []
+            for img in rawImages.prefix(remaining) {
+                guard let rawData = img.pngData() ?? img.jpegData(compressionQuality: 0.9) else {
+                    throw ChatAttachmentPreparation.Failure.unreadable
+                }
+                prepared.append(try await ChatAttachmentPreparation.prepare(rawData, name: "Pasted image.jpg"))
+            }
             appendImages(prepared)
         } catch { attachmentError = error.localizedDescription }
     }
@@ -723,8 +1331,31 @@ struct ChatConversationView: View {
             .accessibilityIdentifier("chat-composer")
     }
 
+    // While a reply runs: what Send will do (the Settings preference) and the
+    // other choice for this one message.
+    private var busySendChoice: some View {
+        let preference = BusySendBehavior(rawValue: busySendPreference) ?? .default
+        return HStack(spacing: 8) {
+            Text(preference == .queue ? "A reply is running. Send queues this." : "A reply is running. Send stops it and sends this next.")
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(preference.other == .sendNow ? "Send anyway" : "Queue instead") {
+                sendDraft(override: preference.other)
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .tint(preference.other == .sendNow ? Theme.alert : Theme.live)
+            .accessibilityHint(preference.other == .sendNow
+                ? "Stops the current reply and sends this next. An action already running finishes; nothing is undone."
+                : "Waits until the current reply and earlier queued messages finish.")
+            .accessibilityIdentifier("chat-send-other")
+        }
+        .padding(.horizontal, 16)
+    }
+
     private var sendButton: some View {
-        Button(action: sendDraft) {
+        Button { sendDraft() } label: {
             Image(systemName: "arrow.up")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(canSend ? Color(uiColor: .systemBackground) : Theme.muted)
@@ -733,8 +1364,14 @@ struct ChatConversationView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(.circle)
         }
-            .accessibilityLabel("Send")
+            .accessibilityLabel(conversation.isBusy ? conversation.busySendBehavior.busyLabel : "Send")
             .disabled(!canSend)
+            .contextMenu {
+                if conversation.isBusy && canSend {
+                    Button("Queue message", systemImage: "clock") { sendDraft(override: .queue) }
+                    Button("Send anyway", systemImage: "arrow.up.to.line") { sendDraft(override: .sendNow) }
+                }
+            }
             .accessibilityIdentifier("chat-send")
     }
 
@@ -747,14 +1384,75 @@ struct ChatConversationView: View {
             .contentShape(.rect)
     }
 
-    private func sendDraft() {
+    private func sendDraft(override: BusySendBehavior? = nil) {
         guard canSend else { return }
         dictation.stop()
-        if conversation.submitDraft() { isPinnedToBottom = true }
+        if conversation.submitDraft(override: override) { isPinnedToBottom = true }
     }
 
     private var canSend: Bool {
         conversation.canSubmitDraft && !isPreparingImages
+    }
+
+    // MARK: - Supervisor Chat Pulse & Dispatched Agents
+
+    private var liveFleetThreads: [FleetThread] {
+        model.latestFleetState?.snapshot?.threads ?? []
+    }
+
+    private var pendingPulseApprovals: [PendingApprovalPulseItem] {
+        guard conversation.thread == .supervisor, !conversation.isReadOnly else { return [] }
+        return SupervisorChatPulseParser.unrespondedApprovals(
+            in: messages,
+            queuedTexts: conversation.queuedSubmissions.map(\.text)
+        )
+    }
+
+    private var dispatchedAgentEntries: [DispatchedAgentEntry] {
+        guard conversation.thread == .supervisor else { return [] }
+        return SupervisorChatPulseParser.dispatchedAgents(in: messages)
+    }
+
+    private var workingDispatchedAgentsCount: Int {
+        dispatchedAgentEntries.reduce(0) { count, entry in
+            let presentation = DispatchedAgentPresentation.resolve(
+                ref: entry.ref,
+                threads: liveFleetThreads,
+                hierarchy: model.latestFleetHierarchy
+            )
+            return count + (presentation.isWorking ? 1 : 0)
+        }
+    }
+
+    private func openDispatchedAgent(_ thread: FleetThread) {
+        if let onOpenAgentThread {
+            onOpenAgentThread(thread)
+        } else {
+            directAgentRoute = DirectAgentRoute(thread: thread)
+        }
+    }
+
+    private func replyToDispatchedAgent(_ ref: DispatchedAgentRef) {
+        if let onReplyToAgent {
+            onReplyToAgent(ref)
+        } else {
+            conversation.focusedCardID = nil
+            conversation.focusedThreadKey = ref.threadKey
+            conversation.saveComposerState()
+            conversation.requestComposerFocus()
+        }
+    }
+
+    private func standaloneReplyAgentTitle(forKey key: String) -> String {
+        if let live = liveFleetThreads.first(where: { $0.key == key }) {
+            return SupervisorFormat.name(live)
+        }
+        if let entry = dispatchedAgentEntries.first(where: { $0.ref.threadKey == key }),
+           let title = entry.ref.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            return title
+        }
+        return SupervisorFormat.formatOpaqueKey(key)
     }
 }
 
@@ -778,11 +1476,30 @@ enum ChatRetry {
     static func target(failedID: UUID, in messages: [ChatMessage], isSending: Bool) -> (index: Int, userText: String, attachments: [ChatAttachment])? {
         guard !isSending,
               let index = messages.firstIndex(where: { $0.id == failedID }),
-              messages[index].isFailed && messages[index].retrySafe,
+              (messages[index].isFailed || messages[index].deliveryUnknown) && messages[index].retrySafe,
               let user = messages[..<index].last(where: { $0.role == .user }),
               user.attachments.allSatisfy({ $0.data != nil })
         else { return nil }
         return (index, user.text, user.attachments)
+    }
+
+    enum BudgetResend: Equatable {
+        case send(text: String, attachments: [ChatAttachment])
+        case attachmentsUnavailable
+        case nothingToResend
+    }
+
+    // "+$10 & retry" for a reply that is not retry-safe: re-send the user
+    // turn immediately before the blocked reply, attachments included. Never
+    // search further back -- that would re-send an older, different request.
+    static func budgetResend(failedID: UUID, in messages: [ChatMessage]) -> BudgetResend {
+        guard let index = messages.firstIndex(where: { $0.id == failedID }),
+              let user = messages[..<index].last(where: { $0.role == .user })
+        else { return .nothingToResend }
+        guard user.attachments.allSatisfy({ $0.data != nil }) else { return .attachmentsUnavailable }
+        guard !user.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !user.attachments.isEmpty
+        else { return .nothingToResend }
+        return .send(text: user.text, attachments: user.attachments)
     }
 }
 
@@ -796,6 +1513,8 @@ enum ChatErrorCopy {
         switch error {
         case .imagesUnsupported:
             return "Update OpenAGI on your main server to send images. The images were not sent without their content."
+        case .invalidImages(let detail):
+            return detail
         case .agentHostDisabled:
             return "OpenAGI can't reply -- no agent host is configured on this daemon. Open its dashboard and finish setup, then try again."
         case .unauthorized:
@@ -806,7 +1525,10 @@ enum ChatErrorCopy {
             return "This chat feature isn't available on the server. Check its OpenAGI version, then refresh. Your saved connection was kept."
         case .conflict:
             return "The server couldn't accept this turn yet. Refresh the conversation before sending again."
-        case .server(let status):
+        case .server(let status, let message):
+            if let clean = message?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+                return "The server returned error \(status): \(clean). Check the conversation before sending again."
+            }
             return "The server returned error \(status). Check the conversation before sending again."
         case .malformedResponse:
             return "The server returned an unexpected chat response. Check its OpenAGI version, then refresh the conversation."
@@ -820,48 +1542,186 @@ enum ChatErrorCopy {
 // is plain text on the page, full width, like a document. While a reply
 // streams, a working line says what the agent is doing. A failed reply is
 // plain `alert` text (the app's own copy, never run through Markdown).
+enum ApprovalCodePrompt {
+    static func extractCode(from text: String) -> String? {
+        ApprovalCodeParser.extractFirstCode(from: text)
+    }
+
+    static func extractAll(from text: String) -> [ApprovalCodePromptItem] {
+        ApprovalCodeParser.extractAll(from: text)
+    }
+}
+
+private struct ChatConfirmationCodeBar: View {
+    let items: [ApprovalCodePromptItem]
+    let conversation: ChatConversation
+
+    var body: some View {
+        if !conversation.isSending && !items.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+                if items.count > 1 {
+                    HStack(spacing: Theme.Spacing.x2) {
+                        Button {
+                            Task { await conversation.send(ApprovalCodeParser.approveAllCommand(for: items)) }
+                        } label: {
+                            Label("Approve all (\(items.count))", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .background(Theme.ink, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-yes-all")
+
+                        Button {
+                            Task { await conversation.send(ApprovalCodeParser.cancelAllCommand(for: items)) }
+                        } label: {
+                            Text("Cancel all")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .foregroundStyle(Theme.ink)
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-no-all")
+                    }
+                }
+
+                ForEach(items) { item in
+                    HStack(spacing: Theme.Spacing.x2) {
+                        Button {
+                            Task { await conversation.send("yes \(item.code)") }
+                        } label: {
+                            Label(items.count == 1 ? item.approveTitle : item.approveTitle, systemImage: "checkmark.circle.fill")
+                                .font(items.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, items.count == 1 ? 14 : 12)
+                                .padding(.vertical, items.count == 1 ? 8 : 6)
+                                .foregroundStyle(items.count == 1 ? Color(uiColor: .systemBackground) : Theme.ink)
+                                .background(
+                                    items.count == 1 ? Theme.ink : Theme.edge.opacity(0.18),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-yes-\(item.code)")
+
+                        Button {
+                            Task { await conversation.send("no \(item.code)") }
+                        } label: {
+                            Text(items.count == 1 ? "Cancel" : "Cancel \(item.code)")
+                                .font(items.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                                .padding(.horizontal, items.count == 1 ? 14 : 10)
+                                .padding(.vertical, items.count == 1 ? 8 : 6)
+                                .foregroundStyle(Theme.ink)
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-confirm-no-\(item.code)")
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
 private struct MessageBubbleRow: View {
     @Environment(\.chatFont) private var chatFont
+    @Environment(\.chatFontSize) private var chatFontSize
+    @State private var isExpanded = false
     let message: ChatMessage
-    let maxContainerWidth: CGFloat
     var showsActions = false
+
+    private var cleanedText: String {
+        let unwrapped = ChatMessageDisplay.unwrapSystemWrappers(message.text)
+        return unwrapped.isEmpty ? message.text : unwrapped
+    }
 
     var body: some View {
         if message.role == .user {
-            HStack {
-                Spacer(minLength: Theme.Spacing.x8)
-                IntrinsicBubbleLayout(maxWidth: max(0, maxContainerWidth - 2 * Theme.gutter) * 0.78) {
-                    userBubble
-                }
-            }
+            userCard
         } else {
             reply
         }
     }
 
-    private var userBubble: some View {
-        Text(message.text)
-            .font(chatFont)
-            .foregroundStyle(Theme.ink)
-            .textSelection(.enabled)
-            .lineLimit(nil)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, Theme.Spacing.x4)
-            .padding(.vertical, Theme.Spacing.x3)
-            .background(Color(uiColor: .tertiarySystemFill), in: .rect(cornerRadius: 20, style: .continuous))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("chat-bubble-user")
-            .contextMenu { copyButton }
+    private var userCard: some View {
+        let fullText = cleanedText
+        let isCollapsible = ChatMessageDisplay.shouldCollapseUserMessage(fullText)
+        let isCollapsed = isCollapsible && !isExpanded
+        let shownText = isCollapsed ? ChatMessageDisplay.collapsedPreview(fullText) : fullText
+        let lineSpacing = MarkdownMetrics.lineSpacing(chatFontSize)
+
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+            Text(shownText)
+                .font(chatFont)
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(lineSpacing)
+                .textSelection(.enabled)
+                .lineLimit(isCollapsed ? ChatMessageDisplay.collapsedLineLimit + 1 : nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isCollapsible {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isExpanded ? "Show less" : "Show more")
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat-user-message-toggle")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.x4)
+        .padding(.vertical, Theme.Spacing.x3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat-bubble-user")
+        .contextMenu { copyButton }
     }
 
     private var reply: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+        let displayText = cleanedText
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
             if message.isFailed {
-                Text(message.text)
+                Text(displayText)
                     .font(chatFont)
                     .foregroundStyle(Theme.alert)
-            } else if !message.text.isEmpty {
-                MarkdownContent(blocks: MarkdownParser.parse(message.text))
+                    .accessibilityIdentifier("chat-send-failed")
+            } else if message.deliveryUnknown {
+                // Not a failure: sent, and being checked against OpenAGI.
+                Label(displayText, systemImage: "clock.arrow.circlepath")
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityIdentifier("chat-delivery-unknown")
+            } else {
+                // The tools it used, one quiet row above the text. While it
+                // streams, the step running now is the working line's, not
+                // the row's.
+                let finished = ChatToolSummary.finishedSteps(message)
+                if !finished.isEmpty { ChatToolsRow(steps: finished) }
+                if !displayText.isEmpty {
+                    MarkdownContent(blocks: MarkdownParser.parse(displayText))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             if message.isStreaming {
                 ChatWorkingLine(text: message.activity ?? "Thinking")
@@ -878,15 +1738,16 @@ private struct MessageBubbleRow: View {
 
     // Copy and Share under the newest reply.
     private var actions: some View {
-        HStack(spacing: Theme.Spacing.x1) {
+        let copyText = cleanedText
+        return HStack(spacing: Theme.Spacing.x1) {
             Button {
-                UIPasteboard.general.string = message.text
+                UIPasteboard.general.string = copyText
             } label: {
                 Image(systemName: "doc.on.doc").frame(width: 36, height: 36)
             }
             .accessibilityLabel("Copy reply")
             .accessibilityIdentifier("chat-reply-copy")
-            ShareLink(item: message.text) {
+            ShareLink(item: copyText) {
                 Image(systemName: "square.and.arrow.up").frame(width: 36, height: 36)
             }
             .accessibilityLabel("Share reply")
@@ -898,11 +1759,43 @@ private struct MessageBubbleRow: View {
     }
 
     private var copyButton: some View {
-        Button {
-            UIPasteboard.general.string = message.text
+        let copyText = cleanedText
+        return Button {
+            UIPasteboard.general.string = copyText
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
+    }
+}
+
+// Where the current Supervisor turn stands when no reply streams here
+// (SupervisorTurnStatus, shared with the Mac).
+struct ChatTurnStatusLine: View {
+    let status: SupervisorTurnStatus
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.x2) {
+            if status.showsSpinner {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: status.kind == .offline ? "wifi.slash" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.alert)
+                    .font(.caption)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status.headline)
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(status.kind == .stalled || status.kind == .offline ? Theme.alert : Theme.muted)
+                if let detail = status.detail {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Supervisor: \(status.headline)\(status.detail.map { ". " + $0 } ?? "")")
+        .accessibilityIdentifier("chat-turn-status")
     }
 }
 
@@ -929,6 +1822,7 @@ struct ChatWorkingLine: View {
 // do and why. Review opens the same detail the Inbox uses, where Approve and
 // Deny live with their full result handling.
 struct ChatApprovalCard: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let action: PendingAction
     let onReview: () -> Void
     var onHide: () -> Void = {}
@@ -945,20 +1839,23 @@ struct ChatApprovalCard: View {
                 Text(reason)
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(5)
+                    // At accessibility sizes five lines cut the context
+                    // before Review; there it reads in full.
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 5)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             // Two equal pills, the decision on the trailing side. Hide only
             // puts the card away here; the approval waits in the Inbox.
             HStack(spacing: Theme.Spacing.x3) {
                 Button(action: onHide) {
-                    Text("Hide").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 48)
+                    Text("Hide").font(.body.weight(.semibold)).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 48)
                         .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
                         .contentShape(Capsule())
                 }
                 .foregroundStyle(Theme.ink)
                 .accessibilityIdentifier("chat-approval-hide-\(action.id)")
                 Button(action: onReview) {
-                    Text("Review").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 48)
+                    Text("Review").font(.body.weight(.semibold)).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 48)
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .background(Theme.ink, in: Capsule())
                         .contentShape(Capsule())
@@ -1013,26 +1910,6 @@ struct ChatHomeSuggestion: Identifiable {
     ]
 }
 
-// Measure short replies at their natural width, then cap longer content at
-// the available column width. A maxWidth frame around Text can stretch a
-// one-word reply on an expanded display.
-private struct IntrinsicBubbleLayout: Layout {
-    var maxWidth: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let width = min(maxWidth, proposal.width ?? maxWidth, content.sizeThatFits(.unspecified).width)
-        let size = content.sizeThatFits(.init(width: width, height: nil))
-        return CGSize(width: width, height: size.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
-                             proposal: .init(width: bounds.width, height: bounds.height))
-    }
-}
-
-
 struct ChatScrollGeometry: Equatable {
     let contentHeight: CGFloat
     let viewportHeight: CGFloat
@@ -1044,5 +1921,130 @@ struct ChatScrollGeometry: Equatable {
         // Bottom alignment and rubber-banding can produce negative offsets
         // even when the entire conversation fits in the visible viewport.
         return maximumOffset == 0 || offset >= maximumOffset - 60
+    }
+}
+
+enum BudgetLimitPrompt {
+    static func isBudgetExceeded(_ message: ChatMessage) -> Bool {
+        guard message.role == .assistant, !message.isStreaming else { return false }
+        let lower = message.text.lowercased()
+        return lower.contains("daily budget exceeded") || lower.contains("daily budget reached")
+    }
+}
+
+private struct ChatBudgetExceededBar: View {
+    @Environment(AppModel.self) private var model
+    let message: ChatMessage
+    let conversation: ChatConversation
+    let onOpenBudgetSettings: () -> Void
+    @State private var isWorking = false
+    @State private var showingCustomPrompt = false
+    @State private var customAmountText = "50"
+    @State private var note: (text: String, isError: Bool)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await addAndRetry(amount: 10, retryTurn: true) }
+                    } label: {
+                        Label("+$10 & retry", systemImage: "plus.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isWorking || conversation.isSending)
+                    .accessibilityIdentifier("chat-budget-add-10")
+
+                    Button {
+                        Task { await addAndRetry(amount: 25, retryTurn: true) }
+                    } label: {
+                        Text("+$25 & retry")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isWorking || conversation.isSending)
+                    .accessibilityIdentifier("chat-budget-add-25")
+
+                    Button {
+                        showingCustomPrompt = true
+                    } label: {
+                        Text("+$$$…")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isWorking || conversation.isSending)
+                    .accessibilityIdentifier("chat-budget-add-custom")
+
+                    Button("Settings", action: onOpenBudgetSettings)
+                        .font(.footnote.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .disabled(isWorking)
+                        .accessibilityIdentifier("chat-budget-open")
+                }
+            }
+            if let note {
+                Text(note.text)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(note.isError ? Theme.alert : Theme.live)
+            }
+        }
+        .padding(.top, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat-budget-exceeded-bar")
+        .alert("Add extra budget for today", isPresented: $showingCustomPrompt) {
+            TextField("Amount in USD (e.g. 50)", text: $customAmountText)
+                .keyboardType(.decimalPad)
+            Button("Add & retry") {
+                if let amount = parsedCustomAmount() {
+                    Task { await addAndRetry(amount: amount, retryTurn: true) }
+                }
+            }
+            Button("Add only") {
+                if let amount = parsedCustomAmount() {
+                    Task { await addAndRetry(amount: amount, retryTurn: false) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Adds immediate headroom for today without permanently changing tomorrow's daily cap.")
+        }
+    }
+
+    private func parsedCustomAmount() -> Double? {
+        let cleaned = customAmountText
+            .replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: "+", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let amount = Double(cleaned), amount >= 0.5, amount <= 10000 else {
+            note = ("Enter an amount between $0.50 and $10,000.", true)
+            return nil
+        }
+        return amount
+    }
+
+    private func addAndRetry(amount: Double, retryTurn: Bool) async {
+        isWorking = true
+        note = nil
+        defer { isWorking = false }
+        do {
+            let updated = try await model.client.updateBudget(BudgetUpdate(addUsdToday: amount))
+            note = (String(format: "Added +$%.2f today ($%.2f remaining).", amount, max(0, updated.remainingUsd)), false)
+            guard retryTurn else { return }
+            if message.isFailed && message.retrySafe {
+                await conversation.retry(message)
+            } else {
+                switch ChatRetry.budgetResend(failedID: message.id, in: conversation.messages) {
+                case .send(let text, let attachments):
+                    await conversation.send(text, attachments: attachments)
+                case .attachmentsUnavailable:
+                    note = ("Budget added, but the images in that message can't be re-sent. Attach them again and send.", true)
+                case .nothingToResend:
+                    break
+                }
+            }
+        } catch {
+            note = (BudgetSettingsErrorCopy.saveMessage(for: error), true)
+        }
     }
 }

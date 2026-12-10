@@ -25,8 +25,112 @@ public struct ConversationCatalog: Codable, Sendable {
     public let conversations: [ConversationSummary]
 }
 
-// One stored turn, user or assistant text only -- the daemon never sends
-// tool calls on this route. `sourceName` is the device that sent a user turn
+// An agent session dispatched or nudged by a Supervisor turn. Decoded leniently
+// so an older daemon, missing optional fields, or malformed entries never break
+// the surrounding chat message.
+public struct DispatchedAgentRef: Codable, Sendable, Equatable, Identifiable {
+    public let threadKey: String
+    public let title: String?
+    public let project: String?
+    public let host: String?
+    public let action: String?
+    public let state: String?
+    public let at: Date?
+
+    public var id: String { threadKey }
+
+    public init(
+        threadKey: String,
+        title: String? = nil,
+        project: String? = nil,
+        host: String? = nil,
+        action: String? = nil,
+        state: String? = nil,
+        at: Date? = nil
+    ) {
+        self.threadKey = threadKey
+        self.title = title
+        self.project = project
+        self.host = host
+        self.action = action
+        self.state = state
+        self.at = at
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case threadKey
+        case threadKeySnake = "thread_key"
+        case title
+        case project
+        case host
+        case action
+        case state
+        case at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawKey = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .threadKey)) ?? nil)
+            ?? Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .threadKeySnake)) ?? nil)
+        guard let threadKey = rawKey else {
+            throw DecodingError.dataCorruptedError(forKey: .threadKey, in: c, debugDescription: "Missing or empty threadKey")
+        }
+        self.threadKey = threadKey
+        self.title = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil)
+        self.project = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .project)) ?? nil)
+        self.host = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .host)) ?? nil)
+        self.action = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .action)) ?? nil)
+        self.state = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .state)) ?? nil)
+        self.at = Self.decodeLenientDate(from: c, forKey: .at)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(threadKey, forKey: .threadKey)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(project, forKey: .project)
+        try c.encodeIfPresent(host, forKey: .host)
+        try c.encodeIfPresent(action, forKey: .action)
+        try c.encodeIfPresent(state, forKey: .state)
+        try c.encodeIfPresent(at, forKey: .at)
+    }
+
+    private static func cleanString(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func decodeLenientDate(from container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Date? {
+        guard container.contains(key), (try? !container.decodeNil(forKey: key)) ?? false else {
+            return nil
+        }
+        if let rawString = try? container.decode(String.self, forKey: key) {
+            let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let frac = ISO8601DateFormatter()
+            frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = frac.date(from: trimmed) { return d }
+            let basic = ISO8601DateFormatter()
+            basic.formatOptions = [.withInternetDateTime]
+            if let d = basic.date(from: trimmed) { return d }
+            return nil
+        }
+        if let date = try? container.decode(Date.self, forKey: key) {
+            return date
+        }
+        if let epoch = try? container.decode(Double.self, forKey: key), epoch.isFinite, epoch > 0 {
+            let seconds = epoch > 100_000_000_000 ? epoch / 1000.0 : epoch
+            return Date(timeIntervalSince1970: seconds)
+        }
+        return nil
+    }
+}
+
+// One stored turn, user or assistant text -- plus, on a reply, the names of
+// the tools it used and whether each worked (never their arguments or
+// results). `sourceName` is the device that sent a user turn
 // ("Spencer's G2"), so the phone can say where a message came from when it
 // was not this phone.
 public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
@@ -41,8 +145,18 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let sourceNodeId: String?
     public let sourceName: String?
     public let attachments: [ChatAttachment]?
+    // The turn this line belongs to (mobile/PROTOCOL.md §3.1, "Recovering a
+    // turn"): a phone matches its own send and the reply to it by this.
+    public let requestId: String?
+    // "failed" on the record main stores when a turn could not finish.
+    public let status: String?
+    public let tools: [ConversationTool]?
+    // Coding agents dispatched or nudged during this Supervisor reply.
+    public let dispatchedAgents: [DispatchedAgentRef]?
 
-    public init(id: String, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil) {
+    public init(id: String, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
+                attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
+                tools: [ConversationTool]? = nil, dispatchedAgents: [DispatchedAgentRef]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -50,6 +164,103 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.sourceNodeId = sourceNodeId
         self.sourceName = sourceName
         self.attachments = attachments
+        self.requestId = requestId
+        self.status = status
+        self.tools = tools
+        self.dispatchedAgents = dispatchedAgents
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, tools, dispatchedAgents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        role = try c.decode(Role.self, forKey: .role)
+        text = try c.decode(String.self, forKey: .text)
+        at = try c.decode(Date.self, forKey: .at)
+        sourceNodeId = try? c.decodeIfPresent(String.self, forKey: .sourceNodeId)
+        sourceName = try? c.decodeIfPresent(String.self, forKey: .sourceName)
+        attachments = try? c.decodeIfPresent([ChatAttachment].self, forKey: .attachments)
+        requestId = try? c.decodeIfPresent(String.self, forKey: .requestId)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
+        tools = try? c.decodeIfPresent([ConversationTool].self, forKey: .tools)
+        if let rawAgents = (try? c.decodeIfPresent([Lenient<DispatchedAgentRef>].self, forKey: .dispatchedAgents)) ?? nil {
+            let valid = rawAgents.compactMap(\.value)
+            dispatchedAgents = valid.isEmpty ? nil : valid
+        } else {
+            dispatchedAgents = nil
+        }
+    }
+}
+
+public struct ConversationTool: Codable, Sendable, Equatable {
+    public let name: String
+    public let ok: Bool
+    // Queued for the owner's approval instead of running (`ok` is then false).
+    public let approval: Bool?
+    public init(name: String, ok: Bool, approval: Bool? = nil) {
+        self.name = name
+        self.ok = ok
+        self.approval = approval
+    }
+}
+
+// A turn main is still running in this thread with no client attached.
+/// GET /conversations/:thread/turns?ids=… (PROTOCOL.md §3.1): what main knows
+/// about each named turn. `state` is queued or running (still on main), done
+/// (its reply is in history), failed (a failure record), interrupted (a retry
+/// is a new turn), or unknown (never taken: safe to send again with the same
+/// id). `active` is every turn main is running in the thread.
+public struct TurnStates: Decodable, Sendable, Equatable {
+    public struct Turn: Decodable, Sendable, Equatable {
+        public let requestId: String
+        public let state: String
+        public let code: String?
+        public init(requestId: String, state: String, code: String? = nil) {
+            self.requestId = requestId
+            self.state = state
+            self.code = code
+        }
+    }
+    public let active: [InFlightTurn]
+    public let turns: [Turn]
+
+    public init(active: [InFlightTurn] = [], turns: [Turn] = []) {
+        self.active = active
+        self.turns = turns
+    }
+
+    private enum CodingKeys: String, CodingKey { case active, turns }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = (try? c.decode([InFlightTurn].self, forKey: .active)) ?? []
+        turns = (try? c.decode([Turn].self, forKey: .turns)) ?? []
+    }
+
+    public func state(of requestID: String) -> String? { turns.first { $0.requestId == requestID }?.state }
+}
+
+public struct InFlightTurn: Codable, Sendable, Equatable {
+    public let requestId: String
+    public let stage: String?
+    /// When main took the message (it may have waited in the queue first).
+    public let startedAt: Date?
+    /// When it began running; its last progress; the action running now.
+    /// Absent from mains older than per-turn status.
+    public let runningSince: Date?
+    public let updatedAt: Date?
+    public let tool: String?
+
+    public init(requestId: String, stage: String? = nil, startedAt: Date? = nil,
+                runningSince: Date? = nil, updatedAt: Date? = nil, tool: String? = nil) {
+        self.requestId = requestId
+        self.stage = stage
+        self.startedAt = startedAt
+        self.runningSince = runningSince
+        self.updatedAt = updatedAt
+        self.tool = tool
     }
 }
 
@@ -61,14 +272,18 @@ public struct ConversationPage: Decodable, Sendable, Equatable {
     public let thread: String?
     public let messages: [ConversationMessage]
     public let nextBefore: String?
+    // Turns still running (newest page only). nil from a main older than
+    // turn recovery, which cannot say: the phone then waits for the reply.
+    public let inFlight: [InFlightTurn]?
 
-    public init(thread: String?, messages: [ConversationMessage], nextBefore: String?) {
+    public init(thread: String?, messages: [ConversationMessage], nextBefore: String?, inFlight: [InFlightTurn]? = nil) {
         self.thread = thread
         self.messages = messages
         self.nextBefore = nextBefore
+        self.inFlight = inFlight
     }
 
-    private enum CodingKeys: String, CodingKey { case thread, messages, nextBefore }
+    private enum CodingKeys: String, CodingKey { case thread, messages, nextBefore, inFlight }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -76,6 +291,7 @@ public struct ConversationPage: Decodable, Sendable, Equatable {
         nextBefore = try? container.decodeIfPresent(String.self, forKey: .nextBefore)
         let raw = (try? container.decodeIfPresent([Lenient<ConversationMessage>].self, forKey: .messages)) ?? []
         messages = raw.compactMap(\.value)
+        inFlight = (try? container.decodeIfPresent([Lenient<InFlightTurn>].self, forKey: .inFlight))?.compactMap(\.value)
     }
 }
 

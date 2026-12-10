@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Platform-neutral Hub client, models and view-model logic. Builds and
+       tests on Linux, macOS and Windows so CI can cover it everywhere. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>OpenAGI.Core</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenAGI.Core.Tests" />
+  </ItemGroup>
+</Project>

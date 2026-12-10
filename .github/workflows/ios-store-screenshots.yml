@@ -1,0 +1,256 @@
+name: iOS App Store screenshots
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ios-store-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-screenshots:
+    name: App Store 1.2 screenshots (${{ matrix.label }})
+    runs-on: xcode-27
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: iPhone69
+            match_mode: exact
+            match_name: "iPhone 17 Pro Max"
+            result_name: OpenAGI-iPhone-UI
+          - label: Duo
+            match_mode: exact
+            match_name: "iPhone Duo"
+            result_name: OpenAGI-tests
+          - label: iPad13
+            match_mode: prefix
+            match_name: "iPad Pro 13-inch"
+            result_name: OpenAGI-expanded-UI
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Verify Xcode 27.2 toolchain
+        run: xcodebuild -version
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install runtime dependencies
+        run: npm ci --omit=dev --ignore-scripts
+      - name: Fetch embedded runtime
+        run: mobile/ios/scripts/fetch-node-runtime.sh
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+      - name: Generate iOS project
+        working-directory: mobile/ios
+        run: xcodegen generate
+      - name: Run StoreScreenshotTests on ${{ matrix.match_name }}
+        working-directory: mobile/ios
+        env:
+          DEVICE_LABEL: ${{ matrix.label }}
+          MATCH_MODE: ${{ matrix.match_mode }}
+          MATCH_NAME: ${{ matrix.match_name }}
+          RESULT_NAME: ${{ matrix.result_name }}
+        run: |
+          set -euo pipefail
+          xcrun simctl list runtimes -j > "$RUNNER_TEMP/openagi-runtimes.json"
+
+          select_runtime() {
+            local dev_type="$1"
+            python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["runtimes"]; candidates=[r for r in rows if r.get("isAvailable") and tuple(map(int, r["version"].split(".")[:2])) >= (27, 1) and any(d["identifier"] == sys.argv[2] for d in r.get("supportedDeviceTypes", []))]; print(max(candidates, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"] if candidates else "")' "$RUNNER_TEMP/openagi-runtimes.json" "$dev_type"
+          }
+
+          if [ "$MATCH_MODE" = "prefix" ]; then
+            device_type=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; print(next(d["identifier"] for d in json.load(sys.stdin)["devicetypes"] if d["name"].startswith(sys.argv[1])))' "$MATCH_NAME")
+          else
+            device_type=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; print(next(d["identifier"] for d in json.load(sys.stdin)["devicetypes"] if d["name"] == sys.argv[1]))' "$MATCH_NAME")
+          fi
+
+          runtime_id=$(select_runtime "$device_type")
+          if [ -z "$runtime_id" ]; then
+            xcodebuild -downloadPlatform iOS -buildVersion 27.2
+            xcrun simctl list runtimes -j > "$RUNNER_TEMP/openagi-runtimes.json"
+            runtime_id=$(select_runtime "$device_type")
+          fi
+          test -n "$runtime_id"
+
+          sim_id=$(xcrun simctl create "OpenAGI Shots $DEVICE_LABEL" "$device_type" "$runtime_id")
+          echo "$sim_id" >> "$RUNNER_TEMP/created-sims.txt"
+          xcrun simctl boot "$sim_id"
+          xcrun simctl bootstatus "$sim_id" -b
+          xcrun simctl status_bar "$sim_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
+          xcodebuild test \
+            -project OpenAGI.xcodeproj \
+            -scheme OpenAGI \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$sim_id" \
+            -derivedDataPath "$RUNNER_TEMP/openagi-ios-shots-$DEVICE_LABEL" \
+            -resultBundlePath "$RUNNER_TEMP/${RESULT_NAME}.xcresult" \
+            -only-testing:OpenAGIUITests/StoreScreenshotTests \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGNING_ALLOWED=YES
+          xcrun simctl shutdown "$sim_id" || true
+      - name: Export App Store screenshots
+        if: always()
+        env:
+          RESULT_NAME: ${{ matrix.result_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/openagi-ui-screenshots"
+          bundle="$RUNNER_TEMP/${RESULT_NAME}.xcresult"
+          if [ -d "$bundle" ]; then
+            out="$RUNNER_TEMP/openagi-ui-screenshots/${RESULT_NAME}"
+            mkdir -p "$out"
+            xcrun xcresulttool export attachments --path "$bundle" --output-path "$out" || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OpenAGI-1.2-store-screenshots-${{ matrix.label }}-${{ github.sha }}
+          path: ${{ runner.temp }}/openagi-ui-screenshots
+          retention-days: 14
+      - name: Clean up simulators
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/created-sims.txt" ]; then
+            while read -r sim; do
+              [ -n "$sim" ] || continue
+              xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+              xcrun simctl delete "$sim" >/dev/null 2>&1 || true
+            done < "$RUNNER_TEMP/created-sims.txt"
+          fi
+
+  watch-screenshots:
+    name: App Store 1.2 screenshots (Apple Watch Series 10)
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Verify Xcode 27.2 toolchain
+        run: xcodebuild -version
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+      - name: Generate iOS/watchOS project
+        working-directory: mobile/ios
+        run: xcodegen generate
+      - name: Run WatchStoreScreenshotTests on Apple Watch Series 10
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
+          xcrun simctl list devicetypes -j > "$RUNNER_TEMP/openagi-devicetypes.json"
+          xcrun simctl list runtimes -j > "$RUNNER_TEMP/openagi-runtimes.json"
+
+          select_watch_pair() {
+            python3 - "$RUNNER_TEMP/openagi-devicetypes.json" "$RUNNER_TEMP/openagi-runtimes.json" <<'PY'
+          import json, re, sys
+
+          devtypes = json.load(open(sys.argv[1]))["devicetypes"]
+          runtimes = [
+              r for r in json.load(open(sys.argv[2]))["runtimes"]
+              if r.get("isAvailable") and (
+                  r.get("platform") == "watchOS"
+                  or "watchOS" in r.get("identifier", "")
+                  or "watchOS" in r.get("name", "")
+              )
+          ]
+          runtimes.sort(key=lambda r: tuple(int(x) for x in r["version"].split(".") if x.isdigit()), reverse=True)
+
+          def rank_watch(name):
+              mm = re.search(r"(\d+)mm", name)
+              size = -int(mm.group(1)) if mm else 0
+              series = re.search(r"Series\s+(\d+)", name)
+              series_num = -int(series.group(1)) if series else 0
+              if name == "Apple Watch Series 10 (46mm)":
+                  return (0, 0, size, name)
+              if name.startswith("Apple Watch Series 10"):
+                  return (1, 0, size, name)
+              if series:
+                  return (2, series_num, size, name)
+              if name.startswith("Apple Watch Ultra"):
+                  return (3, 0, size, name)
+              return (4, 0, size, name)
+
+          watch_types = [d for d in devtypes if d["name"].startswith("Apple Watch")]
+          watch_types.sort(key=lambda d: rank_watch(d["name"]))
+
+          for dev in watch_types:
+              for rt in runtimes:
+                  if any(sd["identifier"] == dev["identifier"] for sd in rt.get("supportedDeviceTypes", [])):
+                      print(f"{dev['identifier']}\t{rt['identifier']}\t{dev['name']}\t{rt['name']}")
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          }
+
+          pair=""
+          if ! pair=$(select_watch_pair); then
+            xcodebuild -downloadPlatform watchOS
+            xcrun simctl list devicetypes -j > "$RUNNER_TEMP/openagi-devicetypes.json"
+            xcrun simctl list runtimes -j > "$RUNNER_TEMP/openagi-runtimes.json"
+            pair=$(select_watch_pair)
+          fi
+
+          IFS=$'\t' read -r device_type runtime_id device_name runtime_name <<< "$pair"
+          echo "Selected Watch simulator: $device_name ($device_type) on $runtime_name ($runtime_id)"
+
+          sim_id=$(xcrun simctl create "OpenAGI Shots Watch" "$device_type" "$runtime_id")
+          echo "$sim_id" >> "$RUNNER_TEMP/created-sims.txt"
+          xcrun simctl boot "$sim_id"
+          xcrun simctl bootstatus "$sim_id" -b
+          xcrun simctl status_bar "$sim_id" override --time '9:41' || true
+          xcodebuild test \
+            -project OpenAGI.xcodeproj \
+            -scheme OpenAGIWatch \
+            -configuration Debug \
+            -destination "platform=watchOS Simulator,id=$sim_id" \
+            -derivedDataPath "$RUNNER_TEMP/openagi-watch-shots" \
+            -resultBundlePath "$RUNNER_TEMP/OpenAGI-Watch-UI.xcresult" \
+            -only-testing:OpenAGIWatchUITests/WatchStoreScreenshotTests \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            -parallel-testing-enabled NO \
+            -collect-test-diagnostics never \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGNING_ALLOWED=YES
+          xcrun simctl shutdown "$sim_id" || true
+      - name: Export Watch App Store screenshots
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/openagi-ui-screenshots"
+          bundle="$RUNNER_TEMP/OpenAGI-Watch-UI.xcresult"
+          if [ -d "$bundle" ]; then
+            out="$RUNNER_TEMP/openagi-ui-screenshots/OpenAGI-Watch-UI"
+            mkdir -p "$out"
+            xcrun xcresulttool export attachments --path "$bundle" --output-path "$out" || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OpenAGI-1.2-store-screenshots-Watch-${{ github.sha }}
+          path: ${{ runner.temp }}/openagi-ui-screenshots
+          retention-days: 14
+      - name: Clean up simulators
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/created-sims.txt" ]; then
+            while read -r sim; do
+              [ -n "$sim" ] || continue
+              xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+              xcrun simctl delete "$sim" >/dev/null 2>&1 || true
+            done < "$RUNNER_TEMP/created-sims.txt"
+          fi

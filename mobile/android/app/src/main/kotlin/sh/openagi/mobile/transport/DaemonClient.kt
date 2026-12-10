@@ -17,6 +17,7 @@ import sh.openagi.mobile.protocol.AnswerClarificationResult
 import sh.openagi.mobile.protocol.ApprovalResult
 import sh.openagi.mobile.protocol.Clarification
 import sh.openagi.mobile.protocol.ConversationPage
+import sh.openagi.mobile.protocol.TurnStates
 import sh.openagi.mobile.protocol.CreateTaskRequest
 import sh.openagi.mobile.protocol.DenyRequest
 import sh.openagi.mobile.protocol.DenyResult
@@ -30,6 +31,9 @@ import sh.openagi.mobile.protocol.FleetMuteRequest
 import sh.openagi.mobile.protocol.FleetMuteResult
 import sh.openagi.mobile.protocol.FleetPushResult
 import sh.openagi.mobile.protocol.FleetQuestionResult
+import sh.openagi.mobile.protocol.FleetReplyRequest
+import sh.openagi.mobile.protocol.FleetSendRequest
+import sh.openagi.mobile.protocol.FleetSendResult
 import sh.openagi.mobile.protocol.FleetState
 import sh.openagi.mobile.protocol.FleetThreadDetailResult
 import sh.openagi.mobile.protocol.LifelogMoment
@@ -243,8 +247,8 @@ class DaemonClient(
     // closes the stream. `Accept: text/event-stream` is what selects this
     // richer streaming reply over the plain single-JSON-object response the
     // same route gives a caller that doesn't ask for it.
-    fun sendMessageStream(text: String, from: String? = null, sessionId: String? = null, thread: String? = null): Flow<SseFrame> {
-        val body = ProtocolJson.json.encodeToString(SendMessageRequest.serializer(), SendMessageRequest(text, from, sessionId, thread))
+    fun sendMessageStream(text: String, from: String? = null, sessionId: String? = null, thread: String? = null, requestId: String? = null): Flow<SseFrame> {
+        val body = ProtocolJson.json.encodeToString(SendMessageRequest.serializer(), SendMessageRequest(text, from, sessionId, thread, requestId))
         val request = authorized("/message")
             .header("Accept", "text/event-stream")
             .post(body.toRequestBody(JSON))
@@ -262,6 +266,19 @@ class DaemonClient(
             limit?.let { put("limit", it.toString()) }
         }
         return getJson("/conversations/$thread/messages", query, ConversationPage.serializer())
+    }
+
+    // What main knows about up to 50 of this phone's turns, by id, so a send
+    // whose answer was lost is only sent again when main never took it.
+    // NotFound (owner) or Unauthorized (a phone) is a main older than the route.
+    suspend fun conversationTurns(thread: String, requestIds: List<String>, conversationId: String? = null): TurnStates {
+        require(thread == "agent" || thread == "supervisor") { "unknown thread" }
+        require(requestIds.size in 1..50 && requestIds.none { it.isBlank() || ',' in it }) { "1 to 50 turn ids" }
+        val query = buildMap {
+            put("ids", requestIds.joinToString(","))
+            conversationId?.let { put("conversationId", it) }
+        }
+        return getJson("/conversations/$thread/turns", query, TurnStates.serializer())
     }
 
     // ─── Lifelog (PROTOCOL.md §3.2: GET /lifelog/moments, read-only) ─────────
@@ -296,6 +313,30 @@ class DaemonClient(
         val body = ProtocolJson.json.encodeToString(FleetAnswerRequest.serializer(), FleetAnswerRequest(answer))
         val request = authorized("/fleet/api/questions/$id").post(body.toRequestBody(JSON)).build()
         return fleetCall(request, relayClient, FleetQuestionResult.serializer(), missingMeansUnavailable = false)
+    }
+
+    // Free text to a question whose canReply is true: the hub types it into
+    // the question's chat and closes the question once it is sent or queued.
+    // The same long wait as an answer.
+    suspend fun fleetReply(id: String, reply: String): FleetQuestionResult {
+        val body = ProtocolJson.json.encodeToString(FleetReplyRequest.serializer(), FleetReplyRequest(reply))
+        val request = authorized("/fleet/api/questions/$id").post(body.toRequestBody(JSON)).build()
+        return fleetCall(request, relayClient, FleetQuestionResult.serializer(), missingMeansUnavailable = false)
+    }
+
+    // The owner's own words to one thread, no question attached. 404 here is
+    // a hub without the route (every hub with it answers a bad key with 400),
+    // so it reads as Unauthorized: the same "update the hub" as a phone the
+    // route is not yet open to.
+    suspend fun fleetSendMessage(threadKey: String, message: String): FleetSendResult {
+        if (!THREAD_KEY.matches(threadKey)) throw DaemonException.NotFound()
+        val body = ProtocolJson.json.encodeToString(FleetSendRequest.serializer(), FleetSendRequest(threadKey, message))
+        val request = authorized("/fleet/api/send").post(body.toRequestBody(JSON)).build()
+        return try {
+            fleetCall(request, relayClient, FleetSendResult.serializer(), missingMeansUnavailable = false)
+        } catch (missing: DaemonException.NotFound) {
+            throw DaemonException.Unauthorized()
+        }
     }
 
     suspend fun fleetDismiss(id: String): FleetQuestionResult {

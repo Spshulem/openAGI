@@ -19,7 +19,7 @@ export function attachG2SpeechRelay(server, { nodeRegistry, getChannel, upstream
     const deny = status => socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
     let url;
     try { url = new URL(req.url, "http://localhost"); } catch { return deny(400); }
-    const other = upgrades.find(entry => entry?.path === url.pathname);
+    const other = upgrades.find(entry => (typeof entry?.match === "function" ? entry.match(url.pathname) : entry?.path === url.pathname));
     if (other) return other.upgrade(req, socket, head);
     if (url.pathname !== PATH) return deny(404);
     if (closing || req.method !== "GET") return deny(503);

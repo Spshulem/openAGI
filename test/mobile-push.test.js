@@ -11,6 +11,7 @@ import { EventEmitter } from "node:events";
 import { MobilePush, PUSH_TIMING, alertOptions, buildActivity, buildAlert } from "../src/mobile-push.js";
 import { MobilePushStore } from "../src/mobile-push-store.js";
 import { openPushEnvelope } from "../src/mobile-push-envelope.js";
+const FULL = { previews: "full" };
 
 const T0 = Date.parse("2026-10-15T12:00:00.000Z");
 const SEC = 1000;
@@ -25,7 +26,7 @@ function harness(t, { threads = [], questions = [] } = {}) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const key = crypto.randomBytes(32).toString("base64url");
   const store = new MobilePushStore({ dir });
-  store.put(NODE, { pass: "p1.pass-one", key, env: "sandbox" });
+  store.put(NODE, { pass: "p1.pass-one", key, env: "sandbox", previews: "full" });
   const state = { snapshot: { threads }, questions };
   const supervisor = { getState: () => structuredClone(state) };
 
@@ -101,9 +102,9 @@ test("activity rows: active groups only, you → working → waiting, newest fir
     }
   };
   const activity = buildActivity(state, new Date(T0));
-  assert.deepEqual(Object.keys(activity), ["at", "counts", "rows"]);
+  assert.deepEqual(Object.keys(activity), ["at", "counts", "rows", "observedAt", "partial"]);
   assert.equal(activity.at, "2026-10-15T12:00:00.000Z");
-  assert.deepEqual(activity.counts, { you: 1, working: 3, waiting: 2 });
+  assert.deepEqual(activity.counts, { you: 1, working: 3, waiting: 2, blocked: 0 });
   assert.deepEqual(activity.rows.map((r) => r.key), ["codex:y", "codex:k2", "codex:k1"]);
   assert.deepEqual(activity.rows[0], { key: "codex:y", title: "T codex:y", group: "you", waitingOn: "your answer", since: "2026-10-15T11:58:00.000Z" });
 
@@ -115,23 +116,24 @@ test("activity rows: active groups only, you → working → waiting, newest fir
   assert.equal(long.since, null);
   assert.equal(all.rows.find((r) => r.key === "codex:w2").waitingOn, null);
 
-  assert.deepEqual(buildActivity(null, new Date(T0)).counts, { you: 0, working: 0, waiting: 0 });
+  assert.deepEqual(buildActivity(null, new Date(T0)).counts, { you: 0, working: 0, waiting: 0, blocked: 0 });
   assert.deepEqual(buildActivity({ snapshot: null }, new Date(T0)).rows, []);
 });
 
 test("alert plaintext: the Android option filter, caps, and a fallback title", () => {
   assert.deepEqual(alertOptions(["Approve", "dismiss", "Open Thread", " DISMISS ", "Skip", "Later", "More"]), ["Approve", "Skip", "Later"]);
   assert.deepEqual(alertOptions(null), []);
-  const alert = buildAlert({ id: "fq1", title: "  ", body: "B".repeat(300), options: ["Approve"], threadKey: "codex:abc" });
-  assert.deepEqual(Object.keys(alert), ["questionId", "title", "body", "options", "threadKey"]);
+  const alert = buildAlert({ id: "fq1", title: "  ", body: "B".repeat(300), options: ["Approve"], threadKey: "codex:abc" }, FULL);
+  assert.deepEqual(Object.keys(alert), ["questionId", "title", "body", "options", "threadKey", "canReply"]);
   assert.equal(alert.title, "Needs you");
   assert.equal(alert.body.length, 220);
-  assert.equal(buildAlert({ id: "fq2", title: "T".repeat(150) }).title.length, 100);
-  assert.equal(buildAlert({ id: "fq3", title: "x" }).threadKey, null);
+  assert.equal(buildAlert({ id: "fq2", title: "T".repeat(150) }, FULL).title.length, 100);
+  assert.equal(buildAlert({ id: "fq3", title: "x" }, FULL).threadKey, null);
 });
 
 test("a fleet event starts the activity once, 2 s later, with a 30 min stale date", async (t) => {
   const h = harness(t, { threads: [thread("codex:a", "working")] });
+  h.state.snapshot.at = new Date(T0).toISOString();
   h.events.emit("fleet", {});
   h.events.emit("outreach", {});
   h.events.emit("outreach-resolved", {});
@@ -143,9 +145,9 @@ test("a fleet event starts the activity once, 2 s later, with a 30 min stale dat
   const start = h.sent[0];
   assert.equal(start.url, "https://relay.test/v1/send");
   assert.equal(start.pass, "p1.pass-one");
-  assert.equal(start.staleAt, Math.floor((T0 + 2 * SEC + 30 * MIN) / 1000));
+  assert.equal(start.staleAt, Math.floor((T0 + 30 * MIN) / 1000));
   assert.equal(start.priority, undefined);
-  assert.deepEqual(h.open(start).counts, { you: 0, working: 1, waiting: 0 });
+  assert.deepEqual(h.open(start).counts, { you: 0, working: 1, waiting: 0, blocked: 0 });
   // No change, no send.
   h.events.emit("fleet", {});
   await h.advance(5 * SEC);
@@ -175,9 +177,9 @@ test("updates are throttled to one per 20 s; the trailing send carries the lates
   assert.deepEqual(h.types(), ["activity-start", "activity-update"]);
   const update = h.sent[1];
   assert.equal(h.now - T0, 20 * SEC);
-  assert.deepEqual(h.open(update).counts, { you: 0, working: 2, waiting: 1 });
+  assert.deepEqual(h.open(update).counts, { you: 0, working: 2, waiting: 1, blocked: 0 });
   assert.equal(update.priority, undefined, "you did not rise");
-  assert.equal(update.staleAt, Math.floor((T0 + 20 * SEC + 30 * MIN) / 1000));
+  assert.equal(update.staleAt, Math.floor((T0 + 20 * SEC) / 1000), "unknown source age is immediately stale");
 });
 
 test("an update is priority 10 only when the you count rose", async (t) => {
@@ -209,7 +211,7 @@ test("two idle minutes end the activity with a 15 min dismissal; activity again 
   assert.deepEqual(h.types(), ["activity-start", "activity-update", "activity-end"]);
   const end = h.sent[2];
   assert.equal(end.dismissAt, Math.floor((idleAt + 2 * MIN + 15 * MIN) / 1000));
-  assert.deepEqual(h.open(end).counts, { you: 0, working: 0, waiting: 0 });
+  assert.deepEqual(h.open(end).counts, { you: 0, working: 0, waiting: 0, blocked: 0 });
 
   h.state.snapshot.threads = [thread("codex:b", "you")];
   await h.push.flush();
@@ -246,7 +248,7 @@ test("each open question alerts once, collapse id = question id, at most 5 per p
   await h.push.flush();
   const alerts = h.sent.filter((s) => s.type === "alert");
   assert.deepEqual(alerts.map((a) => a.collapseId), ["fq0", "fq1", "fq2", "fq3", "fq4"]);
-  assert.deepEqual(h.open(alerts[0]), { questionId: "fq0", title: "Q fq0", body: "", options: ["yes", "no"], threadKey: "codex:a" });
+  assert.deepEqual(h.open(alerts[0]), { questionId: "fq0", title: "Q fq0", body: "", options: ["yes", "no"], threadKey: "codex:a", canReply: false });
   await h.push.flush();
   assert.deepEqual(h.sent.filter((s) => s.type === "alert").map((a) => a.collapseId).slice(5), ["fq5", "fq6"]);
   await h.push.flush();
@@ -359,7 +361,7 @@ test("a daemon restart updates the activity it started instead of starting a sec
   await after.push.flush();
   assert.deepEqual(h.types(), ["activity-start", "activity-update"]);
   assert.equal(h.sent[1].priority, undefined);
-  assert.deepEqual(h.open(h.sent[1]).counts, { you: 0, working: 1, waiting: 0 });
+  assert.deepEqual(h.open(h.sent[1]).counts, { you: 0, working: 1, waiting: 0, blocked: 0 });
   await after.push.flush();
   assert.equal(h.sent.length, 2, "unchanged content is not resent");
 });
@@ -571,6 +573,27 @@ test("a close and reopen inside the debounce window alerts again", async (t) => 
   assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq1"]);
 });
 
+// The owner's Later hides a question until its snooze ends, then it simply
+// comes back: off the list it is pruned from notified, and on its return it
+// must not alert again (nor alert for the first time: the owner saw it).
+test("a question the owner snoozed with Later never alerts when it comes back", async (t) => {
+  const h = harness(t, { questions: [question("fq1"), question("fq2")] });
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq2"]);
+  const snooze = { snoozedAt: new Date(T0).toISOString(), snoozedUntil: new Date(T0 + 4 * 60 * MIN).toISOString() };
+  // Snoozed: off the state's questions.
+  h.state.questions = [question("fq2")];
+  await h.push.flush();
+  // Back, carrying its snooze; fq3 was snoozed before any alert went out.
+  h.state.questions = [question("fq1", snooze), question("fq2"), question("fq3", snooze)];
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq2"]);
+  // A question never snoozed still alerts.
+  h.state.questions.push(question("fq4"));
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq2", "fq4"]);
+});
+
 test("failed activity starts and updates retry on a quiet fleet", async (t) => {
   for (const failure of [new Error("network down"), { __status: 429, ok: false }, { __status: 503, ok: false }]) {
     await t.test(failure instanceof Error ? "network" : String(failure.__status), async (t) => {
@@ -724,4 +747,69 @@ test("forgetting during a restart end prevents a replacement Live Activity", asy
   await advancing;
   assert.deepEqual(h.types(), ["activity-start", "activity-end"]);
   assert.equal(h.push.live.has(NODE), false);
+});
+
+test("blocked sessions stay visible, needs-you takes priority, and duplicate sessions count once", () => {
+  const blocked = { ...thread("codex:blocked", "blocked"), reason: "Provider sign-in required" };
+  const activity = buildActivity({ snapshot: { threads: [thread("codex:run", "working"), blocked,
+    thread("codex:answer", "you"), blocked, thread("", "working"), thread("quiet", "quiet")] } });
+  assert.deepEqual(activity.counts, { you: 1, working: 1, waiting: 0, blocked: 1 });
+  assert.deepEqual(activity.rows.map(r => r.key), ["codex:answer", "codex:blocked", "codex:run"]);
+  assert.equal(activity.rows[1].waitingOn, "Provider sign-in required");
+});
+
+test("a blocked-only fleet starts an activity instead of looking idle", async t => {
+  const h = harness(t, { threads: [thread("codex:blocked", "blocked")] });
+  await h.push.flush();
+  assert.deepEqual(h.types(), ["activity-start"]);
+  assert.equal(h.open(h.sent[0]).counts.blocked, 1);
+});
+
+test("a new successful scan refreshes an unchanged activity without inventing a fresh scan", async t => {
+  const h = harness(t, { threads: [thread("codex:a", "working")] });
+  h.state.snapshot.at = new Date(T0 - MIN).toISOString();
+  await h.push.flush();
+  assert.equal(h.open(h.sent[0]).observedAt, h.state.snapshot.at);
+  assert.equal(h.sent[0].staleAt, Math.floor((T0 + 29 * MIN) / 1000));
+  await h.advance(30 * SEC);
+  await h.push.flush();
+  assert.equal(h.sent.length, 1, "delivery time alone never refreshes the observation");
+  h.state.snapshot.at = new Date(h.now).toISOString();
+  await h.push.flush();
+  assert.deepEqual(h.types(), ["activity-start", "activity-update"]);
+  assert.equal(h.open(h.sent[1]).observedAt, h.state.snapshot.at);
+  assert.equal(h.sent[1].staleAt, Math.floor((h.now + 30 * MIN) / 1000));
+});
+
+test("source failures flag partial results while preserving the last observed timestamp", () => {
+  const activity = buildActivity({ lastError: "scan failed", snapshot: {
+    at: new Date(T0 - 60 * MIN).toISOString(), threads: [thread("a", "working")]
+  } }, new Date(T0));
+  assert.equal(activity.partial, true);
+  assert.equal(activity.observedAt, new Date(T0 - 60 * MIN).toISOString());
+});
+
+test("an unreachable Paseo host marks the activity partial even when every source scanned", () => {
+  const snapshot = { at: new Date(T0).toISOString(), threads: [thread("a", "working")], sourceErrors: {} };
+  assert.equal(buildActivity({ snapshot }, new Date(T0)).partial, false);
+  assert.equal(buildActivity({ snapshot: { ...snapshot, unknownPrefixes: ["paseo:host-b."] } }, new Date(T0)).partial, true);
+  assert.equal(buildActivity({ snapshot: { ...snapshot, unknownPrefixes: [] } }, new Date(T0)).partial, false);
+});
+
+test("a phone registered with default settings gets one private alert per new question, then none for repeats", async (t) => {
+  const h = harness(t, { questions: [question("fq1", { title: "Merge acme/payroll #42?", body: "Salary table migration ready." })] });
+  h.store.put(NODE, { pass: "p1.pass-one", key: h.key, env: "sandbox" });
+  await h.push.flush();
+  const alerts = h.sent.filter((s) => s.type === "alert");
+  assert.equal(alerts.length, 1);
+  const plain = h.open(alerts[0]);
+  assert.equal(plain.questionId, "fq1");
+  assert.equal(plain.title, "Supervisor needs you");
+  assert.doesNotMatch(JSON.stringify(plain), /payroll|Salary|codex:a|yes|no"/);
+  // The same open question never alerts twice; a new one does.
+  await h.push.flush();
+  assert.equal(h.sent.filter((s) => s.type === "alert").length, 1);
+  h.state.questions.push(question("fq2"));
+  await h.push.flush();
+  assert.deepEqual(h.sent.filter((s) => s.type === "alert").map((a) => a.collapseId), ["fq1", "fq2"]);
 });

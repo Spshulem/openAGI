@@ -344,7 +344,9 @@ test("review config: on with the supervisor, off with OPENAGI_FLEET_REVIEW=0, mo
   assert.equal(resolveFleetConfig({}, { home: "/h" }).review.enabled, false);
   const on = resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1" }, { home: "/h" }).review;
   // provider and model null: codex-lb's gpt-6-luna when configured, else Claude (createReviewRunner).
-  assert.deepEqual(on, { enabled: true, provider: null, model: null, intervalMs: 30 * MIN, timeoutMs: 360_000, codexTimeoutMs: 180_000 });
+  // recheckUnchanged off: an unchanged question is not re-reviewed on a timer.
+  assert.deepEqual(on, { enabled: true, provider: null, model: null, intervalMs: 30 * MIN, recheckUnchanged: false, timeoutMs: 360_000, codexTimeoutMs: 180_000 });
+  assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_RECHECK: "1" }, { home: "/h" }).review.recheckUnchanged, true);
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: " Claude " }, { home: "/h" }).review.provider, "claude");
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: "codex" }, { home: "/h" }).review.provider, "codex");
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: "gemini" }, { home: "/h" }).review.provider, null);
@@ -468,6 +470,7 @@ test("the review runs on gpt-6-luna through codex-lb, tool-free, when a provider
   assert.deepEqual(output, { reviews: [{ id: "fq_a", decision: "close", category: "stale", reason: "PR merged" }, { id: "fq_b", decision: "keep", category: "live", reason: "blocked", title: "app #7: merge?", options: ["merge now", "wait"] }] });
   assert.equal(claudeCalls.length, 0);
   assert.deepEqual(runModel.lastRun, { provider: "codex", model: "gpt-6-luna", fallbackReason: null });
+  assert.deepEqual(runModel.lastAttempts, [{ provider: "codex", model: "gpt-6-luna", ok: true }]);
   const [{ cmd, args, options, schema }] = codex;
   assert.equal(cmd, "/bin/codex-test");
   assert.deepEqual(args.slice(0, 7), ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "gpt-6-luna"]);
@@ -507,6 +510,8 @@ test("a failed codex call falls back to Claude Sonnet and records which ran", as
     assert.equal(runModel.lastRun.provider, "claude");
     assert.equal(runModel.lastRun.model, "claude-sonnet-5");
     assert.match(runModel.lastRun.fallbackReason, why);
+    // Two requests started: the usage meter counts both.
+    assert.deepEqual(runModel.lastAttempts, [{ provider: "codex", model: "gpt-6-luna", ok: false }, { provider: "claude", model: "claude-sonnet-5", ok: true }]);
   }
   // Both fail: one error naming both.
   const { run } = reviewRun({ codexResult: { ...OK, code: 1, stderr: "ERROR: lb down" }, claude: { ...OK, code: 1, stderr: "You are out of usage credits" } });
@@ -562,7 +567,7 @@ test("the provider: codex when codex-lb is configured, else Claude; OPENAGI_FLEE
   assert.deepEqual([plain.provider, plain.model], ["claude", "claude-sonnet-5"]);
 });
 
-test("the review's schema and verdict contract are unchanged; the codex form only makes the optional fields nullable", async (t) => {
+test("the review's schema and verdict contract include optional executive brief fields; the codex form makes optional fields nullable", async (t) => {
   assert.deepEqual(REVIEW_SCHEMA, {
     type: "object",
     properties: {
@@ -577,7 +582,12 @@ test("the review's schema and verdict contract are unchanged; the codex form onl
             reason: { type: "string" },
             title: { type: "string" },
             options: { type: "array", items: { type: "string" } },
-            duplicateOf: { type: "string" }
+            duplicateOf: { type: "string" },
+            briefContext: { type: "string" },
+            briefSummary: { type: "string" },
+            briefDecision: { type: "string" },
+            recommendation: { type: "string" },
+            suggestedReplies: { type: "array", items: { type: "string" } }
           },
           required: ["id", "decision", "category", "reason"],
           additionalProperties: false
@@ -588,21 +598,22 @@ test("the review's schema and verdict contract are unchanged; the codex form onl
     additionalProperties: false
   });
   const item = REVIEW_SCHEMA_CODEX.properties.reviews.items;
-  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf"]);
+  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "recommendation", "suggestedReplies"]);
   assert.deepEqual(item.properties.title, { type: ["string", "null"] });
   assert.deepEqual(item.properties.options, { type: ["array", "null"], items: { type: "string" } });
+  assert.deepEqual(item.properties.suggestedReplies, { type: ["array", "null"], items: { type: "string" } });
   for (const name of ["id", "decision", "category", "reason"]) assert.deepEqual(item.properties[name], REVIEW_SCHEMA.properties.reviews.items.properties[name]);
   assert.equal(item.additionalProperties, false);
   // The same codex answer and Claude answer give the same verdicts.
   const questions = [question({ id: "fq_a" }), question({ id: "fq_b", threadKey: "codex:t2" })];
   const viaCodex = reviewRun({ codexOut: { reviews: [
-    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null },
-    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null }
+    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, briefContext: null, briefSummary: null, briefDecision: null, recommendation: null, suggestedReplies: null },
+    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
   ] } });
   const codexVerdicts = await reviewQuestions({ questions, now: NOW, runModel: createReviewRunner({ config: codexConfig(t), run: viaCodex.run, env: { PATH: "/usr/bin" } }) });
   const claudeVerdicts = await reviewQuestions({ questions, now: NOW, runModel: async () => ({ reviews: [
     { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged" },
-    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked" }
+    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
   ] }) });
   assert.deepEqual(codexVerdicts, claudeVerdicts);
 });

@@ -70,6 +70,68 @@ export async function authorizeWorkerProxy({ dataDir, remote, token, allowInsecu
   return { ok: true, status: result.status };
 }
 
+// Request a fresh owner-proxy grant without ever sending the main owner token
+// from this node. The node proves its identity with its existing operational
+// credential; an enrolled owner phone must approve the short-lived request.
+// The raw proxy credential is persisted only after it is returned to this
+// exact node, then the request is acknowledged so it cannot be replayed.
+export async function reconnectWorker({
+  dataDir = resolveDataDir(),
+  allowInsecureRemote = false,
+  fetchImpl = globalThis.fetch,
+  pollMs = 2_000,
+  waitMs = 5 * 60_000,
+  restart = true
+} = {}) {
+  const existing = readNodeConfig(dataDir);
+  const nodeId = readStoredNodeId(dataDir);
+  if (!existing?.remote || existing.nodeEnrollmentConfirmed !== true || !existing.nodeToken || !nodeId) {
+    return { ok: false, code: "not-paired", message: "This device has no confirmed node pairing. Re-pair it once with the main owner to establish a scoped node credential." };
+  }
+  let url;
+  try { url = pinnedRemoteOrigin(normalizeBase(existing.remote), { allowInsecureRemote }); }
+  catch (error) { return { ok: false, code: "invalid-main", message: error.message }; }
+  const client = new CliClient({ url, token: existing.nodeToken, nodeId }, { fetchImpl, timeoutMs: 15_000 });
+  const created = await client.request("POST", "/nodes/reconnect/request", {});
+  if (!created.ok) {
+    return { ok: false, code: created.status === 0 ? "main_offline" : (created.json?.error ?? `http-${created.status}`), status: created.status, message: created.status === 0 ? "The main is unreachable; no reconnect request was created." : (created.json?.message ?? created.json?.error ?? `Main rejected the reconnect request (${created.status}).`) };
+  }
+  const request = created.json ?? {};
+  const requestId = request.requestId;
+  if (typeof requestId !== "string") return { ok: false, code: "invalid-response", message: "The main returned no reconnect request id." };
+  const deadline = Math.min(Date.now() + Math.max(1_000, Number(waitMs) || 5 * 60_000), Date.parse(request.expiresAt) || Date.now() + 5 * 60_000);
+  let last = request;
+  while (Date.now() < deadline) {
+    if (last.status === "approved" && typeof last.ownerProxyToken === "string") break;
+    if (["denied", "expired", "consumed"].includes(last.status)) {
+      return { ok: false, code: `request_${last.status}`, requestId, request: last, message: last.status === "denied" ? "The owner phone denied this reconnect request." : `The reconnect request is ${last.status}.` };
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(250, Number(pollMs) || 2_000)));
+    const status = await client.request("GET", `/nodes/reconnect/requests/${encodeURIComponent(requestId)}`);
+    if (!status.ok) {
+      if (status.status === 404 || status.status === 410) return { ok: false, code: "request_expired", requestId, message: "The reconnect request expired or is no longer available." };
+      if (status.status === 0) return { ok: false, code: "main_offline", requestId, message: "The main became unreachable while waiting for owner approval." };
+      return { ok: false, code: status.json?.error ?? `http-${status.status}`, requestId, message: status.json?.message ?? `Could not read reconnect status (${status.status}).` };
+    }
+    last = status.json ?? {};
+  }
+  if (last.status !== "approved" || typeof last.ownerProxyToken !== "string") {
+    return { ok: false, code: "approval_pending", requestId, request: last, message: "Approval is still pending. Re-run `openagi reconnect` before the request expires to resume it." };
+  }
+  const ownerProxyToken = last.ownerProxyToken;
+  writeNodeConfig({ remote: existing.remote, token: null, nodeToken: existing.nodeToken, ownerProxyToken, nodeEnrollmentConfirmed: true }, dataDir);
+  const acknowledged = await client.request("POST", `/nodes/reconnect/requests/${encodeURIComponent(requestId)}/ack`, {});
+  const local = restart ? await restartLocalDaemon({ dataDir, fetchImpl }) : null;
+  return {
+    ok: true,
+    requestId,
+    request: { ...last, ownerProxyToken: undefined },
+    acknowledged: acknowledged.ok,
+    local,
+    message: acknowledged.ok ? "Owner authorization received and saved as a scoped node credential." : "Owner authorization received and saved; acknowledgement will be retried on the next reconnect."
+  };
+}
+
 export function clearNodeConfig(dataDir = resolveDataDir()) {
   try { fs.rmSync(nodeConfigPath(dataDir)); return true; } catch { return false; }
 }
@@ -467,4 +529,124 @@ export async function runDoctor(client) {
   }
 
   return { ok: checks.every((c) => c.ok), checks };
+}
+
+// ---------------------------------------------------------------------------
+// `openagi provider` — the guided-setup path for providers that sign in through
+// a local CLI (Claude Code's `claude`, OpenAI's `codex`). Everything goes
+// through endpoints the daemon already exposes, so the caller never handles a
+// key or the dashboard token:
+//   GET  /admin/provider  what the DAEMON's user can see (CLI + sign-in marker)
+//   POST /setup/test      one real inference against the candidate, no save
+//   POST /setup/save      persist OPENAGI_PROVIDER only after the test passed
+// API-key providers stay in the browser wizard on purpose: a key typed into a
+// command line lands in shell history, process listings and agent transcripts.
+
+export const CLI_SIGN_IN_PROVIDERS = Object.freeze({
+  "claude-cli": Object.freeze({ label: "Claude Code", bin: "claude", availableKey: "claudeCli", signIn: "claude auth login" }),
+  "codex-cli": Object.freeze({ label: "Codex", bin: "codex", availableKey: "codexCli", signIn: "codex login" })
+});
+
+const PROVIDER_CLASS_KIND = Object.freeze({
+  AnthropicProvider: "anthropic",
+  ClaudeCliProvider: "claude-cli",
+  OpenAIResponsesProvider: "openai",
+  CodexCliProvider: "codex-cli",
+  ChatGPTPlanProvider: "chatgpt",
+  LocalModelProvider: "local",
+  OnDeviceModelProvider: "on-device",
+  DeterministicModelProvider: "none"
+});
+
+function describeHttpFailure(res, target) {
+  if (res.status === 401) {
+    return {
+      error: "the daemon rejected this CLI's credential (401)",
+      fix: target?.remote
+        ? "Use the main's owner credential via `openagi pair`; never paste it into chat."
+        : "Run the CLI as the same OS user as the daemon (it reads the token from that user's data directory), or set OPENAGI_DATA_DIR to the daemon's data directory."
+    };
+  }
+  if (res.status === 0) {
+    return {
+      error: `daemon unreachable (${res.error ?? "no response"})`,
+      fix: "Start OpenAGI (the Mac app, `systemctl start openagi`, `docker start openagi`, or `openagi serve`) and retry. Check with `openagi doctor`."
+    };
+  }
+  return { error: `HTTP ${res.status}`, fix: "Check the daemon logs." };
+}
+
+export async function readProviderState(client) {
+  const res = await client.request("GET", "/admin/provider");
+  if (!res.ok) return { ok: false, ...describeHttpFailure(res, client.target) };
+  const j = res.json ?? {};
+  const active = PROVIDER_CLASS_KIND[j.current] ?? (j.current ? String(j.current) : "none");
+  const available = j.available ?? {};
+  return {
+    ok: true,
+    preference: String(j.preference ?? "auto").toLowerCase(),
+    active,
+    model: j.model ?? null,
+    configured: Boolean(j.configured) && active !== "none",
+    cli: Object.fromEntries(Object.entries(CLI_SIGN_IN_PROVIDERS).map(([id, p]) => [id, {
+      label: p.label,
+      // `found` means only "binary + a local config marker exist for the
+      // daemon's user". It does NOT prove a sign-in (installing a skill
+      // creates ~/.claude, a config file can exist without auth). Only the
+      // real test prompt in useCliProvider verifies authentication.
+      found: Boolean(available[p.availableKey]),
+      signIn: p.signIn
+    }]))
+  };
+}
+
+// Verify, then select, a CLI sign-in provider. The /setup/test prompt is the
+// only sign-in check: a found CLI may still be signed out. Refuses to replace a different
+// working provider unless `replace` is set: setup must never silently swap the
+// model an owner already chose.
+export async function useCliProvider(client, choice, { replace = false } = {}) {
+  const spec = CLI_SIGN_IN_PROVIDERS[choice];
+  if (!spec) {
+    return {
+      ok: false, step: "choice",
+      error: `\`openagi provider use\` only selects a CLI sign-in provider (${Object.keys(CLI_SIGN_IN_PROVIDERS).join(", ")}).`,
+      fix: "Enter API keys (Anthropic, OpenAI) or sign in with ChatGPT in the browser setup page at /setup. Never put a key in chat or on a command line."
+    };
+  }
+  const before = await readProviderState(client);
+  if (!before.ok) return { ...before, step: "daemon" };
+  if (!before.cli[choice].found) {
+    return {
+      ok: false, step: "cli-missing", state: before,
+      error: `the OpenAGI daemon cannot find the ${spec.label} CLI`,
+      fix: `In your own terminal (as the user the daemon runs as), install ${spec.label} so \`${spec.bin}\` is on PATH and run \`${spec.signIn}\`. Then rerun this command.`
+    };
+  }
+  if (before.configured && before.active !== choice && !replace) {
+    return {
+      ok: false, step: "replace", state: before,
+      error: `a different provider (${before.active}) is already configured`,
+      fix: `Keep it, or rerun with --replace to switch to ${choice} after a successful test.`
+    };
+  }
+  const test = await client.request("POST", "/setup/test", { setupModel: true, OPENAGI_PROVIDER: choice });
+  if (!test.ok || test.json?.ok !== true) {
+    const http = test.status === 0 || test.status === 401 ? describeHttpFailure(test, client.target) : null;
+    return {
+      ok: false, step: "test", state: before,
+      error: http?.error ?? test.json?.message ?? test.json?.error ?? `HTTP ${test.status}`,
+      fix: http?.fix ?? `This is usually a missing or expired sign-in. In your own terminal, as the user the daemon runs as, run \`${spec.signIn}\` (or run \`${spec.bin}\` once to see its message), then retry.`
+    };
+  }
+  const save = await client.request("POST", "/setup/save", { setupModel: true, OPENAGI_PROVIDER: choice });
+  if (!save.ok) return { ok: false, step: "save", state: before, ...describeHttpFailure(save, client.target) };
+  const after = await readProviderState(client);
+  if (!after.ok || after.active !== choice) {
+    return {
+      ok: false, step: "verify", state: after,
+      error: `saved, but the daemon is still using ${after.active ?? "an unknown provider"}`,
+      fix: "Restart OpenAGI, then run `openagi provider` again."
+    };
+  }
+  return { ok: true, step: "done", provider: choice, model: test.json?.model ?? after.model, reply: String(test.json?.reply ?? "").slice(0, 200), state: after };
 }

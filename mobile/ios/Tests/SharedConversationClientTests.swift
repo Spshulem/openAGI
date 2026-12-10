@@ -139,6 +139,19 @@ final class SharedConversationClientTests: XCTestCase {
         XCTAssertEqual(try request(path: "/fleet/api/actions/a1/send").httpMethod, "POST")
     }
 
+    func testSupervisorWalkthroughUsesTheSharedCursorAndIdentity() async throws {
+        let response = #"{"active":true,"paused":false,"currentId":"card-1","total":2,"items":[{"id":"card-1","kind":"card","title":"Review PR","summary":"CI is green","cardId":"card-1"},{"id":"q-2","kind":"question","title":"Choose a route","summary":"The agent is waiting","questionId":"q-2"}]}"#
+        stub(["/fleet/api/walkthrough": (200, response)])
+        let walkthrough = try await makeClient().fleetWalkthrough(operation: "next", expectedId: "card-1")
+        XCTAssertEqual(walkthrough.currentId, "card-1")
+        let sent = try request(path: "/fleet/api/walkthrough")
+        XCTAssertEqual(sent.httpMethod, "POST")
+        let json = try body(of: sent)
+        XCTAssertEqual(json["operation"] as? String, "next")
+        XCTAssertEqual(json["expectedId"] as? String, "card-1")
+        XCTAssertEqual(walkthrough.items.map(\.id), ["card-1", "q-2"])
+    }
+
     func testFleetOnADaemonWithoutASupervisorMapsToUnavailable() async {
         stub(["/fleet/api/state": (503, #"{"error":"fleet supervisor disabled"}"#)])
         do {
@@ -323,6 +336,311 @@ final class SharedConversationClientTests: XCTestCase {
                                          store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
         await relaunched.retry(try XCTUnwrap(relaunched.messages.last))
         XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1)
+    }
+
+    // Turn recovery (mobile/PROTOCOL.md §3.1): main accepted the turn (its
+    // `session` frame), then iOS cut the stream. The reply is found in
+    // history by its turn id, and the message is never sent again.
+    @MainActor
+    func testAnAcceptedTurnWhoseStreamDropsIsFoundInHistoryWithoutResending() async throws {
+        final class State: @unchecked Sendable { var turn = ""; var pages = 0 }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data("event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\n".utf8))
+            }
+            state.pages += 1
+            let user = #"{"id":"m1","role":"user","text":"plan my day","at":"2026-11-20T10:00:00.000Z","requestId":"\#(state.turn)"}"#
+            let reply = #"{"id":"m2","role":"assistant","text":"Planned.","at":"2026-11-20T10:00:05.000Z","requestId":"\#(state.turn)"}"#
+            let page = state.pages == 1
+                ? #"{"thread":"agent","messages":[\#(user)],"nextBefore":null,"inFlight":[{"requestId":"\#(state.turn)","stage":"model"}]}"#
+                : #"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null,"inFlight":[]}"#
+            return (ok, Data(page.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("plan my day")
+        XCTAssertTrue(state.turn.hasPrefix("ios-"), "each send names its turn")
+        let waiting = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(waiting.isStreaming && waiting.isDetached && !waiting.isFailed, "still working, not failed")
+        XCTAssertEqual(waiting.activity, ChatHistoryCodec.stillWorking)
+        await conversation.refresh()
+        XCTAssertEqual(conversation.messages.map(\.text), ["plan my day", "Planned."])
+        XCTAssertFalse(conversation.messages.contains(where: \.isDetached))
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1, "never resent")
+        // The background poll found nothing left to recover and stops; none
+        // of its requests may outlive this test's stub.
+        conversation.pauseRecovery()
+    }
+
+    // Main never confirmed the send (the connection went first): offer it
+    // again, and resend once when the app is next active, with the same
+    // turn id so main replays or follows it rather than running it twice.
+    @MainActor
+    func testASendMainNeverConfirmedIsResentOnceWithTheSameTurnId() async throws {
+        final class State: @unchecked Sendable { var turns: [String] = [] }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turns.append((try? self.body(of: request)["requestId"] as? String) ?? "")
+                if state.turns.count == 1 { return (ok, Data()) }
+                return (ok, Data("event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\nevent: final\ndata: {\"reply\":\"Done.\"}\n\n".utf8))
+            }
+            if request.url?.path.hasSuffix("/turns") == true {
+                // Main never took it: safe to send again with the same id.
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turns.first ?? "")","state":"unknown"}]}"#.utf8))
+            }
+            return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("hello")
+        let unconfirmed = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(unconfirmed.isFailed && unconfirmed.retrySafe && unconfirmed.autoRetry)
+        XCTAssertEqual(unconfirmed.text, ChatHistoryCodec.unconfirmedText)
+
+        await conversation.resume()
+        XCTAssertEqual(state.turns.count, 2)
+        XCTAssertEqual(state.turns[0], state.turns[1], "the same turn, so main cannot run it twice")
+        XCTAssertEqual(conversation.messages.last?.text, "Done.")
+        await conversation.resume()
+        XCTAssertEqual(state.turns.count, 2, "resent once, not on every return")
+        conversation.pauseRecovery()
+    }
+
+    // Each tool call a turn makes shows up as it runs, and stays with the reply;
+    // main's stored record then says whether each worked.
+    @MainActor
+    func testToolsAppearAsTheyRunAndHistorySaysHowEachWent() async throws {
+        final class State: @unchecked Sendable { var turn = ""; var stored = false }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                state.stored = true
+                let frames = [
+                    "event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\n",
+                    "event: status\ndata: {\"stage\":\"tool\",\"tool\":\"fleet_status\"}\n\n",
+                    "event: status\ndata: {\"stage\":\"tool\",\"tool\":\"fleet_status\"}\n\n",
+                    "event: status\ndata: {\"stage\":\"tool\",\"tool\":\"web_search\"}\n\n",
+                    "event: status\ndata: {\"stage\":\"model\"}\n\n",
+                    "event: final\ndata: {\"reply\":\"All green.\"}\n\n"
+                ]
+                return (ok, Data(frames.joined().utf8))
+            }
+            guard state.stored else {
+                return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+            }
+            let user = #"{"id":"m1","role":"user","text":"check the fleet","at":"2026-12-04T10:00:00.000Z","requestId":"\#(state.turn)"}"#
+            let reply = #"{"id":"m2","role":"assistant","text":"All green.","at":"2026-12-04T10:00:05.000Z","requestId":"\#(state.turn)","tools":[{"name":"fleet_status","ok":true},{"name":"fleet_status","ok":true},{"name":"web_search","ok":false}]}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("check the fleet")
+        let live = try XCTUnwrap(conversation.messages.last)
+        XCTAssertEqual(live.text, "All green.")
+        // (A refresh after the reply may already have brought main's record.)
+        XCTAssertEqual(live.tools.map(\.name), ["fleet_status", "fleet_status", "web_search"],
+                       "one step per call, in order, as the stream reported them (a repeat is another call)")
+        await conversation.refresh()
+        let stored = try XCTUnwrap(conversation.messages.last)
+        XCTAssertEqual(stored.text, "All green.")
+        XCTAssertEqual(stored.tools, [ChatToolStep(name: "fleet_status", ok: true), ChatToolStep(name: "fleet_status", ok: true),
+                                      ChatToolStep(name: "web_search", ok: false)])
+        conversation.pauseRecovery()
+    }
+
+    // The one automatic resend loses its acknowledgment too, and main only
+    // takes it later: the line says "Not sent" meanwhile, is never resent a
+    // second time, and still follows the turn once main reports it running.
+    @MainActor
+    func testAfterTheOneResendALateArrivalIsStillFollowed() async throws {
+        final class State: @unchecked Sendable { var turns: [String] = []; var arrived = false }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turns.append((try? self.body(of: request)["requestId"] as? String) ?? "")
+                return (ok, Data())   // never acknowledged
+            }
+            let turn = state.turns.first ?? ""
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data((state.arrived
+                    ? #"{"active":[{"requestId":"\#(turn)","stage":"model"}],"turns":[{"requestId":"\#(turn)","state":"running"}]}"#
+                    : #"{"active":[],"turns":[{"requestId":"\#(turn)","state":"unknown"}]}"#).utf8))
+            }
+            return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("hello")
+        await conversation.resume()   // the one automatic resend, also unacknowledged
+        XCTAssertEqual(state.turns.count, 2)
+        let notSent = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(notSent.isFailed && !notSent.autoRetry && notSent.receiptCheck, "Not sent, still checked")
+        await conversation.resume()
+        XCTAssertEqual(state.turns.count, 2, "never resent a second time")
+
+        state.arrived = true
+        await conversation.resume()
+        let working = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(working.isDetached && working.accepted && !working.isFailed, "main has it: followed, not \"Not sent\"")
+        XCTAssertEqual(state.turns.count, 2)
+        conversation.pauseRecovery()
+    }
+
+    // The 09:36 case: main stored and answered the message, but the stream
+    // went before its `session` frame. The phone must not say "Not sent" or
+    // resend; it finds the answer in main's history by the turn id.
+    @MainActor
+    func testALostAcknowledgmentAfterMainAcceptedShowsTheAnswerAndNeverResends() async throws {
+        final class State: @unchecked Sendable { var turn = "" }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data())   // stored by main; the acknowledgment never arrives
+            }
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turn)","state":"done"}]}"#.utf8))
+            }
+            let user = #"{"id":"m1","role":"user","text":"onboarding question","at":"2026-11-30T17:36:24.426Z","requestId":"\#(state.turn)"}"#
+            let reply = #"{"id":"m2","role":"assistant","text":"Here is the onboarding answer.","at":"2026-11-30T17:37:44.787Z","requestId":"\#(state.turn)"}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("onboarding question")
+        XCTAssertEqual(conversation.messages.map(\.text), ["onboarding question", "Here is the onboarding answer."])
+        XCTAssertFalse(conversation.messages.contains { $0.isFailed || $0.deliveryUnknown }, "never shown as not sent")
+        await conversation.resume()
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1, "never resent")
+        conversation.pauseRecovery()
+    }
+
+    // Main answered, but by the time the phone reconnects the reply is past
+    // the newest page: it pages back for it before the line goes.
+    @MainActor
+    func testAFinishedReplyPastTheNewestPageIsFetchedBeforeThePlaceholderGoes() async throws {
+        final class State: @unchecked Sendable { var turn = "" }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let path = request.url?.path ?? ""
+            if path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data())
+            }
+            if path.hasSuffix("/turns") {
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turn)","state":"done"}]}"#.utf8))
+            }
+            if request.url?.query?.contains("before=") == true {
+                let user = #"{"id":"m1","role":"user","text":"onboarding question","at":"2026-11-30T17:36:24.426Z","requestId":"\#(state.turn)"}"#
+                let reply = #"{"id":"m2","role":"assistant","text":"Here is the onboarding answer.","at":"2026-11-30T17:37:44.787Z","requestId":"\#(state.turn)"}"#
+                return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null}"#.utf8))
+            }
+            let later = #"{"id":"m90","role":"user","text":"something later from the Mac","at":"2099-01-01T00:00:00.000Z","requestId":"mac-1"}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(later)],"nextBefore":"m90","inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("onboarding question")
+        XCTAssertTrue(conversation.messages.contains { $0.text == "Here is the onboarding answer." }, "the reply was fetched from older history")
+        XCTAssertEqual(conversation.messages.filter { $0.text == "onboarding question" }.count, 1, "the question once, matched by its turn id")
+        XCTAssertFalse(conversation.messages.contains { $0.deliveryUnknown || $0.isFailed })
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1, "never resent")
+        conversation.pauseRecovery()
+    }
+
+    // Main cannot be reached after the stream went: delivery stays unknown
+    // (not failed, nothing resent) until main can be asked; reconnecting
+    // settles it from main's history.
+    @MainActor
+    func testUnknownDeliveryWaitsForMainAndSettlesOnReconnect() async throws {
+        final class State: @unchecked Sendable { var turn = ""; var online = false }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data())
+            }
+            guard state.online else { return (HTTPURLResponse(url: request.url!, statusCode: 502, httpVersion: nil, headerFields: nil)!, Data()) }
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data(#"{"active":[{"requestId":"\#(state.turn)","stage":"model"}],"turns":[{"requestId":"\#(state.turn)","state":"running"}]}"#.utf8))
+            }
+            let user = #"{"id":"m1","role":"user","text":"hello","at":"2026-11-30T17:36:24.426Z","requestId":"\#(state.turn)"}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(user)],"nextBefore":null,"inFlight":[{"requestId":"\#(state.turn)","stage":"model"}]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("hello")
+        let waiting = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(waiting.deliveryUnknown, "unknown, not failed, while main can't be asked")
+        XCTAssertFalse(waiting.isFailed)
+        XCTAssertEqual(waiting.text, ChatHistoryCodec.unknownDeliveryText)
+        state.online = true
+        await conversation.refresh()
+        let settled = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(settled.isDetached && settled.accepted, "main has it and is working: followed, not resent")
+        XCTAssertFalse(settled.deliveryUnknown || settled.isFailed)
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1)
+        conversation.pauseRecovery()
+    }
+
+    // Failure before main accepted it: Retry resends in place under the same
+    // turn id; repeated taps send it once; the next message still works.
+    @MainActor
+    func testRetryAfterAFailedSendIsOneTapSafeOnRepeatedTapsAndTheNextMessageWorks() async throws {
+        final class State: @unchecked Sendable { var turns: [String] = []; var failFirst = true }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turns.append((try? self.body(of: request)["requestId"] as? String) ?? "")
+                if state.failFirst && state.turns.count <= 2 { return (ok, Data()) }   // never accepted
+                return (ok, Data("event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\nevent: final\ndata: {\"reply\":\"Done.\"}\n\n".utf8))
+            }
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turns.first ?? "")","state":"unknown"}]}"#.utf8))
+            }
+            return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("onboarding question")
+        await conversation.resume()   // the one automatic resend (same id) also fails
+        let failed = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(failed.isFailed && failed.retrySafe, "Not sent, with Retry")
+        XCTAssertEqual(state.turns.count, 2)
+        XCTAssertEqual(conversation.messages.first?.text, "onboarding question", "the text stays in its bubble")
+
+        state.failFirst = false
+        async let first: Void = conversation.retry(failed)
+        async let second: Void = conversation.retry(failed)
+        _ = await (first, second)
+        XCTAssertEqual(state.turns.count, 3, "two taps, one resend")
+        XCTAssertEqual(Set(state.turns).count, 1, "every try carries the original turn id")
+        XCTAssertEqual(conversation.messages.map(\.text), ["onboarding question", "Done."], "resent in place, not a new row")
+
+        await conversation.send("next message")
+        XCTAssertEqual(conversation.messages.suffix(2).map(\.text), ["next message", "Done."])
+        XCTAssertNotEqual(state.turns.last, state.turns.first, "a new message is a new turn")
+        conversation.pauseRecovery()
     }
 
     @MainActor

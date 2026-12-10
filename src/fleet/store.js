@@ -4,19 +4,39 @@
 // Ordinary writes retain disk errors in lastWriteError. Mode changes throw
 // and roll back on failure: an unsaved Auto choice must never be acknowledged.
 
+import { ownerAnswerText, questionItemsFor } from "./decision-items.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, MODES, clampTail, clampText, redactSecrets } from "./contracts.js";
+import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
-import { defaultPreferences, normalizePreferences } from "./preferences.js";
+import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
+import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
+import { extractCharterInput, normalizeProjectCharter } from "./project-charters.js";
 
 // A question lives this long from when it was first put to the owner, asked
 // again or not; then it expires, and the same ask stays quiet as long again.
 const QUESTION_TTL_MS = 24 * 60 * 60 * 1000;
+const COMPLETED_NOTICE_TTL_MS = 2 * 60 * 60 * 1000;
+
+function questionTtlMs(question) {
+  if (question?.kind === "completed" && question?.pinned !== true) {
+    return COMPLETED_NOTICE_TTL_MS;
+  }
+  return QUESTION_TTL_MS;
+}
+// Pending undelivered-reply recoveries kept: far above the owner-message
+// queue's 100, so none is dropped before its card is put back.
+const UNDELIVERED_REPLIES_MAX = 1000;
+
+// Every card a queued owner message answers (older entries: just questionId).
+export function questionLinksOf(item) {
+  if (Array.isArray(item?.questionLinks) && item.questionLinks.length) return item.questionLinks.filter((l) => l && typeof l.questionId === "string");
+  return item?.questionId ? [{ questionId: item.questionId, questionAnswer: item.questionAnswer ?? null }] : [];
+}
 // A question the supervisor closed and that is asked again this soon was a
 // blip: the same record comes back instead of a new one.
 const REOPEN_MS = 60 * 60 * 1000;
@@ -35,6 +55,13 @@ const OWNER_CLOSED = new Set(["answered", "dismissed"]);
 // A review close is the model's guess, so it holds only this long; then the
 // same ask comes back as a new question, reviewed again before it pings.
 const REVIEW_HOLD_MS = 6 * 60 * 60 * 1000;
+// The owner's Later on a card: snoozed this long unless the action names a
+// time (ISO, with its zone) or a number of hours; never longer than a week.
+export const SNOOZE_DEFAULT_MS = 4 * 60 * 60 * 1000;
+export const SNOOZE_MAX_HOURS = 7 * 24;
+const SNOOZE_MAX_MS = SNOOZE_MAX_HOURS * 60 * 60 * 1000;
+const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const HOURS = /^\d+(?:\.\d+)?$/;
 // The agent message an ask came from, for the review.
 const ASK_CONTEXT_MAX = 600;
 // An agent's own question: one it wrote, or an item of its question card.
@@ -50,10 +77,15 @@ const COOLDOWN_STATUSES = new Set(["sent", "failed", "owner-answer"]);
 // route failing: those wait for the next tick and leave the streak alone.
 const UNDELIVERED_STATUSES = new Set(["blocked", "failed"]);
 const REACHED_STATUSES = new Set(["sent", "owner-answer", "escalated"]);
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
 // The owner being active is no failure. A presence probe that keeps failing
 // ("front app unknown", "presence check too slow") is: it builds the streak
 // so the owner hears why nothing lands.
-const BENIGN_BLOCKS = /^(owner using |turn running|frontmost app changed|waiting for idle|screen saver on)/;
+// A chat stopped on a provider limit, a nudge found delivered (its turn
+// confirmed, answered, running, or failed), or one status check sent after
+// an unconfirmable delivery, is not a route failing either: the Supervisor
+// owns what comes next.
+const BENIGN_BLOCKS = /^(owner using |turn running|frontmost app changed|waiting for idle|screen saver on|Provider (?:usage|session)-limit until |Previous nudge was delivered|Previous Paseo turn confirmed|Sent one status check)/;
 
 function emptyState() {
   return {
@@ -79,8 +111,359 @@ function emptyState() {
     fixLocks: {},
     fixCommands: {},
     selfSessions: [],
-    preferences: defaultPreferences()
+    preferences: defaultPreferences(),
+    organization: { projects: [], threadAssignments: {}, projectAliases: {}, reviewedCompletions: {} },
+    followThroughWatches: [],
+    queuedOwnerMessages: [],
+    undeliveredOwnerReplies: [],
+    supervisorChatNotices: {},
+    lastProactiveChatAt: null,
+    lastOwnerAckAt: null,
+    surfacedDecisions: {},
+    providerFailovers: {},
+    failoverIntents: {},
+    failoverHoldRounds: {},
+    unavailableModelRoutes: {},
+    noticeHolds: {},
+    continuationBudgets: {},
+    contextRequestLog: {},
+    terminalPrs: {},
+    sourceHealth: {},
+    usage: {},
+    lastPrReads: {},
+    createdSessions: {},
+    closeoutChecks: {},
+    sessionTags: {}
   };
+}
+
+const CREATED_SESSIONS_MAX = 500;
+const CLOSEOUT_CHECKS_MAX = 500;
+const SESSION_TAGS_MAX = 1000;
+const SESSION_TAG_VALUES = new Set(["standing_project", "finite"]);
+const CLOSEOUT_STATUSES = new Set(["awaiting_reply", "ready_to_archive", "has_remaining_work"]);
+
+function normalizeSessionTags(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && SESSION_TAG_VALUES.has(String(val.tag ?? "").trim().toLowerCase()))
+    .sort((a, b) => String(a[1].updatedAt ?? "").localeCompare(String(b[1].updatedAt ?? "")))
+    .slice(-SESSION_TAGS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const cleanKey = String(key).trim();
+    if (!cleanKey) continue;
+    out[cleanKey] = {
+      key: cleanKey,
+      tag: String(val.tag).trim().toLowerCase(),
+      note: typeof val.note === "string" && val.note.trim() ? clampText(redactSecrets(val.note.trim()), 200) : null,
+      updatedBy: clampText(String(val.updatedBy ?? "owner"), 40),
+      updatedAt: typeof val.updatedAt === "string" && Number.isFinite(Date.parse(val.updatedAt)) ? val.updatedAt : null
+    };
+  }
+  return out;
+}
+
+function normalizeCreatedSessions(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val))
+    .sort((a, b) => String(a[1].createdAt ?? "").localeCompare(String(b[1].createdAt ?? "")))
+    .slice(-CREATED_SESSIONS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    out[key] = {
+      createdAt: typeof val.createdAt === "string" && Number.isFinite(Date.parse(val.createdAt)) ? val.createdAt : iso(Date.now()),
+      source: clampText(val.source || "supervisor", 40),
+      ...(typeof val.workspace === "string" && val.workspace.trim() ? { workspace: clampText(val.workspace.trim(), 120) } : {}),
+      ...(typeof val.project === "string" && val.project.trim() ? { project: clampText(val.project.trim(), 120) } : {}),
+      ...(typeof val.title === "string" && val.title.trim() ? { title: clampText(redactSecrets(val.title.trim()), 160) } : {})
+    };
+  }
+  return out;
+}
+
+function normalizeCloseoutChecks(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && typeof val.requestedAt === "string")
+    .sort((a, b) => String(a[1].requestedAt ?? "").localeCompare(String(b[1].requestedAt ?? "")))
+    .slice(-CLOSEOUT_CHECKS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const status = CLOSEOUT_STATUSES.has(val.status) ? val.status : "awaiting_reply";
+    out[key] = {
+      requestedAt: Number.isFinite(Date.parse(val.requestedAt)) ? val.requestedAt : iso(Date.now()),
+      checklist: Array.isArray(val.checklist) ? val.checklist.filter((s) => typeof s === "string" && s.trim()).slice(0, CLOSEOUT_COMBINED_MAX_ITEMS).map((s) => clampText(redactSecrets(s), 240)) : [],
+      extraChecks: Array.isArray(val.extraChecks) ? val.extraChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clampText(redactSecrets(s), 240)) : [],
+      status,
+      repliedAt: typeof val.repliedAt === "string" && Number.isFinite(Date.parse(val.repliedAt)) ? val.repliedAt : null,
+      replySnippet: typeof val.replySnippet === "string" && val.replySnippet.trim() ? clampText(redactSecrets(val.replySnippet.trim()), 400) : null,
+      verifiedAt: typeof val.verifiedAt === "string" && Number.isFinite(Date.parse(val.verifiedAt)) ? val.verifiedAt : null
+    };
+  }
+  return out;
+}
+
+const SURFACED_DECISIONS_MAX = 500;
+
+function normalizeDecisionText(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/\b\d+\s+(threads?|sessions?|chats?|items?|stuck|stopped)\b/g, "# $1")
+    .replace(/\b((?:waiting|waited|no word in|queued|elapsed|idle|silent)\s+)\d+(?:\.\d+)?\s?(?:ms|s|m|h|d|min|mins|minutes?|hours?|days?)\b/gi, "$1#")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function actionableDecisionKey(question) {
+  if (!question || typeof question !== "object") return null;
+  const kind = String(question.kind ?? "ask").trim().toLowerCase();
+  const prRef = question.prRef ? String(question.prRef).trim().toLowerCase() : "";
+  if (kind === "ready" && prRef) return `ready:${prRef}`;
+  if (question.mergeAsk === true && prRef) return `merge:${prRef}`;
+  const rawDedupe = String(question.dedupeKey ?? "").trim();
+  const groupBase = rawDedupe.replace(/:\d+$/, "");
+  if (!question.threadKey && /^(?:limit:group|open:group|deliver:group|infra:)/.test(groupBase)) {
+    return `group:${groupBase}`;
+  }
+  if (question.threadKey) {
+    if (kind === "prompt") return `prompt:${question.threadKey}`;
+    if (kind === "agent-card" && rawDedupe) return `card:${question.threadKey}:${rawDedupe}`;
+    return `thread:${question.threadKey}:${kind}:${prRef}`;
+  }
+  if (groupBase) return `dedupe:${groupBase}`;
+  const rawTitle = normalizeDecisionText(question.askedAs?.title ?? question.title);
+  return `other:${kind}:${shortHash(rawTitle)}`;
+}
+
+export function actionableDecisionMaterialHash(question) {
+  if (!question || typeof question !== "object") return null;
+  const kind = String(question.kind ?? "ask").trim().toLowerCase();
+  const prRef = question.prRef ? String(question.prRef).trim().toLowerCase() : "";
+  const rawTitle = question.askedAs?.title ?? question.title ?? "";
+  const rawOptions = Array.isArray(question.askedAs?.options) && question.askedAs.options.length > 0
+    ? question.askedAs.options
+    : (Array.isArray(question.options) ? question.options : []);
+  const normOpts = rawOptions
+    .filter((opt) => typeof opt === "string" && opt.toLowerCase() !== "dismiss")
+    .map(normalizeDecisionText)
+    .filter(Boolean)
+    .sort();
+  if (kind === "ready" && prRef) {
+    return shortHash(JSON.stringify(["ready", prRef]));
+  }
+  // A merge decision is the PR at a head with its choices: an agent or the
+  // review rewording the ask is not a new decision; a new head is.
+  if (question.mergeAsk === true && prRef) {
+    return shortHash(JSON.stringify(["merge", prRef, String(question.askedHead ?? ""), normOpts]));
+  }
+  const rawDedupe = String(question.dedupeKey ?? "").trim().replace(/:\d+$/, "");
+  if (!question.threadKey && /^(?:limit:group|open:group|deliver:group|infra:)/.test(rawDedupe)) {
+    // Which sessions are affected is material (a different session's
+    // blocker is a different decision); how many scans saw it is not.
+    const members = (Array.isArray(question.threadKeys) ? question.threadKeys : []).map(String).sort();
+    return shortHash(JSON.stringify(["group", rawDedupe, normOpts, members]));
+  }
+  const normTitle = normalizeDecisionText(rawTitle);
+  // Generic titles (e.g. "Needs your decision" from the decisions-gate path)
+  // place the actual request in `question.body`, so include normalized body
+  // text there while keeping specific titles resilient to context-refresh prose.
+  const genericTitle = !normTitle || /^(?:needs?\s+(?:your\s+)?decision|decision\s+needed|owner\s+decision|waiting\s+on\s+(?:you|owner)|question|action\s+needed|input\s+needed|needs\s+you)$/i.test(normTitle);
+  const normBody = genericTitle ? normalizeDecisionText(question.body ?? "") : "";
+  return shortHash(JSON.stringify([
+    kind,
+    prRef,
+    Boolean(question.mergeAsk),
+    normTitle,
+    ...(normBody ? [normBody] : []),
+    normOpts
+  ]));
+}
+
+function normalizeSurfacedDecisions(raw, nowMs = Date.now()) {
+  if (!isObject(raw)) return {};
+  const out = {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && typeof val.materialHash === "string")
+    .filter(([, val]) => {
+      const seenMs = toMs(val.lastSeenAt ?? val.surfacedAt, 0);
+      return seenMs === 0 || nowMs - seenMs < QUESTION_TTL_MS;
+    })
+    .slice(-SURFACED_DECISIONS_MAX);
+  for (const [key, val] of entries) {
+    out[key] = {
+      materialHash: String(val.materialHash),
+      surfacedAt: typeof val.surfacedAt === "string" ? val.surfacedAt : iso(nowMs),
+      lastSeenAt: typeof val.lastSeenAt === "string" ? val.lastSeenAt : (typeof val.surfacedAt === "string" ? val.surfacedAt : iso(nowMs)),
+      questionId: typeof val.questionId === "string" ? val.questionId : null
+    };
+  }
+  return out;
+}
+
+function seedSurfacedDecisionsFromExisting(questions, notices, nowMs = Date.now()) {
+  const out = {};
+  for (const q of Array.isArray(questions) ? questions : []) {
+    if (!isObject(q) || q.status !== "open" || q.kind === "completed") continue;
+    // Only evidence that this question itself reached the owner counts; an
+    // unrelated chat notice does not prove it appeared in a check-in.
+    const alreadySurfaced = Boolean(q.outreachId || q.pushedAt);
+    if (!alreadySurfaced) continue;
+    const dKey = actionableDecisionKey(q);
+    const mHash = actionableDecisionMaterialHash(q);
+    if (!dKey || !mHash) continue;
+    const stamp = typeof q.updatedAt === "string" ? q.updatedAt : (typeof q.createdAt === "string" ? q.createdAt : iso(nowMs));
+    out[dKey] = {
+      materialHash: mHash,
+      surfacedAt: stamp,
+      lastSeenAt: stamp,
+      questionId: typeof q.id === "string" ? q.id : null
+    };
+  }
+  return out;
+}
+
+const ORG_PROJECTS_MAX = 60;
+const ORG_THEMES_MAX = 24;
+const ORG_ASSIGNMENTS_MAX = 400;
+const ORG_ALIASES_MAX = 120;
+const ORG_REVIEWED_MAX = 500;
+// A dismissed notice quiets its scope for a day (holdNotices).
+export const NOTICE_HOLD_MS = DAY_MS;
+const NOTICE_HOLDS_MAX = 300;
+
+function normalizeNoticeHolds(raw) {
+  const out = {};
+  if (!isObject(raw)) return out;
+  for (const [key, stamp] of Object.entries(raw).slice(-NOTICE_HOLDS_MAX)) {
+    if (key && typeof stamp === "string" && Number.isFinite(Date.parse(stamp))) out[key] = stamp;
+  }
+  return out;
+}
+
+function slugifyOrgName(raw) {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^#/, "")
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+}
+
+const PROJECT_PRIORITIES = new Set(["asap", "high", "normal", "low"]);
+const PROJECT_MATCHERS_MAX = 12;
+
+function normalizeProjectPriority(raw, fallback = "normal") {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === "critical" || s === "urgent" || s === "p0" || s === "asap") return "asap";
+  if (s === "p1" || s === "high") return "high";
+  if (s === "p2" || s === "normal" || s === "medium") return "normal";
+  if (s === "p3" || s === "low") return "low";
+  return PROJECT_PRIORITIES.has(s) ? s : fallback;
+}
+
+function normalizeProjectDeadline(raw) {
+  if (raw === null || raw === "") return null;
+  if (typeof raw !== "string") return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function normalizeProjectMatchers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of raw) {
+    const clean = clampText(String(entry ?? "").trim(), 80);
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= PROJECT_MATCHERS_MAX) break;
+  }
+  return out;
+}
+
+function normalizeOrganization(raw) {
+  const out = { projects: [], threadAssignments: {}, projectAliases: {}, reviewedCompletions: {} };
+  if (!isObject(raw)) return out;
+  const seenProjects = new Set();
+  if (Array.isArray(raw.projects)) {
+    for (const item of raw.projects) {
+      if (!isObject(item)) continue;
+      const name = clampText(String(item.name ?? "").trim(), 80);
+      const id = slugifyOrgName(item.id || name);
+      if (!name || !id || id === "general" || seenProjects.has(id)) continue;
+      seenProjects.add(id);
+      const themes = [];
+      const seenThemes = new Set();
+      if (Array.isArray(item.themes)) {
+        for (const t of item.themes) {
+          const tName = clampText(String(isObject(t) ? t.name : t ?? "").trim(), 80);
+          const tId = slugifyOrgName(isObject(t) ? (t.id || tName) : tName);
+          if (!tName || !tId || tId === "general" || seenThemes.has(tId)) continue;
+          seenThemes.add(tId);
+          themes.push({ id: tId, name: tName });
+          if (themes.length >= ORG_THEMES_MAX) break;
+        }
+      }
+      const goal = typeof item.goal === "string" && item.goal.trim() ? clampText(item.goal.trim(), 400) : null;
+      const charter = normalizeProjectCharter(item.charter, {
+        existing: null,
+        fallbackGoal: goal,
+        projectName: name,
+        nowIso: typeof item.charter?.updatedAt === "string"
+          ? item.charter.updatedAt
+          : (typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString())
+      });
+      out.projects.push({
+        id,
+        name,
+        themes,
+        pinned: item.pinned === true,
+        approvedDone: item.approvedDone === true,
+        priority: normalizeProjectPriority(item.priority, "normal"),
+        deadlineAt: normalizeProjectDeadline(item.deadlineAt ?? item.deadline ?? null),
+        goal: goal ?? charter?.objective ?? null,
+        matchers: normalizeProjectMatchers(item.matchers),
+        charter,
+        createdAt: typeof item.createdAt === "string" ? item.createdAt : null,
+        updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : null
+      });
+      if (out.projects.length >= ORG_PROJECTS_MAX) break;
+    }
+  }
+  if (isObject(raw.threadAssignments)) {
+    for (const [key, entry] of Object.entries(raw.threadAssignments).slice(0, ORG_ASSIGNMENTS_MAX)) {
+      if (!key || !isObject(entry)) continue;
+      const project = clampText(String(entry.project ?? "").trim(), 80) || null;
+      const theme = clampText(String(entry.theme ?? "").trim(), 80) || null;
+      if (!project && !theme) continue;
+      out.threadAssignments[key] = {
+        project,
+        theme,
+        updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : null
+      };
+    }
+  }
+  if (isObject(raw.projectAliases)) {
+    for (const [aliasKey, canonical] of Object.entries(raw.projectAliases).slice(0, ORG_ALIASES_MAX)) {
+      const cleanAlias = slugifyOrgName(aliasKey);
+      const cleanTarget = clampText(String(canonical ?? "").trim().replace(/^#/, ""), 80);
+      if (!cleanAlias || !cleanTarget || cleanAlias === "general") continue;
+      out.projectAliases[cleanAlias] = cleanTarget;
+    }
+  }
+  if (isObject(raw.reviewedCompletions)) {
+    for (const [tKey, stamp] of Object.entries(raw.reviewedCompletions).slice(-ORG_REVIEWED_MAX)) {
+      if (!tKey || typeof stamp !== "string" || !Number.isFinite(Date.parse(stamp))) continue;
+      out.reviewedCompletions[tKey] = stamp;
+    }
+  }
+  return out;
 }
 
 function isObject(value) {
@@ -91,7 +474,7 @@ function isObject(value) {
 function questionMeta(meta) {
   if (!isObject(meta)) return null;
   const out = {};
-  for (const [key, value] of Object.entries(meta).slice(0, 8)) {
+  for (const [key, value] of Object.entries(meta).slice(0, 12)) {
     if (typeof value === "string") out[key] = value.slice(0, 120);
     else if (Array.isArray(value)) out[key] = value.filter((item) => typeof item === "string").slice(0, 20).map((item) => item.slice(0, 200));
   }
@@ -160,9 +543,54 @@ function keepReviewWording(question, fields) {
 }
 
 // When the question was put to the owner (a reopen by the owner, or an
-// answer handed back, puts it again): its expiry runs from here.
+// answer handed back, puts it again): its expiry runs from here. A snoozed
+// one is put again when its snooze ends, so it never expires mid-snooze.
 function liveSinceMs(question) {
-  return toMs(question.liveSince ?? question.createdAt, 0);
+  return Math.max(toMs(question.liveSince ?? question.createdAt, 0), toMs(question.snoozedUntil, 0));
+}
+
+function questionHasExpired(question, now) {
+  return now - liveSinceMs(question) >= questionTtlMs(question);
+}
+
+// An open question the owner snoozed (Later) and whose snooze has not ended:
+// off every list, count and push until then. It needs no wake-up job: the
+// state compares times, so it is back on the first read after.
+export function isQuestionSnoozed(question, now = Date.now()) {
+  if (question?.status !== "open") return false;
+  const until = toMs(question.snoozedUntil, null);
+  return Number.isFinite(until) && until > toMs(now, Date.now());
+}
+
+// When a Later with this value ends: an ISO time with its zone, or a
+// positive number of hours, each capped at a week; anything else (none, the
+// old "dismiss" or "later" labels, a time already past) is the default.
+export function snoozeUntilFor(value, now = Date.now()) {
+  const base = toMs(now, Date.now());
+  const fallback = base + SNOOZE_DEFAULT_MS;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? base + Math.min(value, SNOOZE_MAX_HOURS) * 60 * 60 * 1000 : fallback;
+  }
+  const text = typeof value === "string" ? value.trim() : "";
+  if (HOURS.test(text)) {
+    const hours = Number(text);
+    return hours > 0 ? base + Math.min(hours, SNOOZE_MAX_HOURS) * 60 * 60 * 1000 : fallback;
+  }
+  if (ISO_WITH_ZONE.test(text)) {
+    const at = Date.parse(text);
+    return Number.isFinite(at) && at > base ? Math.min(at, base + SNOOZE_MAX_MS) : fallback;
+  }
+  return fallback;
+}
+
+// When a Later ends, for the owner: in their zone when one is configured,
+// with the zone named so the time is never ambiguous.
+export function formatSnoozeEnd(when, timeZone = null) {
+  const at = toMs(when, null);
+  if (!Number.isFinite(at)) return String(when ?? "later");
+  const options = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" };
+  try { return new Date(at).toLocaleString("en-US", { ...options, ...(timeZone ? { timeZone } : {}) }); }
+  catch { return new Date(at).toLocaleString("en-US", options); }
 }
 
 // Start of an owner close's TTL.
@@ -254,7 +682,47 @@ export class FleetStore {
     const ledger = this.state.ledger[key];
     if (!ledger?.undelivered) return;
     ledger.undelivered.ackedAt = iso(this.now());
+    // The owner's own acknowledgment: it stands for the streak, whatever an
+    // automatic retry had recorded before (recordNudge keeps an owner ack).
+    delete ledger.undelivered.retriedBy;
     this._save();
+  }
+
+  // The Supervisor's own retry of a failure streak that delivered nothing
+  // (busy, closed, unreachable): once its last failed send is
+  // UNDELIVERED_RETRY_MS old, it is acknowledged as the owner's "done"
+  // would be, so sends resume without an owner answer. A streak that may
+  // have landed (UNCERTAIN_DELIVERY_RE) waits for the owner. Returns the
+  // retried thread keys.
+  retryUndelivered(now = this.now(), { threadsByKey = null } = {}) {
+    const retried = [];
+    for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
+      const streak = ledger?.undelivered;
+      if (!streak?.count || streak.ackedAt) continue;
+      const lastAt = Date.parse(streak.lastAt ?? "");
+      if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
+      const isSafeRetry = streak.safe === true && streak.uncertain !== true;
+      let isExpiredUnconfirmedHold = false;
+      if (!isSafeRetry && (streak.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? "")))) {
+        const liveThread = threadsByKey?.get?.(key)
+          ?? (Array.isArray(this.state.snapshot?.threads) ? this.state.snapshot.threads.find((t) => t?.key === key) : null);
+        if (
+          liveThread
+          && liveThread.agentStatus === "idle"
+          && !liveThread.meta?.activeTurn
+          && liveThread.state !== "running"
+        ) {
+          isExpiredUnconfirmedHold = true;
+        }
+      }
+      if (!isSafeRetry && !isExpiredUnconfirmedHold) continue;
+      streak.ackedAt = iso(now);
+      streak.retriedBy = "supervisor";
+      if (isExpiredUnconfirmedHold) streak.holdExpiredAt = iso(now);
+      retried.push(key);
+    }
+    if (retried.length) this._save();
+    return retried;
   }
 
   recordNudge(key, entry = {}, progressMark) {
@@ -286,7 +754,36 @@ export class FleetStore {
       const workedSince = toMs(entry.threadActivityAt, null);
       const ended = ledger.undelivered && workedSince !== null && workedSince > toMs(ledger.undelivered.lastAt, 0);
       const prev = ended ? null : (ledger.undelivered ?? null);
-      ledger.undelivered = { count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason: clampText(detail, 160) || status, ackedAt: prev?.ackedAt ?? null };
+      const reason = clampText(detail, 160) || status;
+      // Whether this send may have landed, judged on the whole outcome (the
+      // structured flag, and the full detail before it is shortened: a long
+      // error can push "unconfirmed: may have been sent" past the cut). It
+      // sticks for the streak: one send that may have landed is enough.
+      const fullDetail = String(entry.certaintyDetail ?? "") || detail;
+      // Safe only when this failure says, in a known form, that nothing left
+      // (DELIVERED_NOTHING_RE) and nothing marks it as possibly delivered.
+      // A failure with no word on what happened, or one in words no rule
+      // knows, may have landed.
+      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail) || UNCERTAIN_DELIVERY_RE.test(fullDetail);
+      const nothingSent = !uncertain && DELIVERED_NOTHING_RE.test(fullDetail);
+      // The Supervisor's own retry (retryUndelivered) acknowledged a streak
+      // that had delivered nothing. If a retry now may have landed, that
+      // acknowledgment does not cover it: only the owner resumes it, so
+      // the owner is asked again. An owner's acknowledgment stands.
+      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && !nothingSent);
+      const unconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(detail)
+        || UNCONFIRMED_DELIVERY_HOLD_RE.test(fullDetail)
+        || prev?.unconfirmedHold === true;
+      ledger.undelivered = {
+        count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
+        ackedAt: keepAck ? prev.ackedAt : null,
+        ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
+        ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
+        ...(unconfirmedHold ? { unconfirmedHold: true } : {}),
+        // Every failure of the streak delivered nothing: the Supervisor may
+        // resume it itself. One that may have landed ends that for the streak.
+        ...(nothingSent && (!prev || prev.safe === true) ? { safe: true } : {})
+      };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;
     }
@@ -305,19 +802,59 @@ export class FleetStore {
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
     const now = this.now();
     this._expireQuestions(now);
     // Where an agent's ask came from, as first seen: the thread may move on
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
+    const cleanReviewBrief = isObject(reviewBrief)
+      ? {
+          context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
+          whatChanged: reviewBrief.whatChanged ? clampText(redactSecrets(reviewBrief.whatChanged), 500) : null,
+          decision: reviewBrief.decision ? clampText(redactSecrets(reviewBrief.decision), 260) : null,
+          recommendation: reviewBrief.recommendation ? clampText(redactSecrets(reviewBrief.recommendation), 200) : null,
+          suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
+            ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
+            : [],
+          ...(reviewBrief.deterministic === true ? { deterministic: true } : {})
+        }
+      : null;
+    const cleanContext = isObject(contextSnapshot) ? structuredClone(contextSnapshot) : null;
+    const mergeContext = (prev, next, expectedPrRef = null) => {
+      if (!next && !isObject(prev)) return undefined;
+      const keepPrevPr = isObject(prev?.pr)
+        && (!expectedPrRef || !prev.pr.ref || prev.pr.ref === expectedPrRef)
+        && (!next?.pr?.ref || !prev.pr.ref || prev.pr.ref === next.pr.ref);
+      if (!isObject(next)) {
+        if (!isObject(prev)) return undefined;
+        return keepPrevPr ? prev : { ...prev, pr: null };
+      }
+      if (!isObject(prev)) return next;
+      const nextClean = Object.fromEntries(
+        Object.entries(next).filter(([k, v]) => k !== "pr" && v !== null && v !== undefined && (!Array.isArray(v) || v.length > 0))
+      );
+      const nextPrClean = isObject(next.pr)
+        ? Object.fromEntries(Object.entries(next.pr).filter(([, v]) => v !== null && v !== undefined && (!Array.isArray(v) || v.length > 0)))
+        : null;
+      const mergedPr = nextPrClean
+        ? { ...(keepPrevPr ? prev.pr : {}), ...nextPrClean }
+        : (keepPrevPr ? prev.pr : null);
+      return {
+        ...prev,
+        ...nextClean,
+        pr: mergedPr
+      };
+    };
     const fields = {
       ...(card ? { card: clampText(redactSecrets(card), this.limits.cardBodyMax) } : {}),
       threadKey: threadKey ?? null,
       prRef: prRef ?? null,
       title: clampText(redactSecrets(title), this.limits.titleMax) || "(untitled)",
       // A card item's body is its whole question and its choices.
-      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : this.limits.bodyMax),
+      // Grouped delivery-failure summaries stay compact (220 chars max) so
+      // long per-member error lists never bloat the stored summary prose.
+      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : (kind === "deliver" ? Math.min(this.limits.bodyMax, 220) : this.limits.bodyMax)),
       options: normalizeOptions(options),
       playbook: playbook ?? null,
       kind: kind ?? null,
@@ -336,13 +873,25 @@ export class FleetStore {
       // scanAskedAt: only a scan asking it sets this (a reopen does not).
       // Asking again does not push its expiry back (liveSinceMs).
       Object.assign(existing, { lastAskedAt: iso(now), scanAskedAt: iso(now) });
-      if (!existing.askContext && origin.askContext) Object.assign(existing, origin);
+      if (!existing.askContext && (origin.askContext || origin.agentAskedAt)) Object.assign(existing, origin);
+      if (cleanContext) existing.contextSnapshot = mergeContext(existing.contextSnapshot, cleanContext, fields.prRef);
       // Asked again at a new head: the ask stands at that head.
       if (head) existing.askedHead = head;
       keepReviewWording(existing, fields);
+      // A rescan refreshes scan metadata but never the owner's progress on a
+      // multi-question ask.
+      if (existing.meta?.itemAnswers) {
+        fields.meta = {
+          ...(fields.meta ?? {}),
+          itemAnswers: existing.meta.itemAnswers,
+          ...(existing.meta.questionItemDefs ? { questionItemDefs: existing.meta.questionItemDefs } : {}),
+          ...(existing.meta.questionItemsTotal ? { questionItemsTotal: existing.meta.questionItemsTotal } : {})
+        };
+      }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
-      if (changed) {
-        Object.assign(existing, fields, { updatedAt: iso(now) });
+      const needsBriefFill = Boolean(cleanReviewBrief && !existing.reviewBrief);
+      if (changed || needsBriefFill) {
+        Object.assign(existing, fields, ...(needsBriefFill ? [{ reviewBrief: cleanReviewBrief }] : []), { updatedAt: iso(now) });
         this._save();
       }
       return { ...existing };
@@ -352,7 +901,13 @@ export class FleetStore {
     // A delivery-failure answer holds on each thread's failure streak (see
     // ackUndelivered), so the group question itself never holds: a thread
     // that starts failing later is asked about, one already answered is not.
-    const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields) : null);
+    // A merge card for a PR already verified merged is never opened again,
+    // whatever late read asked for it (terminal-prs.js).
+    const terminal = mergeCardBlocked(this.state.terminalPrs, { ...fields, mergeAsk: Boolean(mergeAsk) || fields.mergeAsk === true });
+    if (terminal) {
+      return { id: null, dedupeKey: key, ...fields, status: "resolved", resolveReason: `${fields.prRef} merged`, suppressed: true, terminal: { ...terminal } };
+    }
+    const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields, origin) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin) : null);
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
       return { ...closed, suppressed: true };
@@ -366,16 +921,17 @@ export class FleetStore {
     // The agent asks again in a newer message while its last ask is still
     // open: one question per agent, so the open one takes the new ask in
     // place (same id, same outreach copy, no second push).
-    const superseded = this._supersedeAgentAsk(key, fields, origin, head, now);
+    const superseded = this._supersedeAgentAsk(key, fields, origin, head, now, cleanContext, mergeContext);
     if (superseded) return superseded;
     // Same record, same outreach copy, no second push.
     const resolved = this._recentlyResolved(key, now);
     if (resolved) {
       keepReviewWording(resolved, fields);
-      Object.assign(resolved, fields, origin.askContext ? origin : {}, {
+      const mergedSnap = mergeContext(resolved.contextSnapshot, cleanContext, fields.prRef);
+      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
-        lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + QUESTION_TTL_MS)
+        lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + questionTtlMs(resolved))
       });
       this._save();
       return { ...resolved, reopened: true };
@@ -384,7 +940,9 @@ export class FleetStore {
       id: makeId("fq"),
       dedupeKey: key,
       ...fields,
-      ...(origin.askContext ? origin : {}),
+      ...((origin.askContext || origin.agentAskedAt) ? origin : {}),
+      ...(cleanContext ? { contextSnapshot: cleanContext } : {}),
+      ...(cleanReviewBrief ? { reviewBrief: cleanReviewBrief } : {}),
       ...(head ? { askedHead: head } : {}),
       status: "open",
       answer: null,
@@ -393,7 +951,7 @@ export class FleetStore {
       answeredAt: null,
       lastAskedAt: iso(now),
       scanAskedAt: iso(now),
-      expiresAt: iso(now + QUESTION_TTL_MS),
+      expiresAt: iso(now + questionTtlMs(fields)),
       outreachId: null,
       pushedAt: null
     };
@@ -406,6 +964,9 @@ export class FleetStore {
   answerQuestion(id, answer) {
     const text = clampText(answer, this.limits.bodyMax);
     if (!text) return null;
+    // A new answer replaces whatever happened to the last one.
+    const question = this._findQuestion(id);
+    if (question?.deliveryNote) { delete question.deliveryNote; delete question.deliveryNoteAt; }
     return this._closeQuestion(id, "answered", text);
   }
 
@@ -420,12 +981,52 @@ export class FleetStore {
     return this._closeQuestion(id, "dismissed", null);
   }
 
+  // The owner's Later: the question stays open with its id, outreach copy and
+  // push record, and leaves the owner's lists until `until` (ms or ISO); then
+  // it simply comes back (isQuestionSnoozed). Its day restarts from there.
+  snoozeQuestion(id, until, { stewardDelegation = null } = {}) {
+    const now = this.now();
+    this._expireQuestions(now);
+    const question = this._findQuestion(id);
+    const untilMs = toMs(until, null);
+    if (!question || question.status !== "open" || !Number.isFinite(untilMs) || untilMs <= now) return null;
+    Object.assign(question, { snoozedAt: iso(now), snoozedUntil: iso(untilMs), updatedAt: iso(now) });
+    if (stewardDelegation && typeof stewardDelegation === "object") {
+      question.stewardDelegation = {
+        at: iso(toMs(stewardDelegation.at, now)),
+        threadKey: clampText(stewardDelegation.threadKey ?? "", 160) || null,
+        domain: clampText(stewardDelegation.domain ?? "", 48) || null
+      };
+    }
+    question.expiresAt = iso(liveSinceMs(question) + questionTtlMs(question));
+    this._save();
+    return { ...question };
+  }
+
+  // Reverts a steward-delegation snooze when a background CLI delivery fails to
+  // reach the steward, returning the blocker immediately to Needs You.
+  clearStewardDelegation(id, { expectedDelegatedAt = null } = {}) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    if (expectedDelegatedAt && question.stewardDelegation?.at !== expectedDelegatedAt) return null;
+    delete question.stewardDelegation;
+    delete question.snoozedAt;
+    delete question.snoozedUntil;
+    question.updatedAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
   // The owner answered, but the answer could not be typed yet: the question
   // is answered (off the owner's list) and its message waits to be sent.
-  queueAnswer(id, answer, message) {
+  // typedOnly: a risky ask's, sent only typed into the app. messageMax: an
+  // owner's reply keeps all its words. The kept message keeps its line
+  // breaks, as an immediate send would.
+  queueAnswer(id, answer, message, { typedOnly = false, messageMax = this.limits.bodyMax } = {}) {
     const text = clampText(answer, this.limits.bodyMax);
     if (!text) return null;
-    return this._closeQuestion(id, "answered", text, { pendingDelivery: { message: clampText(message, this.limits.bodyMax), since: iso(this.now()) } });
+    return this._closeQuestion(id, "answered", text, { pendingDelivery: { message: clampTextLines(message, Math.max(this.limits.bodyMax, messageMax)), since: iso(this.now()),
+      ...(typedOnly ? { typedOnly: true } : {}) } });
   }
 
   queuedAnswers() {
@@ -458,6 +1059,52 @@ export class FleetStore {
   // back in front of them instead of suppressing the question for a day,
   // and a retry sends to those threads again. A different, later answer
   // from the owner is not undone.
+  // A queued reply to an owner's card that left the queue without reaching
+  // the agent (expired). Kept until the supervisor puts the card back.
+  _noteUndeliveredReply(item, reason) {
+    if (!item?.questionId) return;
+    const list = Array.isArray(this.state.undeliveredOwnerReplies) ? this.state.undeliveredOwnerReplies : [];
+    if (list.some((entry) => entry.id === item.id)) return;
+    list.push({ id: item.id, questionId: item.questionId, questionAnswer: item.questionAnswer ?? null, questionLinks: questionLinksOf(item), threadKey: item.threadKey, reason, at: iso(this.now()) });
+    // Never evict one still waiting: each is a card that would stay closed.
+    // Bounded anyway: the queue holds 100 and every entry expires in a day.
+    this.state.undeliveredOwnerReplies = list.slice(-UNDELIVERED_REPLIES_MAX);
+  }
+
+  takeUndeliveredOwnerReplies() {
+    const list = Array.isArray(this.state.undeliveredOwnerReplies) ? this.state.undeliveredOwnerReplies : [];
+    if (!list.length) return [];
+    this.state.undeliveredOwnerReplies = [];
+    this._save();
+    return list.map((entry) => ({ ...entry }));
+  }
+
+  // Puts an owner's card back after its reply never reached the agent, once,
+  // and only while that reply is still the card's answer (a newer, different
+  // answer from the owner stands). note: what happened, shown on the card.
+  reopenUndeliveredReply(questionId, { answer = null, threadKey = null, note = null } = {}) {
+    const question = this._findQuestion(questionId);
+    if (!question || question.status !== "answered") return null;
+    if (answer !== null && question.answer !== answer) return null;
+    const reopened = this.reopenQuestion(questionId, threadKey ? [threadKey] : [], { answer: question.answer, asked: true });
+    if (!reopened) return null;
+    const live = this._findQuestion(questionId);
+    if (live && note) { live.deliveryNote = clampText(note, 240); live.deliveryNoteAt = iso(this.now()); this._save(); }
+    return live ? { ...live } : reopened;
+  }
+
+  // An open card whose answer did not reach the agent says so (the same
+  // note a reopened one carries): refused, or sent with no confirmation.
+  // A new answer clears it (answerQuestion).
+  noteQuestionDelivery(id, note) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open" || !note) return null;
+    question.deliveryNote = clampText(note, 240);
+    question.deliveryNoteAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
   reopenQuestion(id, undeliveredKeys = [], { answer = null, asked = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || !["open", "answered"].includes(question.status)) return null;
@@ -480,7 +1127,17 @@ export class FleetStore {
   // The review kept an open question. A rewrite changes the same record
   // (same dedupeKey), so its outreach copy updates in place; askedAs keeps
   // the policy's wording so the next tick's ask does not undo it.
-  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null } = {}) {
+  // A close the review proposed but held back (its mass-close cap): the
+  // question is reviewed again at the next review, whatever its evidence.
+  markReviewDeferred(id) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    question.reviewDeferredAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
+  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null, prEvidenceMissing = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || question.status !== "open") return null;
     const now = iso(this.now());
@@ -496,9 +1153,25 @@ export class FleetStore {
     }
     // Kept again with nothing changed: the supervisor checks it less often.
     const streak = fingerprint && fingerprint === question.reviewFingerprint ? (question.reviewStreak ?? 0) + 1 : 0;
+    const nextBrief = (brief && typeof brief === "object") || recommendation || (Array.isArray(suggestedReplies) && suggestedReplies.length)
+      ? {
+          context: brief?.context ? clampText(redactSecrets(brief.context), 240) : (question.reviewBrief?.context ?? null),
+          whatChanged: brief?.whatChanged ? clampText(redactSecrets(brief.whatChanged), 500) : (question.reviewBrief?.whatChanged ?? null),
+          decision: brief?.decision ? clampText(redactSecrets(brief.decision), 260) : (question.reviewBrief?.decision ?? null),
+          recommendation: recommendation ? clampText(redactSecrets(recommendation), 200) : (question.reviewBrief?.recommendation ?? null),
+          suggestedReplies: Array.isArray(suggestedReplies) && suggestedReplies.length
+            ? suggestedReplies.slice(0, 4).map((item) => clampText(redactSecrets(item), 120)).filter(Boolean)
+            : (question.reviewBrief?.suggestedReplies ?? [])
+        }
+      : (question.reviewBrief ?? null);
     Object.assign(question, {
       reviewedAt: now, reviewFingerprint: fingerprint, reviewReason: clampText(reason, 160) || null, reviewCategory: category ?? null,
-      reviewStreak: streak
+      reviewDeferredAt: null,
+      reviewStreak: streak,
+      // Reviewed while its PR could not be read (the fingerprint holds the
+      // last good read): reviewed again once the PR reads live.
+      reviewPrEvidenceMissing: prEvidenceMissing === true,
+      ...(nextBrief ? { reviewBrief: nextBrief } : {})
     });
     this._save();
     return { ...question };
@@ -515,6 +1188,7 @@ export class FleetStore {
       resolvedBy: "review",
       resolveReason: clampText(`review: ${category}: ${why ?? "no longer needs you"}`, 160),
       reviewedAt: iso(this.now()), reviewFingerprint: fingerprint, reviewReason: why, reviewCategory: category,
+      reviewDeferredAt: null,
       duplicateOf: duplicateOf ?? null
     });
   }
@@ -531,6 +1205,9 @@ export class FleetStore {
       status: "open", answeredAt: null, resolvedBy: null, resolveReason: null, duplicateOf: null, pinned: true,
       reopenedAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS)
     });
+    // The owner brought it back: shown now, whatever Later it had.
+    delete question.snoozedAt;
+    delete question.snoozedUntil;
     this._save();
     return { ...question };
   }
@@ -556,11 +1233,71 @@ export class FleetStore {
 
   // Records how the notifier reached the owner so a later tick neither
   // re-posts the outreach item nor re-pushes the phone.
-  markQuestionNotified(id, { outreachId, pushedAt } = {}) {
+  // Per-question answer state for an ask with several questions:
+  // { itemId: { status, answer, at, detail } }. Unanswered items stay open.
+  recordQuestionItemAnswers(id, updates = {}, { now = this.now(), defs = null, total = null } = {}) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    const at = iso(toMs(now, this.now()));
+    const meta = question.meta && typeof question.meta === "object" ? question.meta : {};
+    const current = meta.itemAnswers && typeof meta.itemAnswers === "object" ? { ...meta.itemAnswers } : {};
+    for (const [itemId, update] of Object.entries(updates ?? {})) {
+      if (typeof itemId !== "string" || !itemId || itemId.length > 80 || !update || typeof update !== "object") continue;
+      current[itemId] = {
+        status: String(update.status ?? "unanswered").slice(0, 20),
+        // As typed (line breaks and indentation kept), so a retry sends the
+        // same answer.
+        answer: typeof update.answer === "string" ? ownerAnswerText(update.answer, 1200) : (current[itemId]?.answer ?? null),
+        at,
+        detail: typeof update.detail === "string" ? clampText(update.detail, 240) : null,
+        ...(typeof update.handoffKey === "string" ? { handoffKey: update.handoffKey.slice(0, 160) } : {}),
+        ...(update.background === true ? { background: true } : {}),
+        // Confirmed non-deliveries so far: a retry after one is a new attempt.
+        attempts: (Number(current[itemId]?.attempts) || 0) + (update.status === "failed" ? 1 : 0)
+      };
+    }
+    // The questions themselves are kept with the ask once answering starts:
+    // the agent's full message may later be gone from the excerpts.
+    const keepDefs = Array.isArray(meta.questionItemDefs) && meta.questionItemDefs.length >= 2
+      ? meta.questionItemDefs
+      : (Array.isArray(defs) && defs.length >= 2 ? defs.slice(0, 25) : null);
+    const keepTotal = Number.isFinite(meta.questionItemsTotal) ? meta.questionItemsTotal : (Number.isFinite(total) && total > 0 ? total : null);
+    question.meta = { ...meta, itemAnswers: current, ...(keepDefs ? { questionItemDefs: keepDefs } : {}), ...(keepTotal ? { questionItemsTotal: keepTotal } : {}) };
+    this._save();
+    return { ...question };
+  }
+
+  // Answers composed for a multi-question ask are never owner precedents.
+  markQuestionNoPrecedent(id) {
+    const question = this._findQuestion(id);
+    if (!question) return null;
+    question.noPrecedent = true;
+    this._save();
+    return { ...question };
+  }
+
+  markQuestionNotified(id, { outreachId, pushedAt, followupRemindedAt } = {}) {
     const question = this._findQuestion(id);
     if (!question) return null;
     if (outreachId) question.outreachId = outreachId;
     if (pushedAt) question.pushedAt = iso(toMs(pushedAt, this.now()));
+    if (followupRemindedAt) question.followupRemindedAt = iso(toMs(followupRemindedAt, this.now()));
+    this._save();
+    return { ...question };
+  }
+
+  // The owning agent was asked to supply the decision context this ask lacks.
+  // One request per distinct set of gaps; `sent` says whether it reached the agent.
+  markContextRequested(id, { at = this.now(), missing = [], sent = false, reason = null, attempts = 1 } = {}) {
+    const question = this._findQuestion(id);
+    if (!question) return null;
+    question.contextRequest = {
+      at: iso(toMs(at, this.now())),
+      missing: Array.isArray(missing) ? missing.slice(0, 8).map(String) : [],
+      sent: Boolean(sent),
+      attempts: Math.max(1, Math.min(10, Number(attempts) || 1)),
+      ...(reason ? { reason: clampText(String(reason), 120) } : {})
+    };
     this._save();
     return { ...question };
   }
@@ -581,6 +1318,11 @@ export class FleetStore {
       .filter((q) => q.status === "open")
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((q) => ({ ...q }));
+  }
+
+  // Activity reporting projects expiry without retiring a question.
+  activityQuestions(now = this.now()) {
+    return this.state.questions.filter((q) => q.status === "open" && !questionHasExpired(q, now));
   }
 
   question(id) {
@@ -1000,14 +1742,19 @@ export class FleetStore {
   }
 
   // An owner close, or a review close of the same ask, still holding it back.
-  _ownerClosed(key, now, fields = {}) {
+  _ownerClosed(key, now, fields = {}, origin = null) {
+    const incomingAskedAt = toMs(origin?.agentAskedAt, null);
     let latest = null;
     for (const question of this.state.questions) {
       if (question.dedupeKey !== key) continue;
       // A close covers the threads it named: a group that now names others
       // (widened, or members shifted in) is a new question.
       if (!(OWNER_CLOSED.has(question.status) || isReviewClosed(question)) || widens(question, fields)) continue;
-      if (toMs(question.answeredAt, null) === null || holdEnded(question, now)) continue;
+      const closedAt = toMs(question.answeredAt, null);
+      if (closedAt === null || holdEnded(question, now)) continue;
+      // A review-close of an older ask must never silence a newer agent message
+      // posted strictly after the review closed the previous question.
+      if (isReviewClosed(question) && incomingAskedAt !== null && incomingAskedAt > closedAt) continue;
       if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
     }
     return latest;
@@ -1031,12 +1778,20 @@ export class FleetStore {
   // PR) keeps its push and its expiry; a different one is put to the owner
   // anew, with its own day and push (milan: a new decision 23 h into an old
   // ask would expire an hour later, never pushed, then stay quiet a day).
-  _supersedeAgentAsk(key, fields, origin, head, now) {
+  _supersedeAgentAsk(key, fields, origin, head, now, contextSnapshot = null, mergeContext = null) {
     if (fields.kind !== "agent-ask" || !fields.threadKey) return null;
+    // Renewed goal gates (e.g. after editing doneCriteria) must get a fresh
+    // question ID instead of reusing an older/stale gate's ID in place.
+    if (String(key).startsWith("goal-gate:") || fields.meta?.goalContractId) return null;
     const askedAt = toMs(origin.agentAskedAt, null);
     if (askedAt === null) return null;
-    const older = this.state.questions.find((q) => q.status === "open" && q.kind === "agent-ask" && q.threadKey === fields.threadKey
-      && toMs(q.agentAskedAt, null) !== null && toMs(q.agentAskedAt, 0) < askedAt);
+    const older = this.state.questions.find((q) => {
+      if (q.status !== "open" || q.kind !== "agent-ask" || q.threadKey !== fields.threadKey) return false;
+      if (q.dedupeKey === key) return false;
+      if (String(q.dedupeKey ?? "").startsWith("goal-gate:") || q.meta?.goalContractId) return false;
+      const olderAt = toMs(q.agentAskedAt ?? q.createdAt, null);
+      return olderAt !== null && olderAt <= askedAt;
+    });
     if (!older) return null;
     const norm = (text) => String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
     // A merge ask about another PR is a new question, whatever its words.
@@ -1047,11 +1802,37 @@ export class FleetStore {
     const body = norm(fields.body);
     const restated = samePr && ((older.mergeAsk && fields.mergeAsk)
       || (body ? norm(older.body) === body : !norm(older.body) && norm(older.title) === norm(fields.title)));
+    const mergedSnap = typeof mergeContext === "function"
+      ? mergeContext(older.contextSnapshot, contextSnapshot, fields.prRef)
+      : (contextSnapshot ?? older.contextSnapshot);
     Object.assign(older, fields, origin, {
-      dedupeKey: key, askedAs: null, pinned: false, reviewedAt: null, reviewFingerprint: null, reviewReason: null, reviewCategory: null, reviewStreak: 0,
+      ...(mergedSnap ? { contextSnapshot: mergedSnap } : {}),
+      dedupeKey: key, askedAs: null, pinned: false, reviewedAt: null, reviewFingerprint: null, reviewReason: null, reviewCategory: null, reviewStreak: 0, reviewBrief: null,
       supersededAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), scanAskedAt: iso(now), ...(head ? { askedHead: head } : {}),
       ...(restated ? {} : { liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS), pushedAt: null })
     });
+    // A different ask is a new decision: the owner's Later on the old one
+    // does not hide it. The same ask restated keeps it.
+    if (!restated) {
+      delete older.snoozedAt;
+      delete older.snoozedUntil;
+    }
+    // A genuinely different ask doesn't inherit the old one's questions and
+    // answers; they stay only when it asks the same numbered questions.
+    if (!restated && older.meta && (older.meta.itemAnswers || older.meta.questionItemDefs)) {
+      const savedIds = (older.meta.questionItemDefs ?? []).map((d) => d?.itemId).filter((id) => typeof id === "string" && !id.startsWith("main-"));
+      const newIds = new Set(questionItemsFor([fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
+      const sameQuestions = savedIds.length >= 2 && savedIds.every((id) => newIds.has(id));
+      if (!sameQuestions) {
+        const { itemAnswers: _a, questionItemDefs: _d, questionItemsTotal: _t, ...rest } = older.meta;
+        older.meta = rest;
+        // The old ask's agent summary describes the old ask: it must not
+        // rebuild the old questions on the new one.
+        if (older.contextSnapshot && older.contextSnapshot.agentSummary && !contextSnapshot?.agentSummary) {
+          older.contextSnapshot = { ...older.contextSnapshot, agentSummary: null };
+        }
+      }
+    }
     this._save();
     return { ...older, superseded: true };
   }
@@ -1133,6 +1914,22 @@ export class FleetStore {
     return latest;
   }
 
+  hasPriorUnansweredPush(question, now = this.now()) {
+    const nowMs = toMs(now, this.now());
+    const dKey = actionableDecisionKey(question);
+    const mHash = actionableDecisionMaterialHash(question);
+    if (!dKey || !mHash) return false;
+    for (const q of this.state.questions) {
+      if (!q || q.id === question.id) continue;
+      if (OWNER_CLOSED.has(q.status) || isReviewClosed(q)) continue;
+      if (!q.pushedAt) continue;
+      const pushedMs = toMs(q.pushedAt, 0);
+      if (!pushedMs || nowMs - pushedMs >= QUESTION_TTL_MS) continue;
+      if (actionableDecisionKey(q) === dKey && actionableDecisionMaterialHash(q) === mHash) return true;
+    }
+    return false;
+  }
+
   _closeQuestion(id, status, answer, extra = {}) {
     const now = this.now();
     this._expireQuestions(now);
@@ -1143,6 +1940,20 @@ export class FleetStore {
     question.answeredAt = iso(now);
     question.updatedAt = iso(now);
     Object.assign(question, extra);
+    // The owner closed it: no Later left over, so an answer put back after a
+    // failed delivery is shown (and alerted) like any reopened question. A
+    // supervisor close keeps it: the same ask reopened on a blip stays snoozed.
+    if (OWNER_CLOSED.has(status)) {
+      delete question.snoozedAt;
+      delete question.snoozedUntil;
+    }
+    // If the owner explicitly answered or dismissed the decision, clear its surfaced
+    // ledger slot so a genuinely new future ask after the owner hold ends can surface;
+    // automatic supervisor resolves retain the slot across transient close/reissue churn.
+    if (OWNER_CLOSED.has(status) && isObject(this.state.surfacedDecisions)) {
+      const dKey = actionableDecisionKey(question);
+      if (dKey) delete this.state.surfacedDecisions[dKey];
+    }
     this._save();
     return { ...question };
   }
@@ -1153,7 +1964,7 @@ export class FleetStore {
     let changed = false;
     for (const question of this.state.questions) {
       if (question.status !== "open") continue;
-      if (now - liveSinceMs(question) < QUESTION_TTL_MS) continue;
+      if (!questionHasExpired(question, now)) continue;
       question.status = "expired";
       question.expiredAt = iso(now);
       question.updatedAt = iso(now);
@@ -1167,7 +1978,14 @@ export class FleetStore {
   _pruneQuestions() {
     // Least recently asked first, so a close still holding back an ask stays.
     // An answer still waiting to be typed is the only copy: never pruned.
-    const closed = this.state.questions.filter((q) => q.status !== "open" && !q.pendingDelivery).sort((a, b) => lastAskMs(a) - lastAskMs(b));
+    // A card whose reply is still queued, or waiting to be put back after it
+    // never reached the agent, is kept too: without it there is nothing to
+    // reopen and the owner never learns the reply went nowhere.
+    const awaited = new Set([
+      ...(Array.isArray(this.state.queuedOwnerMessages) ? this.state.queuedOwnerMessages : []),
+      ...(Array.isArray(this.state.undeliveredOwnerReplies) ? this.state.undeliveredOwnerReplies : [])
+    ].flatMap((item) => questionLinksOf(item).map((link) => link.questionId)));
+    const closed = this.state.questions.filter((q) => q.status !== "open" && !q.pendingDelivery && !awaited.has(q.id)).sort((a, b) => lastAskMs(a) - lastAskMs(b));
     if (closed.length <= CLOSED_QUESTIONS_KEPT) return;
     const drop = new Set(closed.slice(0, closed.length - CLOSED_QUESTIONS_KEPT));
     this.state.questions = this.state.questions.filter((q) => !drop.has(q));
@@ -1207,8 +2025,1245 @@ export class FleetStore {
       suggestions: Array.isArray(raw.suggestions) ? raw.suggestions.filter(isObject) : [],
       diagnosis: isObject(raw.diagnosis) ? raw.diagnosis : {},
       selfSessions: Array.isArray(raw.selfSessions) ? raw.selfSessions.filter((s) => isObject(s) && typeof s.id === "string") : [],
-      preferences: normalizePreferences(raw.preferences)
+      preferences: normalizePreferences(raw.preferences),
+      organization: normalizeOrganization(raw.organization),
+      followThroughWatches: Array.isArray(raw.followThroughWatches) ? raw.followThroughWatches.filter((w) => isObject(w) && typeof w.id === "string" && typeof w.threadKey === "string") : [],
+      queuedOwnerMessages: Array.isArray(raw.queuedOwnerMessages)
+        ? raw.queuedOwnerMessages.filter((q) => isObject(q) && typeof q.id === "string" && typeof q.threadKey === "string" && typeof q.message === "string").slice(-100)
+        : [],
+      // Cards whose queued reply expired undelivered, waiting to be put back:
+      // the queued message is already gone, so a restart must keep these.
+      undeliveredOwnerReplies: Array.isArray(raw.undeliveredOwnerReplies)
+        ? raw.undeliveredOwnerReplies.filter((u) => isObject(u) && typeof u.id === "string" && typeof u.questionId === "string").slice(-UNDELIVERED_REPLIES_MAX)
+        : [],
+      supervisorChatNotices: isObject(raw.supervisorChatNotices) ? raw.supervisorChatNotices : {},
+      lastProactiveChatAt: typeof raw.lastProactiveChatAt === "string" && Number.isFinite(Date.parse(raw.lastProactiveChatAt)) ? raw.lastProactiveChatAt : null,
+      lastOwnerAckAt: typeof raw.lastOwnerAckAt === "string" && Number.isFinite(Date.parse(raw.lastOwnerAckAt)) ? raw.lastOwnerAckAt : null,
+      surfacedDecisions: isObject(raw.surfacedDecisions)
+        ? normalizeSurfacedDecisions(raw.surfacedDecisions, this.now())
+        : seedSurfacedDecisionsFromExisting(raw.questions, raw.supervisorChatNotices, this.now()),
+      providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
+      failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
+      failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
+      unavailableModelRoutes: isObject(raw.unavailableModelRoutes) ? raw.unavailableModelRoutes : {},
+      noticeHolds: normalizeNoticeHolds(raw.noticeHolds),
+      continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
+      contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {},
+      terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
+      sourceHealth: isObject(raw.sourceHealth) ? raw.sourceHealth : {},
+      usage: isObject(raw.usage) ? raw.usage : {},
+      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {},
+      createdSessions: normalizeCreatedSessions(raw.createdSessions),
+      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks),
+      sessionTags: normalizeSessionTags(raw.sessionTags)
     };
+  }
+
+  // ─── supervisor-created sessions & close-out checks ────────────────────
+
+  markSessionCreated(threadKey, { source = "supervisor", workspace = null, project = null, title = null, at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.createdSessions ??= {};
+    const entry = {
+      createdAt: iso(toMs(at, this.now())),
+      source: clampText(source || "supervisor", 40),
+      ...(typeof workspace === "string" && workspace.trim() ? { workspace: clampText(workspace.trim(), 120) } : {}),
+      ...(typeof project === "string" && project.trim() ? { project: clampText(project.trim(), 120) } : {}),
+      ...(typeof title === "string" && title.trim() ? { title: clampText(redactSecrets(title.trim()), 160) } : {})
+    };
+    this.state.createdSessions[key] = entry;
+    this.state.createdSessions = normalizeCreatedSessions(this.state.createdSessions);
+    this._save();
+    return { ...this.state.createdSessions[key] };
+  }
+
+  createdSessionMeta(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    const rec = key ? this.state.createdSessions?.[key] : null;
+    return isObject(rec) ? { ...rec } : null;
+  }
+
+  isSupervisorCreatedSession(threadKey) {
+    return Boolean(this.createdSessionMeta(threadKey));
+  }
+
+  createdSessions() {
+    return structuredClone(this.state.createdSessions ?? {});
+  }
+
+  recordCloseoutRequest(threadKey, { checklist = [], extraChecks = [], at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.closeoutChecks ??= {};
+    const cleanChecklist = (Array.isArray(checklist) ? checklist : [])
+      .filter((s) => typeof s === "string" && s.trim())
+      .slice(0, CLOSEOUT_COMBINED_MAX_ITEMS)
+      .map((s) => clampText(redactSecrets(s.trim()), 240));
+    const cleanExtra = (Array.isArray(extraChecks) ? extraChecks : [])
+      .filter((s) => typeof s === "string" && s.trim())
+      .slice(0, 10)
+      .map((s) => clampText(redactSecrets(s.trim()), 240));
+    this.state.closeoutChecks[key] = {
+      requestedAt: iso(toMs(at, this.now())),
+      checklist: cleanChecklist,
+      extraChecks: cleanExtra,
+      status: "awaiting_reply",
+      repliedAt: null,
+      replySnippet: null,
+      verifiedAt: null
+    };
+    this.state.closeoutChecks = normalizeCloseoutChecks(this.state.closeoutChecks);
+    this._save();
+    return structuredClone(this.state.closeoutChecks[key]);
+  }
+
+  recordCloseoutVerdict(threadKey, { status = "has_remaining_work", repliedAt = null, replySnippet = null, at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.closeoutChecks ??= {};
+    const existing = this.state.closeoutChecks[key];
+    if (!existing) return null;
+    const nextStatus = CLOSEOUT_STATUSES.has(status) ? status : "has_remaining_work";
+    const nowIso = iso(toMs(at, this.now()));
+    const next = {
+      ...existing,
+      status: nextStatus,
+      repliedAt: repliedAt ? iso(toMs(repliedAt, this.now())) : (existing.repliedAt ?? nowIso),
+      replySnippet: typeof replySnippet === "string" && replySnippet.trim()
+        ? clampText(redactSecrets(replySnippet.trim()), 400)
+        : existing.replySnippet,
+      verifiedAt: nextStatus === "ready_to_archive" ? nowIso : null
+    };
+    this.state.closeoutChecks[key] = next;
+    this._save();
+    return structuredClone(next);
+  }
+
+  closeoutStatus(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    const rec = key ? this.state.closeoutChecks?.[key] : null;
+    return isObject(rec) ? structuredClone(rec) : null;
+  }
+
+  closeoutChecks() {
+    return structuredClone(this.state.closeoutChecks ?? {});
+  }
+
+  clearCloseout(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key || !this.state.closeoutChecks?.[key]) return false;
+    delete this.state.closeoutChecks[key];
+    this._save();
+    return true;
+  }
+
+  organization() {
+    const org = normalizeOrganization(this.state.organization);
+    return {
+      projects: org.projects.map((p) => ({
+        ...p,
+        matchers: [...(p.matchers ?? [])],
+        themes: p.themes.map((t) => ({ ...t })),
+        charter: p.charter ? structuredClone(p.charter) : null
+      })),
+      threadAssignments: Object.fromEntries(
+        Object.entries(org.threadAssignments).map(([k, v]) => [k, { ...v }])
+      ),
+      projectAliases: { ...org.projectAliases },
+      reviewedCompletions: { ...org.reviewedCompletions }
+    };
+  }
+
+  projectAliases() {
+    return { ...(this.state.organization?.projectAliases ?? {}) };
+  }
+
+  projectAlias(rawName) {
+    const slug = slugifyOrgName(rawName);
+    if (!slug) return null;
+    return this.state.organization?.projectAliases?.[slug] ?? null;
+  }
+
+  setProjectAlias(aliasName, canonicalName) {
+    const aliasSlug = slugifyOrgName(aliasName);
+    if (!aliasSlug || aliasSlug === "general") throw new Error("Pass a valid project alias.");
+    this.state.organization = normalizeOrganization(this.state.organization);
+    const cleanTarget = clampText(String(canonicalName ?? "").trim().replace(/^#/, ""), 80);
+    if (!cleanTarget || slugifyOrgName(cleanTarget) === aliasSlug) {
+      delete this.state.organization.projectAliases[aliasSlug];
+      this._save();
+      return null;
+    }
+    this.state.organization.projectAliases[aliasSlug] = cleanTarget;
+    const keys = Object.keys(this.state.organization.projectAliases);
+    if (keys.length > ORG_ALIASES_MAX) {
+      delete this.state.organization.projectAliases[keys[0]];
+    }
+    try {
+      this.upsertProject({ name: cleanTarget });
+    } catch {
+      this._save();
+    }
+    return { alias: aliasSlug, target: cleanTarget };
+  }
+
+  reviewedCompletionAt(threadKey) {
+    if (!threadKey) return 0;
+    const stamp = this.state.organization?.reviewedCompletions?.[threadKey];
+    return stamp ? toMs(stamp, 0) : 0;
+  }
+
+  markCompletionReviewed(threadKey, at = this.now()) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    this.state.organization = normalizeOrganization(this.state.organization);
+    const stamp = iso(toMs(at, this.now()));
+    this.state.organization.reviewedCompletions[key] = stamp;
+    const keys = Object.keys(this.state.organization.reviewedCompletions);
+    if (keys.length > ORG_REVIEWED_MAX) {
+      delete this.state.organization.reviewedCompletions[keys[0]];
+    }
+    this._save();
+    return stamp;
+  }
+
+  threadAssignment(threadKey) {
+    if (!threadKey) return null;
+    const entry = this.state.organization?.threadAssignments?.[threadKey];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  upsertProject({ name, theme = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined, charter = undefined, ...charterShorthand } = {}) {
+    const cleanName = clampText(String(name ?? "").trim().replace(/^#/, ""), 80);
+    const id = slugifyOrgName(cleanName);
+    if (!cleanName || !id || id === "general") {
+      throw new Error("Project name must be 1-80 characters and cannot be 'general'.");
+    }
+    this.state.organization = normalizeOrganization(this.state.organization);
+    const nowIso = iso(this.now());
+    let project = this.state.organization.projects.find((p) => p.id === id);
+    if (!project) {
+      if (this.state.organization.projects.length >= ORG_PROJECTS_MAX) {
+        throw new Error(`Maximum of ${ORG_PROJECTS_MAX} custom projects reached.`);
+      }
+      project = {
+        id,
+        name: cleanName,
+        themes: [],
+        pinned: false,
+        approvedDone: false,
+        priority: "normal",
+        deadlineAt: null,
+        goal: null,
+        matchers: [],
+        charter: null,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      this.state.organization.projects.push(project);
+    } else {
+      project.name = cleanName;
+      project.updatedAt = nowIso;
+    }
+    if (typeof pinned === "boolean") project.pinned = pinned;
+    if (typeof approvedDone === "boolean") project.approvedDone = approvedDone;
+    if (priority !== undefined && priority !== null) {
+      project.priority = normalizeProjectPriority(priority, project.priority ?? "normal");
+    }
+    if (deadlineAt !== undefined) {
+      project.deadlineAt = deadlineAt === null || deadlineAt === ""
+        ? null
+        : (normalizeProjectDeadline(deadlineAt) ?? project.deadlineAt ?? null);
+    }
+    const goalUpdated = goal !== undefined;
+    if (goalUpdated) {
+      project.goal = typeof goal === "string" && goal.trim() ? clampText(goal.trim(), 400) : null;
+    }
+    if (Array.isArray(matchers)) {
+      project.matchers = normalizeProjectMatchers(matchers);
+    }
+    const { hasCharter, charter: charterInput } = extractCharterInput({ charter, ...charterShorthand });
+    if (hasCharter) {
+      if (charterInput === null) {
+        project.charter = null;
+      } else {
+        const mergedCharterInput = { ...charterInput };
+        const explicitObjective = Object.prototype.hasOwnProperty.call(mergedCharterInput, "objective") && mergedCharterInput.objective !== undefined;
+        if (goalUpdated && !explicitObjective) {
+          mergedCharterInput.objective = project.goal;
+        }
+        project.charter = normalizeProjectCharter(mergedCharterInput, {
+          existing: project.charter ?? null,
+          fallbackGoal: project.goal ?? null,
+          projectName: project.name,
+          nowIso
+        });
+        if (!goalUpdated) {
+          if (explicitObjective) {
+            project.goal = project.charter?.objective ?? null;
+          } else if (project.charter?.objective && !project.goal) {
+            project.goal = project.charter.objective;
+          }
+        }
+      }
+    } else if (goalUpdated && project.charter) {
+      project.charter = normalizeProjectCharter(
+        { objective: project.goal },
+        { existing: project.charter, fallbackGoal: project.goal, projectName: project.name, nowIso }
+      );
+    }
+    const cleanTheme = clampText(String(theme ?? "").trim().replace(/^[/#]+/, ""), 80);
+    if (cleanTheme) {
+      const themeId = slugifyOrgName(cleanTheme);
+      if (themeId && themeId !== "general" && themeId !== id) {
+        const existingTheme = project.themes.find((t) => t.id === themeId);
+        if (existingTheme) {
+          existingTheme.name = cleanTheme;
+        } else if (project.themes.length < ORG_THEMES_MAX) {
+          project.themes.push({ id: themeId, name: cleanTheme });
+        }
+      }
+    }
+    this._save();
+    return {
+      ...project,
+      matchers: [...(project.matchers ?? [])],
+      themes: project.themes.map((t) => ({ ...t })),
+      charter: project.charter ? structuredClone(project.charter) : null
+    };
+  }
+
+  deleteProject(projectIdOrName) {
+    const id = slugifyOrgName(projectIdOrName);
+    if (!id) return false;
+    this.state.organization = normalizeOrganization(this.state.organization);
+    const before = this.state.organization.projects.length;
+    this.state.organization.projects = this.state.organization.projects.filter((p) => p.id !== id);
+    if (this.state.organization.projects.length === before) return false;
+    this._save();
+    return true;
+  }
+
+  assignThread(threadKey, { project = null, theme = null } = {}) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) throw new Error("Pass a valid thread key.");
+    this.state.organization = normalizeOrganization(this.state.organization);
+    const cleanProject = clampText(String(project ?? "").trim().replace(/^#/, ""), 80) || null;
+    const cleanTheme = clampText(String(theme ?? "").trim().replace(/^[/#]+/, ""), 80) || null;
+    if (!cleanProject && !cleanTheme) {
+      delete this.state.organization.threadAssignments[key];
+      this._save();
+      return null;
+    }
+    const nowIso = iso(this.now());
+    const assignment = { project: cleanProject, theme: cleanTheme, updatedAt: nowIso };
+    this.state.organization.threadAssignments[key] = assignment;
+    const keys = Object.keys(this.state.organization.threadAssignments);
+    if (keys.length > ORG_ASSIGNMENTS_MAX) {
+      delete this.state.organization.threadAssignments[keys[0]];
+    }
+    if (cleanProject && slugifyOrgName(cleanProject) !== "general") {
+      try {
+        this.upsertProject({ name: cleanProject, theme: cleanTheme });
+      } catch {
+        this._save();
+      }
+    } else {
+      this._save();
+    }
+    return { ...assignment };
+  }
+
+  openFollowThroughWatches() {
+    const list = Array.isArray(this.state.followThroughWatches) ? this.state.followThroughWatches : [];
+    return list.filter((w) => w?.status === "watching").map((w) => ({ ...w }));
+  }
+
+  upsertFollowThroughWatch(input = {}) {
+    const threadKey = String(input.threadKey ?? "").trim();
+    if (!threadKey) return null;
+    const nowIso = iso(this.now());
+    this.state.followThroughWatches = (this.state.followThroughWatches ?? []).map((w) => (
+      w?.threadKey === threadKey && w.status === "watching"
+        ? { ...w, status: "superseded", resolvedAt: nowIso }
+        : w
+    ));
+    const watch = {
+      id: makeId("ftw"),
+      status: "watching",
+      threadKey,
+      title: clampText(redactSecrets(String(input.title ?? threadKey)), 120),
+      goalId: input.goalId ? clampText(String(input.goalId), 80) : null,
+      directiveSummary: clampText(redactSecrets(String(input.directiveSummary ?? "")), 240),
+      source: clampText(String(input.source ?? "owner-message"), 40),
+      sentAt: typeof input.sentAt === "string" && Number.isFinite(Date.parse(input.sentAt)) ? input.sentAt : nowIso,
+      baselineAgentAt: typeof input.baselineAgentAt === "string" ? input.baselineAgentAt : null,
+      baselineActivityAt: typeof input.baselineActivityAt === "string" ? input.baselineActivityAt : null,
+      createdAt: nowIso
+    };
+    this.state.followThroughWatches = [...this.state.followThroughWatches, watch].slice(-60);
+    this._save();
+    return { ...watch };
+  }
+
+  resolveFollowThroughWatch(id, { outcome = "settled", detail = null } = {}) {
+    const list = Array.isArray(this.state.followThroughWatches) ? this.state.followThroughWatches : [];
+    const match = list.find((w) => w?.id === id);
+    if (!match) return null;
+    match.status = "resolved";
+    match.outcome = clampText(String(outcome), 40);
+    match.detail = detail ? clampText(redactSecrets(String(detail)), 300) : null;
+    match.resolvedAt = iso(this.now());
+    this._save();
+    return { ...match };
+  }
+
+  lastSupervisorChatNotice(dedupeKey) {
+    if (!dedupeKey) return null;
+    const entry = this.state.supervisorChatNotices?.[dedupeKey];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  lastProactiveChatAt() {
+    const stamp = this.state.lastProactiveChatAt;
+    return typeof stamp === "string" && Number.isFinite(Date.parse(stamp)) ? stamp : null;
+  }
+
+  recordProactiveChatAt(at = this.now()) {
+    const stamp = iso(toMs(at, this.now()));
+    this.state.lastProactiveChatAt = stamp;
+    this._save();
+    return stamp;
+  }
+
+  lastOwnerAckAt() {
+    const stamp = this.state.lastOwnerAckAt;
+    return typeof stamp === "string" && Number.isFinite(Date.parse(stamp)) ? stamp : null;
+  }
+
+  recordOwnerAck(at = this.now()) {
+    const nextMs = toMs(at, this.now());
+    const prevMs = Date.parse(this.state.lastOwnerAckAt ?? "");
+    const stamp = iso(Number.isFinite(prevMs) && prevMs > nextMs ? prevMs : nextMs);
+    this.state.lastOwnerAckAt = stamp;
+    this._save();
+    return stamp;
+  }
+
+  resolvedDecisionKeys() {
+    const openKeys = new Set();
+    const resolvedKeys = new Set();
+    for (const q of this.state.questions ?? []) {
+      const key = actionableDecisionKey(q);
+      if (!key) continue;
+      if (q.status === "open") openKeys.add(key);
+      else resolvedKeys.add(key);
+    }
+    for (const key of openKeys) resolvedKeys.delete(key);
+    return resolvedKeys;
+  }
+
+  enqueueOwnerMessage({ threadKey, message, images = null, files = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false } = {}) {
+    // Items of a multi-question ask this message answers: settled to
+    // delivered or failed when the queued message is (see settleQuestionItems).
+    const itemIds = Array.isArray(questionItemIds) && questionItemIds.length ? questionItemIds.map((i) => String(i).slice(0, 80)).slice(0, 25) : null;
+    const cleanKey = String(threadKey ?? "").trim();
+    const cleanMsg = String(message ?? "").trim();
+    // Preserve full owner directives (ActiveWork follow-ups can reach 6,000+
+    // chars with acceptance criteria appended at the end) rather than silently
+    // truncating trailing requirements. Reject genuinely oversized payloads.
+    if (!cleanKey || !cleanMsg || cleanMsg.length > 24_000) return null;
+    const cleanIdempotencyKey = typeof idempotencyKey === "string" && idempotencyKey.trim()
+      ? idempotencyKey.trim().slice(0, 160)
+      : null;
+    const nowMs = this.now();
+    const nowIso = iso(nowMs);
+    this.state.queuedOwnerMessages = (Array.isArray(this.state.queuedOwnerMessages) ? this.state.queuedOwnerMessages : [])
+      .filter((item) => {
+        const createdMs = toMs(item?.createdAt, 0);
+        const live = createdMs === 0 || nowMs - createdMs < QUESTION_TTL_MS;
+        if (!live) this._noteUndeliveredReply(item, "expired");
+        return live;
+      });
+    const normalizedImages = Array.isArray(images) && images.length > 0 ? images.slice(0, 20) : null;
+    const imageSig = (imgs) => (Array.isArray(imgs) && imgs.length > 0 ? JSON.stringify(imgs) : "");
+    const nextImgSig = imageSig(normalizedImages);
+    // Handed-off files travel as references (sha256 + name); the same words
+    // with different files are a different message.
+    // Never cut a handoff's files: a list longer than a handoff carries (the
+    // owner's eight plus a long text's own file) is refused whole.
+    if (Array.isArray(files) && files.length > 9) return null;
+    const normalizedFiles = Array.isArray(files) && files.length
+      ? files.map((f) => ({ id: String(f?.id ?? ""), name: String(f?.name ?? "").slice(0, 160) }))
+      : null;
+    if (normalizedFiles && normalizedFiles.some((f) => !/^[0-9a-f]{64}$/.test(f.id))) return null;
+    const fileSig = (list) => (Array.isArray(list) && list.length ? list.map((f) => `${f.id}:${f.name}`).join("|") : "");
+    const nextFileSig = fileSig(normalizedFiles);
+    const existing = this.state.queuedOwnerMessages.find(
+      (item) => (cleanIdempotencyKey && (item.idempotencyKey === cleanIdempotencyKey || (Array.isArray(item.idempotencyKeys) && item.idempotencyKeys.includes(cleanIdempotencyKey))))
+        || (item.threadKey === cleanKey && item.message === cleanMsg && imageSig(item.images) === nextImgSig && fileSig(item.files) === nextFileSig)
+    );
+    if (existing) {
+      // Merged with a send pinned to this exact chat: the merged message is
+      // pinned too, so it never follows a failover elsewhere.
+      if (exactThread === true && existing.exactThread !== true) {
+        existing.exactThread = true;
+        this._save();
+      }
+      // The same words to the same chat from another card: one message, but
+      // every card it answers stays linked, so each comes back if it fails.
+      if (questionId) {
+        const link = { questionId: String(questionId).slice(0, 80), questionAnswer: clampText(questionAnswer ?? cleanMsg, this.limits.bodyMax), ...(itemIds ? { itemIds } : {}) };
+        const links = questionLinksOf(existing);
+        if (!links.some((l) => l.questionId === link.questionId)) {
+          existing.questionLinks = [...links, link].slice(-20);
+          existing.questionId ??= link.questionId;
+          existing.questionAnswer ??= link.questionAnswer;
+          this._save();
+        }
+      }
+      if (cleanIdempotencyKey) {
+        const keys = [...new Set([existing.idempotencyKey, ...(Array.isArray(existing.idempotencyKeys) ? existing.idempotencyKeys : []), cleanIdempotencyKey].filter(Boolean))];
+        if (!existing.idempotencyKey || !Array.isArray(existing.idempotencyKeys) || existing.idempotencyKeys.length !== keys.length) {
+          existing.idempotencyKey ??= cleanIdempotencyKey;
+          existing.idempotencyKeys = keys;
+          this._save();
+        }
+      }
+      return { ...existing, deduped: true };
+    }
+    const entry = {
+      id: makeId("qmsg"),
+      threadKey: cleanKey,
+      message: cleanMsg,
+      ...(normalizedImages ? { images: normalizedImages } : {}),
+      ...(normalizedFiles?.length ? { files: normalizedFiles } : {}),
+      ...(goalId ? { goalId: String(goalId).slice(0, 80) } : {}),
+      // The owner's card this message answers: if it never reaches the agent,
+      // the card is put back instead of staying closed as answered.
+      ...(questionId ? (() => {
+        const link = { questionId: String(questionId).slice(0, 80), questionAnswer: clampText(questionAnswer ?? cleanMsg, this.limits.bodyMax), ...(itemIds ? { itemIds } : {}) };
+        return { questionId: link.questionId, questionAnswer: link.questionAnswer, questionLinks: [link] };
+      })() : {}),
+      ...(ownerChoice != null ? { ownerChoice: String(ownerChoice).slice(0, 200) } : {}),
+      ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey, idempotencyKeys: [cleanIdempotencyKey] } : {}),
+      ...(exactThread === true ? { exactThread: true } : {}),
+      source: clampText(String(source || "owner-message"), 40),
+      createdAt: nowIso,
+      attempts: 0,
+      lastAttemptAt: null,
+      lastDetail: null
+    };
+    const prevQueue = this.state.queuedOwnerMessages;
+    // Reject overflow cleanly instead of silently evicting an already-accepted
+    // undelivered directive for another session.
+    if (prevQueue.length >= 100) return null;
+    this.state.queuedOwnerMessages = [...prevQueue, entry];
+    this._save();
+    if (this.lastWriteError) {
+      this.state.queuedOwnerMessages = prevQueue;
+      return null;
+    }
+    return { ...entry, deduped: false };
+  }
+
+  queuedOwnerMessages(threadKey = null) {
+    const nowMs = this.now();
+    const list = Array.isArray(this.state.queuedOwnerMessages) ? this.state.queuedOwnerMessages : [];
+    const active = list.filter((item) => {
+      if (!item?.id || !item?.threadKey || !item?.message) return false;
+      const createdMs = toMs(item.createdAt, 0);
+      if (createdMs > 0 && nowMs - createdMs >= QUESTION_TTL_MS) {
+        this._noteUndeliveredReply(item, "expired");
+        return false;
+      }
+      return true;
+    });
+    if (active.length !== list.length) {
+      this.state.queuedOwnerMessages = active;
+      this._save();
+    }
+    const filterKey = threadKey ? String(threadKey).trim() : null;
+    return (filterKey ? active.filter((item) => item.threadKey === filterKey) : active).map((item) => ({ ...item }));
+  }
+
+  removeQueuedOwnerMessage(id) {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId) return false;
+    const list = Array.isArray(this.state.queuedOwnerMessages) ? this.state.queuedOwnerMessages : [];
+    const next = list.filter((item) => item?.id !== cleanId);
+    if (next.length === list.length) return false;
+    this.state.queuedOwnerMessages = next;
+    this._save();
+    return true;
+  }
+
+  noteQueuedOwnerMessageAttempt(id, detail = null, { maxAttempts = 20 } = {}) {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId) return null;
+    const list = Array.isArray(this.state.queuedOwnerMessages) ? this.state.queuedOwnerMessages : [];
+    const idx = list.findIndex((item) => item?.id === cleanId);
+    if (idx < 0) return null;
+    const item = list[idx];
+    item.attempts = (Number(item.attempts) || 0) + 1;
+    item.lastAttemptAt = iso(this.now());
+    item.lastDetail = detail ? clampText(redactSecrets(String(detail)), 200) : item.lastDetail;
+    let dropped = false;
+    if (item.attempts >= maxAttempts) {
+      list.splice(idx, 1);
+      dropped = true;
+    }
+    this.state.queuedOwnerMessages = list;
+    this._save();
+    return { ...item, dropped };
+  }
+
+  recordSupervisorChatNotice(dedupeKey, summary = "") {
+    const key = String(dedupeKey ?? "").trim().slice(0, 120);
+    if (!key) return null;
+    this.state.supervisorChatNotices ??= {};
+    const entry = {
+      at: iso(this.now()),
+      summary: clampText(redactSecrets(String(summary ?? "")), 220)
+    };
+    this.state.supervisorChatNotices[key] = entry;
+    const keys = Object.keys(this.state.supervisorChatNotices);
+    if (keys.length > 100) {
+      delete this.state.supervisorChatNotices[keys[0]];
+    }
+    this._save();
+    return { ...entry };
+  }
+
+  surfacedDecisions() {
+    const nowMs = this.now();
+    this.state.surfacedDecisions = normalizeSurfacedDecisions(this.state.surfacedDecisions, nowMs);
+    return structuredClone(this.state.surfacedDecisions);
+  }
+
+  // Computes only genuinely new or materially changed actionable decisions relative to
+  // the persistent surfacedDecisions ledger, refreshing lastSeenAt on unchanged open
+  // items while keeping all open items untouched in Needs You.
+  diffSurfacedDecisions(openQuestions = [], { now = this.now() } = {}) {
+    const nowMs = toMs(now, this.now());
+    const nowIso = iso(nowMs);
+    this.state.surfacedDecisions = normalizeSurfacedDecisions(this.state.surfacedDecisions, nowMs);
+    const ledger = this.state.surfacedDecisions;
+
+    const deltas = [];
+    const seenKeys = new Set();
+    let unchangedCount = 0;
+    let touchedSeen = false;
+
+    for (const q of Array.isArray(openQuestions) ? openQuestions : []) {
+      if (!q || q.status !== "open" || q.kind === "completed") continue;
+      const decisionKey = actionableDecisionKey(q);
+      const materialHash = actionableDecisionMaterialHash(q);
+      if (!decisionKey || !materialHash || seenKeys.has(decisionKey)) continue;
+      seenKeys.add(decisionKey);
+
+      const existing = ledger[decisionKey] ?? null;
+      if (existing && existing.materialHash === materialHash) {
+        unchangedCount += 1;
+        if (existing.lastSeenAt !== nowIso || existing.questionId !== q.id) {
+          existing.lastSeenAt = nowIso;
+          existing.questionId = q.id;
+          touchedSeen = true;
+        }
+        continue;
+      }
+      deltas.push({
+        question: q,
+        decisionKey,
+        materialHash,
+        change: existing ? "updated" : "new",
+        previousHash: existing?.materialHash ?? null
+      });
+    }
+
+    if (touchedSeen) this._save();
+    return { deltas, unchangedCount };
+  }
+
+  commitSurfacedDecisions(deltas = [], { now = this.now() } = {}) {
+    if (!Array.isArray(deltas) || deltas.length === 0) return 0;
+    const nowMs = toMs(now, this.now());
+    const nowIso = iso(nowMs);
+    this.state.surfacedDecisions = normalizeSurfacedDecisions(this.state.surfacedDecisions, nowMs);
+    let committed = 0;
+    for (const entry of deltas) {
+      const decisionKey = entry?.decisionKey ?? actionableDecisionKey(entry?.question ?? entry);
+      const materialHash = entry?.materialHash ?? actionableDecisionMaterialHash(entry?.question ?? entry);
+      const questionId = entry?.question?.id ?? entry?.questionId ?? null;
+      if (!decisionKey || !materialHash) continue;
+      this.state.surfacedDecisions[decisionKey] = {
+        materialHash,
+        surfacedAt: nowIso,
+        lastSeenAt: nowIso,
+        questionId
+      };
+      committed += 1;
+    }
+    const keys = Object.keys(this.state.surfacedDecisions);
+    if (keys.length > SURFACED_DECISIONS_MAX) {
+      for (const k of keys.slice(0, keys.length - SURFACED_DECISIONS_MAX)) {
+        delete this.state.surfacedDecisions[k];
+      }
+    }
+    if (committed > 0) this._save();
+    return committed;
+  }
+
+  // Which replacement session took over a failed one, for which failure. A
+  // later scan seeing the same failure on the old session must not fail it
+  // over again; a different failure (or a resumed session) may.
+  recordProviderFailover(oldKey, {
+    newKey,
+    failureSig,
+    fromProvider = null,
+    fromModel = null,
+    toProvider = null,
+    toModel = null,
+    errorKind = null
+  } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key || !newKey) return null;
+    this.state.providerFailovers ??= {};
+    const normStr = (v) => {
+      const s = String(v ?? "").trim().toLowerCase();
+      return s || null;
+    };
+    const entry = {
+      newKey: String(newKey),
+      failureSig: String(failureSig ?? ""),
+      at: iso(this.now()),
+      ...(normStr(fromProvider) ? { fromProvider: normStr(fromProvider) } : {}),
+      ...(normStr(fromModel) ? { fromModel: normStr(fromModel) } : {}),
+      ...(normStr(toProvider) ? { toProvider: normStr(toProvider) } : {}),
+      ...(normStr(toModel) ? { toModel: normStr(toModel) } : {}),
+      ...(normStr(errorKind) ? { errorKind: normStr(errorKind) } : {})
+    };
+    this.state.providerFailovers[key] = entry;
+    const keys = Object.keys(this.state.providerFailovers);
+    if (keys.length > 300) delete this.state.providerFailovers[keys[0]];
+    this._save();
+    return { ...entry };
+  }
+
+  // A verified terminal PR outcome (see terminal-prs.js): persisted at once,
+  // so a restart, a late poll or a mirrored state cannot undo it.
+  recordTerminalPr(ref, outcome) {
+    this.state.terminalPrs ??= {};
+    const { changed, entry } = foldTerminalOutcome(this.state.terminalPrs, ref, outcome, { now: this.now() });
+    if (changed) this._save();
+    return entry ? { ...entry } : null;
+  }
+
+  terminalPr(ref) {
+    const entry = terminalEntry(this.state.terminalPrs, ref);
+    return entry ? { ...entry } : null;
+  }
+
+  terminalPrs() {
+    return structuredClone(this.state.terminalPrs ?? {});
+  }
+
+  // Per-source freshness and the usage meter are written by the supervisor
+  // (freshness.js, usage-meter.js); the store only keeps them.
+  sourceHealthState() {
+    this.state.sourceHealth ??= {};
+    return this.state.sourceHealth;
+  }
+
+  usageState() {
+    this.state.usage ??= {};
+    return this.state.usage;
+  }
+
+  saveSoon() {
+    this._save();
+  }
+
+  // The last read GitHub answered per PR, compact (only what review
+  // fingerprints and the Decisions cache key read), so a restart during a
+  // GitHub pause does not read as changed evidence. Saved with the next write.
+  lastPrReadsState() {
+    return { ...(this.state.lastPrReads ?? {}) };
+  }
+
+  setLastPrReads(reads) {
+    this.state.lastPrReads = isObject(reads) ? reads : {};
+  }
+
+  // When a session was last asked for decision context. An agent that
+  // restates its ask creates a new question id; this cap is per session.
+  recordThreadContextRequest(threadKey, at = this.now()) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    this.state.contextRequestLog ??= {};
+    this.state.contextRequestLog[key] = { at: iso(toMs(at, this.now())) };
+    const keys = Object.keys(this.state.contextRequestLog);
+    if (keys.length > 500) delete this.state.contextRequestLog[keys[0]];
+    this._save();
+    return { ...this.state.contextRequestLog[key] };
+  }
+
+  lastThreadContextRequest(threadKey) {
+    const entry = this.state.contextRequestLog?.[String(threadKey ?? "")];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  providerFailoverFor(oldKey) {
+    const entry = this.state.providerFailovers?.[String(oldKey ?? "")];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  // Every session whose work moved, directly or through a chain, to this
+  // one. None of them may be adopted as its continuation: that would link
+  // A -> B and B -> A with no working session left.
+  failoverAncestors(key) {
+    const target = String(key ?? "");
+    const links = Object.entries(this.state.providerFailovers ?? {});
+    const found = new Set();
+    const queue = [target];
+    while (queue.length) {
+      const next = queue.shift();
+      for (const [oldKey, entry] of links) {
+        if (entry?.newKey === next && !found.has(oldKey) && oldKey !== target) {
+          found.add(oldKey);
+          queue.push(oldKey);
+        }
+      }
+    }
+    return found;
+  }
+
+  // Walks the ancestor failover chain leading into `key` so repeated failovers
+  // remember every model/provider already tried and enforce a hop cap instead
+  // of ping-ponging between two broken models on the same provider.
+  failoverChainInfo(key, { windowMs = 6 * 3600_000 } = {}) {
+    const target = String(key ?? "");
+    const links = Object.entries(this.state.providerFailovers ?? {});
+    const nowMs = this.now();
+    const ancestors = new Set();
+    const triedProviders = new Set();
+    const triedModelsByProvider = {};
+    const addModel = (prov, model) => {
+      const p = String(prov ?? "").trim().toLowerCase();
+      const m = String(model ?? "").trim().toLowerCase();
+      if (!p || !m) return;
+      triedModelsByProvider[p] ??= [];
+      if (!triedModelsByProvider[p].includes(m)) triedModelsByProvider[p].push(m);
+    };
+    let recentHops = 0;
+    let sameProviderHops = 0;
+    const queue = [target];
+    while (queue.length) {
+      const next = queue.shift();
+      for (const [oldKey, entry] of links) {
+        if (entry?.newKey !== next || ancestors.has(oldKey) || oldKey === target) continue;
+        ancestors.add(oldKey);
+        queue.push(oldKey);
+        const atMs = Date.parse(entry.at ?? "");
+        const isRecent = !Number.isFinite(windowMs) || windowMs <= 0
+          || !Number.isFinite(atMs)
+          || (nowMs - atMs) <= windowMs;
+        if (isRecent) {
+          recentHops += 1;
+          const fp = String(entry.fromProvider ?? "").trim().toLowerCase();
+          const tp = String(entry.toProvider ?? "").trim().toLowerCase();
+          if (fp) triedProviders.add(fp);
+          if (tp) triedProviders.add(tp);
+          if (fp && tp && fp === tp) sameProviderHops += 1;
+          addModel(fp, entry.fromModel);
+          addModel(tp, entry.toModel);
+        }
+      }
+    }
+    const selfEntry = this.state.providerFailovers?.[target];
+    if (selfEntry?.newKey === target) {
+      const atMs = Date.parse(selfEntry.at ?? "");
+      const isRecent = !Number.isFinite(windowMs) || windowMs <= 0
+        || !Number.isFinite(atMs)
+        || (nowMs - atMs) <= windowMs;
+      if (isRecent) {
+        recentHops += 1;
+        const fp = String(selfEntry.fromProvider ?? "").trim().toLowerCase();
+        const tp = String(selfEntry.toProvider ?? "").trim().toLowerCase();
+        if (fp) triedProviders.add(fp);
+        if (tp) triedProviders.add(tp);
+        if (fp && tp && fp === tp) sameProviderHops += 1;
+        addModel(fp, selfEntry.fromModel);
+        addModel(tp, selfEntry.toModel);
+      }
+    }
+    return {
+      ancestors,
+      totalHops: ancestors.size,
+      recentHops,
+      sameProviderHops,
+      triedProviders,
+      triedModelsByProvider
+    };
+  }
+
+  // Host-scoped cache of catalog models observed failing with permanent route
+  // errors (e.g. `400 unknown provider for model claude-opus-5-5`). Skipping
+  // them during failover prevents spawning new chats onto broken models.
+  recordUnavailableModelRoute(serverId, provider, model, { ttlMs = 60 * 60_000, observedAt = null, reason = null } = {}) {
+    const sid = String(serverId ?? "").trim();
+    const prov = String(provider ?? "").trim().toLowerCase();
+    const mod = String(model ?? "").trim().toLowerCase();
+    if (!sid || !prov || !mod) return null;
+    const nowMs = this.now();
+    const effectiveTtl = Math.max(60_000, Number(ttlMs) || 60 * 60_000);
+    const parsedObserved = typeof observedAt === "number" ? observedAt : Date.parse(observedAt ?? "");
+    const anchorMs = Number.isFinite(parsedObserved) && parsedObserved > 0
+      ? Math.min(parsedObserved, nowMs)
+      : nowMs;
+    const untilMs = anchorMs + effectiveTtl;
+    // Never re-blacklist a route from an already-expired historical failure.
+    if (untilMs <= nowMs) return null;
+    this.state.unavailableModelRoutes ??= {};
+    for (const [k, v] of Object.entries(this.state.unavailableModelRoutes)) {
+      const existingUntilMs = Date.parse(v?.until ?? "");
+      if (!Number.isFinite(existingUntilMs) || existingUntilMs <= nowMs) delete this.state.unavailableModelRoutes[k];
+    }
+    const routeKey = `${sid}:${prov}/${mod}`;
+    const existing = this.state.unavailableModelRoutes[routeKey];
+    const existingUntil = Date.parse(existing?.until ?? "");
+    if (Number.isFinite(existingUntil) && existingUntil >= untilMs) {
+      return { ...existing };
+    }
+    const entry = {
+      serverId: sid,
+      provider: prov,
+      model: mod,
+      at: iso(anchorMs),
+      until: iso(untilMs),
+      ...(reason ? { reason: clampText(String(reason), 160) } : {})
+    };
+    this.state.unavailableModelRoutes[routeKey] = entry;
+    const keys = Object.keys(this.state.unavailableModelRoutes);
+    if (keys.length > 64) delete this.state.unavailableModelRoutes[keys[0]];
+    this._save();
+    return { ...entry };
+  }
+
+  unavailableModelsByProvider(serverId, nowMs = this.now()) {
+    const sid = String(serverId ?? "").trim();
+    const out = {};
+    if (!sid) return out;
+    for (const entry of Object.values(this.state.unavailableModelRoutes ?? {})) {
+      if (!isObject(entry) || entry.serverId !== sid) continue;
+      const untilMs = Date.parse(entry.until ?? "");
+      if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
+      const prov = String(entry.provider ?? "").trim().toLowerCase();
+      const mod = String(entry.model ?? "").trim().toLowerCase();
+      if (!prov || !mod) continue;
+      out[prov] ??= [];
+      if (!out[prov].includes(mod)) out[prov].push(mod);
+    }
+    return out;
+  }
+
+  // A continuation create that was started for a failed session. Written
+  // before Paseo is asked to create it and cleared once the answer is known,
+  // so a create whose outcome never came back (a timeout, a crash, a
+  // restart mid-call) is "pending" on the next attempt: unconfirmed, never
+  // a reason to create another. "owner-approved" is the owner's go-ahead
+  // to create one despite an ambiguous lookup.
+  failoverIntent(oldKey) {
+    const entry = this.state.failoverIntents?.[String(oldKey ?? "")];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  setFailoverIntent(oldKey, { status = "pending", detail = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key || !["pending", "owner-approved"].includes(status)) return null;
+    this.state.failoverIntents ??= {};
+    const entry = { status, at: iso(this.now()), ...(detail ? { detail: clampText(detail, 200) } : {}) };
+    this.state.failoverIntents[key] = entry;
+    const keys = Object.keys(this.state.failoverIntents);
+    if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+    this._save();
+    return { ...entry };
+  }
+
+  // Claim the right to provision one continuation across concurrent
+  // Supervisor processes. The state file is atomically replaced, but two
+  // processes can otherwise both read the same pre-claim state and create
+  // two successors. A short per-source lock makes the read/claim/save step
+  // one durable operation; a competing caller observes the existing pending
+  // intent and must adopt the result instead of creating another session.
+  claimFailoverIntent(oldKey, { detail = null, replaceArchived = false, archivedLinkKey = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return { claimed: false, status: "invalid" };
+    const lockPath = path.join(this.dir, `.failover-${shortHash(key)}.lock`);
+    let fd = null;
+    try {
+      ensureDir(this.dir);
+      try {
+        fd = fs.openSync(lockPath, "wx", 0o600);
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          // A crashed process can leave only the lock behind. Reclaim locks
+          // older than one bounded operation window; a live claimant is
+          // observed as pending and remains authoritative.
+          try {
+            const age = this.now() - fs.statSync(lockPath).mtimeMs;
+            if (age > 5 * 60_000) {
+              fs.unlinkSync(lockPath);
+              fd = fs.openSync(lockPath, "wx", 0o600);
+            } else {
+              return { claimed: false, status: "pending" };
+            }
+          } catch (reclaimError) {
+            if (reclaimError?.code === "EEXIST") return { claimed: false, status: "pending" };
+            throw reclaimError;
+          }
+        }
+        if (fd === null && error?.code !== "EEXIST") throw error;
+      }
+      // Reload under the lock so this process sees a claim committed by a
+      // different Supervisor instance after this store was constructed. Keep
+      // the two live state maps in place: freshness/usage writers retain
+      // references to them while a claim is being refreshed.
+      const previous = this.state;
+      const refreshed = this._load();
+      const preserveMap = (name) => {
+        const live = previous?.[name] && isObject(previous[name]) ? previous[name] : {};
+        const next = refreshed?.[name] && isObject(refreshed[name]) ? refreshed[name] : {};
+        const merge = (target, source) => {
+          for (const [field, value] of Object.entries(source)) {
+            if (!(field in target)) {
+              target[field] = structuredClone(value);
+            } else if (isObject(target[field]) && isObject(value)) {
+              merge(target[field], value);
+            } else if (typeof target[field] === "number" && typeof value === "number") {
+              // Usage counters only move forward. Keep local unflushed calls
+              // while also retaining a larger value committed by a peer.
+              target[field] = Math.max(target[field], value);
+            }
+          }
+        };
+        merge(live, next);
+        refreshed[name] = live;
+        return live;
+      };
+      preserveMap("sourceHealth");
+      preserveMap("usage");
+      this.state = refreshed;
+      if (this.providerFailoverFor(key)) {
+        let terminalKey = key;
+        const visited = new Set([key]);
+        while (this.providerFailoverFor(terminalKey)?.newKey) {
+          const next = String(this.providerFailoverFor(terminalKey).newKey);
+          if (visited.has(next)) break;
+          visited.add(next);
+          terminalKey = next;
+        }
+        if (!replaceArchived || !archivedLinkKey || terminalKey !== String(archivedLinkKey)) {
+          return { claimed: false, status: "linked" };
+        }
+        delete this.state.providerFailovers[key];
+      }
+      const existing = this.failoverIntent(key);
+      if (existing && existing.status !== "owner-approved") return { claimed: false, status: existing.status };
+      this.state.failoverIntents ??= {};
+      this.state.failoverIntents[key] = {
+        status: "pending",
+        at: iso(this.now()),
+        ...(detail ? { detail: clampText(detail, 200) } : {})
+      };
+      const keys = Object.keys(this.state.failoverIntents);
+      if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+      this._save();
+      if (this.lastWriteError) return { claimed: false, status: "write-failed" };
+      return { claimed: true, status: "pending" };
+    } catch (error) {
+      this.lastWriteError = error?.message ?? String(error);
+      return { claimed: false, status: "write-failed" };
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* best effort */ }
+        try { fs.unlinkSync(lockPath); } catch { /* best effort */ }
+      }
+    }
+  }
+
+  clearFailoverIntent(oldKey) {
+    const key = String(oldKey ?? "");
+    if (!this.state.failoverIntents?.[key]) return false;
+    delete this.state.failoverIntents[key];
+    this._save();
+    return true;
+  }
+
+  // Sweep stale pending failoverIntents older than maxAgeMs (default 15m) so
+  // crashed/timed-out failover claims never permanently wedge a thread.
+  sweepStaleFailoverIntents(now = this.now(), maxAgeMs = 15 * 60_000) {
+    const intents = this.state.failoverIntents;
+    if (!isObject(intents)) return [];
+    const swept = [];
+    for (const [key, entry] of Object.entries(intents)) {
+      if (!entry || entry.status !== "pending") continue;
+      const atMs = Date.parse(entry.at ?? "");
+      if (!Number.isFinite(atMs) || now - atMs >= maxAgeMs) {
+        delete intents[key];
+        swept.push(key);
+      }
+    }
+    if (swept.length) this._save();
+    return swept;
+  }
+
+  // Which "provider failover held" question a source is on. It moves on
+  // each time the owner answers one, so a later hold (an approved create
+  // that also went unconfirmed, a hold after a mute) asks again instead of
+  // being suppressed as the answered one.
+  failoverHoldRound(oldKey) {
+    return Number(this.state.failoverHoldRounds?.[String(oldKey ?? "")]) || 0;
+  }
+
+  // The owner dismissed a notice that waits on no one (a finished notice,
+  // a send-failure report, a transient session error): later notices in the
+  // same scope (noticeHoldScope) stay out of Needs You for NOTICE_HOLD_MS.
+  // Only notices: the scan asks needsOwnerDecision first, so a decision in
+  // that scope (an owner blocker, a sign-in) is never held.
+  holdNotices(scope, at = this.now()) {
+    const key = String(scope ?? "").trim().slice(0, 300);
+    if (!key) return null;
+    this.state.noticeHolds ??= {};
+    delete this.state.noticeHolds[key];
+    this.state.noticeHolds[key] = iso(toMs(at, this.now()));
+    const keys = Object.keys(this.state.noticeHolds);
+    if (keys.length > NOTICE_HOLDS_MAX) delete this.state.noticeHolds[keys[0]];
+    this._save();
+    return this.state.noticeHolds[key];
+  }
+
+  noticeHeld(scope, now = this.now()) {
+    const stamp = this.state.noticeHolds?.[String(scope ?? "").trim()];
+    const at = stamp ? toMs(stamp, 0) : 0;
+    return at > 0 && now - at < NOTICE_HOLD_MS;
+  }
+
+  bumpFailoverHoldRound(oldKey) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return 0;
+    this.state.failoverHoldRounds ??= {};
+    const next = (Number(this.state.failoverHoldRounds[key]) || 0) + 1;
+    delete this.state.failoverHoldRounds[key];
+    this.state.failoverHoldRounds[key] = next;
+    const keys = Object.keys(this.state.failoverHoldRounds);
+    if (keys.length > 300) delete this.state.failoverHoldRounds[keys[0]];
+    this._save();
+    return next;
+  }
+
+  // How often one automatic message (a goal continuation, a precedent
+  // directive: key = thread|playbook-or-goal|messageHash) was sent while the
+  // evidence it is about stayed the same. Separate from the nudge ledger's
+  // attemptsWithoutProgress, which any other playbook's send resets, and
+  // from its 20-entry nudge ring. A new evidenceKey starts a new count.
+  continuationBudget(key) {
+    const entry = this.state.continuationBudgets?.[String(key ?? "")];
+    return entry && isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  noteContinuationSent(key, { evidenceKey, evidence = null, threadKey = null } = {}) {
+    const cleanKey = String(key ?? "").trim();
+    if (!cleanKey || !evidenceKey) return null;
+    this.state.continuationBudgets ??= {};
+    const prev = this.state.continuationBudgets[cleanKey];
+    const same = isObject(prev) && prev.evidenceKey === evidenceKey;
+    const nowIso = iso(this.now());
+    const entry = {
+      threadKey: threadKey ?? prev?.threadKey ?? null,
+      evidenceKey: String(evidenceKey),
+      ...(isObject(evidence) ? { evidence: structuredClone(evidence) } : (isObject(prev?.evidence) && same ? { evidence: prev.evidence } : {})),
+      sends: (same ? Number(prev.sends) || 0 : 0) + 1,
+      round: Number(prev?.round) || 0,
+      firstAt: same ? prev.firstAt ?? nowIso : nowIso,
+      lastAt: nowIso
+    };
+    // Re-inserted last, so the oldest budgets are the ones pruned.
+    delete this.state.continuationBudgets[cleanKey];
+    this.state.continuationBudgets[cleanKey] = entry;
+    const keys = Object.keys(this.state.continuationBudgets);
+    if (keys.length > 500) for (const old of keys.slice(0, keys.length - 500)) delete this.state.continuationBudgets[old];
+    this._save();
+    return structuredClone(entry);
+  }
+
+  // A counted send whose background delivery confirmed it never reached
+  // the agent gives its count back (only while the evidence is the same).
+  refundContinuationSend(key, evidenceKey) {
+    const entry = this.state.continuationBudgets?.[String(key ?? "")];
+    if (!isObject(entry) || entry.evidenceKey !== evidenceKey || !(Number(entry.sends) > 0)) return null;
+    entry.sends = Number(entry.sends) - 1;
+    this._save();
+    return structuredClone(entry);
+  }
+
+  // The owner's "keep going": every budget of this thread starts again, in a
+  // new round (so the next stop asks a new question, not the answered one).
+  resetContinuationBudgets(threadKey) {
+    const key = String(threadKey ?? "");
+    let changed = 0;
+    for (const entry of Object.values(this.state.continuationBudgets ?? {})) {
+      if (!isObject(entry) || entry.threadKey !== key) continue;
+      entry.sends = 0;
+      entry.round = (Number(entry.round) || 0) + 1;
+      changed += 1;
+    }
+    if (changed) this._save();
+    return changed;
+  }
+
+  sessionTags() {
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    return structuredClone(this.state.sessionTags);
+  }
+
+  sessionTagFor(threadKey) {
+    const key = String(threadKey ?? "").trim();
+    if (!key || !isObject(this.state.sessionTags)) return null;
+    const entry = this.state.sessionTags[key];
+    return isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  setSessionTag(threadKey, tag, { note = null, updatedBy = "owner" } = {}) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    const cleanTag = tag === null || tag === undefined || String(tag).trim() === "" || String(tag).trim().toLowerCase() === "clear"
+      ? null
+      : String(tag).trim().toLowerCase();
+    if (!cleanTag) {
+      delete this.state.sessionTags[key];
+      this._save();
+      return { key, tag: null };
+    }
+    if (!["standing_project", "finite"].includes(cleanTag)) {
+      throw new Error(`Invalid session lifecycle tag "${cleanTag}". Use 'standing_project', 'finite', or null to clear.`);
+    }
+    const entry = {
+      key,
+      tag: cleanTag,
+      note: typeof note === "string" && note.trim() ? clampText(redactSecrets(note.trim()), 200) : null,
+      updatedBy: String(updatedBy || "owner").slice(0, 40),
+      updatedAt: new Date(this.now()).toISOString()
+    };
+    this.state.sessionTags[key] = entry;
+    const keys = Object.keys(this.state.sessionTags);
+    if (keys.length > 1000) {
+      for (const old of keys.slice(0, keys.length - 1000)) delete this.state.sessionTags[old];
+    }
+    this._save();
+    return structuredClone(entry);
   }
 
   _save() {

@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 public enum MainConnectionIssue: String, Sendable, Equatable {
     case authorizationRequired = "main-pairing-required"
@@ -22,7 +23,7 @@ public enum DaemonError: Error {
     case unauthorized
     case notFound
     case conflict
-    case server(Int)
+    case server(Int, String? = nil)
     case malformedResponse
     case transport(Error)
     // `POST /message` (and `/setup/test`) 503 with `{"error":"agent-host-
@@ -32,7 +33,20 @@ public enum DaemonError: Error {
     // chat's UI must say plainly rather than showing a generic server error.
     case agentHostDisabled
     case imagesUnsupported
+    case invalidImages(String)
     case mainConnection(MainConnectionIssue)
+}
+
+extension DaemonError {
+    // Main (or the worker in front of it) answered and refused the request
+    // before running anything. Otherwise the connection itself failed, and
+    // whether main got the message is unknown.
+    public var isRejection: Bool {
+        switch self {
+        case .transport, .unreachableHost: false
+        default: true
+        }
+    }
 }
 
 // `Error` doesn't conform to `Equatable`, so adding `.transport(Error)` above
@@ -47,12 +61,45 @@ extension DaemonError: Equatable {
         case (.unauthorized, .unauthorized): return true
         case (.notFound, .notFound): return true
         case (.conflict, .conflict): return true
-        case let (.server(a), .server(b)): return a == b
+        case let (.server(a, _), .server(b, _)): return a == b
         case (.malformedResponse, .malformedResponse): return true
         case (.transport, .transport): return true
         case (.agentHostDisabled, .agentHostDisabled), (.imagesUnsupported, .imagesUnsupported): return true
+        case let (.invalidImages(a), .invalidImages(b)): return a == b
         case let (.mainConnection(a), .mainConnection(b)): return a == b
         default: return false
+        }
+    }
+}
+
+extension DaemonError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .unreachableHost(let host):
+            return "Can't reach \(host)."
+        case .unauthorized:
+            return "This phone is no longer authorized by the OpenAGI server."
+        case .notFound:
+            return "The requested item or route wasn't found on this OpenAGI server."
+        case .conflict:
+            return "That item already changed on the server."
+        case .server(let code, let message):
+            if let clean = message?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+                return clean
+            }
+            return "Server returned HTTP \(code)."
+        case .malformedResponse:
+            return "The server returned an unexpected response."
+        case .transport(let underlying):
+            return underlying.localizedDescription
+        case .agentHostDisabled:
+            return "No agent host is configured on this OpenAGI daemon."
+        case .imagesUnsupported:
+            return "Update OpenAGI on your main server to send images."
+        case .invalidImages(let detail):
+            return detail
+        case .mainConnection(let issue):
+            return issue.message
         }
     }
 }
@@ -85,27 +132,60 @@ public struct PushRegistrationResult: Decodable, Sendable, Equatable {
 }
 
 public actor DaemonClient {
+    public static let sseReadIdleTimeoutSeconds: TimeInterval = 60
+    public static let sseResourceTimeoutSeconds: TimeInterval = 86_400
+    private static let transientGETRetryDelayNanoseconds: UInt64 = 350_000_000
+
+    public static func makeSSESessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        // Half-open NAT/Tailscale watchdog: the daemon sends a heartbeat every
+        // 15s, so 60s of silence between bytes means a dead socket; meanwhile
+        // timeoutIntervalForResource keeps healthy streams open all day.
+        config.timeoutIntervalForRequest = sseReadIdleTimeoutSeconds
+        config.timeoutIntervalForResource = sseResourceTimeoutSeconds
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        return config
+    }
+
+    private static let defaultSSESession: URLSession = URLSession(configuration: makeSSESessionConfiguration())
+
     private let server: URL
     private let nodeID: String
     private let token: String
     private let session: URLSession
+    private let sseSession: URLSession
     // Set when this pairing's main rejected `thread` on `/message` (it
     // predates shared threads). In memory only: a relaunch probes again, so
     // an updated main is picked up.
     private var sharedThreadsUnsupported = false
     private var focusedCardUnsupported = false
+    // A hub from before coding-thread focus refuses `focusedThreadKey` as an
+    // unsupported field; the message then goes without it (the thread is
+    // only context, never a target), once per client.
+    private var focusedThreadUnsupported = false
+    // A main older than turn recovery rejects `requestId` (400, before the
+    // turn runs). Remembered until relaunch; such a main cannot replay or
+    // attach to a turn, so the chat falls back to "check before resending".
+    public private(set) var turnIdsUnsupported = false
 
-    public init(server: URL, nodeID: String, token: String, session: URLSession = .shared) {
+    /// Which OpenAGI pairing this client talks to (server and node). A
+    /// queued action is only ever sent through the pairing it was
+    /// confirmed for.
+    public nonisolated var pairingID: String { "\(server.absoluteString)#\(nodeID)" }
+
+    public init(server: URL, nodeID: String, token: String, session: URLSession = .shared, sseSession: URLSession? = nil) {
         self.server = server
         self.nodeID = nodeID
         self.token = token
         self.session = session
+        self.sseSession = sseSession ?? (session === URLSession.shared ? Self.defaultSSESession : session)
     }
 
     public func summary(ifNoneMatch etag: String?) async throws -> SummaryResponse {
         var request = try authorizedRequest(path: "/mobile/summary", method: "GET")
         if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        let (data, http) = try await perform(request)
+        let (data, http) = try await performIdempotentGET(request)
         if http.statusCode == 304 { return .unchanged }
         let summary = try Self.decodeJSON(MobileSummary.self, from: data)
         return .fresh(summary, etag: http.value(forHTTPHeaderField: "ETag"))
@@ -159,7 +239,7 @@ public actor DaemonClient {
         if let status { items.append(URLQueryItem(name: "status", value: status)) }
         if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
         let request = try authorizedRequest(path: "/tasks", method: "GET", queryItems: items)
-        let (data, _) = try await perform(request)
+        let (data, _) = try await performIdempotentGET(request)
         return try Self.decodeJSON(TasksListResponse.self, from: data).tasks
     }
 
@@ -273,7 +353,9 @@ public actor DaemonClient {
     // thread wins.
     public func sendMessageStreaming(text: String, thread: ConversationThread? = nil,
                                      from: String? = nil, sessionId: String? = nil, attachments: [ChatAttachment] = [],
-                                     conversationId: String = "main", focusedCardId: String? = nil) async throws -> AsyncThrowingStream<ChatEvent, Error> {
+                                     conversationId: String = "main", focusedCardId: String? = nil,
+                                     focusedThreadKey: String? = nil,
+                                     requestId: String? = nil) async throws -> AsyncThrowingStream<ChatEvent, Error> {
         // Check before uploading pixels. Older mains can reject a large body
         // before returning a useful error; that is not a dropped agent turn.
         if !attachments.isEmpty { try await requireImageSupport() }
@@ -283,6 +365,7 @@ public actor DaemonClient {
         }
         if let from { body["from"] = from }
         if let sessionId { body["sessionId"] = sessionId }
+        if let requestId, !turnIdsUnsupported { body["requestId"] = requestId }
         if conversationId != "main" { body["conversationId"] = conversationId }
         if conversationId != "main" && sharedThreadsUnsupported { throw DaemonError.notFound }
         let bytes: URLSession.AsyncBytes
@@ -291,9 +374,17 @@ public actor DaemonClient {
             threaded["thread"] = thread.rawValue
             if let focusedCardId, !focusedCardId.isEmpty, !focusedCardUnsupported {
                 threaded["focusedCardId"] = focusedCardId
+            } else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported, !focusedCardUnsupported {
+                threaded["focusedThreadKey"] = focusedThreadKey
             }
             do {
-                bytes = try await openMessageStream(body: threaded)
+                do {
+                    bytes = try await openMessageStream(body: threaded)
+                } catch is FocusedThreadRejected {
+                    focusedThreadUnsupported = true
+                    threaded.removeValue(forKey: "focusedThreadKey")
+                    bytes = try await openMessageStream(body: threaded)
+                }
             } catch is FocusedCardRejected {
                 focusedCardUnsupported = true
                 var fallbackThreaded = body
@@ -339,9 +430,48 @@ public actor DaemonClient {
     }
 
     private struct SharedThreadsRejected: Error {}
+    private struct TurnIdRejected: Error {}
     private struct FocusedCardRejected: Error {}
+    private struct FocusedThreadRejected: Error {}
 
-    private struct MessageCapabilities: Decodable { let imageAttachments: Bool }
+    private struct MessageCapabilities: Decodable {
+        let imageAttachments: Bool
+        let maxImageAttachments: Int?
+    }
+
+    private static let legacyFourImageMessage =
+        "Connected OpenAGI server only accepts up to 4 images per message. Update your main server to v0.0.118+ or switch to an updated host (up to \(ChatAttachment.maximumCount) images supported)."
+
+    static func legacyFourImageOutdatedMessage(code: String?, message: String?) -> String? {
+        let text = "\(code ?? "") \(message ?? "")".lowercased()
+        guard text.contains("up to 4 image") || text.contains("at most 4 image") else { return nil }
+        return legacyFourImageMessage
+    }
+
+    static func parseInvalidImagesRejection(text: String) -> String? {
+        guard let data = text.data(using: .utf8),
+              let body = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data) else {
+            return nil
+        }
+        if let outdated = legacyFourImageOutdatedMessage(code: body.error, message: body.message) {
+            return outdated
+        }
+        if body.error == "invalid_images" {
+            let clean = body.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return clean.isEmpty ? "One or more attached images were rejected by the server." : clean
+        }
+        return nil
+    }
+
+    static func attachmentRejectionError(status: Int, text: String) -> DaemonError {
+        if let parsed = parseInvalidImagesRejection(text: text) {
+            return .invalidImages(parsed)
+        }
+        if status == 413 {
+            return .invalidImages("Attached images exceed this server's upload limit. If you attached more than 4 images, update your main server to v0.0.118+ or switch to an updated host.")
+        }
+        return .server(status, parseServerErrorMessage(from: Data(text.utf8)))
+    }
 
     private func requireImageSupport() async throws {
         let request = try authorizedRequest(path: "/mobile/capabilities", method: "GET")
@@ -374,6 +504,19 @@ public actor DaemonClient {
     }
 
     private func openMessageStream(body: [String: Any]) async throws -> URLSession.AsyncBytes {
+        do {
+            return try await openMessageStreamOnce(body: body)
+        } catch is TurnIdRejected {
+            // Rejected during validation, before anything ran: resending
+            // without the id cannot double-send.
+            turnIdsUnsupported = true
+            var without = body
+            without.removeValue(forKey: "requestId")
+            return try await openMessageStreamOnce(body: without)
+        }
+    }
+
+    private func openMessageStreamOnce(body: [String: Any]) async throws -> URLSession.AsyncBytes {
         var request = try authorizedRequest(path: "/message", method: "POST")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -398,20 +541,34 @@ public actor DaemonClient {
             if http.statusCode == 503 {
                 let text = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
                 if text.contains("agent-host-disabled") { throw DaemonError.agentHostDisabled }
+                _ = try validate(response, data: Data(text.utf8))
             }
             // src/hosted-interface.js before shared threads: "node message
             // contains unsupported fields". Only meaningful when `thread`
             // was sent; the caller retries once without it.
-            if http.statusCode == 413, body["attachments"] != nil { throw DaemonError.imagesUnsupported }
+            if http.statusCode == 413, body["attachments"] != nil {
+                let text = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
+                throw Self.attachmentRejectionError(status: 413, text: text)
+            }
             if http.statusCode == 400 {
                 let text = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
                 if text.contains("unsupported fields") {
+                    // Newest field first: blaming the attachments here would
+                    // tell an image-capable main that it cannot take images.
+                    if body["focusedThreadKey"] != nil { throw FocusedThreadRejected() }
+                    if body["requestId"] != nil { throw TurnIdRejected() }
                     if body["attachments"] != nil { throw DaemonError.imagesUnsupported }
                     if body["focusedCardId"] != nil { throw FocusedCardRejected() }
                     if body["thread"] != nil { throw SharedThreadsRejected() }
                 }
+                if body["attachments"] != nil,
+                   let parsed = Self.parseInvalidImagesRejection(text: text) {
+                    throw DaemonError.invalidImages(parsed)
+                }
+                _ = try validate(response, data: Data(text.utf8))
             }
-            _ = try validate(response)
+            let errorText = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
+            _ = try validate(response, data: errorText.isEmpty ? nil : Data(errorText.utf8))
         }
         return bytes
     }
@@ -427,6 +584,177 @@ public actor DaemonClient {
         let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/messages", method: "GET", queryItems: items)
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(ConversationPage.self, from: data)
+    }
+
+    private struct InterruptAnswer: Decodable { let status: String?; let tool: String? }
+
+    // `POST /conversations/:thread/interrupt` -- ask main to stop the reply
+    // named `requestId` so a queued message can go first. Never throws: the
+    // answer is what main confirmed, and a request with no answer is
+    // `.unreachable` (it may or may not have stopped), never a success. An
+    // older main without the route reads as `.unsupported`: it answers a
+    // phone's unknown route with 401, which `performConversationRequest`
+    // tells apart from a lost pairing with a heartbeat.
+    public func interruptTurn(thread: ConversationThread, requestId: String, conversationId: String = "main") async -> TurnInterruptOutcome {
+        if sharedThreadsUnsupported || turnIdsUnsupported { return .unsupported }
+        var body: [String: Any] = ["requestId": requestId]
+        if conversationId != "main" { body["conversationId"] = conversationId }
+        do {
+            var request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/interrupt", method: "POST")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            // Main waits up to ~4s for the reply to stop before answering.
+            request.timeoutInterval = 20
+            let (data, http) = try await performConversationRequest(request)
+            try Self.requireConversationJSON(data: data, response: http)
+            let answer = try Self.decodeJSON(InterruptAnswer.self, from: data)
+            return TurnInterruptOutcome.fromServer(status: answer.status, tool: answer.tool)
+        } catch DaemonError.notFound {
+            return .unsupported
+        } catch {
+            return .unreachable
+        }
+    }
+
+    // MARK: - The hub's conversation queue (mobile/PROTOCOL.md §3.1)
+
+    private struct QueueEnvelope: Decodable {
+        struct SendNow: Decodable { let status: String?; let tool: String? }
+        let queue: HubQueueSnapshot?
+        let sendNow: SendNow?
+    }
+    private struct QueueRefusalBody: Decodable { let error: String?; let message: String? }
+    private struct SendNowAnswer: Decodable { let status: String?; let tool: String?; let queue: HubQueueSnapshot? }
+
+    // The newest history page and the hub's queue from the same response.
+    // The queue is nil from a hub that does not keep one (then the phone
+    // keeps its own, as before).
+    public func conversationPageWithQueue(thread: ConversationThread, conversationId: String = "main") async throws -> (ConversationPage, HubQueueSnapshot?) {
+        var items = [URLQueryItem(name: "limit", value: "50")]
+        if conversationId != "main" { items.append(URLQueryItem(name: "conversationId", value: conversationId)) }
+        let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/messages", method: "GET", queryItems: items)
+        let (data, _) = try await perform(request)
+        let page = try Self.decodeJSON(ConversationPage.self, from: data)
+        let queue = (try? ProtocolDecoder.json.decode(QueueEnvelope.self, from: data))?.queue
+        return (page, queue)
+    }
+
+    /// How each named turn stands on main (GET /conversations/:thread/turns),
+    /// for sends this phone never heard back about. Nil from a main older than
+    /// the route (404, or 401 for a phone): then history alone decides.
+    public func turnStates(thread: ConversationThread, conversationId: String = "main", ids: [String]) async throws -> TurnStates? {
+        guard !ids.isEmpty else { return TurnStates() }
+        var items = [URLQueryItem(name: "ids", value: ids.prefix(50).joined(separator: ","))]
+        if conversationId != "main" { items.append(URLQueryItem(name: "conversationId", value: conversationId)) }
+        let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/turns", method: "GET", queryItems: items)
+        let (data, response) = try await Self.networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        if http.statusCode == 404 || http.statusCode == 401 { return nil }
+        guard (200...299).contains(http.statusCode) else {
+            throw DaemonError.server(http.statusCode, Self.parseServerErrorMessage(from: data))
+        }
+        return try ProtocolDecoder.json.decode(TurnStates.self, from: data)
+    }
+
+    // Sends one queue request. A refusal (held, conflict, already sent, full)
+    // is a HubQueueRefused with the hub's own code, never a generic failure.
+    private func queueCall(_ path: String, method: String, body: [String: Any]? = nil, query: [URLQueryItem] = []) async throws -> Data {
+        var request = try authorizedRequest(path: path, method: method, queryItems: query)
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        request.timeoutInterval = 20
+        let (data, response) = try await Self.networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        if [400, 409, 413, 429].contains(http.statusCode) {
+            let refusal = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data)
+            if let message = Self.legacyFourImageOutdatedMessage(code: refusal?.error, message: refusal?.message) {
+                throw HubQueueRefused(code: "images_hub_outdated", message: message)
+            }
+            if http.statusCode == 413 {
+                let fallback = refusal?.message ?? "Attached images exceed this server's upload limit. If you attached more than 4 images, update your OpenAGI server to v0.0.118+ or switch to an updated host."
+                throw HubQueueRefused(code: refusal?.error ?? "payload_too_large", message: fallback)
+            }
+            throw HubQueueRefused(code: refusal?.error ?? "status_\(http.statusCode)", message: refusal?.message)
+        }
+        _ = try validate(response, data: data)
+        return data
+    }
+
+    // Adds a message to the hub's queue without holding a stream open. Safe
+    // to repeat with the same requestId: the hub keeps one.
+    // `next`: "Send anyway" -- the hub puts it next and stops what runs now
+    // in the same request; the outcome is only what the hub confirmed.
+    private struct EnqueueOutcome: Decodable { let requestId: String?; let duplicate: Bool?; let outcome: String? }
+
+    /// A plain-text message into the shared conversation's queue (the Watch's
+    /// path), returning what the hub says about it: a resend of the same id
+    /// carries how that turn already ended (complete, removed, stopped...).
+    /// `acknowledged`: the hub's answer names this request id. Anything else
+    /// (empty, HTML, unrelated JSON) proves nothing about the message.
+    public func enqueueQueuedMessage(thread: ConversationThread, text: String, requestId: String) async throws -> (acknowledged: Bool, duplicate: Bool, outcome: String?) {
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: ["text": text, "requestId": requestId])
+        let decoded = try? ProtocolDecoder.json.decode(EnqueueOutcome.self, from: data)
+        return (decoded?.requestId == requestId, decoded?.duplicate == true, decoded?.outcome)
+    }
+
+    public func enqueueMessage(thread: ConversationThread, text: String, attachments: [ChatAttachment] = [],
+                               focusedCardId: String? = nil, focusedThreadKey: String? = nil,
+                               requestId: String, conversationId: String = "main",
+                               next: Bool = false) async throws -> (HubQueueSnapshot?, TurnInterruptOutcome?) {
+        var body: [String: Any] = ["text": text, "requestId": requestId]
+        if next { body["next"] = true }
+        if !attachments.isEmpty {
+            try await requireImageSupport()
+            body["attachments"] = try JSONSerialization.jsonObject(with: ProtocolDecoder.jsonEncoder.encode(attachments))
+        }
+        if let focusedCardId, !focusedCardId.isEmpty { body["focusedCardId"] = focusedCardId }
+        else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported { body["focusedThreadKey"] = focusedThreadKey }
+        if conversationId != "main" { body["conversationId"] = conversationId }
+        let data: Data
+        do {
+            data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+        } catch let refused as HubQueueRefused where body["focusedThreadKey"] != nil
+                    && "\(refused.code) \(refused.message ?? "")".contains("unsupported fields") {
+            // Refused during validation, before anything was queued.
+            focusedThreadUnsupported = true
+            body.removeValue(forKey: "focusedThreadKey")
+            data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+        }
+        let envelope = try? ProtocolDecoder.json.decode(QueueEnvelope.self, from: data)
+        return (envelope?.queue, envelope?.sendNow.map { TurnInterruptOutcome.fromServer(status: $0.status, tool: $0.tool) })
+    }
+
+    // Edit (hold the item while its editor is open; save text against the
+    // revision it was opened at) or release it.
+    public func updateQueued(thread: ConversationThread, requestId: String, text: String? = nil, hold: Bool? = nil,
+                             baseRevision: Int? = nil, conversationId: String = "main") async throws -> HubQueueSnapshot? {
+        var body: [String: Any] = [:]
+        if let text { body["text"] = text }
+        if let hold { body["hold"] = hold }
+        if let baseRevision { body["baseRevision"] = baseRevision }
+        if conversationId != "main" { body["conversationId"] = conversationId }
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)", method: "PATCH", body: body)
+        return (try? ProtocolDecoder.json.decode(QueueEnvelope.self, from: data))?.queue
+    }
+
+    public func removeQueued(thread: ConversationThread, requestId: String, baseRevision: Int?, conversationId: String = "main") async throws -> HubQueueSnapshot? {
+        var query: [URLQueryItem] = []
+        if let baseRevision { query.append(URLQueryItem(name: "baseRevision", value: String(baseRevision))) }
+        if conversationId != "main" { query.append(URLQueryItem(name: "conversationId", value: conversationId)) }
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)", method: "DELETE", query: query)
+        return (try? ProtocolDecoder.json.decode(QueueEnvelope.self, from: data))?.queue
+    }
+
+    // Moves the item first and has the hub stop whatever runs now (any
+    // device's turn). The outcome is only what the hub confirmed.
+    public func sendQueuedNow(thread: ConversationThread, requestId: String, conversationId: String = "main") async throws -> (TurnInterruptOutcome, HubQueueSnapshot?) {
+        var query: [URLQueryItem] = []
+        if conversationId != "main" { query.append(URLQueryItem(name: "conversationId", value: conversationId)) }
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)/send-now", method: "POST", query: query)
+        let answer = try Self.decodeJSON(SendNowAnswer.self, from: data)
+        return (TurnInterruptOutcome.fromServer(status: answer.status, tool: answer.tool), answer.queue)
     }
 
     public func conversations() async throws -> [ConversationSummary] {
@@ -480,22 +808,95 @@ public actor DaemonClient {
     // state/scan/mode; the Supervisor screen maps both. On a question or an
     // action a 404 means that one item is gone and 409 that it was already
     // closed elsewhere -- `.notFound` / `.conflict`, as everywhere else.
-    public func fleetThreadDetail(key: String) async throws -> FleetThreadDetail {
+    public func fleetThreadDetail(key: String, limit: Int? = 30, before: String? = nil) async throws -> FleetThreadDetail {
         // One identity segment, never an arbitrary caller-supplied path.
-        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
+        guard Self.isValidFleetThreadKey(key) else {
             throw DaemonError.malformedResponse
         }
-        let request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET")
-        let (data, _) = try await perform(request)
+        var queryItems: [URLQueryItem] = []
+        if let limit {
+            queryItems.append(URLQueryItem(name: "limit", value: String(max(1, min(limit, 200)))))
+        }
+        if let before = before?.trimmingCharacters(in: .whitespacesAndNewlines), !before.isEmpty {
+            queryItems.append(URLQueryItem(name: "before", value: before))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET", queryItems: queryItems)
+        request.timeoutInterval = 25
+        let (data, _) = try await performIdempotentGET(request)
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }
         return detail
     }
 
+    public func fleetThreadSettings(key: String) async throws -> FleetSessionSettings {
+        guard Self.isValidFleetThreadKey(key) else {
+            throw DaemonError.malformedResponse
+        }
+        let request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "GET")
+        let (data, _) = try await perform(request)
+        let decoded = try Self.decodeJSON(FleetSessionSettingsResponse.self, from: data)
+        guard let settings = decoded.settings else { throw DaemonError.malformedResponse }
+        return settings
+    }
+
+    public func fleetUpdateThreadSettings(
+        key: String,
+        update: FleetSessionSettingsUpdate
+    ) async throws -> FleetSessionSettingsResponse {
+        guard Self.isValidFleetThreadKey(key), !update.isEmpty else {
+            throw DaemonError.malformedResponse
+        }
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "POST")
+        var body: [String: Any] = ["confirmed": true]
+        if let fp = update.targetFingerprint, !fp.isEmpty { body["targetFingerprint"] = fp }
+        if let model = update.model, !model.isEmpty { body["model"] = model }
+        if let effort = update.reasoningEffort, !effort.isEmpty { body["reasoningEffort"] = effort }
+        if let permissions = update.permissions, !permissions.isEmpty { body["permissions"] = permissions }
+        if let tier = update.serviceTier, !tier.isEmpty { body["serviceTier"] = tier }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetSessionSettingsResponse.self, from: data)
+    }
+
+    private static func isValidFleetThreadKey(_ key: String) -> Bool {
+        key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil
+    }
+
     public func fleetState() async throws -> FleetState {
         let request = try authorizedRequest(path: "/fleet/api/state", method: "GET")
-        let (data, _) = try await perform(request)
+        let (data, _) = try await performIdempotentGET(request)
         return try Self.decodeJSON(FleetState.self, from: data)
+    }
+
+    public func fetchLoadBalancerStatus(forceRefresh: Bool = false) async throws -> LoadBalancerStatus {
+        let items = forceRefresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        var request = try authorizedRequest(path: "/fleet/api/load-balancer", method: "GET", queryItems: items)
+        request.timeoutInterval = forceRefresh ? 25 : 15
+        let (data, _) = forceRefresh ? try await perform(request) : try await performIdempotentGET(request)
+        return try Self.decodeJSON(LoadBalancerStatus.self, from: data)
+    }
+
+    // The Needs You walkthrough is main-owned and shared with G2. Navigation
+    // changes only the cursor; card/question actions still use their normal
+    // approval-gated routes and must be resolved by identity on the main.
+    public func fleetWalkthrough(operation: String = "view", expectedId: String? = nil) async throws -> SupervisorWalkthrough {
+        let allowed = Set(["view", "start", "next", "back", "skip", "pause", "resume"])
+        guard allowed.contains(operation) else { throw DaemonError.malformedResponse }
+        let request: URLRequest
+        if operation == "view" {
+            request = try authorizedRequest(path: "/fleet/api/walkthrough", method: "GET")
+        } else {
+            var mutable = try authorizedRequest(path: "/fleet/api/walkthrough", method: "POST")
+            var body: [String: Any] = ["operation": operation]
+            if let expectedId, !expectedId.isEmpty { body["expectedId"] = expectedId }
+            mutable.httpBody = try JSONSerialization.data(withJSONObject: body)
+            mutable.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request = mutable
+        }
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(SupervisorWalkthrough.self, from: data)
     }
 
     // A scan can take up to ~100s. No body: the route reads none.
@@ -525,6 +926,19 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetMutationResult.self, from: data)
     }
 
+    // Free text to a question that takes it (its alert's canReply): the
+    // daemon types it into the question's own thread, or sends it as the
+    // clarification of a suggestion's "Answer question". The same long wait
+    // as an answer. Android's fleetReply posts the same body.
+    public func fleetReply(questionID: String, reply: String) async throws -> FleetMutationResult {
+        var request = try authorizedRequest(path: "/fleet/api/questions/\(questionID)", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["reply": reply])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 200
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetMutationResult.self, from: data)
+    }
+
     public func fleetDismiss(questionID: String) async throws -> FleetMutationResult {
         var request = try authorizedRequest(path: "/fleet/api/questions/\(questionID)", method: "POST")
         request.httpBody = Data(#"{"dismiss":true}"#.utf8)
@@ -541,32 +955,250 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetMutationResult.self, from: data)
     }
 
-    public func fleetActCard(id: String, op: String, value: String? = nil,
-                             clarification: String? = nil, instructions: String? = nil) async throws -> FleetCardActResult {
-        guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
-        var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/act", method: "POST")
-        var body: [String: Any] = ["op": op]
-        if let value { body["value"] = value }
-        if let clarification { body["clarification"] = clarification }
-        if let instructions { body["instructions"] = instructions }
+    public func fleetSendMessage(threadKey: String, message: String,
+                                 images: [ChatAttachment] = []) async throws -> FleetMutationResult {
+        var request = try authorizedRequest(path: "/fleet/api/send", method: "POST")
+        let encodedImages = Self.encodedFleetImages(images)
+        let effectiveMessage = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !encodedImages.isEmpty
+            ? "Please inspect the attached image(s)."
+            : message
+        var body: [String: Any] = ["threadKey": threadKey, "message": effectiveMessage]
+        if !encodedImages.isEmpty { body["images"] = encodedImages }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 200
         let (data, _) = try await perform(request)
-        return try Self.decodeJSON(FleetCardActResult.self, from: data)
+        return try Self.decodeJSON(FleetMutationResult.self, from: data)
+    }
+
+    public func fleetActCard(id: String, op: String, value: String? = nil,
+                             confirmed: Bool = false,
+                             clarification: String? = nil, instructions: String? = nil,
+                             images: [ChatAttachment] = [],
+                             idempotencyKey: String? = nil, expected: [String: Any] = [:]) async throws -> FleetCardActResult {
+        guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
+        var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/act", method: "POST")
+        var body: [String: Any] = ["op": op]
+        // The once-only key and the decision the owner saw (a stale one is
+        // a 409 here and nothing is sent). An older hub ignores both.
+        if let idempotencyKey { body["idempotencyKey"] = idempotencyKey }
+        if !expected.isEmpty { body["expected"] = expected }
+        if let value { body["value"] = value }
+        if confirmed { body["confirmed"] = true }
+        if let clarification { body["clarification"] = clarification }
+        if let instructions { body["instructions"] = instructions }
+        let encodedImages = Self.encodedFleetImages(images)
+        if !encodedImages.isEmpty { body["images"] = encodedImages }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 200
+        return try await cardAct(request)
+    }
+
+    /// A card action's answer. The statuses the app already explains keep
+    /// their DaemonError (401/403 unpaired, 404 no longer open or an older
+    /// hub, 409 answered elsewhere, a main-connection 502/508); any other
+    /// status, or a reply this app can't read, is a FleetCardActRefusal with
+    /// the hub's own reason, never "can't reach OpenAGI".
+    private func cardAct(_ request: URLRequest) async throws -> FleetCardActResult {
+        let (data, response) = try await Self.networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        switch http.statusCode {
+        case 200...299:
+            do { return try Self.decodeJSON(FleetCardActResult.self, from: data) }
+            catch { throw FleetCardActRefusal(status: http.statusCode, reason: nil, nothingSent: false) }
+        case 409:
+            // A stale decision says so; any other 409 is "already handled".
+            let refusal = FleetCardActRefusal(status: http.statusCode, body: data)
+            if refusal.stale { throw refusal }
+            _ = try validate(http, data: data)
+        case 401, 403, 404:
+            _ = try validate(http, data: data)
+        case 502, 508:
+            if let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let code = body["error"] as? String, MainConnectionIssue(rawValue: code) != nil {
+                _ = try validate(http, data: data)
+            }
+        default:
+            break
+        }
+        throw FleetCardActRefusal(status: http.statusCode, body: data)
+    }
+
+    /// Partial answers to an ask with several questions (`answer_items`):
+    /// only the given items, each with its own answer, plus the ids the
+    /// owner skipped. Never a group reply or a recommendation applied in bulk.
+    public func fleetAnswerCardItems(id: String, answers: [SupervisorQuestionItemAnswer],
+                                     skip: [String] = [], idempotencyKey: String? = nil) async throws -> FleetCardActResult {
+        guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
+        var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/act", method: "POST")
+        var body = Self.answerItemsBody(answers: answers, skip: skip)
+        // Once only, and refused (nothing sent) when every answered item
+        // already went out from another device.
+        if let idempotencyKey { body["idempotencyKey"] = idempotencyKey }
+        if !answers.isEmpty { body["expected"] = ["itemIds": answers.map(\.itemId)] }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 200
+        return try await cardAct(request)
+    }
+
+    /// A confirmed owner action on a card (phone, Watch or notification), with
+    /// both guards. Its idempotency key makes a double tap or a relayed copy
+    /// one action. Its `expected` decision means a stale one is refused and
+    /// nothing is sent. Never throws: the result is what the owner is told.
+    ///
+    /// Only a failure that proves nothing reached OpenAGI (offline, no route
+    /// to the host, a rate limit) is retried on its own. One that may have
+    /// reached it (a timeout, a dropped connection, a server error, possibly
+    /// from a proxy after forwarding) is unconfirmed and never resent
+    /// automatically: the hub forgets keys (by age and by count), so a late
+    /// resend could act twice.
+    public func actOnCard(_ action: SupervisorDeviceAction, keyRound: Int = 0) async -> SupervisorActionState {
+        guard let cardId = action.target.cardId, !cardId.isEmpty, !cardId.contains("/"), let body = action.cardActBody(keyRound: keyRound) else {
+            return .failed("this action has no card to act on", retryable: false)
+        }
+        do {
+            var request = try authorizedRequest(path: "/fleet/api/cards/\(cardId)/act", method: "POST")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = 200
+            let (data, response) = try await Self.networkCall(request, session: session)
+            guard let http = response as? HTTPURLResponse else {
+                return .unconfirmed(Self.mayHaveReachedText)
+            }
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let state = SupervisorActionResult.state(httpStatus: http.statusCode, body: json)
+            if http.statusCode >= 500, case .failed = state {
+                return .unconfirmed("OpenAGI had a problem (HTTP \(http.statusCode)) and it may have gone through. Not resent: check before sending it again.")
+            }
+            return state
+        } catch {
+            if Self.neverSent(error) { return SupervisorActionResult.transportFailure(Self.connectionProblem(error)) }
+            return .unconfirmed(Self.mayHaveReachedText)
+        }
+    }
+
+    static let mayHaveReachedText = "The connection went before OpenAGI answered. It may have gone through: not resent, check before sending it again."
+
+    /// Failures that prove the request never left this phone.
+    static func neverSent(_ error: Error) -> Bool {
+        if case let DaemonError.transport(underlying) = error { return neverSent(underlying) }
+        if case DaemonError.unreachableHost = error { return true }
+        guard let url = error as? URLError else { return false }
+        return [.notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                .internationalRoamingOff, .dataNotAllowed, .secureConnectionFailed].contains(url.code)
+    }
+
+    /// `GET /fleet/api/catch-up`: verified outcomes, what the Supervisor did,
+    /// and decisions new or changed since the owner last looked.
+    public func fleetCatchUp() async throws -> SupervisorCatchUp {
+        let request = try authorizedRequest(path: "/fleet/api/catch-up", method: "GET")
+        let (data, _) = try await perform(request)
+        do { return try JSONDecoder().decode(SupervisorCatchUp.self, from: data) }
+        catch { throw DaemonError.malformedResponse }
+    }
+
+    /// Records that the owner looked at this catch-up (shared by every device).
+    public func fleetCatchUpSeen(_ token: SupervisorCatchUp.SeenToken) async throws {
+        var request = try authorizedRequest(path: "/fleet/api/catch-up/seen", method: "POST")
+        var body: [String: Any] = ["at": token.at, "revisions": token.revisions]
+        if let outcomesAt = token.outcomesAt { body["outcomesAt"] = outcomesAt }
+        if let actionsAt = token.actionsAt { body["actionsAt"] = actionsAt }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        _ = try await perform(request)
+    }
+
+    static func connectionProblem(_ error: Error) -> String {
+        switch error {
+        case let daemon as DaemonError:
+            switch daemon {
+            case let .transport(underlying): return connectionProblem(underlying)
+            case .unreachableHost: return "OpenAGI's address is not reachable from here"
+            case .unauthorized: return "this device is no longer paired"
+            default: return "no connection to OpenAGI"
+            }
+        case let url as URLError where url.code == .notConnectedToInternet: return "offline"
+        case let url as URLError where url.code == .timedOut: return "OpenAGI did not answer in time"
+        default: return "no connection to OpenAGI"
+        }
+    }
+
+    static func answerItemsBody(answers: [SupervisorQuestionItemAnswer], skip: [String]) -> [String: Any] {
+        [
+            "op": "answer_items",
+            "items": answers.map { ["itemId": $0.itemId, "answer": $0.answer] },
+            "skip": skip
+        ]
+    }
+
+    public func fleetUnarchiveThread(key: String) async throws -> FleetCardActResult {
+        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
+            throw DaemonError.malformedResponse
+        }
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/unarchive", method: "POST")
+        request.httpBody = Data("{}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, _) = try await perform(request)
+        struct Response: Decodable {
+            let result: FleetCardActResult?
+            let state: FleetState?
+        }
+        let decoded = try Self.decodeJSON(Response.self, from: data)
+        var res = decoded.result ?? FleetCardActResult(ok: true, status: "unarchived_session", message: "Restored coding chat in Paseo.")
+        if res.state == nil { res.state = decoded.state }
+        return res
+    }
+
+    private static func encodedFleetImages(_ images: [ChatAttachment]) -> [[String: Any]] {
+        images.compactMap { att in
+            guard let data = att.data, !data.isEmpty else { return nil }
+            return [
+                "id": att.id,
+                "name": att.name,
+                "mimeType": att.mimeType,
+                "data": data
+            ]
+        }
+    }
+
+    public func fleetBatchCards(op: String, filter: String? = nil) async throws -> FleetBatchCardsResult {
+        var request = try authorizedRequest(path: "/fleet/api/cards/batch", method: "POST")
+        var body: [String: Any] = ["op": op]
+        if let filter { body["filter"] = filter }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 200
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetBatchCardsResult.self, from: data)
     }
 
     public func fleetUpdatePreferences(cadence: String? = nil, mergePolicy: String? = nil,
+                                       autoApprove: Bool? = nil,
+                                       allowAdminMergeOnOwnerApproval: Bool? = nil,
+                                       defaultPermittedNudges: String? = nil,
                                        choice: String? = nil, vetoSlice: String? = nil,
-                                       vetoActionID: String? = nil) async throws -> FleetState {
+                                       vetoActionID: String? = nil,
+                                       defaultAgentLocation: String? = nil,
+                                       defaultAgentHost: String? = nil) async throws -> FleetState {
         struct Response: Decodable { let state: FleetState? }
         var request = try authorizedRequest(path: "/fleet/api/preferences", method: "POST")
         var body: [String: Any] = [:]
         if let cadence { body["cadence"] = cadence }
         if let mergePolicy { body["mergePolicy"] = mergePolicy }
+        if let autoApprove { body["autoApprove"] = autoApprove }
+        if let allowAdminMergeOnOwnerApproval { body["allowAdminMergeOnOwnerApproval"] = allowAdminMergeOnOwnerApproval }
+        if let defaultPermittedNudges { body["defaultPermittedNudges"] = defaultPermittedNudges }
         if let choice { body["choice"] = choice }
         if let vetoSlice { body["vetoSlice"] = vetoSlice }
         if let vetoActionID { body["vetoActionId"] = vetoActionID }
+        if let loc = defaultAgentLocation?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+            body["defaultAgentLocation"] = loc
+        }
+        if let host = defaultAgentHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            body["defaultAgentHost"] = host
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)
@@ -586,6 +1218,168 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetSearchResponse.self, from: data)
     }
 
+    public func fleetHierarchy(project: String? = nil, limit: Int = 40) async throws -> FleetHierarchyResponse {
+        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 60)))]
+        if let project, !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "project", value: project))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/hierarchy", method: "GET", queryItems: items)
+        request.timeoutInterval = 35
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(FleetHierarchyResponse.self, from: data)
+    }
+
+    public func fleetPortfolio(project: String? = nil, limit: Int = 60) async throws -> FleetPortfolio {
+        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
+        if let project, !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "project", value: project))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/portfolio", method: "GET", queryItems: items)
+        request.timeoutInterval = 35
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(FleetPortfolio.self, from: data)
+    }
+
+    public func fleetRequests(limit: Int = 250, status: String? = nil) async throws -> FleetOwnerRequestsSnapshot {
+        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 300)))]
+        if let status, !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "status", value: status.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        var request = try authorizedRequest(path: "/fleet/api/requests", method: "GET", queryItems: items)
+        request.timeoutInterval = 25
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(FleetOwnerRequestsSnapshot.self, from: data)
+    }
+
+    public func updateFleetRequestStatus(id: String, status: String) async throws {
+        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStatus = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty, !cleanStatus.isEmpty else { throw DaemonError.malformedResponse }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_.")
+        let encodedID = cleanID.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanID
+        var request = try authorizedRequest(path: "/fleet/api/requests/\(encodedID)/status", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["status": cleanStatus])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        _ = try await perform(request)
+    }
+
+    public func updateProjectMeta(name: String, pinned: Bool? = nil, approvedDone: Bool? = nil) async throws {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { throw DaemonError.malformedResponse }
+        var body: [String: Any] = ["name": cleanName]
+        if let pinned { body["pinned"] = pinned }
+        if let approvedDone { body["approvedDone"] = approvedDone }
+        var request = try authorizedRequest(path: "/fleet/api/projects", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        _ = try await perform(request)
+    }
+
+    public func supervisorReasoningEffort(conversationID: String = "main") async throws -> SupervisorReasoningEffortState {
+        let items = conversationID == "main" ? [] : [URLQueryItem(name: "conversationId", value: conversationID)]
+        var request = try authorizedRequest(path: "/conversations/supervisor/reasoning-effort", method: "GET", queryItems: items)
+        request.timeoutInterval = 15
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(SupervisorReasoningEffortState.self, from: data)
+    }
+
+    public func setSupervisorReasoningEffort(_ effort: String?, conversationID: String = "main") async throws -> SupervisorReasoningEffortState {
+        var body: [String: Any] = [:]
+        if let raw = effort?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           raw.lowercased() != "default",
+           raw.lowercased() != "reset",
+           raw.lowercased() != "auto" {
+            body["effort"] = raw.lowercased()
+        } else {
+            body["effort"] = NSNull()
+        }
+        if conversationID != "main" {
+            body["conversationId"] = conversationID
+        }
+        var request = try authorizedRequest(path: "/conversations/supervisor/reasoning-effort", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(SupervisorReasoningEffortState.self, from: data)
+    }
+
+    public func fleetUpsertProject(name: String, theme: String? = nil) async throws {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { throw DaemonError.malformedResponse }
+        var request = try authorizedRequest(path: "/fleet/api/projects", method: "POST")
+        var body: [String: Any] = ["name": cleanName]
+        if let cleanTheme = theme?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTheme.isEmpty {
+            body["theme"] = cleanTheme
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        _ = try await perform(request)
+    }
+
+    public func fleetOrganizeThread(key: String, project: String?, theme: String?) async throws {
+        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
+            throw DaemonError.malformedResponse
+        }
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/organize", method: "POST")
+        var body: [String: Any] = [:]
+        if let project { body["project"] = project }
+        if let theme { body["theme"] = theme }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        _ = try await perform(request)
+    }
+
+    public func fleetDispatchGoal(project: String, goal: String, mode: String = "auto", targetKey: String? = nil) async throws -> FleetDispatchGoalResponse {
+        var request = try authorizedRequest(path: "/fleet/api/dispatch", method: "POST")
+        var body: [String: Any] = [
+            "project": project,
+            "goal": goal,
+            "mode": mode
+        ]
+        if let targetKey { body["targetKey"] = targetKey }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 90
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetDispatchGoalResponse.self, from: data)
+    }
+
+    public func fleetClaimTask(
+        taskId: String? = nil,
+        title: String? = nil,
+        description: String? = nil,
+        workspace: String? = nil,
+        project: String? = nil,
+        subchannel: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
+        prompt: String? = nil,
+        labels: [String] = []
+    ) async throws -> FleetTaskClaimResponse {
+        var request = try authorizedRequest(path: "/fleet/api/tasks/claim", method: "POST")
+        var body: [String: Any] = [:]
+        if let taskId, !taskId.isEmpty { body["taskId"] = taskId }
+        if let title, !title.isEmpty { body["title"] = title }
+        if let description, !description.isEmpty { body["description"] = description }
+        if let workspace, !workspace.isEmpty { body["workspace"] = workspace }
+        if let project, !project.isEmpty { body["project"] = project }
+        if let subchannel, !subchannel.isEmpty { body["subchannel"] = subchannel }
+        if let model, !model.isEmpty { body["model"] = model }
+        if let effort, !effort.isEmpty { body["effort"] = effort }
+        if let prompt, !prompt.isEmpty { body["prompt"] = prompt }
+        if !labels.isEmpty { body["labels"] = labels }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 60
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetTaskClaimResponse.self, from: data)
+    }
+
     // MARK: - Supervisor push (docs/superpowers/specs/2026-10-15-ios-supervisor-push-design.md)
 
     // Hands this phone's relay pass and push key to its own daemon, over the
@@ -594,11 +1388,15 @@ public actor DaemonClient {
     // phone has no push-to-start token; `alerts: false` that notifications
     // are not allowed. `renew` in the answer means the relay refused this
     // pass (expired, revoked, unknown) and the phone should mint a new one.
+    // `approvals: true` says this build shows Approve/Deny approval alerts,
+    // and `outcomes: true` that it shows verified-outcome alerts (opening the
+    // catch-up); an older daemon ignores both.
     // Keys sorted so a test can assert the body byte for byte.
     public func registerPush(pass: String, key: String, env: String, activities: Bool,
                              alerts: Bool) async throws -> PushRegistrationResult {
         var request = try authorizedRequest(path: "/mobile/push", method: "POST")
-        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts]
+        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts,
+                                   "approvals": true, "outcomes": true]
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)
@@ -618,10 +1416,11 @@ public actor DaemonClient {
     public func eventStream() async throws -> AsyncThrowingStream<DaemonEvent, Error> {
         var request = try authorizedRequest(path: "/events", method: "GET")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        // Long-lived by design; the daemon pings every 15s specifically so
-        // intermediaries (and this timeout) don't treat silence as dead.
-        request.timeoutInterval = 3600
-        let (bytes, response) = try await Self.bytesCall(request, session: session)
+        // The daemon pings every 15s; a 60s idle read timeout detects half-open
+        // NAT/Tailscale sockets cleanly so EventStreamController recycles them,
+        // while `sseSession` keeps healthy streams open all day (86400s).
+        request.timeoutInterval = Self.sseReadIdleTimeoutSeconds
+        let (bytes, response) = try await Self.bytesCall(request, session: sseSession)
         _ = try validate(response)
         return AsyncThrowingStream { continuation in
             let pump = Task {
@@ -663,7 +1462,32 @@ public actor DaemonClient {
         // phone reported a 403 as a server fault. Android maps all three.
         case 401, 403, 429: throw DaemonError.unauthorized
         case 409: throw DaemonError.conflict
-        default: throw DaemonError.server(http.statusCode)
+        default: throw DaemonError.server(http.statusCode, parseServerErrorMessage(from: data))
+        }
+    }
+
+    // Nudges an open desktop OpenAGI app on the target host to display its
+    // native "Connect a phone" window with a fresh 6-digit code. Never returns
+    // any credential or code over HTTP.
+    public static func requestPairingPrompt(
+        server: URL,
+        deviceName: String,
+        session: URLSession = .shared
+    ) async throws {
+        let validated = try HostAllowlist.validate(server)
+        var request = URLRequest(url: validated.appending(path: "/nodes/enroll/prompt"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["deviceName": deviceName])
+        let (data, response) = try await networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        switch http.statusCode {
+        case 200...299: return
+        case 404: throw DaemonError.notFound
+        case 429: throw DaemonError.conflict
+        case 401, 403: throw DaemonError.unauthorized
+        default: throw DaemonError.server(http.statusCode, parseServerErrorMessage(from: data))
         }
     }
 
@@ -672,7 +1496,7 @@ public actor DaemonClient {
     // literal characters "%3Fstatus=pending" in the URL's path, never a real
     // query string. `queryItems` goes through `URLComponents` instead, which
     // is the only way to get an actual `?a=b&c=d` on the request.
-    private func authorizedRequest(path: String, method: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
+    func authorizedRequest(path: String, method: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
         let base = try HostAllowlist.validate(server)
         var url = base.appending(path: path)
         if !queryItems.isEmpty {
@@ -680,6 +1504,7 @@ public actor DaemonClient {
                 throw DaemonError.malformedResponse
             }
             components.queryItems = queryItems
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let composed = components.url else { throw DaemonError.malformedResponse }
             url = composed
         }
@@ -687,11 +1512,38 @@ public actor DaemonClient {
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(nodeID, forHTTPHeaderField: "X-OpenAGI-Node-ID")
+        request.setValue("openagi-ios", forHTTPHeaderField: "X-OpenAGI-Client")
+        request.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
         request.timeoutInterval = 12
         return request
     }
 
-    private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    public nonisolated static func shouldRetryTransientGET(_ error: Error) -> Bool {
+        if case let DaemonError.transport(underlying) = error {
+            return shouldRetryTransientGET(underlying)
+        }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .networkConnectionLost, .timedOut, .cannotConnectToHost, .notConnectedToInternet, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func performIdempotentGET(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        assert(request.httpMethod?.uppercased() == "GET", "performIdempotentGET must only be used for GET requests")
+        do {
+            return try await perform(request)
+        } catch {
+            guard !Task.isCancelled, Self.shouldRetryTransientGET(error) else { throw error }
+            try await Task.sleep(nanoseconds: Self.transientGETRetryDelayNanoseconds)
+            try Task.checkCancellation()
+            return try await perform(request)
+        }
+    }
+
+    func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await Self.networkCall(request, session: session)
         let http = try validate(response, data: data)
         return (data, http)
@@ -780,7 +1632,7 @@ public actor DaemonClient {
         return formatter.string(from: date)
     }
 
-    private static func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    static func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         do {
             return try ProtocolDecoder.json.decode(type, from: data)
         } catch let error as DaemonError {
@@ -788,6 +1640,32 @@ public actor DaemonClient {
         } catch {
             throw DaemonError.malformedResponse
         }
+    }
+
+    static func parseServerErrorMessage(from data: Data?) -> String? {
+        guard let data, !data.isEmpty else { return nil }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let candidates: [String?] = [
+                json["message"] as? String,
+                json["detail"] as? String,
+                json["error"] as? String,
+                json["reason"] as? String
+            ]
+            for raw in candidates {
+                if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            if let errObj = json["error"] as? [String: Any] {
+                for key in ["message", "detail", "code"] {
+                    if let raw = errObj[key] as? String {
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { return trimmed }
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     @discardableResult
@@ -809,7 +1687,7 @@ public actor DaemonClient {
         case 401, 403: throw DaemonError.unauthorized
         case 404: throw DaemonError.notFound
         case 409: throw DaemonError.conflict
-        default: throw DaemonError.server(http.statusCode)
+        default: throw DaemonError.server(http.statusCode, Self.parseServerErrorMessage(from: data))
         }
     }
 }
@@ -848,6 +1726,34 @@ extension DaemonClient {
 
     public func testModel() async throws -> ModelTestResult {
         try await json(ModelTestResult.self, path: "/settings/models/test", method: "POST", body: Data("{}".utf8), timeout: 45)
+    }
+
+    public func budget() async throws -> BudgetStatus {
+        try await performBudgetRequest(BudgetStatus.self, path: "/budget", method: "GET")
+    }
+
+    public func updateBudget(_ update: BudgetUpdate) async throws -> BudgetStatus {
+        try await performBudgetRequest(BudgetStatus.self, path: "/budget", method: "POST", body: try ProtocolDecoder.jsonEncoder.encode(update), timeout: 20)
+    }
+
+    private func performBudgetRequest<T: Decodable>(_ type: T.Type, path: String, method: String, body: Data? = nil, timeout: TimeInterval? = nil) async throws -> T {
+        do {
+            return try await json(type, path: path, method: method, body: body, timeout: timeout)
+        } catch DaemonError.unauthorized {
+            // A main server running OpenAGI v0.0.83 or earlier rejects `/budget`
+            // at the mobile scope gate (401/403) even when this phone's pairing
+            // is healthy. Prove pairing health via heartbeat and report `.notFound`
+            // so the UI asks to update main instead of blaming connectivity.
+            try await heartbeat()
+            throw DaemonError.notFound
+        } catch DaemonError.mainConnection(.authorizationRequired) {
+            // Same case when routed through a worker (`routeMainData` maps an
+            // older main's 401/403 on `/budget` to 502 `main-pairing-required`).
+            if (try? await heartbeat()) != nil {
+                throw DaemonError.notFound
+            }
+            throw DaemonError.mainConnection(.authorizationRequired)
+        }
     }
 
     public func persona() async throws -> PersonaDocument {
@@ -930,4 +1836,12 @@ extension DaemonClient {
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(type, from: data)
     }
+}
+
+// The hub refused a queue change (mobile/PROTOCOL.md §3.1): "held",
+// "conflict", "already_sent", "already_removed", "queue_full", ...
+public struct HubQueueRefused: Error, Equatable, Sendable {
+    public let code: String
+    public let message: String?
+    public var displayMessage: String { HubQueueRefusal.message(code: code, fallback: message) }
 }

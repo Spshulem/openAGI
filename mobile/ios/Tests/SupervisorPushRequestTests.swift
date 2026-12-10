@@ -68,6 +68,8 @@ final class SupervisorPushRequestTests: XCTestCase {
             switch action {
             case let .answer(id, answer):
                 return .of(error: nil, delivery: try await client.fleetAnswer(questionID: id, answer: answer).delivery)
+            case let .reply(id, text):
+                return .of(error: nil, delivery: try await client.fleetReply(questionID: id, reply: text).delivery)
             case let .dismiss(id):
                 _ = try await client.fleetDismiss(questionID: id)
                 return .done
@@ -91,6 +93,20 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(request.url?.path, "/fleet/api/questions/fq123")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-OpenAGI-Node-ID"), "mobile:abc")
         XCTAssertEqual(try body(of: request) as? [String: String], ["answer": " Skip "])
+    }
+
+    func testReplyFieldPostsTheTypedTextAsTheQuestionsReply() async throws {
+        respond(200, #"{"delivery":{"status":"sent"}}"#)
+        let action = try XCTUnwrap(SupervisorAnswerAction.from(
+            actionIdentifier: "reply", defaultActionIdentifier: "default",
+            userInfo: ["questionId": "fq123", "options": ["Approve"]], userText: "  use the staging DB  "))
+        XCTAssertEqual(action, .reply(questionId: "fq123", text: "use the staging DB"))
+        let outcome = await send(action)
+        XCTAssertEqual(outcome, .done)
+        let request = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.path, "/fleet/api/questions/fq123")
+        XCTAssertEqual(try body(of: request) as? [String: String], ["reply": "use the staging DB"])
     }
 
     func testDismissButtonPostsDismissTrue() async throws {
@@ -145,9 +161,10 @@ final class SupervisorPushRequestTests: XCTestCase {
 
     func testStaleAlertsAreOnlyThoseForClosedQuestions() {
         let stale = SupervisorAnswerSender.staleNotificationIDs(
-            delivered: [(id: "n1", questionID: "open"), (id: "n2", questionID: "closed"), (id: "n3", questionID: nil)],
+            delivered: [(id: "n1", questionID: "open"), (id: "n2", questionID: "closed"), (id: "n3", questionID: nil),
+                        (id: "n4", questionID: "outcome:aw_done")],
             open: ["open"])
-        XCTAssertEqual(stale, ["n2"])
+        XCTAssertEqual(stale, ["n2"], "an outcome alert is not a closed question")
     }
 
     // MARK: - Registration
@@ -222,6 +239,55 @@ final class SupervisorPushRequestTests: XCTestCase {
         }
     }
 
+    // MARK: - Approval action → requests
+
+    // Routes by path: the pending list first, then the decision.
+    private func respondApprovals(pending: [String], approve: (Int, String) = (200, #"{"ok":true}"#)) {
+        let list = pending.map { #"{"id":"\#($0)","toolName":"send_email","summary":"Email Alex","status":"pending","createdAt":"2026-11-21T12:00:00.625Z"}"# }
+            .joined(separator: ",")
+        StubProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            var reply: (Int, String) = (404, "{}")
+            if path == "/pending-actions" { reply = (200, #"{"actions":[\#(list)]}"#) }
+            if path.hasSuffix("/approve") { reply = approve }
+            if path.hasSuffix("/deny") { reply = (200, #"{"id":"act_1","status":"denied"}"#) }
+            return (HTTPURLResponse(url: request.url!, statusCode: reply.0, httpVersion: nil, headerFields: nil)!, Data(reply.1.utf8))
+        }
+    }
+
+    func testApproveChecksTheActionIsStillPendingThenApproves() async throws {
+        respondApprovals(pending: ["act_1"])
+        let outcome = await ApprovalActionSender.decide(.approve(actionId: "act_1"), client: makeClient())
+        XCTAssertEqual(outcome, .approved)
+        let request = try XCTUnwrap(StubProtocol.lastRequest)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.path, "/pending-actions/act_1/approve")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-OpenAGI-Node-ID"), "mobile:abc")
+    }
+
+    func testDenyChecksTheActionIsStillPendingThenDenies() async throws {
+        respondApprovals(pending: ["act_1"])
+        let outcome = await ApprovalActionSender.decide(.deny(actionId: "act_1"), client: makeClient())
+        XCTAssertEqual(outcome, .denied)
+        XCTAssertEqual(StubProtocol.lastRequest?.url?.path, "/pending-actions/act_1/deny")
+    }
+
+    func testAnActionNoLongerPendingIsNeverSent() async throws {
+        respondApprovals(pending: ["act_other"])
+        let outcome = await ApprovalActionSender.decide(.approve(actionId: "act_1"), client: makeClient())
+        XCTAssertEqual(outcome, .notPending)
+        XCTAssertEqual(StubProtocol.lastRequest?.url?.path, "/pending-actions", "only the check was made")
+    }
+
+    func testApproveThatRanAndFailedSaysWhy() async throws {
+        respondApprovals(pending: ["act_1"], approve: (400, #"{"ok":false,"error":"SMTP refused"}"#))
+        let outcome = await ApprovalActionSender.decide(.approve(actionId: "act_1"), client: makeClient())
+        XCTAssertEqual(outcome, .failed("SMTP refused"))
+        respondApprovals(pending: ["act_1"], approve: (409, #"{"error":"action already approved"}"#))
+        let raced = await ApprovalActionSender.decide(.approve(actionId: "act_1"), client: makeClient())
+        XCTAssertEqual(raced, .notPending, "decided elsewhere between the check and the tap")
+    }
+
     func testDaemonRegisterAndUnregister() async throws {
         respond(200, #"{"ok":true}"#)
         let client = makeClient()
@@ -238,7 +304,9 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(sent["env"] as? String, "production")
         XCTAssertEqual(sent["activities"] as? Bool, false)
         XCTAssertEqual(sent["alerts"] as? Bool, false)
-        XCTAssertEqual(sent.count, 5)
+        XCTAssertEqual(sent["approvals"] as? Bool, true, "this build acts on approval alerts")
+        XCTAssertEqual(sent["outcomes"] as? Bool, true, "this build shows verified-outcome alerts")
+        XCTAssertEqual(sent.count, 7)
 
         respond(200, #"{"ok":true,"renew":true}"#)
         let renew = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true)
@@ -534,6 +602,106 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(outcomes.withLock { $0 }, [false])
     }
 
+    // Regression for TestFlight builds 2130/2162/2165 background crashes:
+    // BGTaskScheduler (`using: nil`) calls both launchHandler and
+    // expirationHandler on a private background serial queue. Calling them
+    // off the main thread must never trap on a Swift 6 @MainActor assertion.
+    @MainActor
+    func testBackgroundRefreshLaunchAndExpirationRunSafelyOnBackgroundQueue() async {
+        let registeredID = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let registeredQueueWasNil = OSAllocatedUnfairLock(initialState: false)
+        let launchedOffMain = OSAllocatedUnfairLock(initialState: false)
+        let rescheduled = OSAllocatedUnfairLock(initialState: 0)
+        let done = expectation(description: "background refresh completes")
+
+        var capturedHandler: (@Sendable (any BackgroundRefreshTask) -> Void)?
+        let ok = OpenAGIApp.registerBackgroundRefresh(
+            register: { identifier, queue, handler in
+                registeredID.withLock { $0 = identifier }
+                registeredQueueWasNil.withLock { $0 = (queue == nil) }
+                capturedHandler = handler
+                return true
+            },
+            handle: { task in
+                launchedOffMain.withLock { $0 = !Thread.isMainThread }
+                OpenAGIApp.handleBackgroundRefresh(
+                    task,
+                    reschedule: { rescheduled.withLock { $0 += 1 } },
+                    work: { true }
+                )
+            }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(registeredID.withLock { $0 }, OpenAGIApp.refreshTaskIdentifier)
+        XCTAssertTrue(registeredQueueWasNil.withLock { $0 })
+        guard let launchHandler = capturedHandler else { return XCTFail("missing launch handler") }
+
+        let backgroundQueue = DispatchQueue(label: "sh.openagi.test.bgtask")
+        let task = FakeBackgroundRefreshTask { _ in done.fulfill() }
+        backgroundQueue.async {
+            launchHandler(task)
+        }
+        let completed = await XCTWaiter.fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(completed, .completed)
+        XCTAssertTrue(launchedOffMain.withLock { $0 })
+        XCTAssertEqual(rescheduled.withLock { $0 }, 1)
+        XCTAssertEqual(task.completions, [true])
+
+        // Expiration fired on a background queue must also run without trapping,
+        // cancel the in-flight work, and finish with success == false once.
+        let started = expectation(description: "long refresh started")
+        let cancelled = expectation(description: "long refresh cancelled")
+        let expiredDone = expectation(description: "expired task completed")
+        let expiredOffMain = OSAllocatedUnfairLock(initialState: false)
+        let expiringTask = FakeBackgroundRefreshTask { _ in expiredDone.fulfill() }
+        backgroundQueue.async {
+            OpenAGIApp.handleBackgroundRefresh(
+                expiringTask,
+                reschedule: { rescheduled.withLock { $0 += 1 } },
+                work: {
+                    started.fulfill()
+                    do { try await Task.sleep(for: .seconds(30)) } catch { cancelled.fulfill(); return false }
+                    return true
+                }
+            )
+        }
+        let didStart = await XCTWaiter.fulfillment(of: [started], timeout: 5)
+        XCTAssertEqual(didStart, .completed)
+        backgroundQueue.async {
+            expiredOffMain.withLock { $0 = !Thread.isMainThread }
+            expiringTask.expirationHandler?()
+        }
+        let didCancel = await XCTWaiter.fulfillment(of: [cancelled, expiredDone], timeout: 5)
+        XCTAssertEqual(didCancel, .completed)
+        XCTAssertTrue(expiredOffMain.withLock { $0 })
+        XCTAssertEqual(expiringTask.completions, [false])
+    }
+
+    @MainActor
+    func testNotificationCallbacksResumeSafelyFromBackgroundQueue() async {
+        let authCompleted = expectation(description: "notification auth callback finished")
+        PushRegistrar.requestNotificationAuthorization(
+            request: { _, completion in
+                DispatchQueue.global().async { completion(true, nil) }
+            },
+            onComplete: { authCompleted.fulfill() }
+        )
+        let authResult = await XCTWaiter.fulfillment(of: [authCompleted], timeout: 5)
+        XCTAssertEqual(authResult, .completed)
+
+        let content = UNMutableNotificationContent()
+        content.title = "Test"
+        let request = UNNotificationRequest(identifier: "bg-callback-test", content: content, trigger: nil)
+        await ApprovalActionSender.addNotification(request) { _, completion in
+            DispatchQueue.global().async { completion(nil) }
+        }
+
+        let entries = await SupervisorAnswerSender.deliveredNotificationEntries { completion in
+            DispatchQueue.global().async { completion([]) }
+        }
+        XCTAssertTrue(entries.isEmpty)
+    }
+
     @MainActor
     func testForgettingDoesNotWaitForUnresponsivePushCleanup() async throws {
         let config = URLSessionConfiguration.ephemeral
@@ -681,5 +849,28 @@ final class PushKeyStoreTests: XCTestCase {
         PushKeyStore.clear()
         XCTAssertNil(PushKeyStore.load())
         XCTAssertNotEqual(try PushKeyStore.loadOrCreate(), key)
+    }
+}
+
+private final class FakeBackgroundRefreshTask: BackgroundRefreshTask, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _expirationHandler: (() -> Void)?
+    private var _completions: [Bool] = []
+    private let onComplete: (@Sendable (Bool) -> Void)?
+
+    init(onComplete: (@Sendable (Bool) -> Void)? = nil) {
+        self.onComplete = onComplete
+    }
+
+    var expirationHandler: (() -> Void)? {
+        get { lock.withLock { _expirationHandler } }
+        set { lock.withLock { _expirationHandler = newValue } }
+    }
+
+    var completions: [Bool] { lock.withLock { _completions } }
+
+    func setTaskCompleted(success: Bool) {
+        lock.withLock { _completions.append(success) }
+        onComplete?(success)
     }
 }

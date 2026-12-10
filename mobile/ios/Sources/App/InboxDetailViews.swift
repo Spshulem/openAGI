@@ -87,31 +87,6 @@ struct ApprovalDetailView: View {
                 }
             }
 
-            if canDecide {
-                Section {
-                    Button { Task { await approve() } } label: {
-                        HStack {
-                            Text("Approve")
-                            if isWorking { Spacer(); ProgressView() }
-                        }
-                    }
-                    .accessibilityIdentifier("approval-approve")
-                    if showingDenyNote {
-                        TextField("Reason (optional)", text: $denyNote, axis: .vertical)
-                            .lineLimit(1...4)
-                        Button("Confirm deny", role: .destructive) { Task { await deny() } }
-                    } else {
-                        Button("Deny", role: .destructive) { showingDenyNote = true }
-                            .accessibilityIdentifier("approval-deny")
-                    }
-                } footer: {
-                    if isComputerRequest {
-                        Text("Approve only the request shown above. The selected computer must be online and ready for control.")
-                    }
-                }
-                .disabled(isWorking || isChecking)
-            }
-
             Section {
                 DisclosureGroup("Technical details") {
                     detailRow(label: "Tool", value: action.toolName)
@@ -121,6 +96,85 @@ struct ApprovalDetailView: View {
             }
         }
         .accessibilityIdentifier("approval-form")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if canDecide {
+                stickyApprovalBar
+            }
+        }
+    }
+
+    private var stickyApprovalBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Rectangle()
+                .fill(Theme.edge)
+                .frame(height: Theme.hairlineWidth)
+                .padding(.horizontal, -Theme.gutter)
+
+            if isComputerRequest {
+                Text("Approve only the request shown above. The selected computer must be online and ready for control.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if showingDenyNote {
+                TextField("Reason (optional)", text: $denyNote, axis: .vertical)
+                    .lineLimit(1...3)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 10) {
+                    Button("Cancel") {
+                        showingDenyNote = false
+                        denyNote = ""
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+                    .disabled(isWorking || isChecking)
+
+                    Button("Confirm deny", role: .destructive) {
+                        Task { await deny() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.alert)
+                    .frame(maxWidth: .infinity)
+                    .disabled(isWorking || isChecking)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Button(role: .destructive) {
+                        showingDenyNote = true
+                    } label: {
+                        Text("Deny")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Theme.alert)
+                    .disabled(isWorking || isChecking)
+                    .accessibilityIdentifier("approval-deny")
+
+                    Button {
+                        Task { await approve() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isWorking {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text(isWorking ? "Approving…" : "Approve")
+                                .font(.body.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isWorking || isChecking)
+                    .accessibilityIdentifier("approval-approve")
+                }
+            }
+        }
+        .padding(.horizontal, Theme.gutter)
+        .padding(.top, 2)
+        .padding(.bottom, 12)
+        .background(Theme.surface.opacity(0.96))
     }
 
     private func detailRow(label: String, value: String) -> some View {
@@ -300,7 +354,7 @@ enum ApprovalError {
         case .unauthorized: return "Needs re-pairing — revoke and pair again in Settings."
         case .notFound: return "This item is gone — someone else may have already decided it."
         case .conflict: return "Already decided — probably from another device."
-        case .server(410): return "This request expired. Ask your agent for a new request."
+        case .server(410, _): return "This request expired. Ask your agent for a new request."
         case .mainConnection(let issue): return issue.message
         default: return "Can't reach OpenAGI."
         }

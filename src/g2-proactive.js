@@ -4,6 +4,8 @@ import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic } from "./file-utils.js";
 import { lifelogState, lifelogDispatch, pruneLifelog, moments, reviewLifelog } from "./conversation-lifelog.js";
 import { isSuppressedByQuietCadence } from "./fleet/preferences.js";
+import { SupervisorWalkthrough, WalkthroughError } from "./fleet/walkthrough.js";
+import { deliveryOutcome } from "./fleet/contracts.js";
 
 const DAY = 86400_000;
 const categories = ["approvals", "tasks", "discoveries", "email", "calendar"];
@@ -18,11 +20,15 @@ function reject(message, status = 400) { throw Object.assign(new Error(message),
 // Main-owned, bounded snapshots. No raw audio, model invocation, or execution
 // authority. Only explicit task acceptance crosses into the user task queue.
 export class G2Proactive {
-  constructor({ dir, runtime, now = Date.now } = {}) {
+  constructor({ dir, dataDir, runtime, now = Date.now } = {}) {
     this.file = path.join(dir ?? path.join(resolveDataDir(), "g2-proactive"), "state.json");
     this.runtime = runtime;
     this.now = now;
+    this.walkthrough = new SupervisorWalkthrough({ dataDir: dataDir ?? path.resolve(this.file, "..", ".."), now });
     this.reviewing = false; this.closed = false; this.reviewController = null;
+    // G2 answer receipts by request id: a retry of the same tap returns the
+    // first outcome instead of delivering the answer again.
+    this.answerReceipts = new Map();
     this.nodes = readJsonFile(this.file, { nodes: {} }).nodes;
     this.prune();
   }
@@ -54,6 +60,14 @@ export class G2Proactive {
     if (!body || typeof body !== "object" || Array.isArray(body)) reject("Expected an object");
     this.prune();
     const n = this.node(nodeId);
+    if (body.op === "walkthrough") {
+      try {
+        return { walkthrough: this.walkthrough.mutate(body.command ?? body.operation ?? "view", body.expectedId, this.runtime?.fleetSupervisor?.getState?.()) };
+      } catch (error) {
+        if (error instanceof WalkthroughError) reject(error.message, error.status);
+        throw error;
+      }
+    }
     if (body.op === "lifelog-task") {
       const s = n.segments.find(s => s.id === body.segmentId);
       if (!s || body.confirm !== true || typeof body.title !== "string" || !body.title.trim() || body.title.length > 180) reject("Confirm a task with current transcript evidence");
@@ -175,6 +189,18 @@ export class G2Proactive {
       default: reject("Unsupported proactive operation");
     }
   }
+  // Recent consented Lifelog text for grounding "what were we just saying?".
+  // Only for the consent that is current on main right now: a revoked or
+  // replaced grant, or no grant, means capture is unavailable.
+  recentHistory(nodeId, consentId, windowMs = 20 * 60_000) {
+    this.prune();
+    const n = this.node(nodeId);
+    if (!n.consent || !consentId || n.consent.id !== consentId) return { available: false };
+    const since = this.now() - windowMs;
+    const segments = n.segments.filter(s => s.endAt >= since).sort((a, b) => a.at - b.at).slice(-40)
+      .map(s => ({ at: s.at, endAt: s.endAt, text: s.text }));
+    return { available: true, since, segments };
+  }
   capture(n, body) {
     if (!n.consent || n.consent.id !== body.consentId) reject("Conversation memory consent is off or was revoked", 403);
     if (typeof body.batchId !== "string" || !/^[a-zA-Z0-9-]{16,80}$/.test(body.batchId)
@@ -245,23 +271,71 @@ export class G2Proactive {
   // Answers a supervisor question from the glasses with one of its fixed
   // choices. Same path as the owner's outreach action: the question closes
   // only when the answer reached the agent; otherwise it stays open.
+  // { ok, outcome, retry, detail }. outcome: delivered | queued (accepted,
+  // sends when the agent's thread is free) | ambiguous (may have reached the
+  // agent; never resend blindly) | refused (nothing sent; safe to retry).
   async answerFleet(nodeId, body) {
+    const requestId = typeof body?.requestId === "string" && /^[a-zA-Z0-9-]{8,80}$/.test(body.requestId) ? body.requestId : null;
+    if (!requestId) return this.deliverFleetAnswer(nodeId, body);
+    const now = this.now();
+    for (const [key, receipt] of this.answerReceipts) if (receipt.until < now) this.answerReceipts.delete(key);
+    const key = `${hash(nodeId)}:${requestId}`;
+    const existing = this.answerReceipts.get(key);
+    if (existing) {
+      if (existing.id !== body?.id || existing.answer !== body?.answer) reject("That request id belongs to a different answer", 409);
+      return existing.promise;
+    }
+    if (this.answerReceipts.size >= 500) this.answerReceipts.delete(this.answerReceipts.keys().next().value);
+    const receipt = { id: body?.id, answer: body?.answer, until: now + 15 * 60_000, promise: null };
+    receipt.promise = this.deliverFleetAnswer(nodeId, body).then(result => {
+      // A refused answer sent nothing: let the same request try again.
+      if (result.outcome === "refused") this.answerReceipts.delete(key);
+      return result;
+    }, error => { this.answerReceipts.delete(key); throw error; });
+    this.answerReceipts.set(key, receipt);
+    return receipt.promise;
+  }
+  async deliverFleetAnswer(nodeId, body) {
     if (typeof body?.id !== "string" || typeof body?.answer !== "string") reject("Pick one of the question's choices");
     this.prune();
     const n = this.node(nodeId);
     const item = this.feed(n).find(i => i.id === body.id && i.supervisor);
-    if (!item) reject("Supervisor question not available", 404);
-    if (!item.options.includes(body.answer)) reject("Pick one of the question's choices");
-    const source = this.runtime?.outreach?.get?.(body.id);
+    // Walkthrough cards are main-owned and can remain actionable after their
+    // mirrored G2 alert is snoozed. Resolve that identity from the durable
+    // cursor, then use the same Supervisor answer gate as the inbox route.
+    const walkthroughItem = item ? null : this.walkthroughTarget(body.id);
+    if (!item && !walkthroughItem) reject("Supervisor question not available", 404);
+    const options = item?.options ?? walkthroughItem?.options ?? [];
+    if (!options.includes(body.answer)) reject("Pick one of the question's choices");
+    const questionId = item?.questionId
+      ?? walkthroughItem?.questionId
+      ?? (walkthroughItem?.kind === "question" ? walkthroughItem.id : null);
+    if (!questionId) reject("Supervisor question not available", 404);
+    const mirrored = this.runtime?.outreach?.list?.() ?? [];
+    const source = this.runtime?.outreach?.get?.(body.id)
+      ?? mirrored.find(i => i.sourceRef?.kind === "fleet" && i.sourceRef.id === questionId);
+    if (source && source.sourceRef?.kind !== "fleet") reject("Supervisor question not available", 404);
     const supervisor = this.runtime?.fleetSupervisor;
-    if (!source || source.sourceRef?.kind !== "fleet" || !supervisor?.answerQuestion) reject("Supervisor unavailable", 503);
-    const result = await supervisor.answerQuestion(source.sourceRef.id, body.answer);
-    if (!result) reject("Question already closed", 409);
-    if (result.question?.status === "open") return { ok: false, detail: clean(result.delivery?.detail ?? "Not delivered; the question stays open", 200) };
-    try { this.runtime?.outreach?.resolve?.(body.id, { action: body.answer, by: "g2" }, { status: "acted" }); } catch { /* the mirror resolves it on the next refresh */ }
+    if ((!source && !walkthroughItem) || (source && source.sourceRef?.kind !== "fleet") || !supervisor?.answerQuestion) reject("Supervisor unavailable", 503);
+    const result = await supervisor.answerQuestion(questionId, body.answer);
+    if (!result) return { ok: false, outcome: "closed", retry: false, detail: "This question was already answered or closed." };
+    const outcome = deliveryOutcome(result.delivery) ?? (result.question?.status === "open" ? "refused" : "delivered");
+    const detail = clean(result.delivery?.detail ?? "", 200);
+    if (outcome === "queued") {
+      // Accepted: it sends when the agent's thread is free. Not a failure,
+      // and answering again would queue a duplicate.
+      n.marks[body.id] = { ...(n.marks[body.id] ?? {}), seen: true };
+      this.save();
+      return { ok: true, outcome, retry: false, detail: detail || "Queued; it sends when the agent's thread is free." };
+    }
+    if (outcome === "ambiguous") return { ok: false, outcome, retry: false, detail: detail || "It may have reached the agent, but delivery was not confirmed." };
+    if (outcome === "refused" || result.question?.status === "open") return { ok: false, outcome: "refused", retry: true, detail: detail || "Not sent; the question stays open." };
+    if (source) {
+      try { this.runtime?.outreach?.resolve?.(source.id, { action: body.answer, by: "g2" }, { status: "acted" }); } catch { /* the mirror resolves it on the next refresh */ }
+    }
     n.marks[body.id] = { ...(n.marks[body.id] ?? {}), dismissed: true };
     this.save();
-    return { ok: true, detail: clean(result.delivery?.detail ?? "Answered", 200) };
+    return { ok: true, outcome: "delivered", retry: false, detail: detail || "Delivered to the agent." };
   }
   // Acts on an enriched Supervisor card from the glasses (for example safe
   // preflight PR merge, Have agent fix CI, defer, or progressive preference).
@@ -271,10 +345,14 @@ export class G2Proactive {
     this.prune();
     const n = this.node(nodeId);
     const item = this.feed(n).find(i => i.id === body.id && i.supervisor && i.cardId);
-    if (!item) reject("Supervisor card not available", 404);
+    const walkthroughItem = item ? null : this.walkthroughTarget(body.id);
+    const cardId = item?.cardId
+      ?? walkthroughItem?.cardId
+      ?? (walkthroughItem?.kind === "card" ? walkthroughItem.id : null);
+    if (!cardId) reject("Supervisor card not available", 404);
     const supervisor = this.runtime?.fleetSupervisor;
     if (!supervisor?.actCard) reject("Supervisor unavailable", 503);
-    const result = await supervisor.actCard(item.cardId, { op: cardOp, ...(typeof body.value === "string" && body.value.trim() ? { value: clean(body.value, 120) } : {}) });
+    const result = await supervisor.actCard(cardId, { op: cardOp, ...(typeof body.value === "string" && body.value.trim() ? { value: clean(body.value, 120) } : {}) });
     if (!result) reject("Supervisor card already closed", 409);
     if (result.ok === false) {
       return { ok: false, status: clean(result.status ?? "blocked", 40), detail: clean(result.detail ?? "Action halted; check PR or session state", 220) };
@@ -286,15 +364,25 @@ export class G2Proactive {
     this.save();
     return { ok: true, status: clean(result.status ?? "done", 40), detail: clean(result.detail ?? result.summary ?? "Done", 220) };
   }
+  walkthroughTarget(id) {
+    if (typeof id !== "string" || !id) return null;
+    const supervisorState = this.runtime?.fleetSupervisor?.getState?.();
+    const view = this.walkthrough.read(supervisorState);
+    const candidates = new Set([id]);
+    if (id.startsWith("card:")) candidates.add(id.slice(5));
+    if (id.startsWith("question:")) candidates.add(id.slice(9));
+    return view.items.find(item => candidates.has(item.id) || candidates.has(item.cardId) || candidates.has(item.questionId)) ?? null;
+  }
   // Dismissing a supervisor question on the glasses closes it on the fleet
   // computer too, as the phone's dismiss does. Fire and forget: the glasses
   // keep their own dismissal, and one the offline computer missed reaches it
-  // on the next refresh (replay).
+  // on the next refresh (replay). A card is dismissed with op "dismiss": op
+  // "defer" is Later, a snooze that would bring it back.
   dismissFleet(id) {
     const supervisor = this.runtime?.fleetSupervisor;
     if (typeof id === "string" && id.startsWith("card:")) {
       if (!supervisor?.actCard) return;
-      try { Promise.resolve(supervisor.actCard(id.slice(5), { op: "defer" })).catch(() => {}); } catch { /* glasses mark stands */ }
+      try { Promise.resolve(supervisor.actCard(id.slice(5), { op: "dismiss" })).catch(() => {}); } catch { /* glasses mark stands */ }
       return;
     }
     const source = this.runtime?.outreach?.get?.(id);

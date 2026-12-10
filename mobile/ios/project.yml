@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "2128"
+    MARKETING_VERSION: "1.2"
+    CURRENT_PROJECT_VERSION: "2188"
     DEVELOPMENT_TEAM: ""
     # Ad-hoc signing ("-" needs no Apple Developer Team, certificate, or
     # provisioning profile — it works on any Mac, headless or not) rather
@@ -39,7 +39,7 @@ settings:
     #
     # Supervisor push (APNs alerts + push-to-start Live Activities) needs a
     # real Apple Developer Team: set DEVELOPMENT_TEAM, enable Push
-    # Notifications on the sh.openagi.OpenAGI App ID, and sign with a profile.
+    # Notifications on the com.spencershulem.openagi App ID, and sign with a profile.
     # The aps-environment entitlement below is declared unconditionally:
     # ad-hoc ("-") Simulator builds still build and run with it, and without
     # a team the app simply never completes push registration (it fails
@@ -51,9 +51,12 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: "NO"
     # App Group ids are global across Apple teams; a team that cannot
     # register this one overrides it (xcodebuild OPENAGI_APP_GROUP=...).
-    OPENAGI_APP_GROUP: group.sh.openagi.mobile
+    OPENAGI_APP_GROUP: group.com.spencershulem.openagi
     # Bundle ids are global too; the extensions derive theirs from it.
-    OPENAGI_BUNDLE_ID: sh.openagi.OpenAGI
+    OPENAGI_BUNDLE_ID: com.spencershulem.openagi
+packages:
+  SupervisorChannelsKit:
+    path: ../../shared/SupervisorChannelsKit
 targets:
   OpenAGI:
     type: application
@@ -83,7 +86,7 @@ targets:
               NSIncludesSubdomains: true
               NSExceptionAllowsInsecureHTTPLoads: true
         NSLocalNetworkUsageDescription: OpenAGI finds and connects to your OpenAGI servers on your local network.
-        NSMicrophoneUsageDescription: OpenAGI uses your microphone when you tap Dictate to write a message. You review it before sending.
+        NSMicrophoneUsageDescription: OpenAGI uses your microphone when you tap Dictate to write a message, or start a voice conversation with your Supervisor. Voice audio goes to your paired OpenAGI hub, which uses OpenAI to understand and answer it.
         NSSpeechRecognitionUsageDescription: OpenAGI transcribes your dictated messages on this iPhone. Audio is not sent to your agent or a cloud transcription service.
         NSBonjourServices: ["_openagi._tcp"]
         BGTaskSchedulerPermittedIdentifiers: [sh.openagi.refresh]
@@ -105,9 +108,13 @@ targets:
         OPENAGI_PUSH_RELAY: ""
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
+      - package: SupervisorChannelsKit
       - target: OpenAGIWidget
         embed: true
       - target: OpenAGINotify
+        embed: true
+      # The Apple Watch companion, embedded in the iPhone app (Watch folder).
+      - target: OpenAGIWatch
         embed: true
     # Phone-only mode: the embedded Node runtime and the daemon's JavaScript.
     # A no-op when scripts/fetch-node-runtime.sh hasn't been run (CI).
@@ -173,6 +180,48 @@ targets:
       properties:
         com.apple.security.application-groups: [$(OPENAGI_APP_GROUP)]
         keychain-access-groups: [$(AppIdentifierPrefix)sh.openagi.mobile]
+  # Apple Watch companion: Needs You decisions, confirm-before-send quick
+  # replies and approve/deny, hold-to-talk to the Supervisor, catch-up. It
+  # holds no hub credential: everything goes through the iPhone
+  # (WatchConnectivity) and the hub's one card route.
+  OpenAGIWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: Watch
+      - path: Sources/Protocol/PushEnvelope.swift
+      - path: Sources/Protocol/SupervisorPushContent.swift
+    info:
+      path: Watch/Info.plist
+      properties:
+        CFBundleDisplayName: OpenAGI
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: $(OPENAGI_BUNDLE_ID)
+        NSMicrophoneUsageDescription: Hold to talk records what you say to your Supervisor. The recording goes to your paired iPhone, which turns it into text on the iPhone; nothing is sent until you confirm the text.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENAGI_BUNDLE_ID).watchkitapp
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "4"
+        SKIP_INSTALL: "YES"
+    dependencies:
+      - package: SupervisorChannelsKit
+  # Paired iPhone + Watch smoke against a QA hub (skipped without one).
+  OpenAGIWatchUITests:
+    type: bundle.ui-testing
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: WatchUITests
+    dependencies:
+      - target: OpenAGIWatch
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: OpenAGIWatch
   OpenAGITests:
     type: bundle.unit-test
     platform: iOS
@@ -180,6 +229,7 @@ targets:
       - path: Tests
     dependencies:
       - target: OpenAGI
+      - package: SupervisorChannelsKit
     settings:
       base:
         BUNDLE_LOADER: $(TEST_HOST)
@@ -192,6 +242,7 @@ targets:
       - path: UITests
     dependencies:
       - target: OpenAGI
+      - package: SupervisorChannelsKit
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -202,3 +253,9 @@ schemes:
         OpenAGI: all
     test:
       targets: [OpenAGITests, OpenAGIUITests]
+  OpenAGIWatch:
+    build:
+      targets:
+        OpenAGIWatch: all
+    test:
+      targets: [OpenAGIWatchUITests]

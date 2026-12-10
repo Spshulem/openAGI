@@ -17,10 +17,18 @@ final class SetupGuide {
 
     init(availability: OnDeviceModelStatus = .current()) {
         self.availability = availability
-        messages = [.init(isUser: false, text: "Hi, I'm OpenAGI. I can help you think things through, remember important details, manage tasks and plan your day."),
-                    .init(isUser: false, text: availability == .available
-                          ? "Apple Intelligence is ready on this iPhone. Start here with no account, API key or server. Already use OpenAGI on your computer? Connect that server to use its workspace instead."
-                          : "You can connect OpenAGI on your computer or server, or run the agent here with a cloud model. Apple Intelligence isn't ready on this iPhone right now.")]
+        messages = [
+            .init(
+                isUser: false,
+                text: "Hi, I'm OpenAGI 1.2 — your personal AI agent and live Coding Supervisor with Needs You decisions, reasoning Effort controls, Projects & Strategic Charters, Requests Ledger, and Cmd-K search across Paseo, Claude Code, Codex, Conductor, Antigravity, and OpenCode."
+            ),
+            .init(
+                isUser: false,
+                text: availability == .available
+                    ? "Start right on this iPhone with Apple Intelligence, local models (Ollama / LM Studio), or Claude / OpenAI / ChatGPT plus Word of Model task-aware routing — or pair with your Mac / Linux hub over Same Wi-Fi, Tailscale, or Direct HTTPS."
+                    : "Run directly on this iPhone with Claude, OpenAI, or ChatGPT plus Word of Model task-aware routing (zero server setup) — or pair with your Mac / Linux hub over Same Wi-Fi, Tailscale, or Direct HTTPS."
+            )
+        ]
     }
 
     func send() async {
@@ -37,16 +45,22 @@ final class SetupGuide {
         messages.append(.init(isUser: true, text: text))
         let lower = text.lowercased()
         let reply: String
-        if lower.contains("pair") || lower.contains("server") || lower.contains("computer") {
-            reply = "Choose Connect my computer or server below. On your Mac, use OpenAGI → Connect a phone… Or open Nodes → Connect a phone on your main server's dashboard. Use that one-time code in the secure connection screen. On Wi-Fi you can search for an updated server; Tailscale also works with its server address."
+        if lower.contains("pair") || lower.contains("server") || lower.contains("computer") || lower.contains("tailscale") || lower.contains("wifi") || lower.contains("code") {
+            reply = "Choose Connect Mac or Server Hub below. You can connect over Same Wi-Fi (auto-discovery), Tailscale (MagicDNS or 100.x.y.z — recommended from anywhere), or Direct HTTPS. On your Mac, use OpenAGI → Connect a phone… Or open Nodes → Connect a phone on your main server's dashboard for a one-time code."
+        } else if lower.contains("word of model") || lower.contains("model") || lower.contains("ollama") || lower.contains("load balancer") {
+            reply = "OpenAGI supports Apple Intelligence on-device, Ollama / LM Studio local models, Claude, OpenAI, and ChatGPT, plus multi-account Load Balancer pools on your hub. Word of Model is on by default (read-only, no account needed) to help pick the best model per task."
+        } else if lower.contains("project") || lower.contains("charter") || lower.contains("request") || lower.contains("supervisor") || lower.contains("effort") {
+            reply = "In OpenAGI 1.2, Supervisor brings a swipeable Needs You decision deck, reasoning Effort picker, Catch-Up summaries, Projects Status Board with Strategic Charters, Requests Ledger, and unified Cmd-K search across all 6 coding harnesses."
+        } else if lower.contains("duo") || lower.contains("watch") || lower.contains("voice") || lower.contains("live activ") {
+            reply = "OpenAGI 1.2 supports Voice Mode in Supervisor chat, Lock Screen Live Activities for fleet alerts, an Apple Watch companion for quick Needs You decisions, and native iPhone Duo / iPad split-pane layouts."
         } else if lower.contains("account") || lower.contains("sign up") {
-            reply = "You don't need an OpenAGI account to start. Apple Intelligence runs here without signing in. A cloud provider or integration may need its own account; you'll connect those through Settings."
+            reply = "You don't need an OpenAGI account to start. Apple Intelligence and Word of Model work without signing in. A cloud provider or integration may need its own account; you'll connect those through Settings."
         } else if lower.contains("integrat") || lower.contains("connect") {
             reply = "After setup, open Settings → Integrations to connect supported services. You'll enter credentials in their secure settings, then choose what your agent can do. Nothing is connected just by chatting here."
         } else if availability == .available {
             do {
                 let request = DeviceGenerateRequest(id: UUID().uuidString,
-                    system: "You explain OpenAGI setup. It is a personal agent for chat, memory, tasks and planning. Apple Intelligence can run locally without an OpenAGI account or key. An existing OpenAGI server can be paired using Connect a phone on Mac or Nodes on its dashboard. Cloud models and integrations are optional and use secure Settings. Explain briefly. Do not claim you completed setup, connected anything, created a task or changed settings. Never request keys, passwords or pairing codes in chat. The buttons perform setup; you have no tools.",
+                    system: "You explain OpenAGI 1.2 setup concisely. OpenAGI is both a personal on-device agent (chat, tasks, voice notes, memory) and a live Coding Supervisor with a Needs You decision deck, reasoning Effort picker, Catch-Up, Projects Status Board & Strategic Charters, Requests Ledger, Unified Coding Workspace & Cmd-K Search (Paseo, Claude Code, Codex, Conductor, Antigravity, OpenCode), Local Models (Apple Intelligence, Ollama/LM Studio) + Load Balancer, Word of Model task-aware routing (read-only, no account), Voice Mode, Live Activities, Apple Watch, and iPhone Duo split-pane workspace. Apple Intelligence runs locally without an OpenAGI account or API key. An existing Mac or Linux hub can be paired using Connect a phone on Mac or Nodes → Connect a phone on its dashboard. Cloud models and integrations are optional and configured in secure Settings. Explain briefly. Do not claim you completed setup, connected anything, created a task or changed settings. Never request keys, passwords or pairing codes in chat. The buttons perform setup; you have no tools.",
                     messages: messages.suffix(6).map { DeviceModelMessage(role: $0.isUser ? "user" : "assistant", content: $0.text) },
                     tools: [], maxOutputTokens: 256)
                 switch try await OnDeviceModelStatus.backend().generate(request, onDelta: { _ in }) {
@@ -58,7 +72,7 @@ final class SetupGuide {
         messages.append(.init(isUser: false, text: reply))
     }
 
-    private static let fallback = "OpenAGI can answer questions, remember things you ask it to keep and help with tasks. Choose this iPhone to start here, or connect your existing computer or server. Integrations are optional and can be added in Settings after setup."
+    private static let fallback = "OpenAGI 1.2 runs as a private personal agent on this iPhone (with Apple Intelligence, cloud models, and Word of Model routing) or pairs with your Mac / server hub for Supervisor, Needs You decisions, Projects & Strategic Charters, Requests Ledger, Load Balancer, Voice Mode, Watch, Live Activities, and iPhone Duo split-pane. Choose an option below to start."
 }
 
 struct WelcomeView: View {
@@ -131,13 +145,57 @@ struct WelcomeView: View {
 
     private var setupChoices: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button(guide.availability == .available ? "Start with Apple Intelligence" : "Run on this iPhone", systemImage: "iphone") { session.choosePhone() }
-                .buttonStyle(.borderedProminent).disabled(!session.canRunOnPhone)
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    session.choosePhone()
+                } label: {
+                    Label(
+                        guide.availability == .available ? "Start with Apple Intelligence" : "Run Personal Agent on iPhone",
+                        systemImage: "apple.intelligence"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!session.canRunOnPhone)
                 .accessibilityIdentifier("setup-on-phone")
-            Button("Connect my computer or server", systemImage: "server.rack") { session.chooseServer() }
-                .buttonStyle(.bordered).accessibilityIdentifier("setup-server")
+
+                Text("Personal assistant for chat, tasks, voice notes, and memory — Apple Intelligence, Claude, OpenAI, or ChatGPT with Word of Model routing and zero server setup.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    session.chooseServer()
+                } label: {
+                    Label("Connect Mac or Server Hub", systemImage: "macbook.and.iphone")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("setup-server")
+
+                Text("Supervisor Needs You deck & Effort picker, Projects & Strategic Charters, Requests Ledger, Cmd-K Coding Search, Load Balancer, Voice, Watch, Live Activities & iPhone Duo.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+
             Text("You stay in control. Setup chat explains the choices; only your selections connect a model, server or service.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }

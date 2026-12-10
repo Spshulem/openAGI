@@ -14,18 +14,22 @@ screen observation or approved computer interaction when you need them.
 **[First-use guide](docs/GETTING_STARTED.md)** ·
 **[Website](https://openagi.sh)**
 
+**[Review the current website preview](companion-site/README.md)** · The
+preview starts with the self-hosted project, links the current release and
+install paths, and labels shipped, historical, and planned behavior.
+
 ## Pick your install
 
 | Platform | Start here | Includes |
 | --- | --- | --- |
 | **macOS** | [Download the latest DMG](https://github.com/Spshulem/openAGI/releases/latest), drag to Applications, launch | Native menu bar app, bundled runtime, updates, optional screen capture and Computer Use |
-| **Windows** | [Download source ZIP](https://github.com/Spshulem/openAGI/archive/refs/heads/main.zip), then [follow the PowerShell steps](docs/INSTALL.md#windows-from-source-powershell) | Browser dashboard and CLI; Node.js 22+ required for source installs |
-| **Linux / Raspberry Pi** | [Install guide](docs/INSTALL.md#linux-and-raspberry-pi) or [download source archive](https://github.com/Spshulem/openAGI/archive/refs/heads/main.tar.gz) | Browser dashboard, persistent runtime, optional systemd service; Linux x64/arm64 Docker image |
+| **Windows** | [Download the latest portable ZIP](https://github.com/Spshulem/openAGI/releases/latest), or [follow the PowerShell steps](docs/INSTALL.md#windows-from-source-powershell) | Browser dashboard and CLI; the published bundle includes Node.js |
+| **Linux / Raspberry Pi** | [Download the latest x64/arm64 bundle](https://github.com/Spshulem/openAGI/releases/latest), [use Docker](docs/INSTALL.md#docker), or [follow the install guide](docs/INSTALL.md#linux-and-raspberry-pi) | Browser dashboard, persistent runtime, optional systemd service; Raspberry Pi needs a compatible 64-bit arm64 OS |
 | **iPhone / Android** | [Companion app and pairing](mobile/README.md) | Mobile source with tasks, chat, approvals, and supervisor views; no public store download linked |
 
-The latest release currently has a Mac installer. Releases built with the new
-portable-download workflow also attach Windows x64 and Linux x64/arm64 bundles
-with Node included. See [download availability and launch instructions](docs/INSTALL.md#downloads).
+The latest release publishes the Mac DMG, Windows x64 ZIP, and Linux x64/arm64
+bundles with Node included, plus SHA-256 checksums. See [download availability
+and launch instructions](docs/INSTALL.md#downloads) and the [release page](https://github.com/Spshulem/openAGI/releases/latest).
 Source ZIP/archive links above track `main`; each GitHub release also offers its
 exact source under **Assets → Source code**.
 
@@ -55,6 +59,15 @@ npm run serve
 Windows PowerShell users can use `npm.cmd ci --ignore-scripts` and
 `npm.cmd run serve`. Source/portable users should relaunch after setup asks for
 a restart. See [all install paths, Docker, updates, and troubleshooting](docs/INSTALL.md).
+
+For Debian-family Linux or a compatible Raspberry Pi, inspect and run the
+shell installer:
+
+```sh
+curl -fL https://openagi.sh/install.sh -o install-openagi.sh
+less install-openagi.sh
+sh install-openagi.sh
+```
 
 ## What you can do
 
@@ -97,13 +110,19 @@ using Computer Use and running repairs have their own controls. See the
 [voice setup](docs/setup/fleet-supervisor.md#voice) and
 [self-fix setup](docs/setup/fleet-supervisor.md#self-fix-runner).
 
-## Availability
+## Availability and evidence
 
 This README describes the repository's current capabilities. Check the
 [latest release](https://github.com/Spshulem/openAGI/releases/latest) for the
 installers and portable downloads actually published. The mobile apps are
-source/QA builds; no public store release is linked here. Windows/Linux
-portable downloads appear when the release workflow publishes those assets.
+source/QA builds; no public store release is linked here. A GitHub Actions
+artifact is uploaded evidence, not a public download, and a Store submission
+is not public availability. The website and docs label these states separately.
+
+OpenAGI does not include product telemetry or an account service. Local budget
+and audit views record configured model cost and attribution on the host; they
+do not upload message content. GitHub may show aggregate clone/download counts,
+but those are GitHub's repository analytics rather than OpenAGI user analytics.
 
 ## Why a persistent runtime helps
 
@@ -145,6 +164,7 @@ claim universal hardware support.
 - [Coding Agents](docs/setup/coding-supervisor.md) and [Fleet supervisor](docs/setup/fleet-supervisor.md)
 - [Computer Use readiness](docs/setup/computer-use-readiness.md) and [optional backend](docs/setup/open-computer-use.md)
 - [Mobile setup](mobile/README.md) and [mobile feature surface](mobile/FEATURES.md)
+- [Recover a paired Mac node](docs/setup/node-reconnect.md)
 - [Even G2](docs/setup/even-g2.md), [remote channels](docs/setup/remote-channels.md), and [integrations](docs/setup/partner-and-integrations.md)
 - [Architecture](docs/abi-architecture.md), [whitepaper](WHITEPAPER.md), and [release process](docs/RELEASE.md)
 
@@ -662,3 +682,13 @@ Computer history loads older rows automatically near the bottom, using bounded
 pages with a fixed upper timestamp, with Load more retained as a fallback.
 Computer Use has an explicit enable action and permission guidance; enabling tools
 does not grant operating-system permissions or approve a control session.
+
+### Changes to queued scheduled jobs
+
+Scheduled jobs are checked again immediately before dispatch. Disabling,
+removing, rescheduling, or replacing a queued job while an earlier scheduled
+handler runs prevents its stale definition from executing in that tick.
+Already running handlers are not cancelled; changed jobs are reconsidered
+under their current schedule on the next tick. Scheduler ticks accept a `Date`,
+an ISO timestamp, or epoch milliseconds and use the same normalized time for
+selection, revalidation, and run timestamps.

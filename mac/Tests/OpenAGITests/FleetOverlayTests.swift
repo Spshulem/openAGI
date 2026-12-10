@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import OpenAGI
@@ -89,6 +90,29 @@ final class FleetOverlayTests: XCTestCase {
     let dismissed = FleetConsumer.outcome(nil, dismissed: true)
     XCTAssertEqual(dismissed.text, "Dismissed.")
     XCTAssertFalse(dismissed.isError)
+  }
+
+  /// The hub's outcome decides the line: four answers, four lines.
+  func testOutcomeFieldDecidesTheLine() throws {
+    typealias R = FleetQuestionResponse
+    func line(_ json: String) throws -> (text: String, isError: Bool) {
+      let delivery = try JSONDecoder().decode(FleetDelivery.self, from: Data(json.utf8))
+      return FleetConsumer.outcome(R(question: .init(id: "q", status: "open"), delivery: delivery, state: nil), dismissed: false)
+    }
+    let delivered = try line(#"{"status":"sent","outcome":"delivered"}"#)
+    XCTAssertEqual(delivered.text, "Sent to the agent.")
+    XCTAssertFalse(delivered.isError)
+    let queued = try line(#"{"status":"queued","outcome":"queued","detail":"Saved. It goes to the agent once the Mac can type (secure input is on)."}"#)
+    XCTAssertEqual(queued.text, "Saved. It goes to the agent once the Mac can type (secure input is on).", "the hub's reason for waiting stands")
+    XCTAssertFalse(queued.isError)
+    let ambiguous = try line(#"{"status":"blocked","unconfirmed":true,"outcome":"ambiguous","detail":"turn confirmation timed out"}"#)
+    XCTAssertEqual(ambiguous.text, "May have reached the agent; not confirmed yet. Not sent again: check the chat before answering again.")
+    XCTAssertTrue(ambiguous.isError)
+    let refused = try line(#"{"status":"blocked","outcome":"refused","detail":"the chat is archived; nothing was sent"}"#)
+    XCTAssertEqual(refused.text, "Not sent: the chat is archived; nothing was sent")
+    XCTAssertTrue(refused.isError)
+    XCTAssertEqual(FleetThreadOutcome.reply(FleetDelivery(status: "queued", detail: nil, outcome: "queued")).text,
+                   "Queued. It goes to the agent as soon as it can take it.")
   }
 
   func testStatusLine() {
@@ -232,5 +256,229 @@ final class FleetOverlayTests: XCTestCase {
     XCTAssertEqual(AppState.overlayTasksSessionId, "overlay:user:main")
     XCTAssertEqual(AppState.overlaySupervisorSessionId, "overlay:supervisor:main")
     XCTAssertNotEqual(AppState.overlayTasksSessionId, AppState.overlaySupervisorSessionId)
+  }
+
+  func testSharedSupervisorPayloadExcludesUnsupportedNodeFields() {
+    let allowed: Set<String> = ["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId"]
+
+    let plain = SharedSupervisorClient.buildMessagePayload(text: "Hello")
+    XCTAssertTrue(Set(plain.keys).isSubset(of: allowed))
+    XCTAssertNil(plain["metadata"])
+    XCTAssertNil(plain["channel"])
+    XCTAssertNil(plain["agentId"])
+    XCTAssertEqual(plain["thread"] as? String, "supervisor")
+    XCTAssertEqual(plain["from"] as? String, "mac-supervisor")
+
+    let img = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
+      NSColor.systemBlue.setFill()
+      rect.fill()
+      return true
+    }
+    let att = WorkspaceImageAttachment.encode(img, name: "snap.png")
+    XCTAssertNotNil(att)
+
+    let withCardAndPhoto = SharedSupervisorClient.buildMessagePayload(
+      text: "Inspect",
+      focusedCardId: "card:paseo_1",
+      attachments: att.map { [$0] } ?? []
+    )
+    XCTAssertTrue(Set(withCardAndPhoto.keys).isSubset(of: allowed))
+    XCTAssertEqual(withCardAndPhoto["focusedCardId"] as? String, "card:paseo_1")
+    XCTAssertEqual((withCardAndPhoto["attachments"] as? [[String: Any]])?.count, 1)
+
+    let badCard = SharedSupervisorClient.buildMessagePayload(text: "Hi", focusedCardId: "bad id with spaces")
+    XCTAssertNil(badCard["focusedCardId"])
+
+    let fallback = SharedSupervisorClient.buildMessagePayload(
+      text: "Hi",
+      focusedCardId: "card_1",
+      includeThread: false,
+      includeFocusedCard: false
+    )
+    XCTAssertNil(fallback["thread"])
+    XCTAssertNil(fallback["focusedCardId"])
+  }
+
+  func testAppStateExtractErrorMessageAndWorkerFallbackPayload() {
+    let errData = Data(#"{"error":"node message contains unsupported fields"}"#.utf8)
+    XCTAssertEqual(AppState.extractErrorMessage(errData), "node message contains unsupported fields")
+
+    let msgData = Data(#"{"error":"invalid_images","message":"Use JPEG, PNG or WebP images."}"#.utf8)
+    XCTAssertEqual(AppState.extractErrorMessage(msgData), "Use JPEG, PNG or WebP images.")
+
+    let fallback = AppState.workerFallbackOverlayPayload(
+      text: "What's on screen?",
+      sessionId: AppState.overlayTasksSessionId,
+      screenContext: ScreenContext(app: "Xcode", window: "OpenAGI.swift", text: "build succeeded"),
+      briefContext: nil
+    )
+    XCTAssertEqual(fallback["thread"] as? String, "agent")
+    XCTAssertEqual(fallback["from"] as? String, "mac-overlay")
+    XCTAssertNil(fallback["metadata"])
+    XCTAssertNil(fallback["channel"])
+    XCTAssertTrue((fallback["text"] as? String ?? "").contains("Xcode"))
+  }
+
+  func testSyncedSupervisorMessageDecodesServerAttachmentThumbnail() throws {
+    let thumbBytes = Data([0xff, 0xd8, 0xff, 0xd9])
+    let json = """
+      {
+        "id": "m1",
+        "role": "user",
+        "text": "See screenshot",
+        "at": "2026-11-18T22:00:00Z",
+        "sourceName": "Mac",
+        "sourceNodeId": null,
+        "attachments": [{"id": "a1", "name": "snap.jpg", "mimeType": "image/jpeg", "thumbnail": "\(thumbBytes.base64EncodedString())"}]
+      }
+      """
+    let decoded = try JSONDecoder().decode(SyncedSupervisorMessage.self, from: Data(json.utf8))
+    XCTAssertEqual(decoded.thumbnailImageData, [thumbBytes])
+  }
+
+  func testWorkspaceMarkdownParserAndModelOptionsAndDockDefault() throws {
+    let md = """
+      # Status Summary
+      All **tests** passed cleanly.
+      - Item one
+      - Item two
+      1. First step
+      2. Second step
+      ```swift
+      print("ok")
+      ```
+      """
+    let blocks = WorkspaceMarkdownParser.parse(md)
+    XCTAssertEqual(blocks.count, 5)
+    XCTAssertEqual(blocks[0], .heading(level: 1, text: "Status Summary"))
+    XCTAssertEqual(blocks[1], .paragraph("All **tests** passed cleanly."))
+    XCTAssertEqual(blocks[2], .bulletList(["Item one", "Item two"]))
+    XCTAssertEqual(blocks[3], .numberedList(["First step", "Second step"]))
+    XCTAssertEqual(blocks[4], .codeBlock(language: "swift", code: "print(\"ok\")"))
+
+    XCTAssertEqual(MacModelOption.displayName(for: "gpt-6.2-sol"), "GPT-6.2 Sol")
+    XCTAssertEqual(MacModelOption.displayName(for: "custom-model"), "custom-model")
+    XCTAssertEqual(MacModelOption.displayName(for: nil), "Model")
+
+    let suiteName = "FleetOverlayTests.dock.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    XCTAssertTrue(AppState.defaultShowsInDock(defaults: defaults))
+    defaults.set(false, forKey: AppState.showsInDockDefaultsKey)
+    XCTAssertFalse(AppState.defaultShowsInDock(defaults: defaults))
+  }
+
+  func testFleetSingleCardPagerAndWatchingCollapsedByDefault() throws {
+    let fleet = FleetConsumer()
+    XCTAssertFalse(fleet.watchingExpanded)
+    XCTAssertEqual(fleet.currentQuestionIndex, 0)
+    fleet.stepQuestion(1)
+    XCTAssertEqual(fleet.currentQuestionIndex, 0)
+
+    let threeQuestions = try JSONDecoder().decode(FleetState.self, from: Data("""
+      {
+        "mode": "propose",
+        "enabled": true,
+        "running": false,
+        "questions": [
+          {"id": "q1", "title": "First", "body": "", "options": ["yes"]},
+          {"id": "q2", "title": "Second", "body": "", "options": ["yes"]},
+          {"id": "q3", "title": "Third", "body": "", "options": ["yes"]}
+        ]
+      }
+      """.utf8))
+    fleet.apply(threeQuestions)
+    XCTAssertEqual(fleet.currentQuestionIndex, 0)
+    fleet.stepQuestion(1)
+    XCTAssertEqual(fleet.currentQuestionIndex, 1)
+    fleet.stepQuestion(-2)
+    XCTAssertEqual(fleet.currentQuestionIndex, 2)
+
+    let oneQuestion = try JSONDecoder().decode(FleetState.self, from: Data("""
+      {
+        "mode": "propose",
+        "enabled": true,
+        "running": false,
+        "questions": [{"id": "q1", "title": "Only", "body": "", "options": ["yes"]}]
+      }
+      """.utf8))
+    fleet.apply(oneQuestion)
+    XCTAssertEqual(fleet.currentQuestionIndex, 0)
+
+    fleet.toggleWatchingExpanded()
+    XCTAssertTrue(fleet.watchingExpanded)
+    fleet.supervisorTabLeft()
+    XCTAssertFalse(fleet.watchingExpanded)
+
+    let approvals = PendingApprovalConsumer()
+    XCTAssertFalse(approvals.overlayExpanded)
+    approvals.toggleOverlayExpanded()
+    XCTAssertTrue(approvals.overlayExpanded)
+  }
+
+  func testStateDecodesPreferencesAndAdminMergeEligibility() throws {
+    let state = try JSONDecoder().decode(FleetState.self, from: Data("""
+      {
+        "mode": "auto",
+        "enabled": true,
+        "running": false,
+        "preferences": {
+          "autoApprove": false,
+          "mergePolicy": "admin_when_owner_approves",
+          "allowAdminMergeOnOwnerApproval": true,
+          "cadence": "balanced"
+        },
+        "cards": [
+          {
+            "id": "fq_10523",
+            "questionId": "fq_10523",
+            "needsYou": true,
+            "kind": "agent_ask",
+            "prRef": "org/repo#10523",
+            "prUrl": "https://github.com/org/repo/pull/10523",
+            "ciState": "SUCCESS",
+            "adminMergeEligible": true
+          },
+          {
+            "id": "fq_plain",
+            "questionId": "fq_plain",
+            "needsYou": true,
+            "kind": "agent_ask"
+          }
+        ],
+        "questions": []
+      }
+      """.utf8))
+    XCTAssertEqual(state.status.mode, "auto")
+    XCTAssertEqual(state.status.autoApprove, false)
+    XCTAssertTrue(state.status.allowAdminMergeOnOwnerApproval)
+    XCTAssertEqual(state.cards.count, 2)
+    XCTAssertTrue(state.cards[0].adminMergeEligible)
+    XCTAssertEqual(state.cards[0].prRef, "org/repo#10523")
+    XCTAssertFalse(state.cards[1].adminMergeEligible)
+
+    let preview = try JSONDecoder().decode(FleetAdminMergeResponse.self, from: Data("""
+      {
+        "result": {
+          "ok": true,
+          "status": "preview",
+          "prRef": "org/repo#10523",
+          "detail": "Admin Merge would squash-merge org/repo#10523 at ab646ba.",
+          "consent": {
+            "token": "tok_123",
+            "action": "squash",
+            "repo": "org/repo",
+            "number": 10523,
+            "headSha": "ab646ba98fc",
+            "baseRef": "main",
+            "expiresAt": "2026-12-02T16:10:00.000Z"
+          }
+        }
+      }
+      """.utf8))
+    XCTAssertEqual(preview.result?.ok, true)
+    XCTAssertEqual(preview.result?.consent?.token, "tok_123")
+    XCTAssertEqual(preview.result?.consent?.number, 10523)
+    XCTAssertEqual(preview.result?.consent?.payload["baseRef"] as? String, "main")
   }
 }

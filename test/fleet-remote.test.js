@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createFleetCapability, RemoteFleetSupervisor } from '../src/fleet/remote.js';
+import { summarizeSupervisorActivity } from '../src/fleet/activity-summary.js';
 import { createFleetRoute } from '../src/fleet/routes.js';
-import { DEFAULTS, resolveFleetConfig } from '../src/fleet/contracts.js';
+import { DEFAULTS, resolveFleetConfig, shortHash } from '../src/fleet/contracts.js';
 import { FleetSupervisor } from '../src/fleet/supervisor.js';
 import { OutreachStore } from '../src/outreach-store.js';
 import { G2Proactive } from '../src/g2-proactive.js';
@@ -133,10 +134,35 @@ test('offline node retains last state and cannot falsely confirm an answer', asy
   const { remote, runtime } = fixture(t);
   await remote.refresh();
   runtime.nodeCapabilities.dispatch = async () => { throw new Error('offline'); };
-  await assert.rejects(remote.answerQuestion('fq_one', 'feature'), /unavailable/);
+  // Refused with the reason, never a throw (the route's catch-all) and never
+  // a confirmation.
+  const result = await remote.answerQuestion('fq_one', 'feature');
+  assert.equal(result.delivery.outcome, 'refused');
+  assert.match(result.delivery.detail, /unavailable/);
+  assert.equal(result.question.status ?? 'open', 'open');
   assert.equal(remote.getState().questions.length, 1);
   assert.equal(runtime.outreach.list()[0].status, 'unseen');
   assert.match(remote.getState().lastError, /unavailable/);
+});
+
+test('remote activity marks cached evidence partial and stale after a connection outage', async t => {
+  const { remote, runtime, state } = fixture(t);
+  state.snapshot = {
+    at: new Date(Date.now() - 60_000).toISOString(),
+    enabled: true,
+    sourceErrors: {},
+    threads: [{ key: 'paseo:host.running', kind: 'paseo', live: false, agentStatus: 'running' }]
+  };
+  await remote.refresh();
+  assert.equal(remote.questionsAuthoritative, true);
+  runtime.nodeCapabilities.dispatch = async () => { throw new Error('Node offline'); };
+  await assert.rejects(remote.refresh(), /unavailable/);
+  assert.equal(remote.questionsAuthoritative, false);
+  const evidence = remote.activityEvidence(Date.now());
+  const summary = summarizeSupervisorActivity({ receipts: [], evidence, now: Date.now() });
+  assert.equal(summary.wait.status, 'partial');
+  assert.equal(summary.agents.status, 'stale');
+  assert.equal(summary.agents.counts, null);
 });
 
 test('an outreach dismissal preserves the owner decision until its route records it', async t => {
@@ -636,4 +662,487 @@ test('mode API rejects an unconfirmed successful response', async t => {
   const result = await route('POST', '/fleet/api/mode', null, async () => ({ mode: 'auto' }));
   assert.equal(result.status, 503);
   assert.equal(result.body.state.mode, 'observe');
+});
+
+test("the main passes a reply through to the fleet computer, which checks canReply there", async t => {
+  const { remote, state, calls } = fixture(t);
+  state.questions[0].canReply = true;
+  const replies = [];
+  const route = createFleetRoute({ supervisor: remote });
+  await remote.refresh();
+  // The fleet computer's own supervisor answers the reply.
+  const capability = createFleetCapability({ getState: () => structuredClone(state),
+    replyQuestion: async (id, reply, options) => { replies.push([id, reply, options]); state.questions = []; return { question: { id, status: 'answered', answer: reply }, delivery: { status: 'sent', route: 'computer-use' } }; } });
+  const dispatch = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => { calls.push(args); return capability.invoke(args[2], args[3]); };
+  const res = await route('POST', '/fleet/api/questions/fq_one', null, async () => ({ reply: 'Use main.' }));
+  assert.equal(res.status, 200);
+  assert.equal(res.body.delivery.status, 'sent');
+  assert.deepEqual(replies.map(([id, reply]) => [id, reply]), [['fq_one', 'Use main.']]);
+  const sent = calls.at(-1);
+  assert.deepEqual(sent[3], { method: 'POST', path: '/fleet/api/questions/fq_one', body: { reply: 'Use main.' } });
+  assert.equal(sent[4].timeoutMs, 5 * 60 * 1000, 'a reply waits as long as any delivery');
+  assert.equal(remote.getState().questions.length, 0);
+  remote.runtime.nodeCapabilities.dispatch = dispatch;
+});
+
+test("a reply the fleet computer refuses surfaces as an error on the main", async t => {
+  const { remote, state } = fixture(t);
+  state.questions[0].canReply = false;
+  await remote.refresh();
+  const route = createFleetRoute({ supervisor: remote });
+  const res = await route('POST', '/fleet/api/questions/fq_one', null, async () => ({ reply: 'Use main.' }));
+  assert.equal(res.status, 409, 'the main reads canReply from the mirrored state');
+});
+
+test('feedback said while the fleet computer is unreachable is kept on the main and sent once it is back', async t => {
+  const { dir, state } = fixture(t);
+  const recorded = [];
+  let online = false;
+  const fake = createFleetCapability({
+    getState: () => structuredClone(state),
+    recordFeedback: (input) => { const record = { id: `fb_${recorded.length + 1}`, status: 'new', ...input }; recorded.push(record); return record; },
+    feedback: () => [...recorded].reverse()
+  });
+  const runtime = { nodeCapabilities: { dispatch: async (_node, _cap, operation, payload) => {
+    if (!online) throw new Error('offline');
+    return fake.invoke(operation, payload);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'selected-mac', dataDir: dir });
+  const queued = await remote.recordFeedback({ utterance: 'Approvals still ask for codes', intent: 'fix', source: 'text' });
+  assert.equal(queued.status, 'queued');
+  assert.match(queued.id, /^fb_local_/);
+  assert.equal(recorded.length, 0);
+  // Survives a restart of the main.
+  const restarted = new RemoteFleetSupervisor({ runtime, nodeId: 'selected-mac', dataDir: dir });
+  assert.equal(restarted.feedbackOutbox.length, 1);
+  online = true;
+  await restarted.refresh();
+  assert.deepEqual(recorded.map(r => r.utterance), ['Approvals still ask for codes']);
+  assert.equal(restarted.feedbackOutbox.length, 0);
+  assert.equal(new RemoteFleetSupervisor({ runtime, nodeId: 'selected-mac', dataDir: dir }).feedbackOutbox.length, 0, 'sent once, not again');
+  // Online, it goes straight through.
+  const direct = await restarted.recordFeedback({ utterance: 'Thanks', intent: 'dismiss', source: 'text' });
+  assert.equal(direct.id, 'fb_2');
+});
+
+// Incident tw_d9544149a037e8c1, second failure: every error on the way to the
+// fleet computer read "Fleet computer unavailable or request failed. Retry
+// when it is online.", whether the computer was down, refused the request
+// (a GitHub failure behind fleet_repo_status), or the request could never fit
+// the link (a layout report with a screenshot).
+function sendFixture(t, { dataDir = null } = {}) {
+  const state = { mode: 'auto', enabled: true, lastError: null, snapshot: { threads: [] }, questions: [], actions: [] };
+  const calls = [];
+  const runtime = { nodeCapabilities: { dispatch: null } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'fleet-box', dataDir, sendRetryDelaysMs: [0, 0] });
+  const route = (handlers) => {
+    runtime.nodeCapabilities.dispatch = async (_node, _cap, _op, payload) => {
+      calls.push(`${payload.method} ${payload.path}`);
+      const handler = handlers[`${payload.method} ${payload.path}`] ?? (() => ({ status: 200, body: { state } }));
+      const response = await handler(payload);
+      return { state: structuredClone(state), response };
+    };
+  };
+  return { state, calls, runtime, remote, route, sends: () => calls.filter((c) => c === 'POST /fleet/api/send').length };
+}
+
+test('a fleet computer that answered with its own error is not reported as offline', async t => {
+  const { remote, route, state } = sendFixture(t);
+  route({ 'GET /fleet/api/repo-status': () => ({ status: 400, body: { error: 'GraphQL: API rate limit already exceeded for user ID 1234567.' } }) });
+  await assert.rejects(remote.inspectRepoStatus({ repo: 'Spshulem/openAGI', limit: 5 }), (error) => {
+    assert.match(error.message, /GraphQL: API rate limit already exceeded/);
+    assert.doesNotMatch(error.message, /unavailable/);
+    assert.equal(error.kind, 'refused');
+    assert.equal(error.reached, true);
+    assert.equal(error.status, 400);
+    return true;
+  });
+  assert.equal(remote.getState().lastError, state.lastError, 'the computer is up: no outage is recorded');
+  const [attempt] = remote.recentAttempts();
+  assert.equal(attempt.kind, 'refused');
+  assert.equal(attempt.path, '/fleet/api/repo-status');
+});
+
+test('an image send over the link limit fails once with what to do, never retried as an outage', async t => {
+  const { remote, runtime, calls } = sendFixture(t);
+  runtime.nodeCapabilities.dispatch = async () => { calls.push('POST /fleet/api/send'); throw new Error('node control command exceeded the transport limit'); };
+  const images = [{ mediaType: 'image/png', data: 'A'.repeat(400 * 1024) }];
+  await assert.rejects(remote.sendOwnerMessage('paseo:s.ios', 'Layout report tw_6940c997df8ef084', { images }), (error) => {
+    assert.match(error.message, /over the 256 KB limit/);
+    assert.match(error.message, /about 400 KB/);
+    assert.match(error.message, /forwardImages: false/);
+    assert.doesNotMatch(error.message, /Retry when it is online/);
+    assert.equal(error.retryable, false);
+    return true;
+  });
+  assert.equal(calls.length, 1, 'a request that cannot fit is never sent again');
+  assert.doesNotMatch(String(remote.getState().lastError), /unavailable/);
+});
+
+test('a send that never reached the computer is retried, bounded, and each attempt is on the receipt', async t => {
+  const { remote, route, sends } = sendFixture(t);
+  let failures = 1;
+  route({ 'POST /fleet/api/send': () => ({ status: 200, body: { delivery: { status: 'sent', route: 'paseo-send', detail: 'Paseo message and turn confirmed' } } }) });
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send' && failures-- > 0) throw new Error('selected node is not connected (no poll in 90 s)');
+    return deliver(...args);
+  };
+  const result = await remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration');
+  assert.equal(result.delivery.status, 'sent');
+  assert.deepEqual(result.delivery.attempts.map((a) => a.kind), ['unreachable', 'ok']);
+  assert.match(result.delivery.attempts[0].detail, /not connected/);
+  assert.equal(sends(), 1, 'one request reached the computer');
+});
+
+test('an unreachable computer is tried at most three times and says so', async t => {
+  const { remote, runtime } = sendFixture(t);
+  let tries = 0;
+  runtime.nodeCapabilities.dispatch = async (_n, _c, _o, payload) => {
+    if (payload.path === '/fleet/api/send') tries += 1;
+    throw new Error('selected node is not connected (no poll in 90 s)');
+  };
+  await assert.rejects(remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration'), (error) => {
+    assert.match(error.message, /Fleet computer unavailable \(selected node is not connected/);
+    assert.match(error.message, /\(3 attempts\)/);
+    assert.equal(error.attempts.length, 3);
+    return true;
+  });
+  assert.equal(tries, 3);
+  assert.match(remote.getState().lastError, /unavailable/);
+});
+
+test('a send whose reply was lost is reconciled against the computer\'s receipt, not sent twice', async t => {
+  const { remote, route, state, sends } = sendFixture(t);
+  route({});
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send') {
+      await deliver(...args);
+      // The computer sent it and journaled the receipt; its answer was lost.
+      state.actions.push({ id: 'fa_landed', threadKey: 'paseo:s.agent', playbook: 'owner-message', route: 'paseo-send',
+        messageHash: shortHash('[OpenAGI supervisor] Investigate the missing integration'), status: 'sent', detail: 'Paseo message and turn confirmed', at: new Date().toISOString() });
+      throw Object.assign(new Error('node control command timed out'), { nodeAcknowledged: true });
+    }
+    return deliver(...args);
+  };
+  const result = await remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration');
+  assert.equal(result.delivery.status, 'sent');
+  assert.equal(result.delivery.reconciled, true);
+  assert.equal(result.delivery.actionId, 'fa_landed');
+  assert.equal(sends(), 1);
+});
+
+test('a lost reply with no receipt is unconfirmed, never sent, and never resent', async t => {
+  const { remote, route, sends } = sendFixture(t);
+  route({});
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send') { await deliver(...args); throw Object.assign(new Error('node control command timed out'), { nodeAcknowledged: true }); }
+    return deliver(...args);
+  };
+  const result = await remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration');
+  assert.equal(result.delivery.status, 'unknown');
+  assert.equal(result.delivery.unconfirmed, true);
+  assert.match(result.delivery.detail, /not sent again/);
+  assert.equal(sends(), 1);
+});
+
+test('failed attempts are kept across a restart without the message text', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-attempts-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { remote, runtime } = sendFixture(t, { dataDir: dir });
+  runtime.nodeCapabilities.dispatch = async () => { throw new Error('node control command exceeded the transport limit'); };
+  await assert.rejects(remote.sendOwnerMessage('paseo:s.ios', 'secret layout notes', { images: [{ data: 'A'.repeat(300 * 1024) }] }));
+  const restarted = new RemoteFleetSupervisor({ runtime, nodeId: 'fleet-box', dataDir: dir });
+  const [attempt] = restarted.recentAttempts();
+  assert.equal(attempt.kind, 'too-large');
+  assert.equal(attempt.path, '/fleet/api/send');
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'fleet-remote-attempts.json'), 'utf8'), /secret layout notes|AAAA/);
+});
+
+// Review fix (#350): a command the node acknowledged and then failed may have
+// run; it is reconciled, never sent again.
+test('an acknowledged failure that is not a timeout is reconciled, not retried', async t => {
+  const { remote, route, sends } = sendFixture(t);
+  route({});
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send') { await deliver(...args); throw Object.assign(new Error('node-capability-command-failed'), { nodeAcknowledged: true }); }
+    return deliver(...args);
+  };
+  const result = await remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration');
+  assert.equal(result.delivery.status, 'unknown');
+  assert.equal(result.delivery.unconfirmed, true);
+  assert.equal(sends(), 1, 'never sent a second time');
+});
+
+// Review fix (#350): the executor journals a computer-use send that may
+// have landed as failed + unconfirmed. Rebuilt from that receipt after a
+// lost reply, it stays unconfirmed: not "Not delivered", not resent.
+test('a reconciled receipt that is failed but unconfirmed stays unconfirmed', async t => {
+  const { remote, route, state, sends } = sendFixture(t);
+  route({});
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send') {
+      await deliver(...args);
+      state.actions.push({ id: 'fa_maybe', threadKey: 'paseo:s.agent', playbook: 'owner-message', route: 'computer-use',
+        messageHash: shortHash('[OpenAGI supervisor] Investigate the missing integration'), status: 'failed', unconfirmed: true,
+        detail: 'typed, but the chat could not be read back', at: new Date().toISOString() });
+      throw Object.assign(new Error('node control command timed out'), { nodeAcknowledged: true });
+    }
+    return deliver(...args);
+  };
+  const result = await remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration');
+  assert.equal(result.delivery.status, 'failed');
+  assert.equal(result.delivery.unconfirmed, true);
+  assert.equal(result.delivery.reconciled, true);
+  assert.equal(result.delivery.verifiedAt, null);
+  assert.equal(result.reconciledAfterTimeout, undefined);
+  assert.equal(sends(), 1, 'never sent a second time');
+});
+
+test('before a retry, a receipt that may have landed stops the resend and stays unconfirmed', async t => {
+  const { remote, route, state, sends } = sendFixture(t);
+  route({});
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  let first = true;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send' && first) {
+      first = false;
+      await deliver(...args);
+      state.actions.push({ id: 'fa_maybe', threadKey: 'paseo:s.agent', playbook: 'owner-message', route: 'computer-use',
+        messageHash: shortHash('[OpenAGI supervisor] Investigate the missing integration'), status: 'sent', unconfirmed: true,
+        detail: 'typed, but the chat could not be read back', at: new Date().toISOString() });
+      // The link dropped before the request was acknowledged.
+      throw new Error('selected node is not connected (no poll in 90 s)');
+    }
+    return deliver(...args);
+  };
+  const result = await remote.sendOwnerMessage('paseo:s.agent', 'Investigate the missing integration');
+  assert.equal(result.delivery.unconfirmed, true);
+  assert.equal(result.reconciledAfterTimeout, undefined, 'not reported as a confirmed send');
+  assert.equal(sends(), 1, 'never sent a second time');
+});
+
+// Review fix (#350): the same short text sent twice on purpose. A receipt
+// that existed before this request is the earlier send's, never this one's.
+test('a repeated short message is not reported sent from the previous send\'s receipt', async t => {
+  const { remote, route, state, sends } = sendFixture(t);
+  route({});
+  state.actions.push({ id: 'fa_earlier', threadKey: 'paseo:s.agent', playbook: 'owner-message', route: 'paseo-send',
+    messageHash: shortHash('[OpenAGI supervisor] continue'), status: 'sent', detail: 'Paseo message and turn confirmed', at: new Date(Date.now() - 2000).toISOString() });
+  await remote.refresh();
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  let failures = 3;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send' && failures-- > 0) throw new Error('selected node is not connected (no poll in 90 s)');
+    return deliver(...args);
+  };
+  await assert.rejects(remote.sendOwnerMessage('paseo:s.agent', 'continue'), /unavailable/);
+  assert.equal(sends(), 0, 'it never reached the computer, and is not called sent');
+});
+
+// Incident tw_d9544149a037e8c1: an owner send with a screenshot to the BB
+// Recorder release chat came back "Fleet computer unavailable or request
+// failed" while the main's link to the fleet computer was down (heartbeat
+// 502 windows). A request that never reached the computer is retried with
+// exactly the same text and attachments, reaches it once, and is reported
+// sent only from that send's own result.
+test('an image send that never reached the computer is retried with the same attachments, once', async t => {
+  const { remote, route, sends } = sendFixture(t);
+  const bodies = [];
+  route({ 'POST /fleet/api/send': (payload) => { bodies.push(payload.body); return { status: 200, body: { delivery: { status: 'sent', route: 'paseo-send', detail: 'Paseo message, 1 image(s), and turn confirmed', attachedImages: 1 } } }; } });
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  const attempts = [];
+  let offline = 1;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send') {
+      attempts.push(structuredClone(args[3].body));
+      if (offline-- > 0) throw new Error('selected node is not connected (no poll in 90 s)');
+    }
+    return deliver(...args);
+  };
+  const images = [{ mimeType: 'image/png', data: Buffer.from('release-screenshot').toString('base64') }];
+  const key = 'paseo:srv_6csfaHcKvC-A.375e1a66-c3c1-4a32-82a8-f29b4ade001b';
+  const result = await remote.sendOwnerMessage(key, 'Submit 0.4.1 for App Review; screenshot attached.', { images });
+  assert.equal(result.delivery.status, 'sent');
+  assert.deepEqual(result.delivery.attempts.map((a) => a.kind), ['unreachable', 'ok']);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1], 'the retry carries the same text and attachments');
+  assert.deepEqual(attempts[1].images, images);
+  assert.equal(sends(), 1, 'the computer received it once');
+  assert.equal(bodies.length, 1);
+  // Nothing in the attempt log carries the text or the image data.
+  assert.doesNotMatch(JSON.stringify(remote.recentAttempts()), /Submit 0\.4\.1|cmVsZWFzZS1zY3JlZW5zaG90/);
+});
+
+test('an image send the computer took but did not answer is reconciled, never resent', async t => {
+  const { remote, route, sends } = sendFixture(t);
+  route({});
+  const deliver = remote.runtime.nodeCapabilities.dispatch;
+  remote.runtime.nodeCapabilities.dispatch = async (...args) => {
+    if (args[3].path === '/fleet/api/send') { await deliver(...args); throw Object.assign(new Error('node control command timed out'), { nodeAcknowledged: true }); }
+    return deliver(...args);
+  };
+  const images = [{ mimeType: 'image/png', data: Buffer.from('release-screenshot').toString('base64') }];
+  const result = await remote.sendOwnerMessage('paseo:srv_6csfaHcKvC-A.375e1a66-c3c1-4a32-82a8-f29b4ade001b', 'Screenshot attached.', { images });
+  assert.equal(result.delivery.status, 'unknown');
+  assert.equal(result.delivery.unconfirmed, true);
+  assert.equal(sends(), 1);
+});
+
+// ─── Later on a remote fleet computer (PR #423 review) ───────────────────
+// How this breaks: a main forwards op "defer" to a computer on an older
+// OpenAGI, whose card route still dismisses it for good; a batch Later does
+// the same; the card's own Later button (secondary) slips past a check that
+// only looks at op "defer"; an older computer's "Dismiss"-labelled defer
+// button stops dismissing; numeric hours are dropped on the way.
+const OLD_COMPUTER = 'That computer runs an older OpenAGI; update it to use Later.';
+
+function oldComputerFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-old-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A computer on the parent revision: no capabilities in its state, and a
+  // card route on which op "defer" dismisses for good.
+  const question = (id, title) => ({ id, status: 'open', kind: 'agent-ask', threadKey: `paseo:old.${id}`, title, body: title, options: ['yes', 'no'] });
+  const state = {
+    mode: 'observe', enabled: true, lastError: null, snapshot: { threads: [] }, actions: [],
+    questions: [question('fq_later', 'Email the customer?'), question('fq_empty', 'Nothing to pick')],
+    cards: [
+      { id: 'fq_later', questionId: 'fq_later', kind: 'decision', headline: 'Email the customer?',
+        primaryAction: { op: 'answer', label: 'Approve', value: 'yes' }, secondaryAction: { op: 'defer', label: 'Later', value: 'dismiss' }, extraActions: [] },
+      { id: 'fq_empty', questionId: 'fq_empty', kind: 'decision', headline: 'Nothing to pick',
+        primaryAction: { op: 'defer', label: 'Dismiss', value: 'dismiss' }, secondaryAction: { op: 'defer', label: 'Later', value: 'dismiss' }, extraActions: [] }
+    ]
+  };
+  const acted = [];
+  const drop = (id) => {
+    state.questions = state.questions.filter((q) => q.id !== id);
+    state.cards = state.cards.filter((c) => c.id !== id);
+  };
+  const supervisor = {
+    getState: () => structuredClone(state),
+    actCard: async (id, input) => { acted.push([id, input.op, input.value ?? null]); drop(id); return { ok: true, kind: 'defer', status: 'dismissed', delivery: null }; },
+    batchActCards: async (input) => { acted.push(['batch', input.op]); for (const c of [...state.cards]) drop(c.id); return { ok: true, op: input.op, total: 2, succeeded: 2, halted: 0, results: [] }; }
+  };
+  const capability = createFleetCapability(supervisor);
+  const posts = [];
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, capId, op, payload) => {
+    if (payload.method === 'POST') posts.push(payload.path);
+    return capability.invoke(op, payload);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'old-mac', dataDir: dir });
+  return { remote, state, acted, posts };
+}
+
+test('Later is refused and nothing is sent when the fleet computer cannot snooze; Dismiss still goes through', async t => {
+  const { remote, acted, posts } = oldComputerFixture(t);
+  await remote.refresh();
+  assert.equal(remote.getState().capabilities?.snooze, undefined, 'an older computer does not say it can snooze');
+  const refused = (res) => {
+    assert.equal(res?.ok, false);
+    assert.equal(res?.status, 'unsupported');
+    assert.equal(res?.detail, OLD_COMPUTER);
+  };
+  refused(await remote.actCard('fq_later', { op: 'defer' }));
+  refused(await remote.actCard('fq_later', { op: 'defer', value: 'dismiss' }), 'an older iPhone\'s Later');
+  refused(await remote.actCard('fq_later', { op: 'defer', value: 2 }));
+  refused(await remote.actCard('fq_later', { op: 'secondary' }), 'the card\'s own Later button');
+  const batch = await remote.batchActCards({ op: 'defer', filter: 'questions' });
+  refused(batch);
+  assert.equal(batch.succeeded, 0);
+  const batchByButton = await remote.batchActCards({ op: 'secondary', cardIds: ['fq_later'] });
+  assert.equal(batchByButton.ok, false);
+  assert.equal(batchByButton.results[0].status, 'unsupported');
+  assert.deepEqual(acted, [], 'the old computer never saw a Later');
+  assert.deepEqual(posts.filter((p) => p.startsWith('/fleet/api/cards/')), []);
+  assert.equal(remote.getState().questions.length, 2, 'both questions stay open');
+
+  // Its "Dismiss"-labelled defer button still dismisses, sent as Dismiss.
+  const dismissButton = await remote.actCard('fq_empty', { op: 'primary' });
+  assert.equal(dismissButton.status, 'dismissed');
+  const dismissed = await remote.actCard('fq_later', { op: 'dismiss' });
+  assert.equal(dismissed.status, 'dismissed');
+  assert.deepEqual(acted, [['fq_empty', 'dismiss', null], ['fq_later', 'dismiss', null]]);
+});
+
+test('a fleet computer that can snooze gets Later forwarded, single and batch, with numeric hours kept', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-snooze-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+  const config = resolveFleetConfig({ OPENAGI_FLEET_STORAGE: '0' }, { home: dir, mode: 'observe', managerRef: 'none' });
+  const computer = new FleetSupervisor({ dataDir: path.join(dir, 'computer'), config, deps: { now: () => NOW, notifier: { notifyQuestion: async () => ({}) } } });
+  assert.equal(computer.getState().capabilities.snooze, true, 'this build says it can snooze');
+  const ask = (n) => computer.store.upsertQuestion({ kind: 'agent-ask', dedupeKey: `ask:${n}`, threadKey: `codex:t${n}`, title: `Q${n}?`, body: `Question ${n}?`, options: ['yes', 'no'] });
+  const [a, b, c] = [1, 2, 3].map(ask);
+  const capability = createFleetCapability(computer);
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, capId, op, payload) => capability.invoke(op, payload) } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'new-mac', dataDir: path.join(dir, 'main') });
+  await remote.refresh();
+  assert.equal(remote.getState().capabilities?.snooze, true);
+
+  const hours = await remote.actCard(a.id, { op: 'defer', value: 2 });
+  assert.equal(hours.status, 'snoozed');
+  assert.equal(hours.snoozedUntil, new Date(NOW + 2 * 3600_000).toISOString(), 'numeric hours reach the computer');
+  const byString = await remote.actCard(b.id, { op: 'defer', value: '3' });
+  assert.equal(byString.snoozedUntil, new Date(NOW + 3 * 3600_000).toISOString());
+  const batch = await remote.batchActCards({ op: 'defer', filter: 'questions', value: 1 });
+  assert.equal(batch.ok, true);
+  assert.equal(batch.total, 1);
+  assert.equal(computer.store.question(c.id).snoozedUntil, new Date(NOW + 3600_000).toISOString());
+  for (const q of [a, b, c]) assert.equal(computer.store.question(q.id).status, 'open');
+
+  // The main's own self-fix cards: numeric hours are kept there too.
+  const local = remote.selfFixHub.store.upsertQuestion({ dedupeKey: 'self-fix:n', kind: 'suggestion', title: 'Apply fix?', body: 'Apply?', options: ['Fix it', 'dismiss'] });
+  const before = Date.now();
+  const localHour = await remote.actCard(local.id, { op: 'defer', value: 1 });
+  assert.equal(localHour.status, 'snoozed');
+  const until = Date.parse(localHour.snoozedUntil);
+  assert.ok(until >= before + 3600_000 && until <= Date.now() + 3600_000, 'one hour, not the 4 h default');
+  const local2 = remote.selfFixHub.store.upsertQuestion({ dedupeKey: 'self-fix:m', kind: 'suggestion', title: 'Apply fix 2?', body: 'Apply 2?', options: ['Fix it', 'dismiss'] });
+  const localString = await remote.actCard(local2.id, { op: 'defer', value: '5' });
+  assert.ok(Math.abs(Date.parse(localString.snoozedUntil) - (Date.now() + 5 * 3600_000)) < 60_000);
+});
+
+test('the card and batch routes keep a numeric Later value as hours', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-route-hours-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+  const config = resolveFleetConfig({ OPENAGI_FLEET_STORAGE: '0' }, { home: dir, mode: 'observe', managerRef: 'none' });
+  const sup = new FleetSupervisor({ dataDir: dir, config, deps: { now: () => NOW, notifier: { notifyQuestion: async () => ({}) } } });
+  const a = sup.store.upsertQuestion({ kind: 'agent-ask', dedupeKey: 'ask:a', threadKey: 'codex:a', title: 'A?', body: 'A?', options: ['yes', 'no'] });
+  const route = createFleetRoute({ supervisor: sup, dataDir: dir });
+  const single = await route('POST', `/fleet/api/cards/${a.id}/act`, new URL('http://localhost/x'), async () => ({ op: 'defer', value: 6 }));
+  assert.equal(single.status, 200);
+  assert.equal(single.body.result.snoozedUntil, new Date(NOW + 6 * 3600_000).toISOString());
+  const b = sup.store.upsertQuestion({ kind: 'agent-ask', dedupeKey: 'ask:b', threadKey: 'codex:b', title: 'B?', body: 'B?', options: ['yes', 'no'] });
+  const batch = await route('POST', '/fleet/api/cards/batch', new URL('http://localhost/x'), async () => ({ op: 'defer', cardIds: [b.id], value: 12 }));
+  assert.equal(batch.status, 200);
+  assert.equal(sup.store.question(b.id).snoozedUntil, new Date(NOW + 12 * 3600_000).toISOString());
+});
+
+test('when primary fleet node is disconnected, request automatically fails over to an online peer fleet node instead of giving up', async t => {
+  const { remote, runtime } = sendFixture(t);
+  const dispatchedNodes = [];
+  runtime.nodeCapabilities.list = (cap) => cap === 'fleet-supervisor'
+    ? [{ nodeId: 'macbook-peer', name: 'Spencers-MacBook-Pro', online: true }]
+    : [];
+  runtime.nodeCapabilities.dispatch = async (nodeId, _cap, _op, payload) => {
+    dispatchedNodes.push(nodeId);
+    if (nodeId === 'fleet-box') {
+      throw new Error('selected node is not connected (no poll in 90 s)');
+    }
+    return {
+      state: { mode: 'auto', questions: [], actions: [], snapshot: { threads: [] }, settings: {} },
+      response: { status: 200, body: { delivery: { status: 'sent', route: 'paseo-send', detail: `Delivered via ${nodeId}: ${payload.path}` } } }
+    };
+  };
+
+  const res = await remote.sendOwnerMessage('paseo:mac.session-1', 'Check buildbot3 crash logs');
+  assert.equal(res.delivery.status, 'sent');
+  assert.deepEqual(dispatchedNodes, ['fleet-box', 'macbook-peer']);
+  assert.match(res.delivery.detail, /macbook-peer/);
 });

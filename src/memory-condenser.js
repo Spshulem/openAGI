@@ -1,4 +1,6 @@
 import { createId, nowIso, tokenize } from "./utils.js";
+import { isAutomatedSelfPromptNoise } from "./memory-system.js";
+import { classifyQuestionSlice, syncSliceStreaksFromDecisions } from "./fleet/preferences.js";
 
 // Condenses raw memory items into distilled "principles" stored in long-tier.
 // Sources keep their normal lifecycle and may decay; principles outlive them.
@@ -43,8 +45,14 @@ export class MemoryCondenser {
       maxRemovals: this.maxWeakNoiseRemovals,
       now
     }) ?? { removed: [], deferred: 0 };
+    const selfPromptNoise = this.runtime.memory.retireSelfPromptNoise?.({
+      maxRemovals: this.maxWeakNoiseRemovals,
+      now
+    }) ?? { removed: [], deferred: 0 };
+    const supervisorSlicesSynced = this.syncSupervisorPolicyLearnings();
     let candidates = [...this.runtime.memory.byTier("medium"), ...this.runtime.memory.byTier("short")]
       .filter((item) => item.kind !== "principle"
+        && !isAutomatedSelfPromptNoise(item)
         && !item.metadata?.condensedInto && !item.metadata?.supersededBy);
     if (scope) {
       candidates = candidates.filter((item) => item.scope === scope);
@@ -52,7 +60,17 @@ export class MemoryCondenser {
       candidates = candidates.filter((item) => !item.scope || item.scope === "main");
     }
     if (candidates.length < this.minGroupSize) {
-      return { groups: 0, principles: 0, duplicatesConsolidated: maintenance.removed.length, weakNoiseRetired: weakNoise.removed.length, weakNoiseDeferred: weakNoise.deferred, reason: "not enough items in scope" };
+      return {
+        groups: 0,
+        principles: 0,
+        duplicatesConsolidated: maintenance.removed.length,
+        weakNoiseRetired: weakNoise.removed.length,
+        weakNoiseDeferred: weakNoise.deferred,
+        selfPromptNoiseRetired: selfPromptNoise.removed.length,
+        selfPromptNoiseDeferred: selfPromptNoise.deferred,
+        supervisorSlicesSynced,
+        reason: "not enough items in scope"
+      };
     }
     const groups = clusterByTagOverlap(candidates, this.minGroupSize).slice(0, this.maxGroupsPerRun);
     const principles = [];
@@ -105,7 +123,106 @@ export class MemoryCondenser {
     }
 
     if (typeof this.runtime.memory.persist === "function") this.runtime.memory.persist("condense", { count: principles.length });
-    return { groups: groups.length, principles: principles.length, items: principles, duplicatesConsolidated: maintenance.removed.length, weakNoiseRetired: weakNoise.removed.length, weakNoiseDeferred: weakNoise.deferred };
+    return {
+      groups: groups.length,
+      principles: principles.length,
+      items: principles,
+      duplicatesConsolidated: maintenance.removed.length,
+      weakNoiseRetired: weakNoise.removed.length,
+      weakNoiseDeferred: weakNoise.deferred,
+      selfPromptNoiseRetired: selfPromptNoise.removed.length,
+      selfPromptNoiseDeferred: selfPromptNoise.deferred,
+      supervisorSlicesSynced
+    };
+  }
+
+  // Bridges consistent safe-slice owner decisions captured in MemorySystem and
+  // historical OwnerPrecedentStore into FleetSupervisor preference streaks
+  // during sleep/condensation so progressive graduation cards reflect learned
+  // patterns without ever silently enabling Hard Red Lines or auto-merge.
+  syncSupervisorPolicyLearnings() {
+    const supervisor = this.runtime?.fleetSupervisor;
+    if (!supervisor?.store?.preferences || !supervisor?.store?.savePreferences) return [];
+    try {
+      let prefs = supervisor.store.preferences();
+      const combinedDecisions = [];
+      for (const item of this.runtime.memory?.items?.values?.() ?? []) {
+        if (!item || item.kind !== "supervisor-decision" || item.metadata?.supersededBy) continue;
+        const meta = item.metadata ?? {};
+        if (meta.mergeAsk || meta.risky) continue;
+        combinedDecisions.push({
+          source: "memory",
+          dedupeKey: meta.questionId ? `mem:${meta.questionId}` : (item.id ? `mem:${item.id}` : null),
+          slice: meta.slice ?? null,
+          answer: meta.answer ?? null,
+          affirmative: typeof meta.affirmative === "boolean" ? meta.affirmative : undefined,
+          mergeAsk: Boolean(meta.mergeAsk),
+          risky: Boolean(meta.risky),
+          at: meta.recordedAt ?? item.createdAt ?? null
+        });
+      }
+      const precedents = supervisor.precedentMemory?.list?.({ includeVetoed: true, limit: 200 }) ?? [];
+      for (const prec of precedents) {
+        if (!prec || prec.builtIn) continue;
+        const slice = classifyQuestionSlice({
+          kind: "agent-ask",
+          title: prec.patternSummary,
+          body: prec.ownerRule ?? ""
+        });
+        if (!slice) continue;
+        if ((prec.vetoCount ?? 0) > 0) {
+          combinedDecisions.push({
+            source: "precedent",
+            dedupeKey: prec.id ? `prec-veto:${prec.id}` : null,
+            slice,
+            answer: "no",
+            affirmative: false,
+            mergeAsk: false,
+            risky: false,
+            at: prec.updatedAt ?? prec.createdAt ?? null
+          });
+          continue;
+        }
+        const timestamps = Array.isArray(prec.approvalTimestamps)
+          ? prec.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts)))
+          : [];
+        if (timestamps.length > 0) {
+          for (let idx = 0; idx < timestamps.length; idx += 1) {
+            const ts = timestamps[idx];
+            combinedDecisions.push({
+              source: "precedent",
+              dedupeKey: prec.id ? `prec:${prec.id}:${idx}:${ts}` : null,
+              slice,
+              answer: prec.answer ?? null,
+              mergeAsk: false,
+              risky: false,
+              at: ts
+            });
+          }
+        } else {
+          // Legacy aggregate-only precedents lack per-decision timestamps, so
+          // count at most the single decision at `updatedAt` and never inflate
+          // lifetime approvalCount into a consecutive trailing streak.
+          combinedDecisions.push({
+            source: "precedent",
+            dedupeKey: prec.id ? `prec:${prec.id}` : null,
+            slice,
+            answer: prec.answer ?? null,
+            mergeAsk: false,
+            risky: false,
+            at: prec.updatedAt ?? prec.createdAt ?? null
+          });
+        }
+      }
+      const reconciled = syncSliceStreaksFromDecisions(prefs, combinedDecisions);
+      prefs = reconciled.prefs;
+      if (reconciled.updatedSlices.length > 0) {
+        supervisor.store.savePreferences(prefs);
+      }
+      return reconciled.updatedSlices;
+    } catch {
+      return [];
+    }
   }
 
   async distill(items) {

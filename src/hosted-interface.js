@@ -1,21 +1,23 @@
+import os from "node:os";
+import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
 import { renderLoginPage } from "./dashboard-login.js";
 import { navigation, shellStyles } from "./app-shell.js";
 import { isSavedMemory, isProtectedMemory } from "./memory-system.js";
 import { getStartedStatus } from "./get-started-status.js";
 import http from "node:http";
-import { normalizeMessageImages, MAX_IMAGE_MESSAGE_BODY } from "./message-attachments.js";
+import { normalizeMessageImages, MAX_MESSAGE_IMAGES, MAX_IMAGE_MESSAGE_BODY } from "./message-attachments.js";
 import fsSync from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { attachG2SpeechRelay } from "./integrations/g2-speech-relay.js";
 import { attachDeviceModelRelay, deviceModelHub } from "./device-model-relay.js";
 import { attachVoiceRelay } from "./voice/relay.js";
-import { createVoiceSessionFactory, voiceEnabled } from "./voice/broker.js";
+import { createVoiceSessionFactory, voiceDailyCapUsd, voiceEnabled, voiceModel } from "./voice/broker.js";
 import { G2Proactive } from "./g2-proactive.js";
 import { G2Requests } from "./g2-requests.js";
 import { EvenAIAgent, G2LiveCues } from "./integrations/g2-agent.js";
-import { g2ConnectPage } from "./g2-connect-page.js";
+import { renderG2ConnectPage } from "./g2-connect-page.js";
 import { g2ProactivePage } from "./g2-proactive-page.js";
 import { lifelogPage } from "./lifelog-page.js";
 import { createDefaultRuntime } from "./abi-runtime.js";
@@ -26,14 +28,42 @@ import { getStartedUi } from "./get-started-ui.js";
 import { VocaleoClient } from "./integrations/vocaleo.js";
 import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
-import { createFleetRoute } from "./fleet/routes.js";
+import { WorkbenchClient } from "./integrations/workbench-client.js";
+import { createWorkbenchRoute } from "./workbench-routes.js";
+import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
+import { applySessionReasoningEffort, describeSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { createFleetCapability } from "./fleet/remote.js";
+import { createSelfUpdateCapability, isSupervisedLinuxService } from "./self-update.js";
+import { CodingStore } from "./coding/store.js";
+import { createCodingRoute } from "./coding/routes.js";
+import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
+import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
+import { readLiveClaudePeers } from "./coding/importers/claude.js";
+import { runImport as runCodingImport } from "./coding/importers/index.js";
+import { batchPaseoTakeover } from "./coding/takeover.js";
+import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
+import { WriterLeaseManager } from "./coding/leases.js";
+import { CodingApprovalStore } from "./coding/approvals.js";
+import { CodingWriteRouter } from "./coding/write-router.js";
+import { CodingChatQueue } from "./coding/queue.js";
+import { PaseoStreamBridge } from "./coding/paseo-stream.js";
+import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
+import { CodingAuthBroker } from "./coding/auth-broker.js";
+import { BrowserSessionBroker } from "./coding/browser/broker.js";
+import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
+import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
+import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
+import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
+import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
+import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
 import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
+import { OWNER_RULE_TAG } from "./owner-guidance.js";
 import { handleChatGPTAuthRoute, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
+import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
@@ -51,6 +81,7 @@ import { ChannelManager } from "./channels.js";
 import { createCompanionRoutes, connectionsPage } from "./companion-routes.js";
 import { inferToneScore } from "./outcome-store.js";
 import { isFirstRun, renderWizard, renderAdvancedWizard, saveEnv } from "./setup-wizard.js";
+import { readModelUpgradeCache } from "./model-upgrades.js";
 import {
   NodeRegistry,
   readOrCreateIdentity,
@@ -66,10 +97,12 @@ import { taskIntegrationSettings, updateTaskIntegration, syncTaskIntegration } f
 import { composeBrief, dismissFocus } from "./daily-brief.js";
 import { queryReviewQueue, ReviewQueueQueryError } from "./review-queue.js";
 import { safeJoinOrNull, LABEL_SEGMENT } from "./path-guard.js";
-import { assertSafeStdioSpec } from "./mcp-registry.js";
+import { assertSafeStdioSpec, ensureDefaultMcpServers } from "./mcp-registry.js";
 import { summarizeRegisterMcpServer } from "./tool-registry.js";
 import { logAgentFailure, publicAgentFailure } from "./agent-failure.js";
 import { logOperationalEvent, validRequestId } from "./operational-log.js";
+import { CLIENT_TURN_ID, LiveTurns, storedTurn, replayedResult, replayedFailure, interruptTurn, STOPPED_TEXT, turnStates } from "./message-turns.js";
+import { ConversationQueue, QueueError, submissionDigest } from "./conversation-queue.js";
 import { NodeControlBroker, createNodeControlWorker, matchNodeSelector, sanitizeNodeCapabilities, pinnedRemoteOrigin } from "./node-control.js";
 import { createConfiguredComputerExecutor } from "./integrations/cua-computer-executor.js";
 import {
@@ -87,12 +120,20 @@ import {
   EVEN_G2_PLATFORM,
   G2ChannelError
 } from "./integrations/g2-channel.js";
-import { NodeEnrollmentCodes } from "./node-enrollment.js";
+import { DELEGATED_ENROLLMENT_CODE_TTL_MS, NodeEnrollmentCodes } from "./node-enrollment.js";
 import { MOBILE_PLATFORM, MOBILE_CAPABILITIES, boundedMobileNodeName, isMobileRouteAllowed } from "./mobile-node.js";
+import {
+  NodeReconnectManager,
+  isNodeReconnectRequestRoute,
+  isNodeReconnectNodeRoute,
+  isNodeReconnectMobileRoute,
+  reconnectRequestId
+} from "./node-reconnect.js";
 import { executeApprovedAction } from "./approval-executor.js";
 import { createSelfFixCapability } from "./self-fix/runner.js";
 import { CODING_CAPABILITY, createCodingNodeCapability } from "./coding-supervisor-node.js";
 import { ownerPrincipal } from "./owner-authority.js";
+import { parseScheduleDays } from "./scheduled-prompt.js";
 import { buildMobileSummary, summaryETag } from "./mobile-summary.js";
 import { MobilePushStore, validatePushRegistration } from "./mobile-push-store.js";
 import { MobilePush } from "./mobile-push.js";
@@ -104,9 +145,14 @@ import {
   observeSharedThreads,
   parseLifelogMomentsQuery,
   sharedHistoryThread,
+  sharedInterruptThread,
+  sharedTurnsThread,
   sharedSessionId,
   sharedThreadForSession,
+  sharedConversationForSession,
+  sharedQueueRoute,
   sharedThreadHistory,
+  appendSharedThreadMessages,
   sharedConversations,
   createSharedConversation
 } from "./shared-conversations.js";
@@ -138,28 +184,208 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const stopSignedOutListener = onChatGPTSignedOut(() => { rebuildModelProvider().catch(() => {}); });
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
-    const inner = active?.primary ?? active;
+    const inner = unwrapProvider(active);
     return {
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
       active: {
         provider: providerKind(inner),
         model: inner?.model ?? null,
-        offlineFallback: Boolean(active?.primary)
+        offlineFallback: active?.constructor?.name === "OfflineFallbackProvider"
       },
       providers: {
         anthropic: { configured: Boolean(process.env.ANTHROPIC_API_KEY), model: process.env.ANTHROPIC_MODEL ?? null },
         openai: { configured: Boolean(process.env.OPENAI_API_KEY), model: process.env.OPENAI_MODEL ?? null },
         onDevice: { available: isMobileProfile() || process.platform === "darwin", connected: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable") },
         local: { configured: Boolean(process.env.OPENAGI_LOCAL_MODEL), model: process.env.OPENAGI_LOCAL_MODEL ?? null, baseUrl: process.env.OPENAGI_LOCAL_BASE_URL ?? "http://localhost:11434/v1" },
-        chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })()
-      }
+        chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })(),
+        claudeCli: claudeCliStatus(),
+        codexCli: codexCliStatus()
+      },
+      // Last daily model check (model-upgrades.js): newer models the keys can
+      // use, or configured models that are gone. Suggestions only.
+      upgrades: (() => { try { const c = readModelUpgradeCache(dataDir); return c ? { checkedAt: c.checkedAt, suggestions: c.suggestions ?? [], errors: c.errors ?? {} } : null; } catch { return null; } })()
     };
   };
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
-  const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor });
+  const workbenchClient = options.workbenchClient ?? runtime.workbench ?? new WorkbenchClient({ dataDir });
+  const workbenchRoute = createWorkbenchRoute({ runtime, client: workbenchClient });
+  const getSupervisorChatMessages = () => (runtime.agentHost?.store ?? channels?.agentHost?.store)?.getSession?.("devices:supervisor:main")?.messages ?? [];
+  const fleetRoute = createFleetRoute({
+    supervisor: runtime.fleetSupervisor,
+    pendingActions: runtime.pendingActions,
+    dataDir,
+    getSupervisorChatMessages
+  });
+  let codingStore = options.codingStore ?? null;
+  let codingLeases = null;
+  let codingApprovals = null;
+  let codingWriteRouter = null;
+  let codingChatQueue = null;
+  let codingPaseoBridge = null;
+  let codingDirectRunner = null;
+  let codingAuthBroker = options.codingAuthBroker ?? runtime.codingAuthBroker ?? null;
+  let codingBrowserBroker = options.codingBrowserBroker ?? null;
+  const getCodingStore = () => {
+    if (!codingStore) {
+      codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
+    }
+    return codingStore;
+  };
+  const getCodingLeases = () => {
+    if (!codingLeases) codingLeases = new WriterLeaseManager({ dir: path.join(getCodingStore().dir, "leases") });
+    return codingLeases;
+  };
+  const getCodingApprovals = () => {
+    if (!codingApprovals) {
+      codingApprovals = new CodingApprovalStore({
+        dir: path.join(getCodingStore().dir, "approvals"),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingApprovals;
+  };
+  const getCodingPaseoBridge = () => {
+    if (!codingPaseoBridge) {
+      const fleetPaseo = runtime.fleetSupervisor?.config?.paseo ?? null;
+      const paseoUrl = options.codingPaseoUrl
+        ?? fleetPaseo?.url
+        ?? process.env.OPENAGI_PASEO_URL
+        ?? process.env.PASEO_URL
+        ?? null;
+      const paseoPassword = options.codingPaseoPassword
+        ?? fleetPaseo?.password
+        ?? process.env.OPENAGI_PASEO_PASSWORD
+        ?? process.env.PASEO_PASSWORD
+        ?? null;
+      if (paseoUrl || options.codingPaseoClientFactory) {
+        codingPaseoBridge = new PaseoStreamBridge({
+          store: getCodingStore(),
+          approvalStore: getCodingApprovals(),
+          hostNodeId: localIdentity?.nodeId ?? "local",
+          serverId: options.codingPaseoServerId
+            ?? options.codingImporterOptions?.roots?.paseoServerId
+            ?? localIdentity?.nodeId
+            ?? "local",
+          url: paseoUrl ?? "ws://127.0.0.1:6767/ws",
+          password: paseoPassword,
+          clientFactory: options.codingPaseoClientFactory ?? null,
+          onEvent: (ev, payload) => events.emit(ev, payload)
+        });
+      }
+    }
+    return codingPaseoBridge;
+  };
+  const getCodingDirectRunner = () => {
+    if (!codingDirectRunner) {
+      codingDirectRunner = new DirectRunnerManager({
+        store: getCodingStore(),
+        approvalStore: getCodingApprovals(),
+        dataDir,
+        localHostNodeId: () => localIdentity.nodeId,
+        nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+        onEvent: (ev, payload) => events.emit(ev, payload),
+        ...(options.codingDirectOptions ?? {})
+      });
+    }
+    return codingDirectRunner;
+  };
+  const getCodingWriteRouter = () => {
+    if (!codingWriteRouter) {
+      const bridge = getCodingPaseoBridge();
+      const runners = {
+        direct: getCodingDirectRunner().asWriteRunner(),
+        ...(bridge ? { paseo: bridge.asWriteRunner() } : {}),
+        ...(options.codingRunners ?? {})
+      };
+      codingWriteRouter = new CodingWriteRouter({
+        store: getCodingStore(),
+        leaseManager: getCodingLeases(),
+        runners,
+        isHostOnline: options.codingIsHostOnline ?? ((hostNodeId) => {
+          if (!hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId) return true;
+          if (typeof nodeControlBroker.lastSeen === "function") {
+            return nodeControlBroker.lastSeen(hostNodeId)?.online === true;
+          }
+          return true;
+        }),
+        isDirectory: options.codingIsDirectory ?? (async (cwd, hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            try { return Boolean(cwd) && fsSync.statSync(cwd).isDirectory(); } catch { return false; }
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", { cwd });
+          return res?.cwdExists === true;
+        }),
+        readCodexWriterLocks: options.codingReadCodexWriterLocks ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            if (options.codingImporterOptions?.writerLocks !== undefined) {
+              return options.codingImporterOptions.writerLocks;
+            }
+            return discoverCodexWriterLocksSync(options.codingImporterOptions?.roots?.codexHome);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Set(Array.isArray(res?.codexLocks) ? res.codexLocks : []);
+        }),
+        readClaudeLivePeers: options.codingReadClaudeLivePeers ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            const claudeHome = options.codingImporterOptions?.roots?.claudeHome
+              ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+            return readLiveClaudePeers(claudeHome, [], options.codingImporterOptions?.isPidAlive);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Map(Object.entries(res?.claudePeers ?? {}));
+        }),
+        onEvent: (ev, payload) => events.emit(ev, payload),
+        onTurnSettled: (event) => runtime?.fleetSupervisor?.onCodingTurnSettled?.(event)
+      });
+    }
+    return codingWriteRouter;
+  };
+  const getCodingChatQueue = () => {
+    if (!codingChatQueue) {
+      codingChatQueue = new CodingChatQueue({
+        dir: path.join(getCodingStore().dir, "queues"),
+        writeRouter: getCodingWriteRouter(),
+        authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        onChange: (payload) => events.emit("coding-queue", payload)
+      });
+      codingChatQueue.restoreOnBoot({ autoDrain: true });
+    }
+    return codingChatQueue;
+  };
+  const getCodingAuthBroker = () => {
+    if (!codingAuthBroker) {
+      codingAuthBroker = new CodingAuthBroker({ dataDir });
+      if (runtime && !runtime.codingAuthBroker) runtime.codingAuthBroker = codingAuthBroker;
+    }
+    return codingAuthBroker;
+  };
+  const getCodingBrowserBroker = () => {
+    if (!codingBrowserBroker) {
+      codingBrowserBroker = new BrowserSessionBroker({
+        dataDir,
+        leaseManager: getCodingLeases(),
+        ...(options.codingBrowserOptions ?? {}),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingBrowserBroker;
+  };
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
+  // Which runtime owns this MCP registry. A paired Mac's companion keeps its
+  // own registry and logins; chats from the phone run on the main. Diagnostics
+  // and the dashboard say so instead of implying one shared connection list.
+  runtime.mcp?.setHostContext?.(() => mcpHostContext({ pairing: readNodeConfig(dataDir), nodeRegistry }));
+  const mcpBootEnv = options.env ?? process.env;
+  const shouldEnsureDefaultMcps = options.ensureDefaultMcpServers === true
+    || (options.ensureDefaultMcpServers !== false && mcpBootEnv.NODE_ENV !== "test");
+  if (shouldEnsureDefaultMcps && runtime.mcp) {
+    ensureDefaultMcpServers(runtime.mcp, { env: mcpBootEnv });
+  }
   let channels =
     options.channels ??
     (runtime.agentHost
@@ -178,6 +404,119 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
   const localIdentity = readOrCreateIdentity(dataDir);
+  const lazyCodingStore = new Proxy({}, {
+    get(_target, prop) {
+      const target = getCodingStore();
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+  if (runtime && typeof runtime.getCodingStore !== "function") {
+    runtime.getCodingStore = (opts = null) => (
+      opts?.create === true
+        || codingStore
+        || fsSync.existsSync(path.join(dataDir, "coding", "indexes", "provenance-map.json"))
+        ? getCodingStore()
+        : null
+    );
+  }
+  if (runtime && typeof runtime.getCodingDirectRunner !== "function") {
+    runtime.getCodingDirectRunner = (opts = null) => (
+      opts?.create === true ? getCodingDirectRunner() : (codingDirectRunner ?? null)
+    );
+  }
+  if (runtime && typeof runtime.getCodingWriteRouter !== "function") {
+    runtime.getCodingWriteRouter = () => getCodingWriteRouter();
+  }
+  if (runtime && typeof runtime.getCodingChatQueue !== "function") {
+    runtime.getCodingChatQueue = () => getCodingChatQueue();
+  }
+  if (runtime && typeof runtime.getLocalNodeId !== "function") {
+    runtime.getLocalNodeId = () => localIdentity.nodeId;
+  }
+  if (runtime && !runtime.localNodeId) {
+    runtime.localNodeId = localIdentity.nodeId;
+  }
+  if (runtime?.fleetSupervisor && typeof runtime.fleetSupervisor.deps === "object" && runtime.fleetSupervisor.deps) {
+    const fleetDeps = runtime.fleetSupervisor.deps;
+    if (typeof fleetDeps.getCodingStore !== "function") fleetDeps.getCodingStore = runtime.getCodingStore;
+    if (typeof fleetDeps.getCodingDirectRunner !== "function") fleetDeps.getCodingDirectRunner = runtime.getCodingDirectRunner;
+    if (typeof fleetDeps.getCodingWriteRouter !== "function") fleetDeps.getCodingWriteRouter = runtime.getCodingWriteRouter;
+    if (typeof fleetDeps.getCodingChatQueue !== "function") fleetDeps.getCodingChatQueue = runtime.getCodingChatQueue;
+    if (typeof fleetDeps.getLocalNodeId !== "function") fleetDeps.getLocalNodeId = runtime.getLocalNodeId;
+  }
+  const codingRoute = createCodingRoute({
+    store: lazyCodingStore,
+    dataDir,
+    cronJobsPath: path.join(dataDir, "cron", "jobs.json"),
+    leaseManager: {
+      get: (...a) => getCodingLeases().get(...a),
+      acquire: (...a) => getCodingLeases().acquire(...a),
+      renew: (...a) => getCodingLeases().renew(...a),
+      assertValid: (...a) => getCodingLeases().assertValid(...a),
+      release: (...a) => getCodingLeases().release(...a),
+      listActive: (...a) => getCodingLeases().listActive(...a),
+      get defaultTtlMs() { return getCodingLeases().defaultTtlMs; },
+      get now() { return getCodingLeases().now; }
+    },
+    approvalStore: {
+      list: (...a) => getCodingApprovals().list(...a),
+      resolve: (...a) => getCodingApprovals().resolve(...a),
+      invalidateByIds: (...a) => getCodingApprovals().invalidateByIds(...a),
+      invalidateForChat: (...a) => getCodingApprovals().invalidateForChat(...a)
+    },
+    writeRouter: {
+      hasRunner: (...a) => getCodingWriteRouter().hasRunner(...a),
+      sendTurn: (...a) => getCodingWriteRouter().sendTurn(...a),
+      interruptActiveTurn: (...a) => getCodingWriteRouter().interruptActiveTurn(...a)
+    },
+    chatQueue: {
+      list: (...a) => getCodingChatQueue().list(...a),
+      enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
+      edit: (...a) => getCodingChatQueue().edit(...a),
+      remove: (...a) => getCodingChatQueue().remove(...a),
+      sendNow: (...a) => getCodingChatQueue().sendNow(...a),
+      drain: (...a) => getCodingChatQueue().drain(...a)
+    },
+    directRunner: {
+      status: (...a) => getCodingDirectRunner().status(...a),
+      startChat: (...a) => getCodingDirectRunner().startChat(...a),
+      enableNode: (...a) => getCodingDirectRunner().enableNode(...a),
+      isNodeAllowed: (...a) => getCodingDirectRunner().isNodeAllowed(...a),
+      takeoverChat: (...a) => getCodingDirectRunner().takeoverChat(...a)
+    },
+    browserBroker: new Proxy({}, {
+      get(_target, prop) {
+        const target = getCodingBrowserBroker();
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    }),
+    authBroker: new Proxy({}, {
+      get(_target, prop) {
+        const target = getCodingAuthBroker();
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    }),
+    nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+    nodeRegistry,
+    supervisorStore: () => runtime.agentHost?.store ?? channels?.agentHost?.store ?? null,
+    fleetSupervisor: () => runtime.fleetSupervisor ?? null,
+    localHostNodeId: () => localIdentity.nodeId,
+    importerOptions: () => options.codingImporterOptions ?? {},
+    failoverCallbacks: () => {
+      if (typeof options.codingFailoverCallbacks === "function") return options.codingFailoverCallbacks();
+      if (options.codingFailoverCallbacks && typeof options.codingFailoverCallbacks === "object") return options.codingFailoverCallbacks;
+      const bridge = getCodingPaseoBridge();
+      return bridge ? bridge.createFailoverCallbacks() : {};
+    }
+  });
+  const nodeReconnect = options.nodeReconnect ?? new NodeReconnectManager({
+    mainNodeId: localIdentity.nodeId,
+    nodeRegistry
+  });
   let localCapabilityCache = [];
   const capabilityFacade = {
     list(capabilityId) {
@@ -187,7 +526,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         : localCapabilityCache;
       const local = localCapabilities.length ? [{
         nodeId: localIdentity.nodeId,
-        name: localIdentity.name || "This Mac",
+        // Never "This Mac" by default: on a Linux main that label made "this
+        // Mac" resolve to the hub instead of the owner's laptop.
+        name: localIdentity.name || `${os.hostname() || "This computer"} (main)`,
         capabilities: localCapabilities,
         local: true,
         seenAt: new Date().toISOString()
@@ -255,9 +596,48 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     || process.env.OPENAGI_ALLOW_INSECURE_NODE_RELAY === "1";
 
   const events = new EventEmitter();
-  const g2Proactive = new G2Proactive({ dir: path.join(dataDir, "g2-proactive"), runtime });
+  const proactiveNow = typeof options.proactiveNow === "function" ? options.proactiveNow : () => Date.now();
+  const hubProactiveGuard = createHubProactiveGuard({
+    getPreferences: () => runtime.fleetSupervisor?.getState?.()?.preferences ?? {},
+    getRecentMessages: getSupervisorChatMessages,
+    getModelProvider: () => runtime.agentHost?.modelProvider ?? channels?.agentHost?.modelProvider ?? null,
+    getLastPostedAtMs: () => Math.max(
+      Date.parse(runtime.fleetSupervisor?.store?.lastProactiveChatAt?.() ?? "") || 0,
+      latestProactiveMessageAtMs(getSupervisorChatMessages(), { nowMs: proactiveNow() })
+    ),
+    getLastOwnerAckAtMs: () => Math.max(
+      Number(runtime.fleetSupervisor?.lastOwnerAckAtMs) || 0,
+      Date.parse(runtime.fleetSupervisor?.state?.lastOwnerAckAt ?? "") || 0,
+      Date.parse(runtime.fleetSupervisor?.store?.lastOwnerAckAt?.() ?? "") || 0
+    ),
+    getResolvedDecisionKeys: () => runtime.fleetSupervisor?.store?.resolvedDecisionKeys?.() ?? null,
+    getQuietHours: () => {
+      if (options.proactiveQuietHours !== undefined) return options.proactiveQuietHours;
+      if (String(process.env.OPENAGI_PROACTIVE_QUIET_HOURS ?? "").trim().toLowerCase() === "off") return null;
+      const sup = runtime.fleetSupervisor;
+      if (sup?.proactiveRespectQuietHours === false || sup?.config?.proactiveRespectQuietHours === false) return null;
+      const supQuiet = sup?.proactiveQuietHours ?? sup?.config?.notify?.quietHours;
+      if (supQuiet !== undefined && supQuiet !== null) return supQuiet;
+      return runtime.outreachConfig?.quietHours ?? sup?.config?.limits?.quietHours ?? FLEET_DEFAULTS.quietHours;
+    },
+    getTimeZone: () => options.proactiveTimeZone
+      ?? runtime.fleetSupervisor?.proactiveTimeZone
+      ?? resolveQuietTimeZone(runtime, runtime.fleetSupervisor?.config ?? null),
+    getMaxUnansweredProactive: (prefs) => {
+      if (options.maxUnansweredProactive !== undefined) return options.maxUnansweredProactive;
+      return prefs?.cadence === "detailed" ? 2 : 1;
+    },
+    failClosed: options.proactiveFailClosed ?? true,
+    onPosted: (atMs) => {
+      try { runtime.fleetSupervisor?.store?.recordProactiveChatAt?.(atMs); } catch { /* best-effort */ }
+    },
+    judgeProactiveUpdate: options.judgeProactiveUpdate ?? null,
+    now: proactiveNow
+  });
+  runtime.hubProactiveGuard = hubProactiveGuard;
+  const g2Proactive = new G2Proactive({ dir: path.join(dataDir, "g2-proactive"), dataDir, runtime });
   const evenAIAgent = channels?.g2 ? new EvenAIAgent(channels.g2) : null;
-  const g2LiveCues = channels?.g2 ? new G2LiveCues({ channel: channels.g2, runtime }) : null;
+  const g2LiveCues = channels?.g2 ? new G2LiveCues({ channel: channels.g2, runtime, history: (nodeId, consentId, windowMs) => g2Proactive.recentHistory(nodeId, consentId, windowMs) }) : null;
   let g2Requests = null;
   try { g2Requests = channels?.g2 ? new G2Requests({ channel: channels.g2, dir: path.join(dataDir, "g2-requests"),
     onCancel: async record => {
@@ -302,6 +682,81 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.setMaxListeners(50);
 
   const sseClients = new Set();
+  // Turns a paired phone named with its own request id, while they run: a
+  // repeat of the id attaches here instead of running the turn again.
+  // A running turn's stage or tool changed: devices showing that
+  // conversation reload its status (inFlight), so "working · using X" is
+  // live even when this device is not the one streaming the reply.
+  const liveTurns = new LiveTurns({
+    onChange: (sessionId) => {
+      const thread = sharedThreadForSession(sessionId);
+      if (thread) events.emit("conversation.updated", { thread, conversationId: sharedConversationForSession(sessionId) ?? "main", turns: true });
+    }
+  });
+  // How long an interrupt waits for the turn to stop before answering
+  // "stopping" (it is waiting on a running tool). Tests shorten it.
+  const interruptSettleMs = Number.isFinite(options.interruptSettleMs) ? options.interruptSettleMs : 4_000;
+  // The authority a queued message runs with: the transport's, re-minted
+  // only while its sender may still speak for the owner. A phone must still
+  // be an enrolled phone; an owner proxy (a node acting for the owner's Mac)
+  // must still be enrolled and hold its proxy grant; the owner's own local
+  // clients (no node) always may.
+  const mintQueuedPrincipal = (spec) => {
+    if (!spec || typeof spec.via !== "string") return null;
+    if (spec.via === "phone") {
+      return nodeRegistry.enrollment?.(spec.nodeId)?.platform === MOBILE_PLATFORM ? ownerPrincipal("phone", spec.nodeId) : null;
+    }
+    if (spec.nodeId && !(nodeRegistry.enrollment?.(spec.nodeId) && nodeRegistry.hasOwnerProxyGrant?.(spec.nodeId))) return null;
+    try { return ownerPrincipal(spec.via, spec.nodeId ?? null); } catch { return null; }
+  };
+  // Send Now / Send anyway: move one waiting message first and stop whatever
+  // runs now, whichever device sent that. The outcome is what interruptTurn
+  // confirmed ("next" when nothing was running).
+  const sendQueuedNext = async (sessionId, requestId, actor) => {
+    const moved = conversationQueue.moveToFront(sessionId, requestId, actor);
+    const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+    const outcome = moved.running && moved.running !== requestId
+      ? { ...await interruptTurn({ liveTurns, store, sessionId, requestId: moved.running, settleMs: interruptSettleMs }), interrupted: moved.running }
+      : { status: "next", interrupted: null };
+    conversationQueue.dispatch(sessionId);
+    return { outcome, item: moved.item };
+  };
+  // The hub's queue for each shared device conversation (conversation-queue.js).
+  // Every named turn a phone or the owner's Mac sends to a shared thread runs
+  // through it, in order, with the sender's authority.
+  const conversationQueue = new ConversationQueue({
+    dir: path.join(dataDir, "conversation-queues"),
+    liveTurns,
+    ...(Number.isFinite(options.queueHoldMs) ? { holdMs: options.queueHoldMs } : {}),
+    maxParallel: Number.isFinite(options.maxParallelSupervisorLanes) ? Math.max(1, Number(options.maxParallelSupervisorLanes)) : 3,
+    isParallelSession: (sessionId) => sharedThreadForSession(sessionId) === "supervisor",
+    classifyParallel: typeof options.classifyParallel === "function"
+      ? options.classifyParallel
+      : createDefaultParallelClassifier({ runtime }),
+    // The sender's authority is checked again when the message runs, not
+    // only when it was queued: a device unpaired (or an owner proxy revoked)
+    // while its message waited, or across a restart, never runs it.
+    // The queue can dispatch while AgentHost still runs a turn it does not
+    // hold (no requestId, or a G2 turn), so the check runs again when
+    // AgentHost actually starts this one (`authorize`).
+    startTurn: (item, hooks) => {
+      if (!channels) return Promise.reject(Object.assign(new Error("agent host disabled"), { code: "agent-host-disabled" }));
+      const authorize = () => {
+        const principal = item.principal ? mintQueuedPrincipal(item.principal) : null;
+        if (item.principal && !principal) {
+          throw Object.assign(new Error("The device that sent this message is no longer paired."), { code: "SENDER_UNPAIRED" });
+        }
+        return principal;
+      };
+      try { authorize(); } catch (error) { return Promise.reject(error); }
+      return channels.handleLocalMessage(item.body, { ...hooks, authorize, parallel: hooks?.parallel === true });
+    },
+    mintPrincipal: (spec) => mintQueuedPrincipal(spec),
+    onChange: ({ sessionId, revision }) => {
+      const thread = sharedThreadForSession(sessionId);
+      if (thread) events.emit("conversation.updated", { thread, conversationId: sharedConversationForSession(sessionId) ?? "main", queueRevision: revision });
+    }
+  });
   function broadcast(event, data) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of sseClients) {
@@ -314,6 +769,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("tunnel", (data) => broadcast("tunnel", data));
   events.on("replay", (data) => broadcast("replay", data));
   events.on("skill-candidate", (data) => broadcast("skill-candidate", data));
+  events.on("pair-phone-requested", (data) => broadcast("pair-phone-requested", data));
+  let lastPairPromptAtMs = 0;
   events.on("miner-result", (data) => broadcast("miner-result", data));
   events.on("cron-catchup", (data) => broadcast("cron-catchup", data));
   events.on("cron-job-timeout", (data) => broadcast("cron-job-timeout", data));
@@ -364,6 +821,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("computer-use", (data) => broadcast("computer-use", data));
   events.on("outreach", (data) => broadcast("outreach", data));
   events.on("outreach-resolved", (data) => broadcast("outreach-resolved", data));
+  events.on("coding-event", (data) => broadcast("coding-event", data));
+  events.on("coding-queue", (data) => broadcast("coding-queue", data));
+  events.on("coding-approval", (data) => broadcast("coding-approval", data));
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));
   events.on("coding-agents", (data) => broadcast("coding-agents", data));
   events.on("fleet", (data) => broadcast("fleet", data));
@@ -372,6 +832,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // it, tells the other devices to reload that thread's history.
   const unobserveSharedThreads = [...new Set([runtime.agentHost?.store, channels?.agentHost?.store, channels?.g2?.agentHost?.store].filter(Boolean))]
     .map(store => observeSharedThreads(store, data => events.emit("conversation.updated", data)));
+  // Messages that were waiting when the hub last stopped run now.
+  try { conversationQueue.restore(); } catch (error) { console.error(`[openagi] conversation queue restore failed: ${error?.message ?? error}`); }
 
   // Expose the bus to runtime subsystems (pattern miner, session miner) so
   // they can emit "skill-candidate" without holding a reference to this
@@ -384,14 +846,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   if (runtime.bindOutreachEvents) runtime.bindOutreachEvents(runtime.events);
 
   // Paired iPhones' push registrations (POST /mobile/push), and the sender
-  // that turns fleet changes into sealed Live Activity updates and alerts.
+  // that turns fleet changes into sealed Live Activity updates and alerts,
+  // and pending approvals into Approve/Deny alerts.
   // Registrations are stored even with sending off, so turning it on later
   // needs no re-pairing.
   const mobilePushStore = new MobilePushStore({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
-  const mobilePush = runtime.fleetSupervisor && process.env.OPENAGI_PUSH !== "0"
+  const mobilePush = (runtime.fleetSupervisor || runtime.pendingActions) && process.env.OPENAGI_PUSH !== "0"
     ? new MobilePush({
         store: mobilePushStore,
-        supervisor: runtime.fleetSupervisor,
+        supervisor: runtime.fleetSupervisor ?? null,
+        pendingActions: runtime.pendingActions ?? null,
         events: runtime.events,
         relayUrl: process.env.OPENAGI_PUSH_RELAY || undefined,
         ...(options.pushFetch ? { fetch: options.pushFetch } : {})
@@ -660,7 +1124,35 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   }
 
+  async function deliverScheduledContinuation(action, invokeResult) {
+    const claim = runtime.pendingActions?.claimContinuation?.(action.id, { maxAttempts: 1, allowFailedExecution: true });
+    if (!claim) return;
+    try {
+      await runtime.resumeScheduledRun(action, invokeResult);
+      runtime.pendingActions.finishContinuation(action.id, { deliveryId: claim.deliveryId, delivered: true });
+    } catch (error) {
+      logAgentFailure(error, { sessionId: action.context?.sessionId });
+      // One attempt only: the resumed turn may already have run tools.
+      runtime.pendingActions.finishContinuation(action.id, {
+        deliveryId: claim.deliveryId, delivered: false, terminal: true, error: "scheduled continuation failed"
+      });
+      runtime.noticeScheduledRun?.({ id: action.context?.scheduledJobId, name: action.context?.scheduledJobName }, `Approved "${action.summary}", but the scheduled run could not finish.`);
+    }
+  }
+
   function queueApprovalContinuation(action, invokeResult, { resetFailed = false } = {}) {
+    if (action?.context?.scheduledJobId && action.toolName !== "start_computer_use_session" && action.context.sessionId && runtime.resumeScheduledRun) {
+      // A failed approved tool still resumes the run, so it can report the
+      // failure and finish; the tool itself is not retried.
+      const continuation = runtime.pendingActions?.prepareContinuation?.(action.id, {
+        requestId: "approval_" + action.id,
+        sessionId: action.context.sessionId,
+        allowFailedExecution: true
+      });
+      if (!continuation) return null;
+      if (continuation.status === "pending") deliverScheduledContinuation(action, invokeResult).catch(() => {});
+      return { status: continuation.status === "delivered" ? "delivered" : "queued", sessionId: action.context.sessionId };
+    }
     if (
       action?.toolName !== "start_computer_use_session"
       || !invokeResult?.ok
@@ -715,6 +1207,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let closing = false;
   let tickerHandle = null;
   let heartbeatHandle = null;
+  let paseoDeltaSyncHandle = null;
   let nodeControlWorker = null;
   let computerExecutor = null;
   let imessageNodeCapability = null;
@@ -773,15 +1266,88 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return selfFixNode.execute({ capability: "self-fix", operation, payload });
     }
   };
+  let localFilesNode = null;
+  let selfUpdateCapability = null;
+  let codingImportCapability = null;
+  let codingDirectCapability = null;
+
+  runtime.isBusyForRestart = () => Boolean(codingWriteRouter?.inFlightRequests?.size > 0);
+
+  const runFleetUpdate = async ({ action = "check", includeNodes = false, scheduleLocalRestart = false } = {}) => {
+    const op = action === "apply" ? "apply" : "check";
+    const { checkForUpdate, applyUpdate } = await import("./self-update.js");
+    const nodeResults = [];
+    if (includeNodes && typeof runtime.nodeCapabilities?.list === "function") {
+      const peers = runtime.nodeCapabilities.list("self-update") ?? [];
+      await Promise.all(peers.map(async (peer) => {
+        try {
+          const out = await runtime.nodeCapabilities.dispatch(
+            peer.nodeId,
+            "self-update",
+            op,
+            {},
+            { timeoutMs: 120_000 }
+          );
+          nodeResults.push({ nodeId: peer.nodeId, name: peer.name ?? null, ...(out && typeof out === "object" ? out : { result: out }) });
+        } catch (err) {
+          nodeResults.push({ nodeId: peer.nodeId, name: peer.name ?? null, ok: false, updated: false, error: String(err?.message ?? err).slice(0, 200) });
+        }
+      }));
+    }
+    const localResult = op === "apply" ? await applyUpdate() : await checkForUpdate();
+    if (op === "apply" && scheduleLocalRestart && localResult?.updated && !localResult?.restartRequired) {
+      runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: localResult.from, to: localResult.to, restartRequired: false });
+      const t = setTimeout(() => process.exit(0), 500);
+      t.unref?.();
+    }
+    return includeNodes ? { ...localResult, nodes: nodeResults } : localResult;
+  };
+  runtime.fleetUpdateHosts = runFleetUpdate;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
     if (codingNodeEnabledHere()) {
       providers.set(CODING_CAPABILITY, codingNodeProvider());
+      codingImportCapability ??= createCodingImportCapability({
+        hostNodeId: localIdentity.nodeId,
+        ...(options.codingImporterOptions ?? {})
+      });
+      providers.set(CODING_IMPORT_CAPABILITY_ID, codingImportCapability);
+      providers.set(CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability({
+        hostNodeId: localIdentity.nodeId
+      }));
+      codingDirectCapability ??= createCodingDirectCapability({
+        hostNodeId: localIdentity.nodeId,
+        dataDir,
+        ...(options.codingDirectOptions ?? {})
+      });
+      providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
+    }
+    if (
+      options.nodeControlEnabled !== false
+      && (isSupervisedLinuxService() || process.env.OPENAGI_SELF_UPDATE_CAPABILITY === "1" || process.env.OPENAGI_FLEET_SUPERVISOR === "1")
+    ) {
+      selfUpdateCapability ??= createSelfUpdateCapability({
+        onUpdated: (result) => {
+          runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: result.from, to: result.to, restartRequired: Boolean(result.restartRequired), via: "node-control" });
+          if (result.updated && !result.restartRequired) {
+            const t = setTimeout(() => process.exit(0), 400);
+            t.unref?.();
+          }
+        }
+      });
+      providers.set("self-update", selfUpdateCapability);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
       providers.set("fleet-supervisor", createFleetCapability(runtime.fleetSupervisor));
+    }
+    // Owner-approved file handoff from this computer (local-files-capability.js):
+    // on by default on a Mac, under ~/Downloads, ~/Desktop and ~/Documents;
+    // elsewhere only when OPENAGI_HANDOFF_ROOTS names folders to share.
+    if (options.localFilesCapability || process.platform === "darwin" || process.env.OPENAGI_HANDOFF_ROOTS) {
+      localFilesNode ??= options.localFilesCapability ?? createLocalFilesCapability({ outboxDir: path.join(dataDir, "handoff-outbox") });
+      providers.set(LOCAL_FILES_CAPABILITY, localFilesNode);
     }
     if (computerUseEnabledHere()) {
       computerExecutor ??= options.computerExecutor ?? createConfiguredComputerExecutor();
@@ -947,8 +1513,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const nodeScopedRoute = method === "POST" && [
         "/nodes/heartbeat", "/nodes/control/poll", "/nodes/control/result", "/nodes/revoke",
         "/nodes/capture-memory", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"
-      ].includes(pathname);
-      const sharedHistoryRoute = method === "GET" && sharedHistoryThread(pathname) !== null;
+      ].includes(pathname)
+        || isNodeReconnectRequestRoute(method, pathname)
+        || isNodeReconnectNodeRoute(method, pathname);
+      const sharedHistoryRoute = method === "GET" && (sharedHistoryThread(pathname) !== null || sharedTurnsThread(pathname) !== null);
       const nodeClientRoute = (method === "GET" && ["/nodes", "/tasks", "/integrations/status"].includes(pathname))
         || (method === "POST" && pathname === "/message") || sharedHistoryRoute;
       const headerNodeId = typeof req.headers["x-openagi-node-id"] === "string"
@@ -978,7 +1546,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         || isMobileRouteAllowed(method, pathname);
       const mobileNodeRoute = requestEnrollment?.platform === MOBILE_PLATFORM
         && isMobileRouteAllowed(method, pathname);
-      const ownerProxyRoute = isMobileRouteAllowed(method, pathname)
+      const ownerProxyFleetRoute = typeof pathname === "string"
+        && pathname.startsWith("/fleet/api/")
+        && !pathname.includes("..")
+        && !pathname.includes("//")
+        && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform);
+      const ownerProxyRoute = (isMobileRouteAllowed(method, pathname) || ownerProxyFleetRoute)
+        && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
+      // A paired computer may ask main for a G2 code only with the owner-proxy
+      // grant main recorded at owner-authenticated pairing. Its operational
+      // token, a phone, or a pair of glasses never qualifies.
+      const g2CodeRequest = method === "POST" && pathname === "/nodes/g2/enrollment-code";
+      const g2CodeIssuer = g2CodeRequest && Boolean(requestNodeId)
+        && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform)
+        && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
+      const workbenchSyncRequest = pathname === "/integrations/workbench/status"
+        || (method === "POST" && (pathname === "/integrations/workbench/auth" || pathname === "/integrations/workbench/disconnect"));
+      const workbenchOwnerProxy = workbenchSyncRequest && Boolean(requestNodeId)
+        && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform)
         && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
       // On an authenticated main, operational node routes accept ONLY the
       // credential enrolled for this stable node id. A main-wide dashboard
@@ -1025,16 +1610,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Shared workspace requests belong to main, including requests from a
       // phone using this worker as its reachable gateway. Main validates the
       // original scoped credential. Never grant this worker broader scopes.
-      const gatewayOwnerAuthenticated = checkAuth(req, url, getAuthToken()).ok;
+      const gatewayAuthToken = getAuthToken();
+      const gatewayOwnerAuthenticated = checkAuth(req, url, gatewayAuthToken).ok;
+      const gatewayOwnerBearerAuthenticated = Boolean(gatewayAuthToken && scopedBearer && checkAuth(
+        { headers: { authorization: req.headers.authorization } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      const gatewayCookieAuthenticated = Boolean(gatewayAuthToken && req.headers.cookie && checkAuth(
+        { headers: { cookie: req.headers.cookie } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      const gatewayLocalActor = resolveFleetRequestActor(req, {
+        cookieAuthenticated: gatewayCookieAuthenticated,
+        ownerTokenAuthenticated: gatewayOwnerBearerAuthenticated,
+        hasQueryToken: Boolean(url.searchParams.get("token")),
+        authEnabled: Boolean(gatewayAuthToken)
+      });
       if (routeMainData(req, res, url, {
         // An embedded phone owns its workspace. Even a migrated data directory
         // with an old worker pairing must never route local tasks or decisions
         // to a remote main. Desktop workers keep forwarding as before.
         pairing: mobileProfile ? null : readNodeConfig(dataDir), identity: localIdentity,
         ownerAuthenticated: gatewayOwnerAuthenticated,
-        ownerBearerAuthenticated: Boolean(getAuthToken() && scopedBearer && checkAuth(
-          { headers: { authorization: req.headers.authorization } }, new URL("/", url), getAuthToken()
-        ).ok),
+        ownerBearerAuthenticated: gatewayOwnerBearerAuthenticated,
+        localActor: gatewayLocalActor,
         allowInsecureRemote: allowInsecureNodeRelay
       })) return;
 
@@ -1045,6 +1642,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (!isPublicRoute(pathname) && !setupBypass) {
         const auth = nodeScopedRoute
           ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: "missing or invalid scoped node credential" }
+          : g2CodeRequest && requestNodeId
+            ? { ok: g2CodeIssuer, reason: "this computer is not authorized by the main owner to request glasses codes" }
+          : workbenchSyncRequest && requestNodeId
+            ? { ok: workbenchOwnerProxy, reason: "this computer is not authorized by the main owner to sync Workbench auth" }
           : (nodeClientRoute || mobileNodeRoute || ownerProxyRoute) && requestNodeId
             ? { ok: nodeScopedAuth, reason: "missing or invalid scoped node credential" }
             : checkAuth(req, url, getAuthToken());
@@ -1088,11 +1689,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Setup wizard handlers — work both during first-run (auth-bypassed)
       // and after-auth (so users can re-edit env from the dashboard's Settings).
       if (method === "GET" && pathname === "/setup") {
-        // Re-runs prefill from the live env: the existing auth token is
-        // KEPT (a re-run used to silently rotate it on save), provider/
-        // model/budget show their current values, and already-set secrets
-        // get a "saved" marker instead of looking unconfigured.
-        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env }), extraCookies);
+        // Re-runs prefill from live env AND persisted Supervisor preferences so
+        // reopening /setup to change a model never overwrites choices made in
+        // the web or Mac controls. Recommended defaults apply to fresh setup.
+        let existingFleet = null;
+        if (!setupActive) {
+          try {
+            if (typeof runtime.fleetSupervisor?.getState === "function") {
+              const fleetState = runtime.fleetSupervisor.getState();
+              existingFleet = { mode: fleetState?.mode ?? null, preferences: fleetState?.preferences ?? null };
+            } else if (dataDir) {
+              const fleetDir = path.join(dataDir, "fleet");
+              if (fsSync.existsSync(path.join(fleetDir, "state.json"))) {
+                const { FleetStore } = await import("./fleet/store.js");
+                const fleetStore = new FleetStore({ dir: fleetDir });
+                existingFleet = { mode: fleetStore.mode, preferences: fleetStore.preferences() };
+              }
+            }
+          } catch { /* fallback to existingEnv */ }
+        }
+        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env, existingFleet }), extraCookies);
       }
       if (method === "GET" && pathname === "/setup/status") {
         return sendJson(res, 200, { onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"), availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected" });
@@ -1101,7 +1717,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const body = await readJson(req);
         if (body.setupModel === true) {
           const choice = body.OPENAGI_PROVIDER;
-          if (!["anthropic", "openai", "local", "on-device", "chatgpt"].includes(choice)) {
+          if (!["anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local", "on-device"].includes(choice)) {
             return sendJson(res, 400, { error: "Choose a model provider." });
           }
           const required = { anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", local: "OPENAGI_LOCAL_MODEL" }[choice];
@@ -1116,8 +1732,106 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           throw error;
         }
         try {
+          if (body.OPENAGI_DAILY_USD_LIMIT !== undefined && runtime.budget?.setDailyLimit) {
+            const parsedLimit = Number.parseFloat(String(body.OPENAGI_DAILY_USD_LIMIT));
+            if (Number.isFinite(parsedLimit) && parsedLimit >= 0.5 && parsedLimit <= 10000) {
+              runtime.budget.setDailyLimit(parsedLimit);
+            }
+          }
+          // Apply wizard Supervisor autonomy choices to persisted fleet mode
+          // and preferences immediately (not just the env default, which stored
+          // preferences override on existing installations).
+          const rawFleetMode = body.OPENAGI_FLEET_MODE !== undefined
+            ? String(body.OPENAGI_FLEET_MODE).trim().toLowerCase()
+            : "";
+          const wizardFleetMode = ["observe", "propose", "auto"].includes(rawFleetMode) ? rawFleetMode : null;
+          let wizardAutoApprove = null;
+          if (body.OPENAGI_SUPERVISOR_AUTO_APPROVE !== undefined) {
+            const rawAuto = String(body.OPENAGI_SUPERVISOR_AUTO_APPROVE).trim().toLowerCase();
+            if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
+            else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
+          }
+          const { CADENCE_MODES, DEFAULT_NUDGE_MODES, applyPreferencePatch, parseAutoSlicesEnv } = await import("./fleet/preferences.js");
+          const wizardAutoSlices = body.OPENAGI_SUPERVISOR_AUTO_SLICES !== undefined
+            ? parseAutoSlicesEnv(body.OPENAGI_SUPERVISOR_AUTO_SLICES)
+            : null;
+          const rawCadence = body.OPENAGI_SUPERVISOR_CADENCE !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
+            : "";
+          const wizardCadence = CADENCE_MODES.includes(rawCadence) ? rawCadence : null;
+          const rawNudges = body.OPENAGI_SUPERVISOR_NUDGES !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
+            : "";
+          const wizardNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : null;
+          const prefPatch = {};
+          if (wizardAutoApprove !== null) prefPatch.autoApprove = wizardAutoApprove;
+          if (wizardAutoSlices) prefPatch.autoSlices = wizardAutoSlices;
+          if (wizardCadence) prefPatch.cadence = wizardCadence;
+          if (wizardNudges) prefPatch.defaultPermittedNudges = wizardNudges;
+          const hasPrefPatch = Object.keys(prefPatch).length > 0;
+          if (wizardFleetMode || hasPrefPatch) {
+            if (runtime.fleetSupervisor) {
+              if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
+              }
+              if (hasPrefPatch && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences(prefPatch));
+              }
+            } else if (dataDir) {
+              const { FleetStore } = await import("./fleet/store.js");
+              const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
+              if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
+              if (hasPrefPatch) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), prefPatch));
+              }
+            }
+          }
+          if (body.OPENAGI_VOICE !== undefined) {
+            const rawVoice = String(body.OPENAGI_VOICE).trim().toLowerCase();
+            if (["0", "false", "no", "off"].includes(rawVoice)) {
+              voiceRelay?.disconnectAll?.("Voice was turned off during setup.");
+            }
+          }
+          if (body.OPENAGI_WORD_OF_MODEL !== undefined && runtime.mcp) {
+            const rawWom = String(body.OPENAGI_WORD_OF_MODEL).trim().toLowerCase();
+            if (["0", "false", "no", "off"].includes(rawWom)) {
+              await runtime.mcp.disconnect?.("word-of-model").catch(() => {});
+              const { MCP_CATALOG } = await import("./mcp-catalog.js");
+              const womEntry = MCP_CATALOG.find((e) => e.id === "word-of-model");
+              if (womEntry?.register && runtime.mcp.servers?.has?.("word-of-model")) {
+                try {
+                  runtime.mcp.registerServer({
+                    name: "word-of-model",
+                    ...womEntry.register,
+                    blockedTools: Array.isArray(womEntry.register.blockedTools) ? [...womEntry.register.blockedTools] : [],
+                    trustLevel: "untrusted",
+                    enabled: false
+                  });
+                } catch { /* ignore persistence errors */ }
+              }
+            } else if (["1", "true", "yes", "on"].includes(rawWom)) {
+              const existingWom = runtime.mcp.servers?.get?.("word-of-model");
+              if (existingWom && existingWom.enabled === false) {
+                const { MCP_CATALOG } = await import("./mcp-catalog.js");
+                const womEntry = MCP_CATALOG.find((e) => e.id === "word-of-model");
+                if (womEntry?.register) {
+                  try {
+                    runtime.mcp.registerServer({
+                      name: "word-of-model",
+                      ...womEntry.register,
+                      blockedTools: Array.isArray(womEntry.register.blockedTools) ? [...womEntry.register.blockedTools] : [],
+                      trustLevel: existingWom.trustLevel ?? "untrusted",
+                      enabled: true
+                    });
+                  } catch { /* ignore persistence errors */ }
+                }
+              } else {
+                ensureDefaultMcpServers(runtime.mcp, { env: { ...process.env, OPENAGI_WORD_OF_MODEL: "1" } });
+              }
+            }
+          }
           const { createModelProvider } = await import("./model-provider.js");
-          if (runtime.agentHost && Object.keys(body).some(key => /^(OPENAGI_PROVIDER|ANTHROPIC_|OPENAI_|OPENAGI_LOCAL_)/.test(key))) {
+          if (runtime.agentHost && Object.keys(body).some(key => /^(OPENAGI_PROVIDER|OPENAGI_FALLBACK_PROVIDERS|OPENAGI_PROXY_UNMETERED|OPENAGI_DAILY_USD_LIMIT|ANTHROPIC_|OPENAI_|CLAUDE_CLI_|CODEX_CLI_|OPENAGI_LOCAL_)/.test(key))) {
             runtime.agentHost.modelProvider = createModelProvider({ budgetGuard: runtime.budget });
           }
         } catch { /* swallow */ }
@@ -1139,7 +1853,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         let provider = runtime.agentHost?.modelProvider;
         const preference = (body.setupModel === true ? String(body.OPENAGI_PROVIDER || "") : process.env.OPENAGI_PROVIDER || "auto").toLowerCase();
         if (body.setupModel === true) {
-          if (!["anthropic", "openai", "local", "on-device", "chatgpt"].includes(preference)) {
+          if (!["anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local", "on-device"].includes(preference)) {
             return sendJson(res, 400, { ok: false, error: "Choose a model provider." });
           }
           const value = key => String(body[key] ?? "").trim() || process.env[key] || undefined;
@@ -1148,13 +1862,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           const { createModelProvider } = await import("./model-provider.js");
           // Verify a candidate without changing live credentials or the provider
           // used by existing chats and background jobs. Mobile fallback is off.
-          provider = createModelProvider({ preferred: preference, mobile: false, budgetGuard: runtime.budget,
-            anthropic: { apiKey: value("ANTHROPIC_API_KEY"), model: value("ANTHROPIC_MODEL") },
+          provider = createModelProvider({ preferred: preference, mobile: false, failover: false, budgetGuard: runtime.budget,
+            anthropic: { apiKey: value("ANTHROPIC_API_KEY"), model: value("ANTHROPIC_MODEL"), baseUrl: value("ANTHROPIC_BASE_URL") },
             openai: { apiKey: value("OPENAI_API_KEY"), model: value("OPENAI_MODEL"), baseUrl: value("OPENAI_BASE_URL") },
             local: { apiKey: value("OPENAGI_LOCAL_API_KEY"), model: value("OPENAGI_LOCAL_MODEL"), baseUrl: value("OPENAGI_LOCAL_BASE_URL") }
           });
         }
-        const kind = providerKind(provider?.primary ?? provider);
+        const kind = providerKind(unwrapProvider(provider));
         if (!provider || kind === "none" || !provider.isConfigured?.() || (preference !== "auto" && kind !== preference)) {
           return sendJson(res, 400, { ok: false, error: "Connect the selected model before continuing. A fallback response is not a model connection." });
         }
@@ -1236,20 +1950,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const content = String(body?.content ?? "").trim();
         if (!content) return sendJson(res, 400, { error: "content required" });
         const importance = body.importance ?? "normal";
+        // standing: the owner's standing rule for the Supervisor (see
+        // owner-guidance.js), locked like a correction until corrected.
+        const standing = body.standing === true && (body.scope ?? "main") === "main";
         const item = runtime.memory.remember(
           {
             source: body.source ?? "import",
             scope: body.scope ?? "main",
             content,
-            tags: ["import", ...(Array.isArray(body.tags) ? body.tags : [])],
-            risk: importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45,
-            specificity: 0.7,
+            tags: ["import", ...(standing ? [OWNER_RULE_TAG] : []), ...(Array.isArray(body.tags) ? body.tags : [])],
+            risk: standing || importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45,
+            specificity: standing ? 0.85 : 0.7,
             repetition: 0.4,
-            novelty: 0.5
+            novelty: 0.5,
+            ...(standing ? { locked: true, metadata: { userAuthored: true, ownerRule: true, ownerRuleAt: new Date().toISOString(), channel: "dashboard" } } : {})
           },
-          { source: "memory-import", strength: importance === "high" ? 0.85 : 0.6 }
+          { source: "memory-import", strength: standing ? 1 : importance === "high" ? 0.85 : 0.6 }
         );
-        return sendJson(res, 200, { id: item.id, tier: item.tier });
+        return sendJson(res, 200, { id: item.id, tier: item.tier, ...(standing ? { standing: true } : {}) });
       }
       if (method === "POST" && /^\/memory\/[^/]+\/correct$/.test(pathname)) {
         const id = decodeURIComponent(pathname.slice("/memory/".length, -"/correct".length));
@@ -1271,7 +1989,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           content: correction,
           scope: current.scope ?? "main",
           source: "dashboard-correction",
-          metadata: { userAuthored: true, channel: "dashboard" }
+          // The owner's own correction: if it inherits the rule tag, it is
+          // still the owner's rule (see isOwnerRule).
+          metadata: { userAuthored: true, ownerRule: true, ownerRuleAt: new Date().toISOString(), channel: "dashboard" }
         });
         return sendJson(res, 200, {
           id: result.item.id,
@@ -1294,7 +2014,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "GET" && pathname === "/sessions") return sendJson(res, 200, runtime.agentHost?.store.listSessions() ?? []);
       if (method === "GET" && pathname.startsWith("/sessions/")) {
         const id = decodeURIComponent(pathname.slice("/sessions/".length));
-        return sendJson(res, 200, runtime.agentHost?.store.getSession(id) ?? { error: "agent-host-disabled" });
+        const session = runtime.agentHost?.store.getSession(id);
+        return sendJson(res, 200, session ? withLiveApprovalStatus(session, runtime.pendingActions) : { error: "agent-host-disabled" });
       }
       if (method === "GET" && pathname === "/agent-host") return sendJson(res, 200, runtime.agentHost?.status() ?? { enabled: false });
       if (method === "POST" && /^\/nodes\/[^/]+\/revoke$/.test(pathname)) {
@@ -1323,6 +2044,57 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 400, { error: error.message });
         }
       }
+      // Safe recovery for a node whose heartbeat reaches this main but whose
+      // desktop owner-proxy grant is missing or stale. The request is created
+      // with the target node's operational credential, and approval is only
+      // accepted from an enrolled mobile owner device on this same main.
+      if (isNodeReconnectRequestRoute(method, pathname)
+          || isNodeReconnectNodeRoute(method, pathname)
+          || isNodeReconnectMobileRoute(method, pathname)) {
+        res.setHeader("cache-control", "no-store");
+      }
+      if (isNodeReconnectRequestRoute(method, pathname)) {
+        const result = nodeReconnect.create(requestNodeId);
+        if (!result.ok) return sendJson(res, result.code === "unknown_node" ? 404 : 409, { error: result.code, message: result.message });
+        return sendJson(res, result.created ? 201 : 200, result.request);
+      }
+      if (method === "GET" && pathname === "/nodes/reconnect/requests") {
+        if (requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "mobile_approval_required", message: "Reconnect requests are reviewed from an enrolled owner phone." });
+        }
+        return sendJson(res, 200, { requests: nodeReconnect.listForMobile() });
+      }
+      if (isNodeReconnectMobileRoute(method, pathname) && pathname !== "/nodes/reconnect/requests") {
+        if (requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "mobile_approval_required", message: "Approve this request from an enrolled owner phone." });
+        }
+        const id = reconnectRequestId(pathname);
+        const result = pathname.endsWith("/approve")
+          ? nodeReconnect.approve(id, requestNodeId)
+          : nodeReconnect.deny(id, requestNodeId);
+        if (!result.ok) {
+          const status = result.code === "unknown_request" ? 404
+            : result.code === "request_expired" ? 410
+              : result.code === "mobile_approval_required" || result.code === "approver_must_differ" ? 403 : 409;
+          return sendJson(res, status, { error: result.code, message: result.message });
+        }
+        // Deliberately omit any credential. The target must fetch it with its
+        // own operational credential after the phone confirms approval.
+        return sendJson(res, 200, result.request);
+      }
+      if (isNodeReconnectNodeRoute(method, pathname)) {
+        const id = reconnectRequestId(pathname);
+        const result = method === "GET"
+          ? nodeReconnect.statusForNode(id, requestNodeId)
+          : nodeReconnect.acknowledge(id, requestNodeId);
+        if (!result.ok) {
+          const status = result.code === "unknown_request" ? 404
+            : result.code === "forbidden_node" ? 403
+              : result.code === "request_expired" ? 410 : 409;
+          return sendJson(res, status, { error: result.code, message: result.message });
+        }
+        return sendJson(res, 200, result.request);
+      }
       if (method === "GET" && pathname === "/phone-pairing") {
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("Referrer-Policy", "no-referrer");
@@ -1347,13 +2119,47 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 400, { error: `platform must be one of ${[...ENROLLABLE_PLATFORMS].join(", ")}` });
         }
         const issued = nodeEnrollment.issue(platform);
-        console.log(`[openagi] ${platformLabel(platform)} node enrollment code ${issued.code} (valid 30 min, single use)`);
+        console.log(`[openagi] ${platformLabel(platform)} node enrollment code issued (valid 30 min, single use)`);
         return sendJson(res, 200, {
           ...issued,
           publicUrl: getPublicUrl(),
           ...(platform === EVEN_G2_PLATFORM
             ? { transcriptionConfigured: channels?.g2?.status?.().transcriptionConfigured === true }
             : {})
+        });
+      }
+      if (g2CodeRequest) {
+        res.setHeader("cache-control", "no-store");
+        if (!mobileProfile && readNodeConfig(dataDir)?.remote) {
+          return sendJson(res, 409, { error: "not_main", message: "This computer is not the main. Request the code from the main OpenAGI." });
+        }
+        const body = await readJsonLimited(req, 1024).catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length > 0) {
+          return sendJson(res, 400, { error: "invalid_request", message: "This request takes no options." });
+        }
+        let origin;
+        try {
+          const configured = new URL(getPublicUrl());
+          if (configured.protocol !== "https:" || configured.username || configured.password
+              || configured.pathname !== "/" || configured.search || configured.hash) throw new Error("invalid");
+          origin = configured.origin;
+        } catch {
+          return sendJson(res, 409, {
+            error: "main_public_url_required",
+            message: "Your main has no exact HTTPS public address, so glasses could not reach it. Set OPENAGI_PUBLIC_URL on the main, then try again."
+          });
+        }
+        const issuedVia = requestNodeId ?? null;
+        const issued = nodeEnrollment.issue(EVEN_G2_PLATFORM, { ttlMs: DELEGATED_ENROLLMENT_CODE_TTL_MS, issuedVia });
+        const via = issuedVia ? nodeRegistry.enrollment(issuedVia)?.name ?? issuedVia : "the owner";
+        console.log(`[openagi] Even G2 enrollment code issued for ${via} (valid 10 min, single use)`);
+        return sendJson(res, 200, {
+          code: issued.code,
+          platform: EVEN_G2_PLATFORM,
+          expiresAt: issued.expiresAt,
+          publicUrl: origin,
+          main: { name: localIdentity.name ?? null },
+          transcriptionConfigured: channels?.g2?.status?.().transcriptionConfigured === true
         });
       }
       if (method === "POST" && pathname === "/nodes/g2/direct-token") {
@@ -1398,6 +2204,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           },
           capabilities: EVEN_G2_CAPABILITIES
         });
+      }
+      if (method === "POST" && pathname === "/nodes/enroll/prompt") {
+        // Unauthenticated native-app nudge asking the Mac desktop (which holds
+        // owner authority) to pop open its "Connect a phone" window. Never
+        // returns a code, token, or secret, and still enforces browser CSRF
+        // origin checks + a 15-second cooldown.
+        const origin = checkOrigin(req);
+        if (!origin.ok) {
+          return sendJson(res, 403, { error: "forbidden", reason: origin.reason });
+        }
+        const nowMs = Date.now();
+        const cooldownMs = 15_000;
+        if (lastPairPromptAtMs > 0 && nowMs - lastPairPromptAtMs < cooldownMs) {
+          const retryAfterSeconds = Math.max(1, Math.ceil((cooldownMs - (nowMs - lastPairPromptAtMs)) / 1000));
+          return sendJson(res, 429, { error: "rate_limited", retryAfterSeconds });
+        }
+        const body = await readJsonLimited(req, 4 * 1024).catch(() => ({}));
+        const rawName = typeof body?.deviceName === "string" ? body.deviceName : "";
+        const deviceName = rawName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60) || "iPhone";
+        lastPairPromptAtMs = nowMs;
+        events.emit("pair-phone-requested", {
+          deviceName,
+          requestedAt: new Date(nowMs).toISOString()
+        });
+        return sendJson(res, 200, { ok: true, prompted: true });
       }
       if (method === "POST" && pathname === "/nodes/enroll/exchange") {
         const body = await readJsonLimited(req, 16 * 1024).catch(() => ({}));
@@ -1449,7 +2280,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         nodeRegistry.enroll(nodeId, nodeToken, {
           platform,
           name,
-          capabilities: capabilitiesForPlatform(platform)
+          capabilities: capabilitiesForPlatform(platform),
+          enrolledVia: consumed.issuedVia
         });
         const enrollment = nodeRegistry.enrollment(nodeId);
         return sendG2NodeJson(res, 200, {
@@ -1587,10 +2419,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: "node must heartbeat before polling for control work" });
         }
         const timeoutMs = Math.max(1, Math.min(25_000, Number(body.timeoutMs) || 20_000));
-        const command = await nodeControlBroker.poll(body.nodeId, body.capabilities, {
+        const pollPromise = nodeControlBroker.poll(body.nodeId, body.capabilities, {
           timeoutMs,
           revocationsOnly: body.revocationsOnly === true
         });
+        codingChatQueue?.notifyHostOnline?.(body.nodeId);
+        const command = await pollPromise;
         return sendJson(res, 200, { command });
       }
       if (method === "POST" && pathname === "/nodes/control/result") {
@@ -1866,7 +2700,19 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/mobile/capabilities") {
         res.setHeader("Cache-Control", "no-store");
-        return sendJson(res, 200, { protocol: 1, imageAttachments: true, conversationCatalog: true });
+        // catchUp: GET /fleet/api/catch-up; cardActGuards: card acts take an
+        // idempotencyKey and the `expected` decision revision; outcomeAlerts:
+        // a phone may register outcomes: true for verified-outcome alerts.
+        return sendJson(res, 200, {
+          protocol: 1,
+          imageAttachments: true,
+          maxImageAttachments: MAX_MESSAGE_IMAGES,
+          maxImageMessageBodyBytes: MAX_IMAGE_MESSAGE_BODY,
+          conversationCatalog: true,
+          catchUp: true,
+          cardActGuards: true,
+          outcomeAlerts: true
+        });
       }
       if (method === "GET" && pathname === "/brief/today") {
         const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "5", 10);
@@ -1949,10 +2795,307 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (requestEnrollment?.platform === EVEN_G2_PLATFORM && url.searchParams.get("conversationId") && url.searchParams.get("conversationId") !== "main") return sendJson(res, 403, { error: "forbidden_node" });
         const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
         if (!store) return sendJson(res, 503, { error: "agent-host-disabled" });
+        const turnsThread = sharedTurnsThread(pathname);
+        if (turnsThread) {
+          // How each turn a client named stands, so a client reconnecting
+          // with sends it never heard back about resends only the ones main
+          // never took, one at a time, instead of all of them.
+          const ids = [...new Set(String(url.searchParams.get("ids") ?? "").split(",").filter(Boolean))];
+          if (ids.length < 1 || ids.length > 50 || ids.some((id) => !CLIENT_TURN_ID.test(id))) {
+            return sendJson(res, 400, { error: "invalid_ids", message: "ids must list 1 to 50 turn ids." });
+          }
+          const conversationId = url.searchParams.get("conversationId") ?? "main";
+          try {
+            const sessionId = sharedSessionId(turnsThread, conversationId);
+            return sendJson(res, 200, {
+              thread: turnsThread, conversationId,
+              active: liveTurns.list(sessionId),
+              turns: turnStates({ store, liveTurns, queue: conversationQueue, sessionId, requestIds: ids })
+            });
+          } catch (error) {
+            if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+            throw error;
+          }
+        }
         const rawLimit = url.searchParams.get("limit");
         const limit = rawLimit === null ? undefined : /^\d{1,3}$/.test(rawLimit) ? Number(rawLimit) : NaN;
         try {
-          return sendJson(res, 200, sharedThreadHistory(store, sharedHistoryThread(pathname), { before: url.searchParams.get("before") || undefined, limit, conversationId: url.searchParams.get("conversationId") ?? "main" }));
+          const historyActor = requestNodeId ? `node:${requestNodeId}` : "owner";
+          return sendJson(res, 200, sharedThreadHistory(store, sharedHistoryThread(pathname), { before: url.searchParams.get("before") || undefined, limit, conversationId: url.searchParams.get("conversationId") ?? "main", liveTurns,
+            queue: { snapshot: (sessionId) => conversationQueue.snapshot(sessionId, historyActor) } }));
+        } catch (error) {
+          if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+          throw error;
+        }
+      }
+      if ((method === "GET" || method === "POST") && pathname === "/conversations/supervisor/reasoning-effort") {
+        res.setHeader("Cache-Control", "no-store");
+        if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "forbidden_node" });
+        }
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        const provider = runtime.agentHost?.modelProvider ?? channels?.agentHost?.modelProvider ?? null;
+        if (!store) return sendJson(res, 503, { error: "agent-host-disabled" });
+        if (method === "GET") {
+          try {
+            const conversationId = url.searchParams.get("conversationId") ?? "main";
+            const sessionId = sharedSessionId("supervisor", conversationId);
+            return sendJson(res, 200, describeSessionReasoningEffort({ store, provider, sessionId }));
+          } catch (error) {
+            if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+            throw error;
+          }
+        }
+        const body = await readJsonLimited(req, 8 * 1024);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return sendJson(res, 400, { error: "Send a JSON object with { effort } (string or null to reset)." });
+        }
+        try {
+          const conversationId = typeof body.conversationId === "string" ? body.conversationId : (url.searchParams.get("conversationId") ?? "main");
+          const sessionId = sharedSessionId("supervisor", conversationId);
+          let nextEffort;
+          if (body.effort === null || body.effort === undefined || body.effort === "") {
+            nextEffort = null;
+          } else if (typeof body.effort === "string") {
+            const trimmed = body.effort.trim();
+            nextEffort = (!trimmed || /^(?:default|reset|clear|auto)$/i.test(trimmed)) ? null : trimmed;
+          } else {
+            return sendJson(res, 400, { error: "effort must be a string or null to reset." });
+          }
+          const result = applySessionReasoningEffort({
+            store,
+            provider,
+            sessionId,
+            effort: nextEffort,
+            setBy: requestNodeId ? `owner:node:${requestNodeId}` : "owner"
+          });
+          return sendJson(res, 200, result);
+        } catch (error) {
+          if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+          return sendJson(res, 400, { error: String(error?.message ?? "Could not update reasoning effort.").slice(0, 240) });
+        }
+      }
+      if (method === "POST" && pathname === "/conversations/supervisor/append") {
+        res.setHeader("Cache-Control", "no-store");
+        if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "forbidden_node" });
+        }
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        if (!store) return sendJson(res, 503, { error: "agent-host-disabled" });
+        const body = await readJsonLimited(req, 64 * 1024);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return sendJson(res, 400, { error: "invalid_messages" });
+        }
+        try {
+          const conversationId = typeof body.conversationId === "string" ? body.conversationId : "main";
+          const rawMessages = Array.isArray(body.messages) ? body.messages : body.messages;
+          let filteredMessages = rawMessages;
+          let suppressedCount = 0;
+          let deferredCount = 0;
+          let proactiveEvaluatedCount = 0;
+          let lastSuppressReason = null;
+          if (conversationId === "main" && Array.isArray(rawMessages)) {
+            const sourceName = typeof body.sourceName === "string" ? body.sourceName : null;
+            const sourceNodeId = typeof body.sourceNodeId === "string" ? body.sourceNodeId : null;
+            const nonProactive = [];
+            const appendedAll = [];
+            let lastAppendPayload = null;
+            for (const item of rawMessages) {
+              const text = typeof item?.text === "string" ? item.text : (typeof item?.content === "string" ? item.content : "");
+              const isProactive = item?.role === "assistant" && (item?.proactive === true || isProactiveSupervisorText(text));
+              if (!isProactive) {
+                nonProactive.push(item);
+                continue;
+              }
+              proactiveEvaluatedCount += 1;
+              if (nonProactive.length > 0) {
+                const resPart = appendSharedThreadMessages(store, "supervisor", {
+                  conversationId,
+                  messages: nonProactive.splice(0, nonProactive.length),
+                  sourceName,
+                  sourceNodeId
+                });
+                lastAppendPayload = resPart;
+                if (Array.isArray(resPart?.appended)) appendedAll.push(...resPart.appended);
+              }
+              const verdict = await hubProactiveGuard.evaluate({
+                text,
+                kind: item?.proactiveMeta?.kind ?? "proactive_supervisor_delta",
+                decisionKeys: Array.isArray(item?.proactiveMeta?.decisionKeys) ? item.proactiveMeta.decisionKeys : [],
+                decisionTokens: Array.isArray(item?.proactiveMeta?.decisionTokens) ? item.proactiveMeta.decisionTokens : [],
+                decisionKinds: Array.isArray(item?.proactiveMeta?.decisionKinds) ? item.proactiveMeta.decisionKinds : [],
+                alreadyAgentReviewed: item?.proactiveMeta?.agentReviewed === true,
+                persist: async (finalText, { agentReviewed }) => {
+                  const resPart = appendSharedThreadMessages(store, "supervisor", {
+                    conversationId,
+                    messages: [{
+                      ...item,
+                      text: finalText,
+                      proactive: true,
+                      proactiveMeta: {
+                        ...(item?.proactiveMeta && typeof item.proactiveMeta === "object" ? item.proactiveMeta : {}),
+                        agentReviewed: agentReviewed === true
+                      }
+                    }],
+                    sourceName,
+                    sourceNodeId
+                  });
+                  return resPart;
+                }
+              });
+              if (!verdict.send) {
+                if (verdict.error) throw verdict.error;
+                suppressedCount += 1;
+                if (verdict.deferred === true) deferredCount += 1;
+                lastSuppressReason = verdict.reason ?? "suppressed";
+                continue;
+              }
+              if (verdict.persistResult) {
+                lastAppendPayload = verdict.persistResult;
+                if (Array.isArray(verdict.persistResult?.appended)) appendedAll.push(...verdict.persistResult.appended);
+              }
+            }
+            if (nonProactive.length > 0) {
+              const resPart = appendSharedThreadMessages(store, "supervisor", {
+                conversationId,
+                messages: nonProactive,
+                sourceName,
+                sourceNodeId
+              });
+              lastAppendPayload = resPart;
+              if (Array.isArray(resPart?.appended)) appendedAll.push(...resPart.appended);
+            }
+            if (!lastAppendPayload && suppressedCount > 0) {
+              return sendJson(res, 200, {
+                ok: true,
+                thread: "supervisor",
+                conversationId,
+                appended: [],
+                suppressed: true,
+                deferred: deferredCount > 0 && deferredCount === suppressedCount,
+                reason: lastSuppressReason,
+                proactiveGuarded: true
+              });
+            }
+            if (lastAppendPayload) {
+              return sendJson(res, 200, {
+                ...lastAppendPayload,
+                appended: appendedAll,
+                ...(proactiveEvaluatedCount > 0 ? { proactiveGuarded: true } : {})
+              });
+            }
+          }
+          return sendJson(res, 200, appendSharedThreadMessages(store, "supervisor", {
+            conversationId,
+            messages: filteredMessages,
+            sourceName: typeof body.sourceName === "string" ? body.sourceName : null,
+            sourceNodeId: typeof body.sourceNodeId === "string" ? body.sourceNodeId : null
+          }));
+        } catch (error) {
+          if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+          throw error;
+        }
+      }
+      // The hub's conversation queue (conversation-queue.js): read it, edit
+      // or hold an item, remove one, or send one now. Same callers as the
+      // interrupt route. POST .../queue (adding) is handled with /message.
+      const queueRoute = sharedQueueRoute(pathname);
+      if (queueRoute && !(method === "POST" && queueRoute.requestId === null)) {
+        res.setHeader("Cache-Control", "no-store");
+        if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "forbidden_node" });
+        }
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        if (!store || !channels) return sendJson(res, 503, { error: "agent-host-disabled" });
+        const actorKey = requestNodeId ? `node:${requestNodeId}` : "owner";
+        const actor = { key: actorKey, name: requestNodeId ? boundedMobileNodeName(requestEnrollment?.name) : "Mac" };
+        try {
+          const conversationId = url.searchParams.get("conversationId") ?? "main";
+          if (method === "GET" && !queueRoute.requestId) {
+            const sessionId = sharedSessionId(queueRoute.thread, conversationId);
+            return sendJson(res, 200, { thread: queueRoute.thread, conversationId, ...conversationQueue.snapshot(sessionId, actorKey) });
+          }
+          if (!queueRoute.requestId) return sendJson(res, 405, { error: "method_not_allowed" });
+          if (method === "PATCH" && !queueRoute.sendNow && !queueRoute.runParallel) {
+            const body = await readJsonLimited(req, 96 * 1024).catch(() => null);
+            if (!body || typeof body !== "object" || Array.isArray(body)
+                || Object.keys(body).some((key) => !["text", "hold", "baseRevision", "conversationId"].includes(key))
+                || (body.text !== undefined && typeof body.text !== "string")
+                || (body.hold !== undefined && typeof body.hold !== "boolean")
+                || (body.baseRevision !== undefined && !Number.isSafeInteger(body.baseRevision))) {
+              return sendJson(res, 400, { error: "invalid_queue_edit" });
+            }
+            const sessionId = sharedSessionId(queueRoute.thread, body.conversationId ?? conversationId);
+            const item = conversationQueue.update(sessionId, queueRoute.requestId, actor, body);
+            return sendJson(res, 200, { item, queue: conversationQueue.snapshot(sessionId, actorKey) });
+          }
+          if (method === "DELETE" && !queueRoute.sendNow && !queueRoute.runParallel) {
+            const sessionId = sharedSessionId(queueRoute.thread, conversationId);
+            const raw = url.searchParams.get("baseRevision");
+            if (raw !== null && !/^\d{1,9}$/.test(raw)) return sendJson(res, 400, { error: "invalid_queue_edit" });
+            conversationQueue.remove(sessionId, queueRoute.requestId, actor, { baseRevision: raw === null ? undefined : Number(raw) });
+            return sendJson(res, 200, { removed: queueRoute.requestId, queue: conversationQueue.snapshot(sessionId, actorKey) });
+          }
+          if (method === "POST" && queueRoute.sendNow) {
+            const sessionId = sharedSessionId(queueRoute.thread, conversationId);
+            const { outcome, item } = await sendQueuedNext(sessionId, queueRoute.requestId, actor);
+            return sendJson(res, 200, { ...outcome, item, queue: conversationQueue.snapshot(sessionId, actorKey) });
+          }
+          if (method === "POST" && queueRoute.runParallel) {
+            const sessionId = sharedSessionId(queueRoute.thread, conversationId);
+            const alreadySent = Boolean(storedTurn(store, sessionId, queueRoute.requestId));
+            const item = conversationQueue.runInParallel(sessionId, queueRoute.requestId, actor, { alreadySent });
+            const lane = item.lane ?? "parallel";
+            return sendJson(res, 200, {
+              status: "running",
+              parallel: lane === "parallel",
+              lane,
+              requestId: queueRoute.requestId,
+              item,
+              queue: conversationQueue.snapshot(sessionId, actorKey)
+            });
+          }
+          return sendJson(res, 405, { error: "method_not_allowed" });
+        } catch (error) {
+          if (error instanceof QueueError) {
+            return sendJson(res, error.status, {
+              error: error.code,
+              message: error.message,
+              ...(error.requestId ? { requestId: error.requestId } : {}),
+              ...(error.item ? { item: error.item } : {}),
+              ...(Number.isFinite(error.maxParallel) ? { maxParallel: error.maxParallel } : {}),
+              ...(Number.isFinite(error.activeParallel) ? { activeParallel: error.activeParallel } : {})
+            });
+          }
+          if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
+          throw error;
+        }
+      }
+      // Stop a running turn in a shared thread so the owner's next message
+      // goes first (message-turns.js interruptTurn). Same callers as the
+      // thread's history, minus G2. The answer says whether the turn has
+      // actually stopped; a tool already running finishes and is not undone.
+      if (method === "POST" && sharedInterruptThread(pathname) !== null) {
+        res.setHeader("Cache-Control", "no-store");
+        if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "forbidden_node" });
+        }
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        if (!store || !channels) return sendJson(res, 503, { error: "agent-host-disabled" });
+        const body = await readJsonLimited(req, 1024).catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)
+            || Object.keys(body).some((key) => !["requestId", "conversationId"].includes(key))
+            || typeof body.requestId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.requestId)) {
+          return sendJson(res, 400, { error: "invalid_interrupt", message: "Send the requestId of the turn to stop." });
+        }
+        try {
+          const sessionId = sharedSessionId(sharedInterruptThread(pathname), body.conversationId ?? "main");
+          const outcome = await interruptTurn({ liveTurns, store, sessionId, requestId: body.requestId, settleMs: interruptSettleMs });
+          // A queued message that left the hub's queue without running has no
+          // records; the queue remembers how it ended.
+          const gone = outcome.status === "not_found" ? conversationQueue.tombstoneFor(sessionId, body.requestId) : null;
+          if (gone) return sendJson(res, 200, gone.outcome === "stopped" ? { status: "interrupted", requestId: body.requestId } : { status: "finished", outcome: gone.outcome, requestId: body.requestId });
+          return sendJson(res, 200, outcome);
         } catch (error) {
           if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
           throw error;
@@ -1996,7 +3139,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "GET" && pathname === "/g2/connect") {
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("Referrer-Policy", "no-referrer");
-        return sendHtml(res, 200, g2ConnectPage);
+        const pairedRemote = mobileProfile ? null : readNodeConfig(dataDir)?.remote;
+        let mainOrigin = null;
+        if (pairedRemote) {
+          try { mainOrigin = pinnedRemoteOrigin(pairedRemote, { allowInsecureRemote: allowInsecureNodeRelay }); }
+          catch { mainOrigin = String(pairedRemote); }
+        }
+        return sendHtml(res, 200, renderG2ConnectPage({ mainOrigin }));
       }
       if (method === "GET" && pathname === "/g2/proactive") {
         res.setHeader("Cache-Control", "no-store"); return sendHtml(res, 200, g2ProactivePage);
@@ -2138,9 +3287,48 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         }
       }
 
-      if (method === "POST" && pathname === "/message") {
+      // POST /conversations/:thread/queue: a busy client adds a message to the
+      // hub's queue without holding a stream open. Same checks and binding
+      // as /message; answered as soon as the message is durably queued.
+      const enqueueRoute = method === "POST" && sharedQueueRoute(pathname)?.requestId === null ? sharedQueueRoute(pathname) : null;
+      if (method === "POST" && (pathname === "/message" || enqueueRoute)) {
         if (!channels) return sendJson(res, 503, { error: "agent-host-disabled" });
+        let sendNext = false;
+        if (typeof req.headers["x-openagi-timezone"] === "string") {
+          runtime.budget?.adoptClientTimeZone?.(req.headers["x-openagi-timezone"]);
+        }
         let body = await readJsonLimited(req, MAX_IMAGE_MESSAGE_BODY);
+        let parallelPreference = null;
+        if (body && typeof body === "object" && !Array.isArray(body)) {
+          if (body.parallel !== undefined && typeof body.parallel !== "boolean") {
+            return sendJson(res, 400, { error: "invalid_parallel_option", message: "parallel must be true or false." });
+          }
+          if (body.busyBehavior !== undefined
+              && (typeof body.busyBehavior !== "string" || !["parallel", "queue", "auto"].includes(body.busyBehavior))) {
+            return sendJson(res, 400, { error: "invalid_busy_behavior", message: 'busyBehavior must be "parallel", "queue", or "auto".' });
+          }
+          if (body.parallel === true) parallelPreference = true;
+          else if (body.parallel === false) parallelPreference = false;
+          else if (body.busyBehavior === "parallel") parallelPreference = true;
+          else if (body.busyBehavior === "queue") parallelPreference = false;
+          delete body.parallel;
+          delete body.busyBehavior;
+        }
+        if (enqueueRoute) {
+          if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "message must be an object" });
+          if (typeof body.requestId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.requestId)) {
+            return sendJson(res, 400, { error: "invalid_request_id", message: "A queued message needs its requestId (8-128 letters, digits, _ or -)." });
+          }
+          if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) return sendJson(res, 403, { error: "forbidden_node" });
+          if (body.next !== undefined && typeof body.next !== "boolean") return sendJson(res, 400, { error: "invalid_queue_message", message: "next must be true or false." });
+          // "Send anyway": queue it, put it next and stop what runs now, in
+          // one request (a retry with the same id does the same, once).
+          sendNext = body.next === true;
+          delete body.next;
+          body.thread = enqueueRoute.thread;
+        }
+        const rawFrom = typeof body?.from === "string" ? body.from.slice(0, 120) : null;
+        let clientTurnId = null;
         try {
           if (body && typeof body === "object" && !Array.isArray(body)) {
             const images = normalizeMessageImages(body.attachments);
@@ -2151,7 +3339,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         } catch (error) { return sendJson(res, 400, { error: "invalid_images", message: error.message }); }
         if (requestNodeId) {
-          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId"]);
+          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId"]);
           if (!body || typeof body !== "object" || Array.isArray(body)
               || Object.keys(body).some((key) => !allowed.has(key))) {
             return sendJson(res, 400, { error: "node message contains unsupported fields" });
@@ -2159,6 +3347,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (body.focusedCardId !== undefined && (typeof body.focusedCardId !== "string" || !/^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId))) {
             return sendJson(res, 400, { error: "focusedCardId must be a valid card id" });
           }
+          if (body.focusedThreadKey !== undefined && !isThreadKey(body.focusedThreadKey)) {
+            return sendJson(res, 400, { error: "focusedThreadKey must be a coding thread key" });
+          }
+          // The client's own name for this turn: sending it again (after a
+          // dropped stream) attaches to or replays the turn, never reruns it.
+          if (body.requestId !== undefined && (typeof body.requestId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.requestId))) {
+            return sendJson(res, 400, { error: "requestId must be 8-128 letters, digits, _ or -" });
+          }
+          clientTurnId = typeof body.requestId === "string" ? body.requestId : null;
           if (typeof body.text !== "string" || !body.text.trim()
               || body.text.includes("\0") || Buffer.byteLength(body.text, "utf8") > 64 * 1024) {
             return sendJson(res, 400, { error: "node message text must be non-empty and at most 64 KiB" });
@@ -2186,7 +3383,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             // through /nodes/g2/experience). Generic nodes, such as the
             // iMessage bridge, stay in their own node-scoped conversations.
             if (requestEnrollment?.platform !== MOBILE_PLATFORM && !ownerProxyRoute) return sendJson(res, 403, { error: "shared threads are for paired phones and owner proxies" });
-            try { body = bindSharedThreadMessage(body, requestNodeId, boundedMobileNodeName(requestEnrollment?.name)); }
+            const sharedSourceName = ownerProxyRoute
+              ? (typeof requestEnrollment?.name === "string" && requestEnrollment.name.trim() ? boundedMobileNodeName(requestEnrollment.name) : "Mac")
+              : boundedMobileNodeName(requestEnrollment?.name);
+            try { body = bindSharedThreadMessage(body, requestNodeId, sharedSourceName); }
             catch (error) {
               if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
               throw error;
@@ -2199,14 +3399,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // An owner UI such as Paseo joins the same named shared thread as
         // paired devices. Resolve its identity here, never in the client.
         if (!requestNodeId && body?.thread !== undefined) {
+          // The owner's Mac names its turns as phones do, so it can follow,
+          // replay and interrupt them in the shared thread. Owner UIs that
+          // already sent some other value keep working: it is ignored.
+          const ownerTurnId = typeof body.requestId === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(body.requestId) ? body.requestId : null;
+          if (ownerTurnId) clientTurnId = ownerTurnId;
           try {
             const safeFocusedCardId = typeof body.focusedCardId === "string" && /^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId)
               ? body.focusedCardId
               : undefined;
+            const safeFocusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
+            const ownerBody = { ...body };
+            delete ownerBody.requestId;
+            delete ownerBody.focusedThreadKey;
             body = {
-              ...body,
+              ...ownerBody,
               sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
-              metadata: { ...body.metadata, thread: body.thread, ...(safeFocusedCardId ? { focusedCardId: safeFocusedCardId } : {}) }
+              metadata: {
+                ...body.metadata, thread: body.thread,
+                ...(safeFocusedCardId ? { focusedCardId: safeFocusedCardId } : {}),
+                ...(safeFocusedThreadKey ? { focusedThreadKey: safeFocusedThreadKey } : {}),
+                ...(ownerTurnId ? { requestId: ownerTurnId } : {})
+              }
             };
           } catch (error) {
             if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
@@ -2219,6 +3433,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (body && typeof body === "object") delete body.ephemeral;
         if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "message must be an object" });
         req.openagiRequestId = validRequestId(body.metadata?.requestId) ?? req.openagiRequestId;
+        if (!enqueueRoute && !clientTurnId && parallelPreference !== null
+            && typeof body.sessionId === "string" && sharedThreadForSession(body.sessionId) === "supervisor") {
+          const generatedId = /^[A-Za-z0-9_-]{8,128}$/.test(String(req.openagiRequestId ?? ""))
+            ? String(req.openagiRequestId)
+            : `turn_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          clientTurnId = generatedId;
+          req.openagiRequestId = generatedId;
+        }
         body.metadata = { ...body.metadata, requestId: req.openagiRequestId };
         res.setHeader("x-request-id", req.openagiRequestId);
         // Who is speaking, proven by the transport auth above, never by the
@@ -2238,17 +3460,158 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // same auth and Origin gates above protect both forms; this is a direct
         // response stream, not a broadcast that another signed-in client can
         // accidentally observe.
+        // A turn the client named: run it once. A repeat of the id while it
+        // runs follows that run (progress and its final reply); a repeat
+        // after it ended replays how it ended. Neither reaches the model.
+        let runTurn = (hooks) => channels.handleLocalMessage(body, { ...hooks, principal });
+        if (enqueueRoute && !(clientTurnId && typeof body.sessionId === "string")) {
+          return sendJson(res, 400, { error: "invalid_queue_message", message: "Queue a message in a shared thread with its requestId." });
+        }
+        if (clientTurnId && typeof body.sessionId === "string") {
+          const sessionId = body.sessionId;
+          // Shared device threads queue on the hub (conversation-queue.js).
+          const shared = sharedThreadForSession(sessionId) !== null;
+          const digest = shared ? submissionDigest({ text: body.text, attachments: body.attachments, focusedCardId: body.metadata?.focusedCardId ?? null, focusedThreadKey: body.metadata?.focusedThreadKey ?? null }) : null;
+          const queued = shared ? conversationQueue.find(sessionId, clientTurnId) : null;
+          if (queued && queued.digest !== digest) {
+            return sendJson(res, 409, { error: "request_conflict", message: "This message id already belongs to a different message." });
+          }
+          const live = liveTurns.get(sessionId, clientTurnId);
+          const turnStore = runtime.agentHost?.store ?? channels?.agentHost?.store;
+          // A turn the owner stopped before it ever ran has no records yet,
+          // and a message removed from the queue never had any: replay how it
+          // ended, never run the replaced or removed message.
+          const gone = !live && shared ? conversationQueue.tombstoneFor(sessionId, clientTurnId) : null;
+          const stored = live ? null : (storedTurn(turnStore, sessionId, clientTurnId)
+            ?? liveTurns.stoppedTurn(turnStore, sessionId, clientTurnId)
+            ?? (gone ? { status: "failed", sessionId, messageCount: 0, code: gone.outcome, message: { content: gone.message } } : null));
+          const actorKey = requestNodeId ? `node:${requestNodeId}` : "owner";
+          const queueActor = { key: actorKey, name: requestNodeId ? boundedMobileNodeName(requestEnrollment?.name) : "Mac" };
+          if (enqueueRoute) {
+            if (live || stored) {
+              const again = sendNext && queued?.state === "queued"
+                ? await sendQueuedNext(sessionId, clientTurnId, queueActor).catch(() => null) : null;
+              let promoted = null;
+              if (!again && parallelPreference === true && queued?.state === "queued" && sharedThreadForSession(sessionId) === "supervisor") {
+                try { promoted = conversationQueue.runInParallel(sessionId, clientTurnId, queueActor); } catch { /* leave queued if at capacity */ }
+              }
+              const currentItem = promoted ?? (queued ? conversationQueue.project(sessionId, queued, actorKey) : null);
+              const launchedParallel = currentItem?.state === "running" && currentItem?.lane === "parallel";
+              return sendJson(res, 202, {
+                requestId: clientTurnId,
+                duplicate: true,
+                parallel: launchedParallel,
+                ...(launchedParallel ? { status: "running", lane: "parallel", item: currentItem } : {}),
+                ...(stored ? { outcome: stored.status === "complete" ? "complete" : stored.code ?? stored.status } : {}),
+                ...(again ? { sendNow: again.outcome } : {}),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
+            }
+          }
+          if (shared && !live && !stored) {
+            let submitted;
+            const threadName = sharedThreadForSession(sessionId);
+            try {
+              submitted = conversationQueue.submit({
+                sessionId, requestId: clientTurnId, thread: threadName,
+                conversationId: sharedConversationForSession(sessionId) ?? "main",
+                text: body.text, body, digest,
+                parallel: threadName === "supervisor" ? parallelPreference : null,
+                source: requestNodeId
+                  ? { device: ownerProxyRoute ? "owner" : "phone", key: actorKey, nodeId: requestNodeId, name: String(body.metadata?.sourceName ?? (ownerProxyRoute ? "Mac" : "Phone")).slice(0, 80) }
+                  : { device: "owner", key: actorKey, nodeId: null, name: rawFrom === "mac-supervisor" ? "Mac" : "Owner" },
+                principalSpec: principal ? { via: principal.via, nodeId: principal.nodeId ?? null } : null
+              });
+            } catch (error) {
+              if (error instanceof QueueError) return sendJson(res, error.status, { error: error.code, message: error.message });
+              throw error;
+            }
+            const launchedParallel = submitted.parallel === true;
+            if (enqueueRoute) {
+              const next = sendNext ? await sendQueuedNext(sessionId, clientTurnId, queueActor).catch(() => null) : null;
+              return sendJson(res, 202, {
+                requestId: clientTurnId,
+                duplicate: false,
+                parallel: launchedParallel,
+                ...(launchedParallel ? { status: "running", lane: "parallel", item: conversationQueue.project(sessionId, submitted.item, actorKey) } : {}),
+                ...(next ? { sendNow: next.outcome } : {}),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
+            }
+            if (launchedParallel && !acceptsEventStream(req)) {
+              return sendJson(res, 202, {
+                ok: true,
+                status: "running",
+                parallel: true,
+                lane: "parallel",
+                requestId: clientTurnId,
+                item: conversationQueue.project(sessionId, submitted.item, actorKey),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
+            }
+            const turn = submitted.turn;
+            runTurn = (hooks) => {
+              const off = liveTurns.subscribe(turn, (kind, data) => {
+                if (kind === "progress") hooks.onProgress?.(data);
+                else hooks.onTextDelta?.(data);
+              });
+              // Durably queued on the hub: accepted, even before it runs.
+              hooks.onProgress?.({ stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
+              return turn.promise
+                .then((result) => (launchedParallel && result && typeof result === "object"
+                  ? { ...result, parallel: true, lane: "parallel", requestId: clientTurnId, queue: conversationQueue.snapshot(sessionId, actorKey) }
+                  : result))
+                .finally(off);
+            };
+          } else if (live) {
+            if (parallelPreference === true && queued?.state === "running" && queued?.lane === "parallel" && !acceptsEventStream(req)) {
+              return sendJson(res, 202, {
+                ok: true,
+                status: "running",
+                parallel: true,
+                lane: "parallel",
+                duplicate: true,
+                requestId: clientTurnId,
+                item: conversationQueue.project(sessionId, queued, actorKey),
+                queue: conversationQueue.snapshot(sessionId, actorKey)
+              });
+            }
+            // A turn still waiting in the queue has sent no text yet, so a
+            // client attaching now can follow its text from the start.
+            const fromStart = live.stage === "queued";
+            runTurn = (hooks) => {
+              const off = liveTurns.subscribe(live, (kind, data) => {
+                if (kind === "progress") hooks.onProgress?.(data);
+                else if (fromStart) hooks.onTextDelta?.(data);
+              });
+              hooks.onProgress?.({ stage: live.stage, session: { id: sessionId } });
+              return live.promise.finally(off);
+            };
+          } else if (stored) {
+            runTurn = async (hooks) => {
+              hooks.onProgress?.({ stage: "replayed", session: { id: sessionId, messageCount: stored.messageCount } });
+              if (stored.status === "complete") return replayedResult(stored);
+              throw replayedFailure(stored, clientTurnId);
+            };
+          } else {
+            const fresh = runTurn;
+            runTurn = (hooks) => liveTurns.run(sessionId, clientTurnId, fresh, (kind, data) => {
+              if (kind === "progress") hooks.onProgress?.(data);
+              else hooks.onTextDelta?.(data);
+            }).promise;
+          }
+        }
         if (acceptsEventStream(req)) {
-          return streamLocalMessage(res, channels, body, principal);
+          return streamLocalMessage(res, channels, body, principal, runTurn);
         }
         // Chat must return a structured error, not a generic 500: the
         // dashboard needs to distinguish "budget cap hit" / "provider auth
         // failed" / "network blip" to show something actionable.
         try {
-          const result = await channels.handleLocalMessage(body, { principal });
+          const result = await runTurn({});
           return sendJson(res, 200, result);
         } catch (error) {
-          logAgentFailure(error, { sessionId: error?.openagiSessionId, requestId: req.openagiRequestId });
+          if (!error?.openagiReplayed) logAgentFailure(error, { sessionId: error?.openagiSessionId, requestId: req.openagiRequestId });
           return sendJson(res, 500, messageFailure(error, error?.openagiSessionId ?? null, req.openagiRequestId));
         }
       }
@@ -2261,8 +3624,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         });
         if (!tg.ok) return sendJson(res, 401, { error: "unauthorized", reason: tg.reason });
         const body = await readJson(req);
-        const result = await channels.handleTelegramWebhook(body);
-        return sendJson(res, 200, result);
+        await channels.handleTelegramWebhook(body);
+        // The reply goes back through the Bot API. Never echo the turn result
+        // (reply, memory hits) to the HTTP caller.
+        return sendJson(res, 200, { ok: true });
       }
 
       if (method === "POST" && pathname === "/webhooks/buildbetter") {
@@ -2296,7 +3661,91 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 202, { accepted: true });
       }
 
-      if (method === "GET" && pathname === "/budget") return sendJson(res, 200, runtime.budget?.status?.() ?? { error: "no-budget" });
+      if (method === "GET" && pathname === "/budget") {
+        if (typeof req.headers["x-openagi-timezone"] === "string") {
+          runtime.budget?.adoptClientTimeZone?.(req.headers["x-openagi-timezone"]);
+        }
+        return sendJson(res, 200, runtime.budget?.status?.() ?? { error: "no-budget" });
+      }
+      if (method === "POST" && pathname === "/budget") {
+        if (!runtime.budget) return sendJson(res, 503, { error: "no-budget" });
+        if (typeof req.headers["x-openagi-timezone"] === "string") {
+          runtime.budget?.adoptClientTimeZone?.(req.headers["x-openagi-timezone"]);
+        }
+        const body = await readJsonLimited(req, 4 * 1024).catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return sendJson(res, 400, { error: "invalid_body", message: "Expected a JSON budget update." });
+        }
+        const allowedKeys = new Set(["dailyUsdLimit", "addUsdToday", "resetTodayBonus", "timeZone"]);
+        if (Object.keys(body).some((k) => !allowedKeys.has(k))) {
+          return sendJson(res, 400, { error: "unsupported_fields", message: "Unsupported budget fields." });
+        }
+        const hasLimit = body.dailyUsdLimit !== undefined && body.dailyUsdLimit !== null;
+        const hasBonus = body.addUsdToday !== undefined && body.addUsdToday !== null;
+        const hasReset = body.resetTodayBonus === true;
+        const hasTimeZone = typeof body.timeZone === "string" && body.timeZone.trim().length > 0;
+        if (!hasLimit && !hasBonus && !hasReset && !hasTimeZone) {
+          return sendJson(res, 400, { error: "empty_update", message: "Provide dailyUsdLimit, addUsdToday, or timeZone." });
+        }
+        try {
+          if (hasLimit) {
+            const parsed = Number(body.dailyUsdLimit);
+            if (!Number.isFinite(parsed) || parsed < 0.5 || parsed > 10000) {
+              return sendJson(res, 400, { error: "invalid_budget", message: "Daily budget limit must be between $0.50 and $10,000." });
+            }
+          }
+          if (hasBonus) {
+            const parsedBonus = Number(body.addUsdToday);
+            if (!Number.isFinite(parsedBonus) || parsedBonus <= 0 || parsedBonus > 10000) {
+              return sendJson(res, 400, { error: "invalid_budget", message: "Added budget must be between $0.01 and $10,000." });
+            }
+          }
+          // The live update stands even if `.env` can't be written, but the
+          // caller must learn it will not survive a restart (a lowered cap
+          // would otherwise silently revert to the old, higher one).
+          const notPersisted = [];
+          let persistenceError = null;
+          const persistEnv = async (key, value) => {
+            try {
+              const { saveEnv } = await import("./setup-wizard.js");
+              saveEnv({ dataDir, values: { [key]: value } });
+            } catch (error) {
+              notPersisted.push(key);
+              persistenceError ??= String(error?.message ?? error);
+            }
+          };
+          if (hasTimeZone && typeof runtime.budget.setTimeZone === "function") {
+            runtime.budget.setTimeZone(body.timeZone.trim());
+            process.env.OPENAGI_TIMEZONE = runtime.budget.timeZone;
+            await persistEnv("OPENAGI_TIMEZONE", runtime.budget.timeZone);
+          }
+          if (hasLimit) {
+            runtime.budget.setDailyLimit(Number(body.dailyUsdLimit));
+            process.env.OPENAGI_DAILY_USD_LIMIT = String(runtime.budget.dailyUsdLimit);
+            await persistEnv("OPENAGI_DAILY_USD_LIMIT", String(runtime.budget.dailyUsdLimit));
+          }
+          if (hasReset && typeof runtime.budget.clearBonusToday === "function") {
+            runtime.budget.clearBonusToday();
+          }
+          if (hasBonus) {
+            runtime.budget.addBonusToday(Number(body.addUsdToday));
+          }
+          const updated = runtime.budget.status();
+          runtime.events?.emit?.("budget-updated", updated);
+          if (notPersisted.length > 0) {
+            return sendJson(res, 200, {
+              ...updated,
+              persisted: false,
+              notPersisted,
+              persistenceError,
+              warning: "Applied for now, but not saved: the previous setting returns when OpenAGI restarts."
+            });
+          }
+          return sendJson(res, 200, (hasLimit || hasTimeZone) ? { ...updated, persisted: true } : updated);
+        } catch (error) {
+          return sendJson(res, 400, { error: "invalid_budget", message: String(error?.message ?? "Invalid budget update.") });
+        }
+      }
       if (method === "GET" && pathname === "/budget/ledger") {
         const ledger = runtime.budget?.ledger;
         if (!ledger) return sendJson(res, 200, { error: "no-ledger" });
@@ -2513,16 +3962,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             take("openaiKey", "OPENAI_API_KEY", 400);
             take("anthropicModel", "ANTHROPIC_MODEL", 120);
             take("openaiModel", "OPENAI_MODEL", 120);
+            take("claudeCliModel", "CLAUDE_CLI_MODEL", 120);
+            take("codexCliModel", "CODEX_CLI_MODEL", 120);
           } catch (error) {
             return sendJson(res, 400, { error: "invalid_field", field: error.message });
           }
           if (preference) values.OPENAGI_PROVIDER = preference;
-          const CLEARABLE = { anthropicKey: "ANTHROPIC_API_KEY", openaiKey: "OPENAI_API_KEY", anthropicModel: "ANTHROPIC_MODEL", openaiModel: "OPENAI_MODEL" };
+          const CLEARABLE = {
+            anthropicKey: "ANTHROPIC_API_KEY",
+            openaiKey: "OPENAI_API_KEY",
+            anthropicModel: "ANTHROPIC_MODEL",
+            openaiModel: "OPENAI_MODEL",
+            claudeCliModel: "CLAUDE_CLI_MODEL",
+            codexCliModel: "CODEX_CLI_MODEL"
+          };
           const clear = (Array.isArray(body.clear) ? body.clear : []).map((name) => CLEARABLE[name]).filter(Boolean);
           saveEnv({ dataDir, values, clear });
           await rebuildModelProvider();
         }
         return sendJson(res, 200, modelSettings());
+      }
+      // Re-run the newer-model check now (same as the daily job).
+      if (method === "POST" && pathname === "/settings/models/upgrades/check") {
+        const { checkModelUpgrades } = await import("./model-upgrades.js");
+        const result = await checkModelUpgrades({ dataDir, outreach: runtime.outreachConfig?.enabled ? runtime.outreach : null });
+        return sendJson(res, 200, { checkedAt: result.checkedAt, checked: result.checked, errors: result.errors, suggestions: result.suggestions });
       }
       // A one-line round trip through the active model, so the settings
       // screen can say "works" or show why not.
@@ -2542,23 +4006,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/admin/provider") {
         const provider = runtime.agentHost?.modelProvider;
+        const inner = unwrapProvider(provider);
         return sendJson(res, 200, {
-          current: provider?.constructor?.name ?? null,
+          current: inner?.constructor?.name ?? null,
           model: provider?.model ?? null,
-          configured: Boolean(provider?.isConfigured?.() && providerKind(provider?.primary ?? provider) !== "none"
-            && (providerKind(provider?.primary ?? provider) !== "on-device" || deviceModelHub.connected && deviceModelHub.info?.model !== "unavailable")),
+          configured: Boolean(provider?.isConfigured?.() && providerKind(inner) !== "none"
+            && (providerKind(inner) !== "on-device" || deviceModelHub.connected && deviceModelHub.info?.model !== "unavailable")),
           preference: process.env.OPENAGI_PROVIDER ?? "auto",
           available: {
             anthropic: Boolean(process.env.ANTHROPIC_API_KEY),
-            openai: Boolean(process.env.OPENAI_API_KEY)
+            claudeCli: claudeCliStatus().available,
+            openai: Boolean(process.env.OPENAI_API_KEY),
+            codexCli: codexCliStatus().available
           }
         });
       }
       if (method === "POST" && pathname === "/admin/provider") {
         const body = await readJson(req);
         const choice = String(body.preference ?? "").toLowerCase();
-        if (!["auto", "anthropic", "openai"].includes(choice)) {
-          return sendJson(res, 400, { error: "preference must be one of: auto, anthropic, openai" });
+        if (!["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli"].includes(choice)) {
+          return sendJson(res, 400, { error: "preference must be one of: auto, anthropic, claude-cli, openai, chatgpt, codex-cli" });
         }
         process.env.OPENAGI_PROVIDER = choice;
         try {
@@ -2574,7 +4041,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         } catch { /* fall back to runtime-only */ }
         return sendJson(res, 200, {
           preference: choice,
-          current: runtime.agentHost?.modelProvider?.constructor?.name ?? null,
+          current: unwrapProvider(runtime.agentHost?.modelProvider)?.constructor?.name ?? null,
           model: runtime.agentHost?.modelProvider?.model ?? null
         });
       }
@@ -2647,21 +4114,30 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "GET" && pathname === "/cron") return sendJson(res, 200, runtime.cron.listJobs());
       if (method === "POST" && pathname === "/cron") {
         const body = await readJson(req);
+        let days;
+        try { days = parseScheduleDays(body.days); } catch (error) { return sendJson(res, 400, { error: error.message }); }
         const job = runtime.cron.addJob({
           id: body.id,
           name: body.name ?? "manual-prompt",
           enabled: body.enabled ?? true,
           task: body.task ?? "prompt",
           replace: true,
-          input: body.input ?? {
-            prompt: body.prompt ?? "(empty)",
-            channel: body.channel ?? "local",
-            target: body.target ?? null,
-            agentId: body.agentId ?? "main",
-            sessionId: body.sessionId
+          input: {
+            ...(body.input ?? {
+              prompt: body.prompt ?? "(empty)",
+              channel: body.channel ?? "local",
+              target: body.target ?? null,
+              agentId: body.agentId ?? "main",
+              sessionId: body.sessionId
+            }),
+            oneShot: Boolean(body.delaySeconds),
+            // This route is owner-authenticated, so the schedule is the
+            // owner's, whichever input shape the client posted.
+            createdBy: "owner"
           },
           intervalMs: body.intervalSeconds ? body.intervalSeconds * 1000 : body.intervalMs,
           dailyAt: body.dailyAt,
+          days,
           // Per-job override of the 10-minute default (see TIMEOUT_MS). For the
           // rare job that legitimately runs longer than every other job should
           // be allowed to.
@@ -2702,6 +4178,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           + (id === "backlog-triage" ? "?source=main" : "");
         const job = runtime.cron.listJobs().find((j) => j.id === id);
         if (!job) return sendJson(res, 404, { error: "unknown-job" });
+        // Optional { input: {...} } overrides the job's input for this run only
+        // (for example { "input": { "apply": true } } on grounded-backfill).
+        // The stored job is unchanged; no body means a normal run.
+        let runInput = null;
+        try {
+          const body = await readJsonLimited(req, 64 * 1024);
+          if (body && typeof body.input === "object" && body.input !== null && !Array.isArray(body.input)) runInput = body.input;
+        } catch {
+          return sendJson(res, 400, { error: "invalid JSON body" });
+        }
 
         // Grace window: a job that finishes fast returns its result inline
         // (what the dashboard wants); anything slower gets a 202 + runId. The
@@ -2709,7 +4195,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const requested = Number.parseInt(url.searchParams.get("wait") ?? "", 10);
         const graceMs = Math.min(Number.isFinite(requested) && requested >= 0 ? requested : 1500, 10_000);
 
-        const started = runtime.cron.runJobNow((j) => runtime.runJobTask(j), id, {
+        const started = runtime.cron.runJobNow((j) => runtime.runJobTask(runInput ? { ...j, input: { ...(j.input ?? {}), ...runInput } } : j), id, {
           source: "manual",
           onTimeout: (timedOutJob, timeoutMs) => {
             events.emit("cron-job-timeout", {
@@ -2836,19 +4322,37 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (entry.register.auth === "bearer" && entry.apiKeyEnvVar) {
             spec.apiKey = `\${${entry.apiKeyEnvVar}}`;
           }
+          if (Array.isArray(entry.register.blockedTools) && entry.register.blockedTools.length > 0) {
+            spec.blockedTools = [...entry.register.blockedTools];
+          }
           const server = runtime.mcp.registerServer(spec);
           if (runtime.mcp?.connect) {
             runtime.mcp.connect(server.name).catch(() => { /* OAuth path surfaces via SSE */ });
           }
-          return sendJson(res, 200, { name: server.name, transport: server.transport });
+          return sendJson(res, 200, {
+            name: server.name,
+            transport: server.transport,
+            auth: server.auth,
+            blockedTools: server.blockedTools ?? []
+          });
         } catch (error) {
           return sendJson(res, 400, { error: error.message });
         }
       }
       if (method === "GET" && pathname === "/pending-actions") {
         const status = url.searchParams.get("status") || undefined;
+        const surface = url.searchParams.get("surface") || String(req.headers["x-openagi-surface"] ?? "");
+        let actions = runtime.pendingActions?.list({ status }) ?? [];
+        if (surface === "overlay") {
+          const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+          actions = actions.filter((a) => {
+            if (a?.mode !== "chat") return true;
+            const raised = Date.parse(a.raisedAt || a.createdAt || "");
+            return Number.isFinite(raised) && raised >= cutoff;
+          });
+        }
         return sendJson(res, 200, {
-          actions: runtime.pendingActions?.list({ status }) ?? []
+          actions
         });
       }
       if (pathname === "/coding-agents" || pathname.startsWith("/coding-agents/")) {
@@ -2859,15 +4363,154 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // Pass extraCookies so /fleet?token= signs in like the dashboard does.
         res.setHeader("Cache-Control", "no-store"); return sendHtml(res, 200, fleetPage, extraCookies);
       }
+      if (pathname === "/goals" && (method === "GET" || method === "POST")) {
+        res.setHeader("Cache-Control", "no-store");
+        if (method === "GET") {
+          const activeWork = typeof runtime.fleetSupervisor?.getActiveWork === "function"
+            ? await Promise.resolve(runtime.fleetSupervisor.getActiveWork({ includeSnoozed: true, includeDone: url.searchParams.get("includeDone") === "true" })).catch(() => null)
+            : null;
+          const taskGoals = typeof runtime.tasks?.listGoals === "function"
+            ? runtime.tasks.listGoals({}).map((g) => ({ ...g, progress: runtime.tasks.goalProgress?.(g.id) ?? null }))
+            : [];
+          return sendJson(res, 200, {
+            activeWork,
+            taskGoals
+          });
+        }
+        const body = await readJsonLimited(req, 32 * 1024).catch(() => null);
+        if (!body || typeof body.goal !== "string" || !body.goal.trim()) {
+          return sendJson(res, 400, { error: "invalid_goal", message: "Provide { goal, doneCriteria, project?, cadence? }." });
+        }
+        const doneCriteria = typeof body.doneCriteria === "string" && body.doneCriteria.trim()
+          ? body.doneCriteria.trim()
+          : `Verify ${body.goal.trim().slice(0, 120)}`;
+        const tracked = typeof runtime.fleetSupervisor?.trackWork === "function"
+          ? await runtime.fleetSupervisor.trackWork({
+              project: body.project ?? "General",
+              theme: body.theme ?? null,
+              customer: body.customer ?? null,
+              goal: body.goal.trim(),
+              doneCriteria,
+              cadence: body.cadence ?? "daily",
+              permittedNudges: body.permittedNudges ?? "resume_owner",
+              threadKey: body.threadKey ?? null,
+              prRef: body.prRef ?? null,
+              linkedSkill: body.linkedSkill ?? null,
+              cursor: body.cursor ?? null
+            })
+          : null;
+        return sendJson(res, 200, { ok: true, tracked });
+      }
+      const resolveRequestActor = () => {
+        const authToken = getAuthToken();
+        const hasQueryToken = Boolean(url.searchParams.get("token"));
+        const cookieAuthenticated = Boolean(
+          authToken
+          && req.headers.cookie
+          && checkAuth({ headers: { cookie: req.headers.cookie } }, new URL("/", url), authToken).ok
+        );
+        const ownerTokenAuthenticated = Boolean(
+          authToken
+          && scopedBearer
+          && checkAuth({ headers: { authorization: req.headers.authorization } }, new URL("/", url), authToken).ok
+        );
+        const ownerProxyAuthenticated = Boolean(ownerProxyRoute && requestNodeId);
+        const mobileOwnerAuthenticated = Boolean(mobileNodeRoute && nodeScopedAuth && requestNodeId);
+        return resolveFleetRequestActor(req, {
+          cookieAuthenticated,
+          ownerTokenAuthenticated,
+          mobileOwnerAuthenticated,
+          ownerProxyAuthenticated,
+          hasQueryToken,
+          requestNodeId,
+          authEnabled: Boolean(authToken)
+        });
+      };
+      if (pathname.startsWith("/coding/api/")) {
+        res.setHeader("Cache-Control", "no-store");
+        const codingActor = resolveRequestActor();
+        const codingPrincipalSpec = (mobileNodeRoute && nodeScopedAuth && requestNodeId)
+          ? { via: "phone", nodeId: requestNodeId }
+          : ((ownerProxyRoute && requestNodeId)
+              ? { via: "owner", nodeId: requestNodeId }
+              : { via: "owner", nodeId: null });
+        const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
+          actor: codingActor.by,
+          principal: codingPrincipalSpec,
+          headers: req.headers
+        });
+        if (result && result.rawBody !== undefined) {
+          res.writeHead(result.status ?? 200, result.headers ?? { "cache-control": "no-store" });
+          res.end(result.rawBody);
+          return;
+        }
+        return sendJson(res, result.status, result.body);
+      }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
-        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, 8 * 1024));
+        const acceptsImages = method === "POST" && (
+          pathname === "/fleet/api/send"
+          || pathname === "/fleet/api/handoff-files"
+          || pathname === "/fleet/api/sessions/start"
+          || pathname === "/fleet/api/dispatch"
+          || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
+        );
+        const bodyLimit = acceptsImages ? MAX_IMAGE_MESSAGE_BODY : 32 * 1024;
+        const fleetActor = resolveRequestActor();
+        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), {
+          actor: fleetActor.by,
+          actorVia: fleetActor.via
+        });
         return sendJson(res, result.status, result.body);
       }
       if (pathname.startsWith("/integrations/vocaleo/")) {
         res.setHeader("Cache-Control", "no-store");
         const result = await vocaleoRoute(method, pathname, () => readJsonLimited(req, 4 * 1024));
         return sendJson(res, result.status, result.body);
+      }
+      if (pathname.startsWith("/integrations/workbench/")) {
+        res.setHeader("Cache-Control", "no-store");
+        let parsedBody = null;
+        const readBodyOnce = async () => {
+          if (parsedBody === null) parsedBody = await readJsonLimited(req, 16 * 1024);
+          return parsedBody;
+        };
+        const result = await workbenchRoute(method, pathname, readBodyOnce);
+        if (!result) return sendJson(res, 404, { error: "Unknown Workbench route." });
+        let body = result.body;
+        // When a paired desktop worker (e.g. spencer-mac) receives fresh Workbench
+        // desktop auth from its local Workbench plugin, best-effort forward it to
+        // the paired main hub using the desktop owner-proxy grant so the main
+        // OpenAGI hub stays authenticated to Workbench too.
+        if (
+          method === "POST"
+          && (pathname === "/integrations/workbench/auth" || pathname === "/integrations/workbench/disconnect")
+          && result.status === 200
+          && !mobileProfile
+          && !req.headers["x-openagi-main-hop"]
+        ) {
+          const pairing = readNodeConfig(dataDir);
+          if (pairing?.remote && pairing.nodeEnrollmentConfirmed === true && pairing.ownerProxyToken && localIdentity?.nodeId) {
+            try {
+              const origin = pinnedRemoteOrigin(pairing.remote, { allowInsecureRemote: allowInsecureNodeRelay });
+              const fwd = await fetch(`${origin}${pathname}`, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  authorization: `Bearer ${pairing.ownerProxyToken}`,
+                  "x-openagi-node-id": localIdentity.nodeId,
+                  "x-openagi-main-hop": "1"
+                },
+                body: JSON.stringify(parsedBody ?? {}),
+                signal: AbortSignal.timeout(8000)
+              });
+              body = { ...body, forwardedToMain: { ok: fwd.ok, status: fwd.status } };
+            } catch (err) {
+              body = { ...body, forwardedToMain: { ok: false, error: err?.message || "forward failed" } };
+            }
+          }
+        }
+        return sendJson(res, result.status, body);
       }
       if (method === "GET" && pathname === "/outreach/feed") {
         const since = Number(url.searchParams.get("since") ?? 0);
@@ -2880,9 +4523,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/outreach/config") {
         const c = runtime.outreachConfig;
+        const fleet = runtime.fleetSupervisor;
+        const now = new Date(proactiveNow());
+        const timeZone = options.proactiveTimeZone ?? resolveQuietTimeZone(runtime, fleet?.config);
+        const quietNow = isQuietHour(now, c?.quietHours, timeZone)
+          || isQuietHour(now, fleet?.proactiveQuietHours ?? fleet?.config?.notify?.quietHours ?? fleet?.config?.limits?.quietHours, timeZone);
         return sendJson(res, 200, c
-          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays }
-          : { enabled: false });
+          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays, quietNow }
+          : { enabled: false, quietNow });
       }
       if (method === "POST" && pathname.startsWith("/outreach/") && pathname.endsWith("/act")) {
         const id = decodeURIComponent(pathname.slice("/outreach/".length, -"/act".length));
@@ -2896,10 +4544,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const fleetDismissId = action === "dismiss" && item.sourceRef?.kind === "fleet" ? item.sourceRef.id : null;
         if (fleetDismissId) runtime.fleetSupervisor?.beginOutreachDecision?.(fleetDismissId);
         try {
-          const applied = await applyOutreachAction(runtime, item, action, body.note);
+          const applied = await applyOutreachAction(runtime, item, action, body.note, { actor: resolveRequestActor() });
           if (applied?.pendingAction) {
             queueApprovalContinuation(applied.pendingAction, applied.invokeResult);
           }
+          hubProactiveGuard.noteOwnerActivity(proactiveNow());
           if (applied?.nonResolving) return sendJson(res, 200, { item: runtime.outreach.get(id), plan: applied.plan, nonResolving: true });
           const status = action === "dismiss" ? "dismissed" : "acted";
           const updated = runtime.outreach.resolve(id, { action, by: "user", note: body.note ?? null }, { status });
@@ -2957,7 +4606,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/approve")) {
         const id = decodeURIComponent(pathname.slice("/pending-actions/".length, -"/approve".length));
-        const executed = await executeApprovedAction(runtime, id, { decidedBy: "user", continuation: queueApprovalContinuation });
+        const executed = await executeApprovedAction(runtime, id, {
+          decidedBy: "user",
+          continuation: queueApprovalContinuation,
+          actor: resolveRequestActor()
+        });
         return sendJson(res, executed.status, executed.body);
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/deny")) {
@@ -2975,6 +4628,34 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: `action already ${decided?.status ?? "claimed"}` });
         }
         return sendJson(res, 200, { id, status: "denied" });
+      }
+      if (method === "POST" && pathname === "/pending-actions/dismiss-all") {
+        if (requestNodeId && !ownerProxyRoute && requestEnrollment?.platform !== MOBILE_PLATFORM) {
+          return sendJson(res, 403, { error: "forbidden_node" });
+        }
+        const body = await readJson(req).catch(() => ({}));
+        const modeFilter = typeof body?.mode === "string" && body.mode ? body.mode : null;
+        const olderThanMs = Number.isFinite(Number(body?.olderThanMs)) && Number(body.olderThanMs) > 0
+          ? Number(body.olderThanMs)
+          : null;
+        const nowMs = Date.now();
+        const reason = typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 200) : "dismissed all by user";
+        const pending = runtime.pendingActions?.list({ status: "pending" }) ?? [];
+        let dismissedCount = 0;
+        for (const action of pending) {
+          if (modeFilter && action.mode !== modeFilter) continue;
+          if (olderThanMs !== null) {
+            const ageMs = nowMs - Date.parse(action.raisedAt || action.createdAt || "");
+            if (!Number.isFinite(ageMs) || ageMs < olderThanMs) continue;
+          }
+          const decided = runtime.pendingActions.decide(action.id, {
+            decision: "deny",
+            decidedBy: "user",
+            error: reason
+          });
+          if (decided?.status === "denied") dismissedCount += 1;
+        }
+        return sendJson(res, 200, { ok: true, dismissedCount });
       }
       if (method === "GET" && pathname === "/computer-use/log") {
         if (!runtime.computerUseLog) return sendJson(res, 503, { error: "no computer-use log" });
@@ -3033,6 +4714,49 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         }
         return sendJson(res, 200, { enabled: enable, tools: enable ? "registered" : "unregistered" });
       }
+      const voiceStatusPayload = () => {
+        const cap = voiceDailyCapUsd();
+        const openaiConfigured = Boolean(String(process.env.OPENAI_API_KEY ?? "").trim());
+        const enabled = voiceEnabled();
+        return {
+          ok: true,
+          enabled,
+          model: voiceModel(),
+          dailyCapUsd: Number.isFinite(cap) ? cap : null,
+          openaiConfigured,
+          activeSessions: voiceRelay?.active?.()?.length ?? 0,
+          sharedAcrossNodes: true,
+          warning: enabled && !openaiConfigured
+            ? "Voice is enabled, but OPENAI_API_KEY is not configured on the hub yet."
+            : null
+        };
+      };
+      if (method === "GET" && pathname === "/voice/status") {
+        return sendJson(res, 200, voiceStatusPayload());
+      }
+      if (method === "POST" && pathname === "/voice/toggle") {
+        // Flip OPENAGI_VOICE on or off on the hub without a daemon restart.
+        // Shared across every paired Mac, phone, and G2 device via routeMainData.
+        const forwardedActor = String(req.headers["x-openagi-forwarded-actor"] ?? "").trim();
+        if (req.headers["x-openagi-agent-id"] || req.headers["x-openagi-session"] || /^(?:agent|session):/i.test(forwardedActor)) {
+          return sendJson(res, 403, { error: "owner_only", message: "Only the owner can change hub voice settings." });
+        }
+        const body = await readJsonLimited(req, 4 * 1024).catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.enable !== "boolean") {
+          return sendJson(res, 400, { error: "invalid_body", message: "Expected { enable: boolean }." });
+        }
+        const enable = body.enable;
+        const { saveEnv } = await import("./setup-wizard.js");
+        if (enable) {
+          saveEnv({ dataDir, values: { OPENAGI_VOICE: "1" } });
+          process.env.OPENAGI_VOICE = "1";
+        } else {
+          saveEnv({ dataDir, values: {}, clear: ["OPENAGI_VOICE"] });
+          delete process.env.OPENAGI_VOICE;
+          voiceRelay?.disconnectAll?.("Voice was turned off on the hub.");
+        }
+        return sendJson(res, 200, voiceStatusPayload());
+      }
       if (method === "POST" && pathname.startsWith("/computer-use/sessions/") && pathname.endsWith("/abort")) {
         const id = decodeURIComponent(pathname.slice("/computer-use/sessions/".length, -"/abort".length));
         const existing = runtime.computerUseLog?.getSession?.(id);
@@ -3054,21 +4778,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return;
       }
       if (method === "GET" && pathname === "/control/update") {
-        // Dry check — is a newer version available? (no changes applied)
-        const { checkForUpdate } = await import("./self-update.js");
-        return sendJson(res, 200, await checkForUpdate());
+        const includeNodes = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+        return sendJson(res, 200, await runFleetUpdate({ action: "check", includeNodes }));
       }
       if (method === "POST" && pathname === "/control/update") {
         // Self-update: fast-forward the checkout, reinstall deps if needed,
         // then exit(0) so the supervisor (systemd Restart=always / launchd
-        // KeepAlive / Mac DaemonController) respawns with the new code. No-op
-        // with a reason when already current or not fast-forwardable.
-        const { applyUpdate } = await import("./self-update.js");
-        const result = await applyUpdate();
-        sendJson(res, result.updated ? 202 : 200, result);
+        // KeepAlive / Mac DaemonController) respawns with the new code.
+        // Pass ?all=1 or { includeNodes: true } to also fan out updates to
+        // every online enrolled Linux worker node before restarting Main.
+        const body = await readJsonBody(req).catch(() => ({}));
+        const includeNodes = url.searchParams.get("all") === "1"
+          || url.searchParams.get("all") === "true"
+          || body?.includeNodes === true
+          || body?.all === true;
+        const result = await runFleetUpdate({ action: "apply", includeNodes });
+        const willRestart = result.updated && !result.restartRequired;
+        sendJson(res, willRestart ? 202 : 200, result);
         if (result.updated) {
-          runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: result.from, to: result.to });
-          setTimeout(() => process.exit(0), 300); // respawn with new code
+          runtime.events?.emit?.("self-update", { at: new Date().toISOString(), from: result.from, to: result.to, restartRequired: Boolean(result.restartRequired) });
+          if (willRestart) setTimeout(() => process.exit(0), 300); // respawn with new code
         }
         return;
       }
@@ -3287,6 +5016,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             description: entry.description,
             category: entry.category,
             authType: entry.authType,
+            defaultSelected: Boolean(entry.defaultSelected),
             status: entry.status,
             apiKeyEnvVar: entry.apiKeyEnvVar ?? null,
             apiKeyHelp: entry.apiKeyHelp ?? null,
@@ -3408,7 +5138,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "PATCH" && pathname.match(/^\/drafts\/[^/]+$/)) {
         if (!runtime.drafts?.edit) return sendJson(res, 503, { error: "no draft store" });
         const id = decodeURIComponent(pathname.split("/")[2]);
-        const body = await readJson(req).catch(() => ({}));
+        const body = await readJson(req).catch(() => null);
+        if (!checkDraftBodyRevision(res, runtime.drafts.get?.(id), body)) return;
         const draft = runtime.drafts.edit(id, body);
         return draft ? sendJson(res, 200, draft) : sendJson(res, 404, { error: "unknown or already-resolved draft" });
       }
@@ -3417,6 +5148,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const parts = pathname.split("/");
         const id = decodeURIComponent(parts[2]);
         const action = parts[3];
+        const body = await readJsonLimited(req, 4096).catch(() => null);
+        if (!checkDraftBodyRevision(res, runtime.drafts.get?.(id), body)) return;
         const draft = action === "approve" ? runtime.drafts.approve(id) : runtime.drafts.discard(id);
         return draft ? sendJson(res, 200, draft) : sendJson(res, 404, { error: "unknown or already-resolved draft" });
       }
@@ -3437,12 +5170,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "POST" && pathname.match(/^\/drafts\/[^/]+\/stop-asking$/)) {
         if (!runtime.drafts?.get || !runtime.drafts?.discard) return sendJson(res, 503, { error: "no draft store" });
         const id = decodeURIComponent(pathname.split("/")[2]);
+        const body = await readJsonLimited(req, 4096).catch(() => null);
         // Read BEFORE discarding: discard() returns null for an already-resolved
         // draft, and the taskId on the stored record is the only way to know
         // what to retire in that case. A second client discarding the same row
         // must not cost the user their "stop asking".
         const existing = runtime.drafts.get(id);
         if (!existing) return sendJson(res, 404, { error: "unknown draft" });
+        if (!checkDraftBodyRevision(res, existing, body)) return;
         const resolved = runtime.drafts.discard(id);
         const retirement = retireGeneratingTask(runtime, existing.taskId ?? null, { draftId: id });
         return sendJson(res, 200, {
@@ -3461,11 +5196,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!runtime.drafts?.get) return sendJson(res, 503, { error: "no draft store" });
         if (!runtime.channels?.deliver) return sendJson(res, 503, { error: "no outbound channels" });
         const id = decodeURIComponent(pathname.split("/")[2]);
+        const body = await readJson(req).catch(() => null);
         const draft = runtime.drafts.get(id);
         if (!draft) return sendJson(res, 404, { error: "unknown draft" });
         if (draft.status === "sent") return sendJson(res, 409, { error: "draft already sent" });
         if (draft.status === "discarded") return sendJson(res, 409, { error: "draft was discarded" });
-        const body = await readJson(req).catch(() => ({}));
+        if (!checkDraftBodyRevision(res, draft, body)) return;
         const channel = body.channel;
         const target = body.target ?? draft.recipient;
         if (channel !== "telegram") {
@@ -3806,6 +5542,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 200, servers);
       }
       if (method === "GET" && pathname === "/mcp/tools") return sendJson(res, 200, runtime.mcp.listTools());
+      if (method === "GET" && pathname === "/mcp/scope") {
+        return sendJson(res, 200, runtime.mcp.hostContext?.() ?? { role: "standalone" });
+      }
       if (method === "POST" && pathname.match(/^\/mcp\/connect\/[^/]+$/)) {
         const name = decodeURIComponent(pathname.split("/")[3]);
         // Fire-and-forget so the OAuth dance doesn't block the HTTP response.
@@ -3948,11 +5687,25 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
 
   // WSS /nodes/voice (off unless OPENAGI_VOICE=1): owner, phone and G2 voice
   // into one Realtime session per device; the OpenAI key stays here.
+  // Paired workers transparently proxy /nodes/voice to main so one hub toggle
+  // and OpenAI key serve every paired device.
   const voiceSessions = options.voiceSessionFactory ?? createVoiceSessionFactory({ runtime });
-  const voiceRelay = attachVoiceRelay({ nodeRegistry, getAuthToken, createSession: (params, io) => voiceSessions.create(params, io) });
+  const voiceRelay = attachVoiceRelay({
+    nodeRegistry,
+    getAuthToken,
+    getMainPairing: () => (mobileProfile ? null : readNodeConfig(dataDir)),
+    allowInsecureRemote: allowInsecureNodeRelay,
+    createSession: (params, io) => voiceSessions.create(params, io)
+  });
   // WS /device/model: the phone app's native model bridge (phone-only mode).
   const deviceModelRelay = attachDeviceModelRelay({ getAuthToken });
-  const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay] : [voiceRelay, deviceModelRelay] });
+  // WSS /coding/api/browser/sessions/:id/stream: live browser takeover & Private Login screencast/input relay.
+  const codingBrowserRelay = attachCodingBrowserRelay({
+    getBroker: () => getCodingBrowserBroker(),
+    nodeRegistry,
+    getAuthToken
+  });
+  const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay, codingBrowserRelay] : [voiceRelay, deviceModelRelay, codingBrowserRelay] });
   const app = {
     runtime,
     channels,
@@ -3968,8 +5721,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return new Promise((resolve) => {
         server.listen(port, host, () => {
           channels?.start();
-          if (!mobileProfile) runtime.codingSupervisor?.start();
-          runtime.fleetSupervisor?.start();
+          if (!mobileProfile) runtime.codingSupervisor?.start?.();
+          runtime.fleetSupervisor?.start?.();
           mobilePush?.start();
           if (tickerMs > 0) {
             tickerHandle = setInterval(() => {
@@ -4046,6 +5799,75 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             // daemon as soon as that daemon is listening.
             ensureImessageBridge();
           }
+          // Connect configured Paseo stream bridge immediately on startup (with bounded
+          // retry if Paseo starts after OpenAGI) so live deltas and permission cards
+          // surface without waiting for a write.
+          if (options.codingPaseoAutoConnect !== false) {
+            getCodingPaseoBridge()?.startAutoConnect?.({
+              ...(Number.isFinite(options.codingPaseoRetryDelayMs) ? { retryDelayMs: options.codingPaseoRetryDelayMs } : {})
+            });
+          }
+          // Periodic lightweight Paseo delta-sync while Paseo is still present locally,
+          // keeping transferred/active chats fresh without manual re-import.
+          const paseoDeltaSyncEnabled = options.codingPaseoDeltaSync !== false
+            && process.env.NODE_ENV !== "test"
+            && process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC !== "1";
+          if (paseoDeltaSyncEnabled) {
+            const paseoHomeDir = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
+            let deltaSyncInFlight = false;
+            let lastDeltaSyncMs = Date.now() - 15 * 60_000;
+            const runPaseoDeltaSync = async () => {
+              if (closing || deltaSyncInFlight) return;
+              if (!fsSync.existsSync(path.join(paseoHomeDir, "agents"))) return;
+              const storeNow = runtime.getCodingStore?.();
+              if (!storeNow) return;
+              deltaSyncInFlight = true;
+              const sinceIso = new Date(Math.max(0, lastDeltaSyncMs - 5 * 60_000)).toISOString();
+              const startedMs = Date.now();
+              try {
+                const localId = localIdentity?.nodeId ?? "local";
+                const job = await runCodingImport({
+                  store: storeNow,
+                  hostNodeId: localId,
+                  sources: ["paseo"],
+                  selection: { since: sinceIso }
+                });
+                lastDeltaSyncMs = startedMs;
+                if ((job?.counts?.newChats ?? 0) > 0) {
+                  const hasTransferred = storeNow.listChats?.({ includeArchived: true, limit: 500 })
+                    ?.some((c) => c?.executionState === "direct_owned" && c?.executionBinding?.transferredFrom === "paseo");
+                  if (hasTransferred) {
+                    batchPaseoTakeover({
+                      store: storeNow,
+                      directRunner: getCodingDirectRunner(),
+                      chatQueue: getCodingChatQueue(),
+                      fleetSupervisor: runtime.fleetSupervisor ?? null,
+                      paseoHome: paseoHomeDir,
+                      cronJobsPath: path.join(dataDir, "cron", "jobs.json"),
+                      hostNodeId: localId,
+                      localHostNodeId: localId,
+                      includeSchedules: false,
+                      enableDirectRunner: true
+                    });
+                  }
+                }
+              } catch { /* non-fatal background sync */ } finally {
+                deltaSyncInFlight = false;
+              }
+            };
+            const deltaIntervalMs = Math.max(30_000, Number(options.codingPaseoDeltaSyncIntervalMs) || 90_000);
+            paseoDeltaSyncHandle = setInterval(() => { runPaseoDeltaSync().catch(() => {}); }, deltaIntervalMs);
+            paseoDeltaSyncHandle.unref?.();
+          }
+          // Resume durable coding chat queues persisted prior to restart (marking
+          // previously in-flight items interrupted_by_restart without replaying,
+          // preserving interruption blocks, and draining safely unstarted queued items).
+          try {
+            const codingQueuesDir = path.join(dataDir, "coding", "queues");
+            if (fsSync.existsSync(codingQueuesDir) && fsSync.readdirSync(codingQueuesDir).some((n) => n.endsWith(".json"))) {
+              getCodingChatQueue();
+            }
+          } catch { /* ignore */ }
           const address = server.address();
           const actualPort = typeof address === "object" && address ? address.port : port;
           resolve({ host, port: actualPort, url: `http://${host}:${actualPort}` });
@@ -4053,6 +5875,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       });
     },
     close() {
+      conversationQueue.close();
       closing = true;
       for (const unobserve of unobserveSharedThreads) unobserve();
       g2Requests?.close();
@@ -4068,19 +5891,32 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         approvalContinuationTimers.clear();
         if (tickerHandle) clearInterval(tickerHandle);
         if (heartbeatHandle) clearInterval(heartbeatHandle);
+        if (paseoDeltaSyncHandle) clearInterval(paseoDeltaSyncHandle);
         for (const client of sseClients) try { client.end(); } catch { /* ignore */ }
         sseClients.clear();
         const channelsStopped = channels?.stop?.();
-        runtime.codingSupervisor?.stop();
+        runtime.codingSupervisor?.stop?.();
         codingNode?.stop?.();
         selfFixNode?.stop?.();
-        runtime.fleetSupervisor?.stop();
+        runtime.fleetSupervisor?.stop?.();
         mobilePush?.stop();
         imessageBridgeRuntime?.stop?.();
         runtime.tunnelWatcher?.stop?.();
         runtime.mcp?.disconnectAll?.().catch(() => {});
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
+          .catch(() => {})
+          .then(() => Promise.allSettled([
+            Promise.resolve(codingChatQueue?.close?.()),
+            Promise.resolve(codingDirectRunner?.close?.()),
+            Promise.resolve(codingDirectCapability?.close?.()),
+            Promise.resolve(codingBrowserRelay?.close?.()),
+            Promise.resolve(codingBrowserBroker?.close?.())
+          ]))
+          .catch(() => {})
+          .then(() => codingPaseoBridge?.close?.())
+          .catch(() => {})
+          .then(() => codingStore?.close?.())
           .catch(() => {})
           .then(() => stopNodeControlWorker())
           .catch(() => {})
@@ -4129,6 +5965,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
   const focusedCardId = typeof body.focusedCardId === "string" && /^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId)
     ? body.focusedCardId
     : undefined;
+  const focusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
   return {
     text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
@@ -4136,7 +5973,12 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
     from: `node:${requestNodeId}:${conversationNamespace}`,
     agentId: "main",
     sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
-    metadata: { sourceNodeId: requestNodeId, sourceName, thread: body.thread, ...(focusedCardId ? { focusedCardId } : {}) }
+    metadata: {
+      sourceNodeId: requestNodeId, sourceName, thread: body.thread,
+      ...(focusedCardId ? { focusedCardId } : {}),
+      ...(focusedThreadKey ? { focusedThreadKey } : {}),
+      ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {})
+    }
   };
 }
 
@@ -4151,7 +5993,7 @@ function bindScopedNodeMessage(body, requestNodeId) {
     from: `node:${requestNodeId}:${conversationNamespace}`,
     agentId: "main",
     sessionId: `node:${nodeNamespace}:${conversationNamespace}:main`,
-    metadata: { sourceNodeId: requestNodeId }
+    metadata: { sourceNodeId: requestNodeId, ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {}) }
   };
 }
 
@@ -4172,11 +6014,49 @@ function bindScopedNodeMessage(body, requestNodeId) {
 // A "<namespace>:<id>" sender is a relay of someone else's words (the iMessage
 // bridge, Telegram, outreach, a node). Owner clients send plain names
 // ("user", "cli", "browser", "mobile-supervisor") or none.
+/// Where this runtime's MCP registry sits. Host and counts only: never a
+/// token, node id, or the main's credentials.
+export function mcpHostContext({ pairing = null, nodeRegistry = null } = {}) {
+  if (pairing?.remote) {
+    let main = null;
+    try { main = new URL(pairing.remote).host; } catch { main = null; }
+    return { role: "node", main };
+  }
+  let pairedNodes = 0;
+  try { pairedNodes = nodeRegistry?.list?.().length ?? 0; } catch { pairedNodes = 0; }
+  return pairedNodes > 0 ? { role: "main", pairedNodes } : { role: "standalone" };
+}
+
+export function createDefaultParallelClassifier({ runtime = null, env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  return async ({ candidate, running }) => {
+    if (env?.OPENAGI_PARALLEL_LANES === "0" || env?.NODE_TEST_CONTEXT) {
+      return { parallel: false, reason: null };
+    }
+    const fleetDecisions = runtime?.fleetSupervisor?.config?.decisions ?? null;
+    const apiKey = String(fleetDecisions?.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+    if (!apiKey) {
+      return { parallel: false, reason: null };
+    }
+    const url = String(fleetDecisions?.url ?? env?.OPENAGI_DECISIONS_URL ?? "").trim() || undefined;
+    const model = String(fleetDecisions?.model ?? env?.OPENAGI_DECISIONS_MODEL ?? "").trim() || undefined;
+    const res = await classifyParallelTurnWithDecisions({
+      candidate,
+      running,
+      apiKey,
+      ...(url ? { url } : {}),
+      ...(model ? { model } : {}),
+      fetchImpl
+    });
+    return { parallel: res.parallel === true, reason: res.reason ?? null };
+  };
+}
+
 export function relayedSender(from) {
   return typeof from === "string" && /^[a-z][a-z0-9_-]*:/i.test(from.trim());
 }
 
-async function streamLocalMessage(res, channels, body, principal = null) {
+async function streamLocalMessage(res, channels, body, principal = null,
+  runTurn = (hooks) => channels.handleLocalMessage(body, { ...hooks, principal })) {
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache, no-transform",
@@ -4240,11 +6120,11 @@ async function streamLocalMessage(res, channels, body, principal = null) {
   };
 
   try {
-    const result = await channels.handleLocalMessage(body, { onProgress, onTextDelta, principal });
+    const result = await runTurn({ onProgress, onTextDelta });
     sessionId = boundedProgressText(result?.session?.id, 500) || sessionId;
     write("final", result);
   } catch (error) {
-    logAgentFailure(error, { sessionId: error?.openagiSessionId ?? sessionId, requestId });
+    if (!error?.openagiReplayed) logAgentFailure(error, { sessionId: error?.openagiSessionId ?? sessionId, requestId });
     write("failure", { ...messageFailure(error, error?.openagiSessionId ?? sessionId), ...(requestId ? { requestId } : {}) });
   } finally {
     clearInterval(heartbeat);
@@ -4309,6 +6189,10 @@ function boundedProgressText(value, max) {
 }
 
 function messageFailure(error, sessionId = null, requestId = null) {
+  // A replayed failure already carries its public code and text.
+  if (error?.openagiReplayed) {
+    return { code: error.code, error: error.message, sessionId: sessionId || null, ...(requestId ? { requestId } : {}), replayed: true };
+  }
   return publicAgentFailure(error, sessionId, requestId);
 }
 
@@ -4360,6 +6244,26 @@ function sendHtml(res, status, value, cookies = []) {
   if (cookies.length) headers["Set-Cookie"] = cookies;
   res.writeHead(status, headers);
   res.end(html);
+}
+
+// A reviewer can have the same draft open on two devices. An older client
+// may omit the revision; a supplied precondition must match before any write.
+function checkDraftBodyRevision(res, draft, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { error: "expected a draft review object" });
+    return false;
+  }
+  if (body.expectedBodyRevision === undefined) return true;
+  const expected = body.expectedBodyRevision;
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    sendJson(res, 400, { error: "invalid draft body revision" });
+    return false;
+  }
+  if (!draft || draft.bodyRevision !== expected) {
+    sendJson(res, 409, { error: "draft body changed since it was displayed" });
+    return false;
+  }
+  return true;
 }
 
 function sendJson(res, status, value) {
@@ -4533,7 +6437,7 @@ function recordRetirementOutcome(runtime, task, { draftId, by, reason }) {
 
 // Map an outreach action to the real action on the underlying source. Throws
 // on a failed delegation so the route can mark the item status:"error".
-async function applyOutreachAction(runtime, item, action, note) {
+async function applyOutreachAction(runtime, item, action, note, { actor = null } = {}) {
   if (action === "dismiss") {
     if (item.sourceRef?.kind === "fleet") {
       if (!runtime.fleetSupervisor) throw new Error("Fleet supervisor unavailable");
@@ -4564,7 +6468,7 @@ async function applyOutreachAction(runtime, item, action, note) {
         if (a.status !== "pending") {
           throw outreachActionConflict(`pending action already ${a.status}`);
         }
-        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user" });
+        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user", actor });
         if (!executed.invokeResult) throw outreachActionConflict(`pending ${executed.body?.error ?? "action already claimed"}`);
         a = executed.action;
         const r = executed.invokeResult;
@@ -4580,12 +6484,26 @@ async function applyOutreachAction(runtime, item, action, note) {
       if (!runtime.clarifications.answer(ref.id, action)) throw new Error("clarification not answerable");
       return;
     case "fleet": {
+      // "merge" on a PR's merge card is its Merge button: the owner's tap
+      // runs the card's guarded Merge (live checks first; one attempt per PR
+      // across cards) and its outcome comes back, never a silent close.
+      if (OUTREACH_MERGE_RE.test(String(action ?? "")) && actor?.by === "owner" && typeof runtime.fleetSupervisor?.actCard === "function") {
+        const question = (runtime.fleetSupervisor.getState?.().questions ?? []).find((q) => q?.id === ref.id) ?? null;
+        if (question?.kind === "ready" && question.prRef) {
+          const merged = await runtime.fleetSupervisor.actCard(ref.id, { op: "merge", actor: actor.by, actorVia: actor.via ?? null });
+          if (!merged) {
+            throw outreachActionConflict(runtime.fleetSupervisor.closedCardDetail?.(ref.id)?.detail ?? "This card is no longer open; nothing was merged.");
+          }
+          if (merged.ok === false) throw outreachActionConflict(merged.detail ?? `Not merged: ${question.prRef}.`);
+          return;
+        }
+      }
       const r = await runtime.fleetSupervisor?.answerQuestion(ref.id, action, action === "Answer question" ? { clarification: note } : undefined);
       if (!r) throw new Error("fleet question not answerable");
       if (r.nonResolving && r.plan) return { nonResolving: true, plan: r.plan };
       // Blocked, failed, or "open thread": the agent has no answer yet, so
       // the item stays actionable.
-      if (r.question?.status === "open") throw outreachActionConflict(r.delivery?.detail ?? "fleet answer not delivered; the question is still open");
+      if (r.question?.status === "open" || ["refused", "ambiguous"].includes(r.delivery?.outcome)) throw outreachActionConflict(r.delivery?.detail ?? "fleet answer not delivered; the question is still open");
       return;
     }
     case "skill-candidate": {
@@ -4609,6 +6527,8 @@ async function applyOutreachAction(runtime, item, action, note) {
   }
 }
 
+const OUTREACH_MERGE_RE = /^\s*(?:merge|merge now|merge pr|merge it|ship|ship it)\s*$/i;
+
 function outreachActionConflict(message) {
   const error = new Error(message);
   error.code = "OUTREACH_ACTION_CONFLICT";
@@ -4631,7 +6551,12 @@ async function applyOutreachFeedback(runtime, item, verdict, note = null) {
     resolved = runtime.outcomes.resolve(fresh.id, score, "explicit-rating", resolutionNote);
   }
   if (item.sourceRef?.kind === "suggestion" && runtime.proactiveObserver?.resolve) {
+    // The observer's resolve grades the suggestion itself (accepted / rejected).
     runtime.proactiveObserver.resolve(item.sourceRef.id, verdict === "up" ? "accepted" : "rejected", resolutionNote);
+  } else if (item.sourceRef?.kind === "draft") {
+    runtime.grounded?.onRated?.(runtime.outcomes?.byWorkRef?.("work-draft", item.sourceRef.id), verdict);
+  } else {
+    runtime.grounded?.onRated?.(resolved, verdict);
   }
   return resolved;
 }
@@ -4649,13 +6574,22 @@ function readJson(req) {
   });
 }
 
-const MODEL_PREFERENCES = ["auto", "anthropic", "openai", "chatgpt", "on-device", "local"];
-const MIRROR_BODY_LIMIT = 6 * 1024 * 1024;
+const MODEL_PREFERENCES = ["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "on-device", "local"];
+const MIRROR_BODY_LIMIT = 28 * 1024 * 1024;
+
+function unwrapProvider(provider) {
+  let current = provider;
+  for (let depth = 0; depth < 6 && current?.primary; depth += 1) current = current.primary;
+  return current;
+}
 
 function providerKind(provider) {
-  const name = provider?.constructor?.name ?? "";
+  const inner = unwrapProvider(provider);
+  const name = inner?.constructor?.name ?? "";
   if (name === "AnthropicProvider") return "anthropic";
+  if (name === "ClaudeCliProvider") return "claude-cli";
   if (name === "OpenAIResponsesProvider") return "openai";
+  if (name === "CodexCliProvider") return "codex-cli";
   if (name === "LocalModelProvider") return "local";
   if (name === "OnDeviceModelProvider") return "on-device";
   if (name === "ChatGPTPlanProvider") return "chatgpt";
@@ -4705,6 +6639,38 @@ function readForm(req) {
     });
     req.on("error", reject);
   });
+}
+
+// A reply's metadata.pendingApprovals is the record of the code cards that
+// turn raised. Stamp each with the card's current state on the way out (a
+// copy; the stored session is untouched) so the chat shows Approve / Deny
+// only while the card can still be decided. A card the store no longer has
+// reads "unknown" and gets no buttons.
+export function withLiveApprovalStatus(session, store) {
+  if (!Array.isArray(session?.messages) || !session.messages.some((m) => Array.isArray(m?.metadata?.pendingApprovals))) return session;
+  return {
+    ...session,
+    messages: session.messages.map((message) => {
+      const cards = message?.metadata?.pendingApprovals;
+      if (!Array.isArray(cards)) return message;
+      return {
+        ...message,
+        metadata: {
+          ...message.metadata,
+          pendingApprovals: cards.map((card) => {
+            const action = typeof card?.id === "string" ? store?.get?.(card.id) ?? null : null;
+            // A card the owner's later instruction ran is closed as denied
+            // "superseded": it did run, so it must not read "Nothing was run."
+            const status = !action ? "unknown"
+              : action.status === "approved" && action.error != null ? "failed"
+              : action.status === "denied" && /^superseded\b/.test(String(action.error ?? "")) ? "superseded"
+              : action.status;
+            return { ...card, status, ...(action?.expiresAt ? { expiresAt: action.expiresAt } : {}) };
+          })
+        }
+      };
+    })
+  };
 }
 
 function renderApp() {
@@ -4874,6 +6840,8 @@ function renderApp() {
     .ok { color: var(--accent); }
     .err { color: var(--err); }
     .empty { color: var(--muted); padding: 16px; text-align: center; }
+
+    ${supervisorActivityStyles}
 
     /* Computer history — a quiet, scan-first timeline based on the native
        desktop history pattern. Capture controls stay honest: this web surface
@@ -5343,7 +7311,7 @@ async function restoreHistoryLocation() {
   const isCurrent = () => state.historyRestorationGeneration === generation && window.location.search === search;
   const requestedTab = new URLSearchParams(search).get("tab");
   const tab = VALID_TABS.has(requestedTab) ? requestedTab : "chat";
-  await switchTab(tab);
+  await switchTab(tab, { historyMode: "none" });
   if (!isCurrent()) return;
   const session = deepLinkSessionId(search);
   if (tab === "chat" && session) {
@@ -5606,7 +7574,7 @@ function renderPageChatComposer(host, { placeholder = "Talk to your agent…", o
     input.style.height = Math.min(180, input.scrollHeight) + "px";
   });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (shouldSubmitComposerKey(e)) {
       e.preventDefault();
       form.requestSubmit();
     }
@@ -5667,6 +7635,13 @@ function renderPageChatComposer(host, { placeholder = "Talk to your agent…", o
       sendBtn.disabled = false;
     }
   });
+}
+
+// Only an unmodified Return submits a chat draft. Shift+Return is left to the
+// textarea so it inserts a newline; composition events must also reach the IME.
+function shouldSubmitComposerKey(e) {
+  return e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+    && !e.isComposing && e.keyCode !== 229;
 }
 
 function showToast(msg, ok = true) {
@@ -5742,15 +7717,26 @@ newBtn.addEventListener("click", async () => {
   }
 });
 
-async function switchTab(tab) {
+function showSidebar(yes) {
+  sidebar.style.display = yes ? "" : "none";
+  document.querySelector(".body").classList.toggle("no-sidebar", !yes);
+}
+
+async function switchTab(tab, { historyMode = "push" } = {}) {
   if (!document.querySelector('nav button[data-tab="' + CSS.escape(tab) + '"]')) tab = "chat";
   if (tab !== "activity") state.historyObserver?.disconnect();
   if (state.tab === "chat" && $("input")) state.chatDraft = $("input").value;
   const tabUrl = new URL(window.location.href);
-  if (tabUrl.searchParams.get("tab") !== tab) {
+  if (historyMode !== "none" && tabUrl.searchParams.get("tab") !== tab) {
     tabUrl.searchParams.set("tab", tab);
-    for (const key of ["session", "request", "compose", "pending"]) tabUrl.searchParams.delete(key);
-    history.pushState(null, "", tabUrl);
+    // Initial URL normalization must keep incoming conversation and composer
+    // handoffs. Only a new tab navigation clears the previous tab's handoff.
+    if (historyMode === "push") {
+      for (const key of ["session", "request", "compose", "pending"]) tabUrl.searchParams.delete(key);
+      history.pushState(null, "", tabUrl);
+    } else {
+      history.replaceState(null, "", tabUrl);
+    }
   }
   state.tab = tab;
   main.dataset.tab = tab;
@@ -5763,18 +7749,12 @@ async function switchTab(tab) {
   closeNavigation();
   syncNodesAutoRefresh();
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  const body = document.querySelector(".body");
-  const showSidebar = (yes) => {
-    sidebar.style.display = yes ? "" : "none";
-    body.classList.toggle("no-sidebar", !yes);
-  };
-
   if (tab === "chat") {
-    showSidebar(true);
+    showSidebar(state.sessions.length > 0);
     sidebarTitle.textContent = "Sessions";
     newBtn.textContent = "+ New";
     await refreshSessions();
-    showSidebar(state.sessions.length > 0);
+    if (state.tab !== "chat") return;
     // A bare Chat open should look like chat history, not an unexplained blank
     // composer. Select the newest human-facing session unless the user
     // explicitly pressed + New or a specific ?session= handoff is about to be
@@ -5872,6 +7852,7 @@ async function refreshSessions() {
   // A session refresh can finish after the user has switched to another tab.
   // Keep the cached list current, but never replace another tab's sidebar.
   if (state.tab !== "chat") return sessions;
+  showSidebar(sessions.length > 0);
   sidebarList.innerHTML = "";
   if (sessions.length === 0) {
     sidebarList.innerHTML = '<li class="empty">No sessions yet</li>';
@@ -6342,7 +8323,7 @@ function renderChat() {
     input.style.height = Math.min(200, input.scrollHeight) + "px";
   });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (shouldSubmitComposerKey(e)) {
       e.preventDefault();
       $("composer").requestSubmit();
     }
@@ -6628,9 +8609,76 @@ function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
   const pendingNote = pending
     ? '<div class="meta" style="margin-top:5px;">◌ Agent is still working — this request is saved.</div>'
     : "";
-  div.innerHTML = \`<div class="meta">\${escapeHtml(meta)}</div>\${context}<div class="body">\${body}</div>\${pendingNote}\`;
+  const approvals = renderChatApprovals(msg);
+  div.innerHTML = \`<div class="meta">\${escapeHtml(meta)}</div>\${context}<div class="body">\${body}</div>\${approvals}\${pendingNote}\`;
+  if (approvals) wireChatApprovals(div);
   thread.appendChild(div);
   if (autoscroll) thread.scrollTop = thread.scrollHeight;
+}
+
+// Code cards the reply raised (metadata.pendingApprovals, stamped with live
+// status by GET /sessions/:id). Buttons only while a card is pending; after
+// that the card shows its state. Typing "yes NN" keeps working alongside.
+function chatApprovalStateLabel(status) {
+  return ({
+    pending: "Waiting for your answer.",
+    executing: "Running…",
+    approved: "Approved.",
+    failed: "Approved, but it failed.",
+    denied: "Denied. Nothing was run.",
+    superseded: "Already run from your later message.",
+    expired: "Expired. Ask again to retry.",
+    interrupted: "Interrupted. Ask again to retry."
+  })[status] ?? "No longer available.";
+}
+
+function renderChatApprovals(msg) {
+  const cards = msg?.role === "assistant" && Array.isArray(msg.metadata?.pendingApprovals) ? msg.metadata.pendingApprovals : [];
+  return cards.filter((card) => card && typeof card.id === "string").map((card) => {
+    const live = card.status === "pending";
+    const hint = live && card.code ? " · or reply yes " + card.code : "";
+    return '<div class="card chat-approval" data-approval-id="' + escapeHtml(card.id) + '" data-approval-status="' + escapeHtml(card.status ?? "unknown") + '" style="padding:10px 12px; margin-top:8px;">'
+      + '<div style="font-weight:600;">' + escapeHtml(card.summary || card.toolName || "Agent action") + '</div>'
+      + '<div class="muted" style="font-size:12px;">' + escapeHtml((card.toolName ?? "") + hint) + '</div>'
+      + (live
+        ? '<div class="row" style="gap:8px; margin-top:8px;"><button type="button" data-approval-decision="approve">Approve</button><button type="button" class="secondary" data-approval-decision="deny">Deny</button></div>'
+        : "")
+      + '<div class="muted chat-approval-outcome" style="font-size:12px; margin-top:6px;"' + (live ? " hidden" : "") + '>' + escapeHtml(chatApprovalStateLabel(card.status)) + '</div>'
+      + '</div>';
+  }).join("");
+}
+
+// The same owner-authenticated routes the Approvals tab uses. A refusal
+// (already decided, expired, the tool failed) is final; only a transport
+// failure leaves the buttons usable for another try.
+async function decideChatApproval(id, decision) {
+  try {
+    const res = await postJson("/pending-actions/" + encodeURIComponent(id) + "/" + decision, {});
+    if (decision === "deny") return { ok: true, final: true, text: "Denied. Nothing was run." };
+    return { ok: true, final: true, text: res?.continuation?.status === "queued" ? "Approved. The agent is continuing in this chat." : "Approved." };
+  } catch (err) {
+    return { ok: false, final: err.status != null, text: (decision === "approve" ? "Approve" : "Deny") + " failed: " + err.message };
+  }
+}
+
+function wireChatApprovals(root) {
+  root.querySelectorAll(".chat-approval").forEach((card) => {
+    const buttons = Array.from(card.querySelectorAll("[data-approval-decision]"));
+    const outcome = card.querySelector(".chat-approval-outcome");
+    for (const button of buttons) {
+      button.addEventListener("click", async () => {
+        buttons.forEach((b) => { b.disabled = true; });
+        const result = await decideChatApproval(card.dataset.approvalId, button.dataset.approvalDecision);
+        if (outcome) {
+          outcome.textContent = result.text;
+          outcome.hidden = false;
+          outcome.className = "chat-approval-outcome " + (result.ok ? "muted" : "err");
+        }
+        if (!result.final) buttons.forEach((b) => { b.disabled = false; });
+        refreshApprovalBadge().catch(() => {});
+      });
+    }
+  });
 }
 
 // Keep transient model text outside state.messages: only the exact provider
@@ -6954,8 +9002,18 @@ function renderSkillDetail(skill) {
 }
 
 let selectedMcpName = null;
+let mcpScope = { role: "standalone" };
+// On a paired node these connections are this computer's alone. Say so where
+// the owner looks, so "connected here" isn't read as "available to my chats".
+function mcpNodeNotice(serverName) {
+  if (mcpScope.role !== "node") return "";
+  const main = escapeHtml(mcpScope.main || "your main");
+  const subject = serverName ? "The connection and login for " + escapeHtml(serverName) + " on this page belong to this computer only" : "MCP connections on this page belong to this computer only";
+  return \`<div class="card warn-banner"><div class="name">This computer only</div><div class="desc">\${subject}. Chats from your phone and other devices run on your main (\${main}) and can't use them. To use a server in those chats, connect it in the main's dashboard. Logins are not copied between computers.</div></div>\`;
+}
 async function refreshMcp() {
-  const servers = await fetchJson("/mcp");
+  const [servers, scope] = await Promise.all([fetchJson("/mcp"), fetchJson("/mcp/scope").catch(() => null)]);
+  if (scope && typeof scope.role === "string") mcpScope = scope;
   // Preserve scroll position across the full rebuild below — otherwise every
   // SSE "mcp" event (e.g. a connect finishing) snaps the list back to the top.
   const mcpScroller = sidebarList.scrollHeight > sidebarList.clientHeight ? sidebarList : sidebarList.parentElement;
@@ -6982,6 +9040,13 @@ async function refreshMcp() {
     }
   });
   sidebarList.appendChild(addItem);
+  if (mcpScope.role === "node") {
+    const scopeItem = document.createElement("li");
+    scopeItem.className = "empty";
+    scopeItem.style.cssText = "cursor:default;";
+    scopeItem.textContent = "This computer only. Chats from your phone use the MCP servers on your main (" + (mcpScope.main || "your main") + ").";
+    sidebarList.appendChild(scopeItem);
+  }
 
   if (servers.length === 0) {
     const empty = document.createElement("li");
@@ -7055,6 +9120,7 @@ function renderMcpDetail(server) {
         \${server.auth === "oauth" ? \`<span class="badge \${server.authenticated ? 'ok' : ''}">\${server.authenticated ? "authorized" : "not authorized"}</span>\` : ""}
         \${server.pendingAuthUrl ? '<span class="badge warn">awaiting auth</span>' : ""}
       </div>
+      \${mcpNodeNotice(server.name)}
       \${oauthBanner}
       \${connectingBanner}
       \${errorBanner}
@@ -7827,33 +9893,69 @@ async function renderNodesOnce({ showLoading = true } = {}) {
 }
 
 async function renderChannels() {
-  const ch = await fetchJson("/channels");
+  const [ch, voice] = await Promise.all([
+    fetchJson("/channels"),
+    fetchJson("/voice/status").catch(() => null)
+  ]);
   const bbWebhookLine = ch.buildBetterWebhook
     ? \`<div class="desc" style="margin-top:6px;">BuildBetter webhook: <code>\${escapeHtml(ch.buildBetterWebhook)}</code> <span class="sub">— paste into BuildBetter to sync calls instantly</span></div>\`
     : (ch.publicUrl ? \`<div class="desc" style="margin-top:6px;" class="sub">BuildBetter webhook: set <code>BUILDBETTER_WEBHOOK_SECRET</code> to enable instant call sync.</div>\` : "");
   const tunnelBlock = ch.publicUrl
     ? \`<div class="card"><div class="name">Public URL</div><div class="desc"><code>\${escapeHtml(ch.publicUrl)}</code></div>\${bbWebhookLine}</div>\`
     : \`<div class="card"><div class="name warn">No public URL</div><div class="desc">Run <code>npm run tunnel</code>, then set <code>OPENAGI_PUBLIC_URL</code> in .openagi/.env and restart.</div></div>\`;
+  const voiceBlock = voice
+    ? \`<div class="card" style="margin-top:12px;">
+        <div class="row between" style="align-items:center; gap:12px;">
+          <div>
+            <div class="name">Hub Voice · \${voice.enabled ? "on" : "off"}</div>
+            <div class="desc">Shared across all paired Macs, phones, and G2 glasses — no restart needed. Model: <code>\${escapeHtml(voice.model ?? "gpt-realtime-2.1")}</code> · OpenAI key: \${voice.openaiConfigured ? "configured" : "missing"}.</div>
+            \${voice.warning ? \`<div class="desc warn" style="margin-top:4px;">\${escapeHtml(voice.warning)}</div>\` : ""}
+          </div>
+          <button id="hubVoiceToggle" class="ui-btn \${voice.enabled ? "" : "ui-btn-ghost"} ui-btn-sm" data-enabled="\${voice.enabled ? "1" : "0"}">\${voice.enabled ? "Turn off" : "Enable hub voice"}</button>
+        </div>
+      </div>\`
+    : "";
   main.innerHTML = \`
     <div class="pane">
       <h2>Channels</h2>
       <p><a href="/connections">Partner messaging, Gmail, Google Calendar &amp; Pebble setup →</a></p>
       \${tunnelBlock}
+      \${voiceBlock}
       <div class="grid two" style="margin-top:12px;">
         <div class="card"><div class="name">Local · \${ch.local?.mode ?? ""}</div><div class="desc">Browser HTTP + SSE.</div></div>
         <div class="card"><div class="name">Telegram</div><div class="desc">\${ch.telegram?.configured ? "configured" : "no token"} · polling: \${ch.telegram?.polling ? "on" : "off"}</div></div>
       </div>
     </div>
   \`;
+  const voiceBtn = document.getElementById("hubVoiceToggle");
+  if (voiceBtn) {
+    voiceBtn.addEventListener("click", async () => {
+      const wasEnabled = voiceBtn.dataset.enabled === "1";
+      const enable = !wasEnabled;
+      voiceBtn.disabled = true;
+      voiceBtn.textContent = enable ? "Enabling…" : "Turning off…";
+      try {
+        await postJson("/voice/toggle", { enable });
+        showToast(enable ? "✓ Hub Voice enabled for all paired devices." : "Hub Voice turned off.", true);
+        await renderChannels();
+      } catch (err) {
+        showToast("Voice toggle failed: " + err.message, false);
+        voiceBtn.disabled = false;
+        voiceBtn.textContent = wasEnabled ? "Turn off" : "Enable hub voice";
+      }
+    });
+  }
 }
 
 async function renderBudget() {
   const b = await fetchJson("/budget");
-  const pct = Math.min(100, (b.spentUsd / Math.max(b.dailyUsdLimit, 0.0001)) * 100);
+  const effectiveLimit = Number(b.effectiveLimitUsd ?? b.dailyUsdLimit ?? 10);
+  const bonusUsdToday = Number(b.bonusUsdToday ?? 0);
+  const pct = Math.min(100, (b.spentUsd / Math.max(effectiveLimit, 0.0001)) * 100);
   const stateClass = pct > 90 ? "err" : pct > 70 ? "warn" : "ok";
   main.innerHTML = \`
     <div class="pane">
-      <h2>Credits</h2>
+      <h2>Credits &amp; Daily Budget</h2>
       <div class="card">
         <div class="row between" style="align-items:center;">
           <span class="name">Today · \${escapeHtml(b.today)}</span>
@@ -7864,11 +9966,34 @@ async function renderBudget() {
         </div>
       </div>
 
+      <div class="card" style="margin-top:12px;">
+        <div class="row between" style="align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <div class="name">Adjust budget</div>
+            <div class="desc">Add extra room just for today or change your daily limit immediately.</div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
+            <button class="btn" id="budgetAdd10Btn" type="button">+$10 today</button>
+            <button class="btn" id="budgetAdd25Btn" type="button">+$25 today</button>
+            \${bonusUsdToday > 0 ? '<button class="btn ghost" id="budgetResetBonusBtn" type="button">Reset today extra</button>' : ""}
+          </div>
+        </div>
+        <div class="row" style="margin-top:12px;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label class="desc" for="budgetDailyInput">Daily limit ($/day)</label>
+          <input id="budgetDailyInput" type="number" min="0.5" max="10000" step="0.5" value="\${Number(b.dailyUsdLimit ?? 10).toFixed(2)}" style="width:120px;" />
+          <button class="btn primary" id="budgetSaveLimitBtn" type="button">Save daily limit</button>
+          <button class="btn ghost" data-budget-preset="25" type="button">$25/day</button>
+          <button class="btn ghost" data-budget-preset="50" type="button">$50/day</button>
+          <button class="btn ghost" data-budget-preset="100" type="button">$100/day</button>
+          <span id="budgetSaveMsg" class="desc"></span>
+        </div>
+      </div>
+
       <h3>Today</h3>
       <div class="grid stats">
         <div class="card"><span class="desc">Spent</span><div class="stat-value">$\${b.spentUsd.toFixed(4)}</div></div>
         <div class="card"><span class="desc">Remaining</span><div class="stat-value">$\${b.remainingUsd.toFixed(4)}</div></div>
-        <div class="card"><span class="desc">Daily limit</span><div class="stat-value">$\${b.dailyUsdLimit.toFixed(2)}</div></div>
+        <div class="card"><span class="desc">Daily limit</span><div class="stat-value">$\${b.dailyUsdLimit.toFixed(2)}\${bonusUsdToday > 0 ? \` (+\$\${bonusUsdToday.toFixed(2)} today)\` : ""}</div></div>
         <div class="card"><span class="desc">Calls</span><div class="stat-value">\${b.calls}</div></div>
         <div class="card"><span class="desc">Input tokens</span><div class="stat-value">\${b.tokens.input.toLocaleString()}</div></div>
         <div class="card"><span class="desc">Output tokens</span><div class="stat-value">\${b.tokens.output.toLocaleString()}</div></div>
@@ -7878,7 +10003,7 @@ async function renderBudget() {
 
       <h3>Last 14 days</h3>
       <div id="budgetHistory" class="grid"></div>
-      <p class="desc" style="margin-top:12px;">Limit is set via <code>OPENAGI_DAILY_USD_LIMIT</code> in <code>.openagi/.env</code>.</p>
+      <p class="desc" style="margin-top:12px;">Saved daily limits persist to <code>OPENAGI_DAILY_USD_LIMIT</code> in <code>.openagi/.env</code> and take effect immediately.</p>
       <h3>Spend over time (30 days)</h3>
       <div id="creditChart" class="card"></div>
       <h3>By activity (30 days)</h3>
@@ -7890,6 +10015,26 @@ async function renderBudget() {
     </div>
   \`;
   const hist = $("budgetHistory");
+  const applyBudgetPatch = async (patch) => {
+    const msg = $("budgetSaveMsg");
+    if (msg) msg.textContent = "Saving…";
+    try {
+      await postJson("/budget", patch);
+      await renderBudget();
+    } catch (err) {
+      if (msg) msg.textContent = err?.message || "Failed to update budget.";
+    }
+  };
+  $("budgetAdd10Btn")?.addEventListener("click", () => applyBudgetPatch({ addUsdToday: 10 }));
+  $("budgetAdd25Btn")?.addEventListener("click", () => applyBudgetPatch({ addUsdToday: 25 }));
+  $("budgetResetBonusBtn")?.addEventListener("click", () => applyBudgetPatch({ resetTodayBonus: true }));
+  $("budgetSaveLimitBtn")?.addEventListener("click", () => {
+    const val = Number.parseFloat($("budgetDailyInput")?.value ?? "");
+    applyBudgetPatch({ dailyUsdLimit: val });
+  });
+  for (const btn of main.querySelectorAll("[data-budget-preset]")) {
+    btn.addEventListener("click", () => applyBudgetPatch({ dailyUsdLimit: Number(btn.getAttribute("data-budget-preset")) }));
+  }
   for (const d of (b.history ?? [])) {
     const c = document.createElement("div");
     c.className = "card";
@@ -8441,7 +10586,9 @@ async function renderIntegrations() {
     } else if (e.authenticated) {
       badge = '<span class="ui-badge">authorized</span>';
     } else if (e.registered) {
-      badge = '<span class="ui-badge">sign in required</span>';
+      badge = e.authType === "oauth"
+        ? '<span class="ui-badge">sign in required</span>'
+        : '<span class="ui-badge">ready</span>';
     } else if (e.status === "coming-soon") {
       badge = '<span class="ui-badge">soon</span>';
     } else {
@@ -9086,7 +11233,7 @@ async function renderToday() {
         \${drafts.map((d) => \`
           <li class="ui-card" data-draft="\${escapeHtml(d.id)}" style="padding: var(--space-3);">
             <div style="font-weight:600;">\${draftKindIcon[d.kind] || "📝"} \${escapeHtml(d.title)}\${d.recipient ? \` <span class="ui-meta">→ \${escapeHtml(d.recipient)}</span>\` : ""}</div>
-            <textarea class="ui-input" data-draft-body="\${escapeHtml(d.id)}" rows="6" style="width:100%; margin:var(--space-2) 0; font-family:inherit;">\${escapeHtml(d.body)}</textarea>
+            <textarea class="ui-input" data-draft-body="\${escapeHtml(d.id)}" data-body-revision="\${Number.isSafeInteger(d.bodyRevision) ? d.bodyRevision : ''}" rows="6" style="width:100%; margin:var(--space-2) 0; font-family:inherit;">\${escapeHtml(d.body)}</textarea>
             <div class="ui-meta" style="margin-bottom:6px;">Draft only — nothing has been sent. Approving marks it ready; sending transmits via a real channel.</div>
             <div class="ui-row" style="gap: var(--space-2); flex-wrap:wrap; align-items:center;">
               <button class="ui-btn ui-btn-accent" data-draft-action="approve" data-id="\${escapeHtml(d.id)}">Approve</button>
@@ -9186,30 +11333,41 @@ async function renderToday() {
 
   // Draft review actions. "Save edits" PATCHes the body without resolving;
   // approve/discard resolve. Approving never sends — it only marks ready.
+  function displayedRevision(editor) {
+    const v = editor?.dataset.bodyRevision;
+    return v ? { expectedBodyRevision: Number(v) } : {};
+  }
+  async function saveDraftEditor(id, editor) {
+    if (!editor || editor.value === editor.defaultValue) return;
+    const submitted = editor.value;
+    const result = await fetch("/drafts/" + encodeURIComponent(id), {
+      method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
+      body: JSON.stringify({ body: submitted, ...displayedRevision(editor) })
+    });
+    if (result.status === 409) throw new Error("The saved draft changed on another device. Copy your edits before refreshing.");
+    if (!result.ok) throw new Error("Couldn't save your edits. They are still in the editor.");
+    const saved = await result.json();
+    if (Number.isSafeInteger(saved.bodyRevision)) editor.dataset.bodyRevision = String(saved.bodyRevision);
+    editor.defaultValue = submitted;
+    if (editor.value !== submitted) throw new Error("The draft changed while saving. Review it and try again.");
+  }
   main.querySelectorAll("[data-draft-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-id");
       const action = btn.getAttribute("data-draft-action");
       const bodyEl = main.querySelector('[data-draft-body="' + id + '"]');
       try {
+        if (action === "save" || action === "approve") await saveDraftEditor(id, bodyEl);
         if (action === "save") {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH",
-            headers: { "content-type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({ body: bodyEl ? bodyEl.value : undefined })
-          });
           showToast("Draft saved.", true);
           return; // keep it in the queue for further edits / approval
         }
-        // Approve persists any in-progress edits first, then resolves.
-        if (action === "approve" && bodyEl) {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
-            body: JSON.stringify({ body: bodyEl.value })
-          });
-        }
-        const resolveRes = await fetch("/drafts/" + encodeURIComponent(id) + "/" + action, { method: "POST", credentials: "include" });
+        const resolveRes = await fetch("/drafts/" + encodeURIComponent(id) + "/" + action, {
+          method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+          body: JSON.stringify(displayedRevision(bodyEl))
+        });
+        if (resolveRes.status === 409) throw new Error("The saved draft changed. Refresh and review it before continuing.");
+        if (!resolveRes.ok) throw new Error("Couldn't update the draft. Check its status before retrying.");
         if (action === "stop-asking") {
           // Report the half that actually happened. The draft is always
           // resolvable; the retirement can be skipped (no generating task, an
@@ -9222,8 +11380,8 @@ async function renderToday() {
         } else {
           showToast(action === "approve" ? "Approved — ready to use." : "Discarded.", true);
         }
-      } catch { showToast("Couldn't update the draft.", false); }
-      renderToday();
+        renderToday();
+      } catch (error) { showToast(error.message || "Couldn't update the draft.", false); }
     });
   });
 
@@ -9239,20 +11397,15 @@ async function renderToday() {
       if (!confirm("Send this draft via " + channel + " to " + target + "? This transmits for real.")) return;
       try {
         // Persist any edits to the body first so we send what's on screen.
-        if (bodyEl) {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
-            body: JSON.stringify({ body: bodyEl.value })
-          });
-        }
+        await saveDraftEditor(id, bodyEl);
         const resp = await fetch("/drafts/" + encodeURIComponent(id) + "/send", {
           method: "POST", headers: { "content-type": "application/json" }, credentials: "include",
-          body: JSON.stringify({ channel, target })
+          body: JSON.stringify({ channel, target, ...displayedRevision(bodyEl) })
         });
-        if (resp.ok) showToast("Sent via " + channel + ".", true);
-        else { const e = await resp.json().catch(() => ({})); showToast("Send failed: " + (e.error || resp.status), false); }
-      } catch { showToast("Send failed.", false); }
-      renderToday();
+        if (!resp.ok) { const e = await resp.json().catch(() => ({})); throw new Error("Send failed: " + (e.error || resp.status)); }
+        showToast("Sent via " + channel + ".", true);
+        renderToday();
+      } catch (error) { showToast(error.message || "Send failed.", false); }
     });
   });
   revealDeepLinkedRecord("draft", "[data-draft]", "draft");
@@ -9464,6 +11617,8 @@ async function renderComputerUse() {
   }
 }
 
+${mountSupervisorActivity.toString()}
+
 async function renderActivity() {
   // The store records individual focus changes. Pull a bounded window large
   // enough to distill into useful ten-minute work periods instead of showing
@@ -9488,6 +11643,8 @@ async function renderActivity() {
           <span class="history-status-pill">Checking…</span>
         </div>
       </section>
+
+      ${supervisorActivityMarkup}
 
       <section class="history-section" aria-labelledby="historyHeading">
         <div class="history-section-header">
@@ -9623,6 +11780,8 @@ async function renderActivity() {
     state.historyObserver.observe($("historyLoadMoreWrap"));
   }
   $("askHistory").addEventListener("click", openHistoryChat);
+  const summary = $("supervisorActivity");
+  if (summary) mountSupervisorActivity(summary, fetchJson, state.supervisorActivity ||= {});
   await Promise.all([reload({ resetLimit: true }), loadStatus()]);
 }
 
@@ -10479,7 +12638,7 @@ const initialTab = (() => {
 const initialSession = deepLinkSessionId(window.location.search);
 const initialRequest = deepLinkRequestId(window.location.search);
 (async () => {
-  await switchTab(initialTab);
+  await switchTab(initialTab, { historyMode: "replace" });
   if (initialTab === "chat" && initialSession) await openSessionDeepLink(initialSession, initialRequest);
 })();
 </script>

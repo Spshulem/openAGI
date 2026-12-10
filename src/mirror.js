@@ -24,7 +24,7 @@ export const MIRROR_VERSION = 1;
 // Legacy readers drop attachment fields. Photo pages must fail their version
 // check before they can acknowledge a text-only import and discard originals.
 export const MIRROR_IMAGE_VERSION = 2;
-export const MIRROR_MAX_BYTES = 5 * 1024 * 1024;
+export const MIRROR_MAX_BYTES = 24 * 1024 * 1024;
 const OFFLINE_ORIGIN = "phone-offline";
 
 const LIMITS = Object.freeze({
@@ -175,6 +175,9 @@ function pickMessageMetadata(metadata) {
     const v = metadata[key];
     if (typeof v === "string" && v.length <= LIMITS.shortString) out[key] = v;
   }
+  // A capture restriction (e.g. a Pebble ring recording) must survive the
+  // mirror so the phone's own session mining honors it too.
+  if (metadata.noCapture === true) out.noCapture = true;
   return out;
 }
 
@@ -339,7 +342,7 @@ export function buildMirrorSnapshot(runtime, { dataDir, maxMessages = 500, maxMe
 function checkSize(input) {
   let size;
   try { size = byteLength(input); } catch { throw bad("Input must be JSON."); }
-  if (size > MIRROR_MAX_BYTES) throw fail("mirror_too_large", 413, "Input exceeds the 5 MB limit.");
+  if (size > MIRROR_MAX_BYTES) throw fail("mirror_too_large", 413, `Input exceeds the ${Math.round(MIRROR_MAX_BYTES / (1024 * 1024))} MB limit.`);
 }
 
 function checkKeys(obj, allowed, label) {
@@ -712,7 +715,10 @@ export function importOfflineWork(runtime, work, { dataDir, fromNodeId } = {}) {
         from: m.role === "user" ? `node:${fromNodeId}:offline` : "openagi",
         createdAt: typeof m.createdAt === "string" ? m.createdAt : nowIso(),
         metadata: { ...origin, thread, ...(m.role === "user" ? { sourceNodeId: fromNodeId } : {}),
-          ...(m.attachments?.length ? { attachments: normalizeMessageImages(m.attachments) } : {}) }
+          ...(m.attachments?.length ? { attachments: normalizeMessageImages(m.attachments) } : {}),
+          // A chat copied on the phone gets new ids; its capture restriction
+          // must come back with it.
+          ...(m.metadata?.noCapture === true ? { noCapture: true } : {}) }
       };
       store.appendMessage(sessionId, message);
       appended.push(message);

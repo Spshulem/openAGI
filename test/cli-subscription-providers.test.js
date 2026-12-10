@@ -1,0 +1,327 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  ClaudeCliProvider,
+  CodexCliProvider,
+  claudeCliStatus,
+  codexCliStatus,
+  extractCliFailureDetail
+} from "../src/cli-subscription-providers.js";
+import { FailoverModelProvider, createModelProvider } from "../src/model-provider.js";
+import { classifyAgentFailure, isTransientProviderError } from "../src/agent-failure.js";
+
+test("claudeCliStatus and codexCliStatus detect host binary and account config safely", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-cli-status-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeClaude = path.join(binDir, "claude");
+  const fakeCodex = path.join(binDir, "codex");
+  fs.writeFileSync(fakeClaude, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+  fs.writeFileSync(fakeCodex, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+  // No ~/.claude or ~/.codex auth yet
+  assert.equal(claudeCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, false);
+  assert.equal(codexCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, false);
+
+  fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
+
+  const cStatus = claudeCliStatus({ env: { PATH: binDir, CLAUDE_CLI_MODEL: "claude-opus-4-7" }, homeDir: dir });
+  assert.equal(cStatus.available, true);
+  assert.equal(cStatus.model, "claude-opus-4-7");
+
+  const xStatus = codexCliStatus({ env: { PATH: binDir, CODEX_CLI_MODEL: "gpt-5.4" }, homeDir: dir });
+  assert.equal(xStatus.available, true);
+  assert.equal(xStatus.model, "gpt-5.4");
+});
+
+test("ClaudeCliProvider strips ANTHROPIC_API_KEY and runs multi-hop tool loop via ToolRegistry", async () => {
+  let hop = 0;
+  let capturedEnv = null;
+  let capturedArgs = null;
+  const streamed = [];
+  const provider = new ClaudeCliProvider({
+    bin: "/usr/local/bin/claude-stub",
+    model: "claude-sonnet-4-6",
+    env: { PATH: "/usr/bin:/bin", HOME: "/tmp", ANTHROPIC_API_KEY: "sk-ant-should-not-leak" },
+    run: async (_bin, args, opts) => {
+      hop += 1;
+      capturedArgs = args;
+      capturedEnv = opts.env;
+      if (hop === 1) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            subtype: "success",
+            structured_output: {
+              reply: "",
+              tool_calls: [{ name: "echo_tool", arguments_json: "{\"msg\":\"hello\"}" }]
+            }
+          })
+        };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          subtype: "success",
+          structured_output: {
+            reply: "Tool echoed hello cleanly.",
+            tool_calls: []
+          }
+        })
+      };
+    }
+  });
+
+  const registry = {
+    toOpenAITools: () => [{ type: "function", name: "echo_tool", description: "Echo", parameters: {} }],
+    invoke: async (name, args) => ({ ok: true, result: { echoed: `${name}:${args.msg}` } })
+  };
+
+  const result = await provider.generate({
+    input: "echo hello",
+    messages: [],
+    toolRegistry: registry,
+    agent: { name: "OpenAGI" },
+    onTextDelta: (ev) => streamed.push(ev.text)
+  });
+
+  assert.equal(result.provider, "claude-cli");
+  assert.equal(result.model, "claude-sonnet-4-6");
+  assert.equal(result.text, "Tool echoed hello cleanly.");
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0].result.result.echoed, "echo_tool:hello");
+  assert.deepEqual(streamed, ["Tool echoed hello cleanly."]);
+  assert.equal(capturedEnv.ANTHROPIC_API_KEY, undefined);
+  assert.ok(capturedArgs.includes("--safe-mode"));
+  assert.ok(capturedArgs.includes("--no-session-persistence"));
+});
+
+test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes multi-hop turn", async () => {
+  let hop = 0;
+  let capturedEnv = null;
+  const provider = new CodexCliProvider({
+    bin: "/usr/local/bin/codex-stub",
+    model: "gpt-5.4",
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: "/tmp",
+      OPENAI_API_KEY: "sk-openai-should-not-leak",
+      CODEX_LB_API_KEY: "lb-pass"
+    },
+    run: async (_bin, args) => {
+      hop += 1;
+      const outIdx = args.indexOf("-o");
+      assert.ok(outIdx >= 0);
+      const outFile = args[outIdx + 1];
+      const payload = hop === 1
+        ? { reply: "", tool_calls: [{ name: "ping", arguments_json: "{}" }] }
+        : { reply: "Pong from Codex account.", tool_calls: [] };
+      fs.writeFileSync(outFile, JSON.stringify(payload));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+
+  // Spy via wrapper to capture opts.env cleanly
+  const origRun = provider.run;
+  provider.run = async (bin, args, opts) => {
+    capturedEnv = opts.env;
+    return await origRun(bin, args, opts);
+  };
+
+  const registry = {
+    toOpenAITools: () => [{ type: "function", name: "ping", description: "Ping", parameters: {} }],
+    invoke: async () => ({ ok: true, result: { pong: true } })
+  };
+
+  const res = await provider.generate({ input: "ping", messages: [], toolRegistry: registry });
+  assert.equal(res.provider, "codex-cli");
+  assert.equal(res.text, "Pong from Codex account.");
+  assert.equal(res.toolCalls.length, 1);
+  assert.equal(capturedEnv.OPENAI_API_KEY, undefined);
+  assert.equal(capturedEnv.CODEX_LB_API_KEY, "lb-pass");
+});
+
+test("createModelProvider selects claude-cli and codex-cli when preferred and configured", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-cli-factory-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "claude"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(binDir, "codex"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
+
+  const c = createModelProvider({ preferred: "claude-cli", mobile: false, claudeCli: { env: { PATH: binDir }, homeDir: dir } });
+  assert.equal(c.name, "claude-cli");
+
+  const x = createModelProvider({ preferred: "codex-cli", mobile: false, codexCli: { env: { PATH: binDir }, homeDir: dir } });
+  assert.equal(x.name, "codex-cli");
+});
+
+test("ClaudeCliProvider spills large system prompts (>=32KB) to --system-prompt-file to prevent spawn E2BIG", async () => {
+  let seenArgs = null;
+  let fileContentDuringRun = null;
+  let promptFilePath = null;
+  const bigInstructions = "X".repeat(40 * 1024);
+  const provider = new ClaudeCliProvider({
+    bin: "/fake/claude",
+    run: async (_cmd, args) => {
+      seenArgs = args;
+      const idx = args.indexOf("--system-prompt-file");
+      if (idx >= 0) {
+        promptFilePath = args[idx + 1];
+        fileContentDuringRun = fs.readFileSync(promptFilePath, "utf8");
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "OK", tool_calls: [] } }),
+        stderr: ""
+      };
+    }
+  });
+  const res = await provider.generate({ input: "ping", instructions: bigInstructions, messages: [] });
+  assert.equal(res.text, "OK");
+  assert.ok(seenArgs.includes("--system-prompt-file"), "must use --system-prompt-file for >=32KB prompts");
+  assert.ok(!seenArgs.includes("--system-prompt"), "must not pass huge system prompt inline on argv");
+  assert.ok(fileContentDuringRun && fileContentDuringRun.includes(bigInstructions));
+  assert.equal(fs.existsSync(promptFilePath), false, "temp prompt file must be cleaned up after turn");
+});
+
+test("ClaudeCliProvider and CodexCliProvider handle >256KB prompts without oversized argv (no spawn E2BIG)", async () => {
+  const hugePrompt = "U".repeat(280 * 1024);
+  const hugeSystem = "S".repeat(280 * 1024);
+
+  let claudeArgs = null;
+  let claudeInput = null;
+  let claudeSysContent = null;
+  const claude = new ClaudeCliProvider({
+    bin: "/fake/claude",
+    run: async (_cmd, args, opts) => {
+      claudeArgs = args;
+      claudeInput = opts.input;
+      const idx = args.indexOf("--system-prompt-file");
+      assert.ok(idx >= 0, "ClaudeCliProvider must spill >256KB system prompt to --system-prompt-file");
+      claudeSysContent = fs.readFileSync(args[idx + 1], "utf8");
+      return {
+        code: 0,
+        stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "Claude huge ok", tool_calls: [] } }),
+        stderr: ""
+      };
+    }
+  });
+  const cRes = await claude.generate({ input: hugePrompt, instructions: hugeSystem, messages: [] });
+  assert.equal(cRes.text, "Claude huge ok");
+  assert.ok(claudeArgs.every((a) => Buffer.byteLength(String(a), "utf8") < 4096), "no Claude argv entry may exceed 4KB");
+  assert.ok(Buffer.byteLength(claudeInput, "utf8") >= 280 * 1024, "huge user prompt must travel over stdin");
+  assert.ok(claudeSysContent.includes(hugeSystem), "huge system prompt must travel via --system-prompt-file");
+
+  let codexArgs = null;
+  let codexInput = null;
+  const codex = new CodexCliProvider({
+    bin: "/fake/codex",
+    run: async (_cmd, args, opts) => {
+      codexArgs = args;
+      codexInput = opts.input;
+      const outIdx = args.indexOf("-o");
+      fs.writeFileSync(args[outIdx + 1], JSON.stringify({ reply: "Codex huge ok", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+  const xRes = await codex.generate({ input: hugePrompt, instructions: hugeSystem, messages: [] });
+  assert.equal(xRes.text, "Codex huge ok");
+  assert.ok(codexArgs.every((a) => Buffer.byteLength(String(a), "utf8") < 4096), "no Codex argv entry may exceed 4KB");
+  assert.ok(Buffer.byteLength(codexInput, "utf8") >= 560 * 1024, "Codex combined huge prompt must travel over stdin");
+});
+
+test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, retries once, and enables FailoverModelProvider to Claude", async () => {
+  const noisy503Stderr = [
+    '2026-12-10T04:52:38.726Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed',
+    '2026-12-10T04:52:38.728Z  WARN codex_mcp_startup: MCP server unavailable server_name="pixellab" reason="initialization failed"',
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively.",
+    "OpenAI Codex v0.174.0",
+    "--------",
+    "workdir: /tmp/openagi-codex-turn-abc",
+    "model: gpt-6.2-sol",
+    "provider: codex-lb",
+    "approval: never",
+    "sandbox: read-only",
+    "--------",
+    'ERROR: unexpected status 503 Service Unavailable: auth_unavailable: no auth available (providers=codex, model=gpt-6.2-sol; last upstream error: server_is_overloaded: Our servers are currently overloaded. Please try again later.)'
+  ].join("\n");
+
+  const extracted = extractCliFailureDetail({ stderr: noisy503Stderr });
+  assert.equal(extracted.status, 503);
+  assert.match(extracted.detail, /503 Service Unavailable/i);
+  assert.match(extracted.detail, /server_is_overloaded/i);
+  assert.doesNotMatch(extracted.detail, /pixellab/i);
+
+  // 1) Transient retry recovers on attempt 2
+  let retryCalls = 0;
+  const recoveringCodex = new CodexCliProvider({
+    bin: "/fake/codex",
+    model: "gpt-6.2-sol",
+    transientRetries: 1,
+    retryDelayMs: 1,
+    run: async (_bin, args) => {
+      retryCalls += 1;
+      if (retryCalls === 1) {
+        return { code: 1, stdout: "", stderr: noisy503Stderr };
+      }
+      const outIdx = args.indexOf("-o");
+      fs.writeFileSync(args[outIdx + 1], JSON.stringify({ reply: "Recovered on attempt 2", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+  const recovered = await recoveringCodex.generate({ input: "yes 92", messages: [] });
+  assert.equal(retryCalls, 2);
+  assert.equal(recovered.text, "Recovered on attempt 2");
+
+  // 2) Persistent 503 classifies as provider-transient (not agent-error) and fails over to ClaudeCliProvider
+  let persistentCodexCalls = 0;
+  const overloadedCodex = new CodexCliProvider({
+    bin: "/fake/codex",
+    model: "gpt-6.2-sol",
+    transientRetries: 1,
+    retryDelayMs: 1,
+    run: async () => {
+      persistentCodexCalls += 1;
+      return { code: 1, stdout: "", stderr: noisy503Stderr };
+    }
+  });
+  await assert.rejects(
+    () => overloadedCodex.generate({ input: "yes 92", messages: [] }),
+    (err) => {
+      assert.equal(err.status, 503);
+      assert.equal(err.openagiProvider, "codex-cli");
+      assert.equal(isTransientProviderError(err), true);
+      const pub = classifyAgentFailure(err);
+      assert.equal(pub.code, "provider-transient");
+      assert.match(pub.message, /codex-cli, HTTP 503/i);
+      return true;
+    }
+  );
+  assert.equal(persistentCodexCalls, 2);
+
+  const claudeFallback = new ClaudeCliProvider({
+    bin: "/fake/claude",
+    model: "claude-sonnet-5-5",
+    run: async () => ({
+      code: 0,
+      stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "Handled by Claude failover.", tool_calls: [] } }),
+      stderr: ""
+    })
+  });
+  const failover = new FailoverModelProvider(overloadedCodex, [claudeFallback]);
+  const failoverRes = await failover.generate({ input: "yes 92", messages: [] });
+  assert.equal(failoverRes.provider, "claude-cli");
+  assert.equal(failoverRes.failoverFrom, "codex-cli");
+  assert.equal(failoverRes.text, "Handled by Claude failover.");
+});

@@ -9,8 +9,10 @@ import {
   redactSecrets, shortHash, uiTargetFor
 } from "./contracts.js";
 import { blockedOnSection, deliberateStop, ownerStoppedNudge } from "./classify.js";
+import { providerAuthDetail } from "./errors.js";
 import { renderTemplate } from "./playbooks.js";
 import { requiredChecksFor } from "./sources/github.js";
+import { isModelUnavailableError } from "./proxy-health.js";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -25,7 +27,7 @@ const LB_WATCH_FRESH_MS = 45 * MIN;
 
 const LIMIT_KINDS = new Set(["session-limit", "usage-limit"]);
 const BACKOFF_KINDS = new Set(["overloaded", "network"]);
-const MANAGER_DOWN_KINDS = new Set(["session-limit", "usage-limit", "model-limit", "logged-out", "disk-full"]);
+const MANAGER_DOWN_KINDS = new Set(["session-limit", "usage-limit", "model-limit", "logged-out", "provider-auth", "disk-full"]);
 const RESUME_STATUSES = new Set(["aborted", "stalled", "error"]);
 const CI_DONE = new Set(["SUCCESS", "FAILURE", "ERROR"]);
 const CI_FAILING = new Set(["FAILURE", "ERROR"]);
@@ -84,6 +86,8 @@ export function chooseRoute(thread, mode, delivery = null) {
   // every delivery mode may use it.
   if (thread.excluded === "paseo-migrated") return null;
   if (thread.kind === "paseo") return "paseo-send";
+  if (thread.kind === "coding") return "coding-send";
+  if (thread.kind === "workbench") return "workbench-send";
   if (thread.kind === "antigravity") return "antigravity-send";
   const ui = deliveryOf(delivery);
   if (ui.mode !== "cli") {
@@ -178,7 +182,20 @@ export function decideThread(classified, thread, options = {}) {
   // A Codex card beside the thread's own decision (a resume, a nudge, a
   // question): its question is asked too.
   const card = classified.card ? cardIntent(ctx, classified.card.card) : null;
-  return card?.question ? { ...decision, cardQuestion: card.question } : decision;
+  const decided = card?.question ? { ...decision, cardQuestion: card.question } : decision;
+  return thread?.watchOnly ? watchOnly(decided) : decided;
+}
+
+// A watch-only chat (OPENAGI_FLEET_SELF_SESSION_IDS) is never messaged by
+// the supervisor: a planned nudge waits and says so, so the review card,
+// diagnostics and the owner still see what it would have sent. Questions to
+// the owner and owner replies go on as for any chat.
+export const WATCH_ONLY_REASON = "watch-only chat: the supervisor never messages it; reply to it yourself";
+
+function watchOnly(decision) {
+  if (decision?.action !== "nudge") return decision;
+  return { ...decision, action: "wait", route: null, withheld: { playbook: decision.playbook ?? null, message: decision.message ?? null },
+    reason: `${WATCH_ONLY_REASON}; would have: ${decision.reason ?? decision.playbook ?? "nudged"}` };
 }
 
 function makeContext(classified, thread, options) {
@@ -212,7 +229,25 @@ function intentFor(ctx) {
     case "asked-in-scope": return isManager(ctx) ? agentAskIntent(ctx) : nudge("in-scope-yes", "agent asked to do an in-scope step");
     case "pr-not-ready": return prIntent(ctx);
     case "ready-needs-human": return readyIntent(ctx);
-    case "stopped": return nudge("resume", classified.reason);
+    case "stopped": {
+      if (classified.snag?.playbook === "status-check") {
+        return nudge("status-check", classified.reason, {
+          vars: { what: "a long-running turn", quiet: String(classified.snag.silentMinutes ?? 120) }
+        });
+      }
+      if (classified.snag?.playbook === "unblock-snag") {
+        return nudge("unblock-snag", classified.reason, {
+          vars: { snag: classified.snag.snagLabel ?? "a blocker" }
+        });
+      }
+      if (classified.snag?.playbook === "unblock-dependency") {
+        return nudge("unblock-dependency", classified.reason, {
+          immediate: true,
+          vars: { snag: classified.snag.snagLabel ?? "an external blocker" }
+        });
+      }
+      return nudge("resume", classified.reason);
+    }
     // It said it would keep going ("Next: ...", "merging once they pass"),
     // then its turn ended: nothing wakes it but a nudge. A finished report
     // is left alone.
@@ -277,11 +312,34 @@ function infraIntent(ctx) {
   }
   if (kind === "model-limit") {
     const model = modelName(thread);
+    const errText = String(thread.error?.text ?? "");
+    const unavailable = isModelUnavailableError(errText)
+      || /\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(errText);
+    const keyStr = String(thread.key ?? "");
+    const canSwitchModel = (thread.kind === "paseo" && keyStr.startsWith("paseo:"))
+      || (thread.kind === "coding" && keyStr.startsWith("coding:"));
     return {
-      type: "ask", reason: "model limit; continue on the same model fails",
-      question: question(ctx, `${ctx.facts.label}: ${model} capped. Switch model?`,
-        `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`, ["switched", "wait"],
-        `limit:${thread.key}:model`, "limit")
+      type: "ask", reason: unavailable ? "model unavailable on provider; continue on the same model fails" : "model limit; continue on the same model fails",
+      question: {
+        ...question(
+          ctx,
+          unavailable ? `${ctx.facts.label}: ${model} unavailable. Switch model?` : `${ctx.facts.label}: ${model} capped. Switch model?`,
+          unavailable
+            ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
+            : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
+          canSwitchModel ? ["Switch model", "Try another provider", "Retry", "wait"] : ["switched", "wait"],
+          `limit:${thread.key}:model`,
+          "limit"
+        ),
+        ...(canSwitchModel ? {
+          meta: {
+            modelUnavailable: unavailable ? "true" : "false",
+            errorKind: "model-limit",
+            failedModel: model,
+            failedProvider: String(thread.meta?.provider ?? "").trim().toLowerCase()
+          }
+        } : {})
+      }
     };
   }
   if (BACKOFF_KINDS.has(kind)) return backoffIntent(ctx, errorAt, kind);
@@ -298,6 +356,7 @@ function infraIntent(ctx) {
         ["retry", "later"], `logged-out:${thread.key}`, "infra")
     };
   }
+  if (kind === "provider-auth") return providerAuthIntent(ctx);
   if (kind === "disk-full") {
     return {
       type: "ask", reason: "disk full",
@@ -308,16 +367,118 @@ function infraIntent(ctx) {
   return { type: "none", reason: classified.reason };
 }
 
+// The model proxy has no signed-in account for the provider
+// (auth_not_found). Unlike an overload, a resend fails the same way until
+// someone fixes the proxy, so nothing is sent automatically: the owner is
+// asked once per distinct failure, and "retry" resends. While the error
+// stays on the thread every scan reaches this same ask (deduplicated);
+// once a turn clears it, the thread is classified normally again and the
+// question resolves as no longer asked. Only the provider and model names
+// are shown, never the raw error text.
+function providerAuthIntent(ctx) {
+  const { thread } = ctx;
+  const detail = providerAuthDetail(thread.error?.text) ?? { providers: [], model: null };
+  const providers = detail.providers.map((name) => fact(name, 24)).filter(Boolean);
+  const model = detail.model ? fact(detail.model, 40) : "";
+  const who = providers.length ? providers.join("/") : "provider";
+  const scope = [providers.length ? `providers=${providers.join(",")}` : "", model ? `model=${model}` : ""].filter(Boolean).join(", ");
+  const serviceTier = String(thread.meta?.settings?.serviceTier ?? "").trim().toLowerCase();
+  const isCodexAuth = providers.length
+    ? providers.some((name) => name.toLowerCase() === "codex")
+    : String(thread.meta?.provider ?? "").trim().toLowerCase() === "codex";
+  const keyStr = String(thread.key ?? "");
+  const canSwitchRecovery = (thread.kind === "paseo" && keyStr.startsWith("paseo:"))
+    || (thread.kind === "coding" && keyStr.startsWith("coding:"));
+  if (serviceTier === "ultrafast" && isCodexAuth) {
+    const fingerprint = shortHash(`${providers.join(",")}|${model}|ultrafast`).slice(0, 8);
+    const canSwitchTier = thread.kind === "paseo" && keyStr.startsWith("paseo:");
+    const options = canSwitchTier
+      ? ["Switch to Fast", "Switch model", "Try another provider", "Retry"]
+      : (canSwitchRecovery ? ["Switch model", "Try another provider", "Retry", "later"] : ["Retry", "later"]);
+    const guidance = canSwitchTier
+      ? "Normal/Fast tiers work. Choose Switch to Fast to change speed and retry."
+      : "Normal/Fast tiers work. Switch speed from Ultrafast to Fast/Normal, then answer retry.";
+    return {
+      type: "ask",
+      reason: `codex Ultrafast tier unavailable${scope ? ` (${scope}, service_tier=ultrafast)` : " (service_tier=ultrafast)"}; auto-resume held until switched to Fast/Normal or promax auth returns`,
+      question: {
+        ...question(
+          ctx,
+          `${ctx.facts.label}: Ultrafast unavailable on proxy. Switch to Fast?`,
+          `${ctx.facts.label} stopped: Ultrafast${model ? ` (${model})` : ""} has no available promax ${who} auth on the proxy. ${guidance}`,
+          options,
+          `provider-auth:${thread.key}:${fingerprint}`,
+          "infra"
+        ),
+        ...(canSwitchTier ? {
+          meta: {
+            providerAuthKind: "codex-ultrafast",
+            targetServiceTier: "priority",
+            errorKind: "provider-auth",
+            failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+            failedModel: model || String(thread.meta?.model ?? "").trim()
+          }
+        } : (canSwitchRecovery ? {
+          meta: {
+            errorKind: "provider-auth",
+            failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+            failedModel: model || String(thread.meta?.model ?? "").trim()
+          }
+        } : {}))
+      }
+    };
+  }
+  const fingerprint = shortHash(`${providers.join(",")}|${model}`).slice(0, 8);
+  const authOptions = canSwitchRecovery
+    ? ["Switch model", "Try another provider", "Retry", "later"]
+    : ["Retry", "later"];
+  return {
+    type: "ask", reason: `provider auth missing${scope ? ` (${scope})` : ""}; auto-resume held until it is fixed`,
+    question: {
+      ...question(ctx, `${ctx.facts.label}: no ${who} auth on the proxy. Fix and retry?`,
+        `${ctx.facts.label} stopped: the model proxy has no signed-in ${who} account${model ? ` for ${model}` : ""} (auth_not_found). `
+          + "Resending continue fails the same way, so the supervisor will not resume it. Sign the account in on the proxy, or switch model/provider.",
+        authOptions, `provider-auth:${thread.key}:${fingerprint}`, "infra"),
+      ...(canSwitchRecovery ? {
+        meta: {
+          errorKind: "provider-auth",
+          failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+          failedModel: model || String(thread.meta?.model ?? "").trim()
+        }
+      } : {})
+    }
+  };
+}
+
 function backoffIntent(ctx, errorAt, kind) {
   const steps = ctx.limits.overloadBackoffMs;
   const attempts = attemptsWithoutProgress(ctx.ledger, ctx.progressMark);
-  const delay = steps[Math.min(attempts, steps.length - 1)];
-  const resumeAt = addMs(errorAt, delay);
+  const maxAttempts = ctx.playbooks.get("resume")?.maxAttempts ?? ctx.limits.maxNudgesWithoutProgress;
+  // Once the retry budget is already exhausted, stop backing off and hand
+  // immediately to resolveNudge -> stuckDecision (owner escalation / failover)
+  // rather than sitting through another dead delay window.
+  if (attempts >= maxAttempts) {
+    return nudge("resume", `${kind}; retry budget exhausted (${attempts})`, { immediate: true, exhausted: true });
+  }
+  const baseDelay = steps[Math.min(attempts, steps.length - 1)];
+  // Guard against rapid retry storms on persistent capacity/rate-limit errors:
+  // once a thread has already retried twice without progress, enforce at least
+  // a 15-minute floor (capped at 4h) between automatic resume attempts.
+  const floorDelay = attempts >= 2 ? Math.min(4 * HOUR, 15 * MIN * (2 ** Math.min(attempts - 2, 4))) : 0;
+  const delay = Math.max(baseDelay ?? 0, floorDelay);
+  const backoffAt = addMs(errorAt, delay);
+  // The provider's own "retry after" (errors.js retryHintAt, capped at an
+  // hour) wins when it is later than the backoff step: retrying sooner
+  // would only be refused again.
+  const hintAt = TRANSIENT_HINT_KINDS.has(kind) ? ctx.thread?.error?.resetAt : null;
+  const hinted = Number.isFinite(Date.parse(hintAt ?? "")) && (!backoffAt || Date.parse(hintAt) > Date.parse(backoffAt));
+  const resumeAt = hinted ? hintAt : backoffAt;
   if (resumeAt && Date.parse(resumeAt) > ctx.now) {
-    return { type: "wait", notBefore: resumeAt, reason: `${kind}; backing off ${minutes(delay)}m` };
+    return { type: "wait", notBefore: resumeAt, reason: hinted ? `${kind}; the provider asked to retry at ${clock(resumeAt)}` : `${kind}; backing off ${minutes(delay)}m` };
   }
   return nudge("resume", `${kind}; retry ${attempts + 1}`, { immediate: true });
 }
+const TRANSIENT_HINT_KINDS = new Set(["overloaded", "network"]);
 
 // The repo's merge gate is the BuildBot3 full run itself: a required check
 // named for it, or one produced by bb-verify --full. Another required check
@@ -382,6 +543,16 @@ function waitingIntent(ctx) {
       return silent ? statusCheck("bb-quick", quietMs) : { type: "wait", reason: "full-run gate done; bb-quick task still open" };
     }
     return silent ? statusCheck("bb-quick", quietMs) : escalateIntent(ctx, "bb-quick", age);
+  }
+  if (wait.source === "peer") {
+    // Another agent / subagent / remote-dev session will wake this thread when
+    // its delegated work finishes. Never send keep-alive, ci-finished, or
+    // resume nudges while waiting; only run a gentle status check if completely
+    // silent past silentTurnMs.
+    if (age >= limits.silentTurnMs && quietMs !== null && quietMs >= limits.silentTurnMs) {
+      return statusCheck("another agent", quietMs);
+    }
+    return { type: "wait", reason: wait.reason ?? "waiting on another agent" };
   }
   if (wait.source === "task") {
     // Conductor wakes itself when the task ends. Past 45 min the task is a
@@ -485,20 +656,43 @@ function cardIntent(ctx, card) {
   const oldest = items[0];
   const item = card.app === "codex" ? items.at(-1) : items[0];
   const late = card.app === "codex" && now - Date.parse(oldest.at ?? "") >= CARD_STALE_MS;
-  const head = clampText(item.header || item.question, 50);
-  const choices = item.options.map((label, i) => `${i + 1}. ${label}`).join(" ");
+  const namedHeader = item.header && !/^question\s+\d+$/i.test(String(item.header).trim()) ? item.header : null;
+  const head = clampText(namedHeader || item.question, 50);
+  const choices = item.options.map((label, i) => `${i + 1}. ${label}`).join("\n");
   const extra = item.multiSelect ? " Pick any." : "";
-  const others = items.filter((other) => other !== item).map((other) => clampText(other.header || other.question, 60));
+  const others = items.filter((other) => other !== item).map((other) => {
+    const label = /^question\s+\d+$/i.test(String(other.header ?? "").trim())
+      ? (other.question || other.header)
+      : (other.header || other.question);
+    return clampText(label, 60);
+  });
   const also = others.length ? `Also open: ${others.join(" | ")}` : "";
-  const body = [item.question, choices, item.freeText ? `Or your own answer.${extra}` : extra.trim(), also].filter(Boolean).join(" ");
+  const body = [item.question, choices, item.freeText ? `Or your own answer.${extra}` : extra.trim(), also].filter(Boolean).join("\n");
   const key = `card:${thread.key}:${oldest.itemId}`;
   const count = items.length > 1 ? ` (${items.length} open)` : "";
+  const rawChoices = card.app === "paseo" && items.length === 1 && item.options.length > 0 && !item.multiSelect
+    ? item.options.slice(0, 3)
+    : [];
+  const clampedChoices = rawChoices.map((opt) => clampText(opt, 40));
+  const needsNumberPrefix = rawChoices.some((opt, idx) => opt.length > 40 || clampedChoices.indexOf(clampedChoices[idx]) !== idx);
+  const inlineOptions = rawChoices.length > 0
+    ? [...rawChoices.map((opt, idx) => (needsNumberPrefix ? clampText(`${idx + 1}. ${opt}`, 40) : opt)), "open thread"]
+    : ["open thread"];
   const question = {
-    ...clampQuestion({ title: `${late ? "Still open: " : ""}${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: ["open thread"], dedupeKey: late ? `${key}:late` : key, kind: "agent-card" }, { ...limits, bodyMax: limits.cardBodyMax }),
+    ...clampQuestion({ title: `${late ? "Still open: " : ""}${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: late ? `${key}:late` : key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1200) }),
     // The raw labels, for answering in the app later; never sent to an agent.
     meta: {
       app: card.app, cardId: String(card.cardId), itemId: String(item.itemId), itemIds: items.map((open) => String(open.itemId)),
-      count: String(items.length), freeText: item.freeText ? "1" : "0", multiSelect: item.multiSelect ? "1" : "0", labels: [...item.options]
+      items: items.map((open) => ({
+        itemId: String(open.itemId),
+        source: { app: card.app, cardId: String(card.cardId), itemId: String(open.itemId), threadKey: thread.key },
+        question: clampText(stripTags(open.question || open.header || "Owner decision"), 260),
+        options: open.options.map((option) => clampText(option, 240)),
+        multiSelect: open.multiSelect === true,
+        freeText: open.freeText === true
+      })),
+      count: String(items.length), freeText: item.freeText ? "1" : "0", multiSelect: item.multiSelect ? "1" : "0", labels: [...item.options],
+      ...(card.requestId ? { paseoPermissionId: String(card.requestId) } : {})
     },
     ...(late ? { baseKey: key } : {}),
     agentAskedAt: item.at ?? null
@@ -534,11 +728,77 @@ export function agentAskKey(threadKey, { id = null, at = null, text = "" } = {})
   return `ask:${threadKey}:${which}`;
 }
 
+const ALLOW_AND_FULL_ACCESS_OPTION = "Allow & Full Access";
+const FULL_ACCESS_MODE_IDS = ["full-access", "bypassPermissions", "danger-full-access", "full", "bypass"];
+const HIGH_RISK_PERMISSION_CMD_RE = /\b(?:kubectl\b[^;\n]*\b(?:exec|apply|delete|patch|scale|rollout)\b|gh\s+workflow\s+run\b|gh\s+pr\s+merge\b|git\s+push\b[^;\n]*(?:--force|-f|\bmain\b|\bmaster\b)|prod(?:uction)?\b[^;\n]*(?:deploy|release|migrate|drop|delete|truncate|exec|sql|hasura)|terraform\s+(?:apply|destroy)|pulumi\s+(?:up|destroy)|helm\s+(?:upgrade|install|uninstall)|rm\s+-rf\s+(?:\/|~|\$HOME|\.\.))/i;
+
+function resolveFullAccessUpgradeMode(thread) {
+  const modes = Array.isArray(thread?.meta?.paseoAvailableModes) ? thread.meta.paseoAvailableModes : [];
+  const current = String(thread?.meta?.paseoModeId ?? thread?.meta?.settings?.permissions ?? "").trim().toLowerCase();
+  if (current && FULL_ACCESS_MODE_IDS.some((id) => id.toLowerCase() === current)) return null;
+  for (const candidate of FULL_ACCESS_MODE_IDS) {
+    const hit = modes.find((m) => String(m?.id ?? "").toLowerCase() === candidate.toLowerCase());
+    if (hit?.id) return hit.id;
+  }
+  const byLabel = modes.find((m) => /full[- ]?access|bypass/i.test(`${m?.id ?? ""} ${m?.label ?? ""}`));
+  if (byLabel?.id) return byLabel.id;
+  // Default Codex/Claude Paseo sessions created in `auto`/`default` mode support
+  // `full-access` (Codex) or `bypassPermissions` (Claude) even before `availableModes`
+  // is cached on an older snapshot.
+  const provider = String(thread?.meta?.provider ?? "").toLowerCase();
+  if (provider === "codex" && current && current !== "full-access") return "full-access";
+  if (provider === "claude" && current && current !== "bypasspermissions") return "bypassPermissions";
+  return null;
+}
+
 function agentAskIntent(ctx) {
   const { classified, thread } = ctx;
   const ask = classified.ask ?? {};
   if (ask.card) return cardIntent(ctx, ask.card);
   if (thread.meta?.blockedOnOwner === true) {
+    const paseoPerm = thread.kind === "paseo" ? thread.meta?.pendingPermission : null;
+    if (paseoPerm && paseoPerm.id) {
+      const permCmd = paseoPerm.rawCommand || paseoPerm.command || null;
+      const permDesc = paseoPerm.description ? String(paseoPerm.description).trim() : null;
+      const permAction = paseoPerm.command
+        ? `Run \`${paseoPerm.command}\``
+        : paseoPerm.filePath
+          ? `Modify \`${paseoPerm.filePath}\``
+          : (paseoPerm.title || paseoPerm.name || "Approve requested tool action");
+      const permWhat = permDesc && !permAction.toLowerCase().includes(permDesc.toLowerCase().slice(0, 24))
+        ? `${permDesc} — ${permAction}`
+        : (permDesc || permAction);
+      const baseLabels = Array.isArray(paseoPerm.actions) && paseoPerm.actions.length >= 2
+        ? paseoPerm.actions.slice(0, 2).map((a) => a.label).filter(Boolean)
+        : ["Allow", "Deny"];
+      const fullAccessModeId = resolveFullAccessUpgradeMode(thread);
+      const isHighRiskCmd = Boolean(permCmd && HIGH_RISK_PERMISSION_CMD_RE.test(permCmd));
+      const permLabels = (fullAccessModeId && !isHighRiskCmd && baseLabels.length >= 2)
+        ? [baseLabels[0], ALLOW_AND_FULL_ACCESS_OPTION, ...baseLabels.slice(1)]
+        : baseLabels;
+      return {
+        type: "ask", reason: "blocked on a permission prompt",
+        question: {
+          ...question(
+            ctx,
+            `${ctx.facts.label}: allow ${fact(paseoPerm.name || paseoPerm.kind || "tool", 24)}?`,
+            ownerExcerpt(permWhat, ctx.limits.bodyMax),
+            [...permLabels, "later"],
+            `prompt:${thread.key}:${paseoPerm.id}`,
+            "prompt"
+          ),
+          meta: {
+            paseoPermissionId: paseoPerm.id,
+            ...(paseoPerm.name ? { paseoPermissionTool: paseoPerm.name } : {}),
+            ...(paseoPerm.command ? { paseoPermissionCommand: paseoPerm.command } : {}),
+            ...(permDesc ? { paseoPermissionDescription: permDesc } : {}),
+            ...(paseoPerm.cwd ? { paseoPermissionCwd: paseoPerm.cwd } : {}),
+            ...(thread.meta?.paseoModeId ? { paseoCurrentModeId: thread.meta.paseoModeId } : {}),
+            ...(fullAccessModeId ? { paseoFullAccessModeId: fullAccessModeId } : {})
+          }
+        }
+      };
+    }
     // A card the supervisor read on screen: its own buttons are the options,
     // and a tap clicks that button (supervisor.answerQuestion). A new card is
     // a new question (its stateId is in the key).
@@ -560,12 +820,24 @@ function agentAskIntent(ctx) {
         ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["opened", "later"], `prompt:${thread.key}`, "prompt")
     };
   }
-  const topicTitle = TOPIC_TITLES[ask.topic] ?? "asks you. Answer?";
+  const topicTitle = ask.wall
+    ? (ask.blockerKind === "operator-or-infra-wall"
+      ? "blocked on operator or infra action. Unblock?"
+      : ask.blockerKind === "physical-device"
+        ? "blocked on physical device connection. Reconnect?"
+        : "hit an access or login wall. Unblock?")
+    : (TOPIC_TITLES[ask.topic] ?? "asks you. Answer?");
   // A "Blocked on:" ask brings its own answers ("open thread" at least).
-  const options = ask.structured || ask.blocked ? ask.options : ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["yes", "no"];
+  const options = ask.structured || ask.blocked || ask.wall ? ask.options : ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["yes", "no"];
   // A "Blocked on:" item that points at a list ("the two P1s above") shows it.
   const excerpt = ownerExcerpt(ask.context ? `${ask.text}: ${ask.context}` : ask.text || thread.lastAgentText, ctx.limits.bodyMax);
   // A sealed Codex ask brings its own key: its shown text is a stand-in.
+  const askMeta = {
+    ...(thread.meta?.hasPlanArtifact ? { hasPlanArtifact: "true" } : {}),
+    ...(ask.wall ? { wall: "true", ownerBlocker: "true" } : {}),
+    ...(ask.ownerBlocker ? { ownerBlocker: "true" } : {}),
+    ...(ask.blockerKind ? { blockerKind: ask.blockerKind } : {})
+  };
   return {
     type: "ask", reason: `agent asks: ${ask.topic ?? "question"}`,
     question: {
@@ -574,7 +846,8 @@ function agentAskIntent(ctx) {
       mergeAsk: MERGE_TOPICS.has(ask.topic) || asksToMergePr(ask.text),
       // The body is only the ask sentence; the review needs what it is about.
       askContext: clampTail(redactSecrets(thread.lastAgentTail || thread.lastAgentText), ctx.limits.excerptMax),
-      agentAskedAt: thread.lastAgentAt ?? null
+      agentAskedAt: thread.lastAgentAt ?? null,
+      ...(Object.keys(askMeta).length ? { meta: askMeta } : {})
     }
   };
 }
@@ -607,8 +880,16 @@ function resolveIntent(ctx, intent) {
   if (intent.type === "none") return { ...base, reason: intent.reason ?? base.reason };
   if (intent.type === "wait") return { ...base, action: "wait", reason: intent.reason, notBefore: intent.notBefore ?? null };
   if (intent.type === "escalate") return resolveEscalation(ctx, intent, base);
-  // Typing in the composer does not answer a card: it is asked whatever the owner does.
-  if (intent.type === "ask" && intent.card) return { ...base, action: "ask-user", reason: intent.reason, question: intent.question, notBefore: null };
+  // Typing in the composer does not answer a card, nor does an earlier user
+  // prompt suppress a fresh ask that the agent emitted AFTER the owner spoke.
+  const agentAskedAfterOwner = intent.type === "ask"
+    && ctx.thread?.agentStatus === "idle"
+    && Number.isFinite(Date.parse(ctx.thread?.lastAgentAt ?? ""))
+    && Number.isFinite(Date.parse(ctx.thread?.lastUserAt ?? ""))
+    && Date.parse(ctx.thread.lastAgentAt) > Date.parse(ctx.thread.lastUserAt);
+  if (intent.type === "ask" && (intent.card || agentAskedAfterOwner)) {
+    return { ...base, action: "ask-user", reason: intent.reason, question: intent.question, notBefore: intent.notBefore ?? null };
+  }
   // The owner typing into this thread outranks anything that touches it.
   const ownerUntil = ctx.ownerPush ? null : ownerActiveUntil(ctx.thread, ctx.limits, ctx.now);
   if (ownerUntil) return { ...base, action: "wait", reason: "owner active in thread", notBefore: ownerUntil };
@@ -653,13 +934,19 @@ function resolveNudge(ctx, intent, base) {
     if (heldOut(prior)) return stuckDecision(ctx, playbook, vars, attempts, decision, why);
     return { ...decision, action: "wait", reason: why };
   }
+  const undelivered = undeliveredStreak(ledger, thread, ctx.classified);
+  const isUnconfirmedHold = Boolean(undelivered && isUnconfirmedDeliveryHold(undelivered));
+  if (isUnconfirmedHold) {
+    if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
+    return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
+  }
+  if (intent.exhausted && attempts >= maxAttempts) return stuckDecision(ctx, playbook, vars, attempts, decision);
   if (!intent.immediate) {
     const idleUntil = addMs(latest(thread.lastAgentAt, thread.lastActivityAt), limits.idleBeforeNudgeMs);
     if (idleUntil && Date.parse(idleUntil) > now) return { ...decision, action: "wait", reason: "recently active", notBefore: idleUntil };
   }
   const cooledAt = addMs(ledger.lastNudgeAt, cooldownMs);
   if (cooledAt && Date.parse(cooledAt) > now) return { ...decision, action: "wait", reason: "cooldown", notBefore: cooledAt };
-  const undelivered = undeliveredStreak(ledger, thread);
   if (undelivered) {
     // Asked once per failure streak: after the owner's answer it only retries.
     if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
@@ -766,7 +1053,7 @@ function sameBlockerSet(a, b) {
 
 // A blocker shared with every PR: main's own health check red here. A
 // required gate is named by its label, any other red check by "CI red:".
-function sharedBlocker(blocker, pr) {
+export function sharedBlocker(blocker, pr) {
   const text = String(blocker ?? "");
   const gates = pr?.gates ?? [];
   const gate = gates.find((item) => text.startsWith(`${item.label || item.name} `));
@@ -820,7 +1107,8 @@ function ownerHoldDecision(ctx, decision, hold) {
       ...question(ctx, `${facts.label}: waits on your go. OK?`, `${facts.prRef} at ${facts.head}: the agent answered and waits on you.${agent} Left: ${left || "nothing"}.`,
         ["go ahead", "wait"], dedupeKey, "agent-ask"),
       askContext: clampTail(redactSecrets(thread.lastAgentTail || thread.lastAgentText), ctx.limits.excerptMax),
-      agentAskedAt: thread.lastAgentAt ?? null
+      agentAskedAt: thread.lastAgentAt ?? null,
+      ...(thread.meta?.hasPlanArtifact ? { meta: { hasPlanArtifact: "true" } } : {})
     }
   };
 }
@@ -842,11 +1130,11 @@ function sentAtOf(entry) {
 
 // The agent's last real message (never a synthetic limit notice or an error).
 function replyAt(thread) {
-  return thread.lastAgentFullAt !== undefined ? thread.lastAgentFullAt : thread.lastAgentAt;
+  return thread?.lastAgentFullAt !== undefined ? thread.lastAgentFullAt : thread?.lastAgentAt;
 }
 
 function repliedAfter(thread, entry) {
-  if (thread.agentStatus === "running") return false;
+  if (!thread || thread.agentStatus === "running") return false;
   const reply = Date.parse(replyAt(thread) ?? "");
   const sent = Date.parse(sentAtOf(entry) ?? "");
   return Number.isFinite(reply) && Number.isFinite(sent) && reply > sent;
@@ -876,11 +1164,41 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
   const left = ctx.facts.blockers || ctx.classified.reason;
   const says = blockedOnLine(ctx.thread);
   const what = held ? `agent ${held}` : `${attempts} nudges, no new head, no thread resolved`;
+  const isBlockerEscalation = ["unblock-snag", "unblock-dependency"].includes(playbook.id) || Boolean(ctx.classified?.snag);
+  const isOverloadedExhausted = ctx.classified?.infraKind === "overloaded" || ctx.thread?.error?.kind === "overloaded";
+  const keyStr = String(ctx.thread?.key ?? "");
+  const canSwitchRecovery = isOverloadedExhausted && (
+    (ctx.thread?.kind === "paseo" && keyStr.startsWith("paseo:"))
+    || (ctx.thread?.kind === "coding" && keyStr.startsWith("coding:"))
+  );
+  const options = canSwitchRecovery
+    ? ["Switch model", "Try another provider", "Retry", "stop"]
+    : ["keep going", "stop"];
+  const baseQ = question(ctx, renderTemplate(playbook.ask, vars),
+    `${ctx.facts.label}: ${what}.${says ? ` Agent: blocked on ${says}.` : ""} Left: ${left}.`, options,
+    `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck");
+  const extraMeta = {
+    ...(isBlockerEscalation ? {
+      ownerBlocker: "true",
+      ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
+    } : {}),
+    ...(canSwitchRecovery ? {
+      errorKind: "overloaded",
+      failedModel: modelName(ctx.thread),
+      failedProvider: String(ctx.thread?.meta?.provider ?? "").trim().toLowerCase()
+    } : {})
+  };
   return {
     ...decision, action: "ask-user", reason: held ? `agent ${held}` : `${attempts} nudges without progress`,
-    question: question(ctx, renderTemplate(playbook.ask, vars),
-      `${ctx.facts.label}: ${what}.${says ? ` Agent: blocked on ${says}.` : ""} Left: ${left}.`, ["keep going", "stop"],
-      `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck")
+    question: Object.keys(extraMeta).length > 0
+      ? {
+        ...baseQ,
+        meta: {
+          ...(baseQ.meta ?? {}),
+          ...extraMeta
+        }
+      }
+      : baseQ
   };
 }
 
@@ -903,17 +1221,94 @@ const UNDELIVERED_ASK_MS = 30 * MIN;
 // owner hears it on the second failure.
 const CODEX_IDENTITY_BLOCK = /^(?:could not verify thread|ambiguous: two threads share this title)/;
 const IDENTITY_ASK_COUNT = 2;
+// A Paseo delivery whose single status check also stayed unconfirmed is a
+// hard hold in paseo-delivery.js: every automatic retry is guaranteed to
+// return `blocked` until the owner intervenes or a real new turn lands.
+// Escalate immediately instead of burning 3+ retries and judge calls.
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
+const PERMANENT_DISCONNECT_DELIVERY_RE = /\b(?:acp agent disconnected|runtime disconnected|disconnected\s*\(exit code|exit code|process_exit|session not found|agent not found|closed unexpectedly|broken pipe|terminated)\b/i;
+const HOST_OFFLINE_DELIVERY_RE = /Paseo host unavailable|host\s+\S+\s+is\s+offline|selected\s+(?:fleet\s+computer|node)\s+is\s+(?:offline|not\s+connected)|remote node dispatch is unavailable|ECONNREFUSED|ENOTFOUND|\bhost offline\b|\bunreachable\b/i;
+const MODEL_CAPACITY_OR_503_DELIVERY_RE = /\b(?:503|529)\b|503\s+Service\s+Unavailable|\bserver_is_overloaded\b|\bserver_overloaded\b|\bservice_unavailable_error\b|Our servers are currently overloaded|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\boverloaded\b|\bauth_unavailable\b|\bauth_not_found\b|\bno auth available\b|\bmodel_not_found\b|\bunknown provider for model\b/i;
+
+export function classifyDeliveryFailure(errText, thread = null) {
+  const text = String(errText ?? "").trim();
+  const threadErrText = String(thread?.error?.text ?? "").trim();
+  const combined = `${text} ${threadErrText}`.trim();
+  if (UNCONFIRMED_DELIVERY_HOLD_RE.test(text) || /\bboth unconfirmed\b|no automatic resend|has no confirmed turn/i.test(text)) {
+    return "unconfirmed_receipt_hold";
+  }
+  if (
+    MODEL_CAPACITY_OR_503_DELIVERY_RE.test(text)
+    || (MODEL_CAPACITY_OR_503_DELIVERY_RE.test(combined) && ["overloaded", "model-limit", "provider-auth"].includes(String(thread?.error?.kind ?? "")))
+  ) {
+    return "model_capacity_or_503";
+  }
+  if (HOST_OFFLINE_DELIVERY_RE.test(text)) {
+    return "host_offline";
+  }
+  if (
+    PERMANENT_DISCONNECT_DELIVERY_RE.test(text)
+    || thread?.meta?.paseoClosed === true
+    || /^Paseo chat is active, closed, or unavailable/i.test(text)
+    || /\bsession (?:was )?closed\b|\bchat is closed\b/i.test(text)
+  ) {
+    return "dead_or_disconnected_session";
+  }
+  return "stuck_no_progress";
+}
+
+export function deliveryFailureLabel(kind) {
+  switch (kind) {
+    case "model_capacity_or_503": return "503/overload";
+    case "dead_or_disconnected_session": return "disconnected session";
+    case "host_offline": return "host offline";
+    case "unconfirmed_receipt_hold": return "unconfirmed receipt";
+    default: return "stuck/no progress";
+  }
+}
+
+export function deliveryRecoveryStrategy(kind) {
+  switch (kind) {
+    case "model_capacity_or_503": return "failover";
+    case "dead_or_disconnected_session": return "respawn";
+    case "host_offline": return "wait_host";
+    case "unconfirmed_receipt_hold": return "verify_or_expire_hold";
+    default: return "retry";
+  }
+}
+function isUnconfirmedDeliveryHold(streak) {
+  return Boolean(streak?.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak?.reason ?? "")));
+}
 function undeliveredAskDue(ctx, streak) {
   if (streak.ackedAt) return false;
+  if (isUnconfirmedDeliveryHold(streak)) return streak.count >= 1;
   if (ctx.thread.kind === "codex" && CODEX_IDENTITY_BLOCK.test(String(streak.reason ?? ""))) return streak.count >= IDENTITY_ASK_COUNT;
   return streak.count >= UNDELIVERED_ASK_COUNT && ctx.now - Date.parse(streak.since) >= UNDELIVERED_ASK_MS;
 }
 
-function undeliveredStreak(ledger, thread) {
+function undeliveredStreak(ledger, thread, classified = null) {
   const streak = ledger?.undelivered;
   if (!streak?.count || !Number.isFinite(Date.parse(streak.lastAt ?? "")) || !Number.isFinite(Date.parse(streak.since ?? ""))) return null;
-  const activity = Date.parse(latest(thread.lastAgentAt, thread.lastActivityAt) ?? "");
-  return Number.isFinite(activity) && activity > Date.parse(streak.lastAt) ? null : streak;
+  const isUnconfirmedHold = isUnconfirmedDeliveryHold(streak);
+  const realTurnActivity = latest(thread.lastAgentAt, thread.lastAgentFullAt, thread.lastUserAt);
+  // Paseo metadata-only updatedAt bumps must not clear a hard unconfirmed
+  // delivery hold and restart the retry loop; always require an actual
+  // agent/owner turn timestamp on Paseo threads (never fall back to updatedAt).
+  const activitySource = isUnconfirmedHold && thread.kind === "paseo"
+    ? realTurnActivity
+    : latest(thread.lastAgentAt, thread.lastActivityAt);
+  const activity = Date.parse(activitySource ?? "");
+  if (Number.isFinite(activity) && activity > Date.parse(streak.lastAt)) return null;
+  // Sends refused between a provider limit and its reset met the quota, not
+  // a broken route: the resume after the reset is the first real attempt,
+  // and only a refusal after the reset builds a streak the owner hears.
+  if (classified?.state === "infra-blocked" && LIMIT_KINDS.has(classified.infraKind)) {
+    const errorAt = Date.parse(latest(thread.lastAgentAt, thread.lastActivityAt) ?? "");
+    const resetAt = Date.parse(thread.error?.resetAt ?? "");
+    if (Number.isFinite(errorAt) && Number.isFinite(resetAt)
+      && Date.parse(streak.since) >= errorAt && Date.parse(streak.lastAt) <= resetAt) return null;
+  }
+  return streak;
 }
 
 // What the owner can do about a known failure.
@@ -929,11 +1324,29 @@ function deliveryHint(reason) {
 
 function undeliveredDecision(ctx, decision, streak) {
   const minutesStuck = minutes(ctx.now - Date.parse(streak.since));
+  const failureKind = classifyDeliveryFailure(streak.reason, ctx.thread);
+  const failureLabel = deliveryFailureLabel(failureKind);
+  const recoveryStrategy = deliveryRecoveryStrategy(failureKind);
   return {
-    ...decision, action: "ask-user", reason: `can't deliver: ${streak.reason}.${deliveryHint(streak.reason)}`,
-    question: question(ctx, `${ctx.facts.label} stopped. Can't nudge it. Nudge it?`,
-      `${ctx.facts.label} needs "${decision.playbook}". ${streak.count} sends failed over ${minutesStuck}m: ${streak.reason}.${deliveryHint(streak.reason)}`,
-      ["done", "skip"], `deliver:${ctx.thread.key}`, "deliver")
+    ...decision,
+    action: "ask-user",
+    reason: `can't deliver (${failureLabel}): ${streak.reason}.${deliveryHint(streak.reason)}`,
+    question: {
+      ...question(
+        ctx,
+        `${ctx.facts.label}: delivery blocked (${failureLabel}). Recover?`,
+        `${ctx.facts.label} needs "${decision.playbook}". ${streak.count} sends failed over ${minutesStuck}m (${failureLabel}): ${streak.reason}.${deliveryHint(streak.reason)}`,
+        ["Switch model & retry", "Retry", "Skip"],
+        `deliver:${ctx.thread.key}`,
+        "deliver"
+      ),
+      meta: {
+        deliveryFailureKind: failureKind,
+        recoveryStrategy,
+        failedModel: modelName(ctx.thread),
+        failedProvider: String(ctx.thread?.meta?.provider ?? "").trim().toLowerCase()
+      }
+    }
   };
 }
 
@@ -995,7 +1408,7 @@ function baseDecision(ctx) {
 // done" too (the audit found five sends inside the hold, the closest 15 min
 // after the owner's word). Only the owner's own "continue" lifts it.
 const CARRY_ON = /^(continue|keep going|go( on| ahead)?|yes|yep|ok(ay)?|proceed|do it|finish( it| up)?|merge( it)?|ship it|get (it|this) (merged|done|across the finish line))\b[\s.!]*$/i;
-function ownerDrivenUntil(ctx) {
+export function ownerDrivenUntil(ctx) {
   const { thread, limits, now, ledger } = ctx;
   const text = String(thread.lastUserText ?? "").trim();
   if (text.startsWith(SUPERVISOR_PREFIX) || CARRY_ON.test(text)) return null;
@@ -1014,7 +1427,7 @@ function lastNudgeStart(ledger) {
   return Date.parse(sentAtOf(last) ?? ledger?.lastNudgeAt ?? "");
 }
 
-function ownerActiveUntil(thread, limits, now) {
+export function ownerActiveUntil(thread, limits, now) {
   if (String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX)) return null;
   const at = Date.parse(thread.lastUserAt ?? "");
   if (!Number.isFinite(at)) return null;
@@ -1255,7 +1668,8 @@ function recoveryNudges(kind, { threads, playbooks, config, now, mode, infra, re
 // log rows that marked it may have aged out). Remembered threads that now ask
 // the owner, wait on the owner, or are done are left alone.
 function recoverable(kind, classified, remembered) {
-  const { state, infraKind } = classified;
+  const { state, infraKind, wait } = classified;
+  if (state === "waiting-ci" && wait?.source === "peer") return false;
   if ((state === "infra-blocked" || state === "waiting-ci") && infraKind === kind) return true;
   if (!remembered) return false;
   if (state === "pr-not-ready" || state === "idle-no-pr" || state === "stopped") return true;
@@ -1407,8 +1821,13 @@ function agentLabel(thread) {
 export function ownerLabel(thread, prNumber, repo) {
   const repoName = fact(String(repo ?? "").split("/").pop(), 30);
   if (prNumber && repoName) return `${repoName} #${prNumber}`;
-  const place = fact(thread.workspace || String(thread.cwd ?? "").replace(/\/+$/, "").split("/").pop(), 30)
-    || (thread.kind === "codex" ? fact(stripTags(thread.meta?.catalogName), 30) : "");
+  const rawWorkspace = /^(?:wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,})$/i.test(String(thread.workspace ?? "").trim()) ? "" : thread.workspace;
+  const rawPaseoTitle = thread.kind === "paseo" ? stripTags(thread.title) : "";
+  const cleanPaseoTitle = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|you are working inside conductor\b.*)$/i.test(rawPaseoTitle.trim()) ? "" : fact(rawPaseoTitle, 36);
+  const place = fact(rawWorkspace || String(thread.cwd ?? "").replace(/\/+$/, "").split("/").pop(), 30)
+    || (thread.kind === "codex" ? fact(stripTags(thread.meta?.catalogName), 30) : "")
+    || cleanPaseoTitle
+    || (thread.kind === "paseo" ? fact(String(thread.meta?.paseoCwd ?? "").replace(/\/+$/, "").split("/").pop(), 30) : "");
   if (prNumber) return place ? `${place} #${prNumber}` : `#${prNumber}`;
   return place || `${kindName(thread.kind)} chat`;
 }
@@ -1426,7 +1845,9 @@ function ciSummary(pr) {
 }
 
 function modelName(thread) {
-  const fromError = /reached your ([A-Za-z][\w.-]{0,20}) limit/i.exec(String(thread.error?.text ?? ""))?.[1];
+  const errText = String(thread.error?.text ?? "");
+  const fromError = /reached your ([A-Za-z][\w.-]{0,20}) limit/i.exec(errText)?.[1]
+    ?? /unknown provider for model\s+[`"']?([A-Za-z0-9._:/-]{2,40})[`"']?/i.exec(errText)?.[1]?.replace(/[.,;:!?]+$/, "");
   return fact(fromError || thread.meta?.model || "Model", 30);
 }
 
@@ -1435,7 +1856,9 @@ function ownerExcerpt(text, max) {
 }
 
 function stripTags(text) {
-  return String(text ?? "").replace(/<[^>]{0,200}>/g, " ");
+  return String(text ?? "")
+    .replace(/<(?:system_instruction|system-reminder|EXTREMELY_IMPORTANT|TASK_INSTRUCTION)\b[\s\S]*?(?:<\/(?:system_instruction|system-reminder|EXTREMELY_IMPORTANT|TASK_INSTRUCTION)>|$)/gi, " ")
+    .replace(/<[^>]{0,200}>/g, " ");
 }
 
 function question(ctx, title, body, options, dedupeKey, kind) {

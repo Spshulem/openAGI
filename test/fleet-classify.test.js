@@ -718,3 +718,102 @@ test("Paseo native and migration aliases retain self exclusion", () => {
     assert.notEqual(classify({ ...thread, meta: { aliases: [`${provider}:someone-else`] } }).reason, "self");
   }
 });
+
+test("classifyThread recognizes waiting on your go and conditional merge/deploy sign-off phrases while respecting negations", () => {
+  for (const text of [
+    "PR #9165 is green — waiting on your go to merge.",
+    "Staging verified. I'll merge once you give the go.",
+    "All checks passed; I won't merge without your approval."
+  ]) {
+    assert.equal(classify(makeThread({ lastAgentText: text }), { pr: null }).state, "needs-human", text);
+  }
+  for (const text of [
+    "No longer waiting on your approval.",
+    "Nothing here is waiting on your review."
+  ]) {
+    assert.notEqual(classify(makeThread({ lastAgentText: text }), { pr: null }).state, "needs-human", text);
+  }
+});
+
+test("classifyThread recognizes peer/remote-dev agent waits without misclassifying as idle-no-pr or infra-blocked", () => {
+  const turn1 = makeThread({
+    lastAgentText: "The BuildBot3 cleanup is running, with the paseo-attachments-* folders kept. The remote-dev agent will tell me when the disk is freed and the queue is moving again. I'll start the check on #11155 then."
+  });
+  const c1 = classify(turn1, { pr: null });
+  assert.equal(c1.state, "waiting-ci");
+  assert.equal(c1.wait?.source, "peer");
+  const w1 = watchOf(turn1, c1, { now: NOW });
+  assert.equal(w1.group, "waiting");
+  assert.equal(w1.waitingOn, "another agent");
+
+  // Even when the report also mentions "Still blocked on BuildBot3", an active handoff to
+  // the remote-dev agent waiting for it to report back stays a peer wait instead of triggering bb3 infra-recovered.
+  const turn2 = makeThread({
+    lastAgentText: "Still blocked on BuildBot3; nothing is needed from you. The disk is at 42–52 GiB free, around the 50 GiB floor, while the cleanup runs. The queue has grown to 14 jobs, with 1 of 4 slots working. The remote-dev agent will tell me when the host takes work again, and I'll run the check on #11155 then."
+  });
+  const c2 = classify(turn2, { pr: null });
+  assert.equal(c2.state, "waiting-ci");
+  assert.equal(c2.wait?.source, "peer");
+
+  // An explicit owner ask still takes precedence over a peer-agent wait.
+  const ownerAsk = makeThread({
+    lastAgentText: "The remote-dev agent will tell me when disk is freed, but I need your approval to delete the old cache first."
+  });
+  assert.equal(classify(ownerAsk, { pr: null }).state, "needs-human");
+
+  // Once the peer agent has already reported back, do not stay stuck in peer-wait state.
+  const resolved = makeThread({
+    lastAgentText: "I was waiting on the remote-dev agent. It already reported back that disk is free. Next: run the check on #11155."
+  });
+  assert.notEqual(classify(resolved, { pr: null }).state, "waiting-ci");
+
+  // Non-agent "session" phrases (e.g. login session) must not falsely match peer-agent waits.
+  const loginSession = makeThread({
+    lastAgentText: "Waiting for the login session to refresh before continuing."
+  });
+  assert.notEqual(classify(loginSession, { pr: null }).wait?.source, "peer");
+
+  // Unrelated work completion after an active peer-agent handoff must NOT falsely resolve the peer wait.
+  const unrelatedCompletion = makeThread({
+    lastAgentText: "Still blocked on BuildBot3. The remote-dev agent will tell me when disk is freed. Implementation completed; the cleanup is still running."
+  });
+  const cUnrelated = classify(unrelatedCompletion, { pr: null });
+  assert.equal(cUnrelated.state, "waiting-ci");
+  assert.equal(cUnrelated.wait?.source, "peer");
+
+  // Unqualified CI/build workers must remain ordinary CI waits (source: "text"), NOT peer-agent waits.
+  const buildWorker = makeThread({
+    lastAgentText: "Waiting for a worker to pick up the queued build."
+  });
+  const cWorker = classify(buildWorker, { pr: null });
+  assert.equal(cWorker.state, "waiting-ci");
+  assert.equal(cWorker.wait?.source, "text");
+
+  // Negated peer-resolution clauses ("It has not replied yet") must NOT clear the peer-agent wait!
+  const notRepliedYet = makeThread({
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. It has not replied yet."
+  });
+  const cNotReplied = classify(notRepliedYet, { pr: null });
+  assert.equal(cNotReplied.state, "waiting-ci");
+  assert.equal(cNotReplied.wait?.source, "peer");
+
+  // Inline Markdown backticks around the delegated agent name must still be recognized as a peer-agent wait!
+  const markdownPeer = makeThread({
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the `remote-dev` agent to finish cleanup."
+  });
+  const cMarkdown = classify(markdownPeer, { pr: null });
+  assert.equal(cMarkdown.state, "waiting-ci");
+  assert.equal(cMarkdown.wait?.source, "peer");
+
+  // Past completion of a previously running task ("It has finished running the cleanup") MUST resolve the peer wait!
+  const finishedRunning = makeThread({
+    lastAgentText: "I was waiting on the remote-dev agent. It has finished running the cleanup. Next: run the check on #11155."
+  });
+  assert.notEqual(classify(finishedRunning, { pr: null }).state, "waiting-ci");
+
+  // Same-sentence relative-clause resolution ("...agent, which has now finished the cleanup.") MUST resolve the peer wait!
+  const sameSentenceResolved = makeThread({
+    lastAgentText: "I was waiting on the remote-dev agent, which has now finished the cleanup. Next: run the check on #11155."
+  });
+  assert.notEqual(classify(sameSentenceResolved, { pr: null }).state, "waiting-ci");
+});

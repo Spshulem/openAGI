@@ -3,9 +3,10 @@
 // is a gh/git query. Failed branch lookups throw so a confirmed absence is
 // never confused with an unavailable GitHub response.
 
+import { githubThrottle, throttledGh } from "../github-throttle.js";
 import fs from "node:fs";
 import path from "node:path";
-import { clampText, parsePrRef, prRefKey, repoFromRemote, runCommand } from "../contracts.js";
+import { clampText, clampTextLines, parsePrRef, prRefKey, redactSecrets, repoFromRemote, runCommand } from "../contracts.js";
 
 const BATCH_SIZE = 20;
 const GH_TIMEOUT_MS = 60_000;
@@ -37,11 +38,11 @@ export const DEFAULT_REQUIRED_CHECKS = Object.freeze({
 });
 
 const PR_FRAGMENT = [
-  "fragment P on PullRequest { number url title state isDraft headRefName headRefOid baseRefName mergeStateStatus mergeable reviewDecision createdAt updatedAt mergedAt closedAt",
-  " commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){nodes{__typename",
+  "fragment P on PullRequest { number url title body additions deletions changedFiles state isDraft headRefName headRefOid baseRefName mergeStateStatus mergeable reviewDecision createdAt updatedAt mergedAt closedAt",
+  " commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){checkRunCountsByState{state count} statusContextCountsByState{state count} nodes{__typename",
   " ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}",
   " reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{isResolved isOutdated comments(last:1){nodes{author{login}}}}}",
-  " comments(last:30){pageInfo{hasPreviousPage} nodes{author{login} body createdAt}}",
+  " comments(last:30){totalCount pageInfo{hasPreviousPage} nodes{author{login} body createdAt}}",
   " files(first:100){pageInfo{hasNextPage} nodes{path}} }"
 ].join("");
 
@@ -65,14 +66,14 @@ function gateSelection(required) {
 
 export function buildGateSuitesQuery(repo, oid, after, required) {
   const [owner, name] = repo.split("/");
-  return `query { rateLimit{cost remaining} repository(owner:"${owner}",name:"${name}"){ object(oid:${JSON.stringify(oid)}){ ... on Commit { checkSuites(first:${MORE_GATE_SUITES},after:${JSON.stringify(after)}){pageInfo{hasNextPage endCursor} nodes{${gateRunSelection(required)}}} } } } }`;
+  return `query { rateLimit{cost remaining resetAt} repository(owner:"${owner}",name:"${name}"){ object(oid:${JSON.stringify(oid)}){ ... on Commit { checkSuites(first:${MORE_GATE_SUITES},after:${JSON.stringify(after)}){pageInfo{hasNextPage endCursor} nodes{${gateRunSelection(required)}}} } } } }`;
 }
 
 // Pages the head's remaining check suites while a required check is still
 // missing, so a check run past the first page is not read as never run.
 // Bounded to MAX_GATE_SUITES suites. A failed page marks the lookup unread,
 // so a gate still not found is unknown rather than confirmed absent.
-async function gateSuitePages(repo, node, config, run) {
+async function gateSuitePages(repo, node, config, run, throttle = githubThrottle) {
   const required = requiredChecksFor(repo, config);
   const gateCommit = node.gateCommit?.nodes?.[0]?.commit;
   const suites = gateCommit?.checkSuites;
@@ -84,7 +85,7 @@ async function gateSuitePages(repo, node, config, run) {
   while (page?.hasNextPage && page.endCursor && read < MAX_GATE_SUITES && gates().some((gate) => gate.state === null)) {
     let result;
     try {
-      result = await run(config.bins.gh, ["api", "graphql", "-f", `query=${buildGateSuitesQuery(repo, gateCommit.oid, page.endCursor, required)}`], { timeoutMs: GH_TIMEOUT_MS });
+      result = await throttledGh(run, config.bins.gh, ["api", "graphql", "-f", `query=${buildGateSuitesQuery(repo, gateCommit.oid, page.endCursor, required)}`], { timeoutMs: GH_TIMEOUT_MS }, { caller: "scan:gate-pages", throttle });
     } catch {
       return;
     }
@@ -111,7 +112,7 @@ export function buildPrQuery(refs, config = null) {
     const pulls = numbers.map((number) => `p${number}: pullRequest(number:${number}){...P${gates}}`).join(" ");
     return `r${index}: repository(owner:"${owner}",name:"${name}"){ ${pulls} }`;
   });
-  return `${PR_FRAGMENT}\nquery { rateLimit{cost remaining}\n${repos.join("\n")} }`;
+  return `${PR_FRAGMENT}\nquery { rateLimit{cost remaining resetAt}\n${repos.join("\n")} }`;
 }
 
 function uniqueRefs(refs) {
@@ -243,7 +244,10 @@ function checkState(node) {
 }
 
 export function requiredChecksFor(repo, config) {
-  const list = config?.requiredChecks?.[repo] ?? DEFAULT_REQUIRED_CHECKS[repo] ?? [];
+  const list = config?.requiredChecks?.[repo]
+    ?? config?.repoProfiles?.[repo]?.requiredChecks
+    ?? DEFAULT_REQUIRED_CHECKS[repo]
+    ?? [];
   return list.map((check) => typeof check === "string" ? { name: check, label: check } : { name: check?.name, label: check?.label || check?.name, how: check?.how })
     .filter((check) => check.name);
 }
@@ -270,7 +274,7 @@ function gatesFor(commit, headOid, required, gateCommit) {
 
 // The Codex bot keeps one summary comment per PR and edits it in place:
 // "| 📝 **Code Review** | ✅ **Completed** <time> | `95720cc` | New commits |".
-function codexReviewFor(comments, headOid, commentsTruncated = false) {
+export function codexReviewFor(comments, headOid, commentsTruncated = false) {
   const summary = comments.filter((comment) => String(comment?.body ?? "").includes(CODEX_SUMMARY_MARKER)).at(-1);
   // The bot edits its original summary in place. If that comment fell off
   // the last page, its absence is not evidence that the head was reviewed.
@@ -297,7 +301,20 @@ function qaFor(number, headOid, comments, files, prefixes, filesTruncated = fals
 }
 
 function uiPrefixesFor(repo, config) {
-  return config?.uiPathPrefixes?.[repo] ?? DEFAULT_UI_PATH_PREFIXES[repo] ?? null;
+  return config?.uiPathPrefixes?.[repo]
+    ?? config?.repoProfiles?.[repo]?.uiPathPrefixes
+    ?? DEFAULT_UI_PATH_PREFIXES[repo]
+    ?? null;
+}
+
+export function summarizePrBody(body) {
+  const raw = String(body ?? "").replace(/<!--[\s\S]*?-->/g, "");
+  const cleaned = raw
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*\|.*(?:codex-pull-request-review|token usage|cost estimate)/i.test(line))
+    .join("\n");
+  const summary = clampTextLines(redactSecrets(cleaned), 900);
+  return summary || null;
 }
 
 export function normalizePr(repo, node, config) {
@@ -309,8 +326,16 @@ export function normalizePr(repo, node, config) {
     ref: prRefKey(repo, number),
     repo,
     number,
+    // What a cheap probe (fetchPrProbes) compares to tell a changed PR
+    // from one whose full read still stands.
+    fingerprint: prFingerprint(node),
     url: node.url ?? `https://github.com/${repo}/pull/${number}`,
     title: clampText(node.title, 200),
+    bodySummary: summarizePrBody(node.body),
+    additions: Number.isFinite(Number(node.additions)) ? Number(node.additions) : null,
+    deletions: Number.isFinite(Number(node.deletions)) ? Number(node.deletions) : null,
+    changedFiles: Number.isFinite(Number(node.changedFiles)) ? Number(node.changedFiles) : (files.length || null),
+    files: files.slice(0, 12),
     state: node.state ?? null,
     isDraft: Boolean(node.isDraft),
     headRef: node.headRefName ?? "",
@@ -338,11 +363,11 @@ export function normalizePr(repo, node, config) {
 // unread (optional) collects refs GitHub could not answer this call: a
 // failed or unparseable batch, or a malformed node. A PR GitHub reports as
 // missing is an answer, not unread.
-async function fetchBatch(batch, config, run, out, unread) {
+async function fetchBatch(batch, config, run, out, unread, throttle = githubThrottle) {
   const miss = (refs) => { for (const ref of refs) unread?.add(prRefKey(ref.repo, ref.number)); };
   let result;
   try {
-    result = await run(config.bins.gh, ["api", "graphql", "-f", `query=${buildPrQuery(batch, config)}`], { timeoutMs: GH_TIMEOUT_MS });
+    result = await throttledGh(run, config.bins.gh, ["api", "graphql", "-f", `query=${buildPrQuery(batch, config)}`], { timeoutMs: GH_TIMEOUT_MS }, { throttle, caller: "scan:full" });
   } catch {
     miss(batch);
     return;
@@ -369,7 +394,7 @@ async function fetchBatch(batch, config, run, out, unread) {
       continue;
     }
     // A failed suite page leaves the gate as read from the batch.
-    try { await gateSuitePages(ref.repo, node, config, run); } catch { /* keep the batch read */ }
+    try { await gateSuitePages(ref.repo, node, config, run, throttle); } catch { /* keep the batch read */ }
     try {
       const pr = normalizePr(ref.repo, node, config);
       out.set(pr.ref, pr);
@@ -380,11 +405,11 @@ async function fetchBatch(batch, config, run, out, unread) {
   }
 }
 
-export async function fetchPrStates(refs, config, { run = runCommand, unread = null } = {}) {
+export async function fetchPrStates(refs, config, { run = runCommand, unread = null, throttle = githubThrottle } = {}) {
   const out = new Map();
   const parsed = uniqueRefs(refs);
   for (let index = 0; index < parsed.length; index += BATCH_SIZE) {
-    await fetchBatch(parsed.slice(index, index + BATCH_SIZE), config, run, out, unread);
+    await fetchBatch(parsed.slice(index, index + BATCH_SIZE), config, run, out, unread, throttle);
   }
   return out;
 }
@@ -402,7 +427,7 @@ export function buildPrStateQuery(refs) {
     const pulls = numbers.map((number) => `p${number}: pullRequest(number:${number}){number state mergedAt closedAt updatedAt}`).join(" ");
     return `r${index}: repository(owner:"${owner}",name:"${name}"){ ${pulls} }`;
   });
-  return `query { rateLimit{cost remaining}\n${repos.join("\n")} }`;
+  return `query { rateLimit{cost remaining resetAt}\n${repos.join("\n")} }`;
 }
 
 // Just each PR's state, for choosing among a thread's PRs and for the
@@ -410,7 +435,7 @@ export function buildPrStateQuery(refs) {
 // or null when GitHub answered that the number is no PR (an issue, or a
 // "#123" that never was one). A ref GitHub could not answer is left out and
 // added to unread.
-export async function fetchPrStateLite(refs, config, { run = runCommand, unread = null } = {}) {
+export async function fetchPrStateLite(refs, config, { run = runCommand, unread = null, throttle = githubThrottle, caller = "scan:lite" } = {}) {
   const out = new Map();
   const parsed = uniqueRefs(refs);
   for (let index = 0; index < parsed.length; index += LITE_BATCH_SIZE) {
@@ -418,7 +443,7 @@ export async function fetchPrStateLite(refs, config, { run = runCommand, unread 
     const miss = (list) => { for (const ref of list) unread?.add(prRefKey(ref.repo, ref.number)); };
     let result;
     try {
-      result = await run(config.bins.gh, ["api", "graphql", "-f", `query=${buildPrStateQuery(batch)}`], { timeoutMs: GH_TIMEOUT_MS });
+      result = await throttledGh(run, config.bins.gh, ["api", "graphql", "-f", `query=${buildPrStateQuery(batch)}`], { timeoutMs: GH_TIMEOUT_MS }, { throttle, caller });
     } catch {
       miss(batch);
       continue;
@@ -452,6 +477,99 @@ export async function fetchPrStateLite(refs, config, { run = runCommand, unread 
   return out;
 }
 
+// The facts a PR's full read depends on that GitHub changes without a new
+// head or a PR update: state, draft, head, last update (comments, reviews,
+// pushes), merge state, review decision, the head's CI rollup and its
+// per-state check counts, unresolved
+// review threads and the comment count. Read the same way from a full read
+// (normalizePr) and from a probe, so equal strings mean "nothing the full
+// read shows has moved". Null when the node is unusable.
+export function prFingerprint(node) {
+  if (!node || typeof node !== "object") return null;
+  const rollupNode = node.commits?.nodes?.[0]?.commit?.statusCheckRollup ?? null;
+  const rollup = rollupNode?.state ?? null;
+  const counts = (list) => (Array.isArray(list) ? list.map((row) => `${row?.state}:${row?.count}`).sort().join(",") : null);
+  const checks = rollupNode ? [counts(rollupNode.contexts?.checkRunCountsByState), counts(rollupNode.contexts?.statusContextCountsByState)] : null;
+  const threads = node.reviewThreads?.nodes;
+  const unresolved = Array.isArray(threads) ? threads.filter((thread) => thread && !thread.isResolved).length : null;
+  return JSON.stringify([
+    node.state ?? null, Boolean(node.isDraft), node.headRefOid ?? null, node.updatedAt ?? null,
+    node.mergeable ?? null, node.mergeStateStatus ?? null, node.reviewDecision ?? null,
+    rollup, checks, unresolved, node.reviewThreads?.pageInfo?.hasNextPage === true, node.comments?.totalCount ?? null
+  ]);
+}
+
+const PROBE_BATCH_SIZE = 50;
+// No nested connections: about two points per 50 PRs, where the full read
+// costs about one per PR.
+const PROBE_FIELDS = "number state isDraft headRefOid updatedAt mergedAt closedAt mergeable mergeStateStatus reviewDecision"
+  // Per-state check counts: one more request per PR, no check nodes. They
+  // move when a check fails or reruns even while the raw rollup state does
+  // not (a red rollup summarizeChecks reads green after a cancelled
+  // duplicate was replaced).
+  + " commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}"
+  + " reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}"
+  + " comments{totalCount}";
+
+export function buildPrProbeQuery(refs) {
+  const byRepo = new Map();
+  for (const { repo, number } of refs) {
+    if (!byRepo.has(repo)) byRepo.set(repo, []);
+    byRepo.get(repo).push(number);
+  }
+  const repos = [...byRepo].map(([repo, numbers], index) => {
+    const [owner, name] = repo.split("/");
+    const pulls = numbers.map((number) => `p${number}: pullRequest(number:${number}){${PROBE_FIELDS}}`).join(" ");
+    return `r${index}: repository(owner:"${owner}",name:"${name}"){ ${pulls} }`;
+  });
+  return `query { rateLimit{cost remaining resetAt}\n${repos.join("\n")} }`;
+}
+
+// A cheap change check for PRs whose full read is cached: ref -> { state,
+// mergedAt, closedAt, updatedAt, headOid, fingerprint }, or null when GitHub
+// answered that the number is no PR. A ref GitHub could not answer is left
+// out and added to unread, like fetchPrStateLite.
+export async function fetchPrProbes(refs, config, { run = runCommand, unread = null, throttle = githubThrottle, caller = "scan:probe" } = {}) {
+  const out = new Map();
+  const parsed = uniqueRefs(refs);
+  for (let index = 0; index < parsed.length; index += PROBE_BATCH_SIZE) {
+    const batch = parsed.slice(index, index + PROBE_BATCH_SIZE);
+    const miss = (list) => { for (const ref of list) unread?.add(prRefKey(ref.repo, ref.number)); };
+    let result;
+    try {
+      result = await throttledGh(run, config.bins.gh, ["api", "graphql", "-f", `query=${buildPrProbeQuery(batch)}`], { timeoutMs: GH_TIMEOUT_MS }, { throttle, caller });
+    } catch {
+      miss(batch);
+      continue;
+    }
+    const body = parseJson(result?.stdout);
+    const data = body?.data;
+    if (!data || typeof data !== "object") {
+      miss(batch);
+      continue;
+    }
+    const failed = failedAliases(body);
+    const aliases = new Map();
+    for (const ref of batch) if (!aliases.has(ref.repo)) aliases.set(ref.repo, `r${aliases.size}`);
+    for (const ref of batch) {
+      const repoNode = data[aliases.get(ref.repo)];
+      if (!repoNode || typeof repoNode !== "object") { miss([ref]); continue; }
+      const node = repoNode[`p${ref.number}`];
+      const key = prRefKey(ref.repo, ref.number);
+      if (!node || typeof node !== "object") {
+        if (failed.has("*") || failed.has(`${aliases.get(ref.repo)}.p${ref.number}`)) miss([ref]);
+        else out.set(key, null);
+        continue;
+      }
+      out.set(key, {
+        state: node.state ?? null, mergedAt: node.mergedAt ?? null, closedAt: node.closedAt ?? null,
+        updatedAt: node.updatedAt ?? null, headOid: node.headRefOid ?? null, fingerprint: prFingerprint(node)
+      });
+    }
+  }
+  return out;
+}
+
 // Exit 0: the local head is inside the PR (later commits came from GitHub).
 // Exit 1: the local head has work the PR lacks. Anything else is unknown.
 async function headInPr(run, config, cwd, head, prHead) {
@@ -467,17 +585,18 @@ async function headInPr(run, config, cwd, head, prHead) {
   }
 }
 
-export async function findPrForBranch(repo, branch, config, { run = runCommand, head = null, cwd = null } = {}) {
+export async function findPrForBranch(repo, branch, config, { run = runCommand, head = null, cwd = null, throttle = githubThrottle } = {}) {
   const name = String(branch ?? "").trim();
   if (!REPO_PATTERN.test(String(repo ?? "")) || !name || name.startsWith("-") || NON_PR_BRANCHES.has(name)) return null;
   let result;
   try {
-    result = await run(config.bins.gh, [
+    result = await throttledGh(run, config.bins.gh, [
       "pr", "list", "--repo", repo, "--head", name, "--state", "all", "--json", "number,state,updatedAt,headRefOid"
-    ], { timeoutMs: GH_TIMEOUT_MS });
+    ], { timeoutMs: GH_TIMEOUT_MS }, { throttle, caller: "branch-lookup" });
   } catch (error) {
     throw new Error(`PR branch lookup unavailable: ${error?.message ?? error}`);
   }
+  if (result?.throttled) throw new Error(`PR branch lookup unavailable: ${result.stderr}`);
   const rows = result?.code === 0 ? parseJson(result.stdout) : null;
   if (!Array.isArray(rows)) throw new Error("PR branch lookup unavailable");
   const candidates = rows.filter((row) => Number.isInteger(row?.number));
@@ -493,6 +612,40 @@ export async function findPrForBranch(repo, branch, config, { run = runCommand, 
     if (cwd && (await headInPr(run, config, cwd, head, row.headRefOid)) !== false) return prRefKey(repo, row.number);
   }
   return null;
+}
+
+export async function listOpenPrsForRepo(repo, config, { run = runCommand, limit = 40, throttle = githubThrottle } = {}) {
+  const cleanRepo = String(repo ?? "").trim();
+  if (!REPO_PATTERN.test(cleanRepo)) return [];
+  const cap = Math.max(1, Math.min(100, Number(limit) || 40));
+  let result;
+  try {
+    result = await throttledGh(run, config?.bins?.gh ?? "gh", [
+      "pr", "list", "--repo", cleanRepo, "--state", "open", "--limit", String(cap),
+      "--json", "number,title,url,headRefName,headRefOid,state,isDraft,mergeStateStatus,updatedAt,createdAt"
+    ], { timeoutMs: GH_TIMEOUT_MS }, { throttle, background: true, caller: "scan:repo-open-prs" });
+  } catch {
+    return [];
+  }
+  if (!result || result.throttled || result.code !== 0) return [];
+  const rows = parseJson(result.stdout);
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter((row) => Number.isInteger(row?.number) && row.number > 0)
+    .map((row) => ({
+      ref: prRefKey(cleanRepo, row.number),
+      repo: cleanRepo,
+      number: row.number,
+      title: typeof row.title === "string" ? clampText(row.title, 200) : null,
+      url: typeof row.url === "string" ? row.url : `https://github.com/${cleanRepo}/pull/${row.number}`,
+      headRef: typeof row.headRefName === "string" ? row.headRefName : null,
+      headOid: typeof row.headRefOid === "string" ? row.headRefOid : null,
+      state: String(row.state ?? "OPEN").toUpperCase(),
+      isDraft: row.isDraft === true,
+      mergeState: typeof row.mergeStateStatus === "string" ? row.mergeStateStatus.toUpperCase() : null,
+      updatedAt: row.updatedAt ?? null,
+      createdAt: row.createdAt ?? null
+    }));
 }
 
 async function gitLine(run, config, cwd, args) {
@@ -580,4 +733,59 @@ export async function readLocalGit(cwd, config, { run = runCommand, cache = null
     // The checkout's root: chats in two of its subfolders share one branch.
     root: root || null
   };
+}
+
+const WORKFLOW_RUN_URL_RE = /(?:https?:\/\/)?(?<![A-Za-z0-9_.-])github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d{5,20})\b/gi;
+const WORKFLOW_RUN_WAITING_RE = /\b(?:still\s+(?:in\s+progress|running|queued|pending)|is\s+(?:in\s+progress|running|queued|pending)|running\s+on\b|waiting\s+(?:on|for)\b|queued\s+(?:at|on)\b|in\s+progress\s+at\b|watch(?:ing)?\s+(?:run|workflow))\b/i;
+
+// Extracts GitHub Actions workflow run references from an agent reply ONLY when
+// the message indicates the agent stopped while waiting on an in-progress run.
+export function extractPendingWorkflowRuns(text) {
+  const raw = String(text ?? "");
+  if (!raw || !WORKFLOW_RUN_WAITING_RE.test(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const match of raw.matchAll(WORKFLOW_RUN_URL_RE)) {
+    const repo = match[1];
+    const runId = match[2];
+    if (!REPO_PATTERN.test(repo) || !/^\d{5,20}$/.test(runId)) continue;
+    const key = `${repo.toLowerCase()}#${runId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ repo, runId });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+// Reads a single GitHub Actions workflow run's current status/conclusion via
+// `gh api` (read-only, throttled). Returns null on error or throttled pause.
+export async function fetchWorkflowRunStatus(repo, runId, config, { run = runCommand, throttle = githubThrottle } = {}) {
+  const cleanRepo = String(repo ?? "").trim();
+  const cleanId = String(runId ?? "").trim();
+  if (!REPO_PATTERN.test(cleanRepo) || !/^\d{5,20}$/.test(cleanId)) return null;
+  const result = await throttledGh(
+    run,
+    config?.bins?.gh ?? "gh",
+    ["api", `repos/${cleanRepo}/actions/runs/${cleanId}`, "--jq", "{status,conclusion,name,updated_at,head_sha,html_url}"],
+    { timeoutMs: 15_000 },
+    { throttle, background: true, caller: "scan:workflow-run" }
+  );
+  if (!result || result.code !== 0) return null;
+  try {
+    const parsed = JSON.parse(String(result.stdout ?? "").trim());
+    if (!parsed || typeof parsed !== "object" || !parsed.status) return null;
+    return {
+      repo: cleanRepo,
+      runId: cleanId,
+      status: String(parsed.status).toLowerCase(),
+      conclusion: parsed.conclusion ? String(parsed.conclusion).toLowerCase() : null,
+      name: parsed.name ? String(parsed.name) : null,
+      updatedAt: parsed.updated_at ? String(parsed.updated_at) : null,
+      headSha: parsed.head_sha ? String(parsed.head_sha) : null,
+      htmlUrl: parsed.html_url ? String(parsed.html_url) : `https://github.com/${cleanRepo}/actions/runs/${cleanId}`
+    };
+  } catch {
+    return null;
+  }
 }

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo"]);
+export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "coding"]);
 // The one list every thread-key matcher is built from (server routes, the
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
@@ -20,6 +20,11 @@ export function isThreadKey(key) {
 }
 
 // Preserve self-exclusion when a native session is represented by a Paseo agent.
+// A session the owner listed as watch-only (OPENAGI_FLEET_SELF_SESSION_IDS).
+export function isWatchOnlyThread(thread, config) {
+  return isSelfThread(thread, { selfSessionIds: config?.watchOnlySessionIds ?? [] });
+}
+
 export function isSelfThread(thread, config) {
   const self = new Set(config?.selfSessionIds ?? []);
   const identities = [thread.id, thread.claudeSessionId, thread.key];
@@ -34,7 +39,7 @@ export function isSelfThread(thread, config) {
 }
 
 // What the owner calls each kind's app in questions and labels.
-export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo" });
+export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo", workbench: "Workbench", coding: "OpenAGI" });
 
 export function kindName(kind) {
   return KIND_NAMES[kind] ?? "Agent";
@@ -45,7 +50,7 @@ export const AGENT_STATUS = Object.freeze(["running", "idle", "waiting", "stalle
 
 // Why a turn ended on an infrastructure problem instead of real work.
 export const ERROR_KINDS = Object.freeze([
-  "session-limit", "model-limit", "usage-limit", "overloaded", "network", "lb", "logged-out", "disk-full", "other"
+  "session-limit", "model-limit", "usage-limit", "overloaded", "network", "lb", "logged-out", "provider-auth", "disk-full", "other"
 ]);
 
 // Supervisor-level classification. Order matters: first match wins.
@@ -57,7 +62,7 @@ export const STATES = Object.freeze([
 export const ACTIONS = Object.freeze(["none", "wait", "nudge", "escalate-manager", "ask-user"]);
 export const MODES = Object.freeze(["observe", "propose", "auto"]);
 // antigravity-send: agentapi send-message, the Antigravity app's own API.
-export const ROUTES = Object.freeze(["codex-exec", "peer-relay", "claude-resume", "computer-use", "antigravity-send", "paseo-send"]);
+export const ROUTES = Object.freeze(["codex-exec", "peer-relay", "claude-resume", "computer-use", "antigravity-send", "paseo-send", "workbench-send", "coding-send"]);
 // How supervisor text reaches a thread. "cli" is the original set of routes;
 // "computer-use" types into the app that shows the thread and never runs a
 // CLI; "computer-use-first" types when computer use is ready, else falls back.
@@ -79,6 +84,22 @@ export function isSupervisorOwnPrompt(text) {
 
 const MIN = 60_000;
 
+// A failed send that may still have landed: the chat's previous delivery
+// has no confirmed turn, or Paseo could not say. Resending could duplicate
+// it, so only the owner resumes those (paseo-delivery says "no automatic
+// resend"). Every other failure delivered nothing, and the Supervisor
+// retries it itself after a backoff (store.retryUndelivered).
+export const UNCERTAIN_DELIVERY_RE = /no automatic resend|uncertain|unconfirmed|no confirmed turn|could not be checked|did not confirm|timed out/i;
+// The only failures the Supervisor treats as "nothing was sent": the send
+// stopped before anything left (the chat was busy, closed or unavailable,
+// changed since the scan, already being sent to, or held at a permission
+// prompt). Anything else, including wording no rule anticipated, may have
+// landed and stays the owner's (store.retryUndelivered never resumes it).
+export const DELIVERED_NOTHING_RE = /scan again before sending|^Paseo chat is active, closed, or unavailable|^A send to this Paseo chat is already in progress|pending permission prompt; a held handoff is never sent/i;
+// How long the Supervisor waits after a failure streak's last failed send
+// before it resumes sending on its own.
+export const UNDELIVERED_RETRY_MS = 2 * 60 * 60_000;
+
 export const DEFAULTS = Object.freeze({
   selfFix: Object.freeze({ mode: "propose", concurrency: 1, dailyCap: 3, wallMs: 2 * 60 * MIN, tokenCap: 6_000_000, rounds: 3, replayRetries: 1, reviewWaitMs: 25 * MIN }),
   tickMs: 5 * MIN,
@@ -88,7 +109,7 @@ export const DEFAULTS = Object.freeze({
   idleBeforeNudgeMs: 15 * MIN,
   nudgeCooldownMs: 12 * MIN,
   maxNudgesWithoutProgress: 3,
-  maxSendsPerTick: 4,
+  maxSendsPerTick: 12,
   // Leave a thread alone if the owner typed into it this recently.
   ownerRecentMs: 10 * MIN,
   // No playbook nudge this long after the owner's own message in a thread:
@@ -104,6 +125,11 @@ export const DEFAULTS = Object.freeze({
   // No transcript row this long: a Conductor "working" turn is hung, and a
   // wait on a background task gets the agent asked for a status.
   silentTurnMs: 60 * MIN,
+  // A live Antigravity or Paseo turn silent past this window is treated as a
+  // wedged/stuck turn (prevents 15-16h hangs when the host daemon stays up).
+  liveServerStallMs: 2 * 60 * MIN,
+  // Maximum age of an idle declarative blocker/snag that Supervisor auto-unblocks.
+  snagMaxAgeMs: 7 * 24 * 60 * MIN,
   // An idle-report nudge only for a turn that stopped within this long.
   idleReportMaxAgeMs: 6 * 60 * MIN,
   gateBlockedEscalateMs: 30 * MIN,
@@ -120,7 +146,7 @@ export const DEFAULTS = Object.freeze({
   quietHours: Object.freeze({ start: 22, end: 8 }),
   pushPerHour: 3,
   titleMax: 100,
-  bodyMax: 220,
+  bodyMax: 900,
   // A question card item's full question and its numbered choices.
   cardBodyMax: 900,
   excerptMax: 600,
@@ -128,7 +154,7 @@ export const DEFAULTS = Object.freeze({
   fullTextMax: 8000,
   // The self-review reads this much of each thread's last agent message.
   reviewTailMax: 1500,
-  maxThreads: 150,
+  maxThreads: 300,
   maxActionsKept: 300,
   // Computer-use delivery: the owner counts as away after this much input
   // idle time; each Open Computer Use call and each whole delivery is capped.
@@ -188,25 +214,40 @@ export const DEFAULT_DATA_MOUNT = "/System/Volumes/Data";
 export const DEFAULT_SD_MOUNT = "/Volumes/Xtra";
 export const STORAGE_DEFAULTS = Object.freeze({
   lowGb: 100, targetFreeGb: 150, criticalGb: 15, sdLowGb: 50, sdReserveGb: 30,
+  // Percentage thresholds catch multi-terabyte Linux servers (e.g. 3.6 TB at
+  // 96% full still has >100 GB free). Automatically applied above pctMinTotalGb
+  // or whenever overridden explicitly via env/config.
+  lowUsedPct: 90, criticalUsedPct: 95, pctMinTotalGb: 2500,
   // A plan smaller than this is not worth a question.
   askMinGb: 1,
   scanMs: 60 * MIN, scanLowMs: 15 * MIN, scanBudgetMs: 120_000
 });
 
-export function defaultPaths(home = os.homedir()) {
+export function defaultPaths(home = os.homedir(), exists = fs.existsSync) {
+  const codexLbCandidates = [
+    path.join(home, ".codex", "codex-lb.env"),
+    path.join(home, ".config", "codex-lb", "env"),
+    path.join(home, ".config", "ccodex", "env")
+  ];
+  const antigravityAppHome = path.join(home, ".gemini", "antigravity");
+  const antigravityCliHome = path.join(home, ".gemini", "antigravity-cli");
+  const antigravityHome = !exists(path.join(antigravityAppHome, "conversation_summaries.db"))
+    && exists(path.join(antigravityCliHome, "conversation_summaries.db"))
+    ? antigravityCliHome
+    : antigravityAppHome;
   return {
     home,
     codexHome: path.join(home, ".codex"),
     claudeHome: path.join(home, ".claude"),
     conductorDb: path.join(home, "Library", "Application Support", "com.conductor.app", "conductor.db"),
     buzzEndpointFile: path.join(home, ".claude", "buzz", "endpoint"),
-    codexLbEnvFile: path.join(home, ".codex", "codex-lb.env"),
+    codexLbEnvFile: codexLbCandidates.find((candidate) => exists(candidate)) ?? codexLbCandidates[0],
     bb3WatchState: path.join(home, ".bb3-watch-state"),
     bb3WatchGateState: path.join(home, ".bb3-watch-gate-state"),
     lbWatchLog: path.join(home, "Library", "Logs", "lb-watch.log"),
     relayCwd: path.join(home, ".agent-supervisor", "relay"),
     // Antigravity's data: conversation_summaries.db and conversations/<id>.db.
-    antigravityHome: path.join(home, ".gemini", "antigravity")
+    antigravityHome
   };
 }
 
@@ -225,7 +266,7 @@ export function defaultBinaries(home = os.homedir(), exists = fs.existsSync) {
     ssh: pick(["/usr/bin/ssh"], "ssh"),
     git: pick(["/usr/bin/git", "/opt/homebrew/bin/git"], "git"),
     ps: pick(["/bin/ps"], "ps"),
-    lsof: pick(["/usr/sbin/lsof"], "lsof"),
+    lsof: pick(["/usr/bin/lsof", "/usr/sbin/lsof"], "lsof"),
     lsappinfo: pick(["/usr/bin/lsappinfo"], "lsappinfo"),
     ioreg: pick(["/usr/sbin/ioreg"], "ioreg"),
     open: pick(["/usr/bin/open"], "open"),
@@ -236,7 +277,10 @@ export function defaultBinaries(home = os.homedir(), exists = fs.existsSync) {
     rm: pick(["/bin/rm"], "rm"),
     // A shim that runs the app's language server with "agentapi". The server
     // binary itself is how the running instance is found in ps.
-    agentapi: pick([path.join(home, ".gemini", "antigravity", "bin", "agentapi")], null),
+    agentapi: pick([
+      path.join(home, ".gemini", "antigravity", "bin", "agentapi"),
+      path.join(home, ".gemini", "antigravity-cli", "bin", "agentapi")
+    ], null),
     antigravityLs: pick([ANTIGRAVITY_LS, path.join(home, "Applications", "Antigravity.app", "Contents", "Resources", "bin", "language_server")], ANTIGRAVITY_LS)
   };
 }
@@ -287,6 +331,14 @@ export function parseBackgroundRoutes(value) {
   return [...new Set(names.filter((name) => BACKGROUND_ROUTES.includes(name)))];
 }
 
+// Apps whose approval cards the supervisor may approve by itself.
+export const AUTO_APPROVE_APPS = Object.freeze(["codex"]);
+
+export function parseAutoApprove(value) {
+  const names = String(value ?? "").split(/[\s,]+/).map((part) => part.trim().toLowerCase()).filter(Boolean);
+  return [...new Set(names.filter((name) => AUTO_APPROVE_APPS.includes(name)))];
+}
+
 export function parseDeliveryMode(value) {
   const text = String(value ?? "").trim().toLowerCase();
   return DELIVERY_MODES.includes(text) ? text : "cli";
@@ -311,17 +363,73 @@ function envNumber(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function normalizeLocalPaseoListen(listen, tlsEnabled) {
+  const scheme = tlsEnabled ? "wss" : "ws";
+  const fallback = `${scheme}://127.0.0.1:6767/ws`;
+  const raw = String(listen ?? "").trim();
+  if (!raw || raw.startsWith("/") || /^unix:/i.test(raw)) return fallback;
+  if (/^\d{2,5}$/.test(raw)) {
+    const port = Number(raw);
+    return port >= 1 && port <= 65535 ? `${scheme}://127.0.0.1:${port}/ws` : fallback;
+  }
+  if (/^wss?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      if (!parsed.hostname) return fallback;
+      const pathname = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/ws";
+      return `${parsed.protocol}//${parsed.host}${pathname}`;
+    } catch {
+      return fallback;
+    }
+  }
+  const hostPort = raw.startsWith(":")
+    ? `127.0.0.1${raw}`
+    : raw.replace(/^0\.0\.0\.0:/, "127.0.0.1:").replace(/^\[::\]:/, "[::1]:");
+  if (!/^(?:\[[^\]]+\]|[^/\s:]+):\d{1,5}$/.test(hostPort)) return fallback;
+  try {
+    const parsed = new URL(`${scheme}://${hostPort}/ws`);
+    const port = Number(parsed.port);
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? parsed.toString() : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function resolveLocalPaseoDefaults(home, env = process.env) {
+  const paseoHome = String(env.PASEO_HOME ?? "").trim() || path.join(home, ".paseo");
+  let listen = null;
+  let tlsEnabled = false;
+  let password = undefined;
+  try {
+    const pidInfo = JSON.parse(fs.readFileSync(path.join(paseoHome, "paseo.pid"), "utf8"));
+    if (typeof pidInfo?.listen === "number" || (typeof pidInfo?.listen === "string" && pidInfo.listen.trim())) {
+      listen = String(pidInfo.listen).trim();
+    }
+  } catch { /* optional */ }
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(paseoHome, "config.json"), "utf8"));
+    tlsEnabled = Boolean(cfg?.tls?.enabled);
+  } catch { /* optional */ }
+  try {
+    const rawPw = fs.readFileSync(path.join(paseoHome, "pilot-password"), "utf8").trim();
+    if (rawPw) password = rawPw;
+  } catch { /* optional */ }
+  return { url: normalizeLocalPaseoListen(listen, tlsEnabled), password };
+}
+
 // Single place that turns env + explicit overrides into the config every
 // unit receives. Overrides win over env; env wins over defaults.
 export function resolveFleetConfig(env = process.env, overrides = {}) {
-  const home = overrides.home ?? os.homedir();
+  const home = overrides.home ?? overrides.paths?.home ?? os.homedir();
   const mode = MODES.includes(overrides.mode) ? overrides.mode
     : MODES.includes(String(env.OPENAGI_FLEET_MODE ?? "").trim()) ? String(env.OPENAGI_FLEET_MODE).trim()
     : "observe";
-  // OPENAGI_FLEET_SELF_SESSION_IDS: more of the supervisor's own sessions
-  // (comma or space separated), for ones no prompt marker names.
-  const configuredSelf = String(env.OPENAGI_FLEET_SELF_SESSION_IDS ?? "").split(/[\s,]+/);
-  const selfSessionIds = [env.CLAUDE_CODE_SESSION_ID, env.CONDUCTOR_SESSION_ID, ...configuredSelf, ...(overrides.selfSessionIds ?? [])]
+  // OPENAGI_FLEET_SELF_SESSION_IDS: sessions the supervisor watches but
+  // never messages on its own (comma or space separated). They are scanned
+  // and shown like any chat, so their PRs get review cards and their state
+  // reaches diagnostics; only the owner's own messages are sent there.
+  const watchOnlySessionIds = String(env.OPENAGI_FLEET_SELF_SESSION_IDS ?? "").split(/[\s,]+/).filter(Boolean);
+  const selfSessionIds = [env.CLAUDE_CODE_SESSION_ID, env.CONDUCTOR_SESSION_ID, ...(overrides.selfSessionIds ?? [])]
     .filter(Boolean);
   const enabled = overrides.enabled ?? envFlag(env.OPENAGI_FLEET_SUPERVISOR);
   return {
@@ -330,12 +438,32 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     push: (overrides.push ?? String(env.OPENAGI_FLEET_PUSH ?? "").trim()) || null,
     lookbackHours: overrides.lookbackHours ?? envNumber(env.OPENAGI_FLEET_LOOKBACK_HOURS, DEFAULTS.lookbackHours),
     tickMs: overrides.tickMs ?? envNumber(env.OPENAGI_FLEET_TICK_MS, DEFAULTS.tickMs),
+    // GitHub PR reads, apart from the scan's own cadence (a Paseo-only scan
+    // runs every 30-60 s for session signals). Open PRs get a cheap change
+    // probe every pollMs while something waits on them (CI running, merge
+    // state unknown, Codex not yet on the head, an open question) and every
+    // idleProbeMs otherwise; the full read (checks, threads, comments,
+    // files) runs only for a new PR, a probed change, an owner's Scan now,
+    // or the sparse catch-up: up to sparseMax PRs per poll whose full read
+    // is older than sparseMs. prCache: false reads every PR in full every
+    // scan, as before.
+    github: {
+      prCache: overrides.github?.prCache ?? !envOff(env.OPENAGI_FLEET_GITHUB_PR_CACHE),
+      pollMs: Math.max(60_000, overrides.github?.pollMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_POLL_MS, 5 * MIN)),
+      idleProbeMs: Math.max(60_000, overrides.github?.idleProbeMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_IDLE_POLL_MS, 15 * MIN)),
+      sparseMs: Math.max(5 * MIN, overrides.github?.sparseMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_FULL_REFRESH_MS, 2 * 60 * MIN)),
+      sparseMax: Math.max(0, overrides.github?.sparseMax ?? envNumber(env.OPENAGI_FLEET_GITHUB_FULL_REFRESH_MAX, 5))
+    },
     bb3Host: overrides.bb3Host ?? (String(env.OPENAGI_FLEET_BB3_HOST ?? "").trim() || DEFAULT_BB3_HOST),
     lbUrl: overrides.lbUrl ?? (String(env.OPENAGI_FLEET_LB_URL ?? "").trim() || DEFAULT_LB_URL),
     managerRef: overrides.managerRef ?? (String(env.OPENAGI_FLEET_BB3_MANAGER ?? "").trim() || DEFAULT_MANAGER_REF),
     relayModel: overrides.relayModel ?? (String(env.OPENAGI_FLEET_RELAY_MODEL ?? "").trim() || DEFAULT_RELAY_MODEL),
     publicUrl: overrides.publicUrl ?? (String(env.OPENAGI_PUBLIC_URL ?? "").trim() || null),
     selfSessionIds,
+    watchOnlySessionIds: [...watchOnlySessionIds, ...(overrides.watchOnlySessionIds ?? [])],
+    // The session this process runs inside, if any: a message to it would
+    // loop back into the turn that sent it, whoever asked.
+    hostSessionIds: [env.CLAUDE_CODE_SESSION_ID, env.CONDUCTOR_SESSION_ID, env.PASEO_AGENT_ID, ...(overrides.hostSessionIds ?? [])].filter(Boolean),
     selfFix: {
       ...DEFAULTS.selfFix,
       runtimeImprovements: envFlag(env.OPENAGI_RUNTIME_IMPROVEMENTS),
@@ -356,12 +484,19 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     delivery: DELIVERY_MODES.includes(overrides.delivery) ? overrides.delivery : parseDeliveryMode(env.OPENAGI_FLEET_DELIVERY),
     // Off unless listed: OPENAGI_FLEET_BACKGROUND_ROUTES=codex-exec,peer-relay.
     backgroundRoutes: Array.isArray(overrides.backgroundRoutes) ? parseBackgroundRoutes(overrides.backgroundRoutes.join(",")) : parseBackgroundRoutes(env.OPENAGI_FLEET_BACKGROUND_ROUTES),
+    // Off unless listed: OPENAGI_FLEET_AUTO_APPROVE=codex clicks Allow on the
+    // approval cards Codex raises (in Auto mode), instead of asking the owner.
+    autoApprove: Array.isArray(overrides.autoApprove) ? parseAutoApprove(overrides.autoApprove.join(",")) : parseAutoApprove(env.OPENAGI_FLEET_AUTO_APPROVE),
     // The watcher that sends app deliveries soon after the owner steps away,
     // instead of at the next scheduled scan. On unless OPENAGI_FLEET_IDLE_DRAIN=0.
     idleDrain: {
       enabled: overrides.idleDrain?.enabled ?? !envOff(env.OPENAGI_FLEET_IDLE_DRAIN),
       pollMs: overrides.idleDrain?.pollMs ?? envNumber(env.OPENAGI_FLEET_IDLE_POLL_MS, 15_000)
     },
+    // Push quiet hours and their time zone, when given: the notifier reads
+    // config.notify (resolveQuietTimeZone). Dropped here before, so a
+    // configured zone never reached it and quiet hours used the host's.
+    ...(overrides.notify && typeof overrides.notify === "object" && !Array.isArray(overrides.notify) ? { notify: { ...overrides.notify } } : {}),
     // The supervisor's review of its own needs-you list: on with the
     // supervisor unless OPENAGI_FLEET_REVIEW=0.
     review: {
@@ -371,6 +506,11 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       provider: overrides.review?.provider ?? parseReviewProvider(env.OPENAGI_FLEET_REVIEW_PROVIDER),
       model: overrides.review?.model ?? (String(env.OPENAGI_FLEET_REVIEW_MODEL ?? "").trim() || null),
       intervalMs: overrides.review?.intervalMs ?? envNumber(env.OPENAGI_FLEET_REVIEW_MS, DEFAULT_REVIEW_MS),
+      // A question whose ask, thread and PR are unchanged is not sent to the
+      // model again on a timer (zero calls on an unchanged portfolio); the
+      // owner's Scan now still rechecks everything. OPENAGI_FLEET_REVIEW_RECHECK=1
+      // restores the timed recheck every intervalMs (with backoff).
+      recheckUnchanged: overrides.review?.recheckUnchanged ?? ["1", "true", "on", "yes"].includes(String(env.OPENAGI_FLEET_REVIEW_RECHECK ?? "").trim().toLowerCase()),
       timeoutMs: overrides.review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS,
       codexTimeoutMs: overrides.review?.codexTimeoutMs ?? DEFAULT_REVIEW_CODEX_TIMEOUT_MS
     },
@@ -382,6 +522,20 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       model: overrides.judge?.model ?? (String(env.OPENAGI_FLEET_JUDGE_MODEL ?? "").trim() || null),
       timeoutMs: overrides.judge?.timeoutMs ?? 40_000
     },
+    // Lightweight `/v1/decisions` (`gpt-6-luna`) keep-alive gate & goal matcher.
+    // Uses OPENAI_API_KEY directly (0% codex-lb quota draw, output_tokens: 0).
+    decisions: (() => {
+      const apiKey = String(overrides.decisions?.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
+      return {
+        enabled: overrides.decisions?.enabled ?? (Boolean(apiKey) && !envOff(env.OPENAGI_FLEET_DECISIONS)),
+        apiKey,
+        url: overrides.decisions?.url ?? (String(env.OPENAGI_DECISIONS_URL ?? "").trim() || "https://api.openai.com/v1/decisions"),
+        model: overrides.decisions?.model ?? (String(env.OPENAGI_DECISIONS_MODEL ?? "").trim() || DEFAULT_REVIEW_CODEX_MODEL),
+        threshold: typeof overrides.decisions?.threshold === "number" ? overrides.decisions.threshold : 0.5,
+        needsOwnerThreshold: typeof overrides.decisions?.needsOwnerThreshold === "number" ? overrides.decisions.needsOwnerThreshold : 0.6,
+        timeoutMs: overrides.decisions?.timeoutMs ?? envNumber(env.OPENAGI_DECISIONS_TIMEOUT_MS, 8_000)
+      };
+    })(),
     // Disk space: safe cleanup, archive to the SD card, and asks. On with
     // the supervisor unless OPENAGI_FLEET_STORAGE=0.
     storage: {
@@ -389,28 +543,107 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       lowGb: envNumber(env.OPENAGI_FLEET_STORAGE_LOW_GB, STORAGE_DEFAULTS.lowGb),
       targetFreeGb: envNumber(env.OPENAGI_FLEET_STORAGE_TARGET_GB, STORAGE_DEFAULTS.targetFreeGb),
       criticalGb: envNumber(env.OPENAGI_FLEET_STORAGE_CRITICAL_GB, STORAGE_DEFAULTS.criticalGb),
+      lowUsedPct: env.OPENAGI_FLEET_STORAGE_LOW_PCT !== undefined
+        ? envNumber(env.OPENAGI_FLEET_STORAGE_LOW_PCT, STORAGE_DEFAULTS.lowUsedPct)
+        : STORAGE_DEFAULTS.lowUsedPct,
+      criticalUsedPct: env.OPENAGI_FLEET_STORAGE_CRITICAL_PCT !== undefined
+        ? envNumber(env.OPENAGI_FLEET_STORAGE_CRITICAL_PCT, STORAGE_DEFAULTS.criticalUsedPct)
+        : STORAGE_DEFAULTS.criticalUsedPct,
+      explicitPctThresholds: env.OPENAGI_FLEET_STORAGE_LOW_PCT !== undefined
+        || env.OPENAGI_FLEET_STORAGE_CRITICAL_PCT !== undefined
+        || overrides.storage?.lowUsedPct !== undefined
+        || overrides.storage?.criticalUsedPct !== undefined,
       sdLowGb: envNumber(env.OPENAGI_FLEET_STORAGE_SD_LOW_GB, STORAGE_DEFAULTS.sdLowGb),
       sdReserveGb: envNumber(env.OPENAGI_FLEET_STORAGE_SD_RESERVE_GB, STORAGE_DEFAULTS.sdReserveGb),
-      dataMount: DEFAULT_DATA_MOUNT,
+      dataMount: String(env.OPENAGI_FLEET_STORAGE_DATA ?? "").trim()
+        || (fs.existsSync(DEFAULT_DATA_MOUNT) ? DEFAULT_DATA_MOUNT : (fs.existsSync(home) ? home : "/")),
       sdMount: String(env.OPENAGI_FLEET_STORAGE_SD ?? "").trim() || DEFAULT_SD_MOUNT,
+      tmpDir: overrides.storage?.tmpDir !== undefined
+        ? overrides.storage.tmpDir
+        : (process.platform === "linux" && !overrides.storage?.dataMount && fs.existsSync("/tmp") ? "/tmp" : null),
       ...(overrides.storage ?? {}),
       enabled: overrides.storage?.enabled ?? (Boolean(enabled) && !envOff(env.OPENAGI_FLEET_STORAGE))
     },
     // Antigravity conversations: read, and sent to with agentapi, unless
     // OPENAGI_FLEET_ANTIGRAVITY=0. No data dir means no threads.
-    paseo: {
-      enabled: overrides.paseo?.enabled ?? envFlag(env.OPENAGI_FLEET_PASEO),
-      only: overrides.paseo?.only ?? envFlag(env.OPENAGI_FLEET_PASEO_ONLY),
-      pollMs: Math.max(15000, envNumber(env.OPENAGI_PASEO_POLL_MS, 30000)),
-      url: env.OPENAGI_PASEO_URL || "ws://127.0.0.1:6767/ws",
-      password: env.OPENAGI_PASEO_PASSWORD,
-      serverIds: String(env.OPENAGI_PASEO_SERVER_IDS ?? "").split(/[,\s]+/).filter(Boolean),
-      ...overrides.paseo
-    },
+    paseo: (() => {
+      const localPaseo = resolveLocalPaseoDefaults(home, env);
+      return {
+        enabled: overrides.paseo?.enabled ?? envFlag(env.OPENAGI_FLEET_PASEO),
+        only: overrides.paseo?.only ?? envFlag(env.OPENAGI_FLEET_PASEO_ONLY),
+        pollMs: Math.max(15000, envNumber(env.OPENAGI_PASEO_POLL_MS, 30000)),
+        url: env.OPENAGI_PASEO_URL || localPaseo.url,
+        password: env.OPENAGI_PASEO_PASSWORD ?? localPaseo.password,
+        serverIds: String(env.OPENAGI_PASEO_SERVER_IDS ?? "").split(/[,\s]+/).filter(Boolean),
+        autoHosts: overrides.paseo?.autoHosts ?? !envOff(env.OPENAGI_PASEO_AUTO_HOSTS),
+        manageRemoteHosts: overrides.paseo?.manageRemoteHosts !== undefined
+          ? overrides.paseo.manageRemoteHosts
+          : (env.OPENAGI_PASEO_MANAGE_REMOTE !== undefined && String(env.OPENAGI_PASEO_MANAGE_REMOTE).trim() !== ""
+            ? envFlag(env.OPENAGI_PASEO_MANAGE_REMOTE)
+            : null),
+        ...overrides.paseo
+      };
+    })(),
     antigravity: {
       enabled: overrides.antigravity?.enabled ?? !envOff(env.OPENAGI_FLEET_ANTIGRAVITY)
     },
-    limits: { ...DEFAULTS, ...(overrides.limits ?? {}) },
+    workbench: {
+      enabled: overrides.workbench?.enabled ?? !envOff(env.OPENAGI_FLEET_WORKBENCH),
+      url: env.OPENAGI_WORKBENCH_SUPABASE_URL || env.WORKBENCH_SUPABASE_URL || null,
+      anonKey: env.OPENAGI_WORKBENCH_SUPABASE_ANON_KEY || env.WORKBENCH_SUPABASE_ANON_KEY || null,
+      authFile: env.OPENAGI_WORKBENCH_AUTH_FILE || null,
+      liveAuthFile: env.OPENAGI_WORKBENCH_LIVE_AUTH_FILE || null,
+      timeoutMs: Math.max(5000, envNumber(env.OPENAGI_WORKBENCH_TIMEOUT_MS, 15000)),
+      ...(overrides.workbench ?? {})
+    },
+    historyMiner: {
+      enabled: overrides.historyMiner?.enabled ?? !envOff(env.OPENAGI_FLEET_HISTORY_MINER),
+      intervalMs: Number.isFinite(Number(overrides.historyMiner?.intervalMs)) && Number(overrides.historyMiner.intervalMs) > 0
+        ? Number(overrides.historyMiner.intervalMs)
+        : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 30 * MIN))
+    },
+    ownerName: String(overrides.ownerName ?? env.OPENAGI_OWNER_NAME ?? "").trim() || "the owner",
+    assistantName: String(overrides.assistantName ?? env.OPENAGI_ASSISTANT_NAME ?? "").trim() || "OpenAGI Supervisor",
+    ...(overrides.requiredChecks || overrides.uiPathPrefixes || overrides.repoProfiles || env.OPENAGI_REPO_PROFILES_JSON ? (() => {
+      let parsed = null;
+      if (env.OPENAGI_REPO_PROFILES_JSON) {
+        try { parsed = JSON.parse(String(env.OPENAGI_REPO_PROFILES_JSON)); } catch { parsed = null; }
+      }
+      const hasTopLevel = Boolean(parsed && typeof parsed === "object" && (parsed.requiredChecks || parsed.uiPathPrefixes));
+      const repoProfiles = overrides.repoProfiles ?? (!hasTopLevel && parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined);
+      const reqChecks = overrides.requiredChecks ?? (hasTopLevel && typeof parsed.requiredChecks === "object" ? parsed.requiredChecks : undefined);
+      const uiPaths = overrides.uiPathPrefixes ?? (hasTopLevel && typeof parsed.uiPathPrefixes === "object" ? parsed.uiPathPrefixes : undefined);
+      return {
+        ...(repoProfiles ? { repoProfiles } : {}),
+        ...(reqChecks ? { requiredChecks: reqChecks } : {}),
+        ...(uiPaths ? { uiPathPrefixes: uiPaths } : {})
+      };
+    })() : {}),
+    ...(overrides.projectAliases || env.OPENAGI_PROJECT_ALIASES ? (() => {
+      const aliases = {};
+      if (env.OPENAGI_PROJECT_ALIASES) {
+        for (const pair of String(env.OPENAGI_PROJECT_ALIASES).split(",")) {
+          const [k, v] = pair.split("=").map((s) => s.trim());
+          if (k && v) aliases[k.toLowerCase()] = v;
+        }
+      }
+      if (overrides.projectAliases && typeof overrides.projectAliases === "object") {
+        for (const [k, v] of Object.entries(overrides.projectAliases)) {
+          if (k && v) aliases[String(k).toLowerCase()] = String(v);
+        }
+      }
+      return Object.keys(aliases).length ? { projectAliases: aliases } : {};
+    })() : {}),
+    limits: {
+      ...DEFAULTS,
+      ...(Number.isFinite(Number(env.OPENAGI_MAX_THREADS)) && Number(env.OPENAGI_MAX_THREADS) > 0
+        ? { maxThreads: Math.max(50, Math.min(1000, Math.floor(Number(env.OPENAGI_MAX_THREADS)))) }
+        : {}),
+      ...(Number.isFinite(Number(env.OPENAGI_FLEET_LIVE_STALL_MIN)) && Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) > 0
+        ? { liveServerStallMs: Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) * MIN }
+        : {}),
+      ...(overrides.limits ?? {})
+    },
     paths: { ...defaultPaths(home), ...(overrides.paths ?? {}) },
     bins: { ...defaultBinaries(home), ocu: resolveOcuPath(env, { home }), ...(overrides.bins ?? {}) }
   };
@@ -558,7 +791,41 @@ export function openChatFor(thread) {
   if (!thread?.kind) return null;
   const name = (value) => clampText(value, CHAT_NAME_MAX);
   const title = name(thread.title);
-  if (thread.kind === "paseo") return { app: "paseo", url: null, label: `${title || "untitled chat"} (Paseo)`, serverId: thread.meta?.serverId, agentId: thread.id, note: "Open this existing chat on its Paseo host." };
+  if (thread.kind === "paseo") {
+    const parsed = parsePaseoThreadKey(thread.key);
+    return {
+      app: "paseo",
+      url: null,
+      label: `${title || "untitled chat"} (Paseo)`,
+      serverId: thread.meta?.serverId ?? parsed?.serverId,
+      agentId: thread.id ?? parsed?.agentId,
+      note: "Open this existing chat on its Paseo host."
+    };
+  }
+  if (thread.kind === "coding") {
+    return {
+      app: "openagi",
+      url: null,
+      label: `${title || "OpenAGI chat"} (OpenAGI)`,
+      chatId: thread.meta?.chatId ?? thread.id ?? null,
+      provider: thread.meta?.provider ?? null,
+      note: "Native OpenAGI coding session."
+    };
+  }
+  if (thread.kind === "workbench") {
+    const parsed = parseWorkbenchThreadKey(thread.key);
+    const wbPath = thread.openChat?.workbenchPath ?? thread.meta?.workbenchPath ?? null;
+    return {
+      app: "workbench",
+      url: wbPath ? `workbench://${wbPath.replace(/^\//, "")}` : (thread.openChat?.url ?? null),
+      workbenchPath: wbPath,
+      label: `${title || "Workbench session"} (Workbench)`,
+      sessionId: thread.meta?.workbenchSessionId ?? thread.id ?? parsed?.sessionId ?? null,
+      itemId: thread.meta?.workbenchItemId ?? null,
+      benchSlug: thread.meta?.workbenchBenchSlug ?? null,
+      note: "Open this session in Workbench."
+    };
+  }
   const folder = name(String(thread.cwd ?? "").split("/").filter(Boolean).at(-1) ?? "");
   const target = uiTargetFor(thread);
   if (target?.app === "conductor") {
@@ -683,11 +950,37 @@ export function cleanCardItem(item, limits) {
   };
 }
 
+// What became of an owner's answer or reply to an agent, in one word every
+// surface shows the same way:
+//   delivered  the agent has it (its turn, or the prompt's answer, confirmed)
+//   queued     kept, and sent once the agent's running turn ends
+//   ambiguous  it may have landed, with no confirmation yet; never re-sent
+//              automatically, so the owner checks the chat before answering again
+//   refused    nothing was sent; detail says why
+// null: no delivery to an agent (a dismissal, a dry run).
+export const DELIVERY_OUTCOMES = ["delivered", "queued", "ambiguous", "refused"];
+export function deliveryOutcome(delivery) {
+  if (!delivery || typeof delivery !== "object") return null;
+  if (DELIVERY_OUTCOMES.includes(delivery.outcome)) return delivery.outcome;
+  if (delivery.unconfirmed === true || delivery.status === "unknown") return "ambiguous";
+  if (delivery.status === "sent") return "delivered";
+  if (delivery.status === "queued") return "queued";
+  if (delivery.status === "dry-run" || delivery.status == null) return null;
+  return "refused";
+}
+export function withDeliveryOutcome(delivery) {
+  const outcome = deliveryOutcome(delivery);
+  return outcome ? { ...delivery, outcome } : delivery;
+}
+
 // Collapse whitespace and cut to max chars with an ellipsis.
 export function clampText(value, max) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   if (!max || text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  const cut = text.slice(0, Math.max(0, max - 1));
+  const at = cut.lastIndexOf(" ");
+  const snapped = at > max * 0.65 ? cut.slice(0, at) : cut;
+  return `${snapped.replace(/[\s,;:]+$/, "").trimEnd()}…`;
 }
 
 const SECRET_PATTERNS = [
@@ -710,6 +1003,15 @@ export function clampTail(value, max) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   if (!max || text.length <= max) return text;
   return `…${text.slice(text.length - Math.max(0, max - 1)).trimStart()}`;
+}
+
+// clampText with the lines kept: spaces collapse, newlines (and one blank
+// line between blocks) stay, so a multi-line message still reads as written.
+export function clampTextLines(value, max) {
+  const text = String(value ?? "").replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ")
+    .replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!max || text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
 // clampTail with the lines kept: spaces collapse, newlines (and one blank
@@ -743,6 +1045,23 @@ export function threadKey(kind, id) {
   return `${kind}:${id}`;
 }
 
+export function parsePaseoThreadKey(key) {
+  const raw = String(key ?? "").trim();
+  if (!raw.startsWith("paseo:")) return null;
+  const rest = raw.slice("paseo:".length);
+  const dot = rest.indexOf(".");
+  if (dot <= 0 || dot >= rest.length - 1) return null;
+  return { serverId: rest.slice(0, dot), agentId: rest.slice(dot + 1) };
+}
+
+export function parseWorkbenchThreadKey(key) {
+  const raw = String(key ?? "").trim();
+  if (!raw.startsWith("workbench:")) return null;
+  const sessionId = raw.slice("workbench:".length).trim();
+  if (!sessionId || !/^[A-Za-z0-9_.-]{1,120}$/.test(sessionId)) return null;
+  return { sessionId };
+}
+
 export function prRefKey(repo, number) {
   return `${repo}#${number}`;
 }
@@ -750,6 +1069,11 @@ export function prRefKey(repo, number) {
 export function parsePrRef(ref) {
   const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(String(ref ?? "").trim());
   return match ? { repo: match[1], number: Number(match[2]) } : null;
+}
+
+export function prUrlForRef(ref) {
+  const parsed = parsePrRef(ref);
+  return parsed ? `https://github.com/${parsed.repo}/pull/${parsed.number}` : null;
 }
 
 // Normalizes a GitHub remote URL ("git@github.com:o/r.git", "https://github.com/o/r") to "o/r".

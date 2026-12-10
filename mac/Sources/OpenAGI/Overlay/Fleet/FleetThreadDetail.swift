@@ -97,6 +97,192 @@ struct FleetDecision: Decodable, Equatable {
   }
 }
 
+/// One message of a thread's recent chat (src/fleet/conversation.js).
+/// `text` is required: a message without words shows nothing.
+struct FleetConversationMessage: Decodable, Equatable, Identifiable {
+  let id: String
+  /// "user" (the owner) or "assistant" (the agent).
+  let role: String
+  let text: String
+  let at: String?
+  let actor: String?
+
+  enum CodingKeys: String, CodingKey { case id, role, text, at, actor }
+
+  init(id: String, role: String, text: String, at: String? = nil, actor: String? = nil) {
+    self.id = id
+    self.role = role
+    self.text = text
+    self.at = at
+    self.actor = actor
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let raw = try c.decode(String.self, forKey: .text).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .text, in: c, debugDescription: "empty text")
+    }
+    text = raw
+    role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? "assistant"
+    at = try? c.decodeIfPresent(String.self, forKey: .at)
+    actor = try? c.decodeIfPresent(String.self, forKey: .actor)
+    // A hub without ids: the list index stands in (FleetConversation).
+    id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+  }
+
+  var isOwner: Bool { role == "user" }
+  var speaker: String { isOwner ? "You" : "Agent" }
+  var displaySpeaker: String {
+    if let clean = actor?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+      return clean
+    }
+    return speaker
+  }
+}
+
+/// A thread's recent chat, oldest first. `unavailableReason`: why the hub
+/// could only read the last exchange (or nothing).
+struct FleetConversation: Decodable, Equatable {
+  let messages: [FleetConversationMessage]
+  let truncated: Bool
+  let unavailableReason: String?
+  /// Progressive transcript pagination metadata from newer hubs (optional for backwards compatibility).
+  let hasOlder: Bool?
+  let oldestMessageId: String?
+  let totalCount: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case messages, truncated, unavailableReason, hasOlder, oldestMessageId, totalCount
+  }
+
+  init(messages: [FleetConversationMessage], truncated: Bool = false, unavailableReason: String? = nil,
+       hasOlder: Bool? = nil, oldestMessageId: String? = nil, totalCount: Int? = nil) {
+    self.messages = messages
+    self.truncated = truncated
+    self.unavailableReason = unavailableReason
+    self.hasOlder = hasOlder
+    self.oldestMessageId = oldestMessageId
+    self.totalCount = totalCount
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let raw = ((try? c.decodeIfPresent([LossyValue<FleetConversationMessage>].self, forKey: .messages)) ?? [])
+    // Deterministic fallback IDs when a hub omits ids or sends duplicates,
+    // so SwiftUI row identity and pagination merging stay stable across polls.
+    var seen = Set<String>()
+    var fallbackCounts: [String: Int] = [:]
+    messages = raw.compactMap { item in
+      guard let message = item.value else { return nil }
+      let id: String
+      if !message.id.isEmpty, !seen.contains(message.id) {
+        id = message.id
+      } else {
+        let baseKey = Self.stableFallbackID(role: message.role, at: message.at, text: message.text, occurrence: 0)
+        var occ = fallbackCounts[baseKey, default: 0]
+        var candidate = Self.stableFallbackID(role: message.role, at: message.at, text: message.text, occurrence: occ)
+        while seen.contains(candidate) {
+          occ += 1
+          candidate = Self.stableFallbackID(role: message.role, at: message.at, text: message.text, occurrence: occ)
+        }
+        fallbackCounts[baseKey] = occ + 1
+        id = candidate
+      }
+      seen.insert(id)
+      return FleetConversationMessage(id: id, role: message.role, text: message.text, at: message.at, actor: message.actor)
+    }
+    truncated = (try? c.decodeIfPresent(Bool.self, forKey: .truncated)) ?? false
+    let reason = (try? c.decodeIfPresent(String.self, forKey: .unavailableReason))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    unavailableReason = (reason?.isEmpty ?? true) ? nil : reason
+    hasOlder = try? c.decodeIfPresent(Bool.self, forKey: .hasOlder)
+    let rawOldest = (try? c.decodeIfPresent(String.self, forKey: .oldestMessageId))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    oldestMessageId = (rawOldest?.isEmpty ?? true) ? nil : rawOldest
+    totalCount = try? c.decodeIfPresent(Int.self, forKey: .totalCount)
+  }
+
+  /// Deterministic FNV-1a 64-bit content/timestamp fallback ID so row identity
+  /// remains stable across polls, refreshes, and prepended history pages.
+  static func stableFallbackID(role: String, at: String?, text: String, occurrence: Int = 0) -> String {
+    var hash: UInt64 = 14695981039346656037
+    for byte in text.utf8 {
+      hash ^= UInt64(byte)
+      hash &*= 1099511628211
+    }
+    let stableHash = String(hash, radix: 16)
+    let base = "\(role)|\(at ?? "")|\(stableHash)"
+    return occurrence == 0 ? base : "\(base)#\(occurrence)"
+  }
+
+  /// Prepends an older page of messages in front of `self`, deduplicating by `id`
+  /// while preserving chronological order.
+  func prepending(_ older: FleetConversation) -> FleetConversation {
+    var seen = Set<String>()
+    var merged: [FleetConversationMessage] = []
+    merged.reserveCapacity(older.messages.count + messages.count)
+    for msg in older.messages {
+      if seen.insert(msg.id).inserted {
+        merged.append(msg)
+      }
+    }
+    for msg in messages {
+      if seen.insert(msg.id).inserted {
+        merged.append(msg)
+      }
+    }
+    let addedAny = merged.count > messages.count
+    let resolvedHasOlder: Bool?
+    if !addedAny {
+      resolvedHasOlder = false
+    } else if let olderHasOlder = older.hasOlder {
+      resolvedHasOlder = olderHasOlder
+    } else {
+      resolvedHasOlder = older.truncated
+    }
+    let resolvedOldest = older.oldestMessageId ?? merged.first?.id
+    let resolvedTotal = older.totalCount ?? totalCount
+    return FleetConversation(
+      messages: merged,
+      truncated: resolvedHasOlder ?? false,
+      unavailableReason: unavailableReason ?? older.unavailableReason,
+      hasOlder: resolvedHasOlder,
+      oldestMessageId: resolvedOldest,
+      totalCount: resolvedTotal
+    )
+  }
+
+  /// Preserves previously loaded older messages when a fresh latest-page fetch arrives.
+  func mergingRefresh(_ fresh: FleetConversation) -> FleetConversation {
+    guard let firstFresh = fresh.messages.first,
+          !firstFresh.id.hasPrefix("#"),
+          let splitIndex = messages.firstIndex(where: { $0.id == firstFresh.id }),
+          splitIndex > 0 else {
+      return fresh
+    }
+    let olderPrefix = Array(messages[..<splitIndex])
+    var seen = Set<String>()
+    var merged: [FleetConversationMessage] = []
+    merged.reserveCapacity(olderPrefix.count + fresh.messages.count)
+    for msg in olderPrefix where seen.insert(msg.id).inserted {
+      merged.append(msg)
+    }
+    for msg in fresh.messages where seen.insert(msg.id).inserted {
+      merged.append(msg)
+    }
+    let resolvedHasOlder = hasOlder ?? fresh.hasOlder
+    let resolvedOldest = oldestMessageId ?? merged.first?.id
+    let resolvedTotal = fresh.totalCount ?? totalCount
+    return FleetConversation(
+      messages: merged,
+      truncated: resolvedHasOlder ?? truncated,
+      unavailableReason: fresh.unavailableReason,
+      hasOlder: resolvedHasOlder,
+      oldestMessageId: resolvedOldest,
+      totalCount: resolvedTotal
+    )
+  }
+}
+
 /// GET /fleet/api/threads/:key -> { thread }, trimmed to what the expanded
 /// row shows. Only `key` is required.
 struct FleetThreadDetail: Decodable, Equatable {
@@ -118,9 +304,11 @@ struct FleetThreadDetail: Decodable, Equatable {
   let muted: String?
   let openChat: FleetOpenChat?
   let scannedAt: String?
+  /// The recent chat. Nil from a hub before it (PR #248).
+  var conversation: FleetConversation? = nil
 
   enum CodingKeys: String, CodingKey {
-    case key, title, workspace, branch, agentStatus, reason, blockers, lastAgentMessage, lastOwnerAt, pr, watch, decision, pushPreview, muted, openChat, scannedAt
+    case key, title, workspace, branch, agentStatus, reason, blockers, lastAgentMessage, lastOwnerAt, pr, watch, decision, pushPreview, muted, openChat, scannedAt, conversation
   }
   private enum MessageKeys: String, CodingKey { case text, at }
   private enum Envelope: String, CodingKey { case thread }
@@ -128,7 +316,9 @@ struct FleetThreadDetail: Decodable, Equatable {
   init(key: String, title: String? = nil, workspace: String? = nil, branch: String? = nil, agentStatus: String? = nil,
        reason: String? = nil, blockers: [String] = [], lastAgentText: String? = nil, lastAgentAt: String? = nil,
        lastOwnerAt: String? = nil, pr: FleetPR? = nil, watch: FleetWatch? = nil, decision: FleetDecision? = nil,
-       muted: String? = nil, openChat: FleetOpenChat? = nil, scannedAt: String? = nil, pushPreview: FleetDecision? = nil) {
+       muted: String? = nil, openChat: FleetOpenChat? = nil, scannedAt: String? = nil, pushPreview: FleetDecision? = nil,
+       conversation: FleetConversation? = nil) {
+    self.conversation = conversation
     self.key = key
     self.title = title
     self.workspace = workspace
@@ -168,6 +358,7 @@ struct FleetThreadDetail: Decodable, Equatable {
     muted = try? c.decodeIfPresent(String.self, forKey: .muted)
     openChat = try? c.decodeIfPresent(FleetOpenChat.self, forKey: .openChat)
     scannedAt = try? c.decodeIfPresent(String.self, forKey: .scannedAt)
+    conversation = try? c.decodeIfPresent(FleetConversation.self, forKey: .conversation)
   }
 
   /// The route's `{ thread }` body.
@@ -333,6 +524,20 @@ enum FleetThreadOutcome {
     let shown = detail.isEmpty ? nil : String(detail.prefix(300))
     switch delivery?.status {
     case "sent": return FleetNote(text: "Pushed. Sent to the agent.", isError: false)
+    case "queued": return FleetNote(text: shown ?? "Saved. It goes once the Mac can type.", isError: false)
+    case "dry-run": return FleetNote(text: "Dry run, nothing sent.", isError: false)
+    case "blocked": return FleetNote(text: "Not sent: \(shown ?? "blocked")", isError: true)
+    default: return FleetNote(text: "Not sent: \(shown ?? "the send failed")", isError: true)
+    }
+  }
+
+  /// A typed reply: POST /fleet/api/send, or a question's { reply }.
+  static func reply(_ delivery: FleetDelivery?) -> FleetNote {
+    if let note = delivery?.outcomeNote { return note }
+    let detail = delivery?.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let shown = detail.isEmpty ? nil : String(detail.prefix(300))
+    switch delivery?.status {
+    case "sent": return FleetNote(text: "Sent to the agent.", isError: false)
     case "queued": return FleetNote(text: shown ?? "Saved. It goes once the Mac can type.", isError: false)
     case "dry-run": return FleetNote(text: "Dry run, nothing sent.", isError: false)
     case "blocked": return FleetNote(text: "Not sent: \(shown ?? "blocked")", isError: true)

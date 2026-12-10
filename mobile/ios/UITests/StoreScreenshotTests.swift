@@ -1,10 +1,31 @@
 import XCTest
 
-// Capture the shipping native views with fictional content, independently of
-// the deliberately literal strings used by the navigation regression suite.
+// Captures the shipping OpenAGI 1.2 native views in Pure Black OLED dark mode
+// with fictional content, across iPhone 6.9", iPhone Duo, and iPad Pro 13".
+// Every request is intercepted by StoreScreenshotProtocol; no live daemon or
+// real user data is ever touched.
 @MainActor
 final class StoreScreenshotTests: XCTestCase {
+    private static let darkOLEDArgs = [
+        "--store-screenshots",
+        "--ui-dark",
+        "-AppleInterfaceStyle", "Dark",
+        "-appearance.theme", "pureBlack",
+        "-appearance.surfaceSchema", "pure_oled",
+        "-appearance.accentPalette", "emerald"
+    ]
+
+    private static let lightArgs = [
+        "--store-screenshots",
+        "-AppleInterfaceStyle", "Light",
+        "-appearance.theme", "light",
+        "-appearance.surfaceSchema", "pure_white",
+        "-appearance.accentPalette", "emerald"
+    ]
+
     private func capture(_ name: String, app: XCUIApplication) {
+        // Let iOS 27 Liquid Glass toolbar/sheet transitions settle before capture.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.75))
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "store-\(name)"
         attachment.lifetime = .keepAlways
@@ -15,47 +36,242 @@ final class StoreScreenshotTests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
-    private func tab(_ title: String, app: XCUIApplication) {
+    private func tab(_ title: String, verifyNavBar: Bool = true, app: XCUIApplication) {
         let regular = app.tabBars.buttons[title]
         let target = regular.exists ? regular : app.buttons[title].firstMatch
-        XCTAssertTrue(target.waitForExistence(timeout: 10))
+        XCTAssertTrue(target.waitForExistence(timeout: 10), "Missing tab \(title)")
         target.tap()
-        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
+        if verifyNavBar {
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 8), "Navigation bar \(title) did not appear")
+        }
     }
 
-    func testCaptureNativeLocalAgentScreens() {
+    private func dismissKeyboardTipIfPresent(app: XCUIApplication, timeout: TimeInterval = 0) {
+        let continueButton = app.buttons["Continue"].firstMatch
+        let appeared = timeout > 0 ? continueButton.waitForExistence(timeout: timeout) : continueButton.exists
+        if appeared && continueButton.isHittable {
+            continueButton.tap()
+        }
+    }
+
+    private func tapRow(_ id: String, in containerID: String, app: XCUIApplication) {
+        let row = element(id, app: app)
+        let container = element(containerID, app: app)
+        XCTAssertTrue(container.waitForExistence(timeout: 5), "Missing container \(containerID)")
+        for _ in 0..<8 {
+            let viewport = container.frame.insetBy(dx: 16, dy: 88)
+            if row.exists && row.isHittable && viewport.contains(row.frame) {
+                row.tap()
+                return
+            }
+            let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.65))
+            let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.35))
+            if row.exists && row.frame.midY < viewport.minY {
+                end.press(forDuration: 0.1, thenDragTo: start)
+            } else {
+                start.press(forDuration: 0.1, thenDragTo: end)
+            }
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 5), "Missing row \(id)")
+        XCTAssertTrue(row.isHittable, "Row not hittable: \(id)")
+        row.tap()
+    }
+
+    func testCaptureAppStore12FleetScreens() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-testing", "--store-screenshots", "-AppleInterfaceStyle", "Light"]
+        app.launchArguments = Self.darkOLEDArgs + ["--store-fleet"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["Outline the new project"].waitForExistence(timeout: 15))
-        capture("02-today", app: app)
 
-        tab("Tasks", app: app)
-        XCTAssertTrue(app.staticTexts["Make time for a new book"].waitForExistence(timeout: 10))
-        capture("03-tasks", app: app)
+        // 01: Supervisor chat + Needs You decision card + Effort pill
+        let deck = element("supervisor-card-deck", app: app)
+        if !deck.waitForExistence(timeout: 12) {
+            let expand = element("supervisor-expand-deck", app: app)
+            if expand.waitForExistence(timeout: 5) && expand.isHittable {
+                expand.tap()
+            }
+        }
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "PR #412")).firstMatch.waitForExistence(timeout: 15),
+            "Supervisor Needs You card did not appear"
+        )
+        capture("01-supervisor", app: app)
 
-        tab("Inbox", app: app)
-        XCTAssertTrue(app.staticTexts["How much time would you like for the project outline?"].waitForExistence(timeout: 10))
-        capture("04-inbox", app: app)
+        // 02: Projects Status Board with pinned projects, Strategic Charter, open PRs & CI badges
+        let projectsButton = app.buttons["supervisor-projects-toolbar-button"].firstMatch
+        XCTAssertTrue(projectsButton.waitForExistence(timeout: 10), "Missing Projects toolbar button")
+        projectsButton.tap()
+        XCTAssertTrue(element("projects-status-board", app: app).waitForExistence(timeout: 12), "Projects Status Board did not appear")
+        XCTAssertTrue(app.staticTexts["OpenAGI"].waitForExistence(timeout: 10), "Pinned OpenAGI project did not load")
+        capture("02-projects", app: app)
+        // Return to Supervisor before opening sheets so toolbar controls stay consistent across iPhone, Duo & iPad.
+        if projectsButton.exists && projectsButton.isHittable {
+            projectsButton.tap()
+        }
 
-        tab("Chat", app: app)
-        XCTAssertTrue(app.staticTexts["Help me plan my morning. I need to outline a project, review my notes, and get outside."].waitForExistence(timeout: 10))
-        XCTAssertTrue(element("chat-composer", app: app).exists)
-        capture("01-chat", app: app)
+        // 03: Requests Ledger grouped by Today / This Week with Needs You / In Progress / Confirm chip
+        let requestsButton = app.buttons["supervisor-requests-toolbar-button"].firstMatch
+        XCTAssertTrue(requestsButton.waitForExistence(timeout: 10), "Missing Requests toolbar button")
+        requestsButton.tap()
+        XCTAssertTrue(element("owner-requests-sheet", app: app).waitForExistence(timeout: 10), "Requests sheet did not appear")
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Looks done? Confirm")).firstMatch.waitForExistence(timeout: 10),
+            "Requests Confirm chip did not appear"
+        )
+        capture("03-requests", app: app)
+        let requestsDone = app.navigationBars["Requests"].buttons["Done"].firstMatch
+        if requestsDone.exists && requestsDone.isHittable {
+            requestsDone.tap()
+        } else {
+            app.buttons["Done"].firstMatch.tap()
+        }
+
+        // 04: Unified Coding Workspace / Search across Claude Code, Codex, Paseo, Antigravity
+        let searchButton = app.buttons["open-mobile-search"].firstMatch
+        XCTAssertTrue(searchButton.waitForExistence(timeout: 10), "Missing Search toolbar button")
+        searchButton.tap()
+        let searchSheet = element("mobile-search-sheet", app: app)
+        XCTAssertTrue(searchSheet.waitForExistence(timeout: 10), "Mobile Search sheet did not appear")
+        let scopeAll = app.buttons["mobile-search-scope-all"].firstMatch
+        if scopeAll.waitForExistence(timeout: 5) && scopeAll.isHittable {
+            scopeAll.tap()
+        }
+        let searchInput = app.textFields["mobile-search-input"].firstMatch
+        if searchInput.waitForExistence(timeout: 8) {
+            searchInput.tap()
+            dismissKeyboardTipIfPresent(app: app, timeout: 1.5)
+            searchInput.typeText("cache")
+        }
+        let searchHit = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Streaming Edge Cache")
+        ).firstMatch
+        XCTAssertTrue(
+            searchHit.waitForExistence(timeout: 12),
+            "Unified search results did not load"
+        )
+        dismissKeyboardTipIfPresent(app: app)
+        capture("04-coding-search", app: app)
+        let cancelSearch = app.buttons["mobile-search-cancel"].firstMatch
+        if cancelSearch.exists && cancelSearch.isHittable {
+            cancelSearch.tap()
+        }
+
+        // 05: Local Models / Apple Intelligence + Load Balancer pools + Word of Model
+        tab("Today", app: app)
+        let openSettings = app.buttons["open-settings"].firstMatch
+        XCTAssertTrue(openSettings.waitForExistence(timeout: 10), "Missing Settings button on Today")
+        openSettings.tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8), "Settings did not open")
+        tapRow("settings-loadBalancer", in: "settings-form", app: app)
+        XCTAssertTrue(app.navigationBars["Load Balancer & Quotas"].waitForExistence(timeout: 10), "Load Balancer screen did not open")
+        let smartRouting = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Smart Model Routing")
+        ).firstMatch
+        let wordOfModel = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Word of Model")
+        ).firstMatch
+        XCTAssertTrue(smartRouting.waitForExistence(timeout: 10), "Smart Model Routing did not load")
+        XCTAssertTrue(wordOfModel.waitForExistence(timeout: 5), "Word of Model row did not appear")
+        capture("05-models-lb", app: app)
+    }
+
+    func testCaptureAppStore12LocalAgentAndOnboardingScreens() {
+        continueAfterFailure = false
+
+        // 06: Personal On-Device Agent with Apple Intelligence — zero server
+        let localApp = XCUIApplication()
+        localApp.launchArguments = Self.darkOLEDArgs + ["--store-local-agent"]
+        localApp.launch()
+        XCTAssertTrue(
+            localApp.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Apple Intelligence")).firstMatch.waitForExistence(timeout: 15),
+            "On-device Apple Intelligence chat did not appear"
+        )
+        XCTAssertTrue(element("chat-composer", app: localApp).waitForExistence(timeout: 5), "Chat composer missing")
+        capture("06-local-agent", app: localApp)
+
+        // Verify local-agent Settings & Apple Intelligence model status remain intact.
+        tab("Today", app: localApp)
+        let localSettings = localApp.buttons["open-settings"].firstMatch
+        XCTAssertTrue(localSettings.waitForExistence(timeout: 10))
+        localSettings.tap()
+        XCTAssertTrue(localApp.navigationBars["Settings"].waitForExistence(timeout: 8))
+        let runsOn = localApp.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "This iPhone", "This iPhone")
+        ).firstMatch
+        XCTAssertTrue(runsOn.waitForExistence(timeout: 5), "Settings says the agent runs on this iPhone")
+        tapRow("settings-model", in: "settings-form", app: localApp)
+        let active = element("model-active", app: localApp)
+        let localModel = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label CONTAINS %@", "This iPhone's model"),
+            object: active
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [localModel], timeout: 10), .completed)
+        XCTAssertTrue(element("model-word-of-model-toggle", app: localApp).waitForExistence(timeout: 5))
+        localApp.terminate()
+
+        // 07: Updated OpenAGI 1.2 Welcome / Setup / Look & Feel / Word of Model showcase
+        let onboardingApp = XCUIApplication()
+        onboardingApp.launchArguments = Self.darkOLEDArgs + ["--store-onboarding"]
+        onboardingApp.launch()
+        XCTAssertTrue(element("setup-welcome", app: onboardingApp).waitForExistence(timeout: 15), "Welcome screen did not appear")
+        XCTAssertTrue(onboardingApp.buttons["setup-on-phone"].waitForExistence(timeout: 5))
+        XCTAssertTrue(onboardingApp.buttons["setup-server"].exists)
+        capture("07-onboarding", app: onboardingApp)
+        onboardingApp.terminate()
+    }
+
+    func testCaptureAppStore12LightThemeScreens() {
+        continueAfterFailure = false
+
+        // 08: Today Brief in Light mode (OpenAGI Pulse + Live Projects)
+        let app = XCUIApplication()
+        app.launchArguments = Self.lightArgs + ["--store-fleet"]
+        app.launch()
 
         tab("Today", app: app)
-        element("open-settings", app: app).tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["This iPhone"].firstMatch.exists)
-        capture("05-settings", app: app)
-        let model = element("settings-model", app: app)
-        XCTAssertTrue(model.isHittable)
-        model.tap()
-        let active = element("model-active", app: app)
-        let localModel = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "This iPhone's model"), object: active)
-        XCTAssertEqual(XCTWaiter.wait(for: [localModel], timeout: 10), .completed)
-        capture("06-apple-intelligence", app: app)
+        XCTAssertTrue(
+            app.staticTexts["OpenAGI Pulse"].waitForExistence(timeout: 12),
+            "OpenAGI Pulse card did not load on Today"
+        )
+        XCTAssertTrue(
+            element("today-all-projects-button", app: app).waitForExistence(timeout: 10),
+            "Live Projects card did not load on Today"
+        )
+        capture("08-today-light", app: app)
+
+        // 09: Supervisor + Needs You decision card + Voice composer button in Light mode
+        // Note: Do not tap `supervisor-voice-start` on Simulator because ChatView.startVoice()
+        // invokes AVAudioApplication.requestRecordPermission() (blocking TCC mic alert) and
+        // opens a live AVAudioEngine + WebSocket to the fictional hub URL.
+        tab("Chat", verifyNavBar: false, app: app)
+        let deck = element("supervisor-card-deck", app: app)
+        if !deck.waitForExistence(timeout: 12) {
+            let expand = element("supervisor-expand-deck", app: app)
+            if expand.waitForExistence(timeout: 5) && expand.isHittable {
+                expand.tap()
+            }
+        }
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "PR #412")).firstMatch.waitForExistence(timeout: 15),
+            "Supervisor Needs You card did not appear in Light mode"
+        )
+        XCTAssertTrue(
+            app.buttons["supervisor-voice-start"].firstMatch.waitForExistence(timeout: 5),
+            "Supervisor Voice Mode button did not appear in composer"
+        )
+        capture("09-supervisor-light", app: app)
+        app.terminate()
+
+        // 10: Personal On-Device Agent with Apple Intelligence in Light mode
+        let localApp = XCUIApplication()
+        localApp.launchArguments = Self.lightArgs + ["--store-local-agent"]
+        localApp.launch()
+        XCTAssertTrue(
+            localApp.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Apple Intelligence")).firstMatch.waitForExistence(timeout: 15),
+            "On-device Apple Intelligence chat did not appear in Light mode"
+        )
+        XCTAssertTrue(element("chat-composer", app: localApp).waitForExistence(timeout: 5), "Chat composer missing")
+        capture("10-local-light", app: localApp)
+        localApp.terminate()
     }
 }

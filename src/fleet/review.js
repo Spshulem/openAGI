@@ -19,6 +19,8 @@ export const REVIEW_CATEGORIES = Object.freeze(["live", "stale", "junk", "duplic
 const CLOSE_CATEGORIES = new Set(["stale", "junk", "duplicate", "done-elsewhere"]);
 // One call stays well under the timeout; the rest wait for the next review.
 const MAX_QUESTIONS = 15;
+// The most questions one review call sends (the usage meter reads it).
+export const REVIEW_MAX_QUESTIONS = MAX_QUESTIONS;
 const PROMPT_MAX_CHARS = 150_000;
 // Open questions outside the batch, listed briefly as duplicate targets.
 const OTHERS_MAX = 40;
@@ -33,6 +35,12 @@ const TITLE_MAX = 60;
 const OPTION_MAX = 40;
 const OPTIONS_MAX = 4;
 const REASON_MAX = 160;
+const BRIEF_CONTEXT_MAX = 220;
+const BRIEF_SUMMARY_MAX = 480;
+const BRIEF_DECISION_MAX = 240;
+const RECOMMENDATION_MAX = 180;
+const SUGGESTED_REPLY_MAX = 110;
+const SUGGESTED_REPLIES_MAX = 4;
 const OUTPUT_MAX_BYTES = 2 * 1024 * 1024;
 // Supervisor plumbing, not work: never related to anything.
 const NOT_RELATED = new Set(["self", "relay"]);
@@ -51,7 +59,12 @@ export const REVIEW_SCHEMA = Object.freeze({
           reason: { type: "string" },
           title: { type: "string" },
           options: { type: "array", items: { type: "string" } },
-          duplicateOf: { type: "string" }
+          duplicateOf: { type: "string" },
+          briefContext: { type: "string" },
+          briefSummary: { type: "string" },
+          briefDecision: { type: "string" },
+          recommendation: { type: "string" },
+          suggestedReplies: { type: "array", items: { type: "string" } }
         },
         required: ["id", "decision", "category", "reason"],
         additionalProperties: false
@@ -65,7 +78,7 @@ export const REVIEW_SCHEMA = Object.freeze({
 // The same contract for codex --output-schema, whose strict mode wants every
 // property required: the optional ones may be null instead, and a null is
 // dropped again before the verdicts are read (codexReviews).
-const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf"]);
+const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "recommendation", "suggestedReplies"]);
 export const REVIEW_SCHEMA_CODEX = Object.freeze({
   ...REVIEW_SCHEMA,
   properties: {
@@ -103,9 +116,16 @@ export const REVIEW_SYSTEM_PROMPT = [
   "",
   "For every agent-ask you keep, also write:",
   "- title: at most 60 characters, plain words, naming the repo and #PR (or the workspace) and saying what is asked. Example: \"buildbetter #6899: mark ready and merge?\"",
-  "- options: 2 to 4 short answers under 40 characters the agent can act on, like \"merge now\" or \"wait\". Keep the agent's own choices when they fit. Use [\"open thread\"] when the answer needs typing.",
+  "- options: 2 to 4 concrete, directly actionable answers under 40 characters the agent can act on verbatim (like \"merge now\", \"use app.example.com\", or \"wait\"). Always propose concrete choice options from the thread whenever choices exist rather than emitting bare meta-verb placeholder buttons like \"Choose a domain\", \"Pick a branch\", \"Name Studio owner\", \"Identify TikTok owner\", \"Provide API key\", or \"Specify target\". Keep the agent's own concrete choices when they fit. Use [\"open thread\"] when the answer truly needs free-form typing and no concrete choices exist.",
   "Other kinds keep the supervisor's own title and buttons: leave title and options out for them.",
-  "reason: one short plain sentence with the evidence (times, PR state, which thread). Never close without one.",
+  "",
+  "For EVERY question you keep (all kinds: ready, agent-ask, agent-card, prompt, stuck), also write a crisp 4-part executive decision brief so the owner has 100% of the context on the card without opening the chat:",
+  "- briefContext (<= 220 chars): [1. Agent Goal] What job-to-be-done or user outcome the agent was tasked to accomplish (never write 'You asked: Resume working' or 'Continue').",
+  "- briefSummary (<= 460 chars): [2. Where It Is & 3. What to Know] State clearly where execution stands (e.g. 'Finished 2 of 3 steps', 'Code complete, CI green, paused at merge', or for permission prompts the exact command/action requested and why), what passed, and any caveats, bugs, red checks, or unverified gaps the owner needs to know.",
+  "- briefDecision (<= 240 chars): Exact decision or choice needed from the owner right now, naming the concrete options and tradeoffs.",
+  "- recommendation (<= 180 chars): [4. Default Recommendation] Always start with a concrete default call ('Recommend: Merge PR #350...', 'Recommend: Allow — read-only repo check...', 'Recommend: Hold merge until Mac QA...', 'Recommend: Option 1...'). Never write generic UI instructions like 'Reply below' or leave the owner guessing what you recommend.",
+  "- suggestedReplies: 2 to 4 concrete, specific quick replies (each <= 100 chars) naming the action (never write vague 'Go ahead with your recommendation' without naming what it does).",
+  "reason: one short plain sentence with the audit evidence (times, PR state, which thread). Never close without one.",
   "",
   "Times are ISO UTC. lastUser.by says whether the last message in a thread came from the owner or from the supervisor.",
   "<other_open> lists open questions not under review this time, only as duplicateOf targets and context: return no verdict for them.",
@@ -126,7 +146,7 @@ export function questionKeys(question) {
   return question?.threadKey ? [question.threadKey] : [];
 }
 
-function questionPrRefs(question, threads) {
+export function questionPrRefs(question, threads) {
   const refs = [question?.prRef, ...questionKeys(question).map((key) => threads?.get?.(key)?.prRefs?.[0])];
   return [...new Set(refs.filter((ref) => parsePrRef(ref)))];
 }
@@ -137,8 +157,37 @@ function questionPrRefs(question, threads) {
 export function reviewFingerprint(question, { threads = new Map(), prs = new Map() } = {}) {
   const asked = question?.askedAs ?? { title: question?.title, options: question?.options };
   const activity = questionKeys(question).map((key) => threads.get(key)?.lastActivityAt ?? null);
-  const prStates = questionPrRefs(question, threads).map((ref) => `${ref}:${prs.get(ref)?.state ?? "?"}`);
-  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates]));
+  // A closely related session (same PR, or same workspace or folder) that
+  // spoke again may have settled this ask ("done", "merged"): its latest
+  // agent message is a change too. Same-repo relations are not: any work in
+  // the repo would count as a change.
+  const keys = new Set(questionKeys(question));
+  const covered = [...keys].map((key) => threads.get(key)).filter(Boolean);
+  const prRefs = new Set([question?.prRef, ...covered.flatMap((thread) => thread.prRefs ?? [])].filter(Boolean));
+  const places = new Set(covered.flatMap((thread) => [thread.workspace, thread.cwd]).filter(Boolean));
+  const related = [];
+  for (const thread of threads.values()) {
+    if (!thread?.key || keys.has(thread.key) || NOT_RELATED.has(thread.excluded)) continue;
+    const close = (thread.prRefs ?? []).some((ref) => prRefs.has(ref)) || places.has(thread.workspace) || places.has(thread.cwd);
+    // The agent's latest message and the owner's own latest reply (a
+    // Supervisor nudge is not an answer, and would churn every scan).
+    const ownerReplyAt = thread.lastUserText && !String(thread.lastUserText).startsWith(SUPERVISOR_PREFIX) ? thread.lastUserAt ?? "" : "";
+    if (close) related.push(`${thread.key}@${thread.lastAgentAt ?? ""}@${ownerReplyAt}`);
+  }
+  related.sort();
+  const prStates = questionPrRefs(question, threads).map((ref) => {
+    const pr = prs.get(ref);
+    // Every PR fact the review sees (prView) that can change on its own:
+    // a review decision, draft or mergeable change is new evidence.
+    // And everything else the review's PR view shows (title, description,
+    // size, head ref, merge/close times), except updatedAt: any comment or
+    // label moves that, and would re-review on noise.
+    const { updatedAt: _updatedAt, ...shown } = pr ? prView({ ref, ...pr }) : {};
+    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}:${pr?.reviewDecision ?? ""}:${pr?.isDraft === true ? "draft" : ""}:${pr?.mergeable ?? ""}:${pr ? shortHash(JSON.stringify(shown)) : ""}`;
+  });
+  // Every close one, uncapped: the review shows the newest of them, so any
+  // of them can become what it sees.
+  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related] : [])]));
 }
 
 function lastUser(thread, max) {
@@ -177,7 +226,16 @@ function threadView(thread, question, states, tailChars) {
     lastActivityAt: thread.lastActivityAt ?? null,
     lastAgentAt: thread.lastAgentAt ?? null,
     lastAgentText: clampTail(redactSecrets(thread.lastAgentTail || thread.lastAgentText), tailChars),
-    lastUser: lastUser(thread, USER_TEXT_CHARS)
+    lastUser: lastUser(thread, USER_TEXT_CHARS),
+    ...(thread.meta?.pendingPermission ? { pendingPermission: thread.meta.pendingPermission } : {}),
+    ...(Array.isArray(thread.meta?.conversation) && thread.meta.conversation.length
+      ? {
+          recentConversation: thread.meta.conversation.slice(-4).map((m) => ({
+            role: m.role === "user" ? "owner" : "agent",
+            text: text(m.text, 340)
+          }))
+        }
+      : {})
   };
 }
 
@@ -207,6 +265,10 @@ function prView(pr) {
     state: pr.state ?? null,
     isDraft: pr.isDraft ?? null,
     title: text(pr.title, 100),
+    ...(pr.bodySummary ? { bodySummary: text(pr.bodySummary, 800) } : {}),
+    ...(Number.isFinite(pr.additions) ? { additions: pr.additions } : {}),
+    ...(Number.isFinite(pr.deletions) ? { deletions: pr.deletions } : {}),
+    ...(Number.isFinite(pr.changedFiles) ? { changedFiles: pr.changedFiles } : {}),
     // A ready question names its head; the thread may be on another branch.
     headRef: pr.headRef ?? null,
     headOid: String(pr.headOid ?? "").slice(0, 10) || null,
@@ -266,10 +328,13 @@ function questionEntry(question, context) {
     options: question.options ?? [],
     prRef: question.prRef ?? null,
     createdAt: question.createdAt ?? null,
+    agentAskedAt: question.agentAskedAt ?? null,
     // When the agent asked (the supervisor's first sight for its own
     // questions): an owner reply before this answers something else.
     askedAt: question.agentAskedAt ?? question.createdAt ?? null,
     askContext: question.askContext ? text(question.askContext, ASK_CONTEXT_CHARS) : null,
+    paseoPermissionId: question.meta?.paseoPermissionId ?? null,
+    isGoalGate: Boolean(question.meta?.goalContractId || String(question.dedupeKey ?? "").startsWith("goal-gate:")),
     pinned: question.pinned === true,
     lastReview: question.reviewedAt ? { at: question.reviewedAt, category: question.reviewCategory ?? null, reason: question.reviewReason ?? null } : null,
     ...(isObject(context) ? context : {})
@@ -308,16 +373,38 @@ function cleanOptions(options) {
   return out.length === 1 && out[0].toLowerCase() === "open thread" ? ["open thread"] : null;
 }
 
+function cleanSuggestedReplies(replies) {
+  if (!Array.isArray(replies)) return null;
+  const out = [];
+  for (const item of replies) {
+    const value = text(item, SUGGESTED_REPLY_MAX);
+    if (value && !out.includes(value)) out.push(value);
+    if (out.length >= SUGGESTED_REPLIES_MAX) break;
+  }
+  return out.length > 0 ? out : null;
+}
+
 function cleanVerdict(raw, entry, ids) {
   const reason = text(raw.reason, REASON_MAX);
   const close = raw.decision === "close" && CLOSE_CATEGORIES.has(raw.category);
   if (close && entry.pinned) return { id: entry.id, decision: "keep", category: "live", reason: text(`pinned by the owner; review said: ${reason}`, REASON_MAX) };
   // A close with no evidence is a guess.
   if (close && !reason) return { id: entry.id, decision: "keep", category: "live", reason: "close without a reason" };
+  // Never close a live Paseo permission prompt while the exact permission
+  // request is still pending in Paseo: sibling chat activity cannot satisfy it.
+  if (close && entry.kind === "prompt" && hasLiveMatchingPermission(entry)) {
+    return { id: entry.id, decision: "keep", category: "live", reason: text(`guarded: live Paseo permission still pending; review said: ${reason}`, REASON_MAX) };
+  }
   // Done elsewhere only on a related thread that names this PR: an owner's
   // "admin merge" about another PR in a sibling session answers nothing here.
   if (close && raw.category === "done-elsewhere" && !relatedNamesPr(entry)) {
     return { id: entry.id, decision: "keep", category: "live", reason: text(`no related thread names this PR; review said: ${reason}`, REASON_MAX) };
+  }
+  // Guard against closing a live post-merge ask (e.g., staging/production
+  // release cut, QA, or follow-up PR) just because an earlier PR attached to
+  // the session already merged.
+  if (close && raw.category === "stale" && askedAfterAttachedPrClosed(entry, reason)) {
+    return { id: entry.id, decision: "keep", category: "live", reason: text(`guarded: agent asked after attached PR merged/closed; review said: ${reason}`, REASON_MAX) };
   }
   if (close) {
     const duplicateOf = raw.category === "duplicate" && ids.has(raw.duplicateOf) && raw.duplicateOf !== entry.id ? raw.duplicateOf : null;
@@ -326,6 +413,20 @@ function cleanVerdict(raw, entry, ids) {
     return { id: entry.id, decision: "close", category: raw.category, reason, ...(duplicateOf ? { duplicateOf } : {}) };
   }
   const verdict = { id: entry.id, decision: "keep", category: "live", reason: reason || "still needs you" };
+  const briefContext = text(raw.briefContext, BRIEF_CONTEXT_MAX);
+  const briefSummary = clampText(redactSecrets(raw.briefSummary ?? ""), BRIEF_SUMMARY_MAX);
+  const briefDecision = text(raw.briefDecision, BRIEF_DECISION_MAX);
+  const recommendation = text(raw.recommendation, RECOMMENDATION_MAX);
+  const suggestedReplies = cleanSuggestedReplies(raw.suggestedReplies);
+  if (briefContext || briefSummary || briefDecision) {
+    verdict.brief = {
+      context: briefContext || null,
+      whatChanged: briefSummary || null,
+      decision: briefDecision || null
+    };
+  }
+  if (recommendation) verdict.recommendation = recommendation;
+  if (suggestedReplies) verdict.suggestedReplies = suggestedReplies;
   // The other kinds' buttons carry meaning ("merged", "added") that a new
   // title could contradict.
   if (entry.kind !== "agent-ask") return verdict;
@@ -334,6 +435,61 @@ function cleanVerdict(raw, entry, ids) {
   const options = cleanOptions(raw.options);
   if (options) verdict.options = options;
   return verdict;
+}
+
+function hasLiveMatchingPermission(entry) {
+  const permId = String(entry?.paseoPermissionId ?? "").trim();
+  if (!permId) return false;
+  return (entry?.threads ?? []).some((thread) => String(thread?.pendingPermission?.id ?? "").trim() === permId);
+}
+
+// True when an active agent-ask/card/prompt was posted strictly AFTER an
+// attached PR merged/closed, the owner has not replied since that agent ask,
+// and the review's close reason cites the PR being merged/closed rather than an
+// owner reply. Prevents long-lived sessions (e.g., release cutting or QA after
+// an earlier PR merged) from being silently dropped.
+function askedAfterAttachedPrClosed(entry, reason) {
+  if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
+  if (entry?.playbook === "idle-report") return false;
+  // Supervisor-synthesized goal-gate cards carry `agentAskedAt = thread.lastAgentAt`
+  // rather than a fresh post-merge free-text question; let the reviewer close
+  // stale gates on already-merged PRs when QA/verification is already complete.
+  if (entry?.isGoalGate === true) return false;
+  // A portfolio-reconcile fallback with no real decision choices whose body
+  // reports the attached PR is already merged and live should not block a stale close.
+  if (entry?.playbook === "portfolio-reconcile") {
+    const realOpts = (Array.isArray(entry.options) ? entry.options : [])
+      .map((opt) => String(opt ?? "").trim().toLowerCase())
+      .filter((opt) => opt && !["open thread", "dismiss", "later"].includes(opt));
+    const askText = `${entry.body ?? ""}\n${entry.askContext ?? ""}`;
+    if (realOpts.length === 0 && /\balready\s+merged\b.*\blive\b|\bmerged\b.*\blive\s+in\s+(?:staging\s+and\s+)?prod(?:uction)?\b/i.test(askText)) {
+      return false;
+    }
+  }
+  if (!/\b(?:merged|closed)\b/i.test(String(reason ?? ""))) return false;
+  if (/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(String(reason ?? ""))) return false;
+  const closedPrTimes = (entry.prs ?? [])
+    .filter((pr) => pr && (pr.state === "MERGED" || pr.state === "CLOSED"))
+    .map((pr) => Date.parse(pr.mergedAt || pr.closedAt || ""))
+    .filter((ms) => Number.isFinite(ms));
+  if (!closedPrTimes.length) return false;
+  const latestPrClosedMs = Math.max(...closedPrTimes);
+  const explicitAskMs = Date.parse(entry.agentAskedAt || "");
+  const fallbackAskMs = Date.parse(entry.askedAt || "");
+  return (entry.threads ?? []).some((thread) => {
+    // Honor an explicit `agentAskedAt` when recorded; otherwise prefer the
+    // agent's own last message timestamp over card creation time so a card
+    // opened later by the Supervisor on an already-merged thread never
+    // impersonates a fresh post-merge agent ask.
+    const agentMs = Date.parse(thread?.lastAgentAt || "");
+    const askMs = Number.isFinite(explicitAskMs)
+      ? explicitAskMs
+      : (Number.isFinite(agentMs) ? agentMs : fallbackAskMs);
+    if (!Number.isFinite(askMs) || askMs <= latestPrClosedMs) return false;
+    const userMs = Date.parse(thread?.lastUser?.at || "");
+    if (Number.isFinite(userMs) && userMs > askMs) return false;
+    return true;
+  });
 }
 
 // A related thread's own text (owner or agent) names this question's PR:
@@ -354,11 +510,27 @@ function relatedNamesPr(entry) {
   });
 }
 
+// PR merge/approval/review asks targeting the same canonical PR can close as
+// duplicates across threads: one decision card covers the PR.
+const PR_DECISION_ASK_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|ci\s+(?:green|red|pass(?:ed|ing)?|fail(?:ed|ing)?)|--admin)\b/i;
+const CONTRADICTORY_DUP_REASON_RE = /\b(?:duplicate\s+of|asks?\s+the\s+same\b|same\b[^.]{0,80}\bas\s+(?:open\s+)?question|open\s+question\s+fq_|fq_[a-z0-9_]+)/i;
+
+function isPrDecisionMeta(meta) {
+  if (!meta?.prRef) return false;
+  if (meta.kind === "ready" || meta.mergeAsk) return true;
+  if (meta.kind === "agent-ask") {
+    return PR_DECISION_ASK_RE.test(`${meta.title ?? ""} ${meta.body ?? ""}`);
+  }
+  return false;
+}
+
 // A duplicate closes only when the question it points at, followed down
 // any chain of duplicates, is kept (an open one outside the batch is);
 // otherwise nothing would be left. The kept one's answer reaches only its
-// own threads, so it must cover every thread of the duplicate.
-function settleDuplicates(verdicts, otherIds, keysById) {
+// own threads, so it must cover every thread of the duplicate — except when
+// both are PR merge/approval/review decisions targeting the exact same PR,
+// where a single decision card covers the PR regardless of which thread saw it.
+function settleDuplicates(verdicts, otherIds, keysById, metaById = new Map()) {
   const settled = new Map(verdicts);
   for (const verdict of verdicts.values()) {
     if (verdict.category !== "duplicate") continue;
@@ -372,9 +544,21 @@ function settleDuplicates(verdicts, otherIds, keysById) {
     }
     const kept = target ? target.decision === "keep" : otherIds.has(targetId);
     const targetKeys = keysById.get(targetId) ?? [];
-    const covered = (keysById.get(verdict.id) ?? []).every((key) => targetKeys.includes(key));
+    const srcMeta = metaById.get(verdict.id) ?? null;
+    const dstMeta = metaById.get(targetId) ?? null;
+    const samePrDecision = Boolean(
+      isPrDecisionMeta(srcMeta)
+      && isPrDecisionMeta(dstMeta)
+      && srcMeta.prRef.toLowerCase() === dstMeta.prRef.toLowerCase()
+    );
+    const covered = samePrDecision || (keysById.get(verdict.id) ?? []).every((key) => targetKeys.includes(key));
     if (kept && covered) settled.set(verdict.id, { ...verdict, duplicateOf: targetId });
-    else settled.set(verdict.id, { id: verdict.id, decision: "keep", category: "live", reason: verdict.reason });
+    else {
+      const reason = CONTRADICTORY_DUP_REASON_RE.test(String(verdict.reason ?? ""))
+        ? "kept: separate thread needs its own answer"
+        : verdict.reason;
+      settled.set(verdict.id, { id: verdict.id, decision: "keep", category: "live", reason });
+    }
   }
   return settled;
 }
@@ -436,6 +620,16 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   const otherIds = new Set(briefs.map((question) => question.id));
   const ids = new Set([...byId.keys(), ...otherIds]);
   const keysById = new Map([...list, ...briefs].map((question) => [question.id, questionKeys(question)]));
+  const metaById = new Map([...list, ...briefs].map((question) => [
+    question.id,
+    {
+      kind: question.kind ?? null,
+      mergeAsk: Boolean(question.mergeAsk),
+      title: question.title ?? "",
+      body: question.body ?? "",
+      prRef: String(question.prRef ?? questionPrRefs(question)?.[0] ?? "").trim() || null
+    }
+  ]));
   const verdicts = new Map();
   for (const raw of reviews) {
     if (!isObject(raw) || !byId.has(raw.id) || verdicts.has(raw.id)) continue;
@@ -446,7 +640,11 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   for (const entry of entries) {
     if (!verdicts.has(entry.id)) verdicts.set(entry.id, { id: entry.id, decision: "keep", category: "live", reason: "no verdict from the review" });
   }
-  return capCloses(entries, settleDuplicates(verdicts, otherIds, keysById));
+  const result = capCloses(entries, settleDuplicates(verdicts, otherIds, keysById, metaById));
+  // How many questions this call actually sent (the batch cap and the
+  // prompt size can leave some for the next review): for the usage meter.
+  Object.defineProperty(result, "sent", { value: entries.length, enumerable: false });
+  return result;
 }
 
 function parseResult(stdout) {
@@ -466,6 +664,16 @@ export function createClaudeReview({ config, run, env, model }) {
   const timeoutMs = config?.review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
   return async function runClaude({ system, prompt, schema }) {
     try { if (cwd) ensureDir(cwd); } catch { /* the run surfaces a real failure */ }
+    let sysTempDir = null;
+    let systemArgs;
+    if (Buffer.byteLength(String(system ?? ""), "utf8") >= 32 * 1024) {
+      sysTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-review-sys-"));
+      const sysPath = path.join(sysTempDir, "system-prompt.txt");
+      fs.writeFileSync(sysPath, String(system ?? ""), { encoding: "utf8", mode: 0o600 });
+      systemArgs = ["--system-prompt-file", sysPath];
+    } else {
+      systemArgs = ["--system-prompt", system];
+    }
     const args = [
       "-p",
       "--safe-mode",
@@ -476,13 +684,17 @@ export function createClaudeReview({ config, run, env, model }) {
       "--strict-mcp-config",
       "--permission-mode", "dontAsk",
       "--no-session-persistence",
-      "--system-prompt", system
+      ...systemArgs
     ];
     let result;
     try {
       result = await run(config?.bins?.claude ?? "claude", args, { cwd: cwd ?? undefined, env: fleetChildEnv(env, { bins: config?.bins }), timeoutMs, input: prompt, maxBytes: OUTPUT_MAX_BYTES });
     } catch (error) {
       result = { code: null, stdout: "", stderr: "", timedOut: false, error: error?.message ?? String(error) };
+    } finally {
+      if (sysTempDir) {
+        try { fs.rmSync(sysTempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
     if (result?.timedOut) throw new Error(`review timed out after ${Math.round(timeoutMs / 1000)}s`);
     const parsed = parseResult(result?.stdout);
@@ -541,17 +753,28 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
 
   async function runModel({ system, prompt, schema }) {
     let fallbackReason = null;
+    // Every provider request this call started, in order, with whether it
+    // gave a usable answer: the usage meter counts each one (a fallback is
+    // two requests).
+    const attempts = [];
+    runModel.lastAttempts = attempts;
     if (codex) {
+      const attempt = { provider: "codex", model: codexModel, ok: false };
+      attempts.push(attempt);
       try {
         const output = codexReviews(await codex({ prompt: `${system}\n\n${prompt}`, schema: REVIEW_SCHEMA_CODEX, model: codexModel, timeoutMs: codexTimeoutMs, stdin: true }));
+        attempt.ok = true;
         runModel.lastRun = { provider: "codex", model: codexModel, fallbackReason: null };
         return output;
       } catch (error) {
         fallbackReason = text(`codex: ${error?.message ?? String(error)}`, 160);
       }
     }
+    const fallback = { provider: "claude", model: claudeModel, ok: false };
+    attempts.push(fallback);
     try {
       const output = await runClaude({ system, prompt, schema });
+      fallback.ok = true;
       runModel.lastRun = { provider: "claude", model: claudeModel, fallbackReason };
       return output;
     } catch (error) {
@@ -564,5 +787,6 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
   runModel.model = codexModel ?? claudeModel;
   runModel.fallbackModel = codexModel ? claudeModel : null;
   runModel.lastRun = null;
+  runModel.lastAttempts = [];
   return runModel;
 }

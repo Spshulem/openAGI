@@ -1,0 +1,3216 @@
+import AppKit
+import Foundation
+import SupervisorChannelsKit
+import UniformTypeIdentifiers
+
+struct WorkspaceImageAttachment: Identifiable, Equatable {
+  static let maxAttachments = 20
+
+  let id: String
+  let name: String
+  let mimeType: String
+  let data: String
+  let thumbnail: String
+  let previewData: Data
+  let preview: NSImage
+
+  static func == (lhs: WorkspaceImageAttachment, rhs: WorkspaceImageAttachment) -> Bool {
+    lhs.id == rhs.id && lhs.data == rhs.data
+  }
+
+  var agentHostPayload: [String: Any] {
+    [
+      "id": id,
+      "name": name,
+      "mimeType": mimeType,
+      "data": data,
+      "thumbnail": thumbnail
+    ]
+  }
+
+  var fleetPayload: [String: Any] {
+    [
+      "id": id,
+      "name": name,
+      "mimeType": mimeType,
+      "data": data
+    ]
+  }
+
+  static func encode(_ image: NSImage, name: String) -> WorkspaceImageAttachment? {
+    let rawSize = image.size
+    guard rawSize.width > 0, rawSize.height > 0 else { return nil }
+
+    let maxDim: CGFloat = 1440
+    let thumbDim: CGFloat = 140
+    guard let mainData = renderJPEG(image, maxDimension: maxDim, maxBytes: 700_000),
+          let thumbData = renderJPEG(image, maxDimension: thumbDim, maxBytes: 18_000),
+          mainData.count < 950_000,
+          mainData.prefix(3) == Data([0xFF, 0xD8, 0xFF]),
+          let previewImg = NSImage(data: thumbData) else {
+      return nil
+    }
+    if let rep = previewImg.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+      previewImg.size = NSSize(width: min(CGFloat(rep.pixelsWide), thumbDim),
+                               height: min(CGFloat(rep.pixelsHigh), thumbDim))
+    }
+
+    let cleanedName = String(
+      name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    let safeName = cleanedName.isEmpty ? "Image.jpg" : String(cleanedName.prefix(80))
+    let cleanId = "img_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+
+    return WorkspaceImageAttachment(
+      id: cleanId,
+      name: safeName,
+      mimeType: "image/jpeg",
+      data: mainData.base64EncodedString(),
+      thumbnail: thumbData.base64EncodedString(),
+      previewData: thumbData,
+      preview: previewImg
+    )
+  }
+
+  private static func renderJPEG(_ image: NSImage, maxDimension: CGFloat, maxBytes: Int) -> Data? {
+    let size = image.size
+    guard size.width > 0, size.height > 0 else { return nil }
+    var scale = min(1.0, maxDimension / max(size.width, size.height))
+
+    for attempt in 0..<4 {
+      let targetW = max(1, Int((size.width * scale).rounded()))
+      let targetH = max(1, Int((size.height * scale).rounded()))
+      guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: targetW,
+        pixelsHigh: targetH,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+      ) else { return nil }
+      rep.size = NSSize(width: targetW, height: targetH)
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+      NSColor.white.setFill()
+      NSRect(x: 0, y: 0, width: targetW, height: targetH).fill()
+      image.draw(
+        in: NSRect(x: 0, y: 0, width: targetW, height: targetH),
+        from: .zero,
+        operation: .sourceOver,
+        fraction: 1.0
+      )
+      NSGraphicsContext.restoreGraphicsState()
+
+      for quality in [0.78, 0.62, 0.48] {
+        if let encoded = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]),
+           encoded.count <= maxBytes {
+          return encoded
+        }
+      }
+      scale *= (attempt == 0 ? 0.72 : 0.75)
+    }
+    return nil
+  }
+
+  @MainActor
+  static func pickImages(limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = limit > 1
+    panel.allowedContentTypes = [.image]
+    panel.prompt = "Attach"
+    guard panel.runModal() == .OK else { return [] }
+    var out: [WorkspaceImageAttachment] = []
+    for url in panel.urls {
+      guard out.count < limit else { break }
+      guard let img = NSImage(contentsOf: url),
+            let encoded = encode(img, name: url.lastPathComponent) else { continue }
+      out.append(encoded)
+    }
+    return out
+  }
+
+  @MainActor
+  static func fromLocalImagePath(_ raw: String) -> WorkspaceImageAttachment? {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
+        || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'")),
+       trimmed.count >= 2 {
+      trimmed = String(trimmed.dropFirst().dropLast())
+    }
+    guard !trimmed.isEmpty else { return nil }
+    let filePath: String
+    if trimmed.lowercased().hasPrefix("file://"),
+       let fileURL = URL(string: trimmed),
+       fileURL.isFileURL {
+      filePath = fileURL.path
+    } else if trimmed.hasPrefix("/") {
+      filePath = trimmed
+    } else if trimmed.hasPrefix("~/") {
+      filePath = NSString(string: trimmed).expandingTildeInPath
+    } else {
+      return nil
+    }
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: filePath, isDirectory: &isDir), !isDir.boolValue else {
+      return nil
+    }
+    let url = URL(fileURLWithPath: filePath)
+    guard let uti = UTType(filenameExtension: url.pathExtension),
+          uti.conforms(to: .image),
+          let img = NSImage(contentsOf: url) else {
+      return nil
+    }
+    return encode(img, name: url.lastPathComponent)
+  }
+
+  @MainActor
+  static func fromPasteboard(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
+    if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+      var fromURLs: [WorkspaceImageAttachment] = []
+      for url in urls {
+        guard fromURLs.count < limit else { break }
+        guard let uti = UTType(filenameExtension: url.pathExtension),
+              uti.conforms(to: .image),
+              let img = NSImage(contentsOf: url),
+              let encoded = encode(img, name: url.lastPathComponent) else { continue }
+        fromURLs.append(encoded)
+      }
+      if !fromURLs.isEmpty { return fromURLs }
+    }
+    if let str = pb.string(forType: .string) {
+      if let fromPath = fromLocalImagePath(str) {
+        return [fromPath]
+      }
+      let extracted = extractInlineLocalImages(from: str, limit: limit)
+      if !extracted.attachments.isEmpty && extracted.cleanedText.isEmpty {
+        return extracted.attachments
+      }
+    }
+    if let img = NSImage(pasteboard: pb),
+       let encoded = encode(img, name: "Pasted image.jpg") {
+      return [encoded]
+    }
+    return []
+  }
+
+  /// Resolves image attachments on `Cmd+V` without hijacking normal prose paste
+  /// (e.g. rich-text copies that include a string alongside non-image formatting).
+  @MainActor
+  static func pasteboardImagesForCommandV(_ pb: NSPasteboard = .general, limit: Int = maxAttachments) -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
+    if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+      var fromURLs: [WorkspaceImageAttachment] = []
+      for url in urls {
+        guard fromURLs.count < limit else { break }
+        guard let uti = UTType(filenameExtension: url.pathExtension),
+              uti.conforms(to: .image),
+              let img = NSImage(contentsOf: url),
+              let encoded = encode(img, name: url.lastPathComponent) else { continue }
+        fromURLs.append(encoded)
+      }
+      if !fromURLs.isEmpty { return fromURLs }
+    }
+    let rawString = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !rawString.isEmpty {
+      if let fromPath = fromLocalImagePath(rawString) {
+        return [fromPath]
+      }
+      let extracted = extractInlineLocalImages(from: rawString, limit: limit)
+      if !extracted.attachments.isEmpty && extracted.cleanedText.isEmpty {
+        return extracted.attachments
+      }
+    }
+    let rasterTypes: [NSPasteboard.PasteboardType] = [
+      .png,
+      .tiff,
+      NSPasteboard.PasteboardType("public.jpeg"),
+      NSPasteboard.PasteboardType("org.webmproject.webp"),
+      NSPasteboard.PasteboardType("public.heic")
+    ]
+    if pb.availableType(from: rasterTypes) != nil {
+      let stringIsFilenameOrEmpty = rawString.isEmpty
+        || rawString.lowercased().hasPrefix("http://")
+        || rawString.lowercased().hasPrefix("https://")
+        || rawString.lowercased().hasPrefix("file://")
+        || fromLocalImagePath(rawString) != nil
+        || (!rawString.contains(" ") && !rawString.contains("\n") && rawString.count <= 120)
+      if stringIsFilenameOrEmpty,
+         let img = NSImage(pasteboard: pb),
+         let encoded = encode(img, name: "Pasted image.jpg") {
+        return [encoded]
+      }
+    }
+    return []
+  }
+
+  private static let inlineLocalImageRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?i)(?:(?<=^)|(?<=[\s"'(]))(?:file://)?((?:~|/)[^\n\r]*?\.(?:png|jpe?g|webp|gif|heic))(?=$|[\s"')\]])"#
+  )
+
+  @MainActor
+  static func extractInlineLocalImages(from text: String, limit: Int = maxAttachments) -> (cleanedText: String, attachments: [WorkspaceImageAttachment]) {
+    guard limit > 0, text.contains("/") else { return (text, []) }
+    guard let regex = inlineLocalImageRegex else {
+      return (text, [])
+    }
+    let nsText = text as NSString
+    let fullRange = NSRange(location: 0, length: nsText.length)
+    let matches = regex.matches(in: text, options: [], range: fullRange)
+    guard !matches.isEmpty else { return (text, []) }
+
+    var attachments: [WorkspaceImageAttachment] = []
+    var rangesToRemove: [NSRange] = []
+    for match in matches {
+      guard attachments.count < limit else { break }
+      let pathRange = match.range(at: 1)
+      guard pathRange.location != NSNotFound else { continue }
+      let rawPath = nsText.substring(with: pathRange)
+      let decoded = rawPath.removingPercentEncoding ?? rawPath
+      guard let att = fromLocalImagePath(decoded) ?? fromLocalImagePath(rawPath) else { continue }
+      if !attachments.contains(att) {
+        attachments.append(att)
+      }
+      var removeRange = match.range(at: 0)
+      // Also strip wrapping quotes around the matched path when present.
+      if removeRange.location > 0 && removeRange.location + removeRange.length < nsText.length {
+        let prev = nsText.substring(with: NSRange(location: removeRange.location - 1, length: 1))
+        let next = nsText.substring(with: NSRange(location: removeRange.location + removeRange.length, length: 1))
+        if (prev == "'" && next == "'") || (prev == "\"" && next == "\"") {
+          removeRange = NSRange(location: removeRange.location - 1, length: removeRange.length + 2)
+        }
+      }
+      rangesToRemove.append(removeRange)
+    }
+    guard !rangesToRemove.isEmpty else { return (text, []) }
+
+    let mutable = NSMutableString(string: text)
+    for r in rangesToRemove.reversed() {
+      mutable.replaceCharacters(in: r, with: " ")
+    }
+    let cleaned = (mutable as String)
+      .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+      .replacingOccurrences(of: #"^\s+|\s+$"#, with: "", options: .regularExpression)
+    return (cleaned, attachments)
+  }
+
+  static func fromDropProviders(_ providers: [NSItemProvider], limit: Int = maxAttachments) async -> [WorkspaceImageAttachment] {
+    guard limit > 0 else { return [] }
+    var result: [WorkspaceImageAttachment] = []
+    for provider in providers {
+      guard result.count < limit else { break }
+      if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+        let loadedURL: URL? = await withCheckedContinuation { cont in
+          provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+              cont.resume(returning: url)
+            } else if let url = item as? URL {
+              cont.resume(returning: url)
+            } else {
+              cont.resume(returning: nil)
+            }
+          }
+        }
+        if let url = loadedURL,
+           let uti = UTType(filenameExtension: url.pathExtension),
+           uti.conforms(to: .image) {
+          let att = await MainActor.run { () -> WorkspaceImageAttachment? in
+            guard let img = NSImage(contentsOf: url) else { return nil }
+            return encode(img, name: url.lastPathComponent)
+          }
+          if let att { result.append(att); continue }
+        }
+      }
+      if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+        let imageData: Data? = await withCheckedContinuation { cont in
+          provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+            cont.resume(returning: data)
+          }
+        }
+        if let data = imageData {
+          let att = await MainActor.run { () -> WorkspaceImageAttachment? in
+            guard let img = NSImage(data: data) else { return nil }
+            return encode(img, name: "Dropped image.jpg")
+          }
+          if let att { result.append(att) }
+        }
+      }
+    }
+    return Array(result.prefix(limit))
+  }
+}
+
+struct SyncedAttachmentPreview: Decodable, Equatable, Sendable {
+  let id: String
+  let name: String?
+  let mimeType: String?
+  let thumbnail: String?
+}
+
+struct SyncedSupervisorToolCall: Identifiable, Decodable, Equatable, Sendable {
+  let name: String
+  let ok: Bool
+  let approval: Bool?
+
+  var id: String { "\(name):\(ok):\(approval ?? false)" }
+
+  var isAgentHandoff: Bool {
+    ["fleet_send_message", "fleet_start_session", "fleet_dispatch_goal", "reply_to_coding_agent"].contains(name)
+  }
+
+  var isWaitingApproval: Bool { approval == true }
+
+  var displayLabel: String {
+    Self.friendlyLabel(for: name)
+  }
+
+  var systemImage: String {
+    Self.iconName(for: name)
+  }
+
+  static func friendlyLabel(for raw: String) -> String {
+    switch raw {
+    case "fleet_search": return "Search sessions"
+    case "fleet_workspaces": return "Inspect workspaces"
+    case "fleet_hierarchy": return "Inspect projects & themes"
+    case "fleet_read_chat": return "Read agent chat"
+    case "fleet_repo_status": return "Check repo & PRs"
+    case "fleet_pr_audit": return "Audit open PRs"
+    case "fleet_session_lifecycle": return "Audit session lifecycle"
+    case "fleet_status": return "Check fleet status"
+    case "fleet_thread": return "Inspect thread state"
+    case "fleet_send_message", "reply_to_coding_agent": return "Send to coding agent"
+    case "fleet_start_session": return "Start coding agent"
+    case "fleet_dispatch_goal": return "Dispatch goal to agent"
+    case "fleet_answer_question": return "Answer agent prompt"
+    case "fleet_act_card", "fleet_batch_cards": return "Update decision card"
+    case "fleet_session_settings", "fleet_update_session_settings": return "Check/update agent settings"
+    case "fleet_organize_project": return "Organize project"
+    case "fleet_track_work", "fleet_act_active_work": return "Update tracked work"
+    case "schedule_message", "list_cron_jobs", "update_cron_job": return "Manage schedule"
+    case "computer_screenshot": return "Capture screenshot"
+    default:
+      let cleaned = raw
+        .replacingOccurrences(of: "fleet_", with: "")
+        .replacingOccurrences(of: "_", with: " ")
+      return cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+    }
+  }
+
+  static func iconName(for raw: String) -> String {
+    switch raw {
+    case "fleet_send_message", "reply_to_coding_agent", "fleet_dispatch_goal": return "paperplane.fill"
+    case "fleet_start_session": return "plus.bubble.fill"
+    case "fleet_search": return "magnifyingglass"
+    case "fleet_read_chat", "fleet_thread": return "text.bubble"
+    case "fleet_repo_status", "fleet_pr_audit": return "arrow.triangle.pull"
+    case "fleet_workspaces", "fleet_hierarchy", "fleet_organize_project": return "folder"
+    case "fleet_answer_question", "fleet_act_card", "fleet_batch_cards": return "checkmark.seal"
+    case "schedule_message", "list_cron_jobs", "update_cron_job": return "clock"
+    default: return "wrench.and.screwdriver"
+    }
+  }
+}
+
+struct SupervisorLiveStep: Identifiable, Equatable, Sendable {
+  let id: UUID
+  let stage: String
+  let tool: String?
+  let startedAt: Date
+  var finishedAt: Date?
+
+  var isRunning: Bool { finishedAt == nil }
+
+  var label: String {
+    if let tool, !tool.isEmpty {
+      return SyncedSupervisorToolCall.friendlyLabel(for: tool)
+    }
+    switch stage {
+    case "queued": return "Queued"
+    case "routing": return "Routing"
+    case "accepted": return "Accepted"
+    case "context": return "Gathering context"
+    case "reasoning", "model": return "Thinking"
+    case "tool": return "Running tool"
+    case "saving": return "Saving reply"
+    default: return stage.capitalized
+    }
+  }
+
+  var systemImage: String {
+    if let tool, !tool.isEmpty {
+      return SyncedSupervisorToolCall.iconName(for: tool)
+    }
+    switch stage {
+    case "reasoning", "model": return "brain"
+    case "context": return "doc.text.magnifyingglass"
+    case "saving": return "tray.and.arrow.down"
+    default: return "sparkles"
+    }
+  }
+}
+
+/// Leniently decoded agent dispatch reference attached to a Supervisor assistant
+/// message (or extracted as a fallback for older hub messages).
+struct SyncedDispatchedAgent: Identifiable, Decodable, Equatable, Sendable {
+  let threadKey: String
+  let title: String?
+  let project: String?
+  let host: String?
+  let action: String?
+  let state: String?
+  let at: String?
+
+  var id: String { threadKey }
+
+  private enum CodingKeys: String, CodingKey {
+    case threadKey, key, sessionKey, title, name, project, workspace, host, action, state, status, at, dispatchedAt
+  }
+
+  init(
+    threadKey: String,
+    title: String? = nil,
+    project: String? = nil,
+    host: String? = nil,
+    action: String? = nil,
+    state: String? = nil,
+    at: String? = nil
+  ) {
+    self.threadKey = threadKey
+    self.title = title
+    self.project = project
+    self.host = host
+    self.action = action
+    self.state = state
+    self.at = at
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawKey = (try? c.decodeIfPresent(String.self, forKey: .threadKey))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .key))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .sessionKey))
+      ?? ""
+    let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .threadKey, in: c, debugDescription: "missing threadKey")
+    }
+    threadKey = trimmed
+    title = (try? c.decodeIfPresent(String.self, forKey: .title))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .name))
+    project = (try? c.decodeIfPresent(String.self, forKey: .project))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .workspace))
+    host = try? c.decodeIfPresent(String.self, forKey: .host)
+    action = try? c.decodeIfPresent(String.self, forKey: .action)
+    state = (try? c.decodeIfPresent(String.self, forKey: .state))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .status))
+    at = (try? c.decodeIfPresent(String.self, forKey: .at))
+      ?? (try? c.decodeIfPresent(String.self, forKey: .dispatchedAt))
+  }
+}
+
+private struct LossySyncedItem<T: Decodable>: Decodable {
+  let value: T?
+  init(from decoder: Decoder) throws {
+    value = try? T(from: decoder)
+  }
+}
+
+struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
+  let id: String
+  let role: String
+  let text: String
+  let at: String?
+  let sourceName: String?
+  let sourceNodeId: String?
+  let attachments: [SyncedAttachmentPreview]?
+  var localThumbnailData: [Data] = []
+  /// The turn this line belongs to (main's history carries it).
+  var requestId: String? = nil
+  /// True when this turn ran in a parallel Supervisor lane.
+  var parallelLane: Bool? = nil
+  /// Quoted prompt preview for replies merged back from a parallel lane.
+  var replyToText: String? = nil
+  /// Tools executed during this assistant reply (names & outcomes only).
+  var tools: [SyncedSupervisorToolCall]? = nil
+  /// Agents dispatched or referenced by this assistant reply.
+  var dispatchedAgents: [SyncedDispatchedAgent]? = nil
+  /// Optional turn completion status from main (e.g., "failed").
+  var status: String? = nil
+
+  var isFailedTurn: Bool {
+    guard role != "user" else { return false }
+    if let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       normalizedStatus == "failed" {
+      return true
+    }
+    let normalized = text
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "\u{2019}", with: "'")
+      .lowercased()
+    return normalized.hasPrefix("i couldn't complete that request")
+      || normalized.hasPrefix("openagi couldn't complete that request")
+      || normalized.hasPrefix("supervisor could not complete that request")
+  }
+
+  /// Resolves the user prompt that triggered a failed assistant turn, preferring
+  /// `requestId` match, then `replyToText`, then the nearest preceding user message.
+  static func triggeringPrompt(for failedMessage: SyncedSupervisorMessage, in messages: [SyncedSupervisorMessage]) -> String? {
+    let failedIndex = messages.firstIndex(where: { $0.id == failedMessage.id })
+    if let reqId = failedMessage.requestId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !reqId.isEmpty {
+      let searchSlice = failedIndex.map { messages[..<$0] } ?? messages[...]
+      if let matched = searchSlice.last(where: { $0.role == "user" && $0.requestId == reqId }),
+         !matched.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return matched.text
+      }
+      if let matched = messages.last(where: { $0.role == "user" && $0.requestId == reqId }),
+         !matched.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return matched.text
+      }
+    }
+    if let replyTo = failedMessage.replyToText?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !replyTo.isEmpty {
+      let searchSlice = failedIndex.map { messages[..<$0] } ?? messages[...]
+      if let matched = searchSlice.last(where: { $0.role == "user" && $0.text.localizedCaseInsensitiveContains(replyTo) }) {
+        return matched.text
+      }
+      return replyTo
+    }
+    if let idx = failedIndex, idx > 0 {
+      if let preceding = messages[..<idx].last(where: { $0.role == "user" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+        return preceding.text
+      }
+    }
+    return nil
+  }
+
+  var thumbnailImageData: [Data] {
+    if !localThumbnailData.isEmpty { return localThumbnailData }
+    return (attachments ?? []).compactMap { preview in
+      guard let encoded = preview.thumbnail, !encoded.isEmpty else { return nil }
+      return Data(base64Encoded: encoded)
+    }
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, status
+  }
+
+  init(
+    id: String,
+    role: String,
+    text: String,
+    at: String?,
+    sourceName: String?,
+    sourceNodeId: String?,
+    attachments: [SyncedAttachmentPreview]?,
+    localThumbnailData: [Data] = [],
+    requestId: String? = nil,
+    parallelLane: Bool? = nil,
+    replyToText: String? = nil,
+    tools: [SyncedSupervisorToolCall]? = nil,
+    dispatchedAgents: [SyncedDispatchedAgent]? = nil,
+    status: String? = nil
+  ) {
+    self.id = id
+    self.role = role
+    self.text = text
+    self.at = at
+    self.sourceName = sourceName
+    self.sourceNodeId = sourceNodeId
+    self.attachments = attachments
+    self.localThumbnailData = localThumbnailData
+    self.requestId = requestId
+    self.parallelLane = parallelLane
+    self.replyToText = replyToText
+    self.tools = tools
+    self.dispatchedAgents = dispatchedAgents
+    self.status = status
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    role = try c.decode(String.self, forKey: .role)
+    text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+    at = try? c.decodeIfPresent(String.self, forKey: .at)
+    sourceName = try? c.decodeIfPresent(String.self, forKey: .sourceName)
+    sourceNodeId = try? c.decodeIfPresent(String.self, forKey: .sourceNodeId)
+    attachments = try? c.decodeIfPresent([SyncedAttachmentPreview].self, forKey: .attachments)
+    localThumbnailData = []
+    requestId = try? c.decodeIfPresent(String.self, forKey: .requestId)
+    parallelLane = try? c.decodeIfPresent(Bool.self, forKey: .parallelLane)
+    replyToText = try? c.decodeIfPresent(String.self, forKey: .replyToText)
+    tools = try? c.decodeIfPresent([SyncedSupervisorToolCall].self, forKey: .tools)
+    if let raw = try? c.decodeIfPresent([LossySyncedItem<SyncedDispatchedAgent>].self, forKey: .dispatchedAgents) {
+      let parsed = raw.compactMap(\.value)
+      dispatchedAgents = parsed.isEmpty ? nil : parsed
+    } else {
+      dispatchedAgents = nil
+    }
+    status = try? c.decodeIfPresent(String.self, forKey: .status)
+  }
+}
+
+/// Live visual state for an inline dispatched agent card joined against `fleet.threads`.
+enum DispatchedAgentLiveStatus: Equatable, Sendable {
+  case running
+  case needsYou
+  case done
+  case failed
+
+  var label: String {
+    switch self {
+    case .running: return "Running"
+    case .needsYou: return "Needs you"
+    case .done: return "Done"
+    case .failed: return "Failed"
+    }
+  }
+
+  var isWorking: Bool {
+    self == .running || self == .needsYou
+  }
+}
+
+/// One dispatched agent resolved and joined live against `fleet.threads`.
+struct ResolvedDispatchedAgent: Identifiable, Equatable, Sendable {
+  let threadKey: String
+  let title: String
+  let project: String?
+  let host: String?
+  let status: DispatchedAgentLiveStatus
+  let ageText: String?
+
+  var id: String { threadKey }
+
+  var statusLine: String {
+    if status == .running, let ageText, !ageText.isEmpty {
+      return "\(status.label) · \(ageText)"
+    }
+    return status.label
+  }
+}
+
+/// Resolves dispatched agents on a Supervisor message (using explicit `dispatchedAgents`,
+/// plus fallback extraction from `tools` / text for older hub messages) and joins live
+/// status against `fleet.threads`.
+enum SupervisorDispatchedAgentResolver {
+  private static let threadKeyRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"\b((?:paseo|codex|claude|conductor|antigravity|opencode):[A-Za-z0-9._:/-]+)"#,
+    options: [.caseInsensitive]
+  )
+
+  static func indexThreads(_ threads: [FleetThread]) -> [String: FleetThread] {
+    Dictionary(threads.map { ($0.key.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+  }
+
+  static func resolve(
+    for message: SyncedSupervisorMessage,
+    threads: [FleetThread],
+    threadsByKey: [String: FleetThread]? = nil,
+    now: Date = Date()
+  ) -> [ResolvedDispatchedAgent] {
+    guard message.role != "user" else { return [] }
+    var rawAgents: [SyncedDispatchedAgent] = message.dispatchedAgents ?? []
+    var seenKeys = Set(rawAgents.map { $0.threadKey.lowercased() })
+
+    // Fallback 1: extract canonical fleet thread keys mentioned in assistant text.
+    // Fast-path: every canonical key contains ":", so skip regex scanning when absent.
+    if let rx = threadKeyRegex, message.text.contains(":") {
+      let ns = message.text as NSString
+      let matches = rx.matches(in: message.text, range: NSRange(location: 0, length: ns.length))
+      for m in matches where m.numberOfRanges > 1 {
+        var key = ns.substring(with: m.range(at: 1))
+        while let last = key.last, [".", ",", ";", ")", "]", "`", "'", "\""].contains(last) {
+          key.removeLast()
+        }
+        let lower = key.lowercased()
+        guard !lower.isEmpty, seenKeys.insert(lower).inserted else { continue }
+        rawAgents.append(SyncedDispatchedAgent(threadKey: key))
+      }
+    }
+
+    // Fallback 2: if an older hub message executed an agent handoff tool without
+    // returning `dispatchedAgents` or printing the raw key, match named fleet threads.
+    let didHandoff = (message.tools ?? []).contains { $0.isAgentHandoff && $0.ok && !$0.isWaitingApproval }
+    if rawAgents.isEmpty && didHandoff {
+      let loweredText = message.text.lowercased()
+      for thread in threads {
+        let candidateTitle = thread.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard candidateTitle.count >= 4 else { continue }
+        if loweredText.contains(candidateTitle.lowercased()),
+           seenKeys.insert(thread.key.lowercased()).inserted {
+          rawAgents.append(SyncedDispatchedAgent(
+            threadKey: thread.key,
+            title: candidateTitle,
+            project: thread.project ?? thread.workspace,
+            host: thread.host,
+            state: thread.state,
+            at: thread.lastActivityAt
+          ))
+        }
+      }
+    }
+
+    guard !rawAgents.isEmpty else { return [] }
+    let lookup = threadsByKey ?? indexThreads(threads)
+
+    return rawAgents.map { item in
+      let live = lookup[item.threadKey.lowercased()]
+      let title: String = {
+        if let t = live?.name.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        if let t = item.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        return item.threadKey
+      }()
+      let rawProject = live?.project ?? live?.workspace ?? item.project
+      let normalizedProject: String? = {
+        guard let rawProject else { return nil }
+        let clean = SupervisorChannelGrouping.normalizeProject(explicit: rawProject, repo: live?.repo, workspace: live?.workspace, cwd: live?.cwd)
+        return clean.lowercased() == "general" ? nil : clean
+      }()
+      let host = live?.host ?? item.host
+      let rawState = live?.state ?? item.state
+      let status = classifyStatus(rawState)
+      let ageISO = live?.lastActivityAt ?? item.at ?? message.at
+      let ageText = ageISO.flatMap(FleetWatching.parseDate).map { compactAge(from: $0, now: now) }
+      return ResolvedDispatchedAgent(
+        threadKey: live?.key ?? item.threadKey,
+        title: title,
+        project: normalizedProject,
+        host: host,
+        status: status,
+        ageText: ageText
+      )
+    }
+  }
+
+  static func classifyStatus(_ rawState: String?) -> DispatchedAgentLiveStatus {
+    let s = (rawState ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if ["running", "initializing", "working", "active", "starting", "in_progress"].contains(s) {
+      return .running
+    }
+    if ["needs-human", "ready-needs-human", "waiting", "waiting-human", "approval", "needs_you"].contains(s) {
+      return .needsYou
+    }
+    if ["failed", "error", "crashed", "errored"].contains(s) {
+      return .failed
+    }
+    return .done
+  }
+
+  private static func compactAge(from date: Date, now: Date) -> String {
+    let secs = max(0, Int(now.timeIntervalSince(date)))
+    if secs < 60 { return "now" }
+    if secs < 3600 { return "\(secs / 60)m" }
+    if secs < 86400 { return "\(secs / 3600)h" }
+    return "\(secs / 86400)d"
+  }
+}
+
+/// One unresponded `"yes NN"` approval prompt still open in the Supervisor transcript.
+struct PendingChatApproval: Identifiable, Equatable, Sendable {
+  let code: String
+  let label: String?
+  let messageId: String
+
+  var id: String { "\(messageId):\(code)" }
+
+  var approveTitle: String {
+    ApprovalCodePromptItem(code: code, label: label).approveTitle
+  }
+
+  var promptItem: ApprovalCodePromptItem {
+    ApprovalCodePromptItem(code: code, label: label)
+  }
+}
+
+/// One currently active/waiting agent dispatched from the Supervisor transcript.
+struct WorkingChatAgentEntry: Identifiable, Equatable, Sendable {
+  let agent: ResolvedDispatchedAgent
+  let messageId: String
+
+  var id: String { agent.threadKey }
+}
+
+/// Snapshot powering the sticky 1-line Chat Pulse bar above the Supervisor composer.
+struct SupervisorChatPulseSnapshot: Equatable, Sendable {
+  let pendingApprovals: [PendingChatApproval]
+  let workingAgents: [WorkingChatAgentEntry]
+
+  var isEmpty: Bool {
+    pendingApprovals.isEmpty && workingAgents.isEmpty
+  }
+}
+
+/// Pure calculator for the Chat Pulse bar:
+/// - Tracks all unresponded `"yes NN"` approval prompts across the transcript,
+///   clearing codes answered by later owner messages (`yes 12`, `no 12`, `yes 12, 14`,
+///   `approve all`, `cancel all`, etc.).
+/// - Aggregates all agents dispatched from this chat that are currently running or waiting.
+enum SupervisorChatPulseCalculator {
+  private static let bulkClearRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?i)\b(?:approve|yes|confirm|cancel|no|deny)\s+all\b"#
+  )
+  private static let codeGroupRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?i)\b(?:yes|y|approve|approved|confirm|ok|no|n|cancel|deny|skip)\s+(\d{2,3}(?:\s*(?:,|and|&|\s)\s*\d{2,3})*)"#
+  )
+  private static let digitsRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"\b(\d{2,3})\b"#
+  )
+
+  static func messageScrollAnchorID(for messageId: String) -> String {
+    "supervisor-msg-\(messageId)"
+  }
+
+  static func shouldClearSearchForJump(searchQuery: String, message: SyncedSupervisorMessage?) -> Bool {
+    let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    guard let message else { return true }
+    let needle = trimmed.lowercased()
+    if message.text.lowercased().contains(needle) { return false }
+    if let source = message.sourceName, source.lowercased().contains(needle) { return false }
+    return true
+  }
+
+  /// O(1) cache key for Chat Pulse invalidation so SwiftUI body passes during
+  /// typing, hovering, or scrolling skip recomputing regexes across hundreds of
+  /// messages and threads unless transcript or fleet state actually changed.
+  static func cacheKey(
+    messages: [SyncedSupervisorMessage],
+    threads: [FleetThread],
+    fleetRevision: UInt64 = 0,
+    lastFetchedAt: Date? = nil
+  ) -> String {
+    let firstMsgID = messages.first?.id ?? ""
+    let lastMsg = messages.last
+    let lastMsgID = lastMsg?.id ?? ""
+    let lastMsgBytes = lastMsg?.text.utf8.count ?? 0
+    let lastMsgDispatched = lastMsg?.dispatchedAgents?.count ?? 0
+    let firstThread = threads.first
+    let lastThread = threads.last
+    let fetchedStamp = lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0
+    return "\(messages.count):\(firstMsgID):\(lastMsgID):\(lastMsgBytes):\(lastMsgDispatched)|\(threads.count):\(firstThread?.key ?? ""):\(firstThread?.state ?? ""):\(lastThread?.key ?? ""):\(lastThread?.state ?? ""):\(fleetRevision):\(fetchedStamp)"
+  }
+
+  static func compute(
+    messages: [SyncedSupervisorMessage],
+    threads: [FleetThread],
+    now: Date = Date()
+  ) -> SupervisorChatPulseSnapshot {
+    let pendingApprovals = unrespondedApprovals(in: messages)
+    let threadsByKey = SupervisorDispatchedAgentResolver.indexThreads(threads)
+
+    // Collect latest dispatch message per active/waiting thread key across visible transcript.
+    var latestByKey: [String: WorkingChatAgentEntry] = [:]
+    var order: [String] = []
+    for msg in messages where msg.role != "user" {
+      let resolved = SupervisorDispatchedAgentResolver.resolve(
+        for: msg,
+        threads: threads,
+        threadsByKey: threadsByKey,
+        now: now
+      )
+      for agent in resolved where agent.status.isWorking {
+        let lower = agent.threadKey.lowercased()
+        if latestByKey[lower] == nil {
+          order.append(lower)
+        }
+        latestByKey[lower] = WorkingChatAgentEntry(agent: agent, messageId: msg.id)
+      }
+    }
+    let workingAgents = order.compactMap { latestByKey[$0] }
+    return SupervisorChatPulseSnapshot(pendingApprovals: pendingApprovals, workingAgents: workingAgents)
+  }
+
+  static func unrespondedApprovals(in messages: [SyncedSupervisorMessage]) -> [PendingChatApproval] {
+    var openOrder: [String] = []
+    var openByCode: [String: PendingChatApproval] = [:]
+
+    for msg in messages {
+      if msg.role == "user" {
+        let text = msg.text
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let bulkRx = bulkClearRegex,
+           bulkRx.firstMatch(in: text, range: fullRange) != nil {
+          openOrder.removeAll()
+          openByCode.removeAll()
+          continue
+        }
+        if let groupRx = codeGroupRegex, let numRx = digitsRegex {
+          let groups = groupRx.matches(in: text, range: fullRange)
+          for match in groups where match.numberOfRanges > 1 {
+            let groupStr = ns.substring(with: match.range(at: 1))
+            let gns = groupStr as NSString
+            let nums = numRx.matches(in: groupStr, range: NSRange(location: 0, length: gns.length))
+            for n in nums where n.numberOfRanges > 1 {
+              let code = gns.substring(with: n.range(at: 1))
+              openByCode.removeValue(forKey: code)
+              openOrder.removeAll { $0 == code }
+            }
+          }
+        }
+      } else {
+        let extracted = ApprovalCodeParser.extractAll(from: msg.text)
+        for item in extracted {
+          if openByCode[item.code] == nil {
+            openOrder.append(item.code)
+          }
+          openByCode[item.code] = PendingChatApproval(
+            code: item.code,
+            label: item.label,
+            messageId: msg.id
+          )
+        }
+      }
+    }
+
+    return openOrder.compactMap { openByCode[$0] }
+  }
+}
+
+/// Pure single-entry memoizer for `SupervisorChatPulseCalculator.compute` keyed by
+/// `SupervisorChatPulseCalculator.cacheKey`.
+final class SupervisorChatPulseCache {
+  private(set) var lastKey: String?
+  private(set) var lastSnapshot = SupervisorChatPulseSnapshot(pendingApprovals: [], workingAgents: [])
+  private(set) var computeCount = 0
+
+  func snapshot(
+    messages: [SyncedSupervisorMessage],
+    threads: [FleetThread],
+    fleetRevision: UInt64 = 0,
+    lastFetchedAt: Date? = nil,
+    now: Date = Date()
+  ) -> SupervisorChatPulseSnapshot {
+    let key = SupervisorChatPulseCalculator.cacheKey(
+      messages: messages,
+      threads: threads,
+      fleetRevision: fleetRevision,
+      lastFetchedAt: lastFetchedAt
+    )
+    if key == lastKey {
+      return lastSnapshot
+    }
+    let computed = SupervisorChatPulseCalculator.compute(messages: messages, threads: threads, now: now)
+    lastKey = key
+    lastSnapshot = computed
+    computeCount += 1
+    return computed
+  }
+}
+
+/// Pure idle-gating predicates preventing 1 Hz `TimelineView` wakeups when no live turn
+/// or parallel worker is active.
+enum SupervisorTimelineGating {
+  static func shouldTickTurnStatus(isSending: Bool, turnStatusActive: Bool) -> Bool {
+    isSending || turnStatusActive
+  }
+
+  static func shouldTickQueueWaitingBehind(hasWaitingBehind: Bool) -> Bool {
+    hasWaitingBehind
+  }
+
+  static func shouldTickParallelLanes(parallelCount: Int) -> Bool {
+    parallelCount > 0
+  }
+}
+
+struct MacModelOption: Identifiable, Equatable, Sendable {
+  let id: String
+  let label: String
+
+  static let curatedOpenAI: [MacModelOption] = [
+    MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
+    MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
+    MacModelOption(id: "gpt-6-luna", label: "GPT-6 Luna"),
+    MacModelOption(id: "gpt-6.1-terra", label: "GPT-6.1 Terra")
+  ]
+
+  static let curatedClaude: [MacModelOption] = [
+    MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
+    MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
+  ]
+
+  static func displayName(for modelId: String?) -> String {
+    guard let id = modelId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+      return "Model"
+    }
+    return curatedOpenAI.first(where: { $0.id == id })?.label
+      ?? curatedClaude.first(where: { $0.id == id })?.label
+      ?? id
+  }
+}
+
+private struct ModelSettingsResponse: Decodable {
+  struct Active: Decodable {
+    let provider: String?
+    let model: String?
+  }
+  struct KeyProvider: Decodable {
+    let configured: Bool
+    let model: String?
+  }
+  struct CliProvider: Decodable {
+    let available: Bool
+    let model: String?
+  }
+  struct ChatGPTProvider: Decodable {
+    let signedIn: Bool
+    let email: String?
+  }
+  struct Providers: Decodable {
+    let anthropic: KeyProvider?
+    let openai: KeyProvider?
+    let chatgpt: ChatGPTProvider?
+    let claudeCli: CliProvider?
+    let codexCli: CliProvider?
+  }
+  let preference: String?
+  let active: Active?
+  let providers: Providers?
+}
+
+private struct SupervisorStreamStatus: Decodable {
+  let stage: String?
+  let tool: String?
+  let hop: Int?
+}
+
+private struct SupervisorStreamDelta: Decodable {
+  let text: String
+  let reset: Bool?
+}
+
+private struct SupervisorStreamFailure: Decodable {
+  let error: String?
+  let code: String?
+}
+
+/// The reply was stopped by Send Now (the owner's own interrupt). Not an
+/// error to show: main stored a "Stopped" line in the thread.
+private struct SupervisorReplyInterrupted: Error {}
+
+private struct SupervisorInterruptAnswer: Decodable {
+  let status: String?
+  let tool: String?
+}
+
+struct MacTaskLease: Decodable, Equatable, Sendable {
+  let claimedAt: String?
+  let expiresAt: String?
+  let attempts: Int?
+}
+
+struct MacTaskSourceMeta: Decodable, Equatable, Sendable {
+  let threadKey: String?
+  let project: String?
+  let subchannel: String?
+  let actor: String?
+  let blockedReason: String?
+  let agentLease: MacTaskLease?
+
+  private enum CodingKeys: String, CodingKey {
+    case threadKey, project, subchannel, actor, blockedReason, agentLease
+  }
+
+  init(threadKey: String? = nil, project: String? = nil, subchannel: String? = nil,
+       actor: String? = nil, blockedReason: String? = nil, agentLease: MacTaskLease? = nil) {
+    self.threadKey = threadKey
+    self.project = project
+    self.subchannel = subchannel
+    self.actor = actor
+    self.blockedReason = blockedReason
+    self.agentLease = agentLease
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try? decoder.container(keyedBy: CodingKeys.self)
+    threadKey = (try? c?.decodeIfPresent(String.self, forKey: .threadKey)) ?? nil
+    project = (try? c?.decodeIfPresent(String.self, forKey: .project)) ?? nil
+    subchannel = (try? c?.decodeIfPresent(String.self, forKey: .subchannel)) ?? nil
+    actor = (try? c?.decodeIfPresent(String.self, forKey: .actor)) ?? nil
+    blockedReason = (try? c?.decodeIfPresent(String.self, forKey: .blockedReason)) ?? nil
+    agentLease = (try? c?.decodeIfPresent(MacTaskLease.self, forKey: .agentLease)) ?? nil
+  }
+}
+
+struct MacTaskItem: Identifiable, Decodable, Equatable, Sendable {
+  let id: String
+  let queue: String?
+  let title: String
+  let description: String?
+  let status: String
+  let priority: Int?
+  let dueAt: String?
+  let notes: String?
+  let tags: [String]?
+  let dependsOn: [String]?
+  let sourceMeta: MacTaskSourceMeta?
+  let updatedAt: String?
+  let completedAt: String?
+}
+
+private struct SyncedHistoryResponse: Decodable {
+  struct InFlight: Decodable {
+    let requestId: String
+    let stage: String?
+    let startedAt: String?
+    let runningSince: String?
+    let updatedAt: String?
+    let tool: String?
+
+    var progress: HubTurnProgress {
+      HubTurnProgress(requestId: requestId, stage: stage ?? "model",
+                      queuedAt: HubTurnProgress.date(startedAt), runningSince: HubTurnProgress.date(runningSince),
+                      updatedAt: HubTurnProgress.date(updatedAt), tool: tool)
+    }
+  }
+  let messages: [SyncedSupervisorMessage]
+  /// Cursor for loading the next older page via `?before=<id>&limit=50`.
+  let nextBefore: String?
+  /// The hub's queue for this conversation; nil from a hub without one.
+  let queue: HubQueueSnapshot?
+  /// Turns main is still running (nil from a main too old to say).
+  let inFlight: [InFlight]?
+}
+
+private struct QueueEnvelope: Decodable {
+  struct SendNow: Decodable { let status: String?; let tool: String? }
+  let queue: HubQueueSnapshot?
+  let sendNow: SendNow?
+}
+private struct QueueRefusalBody: Decodable { let error: String?; let message: String? }
+private struct QueueSendNowAnswer: Decodable { let status: String?; let tool: String?; let queue: HubQueueSnapshot? }
+
+/// The hub refused a queue change ("held", "conflict", "already_sent", ...).
+struct HubQueueRefused: Error, Equatable {
+  static let parallelHubOutdatedCode = "parallel_hub_outdated"
+  static let parallelHubOutdatedMessage = "Hub needs v0.0.118+ for parallel lanes — update your main host"
+  static let imageLimitHubOutdatedCode = "images_hub_outdated"
+  static let imageLimitHubOutdatedMessage = "Connected OpenAGI server only accepts up to 4 images per message. Update your main host to v0.0.118+ or switch to an updated server (up to \(WorkspaceImageAttachment.maxAttachments) images supported)."
+
+  let code: String
+  let message: String?
+  var displayMessage: String {
+    if code == Self.parallelHubOutdatedCode {
+      return message ?? Self.parallelHubOutdatedMessage
+    }
+    if code == Self.imageLimitHubOutdatedCode {
+      return message ?? Self.imageLimitHubOutdatedMessage
+    }
+    return HubQueueRefusal.message(code: code, fallback: message)
+  }
+
+  static func isLegacyFourImageRejection(code: String?, message: String?) -> Bool {
+    let text = "\(code ?? "") \(message ?? "")".lowercased()
+    return text.contains("up to 4 image") || text.contains("at most 4 image")
+  }
+}
+
+private struct TasksListResponse: Decodable {
+  let tasks: [MacTaskItem]
+}
+
+struct QueuedSupervisorMessage: Identifiable, Equatable {
+  let id: String
+  var text: String
+  var focusedCardId: String?
+  var attachments: [WorkspaceImageAttachment]
+}
+
+/// What a queued Supervisor chat message carries besides its text.
+struct SupervisorQueuedPayload: Equatable {
+  var focusedCardId: String?
+  var attachments: [WorkspaceImageAttachment]
+}
+
+typealias QueuedSupervisorTurn = QueuedTurn<SupervisorQueuedPayload>
+
+struct MacBudgetStatus: Decodable, Equatable, Sendable {
+  let today: String
+  let dailyUsdLimit: Double
+  let bonusUsdToday: Double?
+  let effectiveLimitUsd: Double?
+  let spentUsd: Double
+  let remainingUsd: Double
+  let exceeded: Bool?
+  let calls: Int
+
+  var effectiveLimit: Double {
+    effectiveLimitUsd ?? (dailyUsdLimit + (bonusUsdToday ?? 0))
+  }
+
+  var isExceeded: Bool {
+    exceeded ?? (spentUsd >= effectiveLimit)
+  }
+}
+
+/// Keeps Mac Supervisor Quick Ask, Supervisor Workspace Window, Paseo, iPhone,
+/// and Even G2 synced via `devices:supervisor:main` + `/tasks`.
+@MainActor
+final class SharedSupervisorClient: ObservableObject {
+  static let shared = SharedSupervisorClient()
+
+  @Published private(set) var messages: [SyncedSupervisorMessage] = []
+  @Published private(set) var hasMoreMessages = false
+  @Published private(set) var loadingEarlierMessages = false
+  private var messageFetchLimit = 30
+  private var olderCursor: String? = nil
+  private var hasLoadedOlderPages = false
+  @Published private(set) var tasks: [MacTaskItem] = []
+  @Published private(set) var allTasks: [MacTaskItem] = []
+  @Published private(set) var isSending = false
+  /// Messages sent while a reply runs: one at a time, in order. Edit holds
+  /// the queue at that item; Send Now interrupts the running reply and sends
+  /// the item next (see SupervisorChannelsKit's QueuedTurnQueue).
+  @Published private(set) var queue = QueuedTurnQueue<SupervisorQueuedPayload>() {
+    didSet { savePendingIfChanged() }
+  }
+  /// Where the messages only this Mac has (not yet on the hub, or queued
+  /// here for a main without a hub queue) are kept across a quit or a crash,
+  /// and what was last written there.
+  private let pendingStore: SupervisorPendingQueueStore
+  private var savedPending: [SupervisorPendingMessage] = []
+  /// The message whose /message request is out now. It left the queue when
+  /// it was sent, but main has not answered yet: kept on disk (first) until
+  /// that request ends, so a quit mid-send still has it. Its turn id makes a
+  /// resend after relaunch attach to or replay the turn, never run it twice.
+  private var sendingPending: SupervisorPendingMessage?
+  /// The open queued-message editor's text. Saving never sends.
+  @Published var queuedEditDraft = ""
+  /// The turn id of the reply streaming now, when main was sent one.
+  private(set) var runningRequestId: String? = nil
+  /// A reply is streaming now (with or without a turn id main knows).
+  private(set) var replyInFlight = false
+  /// The hub keeps this conversation's queue (history came with one): the
+  /// tray mirrors it -- every device's waiting messages, in the hub's order
+  /// -- and Edit, Remove and Send Now are hub requests. Otherwise the queue
+  /// stays on this Mac, as before.
+  @Published private(set) var hubQueueAvailable = false {
+    didSet { savePendingIfChanged() }
+  }
+  /// The primary message the hub runs now, when it came through the queue.
+  @Published private(set) var hubRunning: HubQueueItem? = nil
+  /// Additional queued messages currently executing in parallel background lanes.
+  @Published private(set) var hubParallelRunning: [HubQueueItem] = []
+  /// Request IDs currently requesting a manual parallel launch.
+  @Published private(set) var parallelRequestingIds: Set<String> = []
+  private var uploadTask: Task<Void, Never>?
+  private var holdRenewal: Task<Void, Never>?
+  /// The hub revision the open editor started from: Save sends this, so a
+  /// stale draft is refused (conflict) instead of replacing another edit.
+  private var editBaseRevision: Int?
+  /// The upload on the wire now, and messages removed here meanwhile (the
+  /// hub may have them, so they are removed there once it settles).
+  private var uploadingRequestID: String?
+  private var removeAfterUpload: Set<String> = []
+  /// Uploads that failed offline are tried again on a bounded backoff, so a
+  /// message never stays "not on main yet" after the connection returns.
+  private var uploadRetry: Task<Void, Never>?
+  private var uploadRetryDelay: UInt64 = 2
+  /// Where the "while a reply is running" preference is kept (tray menu).
+  private let preferences: UserDefaults
+  static let parallelDefaultKey = "supervisor.parallelDefault"
+  var parallelDefault: Bool {
+    preferences.object(forKey: Self.parallelDefaultKey) as? Bool ?? true
+  }
+  var busySendBehavior: BusySendBehavior { BusySendBehavior.stored(in: preferences) }
+  var isBusy: Bool { isSending || !queue.isEmpty || hubRunning != nil || !outstandingRequestIds.isEmpty }
+  /// Turns main is still running whose reply stream this Mac lost (it
+  /// keeps running on main without the stream). Queued messages wait here
+  /// until main has finished them, so Send Now can still go first, and Send
+  /// Now stops one of these rather than a later turn waiting behind it.
+  private(set) var outstandingRequestIds: [String] = []
+  /// When this Mac's stream of each outstanding turn dropped.
+  private var streamLostAt: [String: Date] = [:]
+  /// The turns main is running or holding for this conversation, from the
+  /// newest history page: the per-turn status reads them whichever device
+  /// sent the turn and whether or not this Mac is streaming it.
+  @Published private(set) var hubTurns: [HubTurnProgress] = []
+  /// Whether main answered the last history read.
+  @Published private(set) var hubLink: HubLink = .reachable(lastSync: nil)
+  private var turnPoll: Task<Void, Never>?
+  private var outstandingPoll: Task<Void, Never>?
+  /// The current stream got main's answer (a 2xx event stream): from then
+  /// on a lost connection leaves the turn running on main.
+  private var streamOpened = false
+  @Published private(set) var streamingReplyText: String? = nil
+  /// The assistant messages already shown when the current reply started,
+  /// and the question it answers. A new assistant message right after that
+  /// question is this reply, saved by the server and pulled in by a
+  /// transcript sync before the stream ended.
+  @Published private(set) var replyBaselineIds: Set<String> = []
+  @Published private(set) var replyPromptText: String? = nil
+  @Published private(set) var progressStage: String? = nil
+  @Published private(set) var liveTurnSteps: [SupervisorLiveStep] = []
+  @Published private(set) var activeModelId: String? = nil
+  @Published private(set) var activeProvider: String? = nil
+  @Published private(set) var modelPreference: String = "auto"
+  @Published private(set) var claudeCliAvailable = false
+  @Published private(set) var codexCliAvailable = false
+  @Published private(set) var chatgptSignedIn = false
+  @Published private(set) var anthropicConfigured = false
+  @Published private(set) var isSwitchingModel = false
+  @Published private(set) var reasoningEffort: String? = nil
+  @Published private(set) var reasoningEffortOptions: [String] = ["low", "medium", "high", "xhigh"]
+  @Published private(set) var reasoningEffortSupported: Bool = true
+  @Published private(set) var reasoningEffortUnavailableReason: String? = nil
+  @Published private(set) var isUpdatingReasoningEffort = false
+  @Published private(set) var budgetStatus: MacBudgetStatus? = nil
+  @Published private(set) var isUpdatingBudget = false
+  @Published private(set) var lastError: String? = nil
+
+  var activeModelLabel: String {
+    let base = MacModelOption.displayName(for: activeModelId)
+    switch activeProvider {
+    case "claude-cli":
+      return activeModelId == nil ? "Claude Account" : "Claude CLI · \(base)"
+    case "codex-cli":
+      return activeModelId == nil ? "Codex Account" : "Codex CLI · \(base)"
+    case "chatgpt":
+      return activeModelId == nil ? "ChatGPT Plan" : "ChatGPT · \(base)"
+    default:
+      return base
+    }
+  }
+
+  private struct UnsupportedFieldsError: Error {}
+
+  func clearError() {
+    lastError = nil
+  }
+
+  // MARK: - Queued messages
+
+  var queuedMessages: [QueuedSupervisorTurn] { queue.items }
+
+  nonisolated static func newRequestId() -> String { "mac-" + UUID().uuidString.lowercased() }
+
+  private func isOnHub(_ item: QueuedSupervisorTurn?) -> Bool {
+    hubQueueAvailable && item != nil && item?.origin?.pendingUpload != true
+  }
+
+  func removeQueued(id: UUID) {
+    guard let item = queue.item(id) else { return }
+    // On the wire now, or sent before without an answer: the hub may have
+    // it, so it is removed there too (removeAfterUploads), never only here
+    // where the hub would still run it.
+    if hubQueueAvailable, item.requestID == uploadingRequestID || item.origin?.uploadAttempted == true {
+      removeAfterUpload.insert(item.requestID)
+      queue.remove(id)
+      if queue.editingID == nil { queuedEditDraft = "" }
+      uploadPending()
+      return
+    }
+    if isOnHub(item) {
+      let revision = item.origin?.revision
+      queue.remove(id)
+      if queue.editingID == nil { queuedEditDraft = "" }
+      Task {
+        do {
+          let data = try await queueCall("/conversations/supervisor/queue/\(item.requestID)", method: "DELETE",
+                                         query: revision.map { "baseRevision=\($0)" })
+          applyHubQueue((try? JSONDecoder().decode(QueueEnvelope.self, from: data))?.queue)
+        } catch {
+          await refreshMessages()
+          noteQueueError(item.requestID, error, fallback: "Couldn't reach main, so it is still queued.")
+        }
+      }
+      return
+    }
+    guard queue.remove(id) != nil else { return }
+    if queue.editingID == nil { queuedEditDraft = "" }
+    drainIfIdle()
+  }
+
+  /// Opens the inline editor; the queue waits at this item until Save or
+  /// Cancel, so the old text is never sent and nothing jumps ahead. On a hub
+  /// queue the item is held for this Mac meanwhile, for every device.
+  @discardableResult
+  func beginEditingQueued(id: UUID) -> Bool {
+    // Not while its upload is on the wire, nor after one that got no answer:
+    // the hub may already have it (and run it) without a hold. Asking again
+    // settles that; once the hub confirms it, Edit holds it there.
+    if hubQueueAvailable, let item = queue.item(id), item.origin?.pendingUpload == true, item.origin?.uploadAttempted == true {
+      uploadPending()
+      return false
+    }
+    guard let item = queue.item(id), item.origin?.heldBy == nil, item.requestID != uploadingRequestID,
+          let text = queue.beginEditing(id) else { return false }
+    queue.setOrigin(id) { $0.error = nil }
+    queuedEditDraft = text
+    editBaseRevision = item.origin?.revision
+    if isOnHub(item) { holdWhileEditing(item) }
+    return true
+  }
+
+  private func holdWhileEditing(_ item: QueuedSupervisorTurn) {
+    holdRenewal?.cancel()
+    holdRenewal = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self, self.queue.editingID == item.id else { return }
+        do {
+          let data = try await self.queueCall("/conversations/supervisor/queue/\(item.requestID)", method: "PATCH", body: ["hold": true])
+          self.applyHubQueue((try? JSONDecoder().decode(QueueEnvelope.self, from: data))?.queue)
+        } catch let refused as HubQueueRefused {
+          if self.queue.editingID == item.id {
+            self.queue.cancelEdit()
+            self.queuedEditDraft = ""
+          }
+          self.queue.setOrigin(item.id) { $0.error = refused.displayMessage }
+          return
+        } catch {
+          // Offline: keep editing; Save says if it can't reach main.
+        }
+        try? await Task.sleep(nanoseconds: 45_000_000_000)
+      }
+    }
+  }
+
+  /// Saves in place (same position, same turn id). Never sends by itself.
+  @discardableResult
+  func saveQueuedEdit() -> Bool {
+    guard let id = queue.editingID, let item = queue.item(id) else { return false }
+    var text = queuedEditDraft
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !item.payload.attachments.isEmpty {
+      text = "Please inspect the attached screenshot(s)."
+    }
+    let onHub = isOnHub(item)
+    let revision = editBaseRevision ?? item.origin?.revision
+    guard queue.saveEdit(id, text: text) else { return false }
+    queuedEditDraft = ""
+    editBaseRevision = nil
+    holdRenewal?.cancel()
+    if onHub {
+      let saved = queue.item(id)?.text ?? text
+      var body: [String: Any] = ["text": saved, "hold": false]
+      if let revision { body["baseRevision"] = revision }
+      Task {
+        do {
+          let data = try await queueCall("/conversations/supervisor/queue/\(item.requestID)", method: "PATCH", body: body)
+          applyHubQueue((try? JSONDecoder().decode(QueueEnvelope.self, from: data))?.queue)
+        } catch {
+          await refreshMessages()
+          noteQueueError(item.requestID, error, fallback: "Couldn't reach main, so your edit wasn't saved.")
+        }
+      }
+    } else if item.origin?.pendingUpload == true {
+      queue.setOrigin(id) { $0.error = nil }
+      uploadPending()
+    } else {
+      drainIfIdle()
+    }
+    return true
+  }
+
+  func cancelQueuedEdit() {
+    let item = queue.editingID.flatMap { queue.item($0) }
+    queue.cancelEdit()
+    queuedEditDraft = ""
+    editBaseRevision = nil
+    holdRenewal?.cancel()
+    if isOnHub(item), let item {
+      Task {
+        let data = try? await queueCall("/conversations/supervisor/queue/\(item.requestID)", method: "PATCH", body: ["hold": false])
+        applyHubQueue(data.flatMap { try? JSONDecoder().decode(QueueEnvelope.self, from: $0) }?.queue)
+      }
+    }
+    // A message not yet on the hub waited for its editor; deliver it now.
+    if hubQueueAvailable { uploadPending() }
+    drainIfIdle()
+  }
+
+  /// The hub's queue as history or a queue request returned it. nil (an
+  /// older hub) leaves this Mac's own queue alone.
+  private func applyHubQueue(_ snapshot: HubQueueSnapshot?) {
+    mirrorHub(snapshot)
+    uploadPending()
+  }
+
+  private func mirrorHub(_ snapshot: HubQueueSnapshot?) {
+    guard let snapshot else { return }
+    // Older than what is shown (a slow refresh crossed a newer change).
+    if let shown = queue.hubRevision, snapshot.revision < shown { return }
+    if !hubQueueAvailable {
+      for item in queue.items where item.origin == nil {
+        queue.setOrigin(item.id) { $0.pendingUpload = true; $0.mine = true }
+      }
+      hubQueueAvailable = true
+    }
+    hubRunning = snapshot.running
+    hubParallelRunning = snapshot.parallelRunning
+    // Every waiting message keeps its controls here, including this Mac's
+    // own streamed send that the hub queued behind another turn.
+    queue.mirror(snapshot, payload: { _ in SupervisorQueuedPayload(focusedCardId: nil, attachments: []) }, skip: removeAfterUpload)
+  }
+
+  private func noteQueueError(_ requestID: String, _ error: Error, fallback: String) {
+    guard let item = queue.item(requestID: requestID) else { return }
+    let text = (error as? HubQueueRefused)?.displayMessage ?? fallback
+    queue.setOrigin(item.id) { $0.error = text }
+  }
+
+  /// Sends messages the hub has not accepted yet, oldest first, each with
+  /// its own turn id (a resend is the same message; the hub keeps one).
+  private func uploadPending() {
+    guard hubQueueAvailable, uploadTask == nil else { return }
+    uploadTask = Task { [weak self] in
+      await self?.removeAfterUploads()
+      while let self, let next = self.queue.nextUpload {
+        var body: [String: Any] = ["text": next.text, "requestId": next.requestID, "from": "mac-supervisor"]
+        if let card = next.payload.focusedCardId, card.range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil {
+          body["focusedCardId"] = card
+        }
+        if !next.payload.attachments.isEmpty { body["attachments"] = next.payload.attachments.map(\.agentHostPayload) }
+        if next.origin?.sendNext == true { body["next"] = true }
+        self.uploadingRequestID = next.requestID
+        // An earlier try that got no answer stays uncertain until the hub
+        // itself answers, whatever this try's failure.
+        let earlierUncertain = next.origin?.uploadAttempted == true
+        self.queue.setOrigin(next.id) { $0.uploadAttempted = true }
+        var offline = false
+        do {
+          let data = try await self.queueCall("/conversations/supervisor/queue", method: "POST", body: body)
+          let envelope = try? JSONDecoder().decode(QueueEnvelope.self, from: data)
+          if next.origin?.sendNext == true {
+            // What the hub confirmed; it ran at once when nothing was running.
+            let outcome = envelope?.sendNow.map { TurnInterruptOutcome.fromServer(status: $0.status, tool: $0.tool) } ?? .nothingRunning
+            self.queue.setSendNowOutcome(next.id, outcome)
+          }
+          // Checked against the newest snapshot shown, which may have
+          // arrived (without it) while this answer was late.
+          self.queue.acknowledgeUpload(next.id, revision: envelope?.queue?.revision)
+          self.uploadingRequestID = nil
+          self.mirrorHub(envelope?.queue)
+          self.uploadRetryDelay = 2
+        } catch let refused as HubQueueRefused where refused.code == "queue_full" {
+          // Full for now, not refused: it stays next and is tried again.
+          offline = true
+          self.queue.setOrigin(next.id) { $0.uploadAttempted = false }
+        } catch let refused as HubQueueRefused {
+          self.queue.setOrigin(next.id) { $0.error = refused.displayMessage; $0.uploadAttempted = false }
+        } catch {
+          offline = true
+          if HubUpload.neverSent(error), !earlierUncertain { self.queue.setOrigin(next.id) { $0.uploadAttempted = false } }
+          // Not stopped: main was not reached. It is tried again.
+          if next.origin?.sendNext == true { self.queue.setSendNowOutcome(next.id, .unreachable) }
+        }
+        self.uploadingRequestID = nil
+        await self.removeAfterUploads()
+        if offline {
+          self.scheduleUploadRetry()
+          break
+        }
+      }
+      self?.uploadTask = nil
+    }
+  }
+
+  private func scheduleUploadRetry() {
+    guard uploadRetry == nil else { return }
+    let delay = uploadRetryDelay
+    uploadRetryDelay = min(uploadRetryDelay * 2, 60)
+    uploadRetry = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+      guard let self else { return }
+      self.uploadRetry = nil
+      self.uploadPending()
+    }
+  }
+
+  /// Removals made while their upload was on the wire: remove them on the
+  /// hub too. Offline, they wait for the next try (scheduleUploadRetry).
+  private func removeAfterUploads() async {
+    for requestID in removeAfterUpload {
+      do {
+        let data = try await queueCall("/conversations/supervisor/queue/\(requestID)", method: "DELETE")
+        removeAfterUpload.remove(requestID)
+        mirrorHub((try? JSONDecoder().decode(QueueEnvelope.self, from: data))?.queue)
+      } catch is HubQueueRefused {
+        removeAfterUpload.remove(requestID)
+      } catch {
+        scheduleUploadRetry()
+        return
+      }
+    }
+  }
+
+  /// Classifies a non-2xx queue HTTP response into a `HubQueueRefused` error.
+  /// Crucially distinguishes a pre-v0.0.118 hub returning generic 404 on
+  /// `/run-parallel` from a real `queue_item_not_found` 404.
+  nonisolated static func queueRefusal(path: String, status: Int, data: Data) -> HubQueueRefused? {
+    if [400, 409, 413, 429].contains(status) {
+      let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+      if HubQueueRefused.isLegacyFourImageRejection(code: refusal?.error, message: refusal?.message) {
+        return HubQueueRefused(
+          code: HubQueueRefused.imageLimitHubOutdatedCode,
+          message: HubQueueRefused.imageLimitHubOutdatedMessage
+        )
+      }
+      if status == 413 {
+        let fallback = refusal?.message ?? "Attached images exceed this server's upload limit. If you attached more than 4 images, update your main host to v0.0.118+ or switch to an updated server."
+        return HubQueueRefused(code: refusal?.error ?? "payload_too_large", message: fallback)
+      }
+      return HubQueueRefused(code: refusal?.error ?? "status_\(status)", message: refusal?.message)
+    }
+    if status == 404 {
+      let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+      let rawBody = String(data: data, encoding: .utf8) ?? ""
+      let isMissingQueueItem = refusal?.error == "queue_item_not_found"
+        || rawBody.localizedCaseInsensitiveContains("queue_item_not_found")
+      if path.hasSuffix("/run-parallel") {
+        if isMissingQueueItem {
+          return HubQueueRefused(code: "already_sent", message: refusal?.message)
+        }
+        return HubQueueRefused(
+          code: HubQueueRefused.parallelHubOutdatedCode,
+          message: HubQueueRefused.parallelHubOutdatedMessage
+        )
+      }
+      if isMissingQueueItem {
+        return HubQueueRefused(code: "already_sent", message: refusal?.message)
+      }
+    }
+    return nil
+  }
+
+  /// Surfaces a clear actionable error when an older Hub (e.g. pre-v0.0.118)
+  /// rejects >4 images or oversized image batches on `/message`.
+  nonisolated static func attachmentRejectionError(status: Int, data: Data, hasAttachments: Bool) -> Error? {
+    guard hasAttachments, status == 400 || status == 413 else { return nil }
+    let refusal = try? JSONDecoder().decode(QueueRefusalBody.self, from: data)
+    let rawMessage = refusal?.message ?? AppState.extractErrorMessage(data)
+    if HubQueueRefused.isLegacyFourImageRejection(code: refusal?.error, message: rawMessage) {
+      return NSError(domain: "OpenAGI", code: status, userInfo: [
+        NSLocalizedDescriptionKey: HubQueueRefused.imageLimitHubOutdatedMessage
+      ])
+    }
+    if status == 413 {
+      let detail = rawMessage.isEmpty
+        ? "Attached images exceed this server's upload limit. If you attached more than 4 images, update your main host to v0.0.118+ or switch to an updated server."
+        : rawMessage
+      return NSError(domain: "OpenAGI", code: status, userInfo: [
+        NSLocalizedDescriptionKey: detail
+      ])
+    }
+    return nil
+  }
+
+  /// One hub queue request. A refusal is a HubQueueRefused with the hub's
+  /// own code, never a generic failure.
+  private func queueCall(_ path: String, method: String, body: [String: Any]? = nil, query: String? = nil) async throws -> Data {
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: query.map { "\(path)?\($0)" } ?? path))
+    req.httpMethod = method
+    if let body {
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+    req.timeoutInterval = 20
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    if let refused = Self.queueRefusal(path: path, status: status, data: data) {
+      throw refused
+    }
+    try AppState.ensureOK(response, data)
+    return data
+  }
+
+  func canSendQueuedNow(id: UUID) -> Bool {
+    guard let item = queue.item(id) else { return false }
+    if hubQueueAvailable && (item.origin?.pendingUpload == true || item.origin?.heldBy != nil) { return false }
+    return queue.canSendNow(id)
+  }
+
+  func canRunQueuedInParallel(id: UUID) -> Bool {
+    guard hubQueueAvailable, let item = queue.item(id), queue.editingID != id else { return false }
+    if item.origin?.pendingUpload == true || item.origin?.heldBy != nil { return false }
+    return !parallelRequestingIds.contains(item.requestID)
+  }
+
+  /// Launches a queued message immediately in a parallel Supervisor lane without
+  /// interrupting the currently running primary turn.
+  func runQueuedInParallel(id: UUID) async {
+    guard let item = queue.item(id), isOnHub(item), canRunQueuedInParallel(id: id) else { return }
+    parallelRequestingIds.insert(item.requestID)
+    defer { parallelRequestingIds.remove(item.requestID) }
+    do {
+      let data = try await queueCall("/conversations/supervisor/queue/\(item.requestID)/run-parallel", method: "POST")
+      let envelope = try? JSONDecoder().decode(QueueEnvelope.self, from: data)
+      applyHubQueue(envelope?.queue)
+      await refreshMessages()
+    } catch let refused as HubQueueRefused {
+      queue.setOrigin(id) { $0.error = refused.displayMessage }
+      await refreshMessages()
+    } catch {
+      queue.setOrigin(id) { $0.error = "Couldn't start parallel lane right now." }
+    }
+  }
+
+  /// Launches every eligible queued message in parallel lanes without
+  /// interrupting the currently running primary turn.
+  func runAllQueuedInParallel() async {
+    let eligible = queuedMessages.filter { canRunQueuedInParallel(id: $0.id) }.map(\.id)
+    for id in eligible {
+      await runQueuedInParallel(id: id)
+    }
+  }
+
+  /// Stops one individual parallel lane without disturbing the primary turn.
+  func stopParallelTurn(requestId: String) async {
+    _ = await interruptReply(requestId: requestId)
+    await refreshMessages()
+  }
+
+  /// Live stage/tool summary for a specific running turn (used by parallel lane cards).
+  func progressLine(for requestId: String, now: Date = Date()) -> String {
+    guard let turn = hubTurns.first(where: { $0.requestId == requestId }) else {
+      return "Working in parallel…"
+    }
+    let elapsed: String = {
+      guard let since = turn.runningSince ?? turn.queuedAt else { return "" }
+      let secs = max(0, Int(now.timeIntervalSince(since)))
+      if secs < 60 { return "\(secs)s" }
+      return "\(secs / 60)m \(secs % 60)s"
+    }()
+    let action: String = {
+      if let tool = turn.tool, !tool.isEmpty {
+        return "Using \(tool.replacingOccurrences(of: "_", with: " "))"
+      }
+      switch turn.stage {
+      case "routing", "accepted", "queued": return "Starting"
+      case "thinking": return "Thinking"
+      case "tool": return "Running tool"
+      case "saving": return "Saving reply"
+      default: return "Working"
+      }
+    }()
+    return elapsed.isEmpty ? action : "\(action) · \(elapsed)"
+  }
+
+  /// Moves the item to the front and asks main to stop the running reply.
+  /// It goes next whatever main answers; its row shows what main confirmed.
+  func sendQueuedNow(id: UUID) async {
+    if let item = queue.item(id), isOnHub(item) {
+      // The hub moves it first and stops whatever runs now, on any device.
+      guard canSendQueuedNow(id: id), queue.beginHubSendNow(id) else { return }
+      do {
+        let data = try await queueCall("/conversations/supervisor/queue/\(item.requestID)/send-now", method: "POST")
+        let answer = try JSONDecoder().decode(QueueSendNowAnswer.self, from: data)
+        queue.applyInterrupt(id, outcome: TurnInterruptOutcome.fromServer(status: answer.status, tool: answer.tool))
+        applyHubQueue(answer.queue)
+      } catch let refused as HubQueueRefused {
+        queue.clearSendNow(id)
+        queue.setOrigin(id) { $0.error = refused.displayMessage }
+        await refreshMessages()
+      } catch {
+        queue.applyInterrupt(id, outcome: .unreachable)
+      }
+      return
+    }
+    // The turn main is actually running: one whose stream this Mac lost runs
+    // ahead of anything sent after it, so it is the one to stop.
+    let target = outstandingRequestIds.first ?? runningRequestId
+    switch queue.beginSendNow(id, replyRunning: replyInFlight || !outstandingRequestIds.isEmpty, runningRequestID: target) {
+    case .ignored, .cannotInterrupt:
+      return
+    case .sendNext:
+      drainIfIdle()
+    case .interrupt(let requestId):
+      let outcome = await interruptReply(requestId: requestId)
+      queue.applyInterrupt(id, outcome: outcome)
+      // An outstanding turn that just stopped: learn it now, so the
+      // correction goes at once instead of at the next poll.
+      if !outstandingRequestIds.isEmpty { await refreshMessages() }
+      drainIfIdle()
+    }
+  }
+
+  /// `POST /conversations/supervisor/interrupt`. Never reports a stop main
+  /// did not confirm: no answer is `.unreachable`; a main without the route
+  /// (404/405) is `.unsupported`.
+  private func interruptReply(requestId: String) async -> TurnInterruptOutcome {
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/conversations/supervisor/interrupt"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["requestId": requestId])
+    req.timeoutInterval = 20
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      return Self.interruptOutcome(data: data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+    } catch {
+      return .unreachable
+    }
+  }
+
+  nonisolated static func interruptOutcome(data: Data, status: Int) -> TurnInterruptOutcome {
+    if [404, 405].contains(status) { return .unsupported }
+    guard (200..<300).contains(status),
+          let answer = try? JSONDecoder().decode(SupervisorInterruptAnswer.self, from: data)
+    else { return .unreachable }
+    return TurnInterruptOutcome.fromServer(status: answer.status, tool: answer.tool)
+  }
+
+  /// Sends the queue when nothing is running: after an edit closes, a
+  /// removal, or a Send Now with no reply in flight.
+  private func drainIfIdle() {
+    guard !hubQueueAvailable, !isSending, !queue.isEmpty, !queue.isWaitingOnEdit, outstandingRequestIds.isEmpty else { return }
+    isSending = true
+    Task {
+      defer {
+        isSending = false
+        streamingReplyText = nil
+        progressStage = nil
+        liveTurnSteps = []
+      }
+      await drainQueue()
+    }
+  }
+
+  private func drainQueue() async {
+    // A turn main still runs without this Mac's stream: what waits here goes
+    // when it has ended (settleOutstanding), not behind it on main.
+    while !hubQueueAvailable, outstandingRequestIds.isEmpty, let next = queue.takeNext() {
+      _ = await sendKeepingPending(next.text, focusedCardId: next.payload.focusedCardId,
+                                   attachments: next.payload.attachments, requestId: next.requestID)
+    }
+  }
+
+  /// Where requests go. The app uses the shared session, its daemon and its
+  /// token; tests inject a stubbed session so nothing reaches a real daemon.
+  private let session: URLSession
+  private let baseURLOverride: URL?
+  private let tokenOverride: String?
+  private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
+
+  private init() {
+    session = .shared
+    baseURLOverride = nil
+    tokenOverride = nil
+    preferences = .standard
+    pendingStore = SupervisorPendingQueueStore(url: SupervisorPendingQueueStore.defaultURL)
+    restorePending()
+  }
+
+  /// A separate client for tests: its own session, daemon URL, token and
+  /// preferences, and its own pending-message file (none unless given).
+  init(testSession: URLSession, baseURL: URL, token: String, preferences: UserDefaults = .standard,
+       pendingQueueURL: URL? = nil) {
+    session = testSession
+    baseURLOverride = baseURL
+    tokenOverride = token
+    self.preferences = preferences
+    pendingStore = SupervisorPendingQueueStore(url: pendingQueueURL)
+    restorePending()
+  }
+
+  /// Messages typed before a quit that main never took go back in the
+  /// queue with their turn ids. They go once history has said whether the
+  /// hub keeps the queue (uploadPending) or not (drainIfIdle).
+  private func restorePending() {
+    let saved = pendingStore.load()
+    guard !saved.isEmpty else { return }
+    var restored = queue
+    SupervisorPendingQueueStore.restore(saved, into: &restored)
+    queue = restored
+    savedPending = currentPending()
+  }
+
+  private func currentPending() -> [SupervisorPendingMessage] {
+    var pending = SupervisorPendingQueueStore.pending(queue, hubQueueAvailable: hubQueueAvailable)
+    if let sending = sendingPending, !pending.contains(where: { $0.requestId == sending.requestId }) {
+      pending.insert(sending, at: 0)
+    }
+    return pending
+  }
+
+  private func savePendingIfChanged() {
+    let pending = currentPending()
+    guard pending != savedPending else { return }
+    savedPending = pending
+    pendingStore.save(pending)
+  }
+
+  /// Builds a `POST /message` payload restricted to fields allowlisted by
+  /// `src/hosted-interface.js` (`requestNodeId` gate). Never include client-only
+  /// fields like `metadata`, `channel`, or `agentId` here.
+  nonisolated static func buildMessagePayload(
+    text: String,
+    focusedCardId: String? = nil,
+    attachments: [WorkspaceImageAttachment] = [],
+    includeThread: Bool = true,
+    includeFocusedCard: Bool = true,
+    parallel: Bool? = nil
+  ) -> [String: Any] {
+    var payload: [String: Any] = [
+      "text": text,
+      "from": "mac-supervisor"
+    ]
+    if includeThread {
+      payload["thread"] = "supervisor"
+    }
+    if let parallel {
+      payload["parallel"] = parallel
+    }
+    if includeFocusedCard,
+       let rawCard = focusedCardId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !rawCard.isEmpty,
+       rawCard.range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil {
+      payload["focusedCardId"] = rawCard
+    }
+    if !attachments.isEmpty {
+      payload["attachments"] = attachments.map(\.agentHostPayload)
+    }
+    return payload
+  }
+
+  func refreshAll() async {
+    await withTaskGroup(of: Void.self) { group in
+      group.addTask { await self.refreshMessages() }
+      group.addTask { await self.refreshTasks() }
+      group.addTask { await self.refreshModelSettings() }
+      group.addTask { await self.refreshReasoningEffort() }
+      group.addTask { await self.refreshBudget() }
+    }
+  }
+
+  func refreshBudget() async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/budget"))
+    authed(&req)
+    req.timeoutInterval = 8
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+    } catch {
+      // Non-fatal on older mains or while restarting.
+    }
+  }
+
+  @discardableResult
+  func updateBudget(dailyUsdLimit: Double? = nil, addUsdToday: Double? = nil, resetTodayBonus: Bool = false) async -> Bool {
+    guard !isUpdatingBudget else { return false }
+    isUpdatingBudget = true
+    defer { isUpdatingBudget = false }
+    var body: [String: Any] = [:]
+    if let dailyUsdLimit { body["dailyUsdLimit"] = dailyUsdLimit }
+    if let addUsdToday { body["addUsdToday"] = addUsdToday }
+    if resetTodayBonus { body["resetTodayBonus"] = true }
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/budget"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      if let err = lastError, err.localizedCaseInsensitiveContains("daily budget") {
+        lastError = nil
+      }
+      return true
+    } catch {
+      lastError = error.localizedDescription
+      return false
+    }
+  }
+
+  func refreshModelSettings() async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/settings/models"))
+    authed(&req)
+    req.timeoutInterval = 8
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      let decoded = try JSONDecoder().decode(ModelSettingsResponse.self, from: data)
+      applyModelSettings(decoded)
+    } catch {
+      // Non-fatal while daemon or main restarts.
+    }
+  }
+
+  private func applyModelSettings(_ decoded: ModelSettingsResponse) {
+    modelPreference = decoded.preference ?? "auto"
+    activeProvider = decoded.active?.provider
+    activeModelId = decoded.active?.model
+    claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
+    codexCliAvailable = decoded.providers?.codexCli?.available ?? false
+    chatgptSignedIn = decoded.providers?.chatgpt?.signedIn ?? false
+    anthropicConfigured = decoded.providers?.anthropic?.configured ?? false
+  }
+
+  func selectOpenAIModel(_ modelId: String) async {
+    await selectModelPreference(preference: "openai", modelField: "openaiModel", modelId: modelId)
+  }
+
+  func selectModelPreference(preference: String, modelField: String? = nil, modelId: String? = nil) async {
+    guard !isSwitchingModel else { return }
+    isSwitchingModel = true
+    defer { isSwitchingModel = false }
+    var body: [String: Any] = ["preference": preference]
+    if let modelField, let modelId {
+      body[modelField] = modelId
+    }
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/settings/models"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      let decoded = try JSONDecoder().decode(ModelSettingsResponse.self, from: data)
+      applyModelSettings(decoded)
+      if activeProvider == nil { activeProvider = preference }
+      if activeModelId == nil, let modelId { activeModelId = modelId }
+      lastError = nil
+      await refreshReasoningEffort()
+    } catch {
+      lastError = error.localizedDescription
+    }
+  }
+
+  private struct SupervisorReasoningEffortResponse: Decodable {
+    let supported: Bool?
+    let options: [String]?
+    let effort: String?
+    let sessionOverride: String?
+    let effective: String?
+    let configuredDefault: String?
+    let unavailableReason: String?
+    let reason: String?
+
+    var resolvedEffort: String? {
+      let candidates: [String?] = [effort, sessionOverride, effective, configuredDefault]
+      for candidate in candidates {
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { continue }
+        let lower = trimmed.lowercased()
+        if lower == "provider default" || lower == "default" || lower == "none" { continue }
+        return lower
+      }
+      return nil
+    }
+  }
+
+  private nonisolated static let defaultReasoningEffortOptions: [String] = ["low", "medium", "high", "xhigh"]
+
+  private nonisolated static func isLikelyReasoningCapable(modelId: String?, provider: String?) -> Bool {
+    let m = (modelId ?? "").lowercased()
+    let p = (provider ?? "").lowercased()
+    if m.contains("gpt-5") || m.contains("gpt-6") || m.contains("o1") || m.contains("o3") || m.contains("o4") { return true }
+    if m.contains("claude") || m.contains("opus") || m.contains("sonnet") { return true }
+    if p == "openai" || p == "codex-cli" || p == "chatgpt" || p == "anthropic" || p == "claude-cli" || p.isEmpty { return true }
+    return true
+  }
+
+  func refreshReasoningEffort() async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/reasoning-effort"))
+    authed(&req)
+    req.timeoutInterval = 8
+    do {
+      let (data, response) = try await session.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if (200..<300).contains(code),
+         let decoded = try? JSONDecoder().decode(SupervisorReasoningEffortResponse.self, from: data) {
+        reasoningEffort = decoded.resolvedEffort
+        if let opts = decoded.options, !opts.isEmpty {
+          reasoningEffortOptions = opts
+        } else {
+          reasoningEffortOptions = Self.defaultReasoningEffortOptions
+        }
+        reasoningEffortSupported = decoded.supported ?? Self.isLikelyReasoningCapable(modelId: activeModelId, provider: activeProvider)
+        reasoningEffortUnavailableReason = decoded.unavailableReason ?? decoded.reason
+        return
+      }
+      if code == 404 || code == 405 {
+        reasoningEffortOptions = Self.defaultReasoningEffortOptions
+        reasoningEffortSupported = Self.isLikelyReasoningCapable(modelId: activeModelId, provider: activeProvider)
+        reasoningEffortUnavailableReason = nil
+      }
+    } catch {
+      // Non-fatal on older Hubs or while daemon restarts.
+      if reasoningEffortOptions.isEmpty {
+        reasoningEffortOptions = Self.defaultReasoningEffortOptions
+      }
+    }
+  }
+
+  @discardableResult
+  func setReasoningEffort(_ effort: String) async -> Bool {
+    let clean = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !clean.isEmpty, !isUpdatingReasoningEffort else { return false }
+    isUpdatingReasoningEffort = true
+    defer { isUpdatingReasoningEffort = false }
+
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/reasoning-effort"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["effort": clean])
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      if let decoded = try? JSONDecoder().decode(SupervisorReasoningEffortResponse.self, from: data) {
+        reasoningEffort = decoded.resolvedEffort ?? clean
+        if let opts = decoded.options, !opts.isEmpty {
+          reasoningEffortOptions = opts
+        }
+        reasoningEffortSupported = decoded.supported ?? true
+        reasoningEffortUnavailableReason = decoded.unavailableReason ?? decoded.reason
+      } else {
+        reasoningEffort = clean
+      }
+      lastError = nil
+      return true
+    } catch {
+      lastError = error.localizedDescription
+      return false
+    }
+  }
+
+  func setFleetMode(_ mode: String) async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/mode"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["mode": mode])
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      await FleetConsumer.shared.refresh()
+    } catch {
+      lastError = error.localizedDescription
+    }
+  }
+
+  func setFleetAutoApprove(_ enabled: Bool) async {
+    await setFleetPreferences(["autoApprove": enabled])
+  }
+
+  func setFleetAutoSlices(_ slices: [String: String]) async {
+    await setFleetPreferences(["autoSlices": slices])
+  }
+
+  func setFleetDefaultAgentLocation(_ location: String, host: String? = nil) async {
+    var patch: [String: Any] = ["defaultAgentLocation": location]
+    if let host = host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+      patch["defaultAgentHost"] = host
+    }
+    await setFleetPreferences(patch)
+  }
+
+  func setFleetPreferences(_ patch: [String: Any]) async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/preferences"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: patch)
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      await FleetConsumer.shared.refresh()
+    } catch {
+      lastError = error.localizedDescription
+    }
+  }
+
+  /// The reply's newest streamed text to draw, or nil once the transcript
+  /// already holds this reply (one bubble, never two).
+  var liveReplyText: String? {
+    Self.liveReplyText(streaming: streamingReplyText, messages: messages, baseline: replyBaselineIds, prompt: replyPromptText)
+  }
+
+  nonisolated static func liveReplyText(streaming: String?, messages: [SyncedSupervisorMessage], baseline: Set<String>, prompt: String?) -> String? {
+    guard let text = streaming, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    if replyAlreadyShown(messages: messages, baseline: baseline, prompt: prompt) { return nil }
+    return text
+  }
+
+  /// True only for a new assistant message that directly follows this turn's
+  /// own question. A Quick Ask mirrored in meanwhile, or older history a
+  /// sync brings back, answers something else and leaves the stream showing.
+  nonisolated static func replyAlreadyShown(messages: [SyncedSupervisorMessage], baseline: Set<String>, prompt: String?) -> Bool {
+    let asked = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !asked.isEmpty,
+          let question = messages.lastIndex(where: { $0.role == "user" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == asked })
+    else { return false }
+    for message in messages[(question + 1)...] {
+      if message.role == "user" { return false }
+      if message.role == "assistant" && !baseline.contains(message.id) { return true }
+    }
+    return false
+  }
+
+  private nonisolated static func isOptimisticLocalId(_ id: String) -> Bool {
+    id.hasPrefix("local_") || id.hasPrefix("local_parallel_")
+  }
+
+  private nonisolated static func trimmedMessageText(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private nonisolated static func parseMessageDate(_ raw: String?) -> Date? {
+    guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+    let frac = ISO8601DateFormatter()
+    frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = frac.date(from: s) { return d }
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return plain.date(from: s)
+  }
+
+  private nonisolated static func requestDedupeKey(for msg: SyncedSupervisorMessage) -> String? {
+    guard let raw = msg.requestId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    return "\(msg.role.lowercased())::\(raw)"
+  }
+
+  /// Merges the latest server page onto an already-expanded transcript so
+  /// background refreshes keep earlier pages loaded via `loadEarlierMessages`,
+  /// while strictly stripping superseded optimistic `local_*` / `local_parallel_*`
+  /// bubbles and deduplicating by `id` and `(role, requestId)`.
+  nonisolated static func mergeLatestHistoryPage(
+    existing: [SyncedSupervisorMessage],
+    latestPage: [SyncedSupervisorMessage],
+    preserveOlder: Bool
+  ) -> [SyncedSupervisorMessage] {
+    let confirmedLatest = latestPage.filter { !isOptimisticLocalId($0.id) }
+    var latestRequestKeys = Set<String>()
+    for msg in confirmedLatest {
+      if let key = requestDedupeKey(for: msg) {
+        latestRequestKeys.insert(key)
+      }
+    }
+    let latestUserMessages = confirmedLatest.filter { $0.role == "user" }
+    let latestTailUserTexts = Set(
+      confirmedLatest
+        .suffix(12)
+        .filter { $0.role == "user" }
+        .map { trimmedMessageText($0.text) }
+        .filter { !$0.isEmpty }
+    )
+    let latestAssistantTexts = Set(
+      confirmedLatest
+        .suffix(12)
+        .filter { $0.role == "assistant" }
+        .map { trimmedMessageText($0.text) }
+        .filter { !$0.isEmpty }
+    )
+
+    func isSupersededOptimistic(_ msg: SyncedSupervisorMessage) -> Bool {
+      guard isOptimisticLocalId(msg.id) else { return false }
+      if let reqKey = requestDedupeKey(for: msg), latestRequestKeys.contains(reqKey) {
+        return true
+      }
+      let norm = trimmedMessageText(msg.text)
+      guard !norm.isEmpty else { return false }
+      if msg.role == "user" {
+        if latestTailUserTexts.contains(norm) { return true }
+        let msgDate = parseMessageDate(msg.at)
+        for srv in latestUserMessages where trimmedMessageText(srv.text) == norm {
+          if let d1 = msgDate, let d2 = parseMessageDate(srv.at) {
+            if abs(d1.timeIntervalSince(d2)) <= 300 { return true }
+          } else {
+            return true
+          }
+        }
+      } else if msg.role == "assistant", msg.id.hasPrefix("local_reply_") {
+        if latestAssistantTexts.contains(norm) { return true }
+      }
+      return false
+    }
+
+    let rawMerged: [SyncedSupervisorMessage]
+    if preserveOlder, !existing.isEmpty {
+      if let firstLatest = latestPage.first {
+        let latestIds = Set(latestPage.map(\.id))
+        let cleanedExisting = existing.filter { !isSupersededOptimistic($0) }
+        let prefix: [SyncedSupervisorMessage]
+        if let overlapIdx = cleanedExisting.firstIndex(where: { $0.id == firstLatest.id }) {
+          prefix = cleanedExisting[..<overlapIdx].filter { !latestIds.contains($0.id) }
+        } else {
+          prefix = cleanedExisting.filter { !latestIds.contains($0.id) }
+        }
+        rawMerged = prefix + latestPage
+      } else {
+        rawMerged = existing
+      }
+    } else {
+      rawMerged = latestPage
+    }
+
+    // Final deduplication pass: deduplicate by `id` AND by non-nil `(role, requestId)`,
+    // always preferring confirmed server messages over optimistic `local_*` bubbles.
+    var confirmedReqKeysInMerged = Set<String>()
+    for msg in rawMerged where !isOptimisticLocalId(msg.id) {
+      if let key = requestDedupeKey(for: msg) {
+        confirmedReqKeysInMerged.insert(key)
+      }
+    }
+
+    var seenIds = Set<String>()
+    var seenReqKeys = Set<String>()
+    var deduped: [SyncedSupervisorMessage] = []
+    deduped.reserveCapacity(rawMerged.count)
+
+    for msg in rawMerged {
+      if !seenIds.insert(msg.id).inserted { continue }
+      if let reqKey = requestDedupeKey(for: msg) {
+        if isOptimisticLocalId(msg.id) && confirmedReqKeysInMerged.contains(reqKey) {
+          continue
+        }
+        if !seenReqKeys.insert(reqKey).inserted {
+          continue
+        }
+      }
+      deduped.append(msg)
+    }
+
+    return deduped
+  }
+
+  /// Client/validation 4xx responses prove the hub answered and must never
+  /// mark the Supervisor unreachable.
+  nonisolated static func shouldMarkHubUnreachable(for error: Error) -> Bool {
+    let nsError = error as NSError
+    if nsError.domain == "OpenAGI", (400..<500).contains(nsError.code) {
+      return false
+    }
+    return true
+  }
+
+  func loadEarlierMessages() async {
+    guard !loadingEarlierMessages else { return }
+    guard let cursor = olderCursor ?? messages.first?.id, !cursor.isEmpty else {
+      hasMoreMessages = false
+      return
+    }
+    loadingEarlierMessages = true
+    defer { loadingEarlierMessages = false }
+    let encodedCursor = cursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cursor
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/messages?before=\(encodedCursor)&limit=50"))
+    authed(&req)
+    req.timeoutInterval = 12
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      let decoded = try await Task.detached(priority: .userInitiated) {
+        try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+      }.value
+      let existingIds = Set(messages.map(\.id))
+      let older = decoded.messages.filter { !existingIds.contains($0.id) }
+      if !older.isEmpty {
+        messages = older + messages
+        hasLoadedOlderPages = true
+      }
+      olderCursor = decoded.nextBefore
+      hasMoreMessages = (decoded.nextBefore != nil)
+      hubLink = .reachable(lastSync: Date())
+      if lastError != nil { lastError = nil }
+    } catch {
+      if Self.shouldMarkHubUnreachable(for: error) {
+        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
+        pollWhileTurnsRun()
+      }
+    }
+  }
+
+  func refreshMessages(limit: Int? = nil) async {
+    let effectiveLimit = max(1, min(100, limit ?? messageFetchLimit))
+    if limit != nil {
+      messageFetchLimit = max(messageFetchLimit, effectiveLimit)
+    }
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/messages?limit=\(effectiveLimit)"))
+    authed(&req)
+    req.timeoutInterval = 8
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      let decoded = try await Task.detached(priority: .userInitiated) {
+        try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+      }.value
+      let merged = Self.mergeLatestHistoryPage(
+        existing: messages,
+        latestPage: decoded.messages,
+        preserveOlder: hasLoadedOlderPages
+      )
+      if messages != merged {
+        messages = merged
+      }
+      if !hasLoadedOlderPages {
+        olderCursor = decoded.nextBefore
+        let nextHasMore = decoded.nextBefore != nil || (decoded.messages.count >= effectiveLimit && effectiveLimit < 100)
+        if hasMoreMessages != nextHasMore {
+          hasMoreMessages = nextHasMore
+        }
+      }
+      applyHubQueue(decoded.queue)
+      let nextTurns = (decoded.inFlight ?? []).map(\.progress)
+      if hubTurns != nextTurns {
+        hubTurns = nextTurns
+      }
+      hubLink = .reachable(lastSync: Date())
+      settleOutstanding(decoded)
+      pollWhileTurnsRun()
+      // A main without a hub queue: messages restored after a relaunch (or
+      // left waiting while it was out of reach) go now, one at a time.
+      if !hubQueueAvailable { drainIfIdle() }
+      if lastError != nil { lastError = nil }
+    } catch {
+      // Keep cached transcript cleanly when daemon is restarting, and say
+      // main is out of reach only on transport / 5xx failures (never 4xx).
+      if Self.shouldMarkHubUnreachable(for: error) {
+        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
+        // Retry while main is out of reach, idle conversation included: the
+        // poller's own guard covers "unreachable", so "retrying" is true.
+        pollWhileTurnsRun()
+      }
+    }
+  }
+
+  /// Reads history every few seconds while main runs a turn here, so the
+  /// status line follows it (stage, tool, time) even when this Mac is not
+  /// the one streaming it. `/events` also refreshes on each stage change.
+  private var hubUnreachable: Bool {
+    if case .unreachable = hubLink { return true }
+    return false
+  }
+
+  private func pollWhileTurnsRun() {
+    guard turnPoll == nil, !hubTurns.isEmpty || !outstandingRequestIds.isEmpty || hubUnreachable else { return }
+    turnPoll = Task { [weak self] in
+      while let self, !Task.isCancelled {
+        guard !self.hubTurns.isEmpty || !self.outstandingRequestIds.isEmpty || self.hubUnreachable else { break }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        await self.refreshMessages()
+      }
+      self?.turnPoll = nil
+    }
+  }
+
+  private func recordLiveTurnStep(stage: String, tool: String?) {
+    let cleanStage = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanTool = tool?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveTool = (cleanTool?.isEmpty == false) ? cleanTool : nil
+    guard !cleanStage.isEmpty else { return }
+    // Skip noisy duplicate heartbeats for the exact same running step.
+    if let last = liveTurnSteps.last, last.isRunning, last.stage == cleanStage, last.tool == effectiveTool {
+      return
+    }
+    let now = Date()
+    if !liveTurnSteps.isEmpty, liveTurnSteps[liveTurnSteps.count - 1].finishedAt == nil {
+      liveTurnSteps[liveTurnSteps.count - 1].finishedAt = now
+    }
+    liveTurnSteps.append(SupervisorLiveStep(
+      id: UUID(),
+      stage: cleanStage,
+      tool: effectiveTool,
+      startedAt: now,
+      finishedAt: nil
+    ))
+    if liveTurnSteps.count > 40 {
+      liveTurnSteps.removeFirst(liveTurnSteps.count - 40)
+    }
+  }
+
+  /// What this Mac itself is doing with its latest send.
+  var localTurnPhase: LocalTurnPhase {
+    if replyInFlight { return streamOpened ? .streaming(requestId: runningRequestId, stage: progressStage) : .submitting }
+    if isSending { return .submitting }
+    if let id = outstandingRequestIds.last { return .streamLost(requestId: id, at: streamLostAt[id] ?? Date()) }
+    return .idle
+  }
+
+  /// The line under the conversation: where the current turn stands.
+  func turnStatus(now: Date = Date()) -> SupervisorTurnStatus {
+    SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+  }
+
+  /// What the queued messages wait behind, for the queue's header.
+  func waitingBehindLine(now: Date = Date()) -> String? {
+    let running = hubTurns.first(where: \.isRunning)
+    let text = hubRunning.flatMap { item in item.requestId == running?.requestId ? item.text : nil }
+    return SupervisorTurnStatus.waitingBehind(running, runningText: text, now: now)
+  }
+
+  func refreshTasks() async {
+    func fetchQueue(_ queue: String) async -> [MacTaskItem] {
+      var req = URLRequest(url: AppState.buildURL(
+        base: baseURL,
+        path: "/tasks?queue=\(queue)&limit=100"))
+      authed(&req)
+      req.timeoutInterval = 8
+      do {
+        let (data, response) = try await session.data(for: req)
+        try AppState.ensureOK(response, data)
+        return try await Task.detached(priority: .userInitiated) {
+          try JSONDecoder().decode(TasksListResponse.self, from: data).tasks
+        }.value
+      } catch {
+        return []
+      }
+    }
+
+    async let userTasks = fetchQueue("user")
+    async let agentTasks = fetchQueue("agent")
+    let combined = await (userTasks + agentTasks)
+    guard !combined.isEmpty || tasks.isEmpty else { return }
+    var seen = Set<String>()
+    let deduped = combined.filter { seen.insert($0.id).inserted }
+    let active = deduped.filter { !["done", "completed", "cancelled"].contains($0.status.lowercased()) }
+    let done = deduped
+      .filter { ["done", "completed", "cancelled"].contains($0.status.lowercased()) }
+      .prefix(30)
+    if tasks != active {
+      tasks = active
+    }
+    let nextAll = active + done
+    if allTasks != nextAll {
+      allTasks = nextAll
+    }
+  }
+
+  @discardableResult
+  /// Idle, it sends. While a reply runs (here or on the hub, or messages
+  /// still wait), `parallel == true` (when `override == nil`) dispatches
+  /// alongside the active turn with `parallel: true` in `POST /message`;
+  /// otherwise the preference decides -- Queue message (default) or Send
+  /// immediately -- and `override` is the composer's one-message choice the
+  /// other way ("Send anyway" / "Queue instead").
+  func sendMessage(_ text: String, focusedCardId: String? = nil, attachments: [WorkspaceImageAttachment] = [],
+                   override: BusySendBehavior? = nil, parallel: Bool? = nil) async -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+    if override == nil && isBusy && parallel == true {
+      return await executeParallelMessage(text, focusedCardId: focusedCardId, attachments: attachments, requestId: Self.newRequestId())
+    }
+    let decision = SendDecision.resolve(busy: isBusy, preference: busySendBehavior, override: override)
+    if decision == .sendNext {
+      let id = queue.enqueue(text: text, payload: SupervisorQueuedPayload(focusedCardId: focusedCardId, attachments: attachments),
+                             requestID: Self.newRequestId(),
+                             origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil)
+      if hubQueueAvailable {
+        queue.beginHubSendNow(id)
+        uploadPending()
+      } else {
+        // Main keeps no queue: this Mac's queue, front, then stop the
+        // running reply (or say plainly that it can't be).
+        await sendQueuedNow(id: id)
+      }
+      return true
+    }
+    // Busy, or messages still wait (one is being edited): this one goes
+    // after them, never ahead.
+    if decision == .queue {
+      queue.enqueue(text: text, payload: SupervisorQueuedPayload(focusedCardId: focusedCardId, attachments: attachments),
+                    requestID: Self.newRequestId(),
+                    origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil)
+      if hubQueueAvailable { uploadPending() } else { drainIfIdle() }
+      return true
+    }
+    isSending = true
+    defer {
+      isSending = false
+      streamingReplyText = nil
+      progressStage = nil
+    }
+    let ok = await sendKeepingPending(text, focusedCardId: focusedCardId, attachments: attachments, requestId: Self.newRequestId())
+    await drainQueue()
+    return ok
+  }
+
+  /// Sends a message alongside an active Supervisor turn with `parallel: true`
+  /// in the `POST /message` payload, falling back cleanly if an older hub
+  /// rejects the `parallel` field with HTTP 400 unsupported fields.
+  private func executeParallelMessage(
+    _ text: String,
+    focusedCardId: String?,
+    attachments: [WorkspaceImageAttachment],
+    requestId: String
+  ) async -> Bool {
+    let displayText = Self.wireText(text)
+    let localId = "local_parallel_\(UUID().uuidString)"
+    let optimistic = SyncedSupervisorMessage(
+      id: localId,
+      role: "user",
+      text: displayText,
+      at: ISO8601DateFormatter().string(from: Date()),
+      sourceName: "Mac",
+      sourceNodeId: nil,
+      attachments: nil,
+      localThumbnailData: attachments.map(\.previewData),
+      requestId: requestId,
+      parallelLane: true
+    )
+    messages.append(optimistic)
+
+    let attempts: [(includeParallel: Bool, includeRequestId: Bool)] = [
+      (true, true),
+      (false, true),
+      (false, false)
+    ]
+
+    for (index, attempt) in attempts.enumerated() {
+      var payload = Self.buildMessagePayload(
+        text: displayText,
+        focusedCardId: focusedCardId,
+        attachments: attachments,
+        includeThread: true,
+        includeFocusedCard: true,
+        parallel: attempt.includeParallel ? true : nil
+      )
+      if attempt.includeRequestId {
+        payload["requestId"] = requestId
+      }
+      do {
+        var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/message"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.timeoutInterval = 180
+        authed(&req)
+        let (bytes, response) = try await session.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else { continue }
+        if !(200..<300).contains(http.statusCode) {
+          var errData = Data()
+          for try await byte in bytes {
+            errData.append(byte)
+            if errData.count >= 4096 { break }
+          }
+          if http.statusCode == 400,
+             AppState.extractErrorMessage(errData).localizedCaseInsensitiveContains("unsupported fields"),
+             index + 1 < attempts.count {
+            continue
+          }
+          if let attachmentError = Self.attachmentRejectionError(status: http.statusCode, data: errData, hasAttachments: !attachments.isEmpty) {
+            throw attachmentError
+          }
+          try AppState.ensureOK(response, errData)
+        }
+        // Drain stream frames in background without clobbering primary turn state.
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("text/event-stream") {
+          for try await _ in ServerSentEventParser.lines(of: bytes) {}
+        } else {
+          for try await _ in bytes {}
+        }
+        await refreshMessages()
+        await refreshTasks()
+        return true
+      } catch {
+        if index + 1 < attempts.count { continue }
+        messages.removeAll { $0.id == localId }
+        lastError = error.localizedDescription
+        await refreshMessages()
+        return false
+      }
+    }
+    return false
+  }
+
+  /// The text executeSingleMessage puts on the wire (and shows). A resend
+  /// of the same turn must carry exactly this: main compares it before
+  /// treating a repeat of the id as the same message.
+  /// The focused card id as the first attempt sends it, or nil.
+  nonisolated static func wireCardId(_ raw: String?) -> String? {
+    guard let card = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !card.isEmpty,
+          card.range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil else { return nil }
+    return card
+  }
+
+  nonisolated static func wireText(_ text: String) -> String {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? "Please inspect the attached screenshot(s)." : trimmed
+  }
+
+  /// executeSingleMessage, with the message kept in the pending file until
+  /// its request has ended (main took it, refused it, or it is outstanding).
+  private func sendKeepingPending(_ text: String, focusedCardId: String?, attachments: [WorkspaceImageAttachment],
+                                  requestId: String) async -> Bool {
+    sendingPending = SupervisorPendingQueueStore.message(
+      requestId: requestId, text: Self.wireText(text), focusedCardId: Self.wireCardId(focusedCardId), attachments: attachments,
+      pendingUpload: hubQueueAvailable, uploadAttempted: true)
+    savePendingIfChanged()
+    defer {
+      if sendingPending?.requestId == requestId { sendingPending = nil }
+      savePendingIfChanged()
+    }
+    return await executeSingleMessage(text, focusedCardId: focusedCardId, attachments: attachments, requestId: requestId)
+  }
+
+  private func executeSingleMessage(_ text: String, focusedCardId: String? = nil, attachments: [WorkspaceImageAttachment] = [],
+                                    requestId: String) async -> Bool {
+    let previousAssistantIds = Set(messages.filter { $0.role == "assistant" }.map(\.id))
+    replyBaselineIds = previousAssistantIds
+    lastError = nil
+    streamingReplyText = nil
+    progressStage = "queued"
+    liveTurnSteps = []
+
+    let displayText = Self.wireText(text)
+    replyPromptText = displayText
+    let localId = "local_\(UUID().uuidString)"
+    let optimistic = SyncedSupervisorMessage(
+      id: localId,
+      role: "user",
+      text: displayText,
+      at: ISO8601DateFormatter().string(from: Date()),
+      sourceName: "Mac",
+      sourceNodeId: nil,
+      attachments: nil,
+      localThumbnailData: attachments.map(\.previewData),
+      requestId: requestId
+    )
+    messages.append(optimistic)
+
+    let hasValidCardId = focusedCardId?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil
+
+    // Every rejection below is a 400 during validation, before the turn
+    // runs, so trying again with fewer fields cannot send twice. The turn id
+    // goes first: a main older than turn ids still gets the shared thread.
+    var attempts: [(includeThread: Bool, includeFocusedCard: Bool, includeRequestId: Bool)] = [(true, true, true), (true, true, false)]
+    if hasValidCardId {
+      attempts.append((true, false, false))
+    }
+    attempts.append((false, false, false))
+
+    do {
+      var replyText: String? = nil
+      for (index, attempt) in attempts.enumerated() {
+        do {
+          var payload = Self.buildMessagePayload(
+            text: displayText,
+            focusedCardId: focusedCardId,
+            attachments: attachments,
+            includeThread: attempt.includeThread,
+            includeFocusedCard: attempt.includeFocusedCard
+          )
+          if attempt.includeRequestId {
+            payload["requestId"] = requestId
+          } else if sendingPending?.requestId == requestId {
+            // A main older than turn ids can't tell a resend from a new
+            // message, so this attempt must never be replayed after a
+            // relaunch: it leaves the pending file before it goes.
+            sendingPending = nil
+            savePendingIfChanged()
+          }
+          replyText = try await streamTracked(payload: payload, requestId: attempt.includeRequestId ? requestId : nil)
+          break
+        } catch is UnsupportedFieldsError {
+          if index == attempts.count - 1 {
+            throw NSError(domain: "OpenAGI", code: 400, userInfo: [
+              NSLocalizedDescriptionKey: "HTTP 400: node message contains unsupported fields"
+            ])
+          }
+          continue
+        }
+      }
+      // A sync during the stream may already have brought the saved reply.
+      if let reply = replyText?.trimmingCharacters(in: .whitespacesAndNewlines), !reply.isEmpty,
+         !Self.replyAlreadyShown(messages: messages, baseline: previousAssistantIds, prompt: displayText) {
+        messages.append(SyncedSupervisorMessage(
+          id: "local_reply_\(UUID().uuidString)",
+          role: "assistant",
+          text: reply,
+          at: ISO8601DateFormatter().string(from: Date()),
+          sourceName: nil,
+          sourceNodeId: nil,
+          attachments: nil
+        ))
+      }
+      await refreshMessages()
+      await refreshTasks()
+      return true
+    } catch is SupervisorReplyInterrupted {
+      // Send Now stopped this reply. Main stored the question and a
+      // "Stopped" line; show those, not an error.
+      await refreshMessages()
+      if messages.contains(where: { $0.id != localId && $0.role == "user" && $0.text == displayText }) {
+        messages.removeAll { $0.id == localId }
+      }
+      lastError = nil
+      return true
+    } catch {
+      await refreshMessages()
+      let persistedAssistantReply = messages.contains {
+        $0.role == "assistant" && !previousAssistantIds.contains($0.id)
+      }
+      if persistedAssistantReply {
+        messages.removeAll { $0.id == localId }
+        lastError = nil
+        await refreshTasks()
+        return true
+      }
+      messages.removeAll { $0.id == localId }
+      lastError = outstandingRequestIds.contains(requestId)
+        ? "Lost the connection to this reply. Main is still working on it; it will appear here when it finishes."
+        : error.localizedDescription
+      return false
+    }
+  }
+
+  /// Marks the reply as running (and interruptible by its turn id) for
+  /// exactly as long as its stream is open.
+  private func streamTracked(payload: [String: Any], requestId: String?) async throws -> String? {
+    replyInFlight = true
+    runningRequestId = requestId
+    streamOpened = false
+    defer {
+      replyInFlight = false
+      runningRequestId = nil
+    }
+    do {
+      return try await performStreamedMessage(payload: payload)
+    } catch is SupervisorReplyInterrupted {
+      throw SupervisorReplyInterrupted()
+    } catch let error as NSError where error.domain == "OpenAGI.Agent" {
+      // Main said how the turn ended (a failure frame): nothing outstanding.
+      throw error
+    } catch {
+      // The stream went before main's last word: main keeps running the
+      // turn. Remember it until history shows how it ended.
+      if let requestId, streamOpened, !outstandingRequestIds.contains(requestId) {
+        outstandingRequestIds.append(requestId)
+        streamLostAt[requestId] = Date()
+        pollOutstanding()
+      }
+      throw error
+    }
+  }
+
+  /// Checks history while a turn is outstanding (`/events` also refreshes).
+  private func pollOutstanding() {
+    guard outstandingPoll == nil else { return }
+    outstandingPoll = Task { [weak self] in
+      while let self, !self.outstandingRequestIds.isEmpty, !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        await self.refreshMessages()
+      }
+      self?.outstandingPoll = nil
+    }
+  }
+
+  /// A turn is no longer outstanding once main stored its reply (or its
+  /// stop/failure record), or no longer lists it as running.
+  private func settleOutstanding(_ history: SyncedHistoryResponse) {
+    guard !outstandingRequestIds.isEmpty else { return }
+    let answered = Set(history.messages.filter { $0.role == "assistant" }.compactMap(\.requestId))
+    let running = history.inFlight.map { Set($0.map(\.requestId)) }
+    defer { streamLostAt = streamLostAt.filter { outstandingRequestIds.contains($0.key) } }
+    outstandingRequestIds.removeAll { id in
+      answered.contains(id) || (running.map { !$0.contains(id) } ?? false)
+    }
+    if outstandingRequestIds.isEmpty { drainIfIdle() }
+  }
+
+  private func performStreamedMessage(payload: [String: Any]) async throws -> String? {
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/message"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+    req.timeoutInterval = 180
+    authed(&req)
+
+    let (bytes, response) = try await session.bytes(for: req)
+    guard let http = response as? HTTPURLResponse else {
+      throw NSError(domain: "OpenAGI.Transport", code: -1, userInfo: [
+        NSLocalizedDescriptionKey: "The daemon returned an invalid response."
+      ])
+    }
+
+    if !(200..<300).contains(http.statusCode) {
+      var errData = Data()
+      for try await byte in bytes {
+        errData.append(byte)
+        if errData.count >= 4096 { break }
+      }
+      if http.statusCode == 400,
+         AppState.extractErrorMessage(errData).localizedCaseInsensitiveContains("unsupported fields") {
+        throw UnsupportedFieldsError()
+      }
+      if let attachmentError = Self.attachmentRejectionError(status: http.statusCode, data: errData, hasAttachments: payload["attachments"] != nil) {
+        throw attachmentError
+      }
+      try AppState.ensureOK(response, errData)
+      return nil
+    }
+
+    let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+    if !contentType.contains("text/event-stream") {
+      var data = Data()
+      for try await byte in bytes { data.append(byte) }
+      try AppState.ensureOK(response, data)
+      let decoded = try JSONDecoder().decode(AppState.MessageReply.self, from: data)
+      return decoded.reply
+    }
+
+    // Main answered with its event stream: the turn is now main's to run,
+    // whether or not this connection lasts.
+    streamOpened = true
+    if hubUnreachable {
+      hubLink = .reachable(lastSync: Date())
+    }
+    var parser = ServerSentEventParser()
+    for try await line in ServerSentEventParser.lines(of: bytes) {
+      guard let event = parser.consume(line: line) else { continue }
+      let data = Data(event.data.utf8)
+      switch event.name {
+      case "status", "heartbeat":
+        if hubUnreachable {
+          hubLink = .reachable(lastSync: Date())
+        }
+        if let status = try? JSONDecoder().decode(SupervisorStreamStatus.self, from: data),
+           let stage = status.stage, !stage.isEmpty {
+          progressStage = stage
+          recordLiveTurnStep(stage: stage, tool: status.tool)
+        }
+      case "delta":
+        if hubUnreachable {
+          hubLink = .reachable(lastSync: Date())
+        }
+        if let delta = try? JSONDecoder().decode(SupervisorStreamDelta.self, from: data),
+           !delta.text.isEmpty {
+          streamingReplyText = delta.reset == true ? delta.text : (streamingReplyText ?? "") + delta.text
+        }
+      case "final":
+        if hubUnreachable {
+          hubLink = .reachable(lastSync: Date())
+        }
+        let decoded = try? JSONDecoder().decode(AppState.MessageReply.self, from: data)
+        if let reply = decoded?.reply, !reply.isEmpty {
+          streamingReplyText = reply
+        }
+        return decoded?.reply ?? streamingReplyText
+      case "failure":
+        let failure = try? JSONDecoder().decode(SupervisorStreamFailure.self, from: data)
+        // Stopped by Send Now, or taken out of the hub's queue: main stored
+        // or showed the outcome; not an error.
+        if failure?.code == "stopped" || failure?.code == "removed" { throw SupervisorReplyInterrupted() }
+        let message = failure?.error ?? "Supervisor could not complete that request."
+        throw NSError(domain: "OpenAGI.Agent", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+      default:
+        continue
+      }
+    }
+
+    if let trailing = parser.finish(),
+       trailing.name == "reply",
+       let data = trailing.data.data(using: .utf8),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let text = (json["reply"] as? String) ?? (json["text"] as? String),
+       !text.isEmpty {
+      return text
+    }
+
+    // Ended without its final frame: main may still be running the turn,
+    // so partial text is not a finished reply. streamTracked keeps the turn
+    // outstanding and the queue waits until history says how it ended,
+    // instead of sending the next message behind it.
+    throw NSError(domain: "OpenAGI.Transport", code: -1, userInfo: [
+      NSLocalizedDescriptionKey: "The connection ended before completion was confirmed."
+    ])
+  }
+
+  func appendMirror(userText: String, assistantText: String) async {
+    let u = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let a = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !u.isEmpty || !a.isEmpty else { return }
+    var batch: [[String: Any]] = []
+    if !u.isEmpty {
+      batch.append(["id": "mac_\(UUID().uuidString)", "role": "user", "text": u])
+    }
+    if !a.isEmpty {
+      batch.append(["id": "mac_\(UUID().uuidString)", "role": "assistant", "text": a])
+    }
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/append"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: [
+      "sourceName": "Mac",
+      "messages": batch
+    ])
+    req.timeoutInterval = 8
+    authed(&req)
+    _ = try? await session.data(for: req)
+    await refreshMessages()
+  }
+
+  func createTask(title: String) async {
+    await createBoardTask(title: title, startSession: false)
+  }
+
+  @discardableResult
+  func createBoardTask(
+    title: String,
+    description: String = "",
+    project: String? = nil,
+    subchannel: String? = nil,
+    labels: [String] = [],
+    startSession: Bool = false,
+    workspace: String? = nil,
+    cwd: String? = nil,
+    model: String? = nil,
+    effort: String? = nil
+  ) async -> Bool {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    lastError = nil
+
+    if startSession {
+      var body: [String: Any] = [
+        "title": trimmed,
+        "prompt": description.isEmpty ? trimmed : description
+      ]
+      if !description.isEmpty { body["description"] = description }
+      if let project, !project.isEmpty { body["project"] = project }
+      if let subchannel, !subchannel.isEmpty { body["subchannel"] = subchannel }
+      if !labels.isEmpty { body["labels"] = labels }
+      if let workspace, !workspace.isEmpty { body["workspace"] = workspace }
+      if let cwd, !cwd.isEmpty { body["cwd"] = cwd }
+      if let model, !model.isEmpty { body["model"] = model }
+      if let effort, !effort.isEmpty { body["effort"] = effort }
+
+      var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/fleet/api/tasks/claim"))
+      req.httpMethod = "POST"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+      req.timeoutInterval = 45
+      authed(&req)
+      do {
+        let (data, response) = try await session.data(for: req)
+        try AppState.ensureOK(response, data)
+        await refreshTasks()
+        await FleetConsumer.shared.refresh()
+        return true
+      } catch {
+        lastError = error.localizedDescription
+        return false
+      }
+    }
+
+    var body: [String: Any] = [
+      "title": trimmed,
+      "queue": "user",
+      "source": "supervisor"
+    ]
+    if !description.isEmpty { body["description"] = description }
+    if let project, !project.isEmpty { body["project"] = project }
+    if let subchannel, !subchannel.isEmpty { body["subchannel"] = subchannel }
+    if !labels.isEmpty { body["labels"] = labels }
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/tasks"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      await refreshTasks()
+      return true
+    } catch {
+      lastError = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult
+  func claimTaskInPaseo(
+    _ task: MacTaskItem,
+    workspace: String? = nil,
+    model: String? = nil,
+    effort: String? = nil
+  ) async -> String? {
+    lastError = nil
+    var body: [String: Any] = ["taskId": task.id]
+    if let ws = workspace ?? task.sourceMeta?.project, !ws.isEmpty { body["workspace"] = ws }
+    if let proj = task.sourceMeta?.project, !proj.isEmpty { body["project"] = proj }
+    if let sub = task.sourceMeta?.subchannel, !sub.isEmpty { body["subchannel"] = sub }
+    if let model, !model.isEmpty { body["model"] = model }
+    if let effort, !effort.isEmpty { body["effort"] = effort }
+
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/fleet/api/tasks/claim"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    req.timeoutInterval = 45
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      await refreshTasks()
+      await FleetConsumer.shared.refresh()
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let sess = obj["session"] as? [String: Any],
+         let key = sess["key"] as? String {
+        return key
+      }
+      return nil
+    } catch {
+      lastError = error.localizedDescription
+      return nil
+    }
+  }
+
+  func completeTask(_ id: String) async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/tasks/\(id)/complete"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = Data("{}".utf8)
+    authed(&req)
+    _ = try? await session.data(for: req)
+    await refreshTasks()
+  }
+
+  private func authed(_ req: inout URLRequest) {
+    if let token = tokenOverride ?? AppState.shared.authToken(), !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+    req.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
+  }
+}

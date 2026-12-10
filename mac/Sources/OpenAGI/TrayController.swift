@@ -1,17 +1,18 @@
+import SupervisorChannelsKit
 import SwiftUI
 
 struct TrayLabel: View {
   @ObservedObject var state: AppState
+  @ObservedObject private var onCall = SupervisorOnCall.shared
 
   var body: some View {
     HStack(spacing: 2) {
-      if let nsImage = TrayLabel.menuIcon {
-        // NSImage marked isTemplate=true — macOS auto-recolors based on
-        // dark/light menu bar tint, matching SF Symbol behavior.
-        Image(nsImage: nsImage)
-      } else {
-        // Fallback only fires if MenuIcon.png is missing from the bundle.
-        Image(systemName: "circle.dotted").renderingMode(.template)
+      // Vector, drawn at the menu bar's backing scale; a template image, so
+      // macOS tints it for light/dark menu bars like an SF Symbol.
+      Image(nsImage: TrayLabel.menuIcon)
+      if onCall.enabled {
+        Image(systemName: onCall.statusIcon)
+          .accessibilityLabel("Supervisor On Call: \(onCall.status)")
       }
       // Tiny status dot to the right when something needs attention.
       switch state.status {
@@ -25,20 +26,13 @@ struct TrayLabel: View {
     }
   }
 
-  // Loaded once from the bundle; the size has to be set explicitly so the
-  // menu bar gives it the standard ~18pt height instead of the source size.
-  private static let menuIcon: NSImage? = {
-    guard let url = Bundle.main.url(forResource: "MenuIcon", withExtension: "png"),
-          let img = NSImage(contentsOf: url) else { return nil }
-    img.isTemplate = true
-    // Source is auto-cropped during build, so the full box is glyph.
-    img.size = NSSize(width: 26, height: 26)
-    return img
-  }()
+  private static let menuIcon = MenuBarIcon.makeImage()
 }
 
 struct TrayMenu: View {
   @ObservedObject var state: AppState
+  @ObservedObject private var onCall = SupervisorOnCall.shared
+  @AppStorage(BusySendBehavior.defaultsKey) private var busySendBehavior = BusySendBehavior.default.rawValue
   // Observe CaptureSettings.shared so the Capture submenu re-renders when
   // `enabled` or `pausedUntil` flips — otherwise after Disable the label
   // stays "Disable capture" until the menu is reopened.
@@ -60,6 +54,13 @@ struct TrayMenu: View {
   var body: some View {
     Group {
       headerSection
+      if onCall.enabled {
+        Divider()
+        Text("Supervisor On Call · \(onCall.status)")
+        Button(onCall.muted ? "Unmute Supervisor" : "Mute Supervisor") { onCall.toggleMute() }
+        Button("End On Call") { onCall.end() }
+        Button("Open Supervisor Chat…") { SupervisorWindowController.shared.show(channel: .general) }
+      }
       Divider()
       outreachSection
       tasksSection
@@ -235,6 +236,13 @@ struct TrayMenu: View {
       // force: the button replaces an adopted bundle-owned listener. A
       // terminal-managed listener is preserved and explained instead.
       Button(restartLabel) { restartDaemon() }
+      Button("Open Supervisor Workspace…") { SupervisorWindowController.shared.show() }
+      // Supervisor chat: what Send does while a reply runs (this Mac).
+      Picker("While Supervisor replies", selection: $busySendBehavior) {
+        ForEach(BusySendBehavior.allCases) { behavior in
+          Text(behavior.title).tag(behavior.rawValue)
+        }
+      }
       Button("Open dashboard…") { state.openDashboard() }
       Button("Connect a phone…") { openPhonePairing() }
       Button("Open health audit…") { state.openDashboard(path: "/?tab=health") }
@@ -333,6 +341,10 @@ struct TrayMenu: View {
       Toggle("Enable Quick Ask", isOn: Binding(
         get: { OverlayController.isEnabled },
         set: { OverlayController.setEnabled($0) }
+      ))
+      Toggle("Show in Dock", isOn: Binding(
+        get: { state.showsInDock },
+        set: { state.setShowsInDock($0) }
       ))
       Toggle("Open at Login", isOn: Binding(
         get: { LoginItem.isEnabled },

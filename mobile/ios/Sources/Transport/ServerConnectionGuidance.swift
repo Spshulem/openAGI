@@ -13,7 +13,7 @@ enum ServerConnectionGuidance {
             case .mainConnection(let issue): return "\(issue.message) \(kept)"
             case .notFound: return "The server responded but doesn't support this connection request. Update OpenAGI on the server, then retry your saved pairing. \(kept)"
             case .transport(let underlying): return "\(PairingConnectionFailure.detail(for: underlying, server: server)) \(kept) No new code is needed for a network interruption."
-            case .server(let code): return "The server responded with error \(code). Try again after checking OpenAGI on the server. \(kept)"
+            case .server(let code, _): return "The server responded with error \(code). Try again after checking OpenAGI on the server. \(kept)"
             default: return "The server responded, but the connection couldn't be verified. \(kept) Try again after checking OpenAGI on the server."
             }
         }

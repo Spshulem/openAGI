@@ -24,8 +24,11 @@ export const PUSH_TIMING = Object.freeze({
   staleAfterMs: 30 * 60_000
 });
 
-const EVENTS = ["fleet", "outreach", "outreach-resolved"];
-const GROUPS = ["you", "working", "waiting"];
+// The pending-action pair covers queued approvals; a chat card is announced
+// to nobody, so PendingActionStore.watch reports it instead.
+const EVENTS = ["fleet", "outreach", "outreach-resolved", "pending-action", "pending-action-resolved"];
+// Attention first; a blocked session must not disappear from the overview.
+const GROUPS = ["you", "blocked", "working", "waiting"];
 const ROWS_MAX = 3;
 const ROW_TITLE_MAX = 60;
 const WAITING_ON_MAX = 40;
@@ -36,12 +39,17 @@ const ALERT_FALLBACK_TITLE = "Needs you";
 // Same as Android's SupervisorAlerts.MAX_POSTS_PER_CHECK: a backlog drains
 // over the following passes instead of five-plus pings at once.
 const ALERTS_PER_PASS = 5;
-// Same filter as Android: "dismiss" is the separate dismissal, and "open
-// thread" asks for the agent's own app, so posting either answers nothing.
-const NON_ACTIONS = new Set(["dismiss", "open thread"]);
+// Same filter as Android: "dismiss" is the separate dismissal, "open thread"
+// asks for the agent's own app, and "answer question" needs typed text (the
+// Reply field), so posting any of them as a button answers nothing.
+const NON_ACTIONS = new Set(["dismiss", "open thread", "answer question"]);
+const APPROVAL_SUMMARY_MAX = 220;
 // A backlog over the cap drains on a follow-up pass this long after.
 const ALERT_BACKLOG_MS = 30_000;
 const RETRY_MS = 30_000;
+const OUTCOMES_READ_MS = 60_000;
+// After a failed outcome read: try again, backing off to at most this.
+const OUTCOMES_RETRY_MAX_MS = 10 * 60_000;
 // The relay will not take this pass again; the phone must mint a new one.
 const RENEW_ERRORS = new Set(["bad_pass", "pass_expired", "pass_revoked"]);
 const SEALED_MAX = 3000;
@@ -62,18 +70,22 @@ const isoOrNull = (value) => (typeof value === "string" && Number.isFinite(Date.
 const sinceMs = (row) => (row.since ? Date.parse(row.since) : -Infinity);
 
 /// The activity plaintext (kind "activity") from FleetSupervisor.getState().
-/// Active means a thread whose watch group is you, working or waiting.
+/// Counts are disjoint session counts, not a count of questions.
 export function buildActivity(state, now = new Date()) {
   const threads = Array.isArray(state?.snapshot?.threads) ? state.snapshot.threads : [];
-  const counts = { you: 0, working: 0, waiting: 0 };
+  const counts = { you: 0, working: 0, waiting: 0, blocked: 0 };
   const rows = [];
+  const seen = new Set();
   for (const thread of threads) {
     const group = thread?.watch?.group;
     if (!GROUPS.includes(group)) continue;
-    counts[group] += 1;
     const key = typeof thread.key === "string" ? thread.key : "";
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    counts[group] += 1;
     const title = (typeof thread.title === "string" ? thread.title.trim() : "") || key || "Untitled";
-    const waitingOn = typeof thread.watch.waitingOn === "string" ? thread.watch.waitingOn.trim() : "";
+    const reason = thread.watch.waitingOn || (group === "blocked" ? thread.reason || thread.blockers?.[0] : null);
+    const waitingOn = typeof reason === "string" ? reason.trim() : "";
     rows.push({
       key,
       title: capText(title, ROW_TITLE_MAX),
@@ -89,7 +101,15 @@ export function buildActivity(state, now = new Date()) {
     const y = sinceMs(b);
     return x === y ? 0 : y > x ? 1 : -1;
   });
-  return { at: now.toISOString(), counts, rows: rows.slice(0, ROWS_MAX) };
+  return {
+    at: now.toISOString(), counts, rows: rows.slice(0, ROWS_MAX),
+    // Sending a push does not mean the underlying scan is fresh.
+    observedAt: isoOrNull(state?.snapshot?.at) ?? isoOrNull(state?.lastTickAt),
+    // An unreachable Paseo host is not a sourceErrors entry: its prefix is
+    // listed and its previous rows are carried forward as if current.
+    partial: Boolean(state?.lastError) || Object.values(state?.snapshot?.sourceErrors ?? {}).some(Boolean)
+      || (Array.isArray(state?.snapshot?.unknownPrefixes) && state.snapshot.unknownPrefixes.length > 0)
+  };
 }
 
 export function alertOptions(options) {
@@ -99,9 +119,59 @@ export function alertOptions(options) {
   return [...new Set(kept)].slice(0, ALERT_OPTIONS_MAX);
 }
 
+/// Whether POST /fleet/api/questions/:id takes { reply } for this question
+/// (src/fleet/routes.js): the agent's own ask, or a suggestion whose "Answer
+/// question" carries the text as its clarification.
+export function acceptsReply(question) {
+  if (question?.canReply === true) return true;
+  return question?.kind === "suggestion" && Array.isArray(question.options) && question.options.includes("Answer question");
+}
+
 /// The alert plaintext (kind "alert") for one open question. Options pass
 /// through untouched: the answer route accepts only an exact option string.
-export function buildAlert(question) {
+/// canReply asks the phone for a Reply text field.
+export const PRIVATE_ALERT = Object.freeze({ title: "Supervisor needs you", body: "Open OpenAGI to review it." });
+export const PRIVATE_OUTCOME = Object.freeze({ title: "Finished and verified", body: "Open OpenAGI to see what finished." });
+export const OUTCOME_PREFIX = "outcome:";
+
+/// Active Work items whose outcome is verified done, oldest first (the order
+/// their alerts go out in).
+export function verifiedOutcomes(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((it) => it && typeof it.id === "string" && it.id && it.outcomeVerified === true
+      && (it.state === "done" || it.followThroughState === "done") && Number.isFinite(Date.parse(it.verifiedAt ?? "")))
+    .sort((a, b) => (Date.parse(a.verifiedAt) - Date.parse(b.verifiedAt)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+const OUTCOMES_WINDOW = 60;
+
+/// A verified outcome as an alert plaintext (envelope kind "alert", so the
+/// relay is unchanged). `outcome: true` and the "outcome:" id tell a new app
+/// to show it with no buttons and open the catch-up; an older app would show
+/// a plain alert, but older apps never register outcomes: true.
+export function buildOutcomeAlert(item, { previews = "private" } = {}) {
+  const questionId = `${OUTCOME_PREFIX}${item.id}`;
+  if (previews !== "full") return { questionId, ...PRIVATE_OUTCOME, options: [], threadKey: null, canReply: false, private: true, outcome: true };
+  const goal = typeof item.goal === "string" ? item.goal.trim() : "";
+  const evidence = (Array.isArray(item.evidenceLinks) ? item.evidenceLinks : []).find((e) => e?.ref || e?.url);
+  const by = item.verifiedBy === "owner" ? "Confirmed by you" : "Verified";
+  return {
+    questionId,
+    title: capText(goal ? `Done: ${goal}` : "Finished and verified", ALERT_TITLE_MAX),
+    body: capText([by, item.prRef ?? evidence?.ref ?? null].filter(Boolean).join(" · "), ALERT_BODY_MAX),
+    options: [],
+    threadKey: null,
+    canReply: false,
+    outcome: true
+  };
+}
+export const PRIVATE_APPROVAL = "An action is waiting for your approval. Open OpenAGI to review it.";
+
+/// previews "private" (the default) sends no card text, options or thread:
+/// a lock screen, or glasses mirroring phone notifications, shows only that
+/// the Supervisor needs the owner. The id still opens the exact item.
+export function buildAlert(question, { previews = "private" } = {}) {
+  if (previews !== "full") return { questionId: question.id, ...PRIVATE_ALERT, options: [], threadKey: null, canReply: false, private: true };
   const title = typeof question?.title === "string" ? question.title.trim() : "";
   const body = typeof question?.body === "string" ? question.body.trim() : "";
   return {
@@ -109,29 +179,53 @@ export function buildAlert(question) {
     title: capText(title || ALERT_FALLBACK_TITLE, ALERT_TITLE_MAX),
     body: capText(body, ALERT_BODY_MAX),
     options: alertOptions(question.options),
-    threadKey: typeof question.threadKey === "string" ? question.threadKey : null
+    threadKey: typeof question.threadKey === "string" ? question.threadKey : null,
+    canReply: acceptsReply(question)
   };
 }
 
-// What decides "content changed": everything but the timestamp.
+/// A pending action the owner has to decide: a queued approval or a chat
+/// card's spoken code. An owner-mode record already ran on the owner's word.
+export function approvalNeedsOwner(action) {
+  return typeof action?.id === "string" && Boolean(action.id) && action.status === "pending" && action.mode !== "owner";
+}
+
+/// The approval plaintext (kind "approval"). The phone shows it with Approve
+/// and Deny, and both go through the same authenticated approve/deny routes
+/// as its Inbox; nothing in here authorizes anything.
+export function buildApproval(action, { previews = "private" } = {}) {
+  const summary = typeof action?.summary === "string" ? action.summary.trim() : "";
+  const tool = typeof action?.toolName === "string" && action.toolName ? action.toolName : "a tool";
+  return {
+    actionId: action.id,
+    summary: previews === "full" ? capText(summary || `Run ${tool}`, APPROVAL_SUMMARY_MAX) : PRIVATE_APPROVAL,
+    code: typeof action.confirmCode === "string" && action.confirmCode ? action.confirmCode : null
+  };
+}
+
+// A new scan refreshes the stale deadline even if no session changed group.
+// The delivery timestamp alone never causes another push.
 const contentHash = (activity) =>
-  crypto.createHash("sha256").update(JSON.stringify({ counts: activity.counts, rows: activity.rows })).digest("hex");
-const activeCount = (activity) => activity.counts.you + activity.counts.working + activity.counts.waiting;
+  crypto.createHash("sha256").update(JSON.stringify({ counts: activity.counts, rows: activity.rows, observedAt: activity.observedAt, partial: activity.partial })).digest("hex");
+const activeCount = (activity) => Object.values(activity.counts).reduce((sum, count) => sum + count, 0);
 
 export class MobilePush {
   constructor({
     store,
-    supervisor,
+    supervisor = null,
+    pendingActions = null,
     events = null,
     relayUrl = PUSH_RELAY_DEFAULT,
     fetch = globalThis.fetch,
-    now = () => Date.now(),
+    // The supervisor's clock when it has one (tests pin it), else the wall clock.
+    now = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now()),
     timers = { setTimeout, clearTimeout },
     timing = PUSH_TIMING,
     log = (line) => console.warn(line)
   }) {
     this.store = store;
     this.supervisor = supervisor;
+    this.pendingActions = pendingActions;
     this.events = events;
     this.relayUrl = String(relayUrl || PUSH_RELAY_DEFAULT).replace(/\/+$/, "");
     this.fetch = fetch;
@@ -147,6 +241,7 @@ export class MobilePush {
     this.reported = new Set();
     this.listener = () => this.changed();
     this.subscribed = false;
+    this.unwatch = null;
     this.stopped = false;
     this.debounceTimer = null;
     this.wakeTimer = null;
@@ -156,6 +251,7 @@ export class MobilePush {
 
   start() {
     this.stopped = false;
+    if (!this.unwatch && typeof this.pendingActions?.watch === "function") this.unwatch = this.pendingActions.watch(this.listener);
     if (this.subscribed || !this.events?.on) return;
     for (const name of EVENTS) this.events.on(name, this.listener);
     this.subscribed = true;
@@ -163,12 +259,15 @@ export class MobilePush {
 
   stop() {
     this.stopped = true;
+    this.unwatch?.();
+    this.unwatch = null;
     if (this.subscribed) {
       for (const name of EVENTS) this.events.off?.(name, this.listener);
       this.subscribed = false;
     }
     this.clearTimer("debounceTimer");
     this.clearTimer("wakeTimer");
+    this.clearTimer("outcomesTimer");
   }
 
   /// Something the phone shows may have changed. One pass runs debounceMs
@@ -180,7 +279,7 @@ export class MobilePush {
       // otherwise collapse into a snapshot that still contains the same ID.
       let questions;
       try {
-        const state = this.supervisor.getState();
+        const state = this.supervisor?.getState();
         if (state?.questionsAuthoritative !== false) questions = state?.questions;
       }
       catch (error) { this.report(`could not read supervisor state: ${error?.message ?? error}`); }
@@ -261,15 +360,23 @@ export class MobilePush {
       this.clearTimer("wakeTimer");
       return;
     }
-    let state;
-    try {
-      state = this.supervisor.getState();
-    } catch (error) {
-      this.report(`could not read supervisor state: ${error?.message ?? error}`);
-      return;
+    // A supervisor that cannot be read (or whose questions are not
+    // authoritative) skips its alerts and activity, never the approvals.
+    let state = null;
+    let fleet = Boolean(this.supervisor);
+    if (fleet) {
+      try {
+        state = this.supervisor.getState();
+      } catch (error) {
+        this.report(`could not read supervisor state: ${error?.message ?? error}`);
+        fleet = false;
+      }
     }
+    if (state?.questionsAuthoritative === false) fleet = false;
+    const approvals = this.readApprovals();
+    if (!fleet && !approvals) return;
+
     const now = this.now();
-    if (state?.questionsAuthoritative === false) return;
     const activity = buildActivity(state, new Date(now));
     const questions = Array.isArray(state?.questions)
       ? state.questions.filter((q) => typeof q?.id === "string" && q.id && (q.status ?? "open") === "open")
@@ -291,12 +398,19 @@ export class MobilePush {
         this.live.delete(registration.nodeId);
         continue;
       }
+      const asks = await this.sendApprovals(registration, approvals, isCurrent);
+      if (asks.backlog) wakeBy(now + ALERT_BACKLOG_MS);
+      if (asks.stop || !fleet) continue;
       const alerts = await this.sendAlerts(registration, questions, isCurrent);
       if (alerts.backlog) wakeBy(now + ALERT_BACKLOG_MS);
       if (alerts.stop) continue;
       wakeBy(await this.syncActivity(registration, activity, now, isCurrent));
     }
     this.scheduleWake(wakeAt);
+    // Verified outcomes on their own: reading them can mean a slow request
+    // to the fleet computer, which must never hold up approvals or
+    // question alerts (sent above).
+    if (fleet) this.kickOutcomes();
   }
 
   // stop: the registration is gone or needs a new pass. backlog: open
@@ -312,11 +426,13 @@ export class MobilePush {
     if (registration.alerts === false) {
       return { stop: false, backlog: false };
     }
-    const unsent = [...new Map(questions.filter((q) => !notified.includes(q.id)).map((q) => [q.id, q])).values()];
+    // A question back from the owner's Later (snoozedAt) simply reappears: the
+    // owner saw it before choosing Later, so it never alerts.
+    const unsent = [...new Map(questions.filter((q) => !notified.includes(q.id) && !q.snoozedAt).map((q) => [q.id, q])).values()];
     const fresh = unsent.slice(0, ALERTS_PER_PASS);
     let sent = 0;
     for (const question of fresh) {
-      const result = await this.send(registration, { type: "alert", sealed: this.sealAlert(registration.key, question), collapseId: question.id });
+      const result = await this.send(registration, { type: "alert", sealed: this.sealAlert(registration.key, question, registration.previews), collapseId: question.id });
       if (!isCurrent()) return { stop: true, backlog: false };
       if (result === "gone" || result === "renew") return { stop: true, backlog: false };
       // Retry unsent questions even if no new fleet event arrives.
@@ -328,6 +444,193 @@ export class MobilePush {
       if (latest?.questions?.some((q) => q.id === question.id && (q.status ?? "open") === "open")) {
         this.store.setNotified(registration.nodeId, [...new Set([...current, question.id])]);
       }
+      sent += 1;
+    }
+    return { stop: false, backlog: unsent.length > sent };
+  }
+
+  /// Reads verified outcomes and sends their alerts, apart from the pass.
+  /// One run at a time; `outcomesTask` is its promise.
+  kickOutcomes() {
+    if (this.stopped) return this.outcomesTask;
+    if (this.outcomesTask) {
+      // A read is in flight and may have been answered before whatever
+      // prompted this call: read again once it is done.
+      this.outcomesRerun = true;
+      return this.outcomesTask;
+    }
+    this.outcomesRerun = false;
+    this.outcomesTask = (async () => {
+      try {
+        const registrations = this.store.list();
+        const outcomes = await this.readOutcomes(registrations);
+        if (!outcomes) {
+          // Not read (the fleet computer out of reach, say): look again, so a
+          // verification is never left unalerted for want of another event.
+          if (this.outcomesReadFailed && !this.stopped) {
+            this.outcomesFailures = (this.outcomesFailures ?? 0) + 1;
+            const delay = Math.min(OUTCOMES_RETRY_MAX_MS, ALERT_BACKLOG_MS * 2 ** Math.min(this.outcomesFailures - 1, 5));
+            this.clearTimer("outcomesTimer");
+            this.outcomesTimer = this.setTimer(() => {
+              this.outcomesTimer = null;
+              void this.kickOutcomes();
+            }, delay);
+          }
+          return;
+        }
+        this.outcomesFailures = 0;
+        let backlog = false;
+        for (const registration of registrations) {
+          if (this.stopped) return;
+          const generation = this.generations.get(registration.nodeId) ?? 0;
+          const isCurrent = () => {
+            const current = this.store.get(registration.nodeId);
+            return !this.stopped && generation === (this.generations.get(registration.nodeId) ?? 0)
+              && current?.pass === registration.pass && current?.key === registration.key && !current?.renew;
+          };
+          const result = await this.sendOutcomes(registration, outcomes, isCurrent);
+          backlog ||= result.backlog;
+        }
+        // Served from the cache: an outcome verified since the last read is
+        // not in it. Look again when the cache runs out; a backlog sooner.
+        // A full window: more are waiting past it; read on soon.
+        if (this.outcomesRead?.full && !this.outcomesFromCache) backlog = true;
+        const recheckAt = backlog ? this.now() + ALERT_BACKLOG_MS
+          : (this.outcomesFromCache ? this.outcomesRead.at + OUTCOMES_READ_MS : null);
+        if (recheckAt !== null && !this.stopped) {
+          this.clearTimer("outcomesTimer");
+          this.outcomesTimer = this.setTimer(() => {
+            this.outcomesTimer = null;
+            void this.kickOutcomes();
+          }, Math.max(0, recheckAt - this.now()));
+        }
+      } catch (error) {
+        this.report(`outcome alerts failed: ${error?.message ?? error}`);
+      } finally {
+        this.outcomesTask = null;
+        // A rerun read within the cache's life is served from the cache, and
+        // that schedules a fresh read when the cache runs out.
+        if (this.outcomesRerun && !this.stopped) void this.kickOutcomes();
+      }
+    })();
+    return this.outcomesTask;
+  }
+
+  // Verified outcomes, read only when some phone takes them. Null when they
+  // cannot be read (that says nothing about what finished).
+  async readOutcomes(registrations) {
+    this.outcomesFromCache = false;
+    // True only when a read was tried and failed (not: no phone wants them).
+    this.outcomesReadFailed = false;
+    // Phones waiting for a new pass are sent nothing, so their position
+    // never moves; they must not hold the others back.
+    const opted = registrations.filter((r) => r.outcomes === true && r.alerts !== false && !r.renew);
+    if (!opted.length) return null;
+    if (typeof this.supervisor?.getActiveWork !== "function") return null;
+    // From the earliest point any phone still needs (its last alerted
+    // outcome, or when it opted in), oldest first: a window never drops
+    // outcomes not alerted yet.
+    // Each phone's position is its last alerted outcome's time and id, so
+    // outcomes sharing a verification time are never skipped or re-read.
+    const starts = opted.map((r) => (r.outcomesThrough
+      ? { ms: Date.parse(r.outcomesThrough), id: r.outcomesThroughId ?? "" }
+      : { ms: Date.parse(r.outcomesSince ?? ""), id: "" })).filter((c) => Number.isFinite(c.ms));
+    if (!starts.length) return null;
+    const earliest = starts.reduce((a, b) => ((b.ms < a.ms || (b.ms === a.ms && b.id < a.id)) ? b : a));
+    const verifiedSince = new Date(earliest.ms).toISOString();
+    const verifiedAfterId = earliest.id;
+    const cacheKey = `${verifiedSince}#${verifiedAfterId}`;
+    // On a main, Active Work is a request to the fleet computer; passes can
+    // come every few seconds, outcomes need not.
+    const now = this.now();
+    if (this.outcomesRead && this.outcomesRead.since === cacheKey && now - this.outcomesRead.at < OUTCOMES_READ_MS) {
+      this.outcomesFromCache = true;
+      return this.outcomesRead.value;
+    }
+    try {
+      const work = await this.supervisor.getActiveWork({
+        limit: OUTCOMES_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince,
+        ...(verifiedAfterId ? { verifiedAfterId } : {})
+      });
+      const value = verifiedOutcomes(work?.items);
+      this.outcomesRead = { at: now, since: cacheKey, value, full: value.length >= OUTCOMES_WINDOW };
+      return value;
+    } catch (error) {
+      this.report(`could not read verified outcomes: ${error?.message ?? error}`);
+      this.outcomesReadFailed = true;
+      return null;
+    }
+  }
+
+  // One alert per verified outcome per phone, only for outcomes verified
+  // after the phone opted in. The same per-pass cap as questions.
+  async sendOutcomes(registration, outcomes, isCurrent) {
+    if (!isCurrent()) return { stop: true, backlog: false };
+    if (!outcomes || registration.outcomes !== true || registration.alerts === false) return { stop: false, backlog: false };
+    const since = Date.parse(registration.outcomesSince ?? "");
+    if (!Number.isFinite(since)) return { stop: false, backlog: false };
+    const current = this.store.get(registration.nodeId);
+    const notified = new Set(current?.outcomesNotified ?? []);
+    // This phone's own position (last alerted outcome's time and id): a read
+    // that starts further back for another phone never replays its alerts,
+    // even past the last 200 notified ids.
+    const throughMs = Date.parse(current?.outcomesThrough ?? "");
+    const throughId = current?.outcomesThroughId ?? "";
+    const pastCursor = (it) => {
+      if (!Number.isFinite(throughMs)) return true;
+      const ms = Date.parse(it.verifiedAt);
+      return ms > throughMs || (ms === throughMs && it.id > throughId);
+    };
+    const unsent = outcomes.filter((it) => Date.parse(it.verifiedAt) > since && !notified.has(it.id) && pastCursor(it));
+    const fresh = unsent.slice(0, ALERTS_PER_PASS);
+    let sent = 0;
+    for (const item of fresh) {
+      const plain = buildOutcomeAlert(item, { previews: registration.previews });
+      const result = await this.send(registration, { type: "alert", sealed: sealPushEnvelope(registration.key, "alert", plain), collapseId: plain.questionId });
+      if (!isCurrent()) return { stop: true, backlog: false };
+      if (result === "gone" || result === "renew") return { stop: true, backlog: false };
+      if (result !== "ok") break;
+      const current = this.store.get(registration.nodeId)?.outcomesNotified ?? [];
+      // Sent oldest first, so this phone's read position only moves forward.
+      this.store.setOutcomesNotified(registration.nodeId, [...current, item.id], item.verifiedAt, item.id);
+      sent += 1;
+    }
+    return { stop: false, backlog: unsent.length > sent };
+  }
+
+  // Pending actions waiting on the owner, oldest first, or null when they
+  // cannot be read (that says nothing about which were decided).
+  readApprovals() {
+    if (typeof this.pendingActions?.list !== "function") return null;
+    try {
+      return this.pendingActions.list({ status: "pending" }).filter(approvalNeedsOwner).reverse();
+    } catch (error) {
+      this.report(`could not read pending actions: ${error?.message ?? error}`);
+      return null;
+    }
+  }
+
+  // The approval twin of sendAlerts. One alert per card id: a card the agent
+  // raises again with the same arguments is the same card (enqueue reuses
+  // it), so it is never alerted twice.
+  async sendApprovals(registration, approvals, isCurrent) {
+    if (!isCurrent()) return { stop: true, backlog: false };
+    if (!approvals) return { stop: false, backlog: false };
+    const pending = new Set(approvals.map((a) => a.id));
+    const notified = this.store.get(registration.nodeId).approvalsNotified.filter((id) => pending.has(id));
+    this.store.setApprovalsNotified(registration.nodeId, notified);
+    if (registration.alerts === false || registration.approvals !== true) return { stop: false, backlog: false };
+    const unsent = [...new Map(approvals.filter((a) => !notified.includes(a.id)).map((a) => [a.id, a])).values()];
+    const fresh = unsent.slice(0, ALERTS_PER_PASS);
+    let sent = 0;
+    for (const action of fresh) {
+      const result = await this.send(registration, { type: "alert", sealed: this.sealApproval(registration.key, action, registration.previews), collapseId: action.id });
+      if (!isCurrent()) return { stop: true, backlog: false };
+      if (result === "gone" || result === "renew") return { stop: true, backlog: false };
+      if (result !== "ok") break;
+      // A card decided while the relay answered is pruned on the next pass.
+      const current = this.store.get(registration.nodeId).approvalsNotified;
+      this.store.setApprovalsNotified(registration.nodeId, [...current, action.id]);
       sent += 1;
     }
     return { stop: false, backlog: unsent.length > sent };
@@ -362,10 +665,12 @@ export class MobilePush {
     }
     const active = activeCount(activity);
     const hash = contentHash(activity);
+    const observedAt = Date.parse(activity.observedAt ?? "");
+    const staleAt = this.epoch(Number.isFinite(observedAt) ? observedAt + t.staleAfterMs : now);
 
     if (!live) {
       if (active === 0) return null;
-      const result = await this.sendActivity(registration, "activity-start", activity, { staleAt: this.epoch(now + t.staleAfterMs) });
+      const result = await this.sendActivity(registration, "activity-start", activity, { staleAt });
       if (!isCurrent()) return null;
       if (result !== "ok") return result === "error" ? now + RETRY_MS : null;
       this.live.set(nodeId, { pass: registration.pass, startedAt: now, lastHash: hash, lastSentAt: now, lastYou: activity.counts.you, idleSince: null });
@@ -402,7 +707,7 @@ export class MobilePush {
       if (now >= nextAllowed) {
         const rose = activity.counts.you > live.lastYou;
         const result = await this.sendActivity(registration, "activity-update", activity, {
-          staleAt: this.epoch(now + t.staleAfterMs),
+          staleAt,
           ...(rose ? { priority: 10 } : {})
         });
         if (!isCurrent()) return null;
@@ -426,12 +731,16 @@ export class MobilePush {
     return this.send(registration, { type, sealed, ...extra });
   }
 
-  sealAlert(key, question) {
-    const plain = buildAlert(question);
+  sealAlert(key, question, previews = "private") {
+    const plain = buildAlert(question, { previews });
     const sealed = sealPushEnvelope(key, "alert", plain);
     // Title and body are capped; only many long options can overflow. The
     // alert still says the supervisor needs the owner, and a tap opens it.
     return sealed.length > SEALED_MAX ? sealPushEnvelope(key, "alert", { ...plain, options: [] }) : sealed;
+  }
+
+  sealApproval(key, action, previews = "private") {
+    return sealPushEnvelope(key, "approval", buildApproval(action, { previews }));
   }
 
   // "ok" | "gone" | "renew" | "error". Never throws, never logs a body.

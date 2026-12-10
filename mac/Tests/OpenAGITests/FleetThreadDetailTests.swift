@@ -267,4 +267,114 @@ final class FleetThreadDetailTests: XCTestCase {
     XCTAssertEqual(question.threadKeys, ["codex:a", "claude:b"])
   }
 
+  // MARK: - Progressive transcript loading
+
+  func testConversationDecodesProgressivePaginationFieldsAndStaysBackwardsCompatible() throws {
+    let modern = try XCTUnwrap(FleetThreadDetail.decodeResponse(Data("""
+      {"thread":{"key":"paseo:t1","conversation":{
+        "messages":[
+          {"id":"m3","role":"user","text":"Third"},
+          {"id":"m4","role":"assistant","text":"Fourth"}
+        ],
+        "truncated":true,
+        "hasOlder":true,
+        "oldestMessageId":"m3",
+        "totalCount":42
+      }}}
+      """.utf8)))
+    XCTAssertEqual(modern.conversation?.hasOlder, true)
+    XCTAssertEqual(modern.conversation?.oldestMessageId, "m3")
+    XCTAssertEqual(modern.conversation?.totalCount, 42)
+    XCTAssertEqual(modern.conversation?.messages.map(\.id), ["m3", "m4"])
+
+    let legacy = try XCTUnwrap(FleetThreadDetail.decodeResponse(Data("""
+      {"thread":{"key":"paseo:t1","conversation":{
+        "messages":[{"id":"m1","role":"assistant","text":"Hello"}],
+        "truncated":false
+      }}}
+      """.utf8)))
+    XCTAssertNil(legacy.conversation?.hasOlder)
+    XCTAssertNil(legacy.conversation?.oldestMessageId)
+    XCTAssertNil(legacy.conversation?.totalCount)
+    XCTAssertEqual(legacy.conversation?.messages.map(\.id), ["m1"])
+  }
+
+  func testThreadPathSupportsLimitAndBeforeQueryParameters() {
+    XCTAssertEqual(FleetConsumer.threadPath("codex:t1"), "/fleet/api/threads/codex%3At1")
+    XCTAssertEqual(FleetConsumer.threadPath("codex:t1", limit: 30, before: nil), "/fleet/api/threads/codex%3At1?limit=30")
+    XCTAssertEqual(FleetConsumer.threadPath("codex:t1", limit: 40, before: "msg:71+a"), "/fleet/api/threads/codex%3At1?limit=40&before=msg:71%2Ba")
+  }
+
+  func testProgressiveLoadDetailAndLoadOlderMessagesPrependsDeduplicatedHistory() async throws {
+    var requestedQueries: [String] = []
+    let consumer = FleetConsumer(fetchDetail: { request in
+      let query = request.url?.query ?? ""
+      requestedQueries.append(query)
+      let body: String
+      if query.contains("before=m3") {
+        // Older page overlaps on m3 to verify deduplication by id.
+        body = """
+        {"thread":{"key":"paseo:t1","conversation":{
+          "messages":[
+            {"id":"m1","role":"user","text":"First"},
+            {"id":"m2","role":"assistant","text":"Second"},
+            {"id":"m3","role":"user","text":"Third"}
+          ],
+          "truncated":false,
+          "hasOlder":false,
+          "oldestMessageId":"m1",
+          "totalCount":4
+        }}}
+        """
+      } else if requestedQueries.count == 1 {
+        body = """
+        {"thread":{"key":"paseo:t1","conversation":{
+          "messages":[
+            {"id":"m3","role":"user","text":"Third"},
+            {"id":"m4","role":"assistant","text":"Fourth"}
+          ],
+          "truncated":true,
+          "hasOlder":true,
+          "oldestMessageId":"m3",
+          "totalCount":4
+        }}}
+        """
+      } else {
+        // Subsequent refresh returns latest window with new message m5.
+        body = """
+        {"thread":{"key":"paseo:t1","conversation":{
+          "messages":[
+            {"id":"m3","role":"user","text":"Third"},
+            {"id":"m4","role":"assistant","text":"Fourth"},
+            {"id":"m5","role":"user","text":"Fifth"}
+          ],
+          "truncated":true,
+          "hasOlder":true,
+          "oldestMessageId":"m3",
+          "totalCount":5
+        }}}
+        """
+      }
+      return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    })
+
+    await consumer.loadDetail("paseo:t1")
+    XCTAssertEqual(requestedQueries, ["limit=8"])
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.messages.map(\.id), ["m3", "m4"])
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.hasOlder, true)
+
+    await consumer.loadOlderMessages("paseo:t1")
+    XCTAssertEqual(requestedQueries, ["limit=8", "limit=40&before=m3"])
+    XCTAssertFalse(consumer.loadingOlderDetail.contains("paseo:t1"))
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.messages.map(\.id), ["m1", "m2", "m3", "m4"])
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.hasOlder, false)
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.oldestMessageId, "m1")
+
+    // Live refresh preserves the older messages we already loaded.
+    await consumer.loadDetail("paseo:t1")
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.messages.map(\.id), ["m1", "m2", "m3", "m4", "m5"])
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.hasOlder, false)
+    XCTAssertEqual(consumer.details["paseo:t1"]?.conversation?.totalCount, 5)
+  }
+
 }

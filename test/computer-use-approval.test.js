@@ -100,7 +100,9 @@ test("computer_use_status stays trusted because it shows no goal or node name", 
     const status = await tools.invoke("computer_use_status", {}, context);
     assert.equal(status.ok, true);
     assert.equal(JSON.stringify(status.result).includes(injected), false, "no node-written or tool-quoted text");
-    assert.deepEqual(status.result.availableNodes, [{ nodeId: "node-1", ready: true, operations: ["click"] }]);
+    // thisDevice is the hub's own boolean (is this the computer the owner's
+    // message came from), not node-written text, so the output stays trusted.
+    assert.deepEqual(status.result.availableNodes, [{ nodeId: "node-1", ready: true, thisDevice: false, operations: ["click"] }]);
     assert.deepEqual(status.result.session, { id: "cus_1", startedAt: "2026-10-03T00:00:00.000Z" });
     assert.equal(context.__turn.untrusted, false);
   } finally {

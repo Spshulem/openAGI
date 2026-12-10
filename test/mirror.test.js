@@ -258,7 +258,7 @@ test("imports reject malformed, oversized and unknown-version input", async () =
   rejects({ ...snap, threads: { agent: [{ id: "m1", role: "tool", content: "hi" }], supervisor: [] } }, "invalid_mirror");
   rejects({ ...snap, memories: [{ id: "m1", tier: "forever", content: "x" }] }, "invalid_mirror");
   rejects({ ...snap, tasks: [{ id: "t1", queue: "user", title: "" }] }, "invalid_mirror");
-  const big = Array.from({ length: 90 }, (_, i) => ({ id: `m${i}`, role: "user", content: "y".repeat(60 * 1024) }));
+  const big = Array.from({ length: Math.ceil(MIRROR_MAX_BYTES / (60 * 1024)) + 5 }, (_, i) => ({ id: `m${i}`, role: "user", content: "y".repeat(60 * 1024) }));
   rejects({ ...snap, threads: { agent: big, supervisor: [] } }, "mirror_too_large");
   assert.ok(JSON.stringify({ big }).length > MIRROR_MAX_BYTES);
   // Nothing was written by a rejected import.
@@ -303,5 +303,46 @@ test("snapshot replacement and later rotation do not resend acknowledged or base
   assert.deepEqual(new Set(listOfflineWork(phone.runtime, { dataDir: phone.dir }).messages.agent.map(m => m.id)), new Set(fresh));
   importMirrorSnapshot(phone.runtime, bounded, { dataDir: phone.dir });
   assert.deepEqual(new Set(listOfflineWork(phone.runtime, { dataDir: phone.dir }).messages.agent.map(m => m.id)), new Set(fresh));
+  await settle(mac.runtime, phone.runtime);
+});
+
+test("the no-capture restriction survives a mirror round trip, so phone skill mining skips ring input", async () => {
+  const mac = makeRuntime("mac-nocapture");
+  const phone = makeRuntime("phone-nocapture", { OPENAGI_PROFILE: "mobile" });
+  const ring = "devices:agent:0f8fad5b-d9cb-469f-a165-70867728950e";
+  const store = mac.runtime.agentHost.store;
+  store.saveSession({ id: ring, createdAt: new Date().toISOString(), messages: [], metadata: { thread: "agent" } });
+  for (let i = 0; i < 3; i++) store.appendMessage(ring, { role: "user", content: "send me the weekly fixture revenue report", channel: "pebble", metadata: { thread: "agent", noCapture: true } });
+  store.appendMessage(ring, { role: "user", content: "an ordinary owner fixture message", metadata: { thread: "agent", noCapture: "yes" } });
+  importMirrorSnapshot(phone.runtime, buildMirrorSnapshot(mac.runtime, { dataDir: mac.dir }), { dataDir: phone.dir });
+  const mirrored = phone.runtime.agentHost.store.getSession(ring).messages;
+  assert.deepEqual(mirrored.map(m => m.metadata.noCapture), [true, true, true, undefined], "only a boolean true is carried");
+  const { SessionMiner } = await import("../src/session-miner.js");
+  const result = await new SessionMiner({ runtime: phone.runtime, dataDir: phone.dir, minOccurrences: 3 }).mine();
+  assert.equal(result.skipped, true, "no skill candidate from mirrored ring input");
+  await settle(mac.runtime, phone.runtime);
+});
+
+test("a ring chat copied on the phone keeps noCapture through offline export and import", async () => {
+  const mac = makeRuntime("mac-offline-nocapture");
+  const phone = makeRuntime("phone-offline-nocapture", { OPENAGI_PROFILE: "mobile" });
+  const ringId = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed";
+  const ring = `devices:agent:${ringId}`;
+  const store = mac.runtime.agentHost.store;
+  store.saveSession({ id: ring, createdAt: new Date().toISOString(), messages: [], metadata: { thread: "agent" } });
+  for (let i = 0; i < 3; i++) store.appendMessage(ring, { role: "user", content: "send me the weekly fixture revenue report", channel: "pebble", metadata: { thread: "agent", noCapture: true } });
+  importMirrorSnapshot(phone.runtime, buildMirrorSnapshot(mac.runtime, { dataDir: mac.dir }), { dataDir: phone.dir });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const { createSharedConversation } = await import("../src/shared-conversations.js");
+  const copy = createSharedConversation(phone.runtime.agentHost.store, { thread: "agent", sourceId: ringId });
+  const work = listOfflineWork(phone.runtime, { dataDir: phone.dir });
+  assert.deepEqual(work.messages[`agent:${copy.id}`].map((m) => m.metadata.noCapture), [true, true, true]);
+  const imported = importOfflineWork(mac.runtime, work, { dataDir: mac.dir, fromNodeId: "phone-1" });
+  assert.equal(imported.added.messages, 3);
+  const back = mac.runtime.agentHost.store.getSession(`devices:agent:${copy.id}`).messages;
+  assert.deepEqual(back.map((m) => m.metadata.noCapture), [true, true, true]);
+  const { SessionMiner } = await import("../src/session-miner.js");
+  const result = await new SessionMiner({ runtime: mac.runtime, dataDir: mac.dir, minOccurrences: 3 }).mine();
+  assert.equal(result.skipped, true, "no skill candidate from the copied ring input");
   await settle(mac.runtime, phone.runtime);
 });

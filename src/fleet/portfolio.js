@@ -1,0 +1,1374 @@
+// Canonical Supervisor Portfolio projection & orphaned-decision reconciliation.
+//
+// Unifies the four fragmented fleet stores (snapshot threads, open questions,
+// Active Work goals, and custom organization projects) into one fast, cached,
+// case-normalized portfolio view so both UIs and the Supervisor LLM see the
+// exact same truth across all projects — and ensures no unmuted `needs-human`
+// thread can silently vanish without an active decision item.
+
+import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
+import { needsOwnerDecision } from "./cards.js";
+
+function toMs(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const parsed = Date.parse(String(value ?? ""));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function normalizeProjectKey(raw) {
+  const clean = String(raw ?? "").trim().replace(/^#/, "");
+  if (!clean) return "general";
+  return clean
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "general";
+}
+
+function resolveProjectAlias(raw, aliases = {}) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return "General";
+  if (!aliases || typeof aliases !== "object") return clean;
+  const lower = clean.toLowerCase();
+  const slug = normalizeProjectKey(clean);
+  const compact = lower.replace(/[^a-z0-9]+/g, "");
+  const mapped = aliases[lower] ?? aliases[slug] ?? aliases[compact];
+  return typeof mapped === "string" && mapped.trim() ? mapped.trim() : clean;
+}
+
+function preferredDisplayName(current, candidate) {
+  const cur = String(current ?? "").trim();
+  const cand = String(candidate ?? "").trim();
+  if (!cur) return cand || "General";
+  if (!cand) return cur;
+  // Prefer mixed-case / human-formatted display labels over all-lowercase slugs
+  const curHasUpper = /[A-Z]/.test(cur);
+  const candHasUpper = /[A-Z]/.test(cand);
+  if (!curHasUpper && candHasUpper) return cand;
+  return cur;
+}
+
+function projectFromThread(thread, threadAssignments = {}) {
+  const assigned = threadAssignments?.[thread?.key]?.project;
+  if (typeof assigned === "string" && assigned.trim()) return assigned.trim();
+  if (typeof thread?.repo === "string" && thread.repo.includes("/")) {
+    return thread.repo.split("/").pop().trim();
+  }
+  const ws = typeof thread?.workspace === "string" ? thread.workspace.trim() : "";
+  if (ws && ws.length <= 48 && ws.split(/\s+/).length <= 4) {
+    return ws;
+  }
+  if (typeof thread?.cwd === "string" && thread.cwd.trim()) {
+    const seg = thread.cwd.replace(/\/+$/, "").split("/").pop();
+    if (seg && seg !== "dev" && seg !== "Users" && seg !== "home" && seg !== "Antigravity" && seg !== "imported-history") return seg;
+  }
+  return "General";
+}
+
+function isMutedThread(muted, threadKey, now = Date.now()) {
+  if (!muted || !threadKey) return false;
+  const entry = muted[threadKey];
+  if (!entry) return false;
+  if (entry === true) return true;
+  const untilMs = toMs(entry);
+  if (untilMs !== null) return untilMs > now;
+  return Boolean(entry);
+}
+
+function needsHumanThread(thread) {
+  return thread?.state === "needs-human" || thread?.state === "ready-needs-human";
+}
+
+function isQuestionAllMuted(q, muted, now) {
+  const keys = [q?.threadKey, ...(Array.isArray(q?.threadKeys) ? q.threadKeys : [])].filter(Boolean);
+  return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
+}
+
+function isThreadSettledOrHeld(thread, { allQuestions = [], now = Date.now(), followupReminderHours = null } = {}) {
+  const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
+  const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
+  // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
+  if (agentMs !== null && userMs !== null && userMs > agentMs) return true;
+
+  const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
+
+  // Respect explicit owner answer, dismissal, or non-review supervisor resolution
+  // (e.g. a merged PR that settled the ask) recorded at/after the latest agent ask.
+  const settledAfterAsk = allQuestions.some((q) => {
+    if (!coversThread(q)) return false;
+    if (q.status === "answered" || q.status === "dismissed") {
+      const handledMs = toMs(q.answeredAt) ?? toMs(q.updatedAt);
+      return handledMs !== null && (agentMs === null || handledMs >= agentMs);
+    }
+    if (q.status === "resolved" && q.resolvedBy !== "review") {
+      const resolvedMs = toMs(q.answeredAt) ?? toMs(q.updatedAt) ?? toMs(q.createdAt);
+      return resolvedMs !== null && (agentMs === null || resolvedMs >= agentMs);
+    }
+    return false;
+  });
+  if (settledAfterAsk) return true;
+
+  // Respect an expired-question cooldown when no newer agent message arrived.
+  const reminderHours = Number(followupReminderHours);
+  const expiryCooldownMs = Number.isFinite(reminderHours) && reminderHours > 0
+    ? reminderHours * 3_600_000
+    : 24 * 60 * 60 * 1000;
+  const recentExpiryHold = allQuestions.some((q) => {
+    if (!coversThread(q)) return false;
+    if (q.status !== "expired" && q.resolvedBy !== "expired") return false;
+    const expiredMs = toMs(q.expiredAt) ?? toMs(q.answeredAt) ?? toMs(q.updatedAt);
+    if (expiredMs === null) return false;
+    const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
+    if (effectiveAgentMs !== null && effectiveAgentMs > expiredMs) return false;
+    return (now - expiredMs) < expiryCooldownMs;
+  });
+  if (recentExpiryHold) return true;
+
+  // Respect an intentional review-close ONLY when it did not falsely close a post-merge ask
+  // and no newer agent message arrived after it.
+  const validReviewHold = allQuestions.some((q) => {
+    if (!coversThread(q) || q.resolvedBy !== "review") return false;
+    const reviewedMs = toMs(q.reviewedAt) ?? toMs(q.answeredAt);
+    if (reviewedMs === null) return false;
+    const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
+    if (effectiveAgentMs !== null && effectiveAgentMs > reviewedMs) return false;
+    const reasonText = String(q.reviewReason ?? q.resolveReason ?? "");
+    const closedForMergedPr = /\b(?:merged|closed)\b/i.test(reasonText)
+      && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
+    const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
+    const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
+    if (closedForMergedPr && prIsClosed && prClosedMs !== null && effectiveAgentMs !== null && effectiveAgentMs > prClosedMs) {
+      return false;
+    }
+    return (now - reviewedMs) < 24 * 60 * 60 * 1000;
+  });
+  return validReviewHold;
+}
+
+const PRIORITY_RANK = Object.freeze({ asap: 3, critical: 3, high: 2, normal: 1 });
+
+function normalizePriorityValue(raw) {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === "critical") return "asap";
+  if (clean === "asap" || clean === "high" || clean === "normal") return clean;
+  return null;
+}
+
+function higherPriority(a, b) {
+  const na = normalizePriorityValue(a);
+  const nb = normalizePriorityValue(b);
+  if (!na) return nb;
+  if (!nb) return na;
+  return (PRIORITY_RANK[nb] ?? 0) > (PRIORITY_RANK[na] ?? 0) ? nb : na;
+}
+
+function failingCiCheckNames(thread) {
+  const failing = thread?.pr?.ci?.failing;
+  if (!Array.isArray(failing) || !failing.length) return [];
+  return failing
+    .map((entry) => {
+      if (typeof entry === "string") return entry.trim();
+      if (entry && typeof entry === "object") return String(entry.name ?? entry.context ?? entry.label ?? "").trim();
+      return "";
+    })
+    .filter(Boolean);
+}
+
+function prNumberForThread(thread) {
+  const prRef = thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const parsedPr = parsePrRef(prRef);
+  return Number.isFinite(Number(thread?.pr?.number)) && Number(thread.pr.number) > 0
+    ? Number(thread.pr.number)
+    : (parsedPr?.number ?? null);
+}
+
+function formatEtaMinutes(isoOrMs, now = Date.now()) {
+  const targetMs = toMs(isoOrMs);
+  if (targetMs === null || targetMs <= now) return null;
+  const mins = Math.max(1, Math.ceil((targetMs - now) / 60_000));
+  if (mins >= 120) return `${Math.round(mins / 60)}h`;
+  return `${mins}m`;
+}
+
+function isOwnerOnlyWall(thread, combined, errKind) {
+  if (errKind === "disk-full") return true;
+  if (
+    thread?.ownerBlocker === true
+    || thread?.meta?.ownerBlocker === true
+    || thread?.meta?.ownerBlocker === "true"
+    || thread?.hardRedLine === true
+    || thread?.meta?.hardRedLine === true
+  ) {
+    return true;
+  }
+  return /\b(?:disk[- ]?full|enospc|no\s+space\s+left\s+on\s+device|hard\s+red\s*line|needs\s+owner|owner\s+blocker|owner\s+gate|owner\s+approval|manual\s+(?:intervention|action)\s+required)\b/i.test(combined);
+}
+
+function classifyBlockerFailureKind(thread) {
+  const errKind = String(thread?.error?.kind ?? "").trim().toLowerCase();
+  const errText = String(thread?.error?.text ?? "");
+  const reason = String(thread?.reason ?? "");
+  const decisionReason = String(thread?.decision?.reason ?? "");
+  const combined = `${reason} ${decisionReason} ${errKind} ${errText}`;
+  const ci = String(thread?.pr?.ci?.state ?? (typeof thread?.pr?.ci === "string" ? thread.pr.ci : "") ?? thread?.pr?.ciState ?? "").toUpperCase();
+  const failingChecks = failingCiCheckNames(thread);
+
+  if (isOwnerOnlyWall(thread, combined, errKind)) return "owner_wall";
+  if (
+    thread?.paseoClosed === true
+    || thread?.meta?.paseoClosed === true
+    || /\bpaseo\s+session\s+sleeping\b|\bpaseo\s+chat\s+closed\b/i.test(combined)
+  ) {
+    return "paseo_closed";
+  }
+  if (
+    errKind === "provider-auth"
+    || errKind === "logged-out"
+    || /\b(?:provider[- ]?auth|auth_unavailable|auth_not_found|no\s+auth\s+available|logged[- ]?out|not\s+logged\s+in|401\b)\b/i.test(combined)
+  ) {
+    return "provider_auth";
+  }
+  if (
+    errKind === "model-limit"
+    || errKind === "usage-limit"
+    || errKind === "session-limit"
+    || /\b(?:model[- ]?limit|usage[- ]?limit|session[- ]?limit|unknown\s+provider\s+for\s+model|model_not_found|unsupported\s+model|invalid\s+model)\b/i.test(combined)
+  ) {
+    return "model_limit";
+  }
+  if (
+    errKind === "overloaded"
+    || /\b(?:overloaded|server_is_overloaded|service_unavailable_error|at\s+capacity|model_capacity_exhausted|503\b|529\b)\b/i.test(combined)
+  ) {
+    return "model_capacity_or_503";
+  }
+  if (
+    ci === "FAILURE"
+    || ci === "ERROR"
+    || failingChecks.length > 0
+    || /\b(?:ci\b.*fail|checks?\s+fail|tests?\s+fail|red\s+ci|build\s+fail)\b/i.test(combined)
+  ) {
+    return "ci_failed";
+  }
+  if (
+    thread?.watchdog?.diagnosis
+    || (thread?.state === "stopped" && /\b(?:snag|tool|command|timeout|lockfile|port\s+in\s+use|econnreset|enetunreach|disconnected|env|environment)\b/i.test(combined))
+  ) {
+    return "tool_snag";
+  }
+  return "session_error";
+}
+
+function isBareGenericBlockerText(text) {
+  const clean = String(text ?? "").trim().toLowerCase();
+  if (!clean) return true;
+  return /^(?:blocked(?:\s*:\s*|\s+)(?:overloaded|infra[- ]?blocked|stopped|error|503|unknown)?|overloaded|infra[- ]?blocked|stopped|error|503|session[- ]?error|other)$/.test(clean);
+}
+
+function extractBlockerDetail(thread, failureKind) {
+  const errText = String(thread?.error?.text ?? "").trim();
+  if (errText && !isBareGenericBlockerText(errText)) {
+    return clampText(redactSecrets(errText), 240);
+  }
+  const failingChecks = failingCiCheckNames(thread);
+  if (failingChecks.length > 0) {
+    return clampText(redactSecrets(`Failing CI checks: ${failingChecks.slice(0, 5).join(", ")}`), 240);
+  }
+  const blockers = Array.isArray(thread?.blockers)
+    ? thread.blockers.map((b) => String(b ?? "").trim()).filter((b) => b && !isBareGenericBlockerText(b))
+    : [];
+  if (blockers.length > 0) {
+    return clampText(redactSecrets(blockers.slice(0, 3).join("; ")), 240);
+  }
+  const diagLabel = String(thread?.watchdog?.diagnosis?.label ?? "").trim();
+  if (diagLabel && !isBareGenericBlockerText(diagLabel)) {
+    return clampText(redactSecrets(diagLabel), 240);
+  }
+  const agentExcerpt = String(thread?.lastAgentText ?? thread?.lastAgentTail ?? "").trim();
+  if (agentExcerpt && !isBareGenericBlockerText(agentExcerpt)) {
+    return clampText(redactSecrets(agentExcerpt), 240);
+  }
+  const decisionReason = String(thread?.decision?.reason ?? "").trim();
+  if (decisionReason && !isBareGenericBlockerText(decisionReason)) {
+    return clampText(redactSecrets(decisionReason), 240);
+  }
+  const rawReason = String(thread?.reason ?? "").trim();
+  if (rawReason && !isBareGenericBlockerText(rawReason)) {
+    return clampText(redactSecrets(rawReason), 240);
+  }
+  switch (failureKind) {
+    case "model_capacity_or_503":
+      return "Model provider returned HTTP 503 / capacity overload";
+    case "provider_auth":
+      return "Provider authentication unavailable on model proxy";
+    case "model_limit":
+      return "Selected model hit usage cap or is unavailable on provider";
+    case "ci_failed":
+      return "PR CI checks are failing";
+    case "paseo_closed":
+      return "Paseo session was unloaded/closed before completing work";
+    case "tool_snag":
+      return "Session stopped after a tool or environment snag";
+    case "owner_wall":
+      return "Blocked on an owner-only decision or host action";
+    default:
+      return "Session stopped with an unrecovered error";
+  }
+}
+
+function buildSupervisorTriedSummary(thread, remediationStatus, { now = Date.now(), nextRetryAt = null, attempts = 0, failureKind = "session_error" } = {}) {
+  const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
+  const recentHops = Number(rem?.recentHops ?? thread?.recentHops ?? 0) || 0;
+  const lastFailover = rem?.lastFailover ?? null;
+  const fromProv = rem?.fromProvider ?? lastFailover?.fromProvider ?? null;
+  const fromMod = rem?.fromModel ?? lastFailover?.fromModel ?? null;
+  const toProv = rem?.toProvider ?? lastFailover?.toProvider ?? null;
+  const toMod = rem?.toModel ?? lastFailover?.toModel ?? null;
+  const switchDesc = (fromProv || fromMod) && (toProv || toMod)
+    ? `${fromProv && fromMod ? `${fromProv}/${fromMod}` : (fromProv || fromMod)} → ${toProv && toMod ? `${toProv}/${toMod}` : (toProv || toMod)}`
+    : null;
+  const maxAtt = Number(rem?.maxAttempts) > 0 ? Number(rem.maxAttempts) : 2;
+  const attemptNum = Number(rem?.attempt) > 0 ? Number(rem.attempt) : attempts;
+  const eta = formatEtaMinutes(nextRetryAt, now);
+
+  const parts = [];
+  if (remediationStatus === "switching_model") {
+    if (attemptNum > 0) parts.push(`Auto-retrying (attempt ${attemptNum}/${maxAtt})`);
+    if (switchDesc) {
+      parts.push(`switching ${switchDesc}`);
+    } else if (rem?.queued) {
+      parts.push("Queued for automatic model/provider failover next tick");
+    } else if (rem?.summary) {
+      parts.push(String(rem.summary));
+    } else {
+      parts.push("Switching model/provider automatically");
+    }
+  } else if (remediationStatus === "auto_retrying") {
+    if (attemptNum > 0) {
+      parts.push(`Auto-retrying (attempt ${attemptNum}/${maxAtt})`);
+    } else if (rem?.summary) {
+      parts.push(String(rem.summary));
+    } else {
+      parts.push("Auto-retrying session");
+    }
+    if (switchDesc) parts.push(`last switch ${switchDesc}`);
+  } else {
+    if (recentHops >= 2) {
+      parts.push(`Exhausted automatic failover (${recentHops} switches in 6h)`);
+    } else if (attempts > 0) {
+      parts.push(`Tried ${attempts} automatic ${attempts === 1 ? "retry" : "retries"} without progress`);
+    } else if (rem?.summary) {
+      parts.push(String(rem.summary));
+    } else if (thread?.lastActionSummary) {
+      parts.push(String(thread.lastActionSummary));
+    } else if (failureKind === "owner_wall") {
+      parts.push("Held for owner — requires manual decision or host action");
+    } else {
+      parts.push("No automatic recovery path remaining");
+    }
+    if (switchDesc && !parts.some((p) => p.includes("→"))) {
+      parts.push(`tried ${switchDesc}`);
+    }
+  }
+  if (eta) parts.push(`next retry in ${eta}`);
+  return clampText(redactSecrets(parts.join(" · ")), 220);
+}
+
+function recommendedActionForBlocked(thread, { remediationStatus = "needs_owner", failureKind = null, blockerDetail = null, nextRetryAt = null, attempts = 0, now = Date.now() } = {}) {
+  const reason = String(thread?.reason ?? "").trim();
+  const state = String(thread?.state ?? "").trim();
+  const prNum = prNumberForThread(thread);
+  const ci = String(thread?.pr?.ci?.state ?? (typeof thread?.pr?.ci === "string" ? thread.pr.ci : "") ?? thread?.pr?.ciState ?? "").toUpperCase();
+  const failingChecks = failingCiCheckNames(thread);
+  const kind = failureKind ?? classifyBlockerFailureKind(thread);
+  const detail = blockerDetail || extractBlockerDetail(thread, kind);
+  const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
+  const eta = formatEtaMinutes(nextRetryAt, now);
+
+  if (remediationStatus === "switching_model") {
+    const toDesc = rem?.toProvider && rem?.toModel
+      ? `${rem.toProvider}/${rem.toModel}`
+      : (rem?.toProvider || rem?.toModel || null);
+    if (toDesc) {
+      return `No action needed — Supervisor is switching to ${toDesc} and resuming automatically.`;
+    }
+    if (rem?.queued) {
+      return "No action needed — Supervisor queued this session for automatic model/provider failover next tick.";
+    }
+    return "No action needed — Supervisor is automatically switching to a healthy model/provider.";
+  }
+
+  if (remediationStatus === "auto_retrying") {
+    const maxAtt = Number(rem?.maxAttempts) > 0 ? Number(rem.maxAttempts) : 2;
+    const att = Math.max(1, Number(rem?.attempt) || attempts || 1);
+    return eta
+      ? `No action needed — Supervisor will auto-retry in ${eta} (attempt ${att}/${maxAtt}).`
+      : `No action needed — Supervisor is auto-retrying this session (attempt ${att}/${maxAtt}).`;
+  }
+
+  if (kind === "owner_wall") {
+    if (String(thread?.error?.kind ?? "").toLowerCase() === "disk-full" || /\b(?:disk[- ]?full|enospc|no\s+space\s+left)\b/i.test(`${reason} ${detail}`)) {
+      return "Free disk space on the host, then resume the session.";
+    }
+    return `Review owner blocker (${clampText(redactSecrets(detail), 90)}) and reply in chat.`;
+  }
+  if (kind === "ci_failed" || ci === "FAILURE" || ci === "ERROR" || /\b(?:ci\b.*fail|checks?\s+fail|tests?\s+fail|red\s+ci|build\s+fail)/i.test(reason)) {
+    const checkList = failingChecks.length ? ` (${failingChecks.slice(0, 3).join(", ")})` : "";
+    return prNum
+      ? `Inspect failing CI${checkList} on PR #${prNum} and decide whether to fix or rerun.`
+      : `Inspect failing CI${checkList} and push a fix.`;
+  }
+  if (/\b(?:conflicts?|merge\s+conflicts?|rebase|behind\s+main|dirty)\b/i.test(reason)) {
+    return prNum
+      ? `Rebase PR #${prNum} onto main to resolve merge conflicts.`
+      : "Rebase onto main to resolve merge conflicts.";
+  }
+  if (/\bdraft\b/i.test(reason)) {
+    return prNum
+      ? `Finish implementation and mark PR #${prNum} ready for review.`
+      : "Finish implementation and mark the draft PR ready for review.";
+  }
+  if (/\b(?:changes\s+requested|review|approval)\b/i.test(reason)) {
+    return prNum
+      ? `Address review feedback on PR #${prNum} and request re-review.`
+      : "Address review feedback and request re-review.";
+  }
+  if (kind === "provider_auth") {
+    return "Sign in / restore provider auth on the model proxy, or switch provider in chat.";
+  }
+  if (kind === "model_capacity_or_503" || kind === "model_limit") {
+    return "Automatic failovers were exhausted — pick a working model/provider or pause this session.";
+  }
+  if (kind === "paseo_closed") {
+    return "Open or respawn this sleeping Paseo session if the work still needs to continue.";
+  }
+  if (state === "infra-blocked") {
+    return `Resolve infrastructure blocker (${clampText(redactSecrets(detail), 90)}) and retry.`;
+  }
+  if (state === "stopped") {
+    return `Inspect the stopped session (${clampText(redactSecrets(detail), 90)}) and retry or close it.`;
+  }
+  return prNum
+    ? `Inspect PR #${prNum} blocker (${clampText(redactSecrets(detail), 80)}) and decide next step.`
+    : `Inspect the error (${clampText(redactSecrets(detail), 80)}) and switch model, retry, or close.`;
+}
+
+export function remediationStatusForBlocker(thread, { mode = null } = {}) {
+  const decisionAction = String(thread?.decision?.action ?? "").trim().toLowerCase();
+  const decisionReason = String(thread?.decision?.reason ?? "");
+  const errKind = String(thread?.error?.kind ?? "").trim().toLowerCase();
+  const errText = String(thread?.error?.text ?? "");
+  const reason = String(thread?.reason ?? "");
+  const combined = `${reason} ${decisionReason} ${errKind} ${errText}`;
+  const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
+  const recentHops = Number(rem?.recentHops ?? thread?.recentHops ?? 0) || 0;
+  const attempts = Number(thread?.attemptsWithoutProgress ?? rem?.attempts ?? 0) || 0;
+  const normalizedMode = mode ? String(mode).trim().toLowerCase() : null;
+  const canAutoRemediate = !normalizedMode || normalizedMode === "auto";
+  const keyStr = String(thread?.key ?? "");
+  const isRoutable = !thread?.kind
+    || thread.kind === "paseo"
+    || thread.kind === "coding"
+    || keyStr.startsWith("paseo:")
+    || keyStr.startsWith("coding:");
+
+  // 1. Check genuine owner-only walls and exhausted failover chains FIRST.
+  if (rem?.exhausted === true || rem?.status === "needs_owner") {
+    return "needs_owner";
+  }
+  if (isOwnerOnlyWall(thread, combined, errKind)) {
+    return "needs_owner";
+  }
+  if (
+    recentHops >= 2
+    || /\b(?:failover\s+(?:exhausted|stopped|blocked)|no\s+healthy\s+alternate|all\s+providers?\s+(?:exhausted|unavailable)|automatic\s+failover\s+stopped|retry\s+budget\s+exhausted|max\s+(?:retries|attempts)\s+(?:reached|exhausted))\b/i.test(combined)
+  ) {
+    return "needs_owner";
+  }
+
+  // Respect explicit active remediation recorded by Supervisor during act().
+  if (rem?.status === "switching_model") return "switching_model";
+  if (rem?.status === "auto_retrying") return "auto_retrying";
+
+  // 2. Model/provider failover-eligible classes BEFORE checking decisionAction === "ask-user".
+  const isModelLimit = errKind === "model-limit"
+    || /\b(?:model[- ]?limit|unknown\s+provider\s+for\s+model|model_not_found|unsupported\s+model|invalid\s+model)\b/i.test(combined);
+  const isOverloaded = errKind === "overloaded"
+    || /\b(?:overloaded|server_is_overloaded|service_unavailable_error|at\s+capacity|model_capacity_exhausted|503\b|529\b)\b/i.test(combined);
+  const isProviderAuth = errKind === "provider-auth"
+    || /\b(?:provider[- ]?auth|auth_unavailable|auth_not_found|no\s+auth\s+available)\b/i.test(combined);
+  const isUsageLimit = errKind === "usage-limit"
+    || errKind === "session-limit"
+    || /\b(?:usage[- ]?limit|session[- ]?limit)\b/i.test(combined);
+  const isLoggedOut = errKind === "logged-out"
+    || /\blogged[- ]?out\b/i.test(combined);
+  const isExplicitSwitch = /\b(?:switch(?:ing)?\s+model|provider\s+failover|auto[- ]failover|failover)\b/i.test(combined);
+
+  const isFailoverClass = isModelLimit || isOverloaded || isProviderAuth || isUsageLimit || isLoggedOut || isExplicitSwitch;
+  if (isFailoverClass && isRoutable) {
+    const hasStructuredFailoverSignal = Boolean(
+      normalizedMode === "auto"
+      || ["model-limit", "overloaded", "provider-auth", "usage-limit", "session-limit", "logged-out"].includes(errKind)
+      || decisionAction === "nudge"
+      || decisionAction === "wait"
+      || decisionAction === "ask-user"
+      || isExplicitSwitch
+    );
+    if (canAutoRemediate && hasStructuredFailoverSignal) {
+      return "switching_model";
+    }
+    if (!canAutoRemediate && (decisionAction === "nudge" || decisionAction === "wait")) {
+      return "switching_model";
+    }
+  }
+
+  // 3. Auto-retrying states: active nudge/wait (except un-respawned sleeping hold),
+  //    tool/env snag stopped threads under retry budget, and retryable generic errors under budget.
+  const isUnrespawnedSleepingHold = /\bheld:\s*paseo\s+session\s+sleeping\b/i.test(decisionReason);
+  if (!isUnrespawnedSleepingHold && (decisionAction === "nudge" || decisionAction === "wait")) {
+    return "auto_retrying";
+  }
+  const hasToolSnag = Boolean(
+    thread?.watchdog?.diagnosis
+    || /\b(?:snag|tool|command|timeout|econnreset|enetunreach|lockfile|port\s+in\s+use|transient|disconnected)\b/i.test(combined)
+  );
+  if (canAutoRemediate && !isUnrespawnedSleepingHold && thread?.state === "stopped" && hasToolSnag && attempts < 3) {
+    return "auto_retrying";
+  }
+  if (
+    canAutoRemediate
+    && !isUnrespawnedSleepingHold
+    && isRoutable
+    && thread?.agentStatus === "error"
+    && (!errKind || errKind === "other")
+    && attempts < 2
+  ) {
+    return "auto_retrying";
+  }
+
+  return "needs_owner";
+}
+
+function concreteBlockerStageReason(item, count = 1) {
+  if (!item) return `${count} blocked session${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} unblocking`;
+  const parsedPr = parsePrRef(item.prRef);
+  const prTag = parsedPr?.number ? `PR #${parsedPr.number}` : null;
+  const suffix = count > 1 ? ` (+${count - 1} more)` : "";
+  if (item.failureKind === "ci_failed") {
+    const detailClean = String(item.blockerDetail ?? "").replace(/^Failing CI checks:\s*/i, "").trim();
+    const lead = prTag ? `${prTag} CI red` : `${item.title || "CI"} red`;
+    return clampText(redactSecrets(`${lead}${detailClean ? `: ${detailClean}` : ""}${suffix}`), 140);
+  }
+  const lead = prTag || item.title || "Blocked session";
+  const detail = item.blockerDetail || item.reason || "";
+  if (detail && detail.toLowerCase() !== lead.toLowerCase()) {
+    return clampText(redactSecrets(`${lead}: ${detail}${suffix}`), 140);
+  }
+  return clampText(redactSecrets(`${lead}${suffix}`), 140);
+}
+
+function deriveProjectStage(bucket) {
+  const c = bucket.counts;
+  const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
+  const blockedItems = Array.isArray(bucket.blockedItems) ? bucket.blockedItems : [];
+  const ownerBlockedItems = blockedItems.filter((item) => item?.remediationStatus === "needs_owner");
+  const ownerBlockedCount = blockedItems.length > 0
+    ? ownerBlockedItems.length
+    : (c.blocked ?? 0);
+  const autoRecoveringItems = blockedItems.filter((item) => item?.remediationStatus && item.remediationStatus !== "needs_owner");
+  const autoRecoveringCount = Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
+  const runningCount = c.running ?? 0;
+  const waitingCiCount = c.waitingCi ?? 0;
+  const agentWorkCount = c.agentWork ?? 0;
+  const approvedDone = bucket.approvedDone === true;
+
+  if (needsCount > 0) {
+    const topDecision = bucket.openQuestions?.[0]?.title || bucket.orphanedDecisions?.[0]?.title || null;
+    const stageReason = topDecision
+      ? clampText(redactSecrets(needsCount > 1 ? `${topDecision} (+${needsCount - 1} more)` : topDecision), 140)
+      : `${needsCount} decision${needsCount === 1 ? "" : "s"} waiting on you`;
+    return {
+      stage: "waiting_on_you",
+      stageReason
+    };
+  }
+  if (ownerBlockedCount > 0) {
+    const topOwnerBlocker = ownerBlockedItems[0] ?? blockedItems[0] ?? null;
+    return {
+      stage: "waiting_on_you",
+      stageReason: concreteBlockerStageReason(topOwnerBlocker, ownerBlockedCount)
+    };
+  }
+  if (runningCount > 0 || waitingCiCount > 0 || agentWorkCount > 0 || autoRecoveringCount > 0) {
+    const parts = [];
+    if (runningCount > 0) parts.push(`${runningCount} running`);
+    if (waitingCiCount > 0) parts.push(`${waitingCiCount} waiting on CI`);
+    if (agentWorkCount > 0) parts.push(`${agentWorkCount} agent work`);
+    if (autoRecoveringCount > 0) parts.push(`${autoRecoveringCount} auto-recovering`);
+    const topGoal = bucket.activeWork?.[0]?.goal || null;
+    const topRunning = (bucket.threads ?? []).find((t) => t.state === "running" && t.title)?.title || null;
+    const topWaitingCi = bucket.waitingCiItems?.[0] ?? null;
+    const topAuto = autoRecoveringItems[0] ?? null;
+    let stageReason = parts.join(" · ");
+    if (runningCount > 0 && (topGoal || topRunning)) {
+      stageReason = clampText(redactSecrets(`${topGoal || topRunning} (${parts.join(" · ")})`), 140);
+    } else if (waitingCiCount > 0 && topWaitingCi?.prRef) {
+      const prNum = parsePrRef(topWaitingCi.prRef)?.number;
+      const prLabel = prNum ? `PR #${prNum}` : topWaitingCi.prRef;
+      stageReason = clampText(redactSecrets(`${prLabel} waiting on CI (${parts.join(" · ")})`), 140);
+    } else if (autoRecoveringCount > 0 && topAuto) {
+      const lead = topAuto.title || "Session";
+      const summary = topAuto.supervisorTried || topAuto.blockerDetail || "auto-recovering";
+      stageReason = clampText(redactSecrets(`${lead}: ${summary}`), 140);
+    } else if (topGoal) {
+      stageReason = clampText(redactSecrets(`${topGoal} (${parts.join(" · ")})`), 140);
+    }
+    return {
+      stage: "moving_forward",
+      stageReason
+    };
+  }
+  if (approvedDone) {
+    return {
+      stage: "done",
+      stageReason: "Confirmed 100% done"
+    };
+  }
+  return {
+    stage: "idle",
+    stageReason: "Quiet — no active work or pending decisions"
+  };
+}
+
+function deriveProjectStatus(bucket) {
+  const c = bucket.counts;
+  if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0) return "needs-you";
+  const hasFailingPr = Array.isArray(bucket.openPrs)
+    && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+  if ((c.blocked ?? 0) > 0 || hasFailingPr) return "blocked";
+  if ((c.running ?? 0) > 0) return "working";
+  if ((c.waitingCi ?? 0) > 0 || (c.agentWork ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0 || (c.activeWork ?? 0) > 0) return "waiting";
+  return "quiet";
+}
+
+function deriveProjectHeadline(bucket, configuredGoal = null) {
+  const c = bucket.counts;
+  const urgentCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
+  if (urgentCount > 0) {
+    const topTitle = bucket.openQuestions?.[0]?.title || bucket.orphanedDecisions?.[0]?.title || null;
+    if (topTitle) {
+      return clampText(redactSecrets(`${urgentCount} needs you — ${topTitle}`), 140);
+    }
+    return `${urgentCount} decision${urgentCount === 1 ? "" : "s"} waiting on you`;
+  }
+  const failingPr = (bucket.openPrs ?? []).find((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+  if (failingPr) {
+    return clampText(`PR #${failingPr.number} CI failing${c.blocked > 0 ? ` · ${c.blocked} blocked` : ""}`, 140);
+  }
+  if (c.running > 0) {
+    const runningThread = (bucket.threads ?? []).find((t) => t.state === "running" && t.title);
+    const goalLead = bucket.activeWork?.[0]?.goal;
+    const detail = goalLead || runningThread?.title || null;
+    return clampText(
+      redactSecrets(detail ? `${c.running} running — ${detail}` : `${c.running} session${c.running === 1 ? "" : "s"} running`),
+      140
+    );
+  }
+  if (c.blocked > 0) {
+    const blockedItem = bucket.blockedItems?.[0] ?? null;
+    const detail = blockedItem?.reason || blockedItem?.title || null;
+    return clampText(redactSecrets(detail ? `${c.blocked} blocked — ${detail}` : `${c.blocked} blocked session${c.blocked === 1 ? "" : "s"}`), 140);
+  }
+  if (bucket.activeWork?.length > 0 && bucket.activeWork[0].goal) {
+    return clampText(redactSecrets(bucket.activeWork[0].goal), 140);
+  }
+  if (bucket.openPrs?.length > 0) {
+    const count = bucket.openPrs.length;
+    const first = bucket.openPrs[0];
+    const ciTag = first.ci ? ` (${String(first.ci).toLowerCase()})` : "";
+    return clampText(`${count} open PR${count === 1 ? "" : "s"} · #${first.number}${ciTag}`, 140);
+  }
+  if (c.waitingCi > 0) {
+    return `${c.waitingCi} waiting on CI`;
+  }
+  if (configuredGoal) {
+    return clampText(redactSecrets(configuredGoal), 140);
+  }
+  const topThread = (bucket.threads ?? []).find((t) => t.title);
+  if (topThread?.title) {
+    return clampText(redactSecrets(topThread.title), 140);
+  }
+  if (bucket.stage === "done") {
+    return bucket.approvedDone ? "Confirmed 100% done" : "No active work";
+  }
+  return "Quiet — no active work or pending decisions";
+}
+
+function repoFromConfiguredProject(proj) {
+  if (typeof proj?.repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(proj.repo.trim())) {
+    return proj.repo.trim();
+  }
+  for (const m of Array.isArray(proj?.matchers) ? proj.matchers : []) {
+    if (typeof m === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.trim())) {
+      return m.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Build the single canonical portfolio view from cached fleet state.
+ * Pure, synchronous, and O(threads + questions + activeWork) (<5ms).
+ */
+function escapeRegexLiteral(str) {
+  return String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function tokenMatchesText(haystack, token) {
+  const clean = String(token ?? "").trim();
+  if (!clean || clean.length < 2) return false;
+  if (clean.includes("/") || clean.includes("#")) {
+    return haystack.toLowerCase().includes(clean.toLowerCase());
+  }
+  try {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegexLiteral(clean)}(?:$|[^a-z0-9])`, "i").test(haystack);
+  } catch {
+    return haystack.toLowerCase().includes(clean.toLowerCase());
+  }
+}
+
+/**
+ * Route monorepo and cross-workspace threads/items into the most specific pinned
+ * project whose `matchers` (or PR repo) match the item's title, branch,
+ * PR ref/title, or workspace — so customer/product projects like Loopit,
+ * Brex, BoB, Sales, StayVista, SIWC, Strictly, Paid Ads, and AI-SEO receive
+ * their live threads instead of all piling into one generic monorepo bucket.
+ */
+function resolvePinnedProjectForThread(thread, customProjects, defaultName, threadAssignments) {
+  if (thread?.key && typeof threadAssignments?.[thread.key] === "string" && threadAssignments[thread.key].trim()) {
+    return defaultName;
+  }
+  const pinnedList = (Array.isArray(customProjects) ? customProjects : []).filter((p) => p?.pinned === true && p?.name);
+  if (!pinnedList.length) return defaultName;
+
+  const prRef = String(thread?.pr?.ref ?? thread?.prRefs?.[0] ?? "").trim();
+  const prRepo = parsePrRef(prRef)?.repo?.toLowerCase() ?? null;
+  const prNum = parsePrRef(prRef)?.number ?? null;
+
+  // 1. If the attached PR belongs to a specific non-monorepo pinned repo
+  //    (e.g. spshulem/ai-seo#18 on an openAGI workspace thread), route to that repo's project.
+  if (prRepo) {
+    const repoMatch = pinnedList.find((p) => {
+      const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
+      return cfgRepo && cfgRepo === prRepo && cfgRepo !== "buildbetter-app/buildbetter";
+    });
+    if (repoMatch) return repoMatch.name;
+  }
+
+  // Protect dedicated non-monorepo pinned repos (e.g. bb-website, bb-recorder, ai-seo)
+  // from being stolen by generic topic keywords like "Sales" unless the item came from
+  // the monorepo, openAGI, or a generic bucket.
+  const defaultLower = String(defaultName ?? "").trim().toLowerCase();
+  const GENERIC_MONOREPO_IDS = new Set(["buildbetter", "general"]);
+  const threadRepo = String(thread?.repo ?? "").trim().toLowerCase();
+  const dedicatedNonMonorepo = pinnedList.find((p) => {
+    const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
+    return cfgRepo && cfgRepo === threadRepo && cfgRepo !== "buildbetter-app/buildbetter";
+  });
+  if (dedicatedNonMonorepo && !GENERIC_MONOREPO_IDS.has(defaultLower)) {
+    return dedicatedNonMonorepo.name;
+  }
+
+  const alreadyDedicatedPinned = pinnedList.find((p) => {
+    const id = normalizeProjectKey(p.name);
+    return id === defaultLower && !GENERIC_MONOREPO_IDS.has(id);
+  });
+  if (alreadyDedicatedPinned) {
+    return alreadyDedicatedPinned.name;
+  }
+
+  const haystack = [
+    thread?.title,
+    thread?.branch,
+    thread?.pr?.title,
+    prRef,
+    thread?.workspace,
+    defaultName
+  ].filter(Boolean).join(" | ");
+  if (!haystack) return defaultName;
+
+  let best = null;
+  let bestScore = 0;
+  for (const proj of pinnedList) {
+    const projId = normalizeProjectKey(proj.name);
+    const matchers = [
+      ...(Array.isArray(proj.matchers) ? proj.matchers : []),
+      proj.name
+    ].map((m) => String(m ?? "").trim()).filter((m) => m.length >= 2);
+
+    let score = 0;
+    for (const m of matchers) {
+      const ml = m.toLowerCase();
+      // Skip broad repo catch-all matchers when evaluating specific subprojects
+      if (ml === "buildbetter" || ml === "buildbetter-app/buildbetter" || ml === "general") continue;
+      if (prNum && (ml === String(prNum) || ml.endsWith(`#${prNum}`))) {
+        score = Math.max(score, 100);
+      } else if (tokenMatchesText(haystack, m)) {
+        const specificity = GENERIC_MONOREPO_IDS.has(projId) ? 10 : 50 + Math.min(20, m.length);
+        score = Math.max(score, specificity);
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = proj.name;
+    }
+  }
+  if (best && (GENERIC_MONOREPO_IDS.has(defaultLower) || bestScore >= 50)) {
+    return best;
+  }
+  return defaultName;
+}
+
+export function buildCanonicalPortfolio({
+  snapshot = null,
+  openQuestions = [],
+  allQuestions = null,
+  awaitingReviewIds = null,
+  followupReminderHours = null,
+  activeWorkItems = [],
+  organization = null,
+  muted = {},
+  now = Date.now(),
+  projectFilter = null,
+  limit = 60
+} = {}) {
+  const threads = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
+  const questions = Array.isArray(openQuestions) ? openQuestions : [];
+  const historyQuestions = Array.isArray(allQuestions) ? allQuestions : questions;
+  const heldIds = awaitingReviewIds instanceof Set
+    ? awaitingReviewIds
+    : new Set(Array.isArray(awaitingReviewIds) ? awaitingReviewIds : []);
+  const awItems = Array.isArray(activeWorkItems) ? activeWorkItems : [];
+  const threadAssignments = organization?.threadAssignments ?? {};
+  const projectAliases = organization?.projectAliases ?? {};
+  const customProjects = Array.isArray(organization?.projects) ? organization.projects : [];
+  const resolvedFilter = projectFilter ? resolveProjectAlias(projectFilter, projectAliases) : null;
+  const filterKey = resolvedFilter ? normalizeProjectKey(resolvedFilter) : null;
+
+  const openQuestionByThread = new Map();
+  const heldThreadKeys = new Set();
+  for (const q of questions) {
+    if (!q || q.status !== "open" || !needsOwnerDecision(q)) continue;
+    if (isQuestionAllMuted(q, muted, now)) continue;
+    const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
+    if (heldIds.has(q.id)) {
+      for (const k of keys) heldThreadKeys.add(k);
+      continue;
+    }
+    for (const k of keys) {
+      const list = openQuestionByThread.get(k) ?? [];
+      list.push(q);
+      openQuestionByThread.set(k, list);
+    }
+  }
+
+  const buckets = new Map();
+  const seenQuestionIdsByBucket = new Map();
+  const openPrsByBucket = new Map();
+  const configuredMetaByBucket = new Map();
+  const ensureBucket = (rawName) => {
+    const resolvedName = resolveProjectAlias(rawName, projectAliases);
+    const id = normalizeProjectKey(resolvedName);
+    let bucket = buckets.get(id);
+    if (!bucket) {
+      bucket = {
+        id,
+        name: String(resolvedName ?? "").trim() || id,
+        pinned: false,
+        approvedDone: false,
+        priority: null,
+        repo: null,
+        charter: null,
+        status: "quiet",
+        stage: "idle",
+        stageReason: "Quiet — no active work or pending decisions",
+        headline: "Quiet — no active threads",
+        openPrs: [],
+        blockedItems: [],
+        waitingCiItems: [],
+        counts: {
+          running: 0,
+          waitingCi: 0,
+          needsYou: 0,
+          orphanedNeedsHuman: 0,
+          blocked: 0,
+          stalled: 0,
+          agentWork: 0,
+          prNotReady: 0,
+          done: 0,
+          total: 0,
+          activeWork: 0
+        },
+        latestActivityAt: null,
+        openQuestions: [],
+        orphanedDecisions: [],
+        activeWork: [],
+        threads: []
+      };
+      buckets.set(id, bucket);
+      seenQuestionIdsByBucket.set(id, new Set());
+      openPrsByBucket.set(id, new Map());
+    } else {
+      bucket.name = preferredDisplayName(bucket.name, resolvedName);
+    }
+    return bucket;
+  };
+
+  const addOpenPrToBucket = (bucketId, prObj) => {
+    if (!prObj || typeof prObj !== "object") return;
+    const state = String(prObj.state ?? "OPEN").toUpperCase();
+    if (state === "MERGED" || state === "CLOSED") return;
+    const ref = typeof prObj.ref === "string" && prObj.ref.trim() ? prObj.ref.trim() : null;
+    const parsed = parsePrRef(ref);
+    const repo = (typeof prObj.repo === "string" && prObj.repo.includes("/") ? prObj.repo.trim() : null)
+      ?? parsed?.repo
+      ?? null;
+    const number = Number.isFinite(Number(prObj.number)) && Number(prObj.number) > 0
+      ? Number(prObj.number)
+      : (parsed?.number ?? null);
+    const canonicalRef = ref ?? (repo && number ? `${repo}#${number}` : null);
+    if (!canonicalRef || !number) return;
+    const key = canonicalRef.toLowerCase();
+    const map = openPrsByBucket.get(bucketId);
+    if (!map) return;
+    const ci = prObj.ci?.state ?? (typeof prObj.ci === "string" ? prObj.ci : null) ?? prObj.ciState ?? null;
+    const url = (typeof prObj.url === "string" && prObj.url.trim() ? prObj.url.trim() : null) ?? prUrlForRef(canonicalRef);
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        ref: canonicalRef,
+        number,
+        repo,
+        url,
+        state,
+        ci: ci ? String(ci).toUpperCase() : null
+      });
+    } else {
+      if (!existing.url && url) existing.url = url;
+      if (!existing.repo && repo) existing.repo = repo;
+      if (!existing.ci && ci) existing.ci = String(ci).toUpperCase();
+    }
+  };
+
+  for (const proj of customProjects) {
+    if (!proj?.name) continue;
+    const bucket = ensureBucket(proj.name);
+    if (proj.pinned === true) bucket.pinned = true;
+    if (proj.approvedDone === true) bucket.approvedDone = true;
+    bucket.priority = higherPriority(bucket.priority, proj.priority ?? "normal");
+    if (proj.charter && typeof proj.charter === "object") {
+      bucket.charter = structuredClone(proj.charter);
+    }
+    const cfgRepo = repoFromConfiguredProject(proj);
+    if (cfgRepo && !bucket.repo) bucket.repo = cfgRepo;
+    configuredMetaByBucket.set(bucket.id, {
+      configured: true,
+      goal: (typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null)
+        ?? (typeof proj.charter?.objective === "string" && proj.charter.objective.trim() ? proj.charter.objective.trim() : null)
+    });
+  }
+
+  const awGoalByThread = new Map();
+  const awGoalByPrRef = new Map();
+  for (const item of awItems) {
+    if (!item || item.state === "done" || item.state === "archived") continue;
+    const g = typeof item.goal === "string" && item.goal.trim() ? item.goal.trim() : null;
+    if (!g) continue;
+    if (item.owner?.threadKey && !awGoalByThread.has(item.owner.threadKey)) {
+      awGoalByThread.set(item.owner.threadKey, g);
+    }
+    if (typeof item.prRef === "string" && item.prRef.trim()) {
+      const normRef = item.prRef.trim().toLowerCase();
+      if (!awGoalByPrRef.has(normRef)) awGoalByPrRef.set(normRef, g);
+    }
+  }
+  const resolveGoalContext = (bucket, { thread = null, prRef = null, threadKey = null } = {}) => {
+    const tk = threadKey ?? thread?.key ?? null;
+    const ref = prRef ?? thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+    const raw = (tk ? awGoalByThread.get(tk) : null)
+      ?? (ref ? awGoalByPrRef.get(String(ref).trim().toLowerCase()) : null)
+      ?? (typeof thread?.firstUserText === "string" && thread.firstUserText.trim() ? thread.firstUserText.trim() : null)
+      ?? (typeof thread?.meta?.firstUserText === "string" && thread.meta.firstUserText.trim() ? thread.meta.firstUserText.trim() : null)
+      ?? (typeof bucket?.charter?.objective === "string" && bucket.charter.objective.trim() ? bucket.charter.objective.trim() : null)
+      ?? configuredMetaByBucket.get(bucket?.id)?.goal
+      ?? null;
+    return raw ? clampText(redactSecrets(raw), 180) : null;
+  };
+  const formatPortfolioQuestion = (q, { bucket, thread = null, prRef = null } = {}) => {
+    const rawBody = q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
+    const rawRec = q.reviewBrief?.recommendation || q.recommendation || null;
+    const opts = Array.isArray(q.options)
+      ? q.options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
+      : [];
+    return {
+      id: q.id,
+      kind: q.kind ?? null,
+      title: clampText(redactSecrets(q.title ?? ""), 140),
+      body: rawBody ? clampText(redactSecrets(String(rawBody)), 320) : null,
+      goal: resolveGoalContext(bucket, { thread, prRef: prRef ?? q.prRef ?? null, threadKey: q.threadKey ?? thread?.key ?? null }),
+      recommendation: rawRec ? clampText(redactSecrets(String(rawRec)), 200) : null,
+      options: opts,
+      threadKey: q.threadKey ?? thread?.key ?? null,
+      prRef: q.prRef ?? prRef ?? null,
+      createdAt: q.createdAt ?? null
+    };
+  };
+  const snapshotMode = snapshot?.mode ?? null;
+
+  const orphanedDecisions = [];
+  const attachedOpenQIds = new Set();
+
+  for (const t of threads) {
+    if (!t?.key || t.excluded) continue;
+    const rawProjName = projectFromThread(t, threadAssignments);
+    const projName = resolvePinnedProjectForThread(t, customProjects, rawProjName, threadAssignments);
+    const bucket = ensureBucket(projName);
+    const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
+    if (!bucket.repo && typeof t.repo === "string" && t.repo.includes("/")) {
+      bucket.repo = t.repo.trim();
+    }
+    if (t.pr && typeof t.pr === "object") {
+      addOpenPrToBucket(bucket.id, t.pr);
+      if (!bucket.repo) {
+        const prRepo = parsePrRef(t.pr.ref)?.repo;
+        if (prRepo) bucket.repo = prRepo;
+      }
+    }
+    bucket.counts.total += 1;
+    const actAt = t.lastActivityAt ?? t.lastAgentAt ?? null;
+    if (actAt && (!bucket.latestActivityAt || String(actAt) > bucket.latestActivityAt)) {
+      bucket.latestActivityAt = actAt;
+    }
+
+    const qList = openQuestionByThread.get(t.key) ?? [];
+    for (const q of qList) {
+      attachedOpenQIds.add(q.id);
+      if (bucketSeenQ.has(q.id)) continue;
+      bucketSeenQ.add(q.id);
+      bucket.counts.needsYou += 1;
+      bucket.openQuestions.push(formatPortfolioQuestion(q, { bucket, thread: t, prRef: q.prRef ?? t.pr?.ref ?? null }));
+    }
+
+    const threadMuted = isMutedThread(muted, t.key, now);
+    const threadPrRef = t.pr?.ref ?? t.prRefs?.[0] ?? null;
+    const threadPrUrl = (typeof t.pr?.url === "string" && t.pr.url.trim() ? t.pr.url.trim() : null) ?? (threadPrRef ? prUrlForRef(threadPrRef) : null);
+    if (t.state === "running") bucket.counts.running += 1;
+    else if (t.state === "waiting-ci") {
+      bucket.counts.waitingCi += 1;
+      const rawCi = t.pr?.ci?.state ?? (typeof t.pr?.ci === "string" ? t.pr.ci : null) ?? t.pr?.ciState ?? "PENDING";
+      bucket.waitingCiItems.push({
+        threadKey: t.key,
+        title: clampText(redactSecrets(t.title ?? t.key), 140),
+        prRef: threadPrRef,
+        prUrl: threadPrUrl,
+        ciState: String(rawCi).toUpperCase(),
+        lastActivityAt: actAt
+      });
+    } else if (t.state === "done") bucket.counts.done += 1;
+    else if (needsHumanThread(t)) {
+      if (
+        qList.length === 0
+        && !heldThreadKeys.has(t.key)
+        && !threadMuted
+        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, now, followupReminderHours })
+      ) {
+        bucket.counts.orphanedNeedsHuman += 1;
+        const orphan = {
+          threadKey: t.key,
+          project: bucket.name,
+          projectId: bucket.id,
+          title: clampText(t.title ?? t.key, 140),
+          state: t.state,
+          reason: clampText(t.reason ?? "needs owner decision", 160),
+          goal: resolveGoalContext(bucket, { thread: t, prRef: threadPrRef }),
+          prRef: threadPrRef,
+          lastAgentAt: t.lastAgentAt ?? null,
+          lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
+          lastUserAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
+          lastAgentText: clampText(redactSecrets(t.lastAgentText ?? t.lastAgentTail ?? ""), 280) || null
+        };
+        bucket.orphanedDecisions.push(orphan);
+        orphanedDecisions.push(orphan);
+      }
+    } else if (!threadMuted && t.state === "pr-not-ready") {
+      bucket.counts.prNotReady += 1;
+      bucket.counts.agentWork += 1;
+    } else if (!threadMuted && t.state === "stopped" && t.agentStatus !== "error" && !t.error && t.decision?.action !== "ask-user") {
+      bucket.counts.agentWork += 1;
+      bucket.counts.stalled += 1;
+    } else if (!threadMuted && (t.state === "infra-blocked" || t.state === "stopped" || t.agentStatus === "error")) {
+      const remediationStatus = remediationStatusForBlocker(t, { mode: snapshotMode });
+      const failureKind = classifyBlockerFailureKind(t);
+      const blockerDetail = extractBlockerDetail(t, failureKind);
+      const nextRetryAt = t.decision?.notBefore ?? t.remediation?.nextRetryAt ?? t.error?.resetAt ?? null;
+      const attempts = Number.isFinite(Number(t.attemptsWithoutProgress))
+        ? Number(t.attemptsWithoutProgress)
+        : (Number.isFinite(Number(t.remediation?.attempts)) ? Number(t.remediation.attempts) : 0);
+      const supervisorTried = buildSupervisorTriedSummary(t, remediationStatus, { now, nextRetryAt, attempts, failureKind });
+      const goal = resolveGoalContext(bucket, { thread: t, prRef: threadPrRef });
+      bucket.counts.blocked += 1;
+      bucket.counts.stalled += 1;
+      bucket.blockedItems.push({
+        threadKey: t.key,
+        title: clampText(redactSecrets(t.title ?? t.key), 140),
+        prRef: threadPrRef,
+        prUrl: threadPrUrl,
+        state: t.state,
+        failureKind,
+        goal,
+        reason: clampText(redactSecrets(t.reason ?? t.state), 180),
+        blockerDetail,
+        supervisorTried,
+        nextRetryAt,
+        attempts,
+        recommendedAction: clampText(recommendedActionForBlocked(t, { remediationStatus, failureKind, blockerDetail, nextRetryAt, attempts, now }), 200),
+        remediationStatus,
+        lastActivityAt: actAt
+      });
+    }
+
+    bucket.threads.push({
+      key: t.key,
+      title: clampText(t.title ?? t.key, 120),
+      state: t.state ?? "unknown",
+      reason: clampText(t.reason ?? "", 120) || null,
+      prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
+      hasOpenQuestion: qList.length > 0,
+      muted: threadMuted,
+      lastActivityAt: actAt
+    });
+  }
+
+  // Attach any open questions not linked to an in-scope thread
+  for (const q of questions) {
+    if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || isQuestionAllMuted(q, muted, now) || attachedOpenQIds.has(q.id)) continue;
+    attachedOpenQIds.add(q.id);
+    const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
+    const rawQProj = prRepo || "General";
+    const resolvedQProj = resolvePinnedProjectForThread(
+      { key: q.threadKey ?? null, title: q.title ?? "", pr: q.prRef ? { ref: q.prRef } : null },
+      customProjects,
+      rawQProj,
+      threadAssignments
+    );
+    const bucket = ensureBucket(resolvedQProj);
+    const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
+    if (bucketSeenQ.has(q.id)) continue;
+    bucketSeenQ.add(q.id);
+    bucket.counts.needsYou += 1;
+    bucket.openQuestions.push(formatPortfolioQuestion(q, { bucket, thread: null, prRef: q.prRef ?? null }));
+  }
+
+  // Merge Active Work goals into the exact same case-normalized project buckets
+  let activeWorkTotal = 0;
+  let activeWorkUnowned = 0;
+  for (const item of awItems) {
+    if (!item || item.state === "done" || item.state === "archived") continue;
+    activeWorkTotal += 1;
+    if (!item.owner?.threadKey) activeWorkUnowned += 1;
+    const rawProj = item.project || (typeof item.repo === "string" && item.repo.includes("/") ? item.repo.split("/").pop() : "General");
+    const resolvedAwProj = resolvePinnedProjectForThread(
+      {
+        key: item.owner?.threadKey ?? null,
+        title: item.goal ?? "",
+        repo: item.repo ?? null,
+        pr: item.prRef ? { ref: item.prRef } : null,
+        workspace: item.repo ?? null
+      },
+      customProjects,
+      rawProj,
+      threadAssignments
+    );
+    const bucket = ensureBucket(resolvedAwProj);
+    if (item.pinned === true) bucket.pinned = true;
+    if (item.urgency) bucket.priority = higherPriority(bucket.priority, item.urgency);
+    if (!bucket.repo && typeof item.repo === "string" && item.repo.includes("/")) {
+      bucket.repo = item.repo.trim();
+    }
+    bucket.counts.activeWork += 1;
+    bucket.activeWork.push({
+      id: item.id,
+      goal: clampText(item.goal ?? "", 180),
+      nextAction: clampText(item.nextAction ?? "", 160) || null,
+      permittedNudges: item.permittedNudges ?? "propose_only",
+      ownerThreadKey: item.owner?.threadKey ?? null,
+      prRef: item.prRef ?? null
+    });
+  }
+
+  const byNewestActivity = (a, b) => (toMs(b?.lastActivityAt) ?? 0) - (toMs(a?.lastActivityAt) ?? 0);
+  for (const bucket of buckets.values()) {
+    const prMap = openPrsByBucket.get(bucket.id);
+    bucket.openPrs = prMap ? [...prMap.values()] : [];
+    bucket.blockedItems.sort(byNewestActivity);
+    if (bucket.blockedItems.length > 12) bucket.blockedItems = bucket.blockedItems.slice(0, 12);
+    bucket.waitingCiItems.sort(byNewestActivity);
+    if (bucket.waitingCiItems.length > 12) bucket.waitingCiItems = bucket.waitingCiItems.slice(0, 12);
+    const { stage, stageReason } = deriveProjectStage(bucket);
+    bucket.stage = stage;
+    bucket.stageReason = stageReason;
+    bucket.status = deriveProjectStatus(bucket);
+    bucket.headline = deriveProjectHeadline(bucket, configuredMetaByBucket.get(bucket.id)?.goal ?? null);
+  }
+
+  const matchingProjects = [...buckets.values()].filter((p) => {
+    if (filterKey && p.id !== filterKey) return false;
+    const isConfigured = configuredMetaByBucket.get(p.id)?.configured === true;
+    return p.pinned || isConfigured || p.counts.total > 0 || p.counts.needsYou > 0 || p.counts.activeWork > 0;
+  });
+
+  matchingProjects.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const urgA = a.counts.needsYou + a.counts.orphanedNeedsHuman;
+    const urgB = b.counts.needsYou + b.counts.orphanedNeedsHuman;
+    if (urgB !== urgA) return urgB - urgA;
+    if (b.counts.running !== a.counts.running) return b.counts.running - a.counts.running;
+    if (b.counts.activeWork !== a.counts.activeWork) return b.counts.activeWork - a.counts.activeWork;
+    if (b.counts.total !== a.counts.total) return b.counts.total - a.counts.total;
+    const prioDiff = (PRIORITY_RANK[b.priority] ?? 0) - (PRIORITY_RANK[a.priority] ?? 0);
+    if (prioDiff !== 0) return prioDiff;
+    return String(a.name ?? "").localeCompare(String(b.name ?? ""));
+  });
+
+  const maxProjects = Math.max(1, Math.min(100, Number(limit) || 60));
+  const projects = matchingProjects.slice(0, maxProjects);
+  const scopedOrphaned = filterKey
+    ? orphanedDecisions.filter((o) => o.projectId === filterKey)
+    : orphanedDecisions;
+  const scopedActiveWorkTotal = filterKey
+    ? matchingProjects.reduce((sum, p) => sum + p.counts.activeWork, 0)
+    : activeWorkTotal;
+  const scopedActiveWorkUnowned = filterKey
+    ? matchingProjects.reduce((sum, p) => sum + p.activeWork.filter((a) => !a.ownerThreadKey).length, 0)
+    : activeWorkUnowned;
+
+  const uniqueNeedsYouIds = new Set();
+  for (const p of matchingProjects) {
+    for (const q of p.openQuestions) uniqueNeedsYouIds.add(q.id);
+  }
+
+  const totals = {
+    projects: matchingProjects.length,
+    threads: matchingProjects.reduce((sum, p) => sum + p.counts.total, 0),
+    running: matchingProjects.reduce((sum, p) => sum + p.counts.running, 0),
+    waitingCi: matchingProjects.reduce((sum, p) => sum + p.counts.waitingCi, 0),
+    needsYou: uniqueNeedsYouIds.size,
+    orphanedNeedsHuman: scopedOrphaned.length,
+    blocked: matchingProjects.reduce((sum, p) => sum + p.counts.blocked, 0),
+    stalled: matchingProjects.reduce((sum, p) => sum + p.counts.stalled, 0),
+    agentWork: matchingProjects.reduce((sum, p) => sum + (p.counts.agentWork ?? 0), 0),
+    prNotReady: matchingProjects.reduce((sum, p) => sum + (p.counts.prNotReady ?? 0), 0),
+    waitingOnYou: matchingProjects.filter((p) => p.stage === "waiting_on_you").length,
+    movingForward: matchingProjects.filter((p) => p.stage === "moving_forward").length,
+    idle: matchingProjects.filter((p) => p.stage === "idle").length,
+    done: matchingProjects.filter((p) => p.stage === "done").length,
+    pinned: matchingProjects.filter((p) => p.pinned === true).length,
+    activeWorkItems: scopedActiveWorkTotal,
+    activeWorkUnowned: scopedActiveWorkUnowned
+  };
+
+  return {
+    at: new Date(typeof now === "number" ? now : Date.now()).toISOString(),
+    snapshotAt: snapshot?.at ?? null,
+    totals,
+    orphanedDecisions: scopedOrphaned.slice(0, 40),
+    projects
+  };
+}
+
+/**
+ * Self-healing invariant: every unmuted `needs-human` / `ready-needs-human`
+ * thread with an unanswered agent ask MUST have an open decision question.
+ *
+ * Skips threads whose owner already answered/dismissed a question AFTER the
+ * thread's latest agent message so intentional dismissals are respected.
+ */
+export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}) {
+  const store = supervisor?.store;
+  if (!store || typeof store.upsertQuestion !== "function") return { surfaced: [], checked: 0 };
+  const snap = store.state?.snapshot;
+  const threads = Array.isArray(snap?.threads) ? snap.threads : [];
+  const muted = store.state?.muted ?? {};
+  const openQuestions = store.openQuestions?.() ?? [];
+  const allQuestions = Array.isArray(store.state?.questions) ? store.state.questions : [];
+
+  const openThreadKeys = new Set();
+  for (const q of openQuestions) {
+    if (!needsOwnerDecision(q)) continue;
+    if (q?.threadKey) openThreadKeys.add(q.threadKey);
+    for (const k of q?.threadKeys ?? []) openThreadKeys.add(k);
+  }
+
+  const surfaced = [];
+  let checked = 0;
+
+  const followupReminderHours = supervisor?.store?.preferences?.()?.followupReminderHours ?? null;
+
+  for (const thread of threads) {
+    if (!thread?.key || thread.excluded || thread.archived) continue;
+    if (isSelfThread(thread, supervisor?.config)) continue;
+    const failover = store.providerFailoverFor?.(thread.key) ?? null;
+    if (failover?.newKey && failover.newKey !== thread.key) {
+      const linkMs = toMs(failover.at);
+      const ownerMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
+      if (!linkMs || !ownerMs || ownerMs <= linkMs) continue;
+    }
+    if (!needsHumanThread(thread)) continue;
+    if (isMutedThread(muted, thread.key, now)) continue;
+    checked += 1;
+    if (openThreadKeys.has(thread.key)) continue;
+
+    if (isThreadSettledOrHeld(thread, { allQuestions, now, followupReminderHours })) continue;
+    // Never surface a stale post-merge card from portfolio reconciliation when
+    // the thread's only attached PR has a known merged/closed timestamp and the
+    // agent did not ask again after it closed. When closure time is unknown,
+    // preserve the decision rather than suppressing fresh work on a reused chat.
+    if (thread.pr && ["MERGED", "CLOSED"].includes(String(thread.pr.state ?? "").toUpperCase())) {
+      const prClosedMs = toMs(thread.pr.mergedAt) ?? toMs(thread.pr.closedAt);
+      const lastAgentMs = toMs(thread.lastAgentAt);
+      if (prClosedMs !== null && (!lastAgentMs || lastAgentMs <= prClosedMs)) continue;
+    }
+
+    const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
+    const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);
+    const prRef = thread.pr?.ref ?? thread.prRefs?.[0] ?? null;
+    const isReady = thread.state === "ready-needs-human";
+    const stamp = agentMs ? String(agentMs) : String(Math.floor(now / 3_600_000));
+    const dedupeKey = `reconcile:${thread.key}:${stamp}`;
+    const title = clampText(
+      `${thread.title || thread.workspace || thread.key}: ${thread.reason || (isReady ? "ready for owner decision" : "needs owner decision")}`,
+      140
+    );
+    const body = askText || `Thread is waiting on your decision (${thread.reason || thread.state}).`;
+    const options = isReady ? ["merge", "open thread", "dismiss"] : ["open thread", "dismiss"];
+
+    const q = store.upsertQuestion({
+      dedupeKey,
+      kind: isReady ? "ready" : "agent-ask",
+      threadKey: thread.key,
+      prRef,
+      title,
+      body,
+      options,
+      playbook: "portfolio-reconcile",
+      askContext: askText || null,
+      agentAskedAt: thread.lastAgentAt ?? null
+    });
+    if (q && q.status === "open" && !q.suppressed) {
+      openThreadKeys.add(thread.key);
+      surfaced.push({ questionId: q.id, threadKey: thread.key, title: q.title });
+    }
+  }
+
+  return { surfaced, checked };
+}

@@ -43,7 +43,7 @@ test("resolveFleetConfig defaults to observe and disabled", () => {
   assert.equal(config.enabled, false);
   assert.equal(config.push, null);
   assert.equal(config.paths.codexHome, "/home/fixture/.codex");
-  assert.equal(config.limits.maxSendsPerTick, 4);
+  assert.equal(config.limits.maxSendsPerTick, 12);
 });
 
 test("resolveFleetConfig reads env and lets overrides win", () => {
@@ -58,7 +58,10 @@ test("resolveFleetConfig reads env and lets overrides win", () => {
 
 test("the supervisor's own sessions: configured ids and the display prompt", () => {
   const env = { CLAUDE_CODE_SESSION_ID: "self-1", OPENAGI_FLEET_SELF_SESSION_IDS: "01a0df66-b269-7540-81f5-592808f2e1f1, 01a1316f-4fc1-7072-8c53-d96ce5fb8085" };
-  assert.deepEqual(resolveFleetConfig(env, { home: "/h" }).selfSessionIds, ["self-1", "01a0df66-b269-7540-81f5-592808f2e1f1", "01a1316f-4fc1-7072-8c53-d96ce5fb8085"]);
+  // The process's own session is self; listed ids are watched, never messaged.
+  const resolved = resolveFleetConfig(env, { home: "/h" });
+  assert.deepEqual(resolved.selfSessionIds, ["self-1"]);
+  assert.deepEqual(resolved.watchOnlySessionIds, ["01a0df66-b269-7540-81f5-592808f2e1f1", "01a1316f-4fc1-7072-8c53-d96ce5fb8085"]);
   assert.equal(isSupervisorOwnPrompt("You are the Agent Supervisor display. Reply with exactly: Agent Supervisor connected — monitoring C…"), true);
   assert.equal(isSupervisorOwnPrompt("Explain how the Agent Supervisor display works"), false);
   assert.equal(isSupervisorOwnPrompt(null), false);
@@ -283,10 +286,10 @@ test("openChatFor: the link that opens exactly that chat, or a label that says w
   assert.equal(openChatFor(null), null);
 });
 
-test("thread keys come from the one kind list, Paseo included", () => {
-  assert.deepEqual(THREAD_KINDS, ["codex", "claude", "conductor", "antigravity", "paseo"]);
-  assert.equal(THREAD_KIND_PATTERN, "codex|claude|conductor|antigravity|paseo");
-  for (const key of ["codex:019f-a", "claude:abc", "conductor:c.1", "paseo:host.agent", "antigravity:e8b9db19-dae3-4406-84b6-81df9fff3df8"]) assert.equal(isThreadKey(key), true, key);
+test("thread keys come from the one kind list, Paseo, Workbench, and Coding included", () => {
+  assert.deepEqual(THREAD_KINDS, ["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "coding"]);
+  assert.equal(THREAD_KIND_PATTERN, "codex|claude|conductor|antigravity|paseo|workbench|coding");
+  for (const key of ["codex:019f-a", "claude:abc", "conductor:c.1", "paseo:host.agent", "workbench:sess-1", "antigravity:e8b9db19-dae3-4406-84b6-81df9fff3df8", "coding:chat_0196f000-0000-7000-8000-000000000001"]) assert.equal(isThreadKey(key), true, key);
   for (const key of ["gemini:x", "paseo:", "paseo:host.agent/other", "paseo:host agent", "antigravity:", "antigravity:a b", "xantigravity:1", "codex:a/b", null, 7]) assert.equal(isThreadKey(key), false, String(key));
   for (const kind of THREAD_KINDS) assert.ok(KIND_NAMES[kind], kind);
   assert.equal(kindName("antigravity"), "Antigravity");

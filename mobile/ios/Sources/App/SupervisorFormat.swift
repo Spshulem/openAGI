@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // Everything the Supervisor screen decides about words and order, kept pure
 // so it can be pinned by tests: health order, thread names, state labels in
@@ -55,11 +56,74 @@ enum SupervisorFormat {
         }
     }
 
+    static func cleanWorkspace(_ workspace: String?) -> String? {
+        guard let ws = nonBlank(workspace)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if ws.range(of: #"^wks_[0-9a-f]+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return nil
+        }
+        return ws
+    }
+
+    static func formatOpaqueKey(_ key: String) -> String {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = trimmed.firstIndex(of: ":") else { return trimmed }
+        let prefix = String(trimmed[..<colon]).lowercased()
+        guard ["paseo", "codex", "claude", "conductor", "antigravity"].contains(prefix) else { return trimmed }
+        let rest = String(trimmed[trimmed.index(after: colon)...])
+        guard rest.count >= 8 else { return trimmed }
+        let rawId: String
+        if prefix == "paseo", let dot = rest.firstIndex(of: "."), dot < rest.index(before: rest.endIndex) {
+            rawId = String(rest[rest.index(after: dot)...])
+        } else {
+            rawId = rest
+        }
+        let providerLabel = prefix == "antigravity" ? "Antigravity" : capitalizedFirst(prefix)
+        return "\(providerLabel) session · \(rawId.prefix(8))"
+    }
+
     static func name(_ thread: FleetThread) -> String {
-        if let workspace = nonBlank(thread.workspace) { return workspace }
+        if let workspace = cleanWorkspace(thread.workspace) { return workspace }
         if let title = nonBlank(thread.title) { return title }
-        if let key = nonBlank(thread.key) { return key }
+        if let key = nonBlank(thread.key) { return formatOpaqueKey(key) }
         return "Untitled thread"
+    }
+
+    static func statusBadge(thread: FleetThread, card: SupervisorCard? = nil) -> (health: FleetHealth, label: String) {
+        let ciRaw = card?.ciState ?? card?.prContext?.ciState ?? thread.pr?.ci?.state
+        let ci = ciRaw.flatMap { ciLabel(FleetCI(state: $0)) }
+        if card?.kind == "ci_failed" || (card != nil && ["FAILURE", "ERROR"].contains(ciRaw?.uppercased() ?? "")) {
+            return (.red, [card?.kindLabel ?? "CI Failed", ci].compactMap { $0 }.joined(separator: " · "))
+        }
+        if card?.kind == "merge_ready" || card?.kind == "pr_ready" {
+            return (.green, [card?.kindLabel ?? "PR Ready", ci].compactMap { $0 }.joined(separator: " · "))
+        }
+        if let state = nonBlank(thread.state) {
+            let rawHealth = FleetHealth.of(thread)
+            let health = (rawHealth == .gray && card != nil) ? .yellow : rawHealth
+            return (health, "\(healthLabel(health)) · \(stateLabel(state))")
+        }
+        if ["FAILURE", "ERROR"].contains(ciRaw?.uppercased() ?? "") {
+            return (.red, [card?.kindLabel ?? "CI Failed", ci].compactMap { $0 }.joined(separator: " · "))
+        }
+        if let kindLabel = nonBlank(card?.kindLabel) {
+            return (.yellow, [kindLabel, ci].compactMap { $0 }.joined(separator: " · "))
+        }
+        if let ci {
+            return (.yellow, ci)
+        }
+        return (.gray, "Saved session")
+    }
+
+    static func diffStatLine(_ prContext: SupervisorPRContext?) -> String? {
+        guard let prContext else { return nil }
+        var parts: [String] = []
+        if let add = prContext.additions, let del = prContext.deletions {
+            parts.append("+\(add) / -\(del)")
+        }
+        if let files = prContext.changedFiles, files > 0 {
+            parts.append("\(files) \(files == 1 ? "file" : "files")")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     static func stateLabel(_ state: String?) -> String {
@@ -92,11 +156,26 @@ enum SupervisorFormat {
         return scanned + (autoScan ? " · Auto-scan on" : " · Auto-scan off")
     }
 
-    // At most one warning line: a failed last scan outranks sources that
-    // could not be read, since it means nothing on screen is current.
+    // At most one warning: a failed last scan outranks sources that could
+    // not be read, since it means nothing on screen is current. Next, the
+    // hub's freshness banner: which sources are paused, offline or failing,
+    // why, their last good check and next try (at most three lines).
+    // Optional "workbench" scan noise is filtered out so unpaired desktop
+    // workbench probes don't alarm mobile users.
     static func warning(_ state: FleetState) -> String? {
         if let error = state.lastErrorText { return "Last scan failed: \(error)" }
-        let failed = (state.snapshot?.sourceErrorTexts.keys).map(Array.init) ?? []
+        if let banner = state.freshness?.banner {
+            let nonWorkbenchLines = banner.lines.filter { !$0.lowercased().contains("workbench") }
+            if !banner.lines.isEmpty && nonWorkbenchLines.isEmpty {
+                // Banner was solely about optional workbench — stay silent.
+            } else if banner.lines.isEmpty && banner.headline.lowercased().contains("workbench") {
+                // Headline-only workbench banner — stay silent.
+            } else {
+                return ([banner.headline] + nonWorkbenchLines.prefix(3)).joined(separator: "\n")
+            }
+        }
+        let failed = ((state.snapshot?.sourceErrorTexts.keys).map(Array.init) ?? [])
+            .filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "workbench" }
         guard !failed.isEmpty else { return nil }
         return "Couldn't read " + failed.sorted().joined(separator: ", ") + " on the last scan."
     }
@@ -167,7 +246,29 @@ enum SupervisorFormat {
     }
 
     // What happened to an answer or a sent nudge, in one line.
+    // The hub's outcome for an answer or reply, or nil (an older hub).
+    static func outcomeNote(_ outcome: String?, detail rawDetail: String?) -> Note? {
+        let detail = nonBlank(rawDetail?.trimmingCharacters(in: .whitespacesAndNewlines))
+        switch outcome {
+        case "delivered": return Note(text: "Sent to the agent.", isAlert: false)
+        // The hub says why it waits (a running turn, the Mac unable to type).
+        case "queued": return Note(text: detail ?? "Queued. It goes to the agent as soon as it can take it.", isAlert: false)
+        case "ambiguous":
+            return Note(text: "May have reached the agent; not confirmed yet. Not sent again: check the chat before answering again.", isAlert: true)
+        case "refused": return Note(text: "Not sent: " + (detail ?? "refused"), isAlert: true)
+        default: return nil
+        }
+    }
+
     static func deliveryNote(_ delivery: FleetDelivery?, fallback: String) -> Note {
+        // Held behind a permission prompt: the hub keeps it and sends it by
+        // itself once the prompt is answered. Not a failure, but only when
+        // the hub did queue it: blocked (it could not), failed or refused is
+        // still a failure, and the owner's text must not be cleared.
+        if delivery?.permissionRequired == true, !["blocked", "failed"].contains(delivery?.status ?? ""), delivery?.outcome != "refused" {
+            return Note(text: "Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.", isAlert: false)
+        }
+        if let note = outcomeNote(delivery?.outcome, detail: delivery?.detail) { return note }
         let detail = nonBlank(delivery?.detail?.trimmingCharacters(in: .whitespacesAndNewlines))
         switch delivery?.status {
         case "sent": return Note(text: "Sent to the agent.", isAlert: false)
@@ -193,18 +294,51 @@ enum SupervisorFormat {
         }
     }
 
-    // "Needs you" wording when the daemon can't serve these routes. 503, or
-    // 404 on state/scan/mode, means no supervisor on this daemon; a refused
-    // phone credential on these routes alone most likely means a main from
-    // before the supervisor was opened to phones, not a revoked pairing.
+    // True only when a 503 payload explicitly says the fleet supervisor or
+    // agent host is disabled — never for transient 503s like remote node
+    // offline, model capacity/overload, or upstream timeouts.
+    static func isSupervisorDisabledMessage(_ message: String?) -> Bool {
+        guard let clean = nonBlank(message)?.lowercased() else { return false }
+        return clean.contains("fleet supervisor is not available")
+            || clean.contains("fleet supervisor disabled")
+            || clean.contains("agent-host-disabled")
+            || clean.contains("agent host disabled")
+    }
+
+    // "Needs you" wording when the daemon can't serve these routes. Only a
+    // 404 or an explicit supervisor-disabled 503 means Supervisor isn't
+    // running; other 503s surface their real server reason with retry guidance.
     static func errorCopy(_ error: DaemonError) -> (headline: String, detail: String) {
         switch error {
-        case .server(503), .notFound:
+        case .notFound, .agentHostDisabled:
             return ("Supervisor isn't running on this daemon.", "Turn it on from the dashboard on your main, then pull to refresh.")
+        case .server(503, let message):
+            if isSupervisorDisabledMessage(message) {
+                return ("Supervisor isn't running on this daemon.", "Turn it on from the dashboard on your main, then pull to refresh.")
+            }
+            if let clean = nonBlank(message) {
+                let lower = clean.lowercased()
+                if lower.contains("remote_node_offline") || lower.contains("remote node dispatch") {
+                    return ("Remote coding host is offline or unreachable.", "\(clean) Check that the host is online, then tap Retry.")
+                }
+                if lower.contains("overloaded") || lower.contains("at capacity") || lower.contains("503") {
+                    return ("Service is temporarily overloaded.", "\(clean) Tap Retry in a moment.")
+                }
+                if lower.contains("unreachable") {
+                    return ("Host is temporarily unreachable.", "\(clean) Check connectivity and tap Retry.")
+                }
+                return (clean, "This service is temporarily unavailable. Tap Retry to try again.")
+            }
+            return ("Service is temporarily unavailable (HTTP 503).", "The host or upstream service may be busy or restarting. Tap Retry in a moment.")
+        case .server(let code, let message):
+            if let clean = nonBlank(message) {
+                return (clean, "Server returned HTTP \(code). Tap Retry to try again.")
+            }
+            return ("Server returned HTTP \(code).", "Check your OpenAGI server and tap Retry.")
         case .unauthorized:
             return ("Supervisor isn't open to this phone.", "Update OpenAGI on your main. If the other tabs fail too, re-pair in Settings.")
         case .conflict:
-            return ("That's already been handled.", "Someone or something else got there first — refresh to see the current state.")
+            return ("Already answered or changed. Nothing was sent.", "It was answered, resolved or replaced before this went out. Review the current decision.")
         case .mainConnection(let issue):
             return ("Main connection needs attention.", issue.message)
         default:
@@ -213,7 +347,14 @@ enum SupervisorFormat {
     }
 
     static func isUnavailable(_ error: DaemonError) -> Bool {
-        error == .server(503) || error == .notFound
+        switch error {
+        case .notFound, .agentHostDisabled:
+            return true
+        case .server(503, let message):
+            return isSupervisorDisabledMessage(message)
+        default:
+            return false
+        }
     }
 
     static func isTimeout(_ error: DaemonError) -> Bool {
@@ -253,43 +394,135 @@ enum SupervisorFormat {
     // synthesizes equivalent cards from `questions` + `snapshot.threads` when
     // connected to an older daemon or UI test fixture.
     static func resolvedCards(_ state: FleetState) -> [SupervisorCard] {
-        let cards = state.cards.filter { !$0.id.isEmpty }
+        let cards = state.cards.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
         if !cards.isEmpty { return cards }
         let threads = state.snapshot?.threads ?? []
-        return state.questions.filter { !$0.id.isEmpty }.map { question in
-            let keys = threadKeys(question)
-            let primaryKey = question.threadKey ?? keys.first
-            let thread = primaryKey.flatMap { key in threads.first(where: { $0.key == key }) }
-            let options = answerOptions(question)
-            let isReady = question.kind == "ready"
-            let primary: SupervisorCardAction? = if isReady {
-                SupervisorCardAction(op: "merge", label: "Merge PR")
-            } else if let first = options.first {
-                SupervisorCardAction(op: "answer", label: capitalizedFirst(first), value: first)
-            } else {
-                nil
+        return state.questions
+            .filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+            .map { synthesizeCard(from: $0, threads: threads) }
+    }
+
+    // Unified Inbox / Needs You feed: merges all actionable `state.cards` PLUS
+    // every remaining actionable `state.questions` entry (deduplicated by
+    // `questionId` / `id`), sorted highest-priority and newest first so Inbox
+    // never truncates the full Needs You count.
+    static func allActionableCards(_ state: FleetState) -> [SupervisorCard] {
+        let actionableCards = state.cards.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+        var seenCardIDs = Set<String>()
+        var seenQuestionIDs = Set<String>()
+        var merged: [SupervisorCard] = []
+        merged.reserveCapacity(actionableCards.count + state.questions.count)
+
+        for card in actionableCards {
+            guard seenCardIDs.insert(card.id).inserted else { continue }
+            if let qid = nonBlank(card.questionId) {
+                seenQuestionIDs.insert(qid)
             }
-            return SupervisorCard(
-                id: "question:\(question.id)",
-                questionId: question.id,
-                kind: isReady ? "merge_ready" : "agent_decision",
-                kindLabel: isReady ? "PR ready" : "Needs your decision",
-                headline: nonBlank(question.title) ?? thread.map(name) ?? "Needs review",
-                summary: nonBlank(question.body),
-                threadKey: primaryKey,
-                threadKeys: keys,
-                repo: thread?.repo,
-                branch: thread?.branch,
-                workspace: thread?.workspace,
-                prRef: question.prRef ?? thread?.pr?.ref,
-                prUrl: thread?.pr?.url,
-                ciState: thread?.pr?.ci?.state,
-                noticedAt: question.createdAt,
-                options: options,
-                primaryAction: primary,
-                secondaryAction: SupervisorCardAction(op: "defer", label: "Later")
+            if card.id.hasPrefix("question:") {
+                let stripped = String(card.id.dropFirst("question:".count))
+                if !stripped.isEmpty { seenQuestionIDs.insert(stripped) }
+            }
+            merged.append(card)
+        }
+
+        let threads = state.snapshot?.threads ?? []
+        for question in state.questions {
+            guard !question.id.isEmpty,
+                  SupervisorAttentionCounting.isActionable(needsYou: question.needsYou) else {
+                continue
+            }
+            let syntheticID = "question:\(question.id)"
+            if seenQuestionIDs.contains(question.id)
+                || seenCardIDs.contains(question.id)
+                || seenCardIDs.contains(syntheticID) {
+                continue
+            }
+            seenQuestionIDs.insert(question.id)
+            seenCardIDs.insert(syntheticID)
+            merged.append(synthesizeCard(from: question, threads: threads))
+        }
+
+        return merged.sorted { lhs, rhs in
+            let lhsPriority = actionablePriority(lhs)
+            let rhsPriority = actionablePriority(rhs)
+            if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
+            let lhsDate = lhs.noticedAt ?? .distantPast
+            let rhsDate = rhs.noticedAt ?? .distantPast
+            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func actionablePriority(_ card: SupervisorCard) -> Int {
+        if card.risky || card.kind == "ci_failed" || card.blockingCount > 0 { return 0 }
+        if card.kind == "merge_ready" || card.kind == "pr_ready" { return 1 }
+        return 2
+    }
+
+    private static func synthesizeCard(from question: FleetQuestion, threads: [FleetThread]) -> SupervisorCard {
+        let keys = threadKeys(question)
+        let primaryKey = question.threadKey ?? keys.first
+        let thread = primaryKey.flatMap { key in threads.first(where: { $0.key == key }) }
+        let options = answerOptions(question)
+        let isReady = question.kind == "ready"
+        let primary: SupervisorCardAction? = if isReady {
+            SupervisorCardAction(op: "merge", label: "Merge PR")
+        } else if let first = options.first {
+            SupervisorCardAction(op: "answer", label: capitalizedFirst(first), value: first)
+        } else {
+            nil
+        }
+        let cardID = "question:\(question.id)"
+        let cardKind = isReady ? "merge_ready" : "agent_decision"
+        let cardKindLabel = isReady ? "PR ready" : "Needs your decision"
+        let cardHeadline = nonBlank(question.decisionHeadline)
+            ?? nonBlank(question.title)
+            ?? thread.map(name)
+            ?? "Needs review"
+        let cardPRContext = thread?.pr.map { pr in
+            SupervisorPRContext(
+                ref: pr.ref,
+                url: pr.url,
+                title: pr.title,
+                bodySummary: pr.bodySummary,
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changedFiles: pr.changedFiles,
+                files: pr.files,
+                ciState: pr.ci?.state
             )
         }
+        return SupervisorCard(
+            id: cardID,
+            questionId: question.id,
+            kind: cardKind,
+            kindLabel: cardKindLabel,
+            headline: cardHeadline,
+            needsYou: question.needsYou,
+            decisionHeadline: question.decisionHeadline,
+            decisionFact: question.decisionFact,
+            decisionSource: question.decisionSource,
+            decisionAction: question.decisionAction,
+            remainingItemIds: question.remainingItemIds,
+            decisionItems: question.decisionItems,
+            sessionTitle: nonBlank(thread?.title),
+            summary: nonBlank(question.body),
+            agentSummary: nonBlank(thread?.lastAgentText),
+            threadKey: primaryKey,
+            threadKeys: keys,
+            repo: thread?.repo,
+            branch: thread?.branch,
+            workspace: cleanWorkspace(thread?.workspace),
+            prRef: question.prRef ?? thread?.pr?.ref,
+            prUrl: thread?.pr?.url,
+            ciState: thread?.pr?.ci?.state,
+            noticedAt: question.createdAt,
+            options: options,
+            primaryAction: primary,
+            secondaryAction: SupervisorCardAction(op: "defer", label: "Later"),
+            prContext: cardPRContext,
+            project: nonBlank(thread?.project)
+        )
     }
 
     // Compact toolbar pill: "2 running · 1 CI", "3 watched", or "0 active".
@@ -320,17 +553,51 @@ enum SupervisorFormat {
         return "Handled \(autonomy.handledCount) routine \(noun) · \(autonomy.autonomousPercent)% autonomous"
     }
 
+    static let mergeOps: Set<String> = ["merge", "merge_and_deploy"]
+
+    /// A card action OpenAGI refused, or answered in a form this app can't
+    /// read. Its HTTP status and reason; "nothing was merged" for a merge
+    /// only when the hub refused before acting.
+    static func refusalNote(_ refusal: FleetCardActRefusal, op: String) -> Note {
+        Note(text: refusal.message(merging: mergeOps.contains(op.lowercased())), isAlert: !refusal.isAlreadyHandled)
+    }
+
     static func cardActNote(_ result: FleetCardActResult) -> Note {
+        // A halted merge: "Nothing was merged" only when the hub's halt class
+        // proves it (policy, refused, transient). "unknown" (GitHub could not
+        // confirm, or saw it merged at another head) may have merged: the
+        // hub's own words, with no such claim.
+        if mergeOps.contains(result.kind ?? ""), !result.ok, result.outcome != "ambiguous", result.status != "unconfirmed" {
+            let base = nonBlank(result.message) ?? "Merge halted. Check the PR on GitHub."
+            let proven = ["policy", "refused", "transient"].contains(result.haltClass ?? "")
+            guard proven, base.range(of: "nothing was merged", options: .caseInsensitive) == nil,
+                  !base.lowercased().hasPrefix("not merged") else {
+                return Note(text: base, isAlert: true)
+            }
+            return Note(text: base + (base.hasSuffix(".") ? "" : ".") + " Nothing was merged.", isAlert: true)
+        }
+        // Still running on the hub when it answered (or cut off by a hub
+        // restart): its own words, which say it is not resent.
+        if result.kind == "unconfirmed", let detail = nonBlank(result.message) {
+            return Note(text: detail, isAlert: true)
+        }
+        if let note = outcomeNote(result.outcome, detail: result.delivery?.detail ?? result.message) { return note }
         let message = nonBlank(result.message)
         switch result.status {
         case "merged", "already_merged":
             return Note(text: message ?? "Merged pull request.", isAlert: false)
         case "watching_ci", "queued_when_green", "queued_auto_merge", "ci_pending_watch":
             return Note(text: message ?? "Watching CI — will ping when green.", isAlert: false)
-        case "halted", "merge_blocked", "ci_failed", "sha_changed", "not_mergeable", "blocked", "closed":
+        case "halted", "merge_blocked", "ci_failed", "sha_changed", "not_mergeable", "blocked", "closed", "confirmation_required":
             return Note(text: message ?? "Action halted safely — check PR or session status.", isAlert: true)
+        case "archived_session":
+            return Note(text: message ?? "Archived coding chat in Paseo.", isAlert: false)
+        case "unarchived_session":
+            return Note(text: message ?? "Restored coding chat in Paseo.", isAlert: false)
+        case "snoozed":
+            return Note(text: message ?? "Snoozed. It comes back later.", isAlert: false)
         case "deferred", "dismissed":
-            return Note(text: message ?? "Saved for later.", isAlert: false)
+            return Note(text: message ?? "Dismissed notification.", isAlert: false)
         case "updated", "preference_saved", "reverted":
             return Note(text: message ?? "Preference updated.", isAlert: false)
         default:
@@ -377,6 +644,7 @@ enum SupervisorFormat {
 
     static func mergePolicyLabel(_ policy: String) -> String {
         switch policy {
+        case "admin_when_owner_approves": return "Admin merge if only review blocks (after tap)"
         case "queue_when_green": return "Queue merge when CI passes (after tap)"
         default: return "Confirm only when CI is green"
         }
@@ -396,5 +664,91 @@ enum SupervisorFormat {
     private static func capitalizedFirst(_ text: String) -> String {
         guard let first = text.first else { return text }
         return first.uppercased() + text.dropFirst()
+    }
+
+    /// Merges canonical `/coding/api/search` transcript hits (Antigravity, Codex,
+    /// Claude, Conductor, Paseo, OpenCode) into `/fleet/api/search` results,
+    /// deduplicating by thread key (`coding:<chatId>`) and chatId suffix so mobile
+    /// search has full parity with desktop Command-K.
+    static func mergeCodingSearchHits(
+        _ codingHits: [CodingSearchHit],
+        into fleetHits: [FleetSearchHit]
+    ) -> [FleetSearchHit] {
+        guard !codingHits.isEmpty else { return fleetHits }
+        var out = fleetHits
+        var seenKeys = Set(fleetHits.map { $0.key.lowercased() })
+        var seenChatIDs = Set<String>()
+
+        for hit in codingHits {
+            let trimmedChatID = hit.chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedChatID.isEmpty, seenChatIDs.insert(trimmedChatID.lowercased()).inserted else { continue }
+            let syntheticKey = "coding:\(trimmedChatID)"
+            let lowerKey = syntheticKey.lowercased()
+            let lowerChatID = trimmedChatID.lowercased()
+            if seenKeys.contains(lowerKey)
+                || seenKeys.contains(lowerChatID)
+                || seenKeys.contains(where: { $0.hasSuffix(":" + lowerChatID) }) {
+                continue
+            }
+            seenKeys.insert(lowerKey)
+            let cleanedSnippet = hit.snippet
+                .replacingOccurrences(of: "<mark>", with: "")
+                .replacingOccurrences(of: "</mark>", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceDisplay = MobileSearchRanking.sourceBadge(forKey: trimmedChatID, sourceKind: hit.sourceKind)
+                ?? (hit.sourceKind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Imported" : hit.sourceKind.capitalized)
+            let title = cleanedSnippet.isEmpty
+                ? "Imported \(sourceDisplay) chat"
+                : String(cleanedSnippet.prefix(72))
+            out.append(FleetSearchHit(
+                key: syntheticKey,
+                title: title,
+                workspace: sourceDisplay,
+                repo: nil,
+                branch: nil,
+                state: hit.archived ? "archived" : "idle",
+                health: nil,
+                snippet: cleanedSnippet.isEmpty ? nil : cleanedSnippet,
+                prRef: nil,
+                score: nil,
+                live: false
+            ))
+        }
+        return out
+    }
+}
+
+/// The two ways to put a decision card away. Later snoozes it and the hub
+/// brings it back; it never asks first. Dismiss closes it for good and is
+/// always confirmed. A "defer" never carries value "dismiss" from this app.
+enum CardFollowUp {
+    static let later = SupervisorCardAction(op: "defer", label: "Later")
+    static let dismiss = SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss", destructive: true)
+
+    static func isDismiss(_ action: SupervisorCardAction) -> Bool {
+        action.op.lowercased() == "dismiss"
+    }
+
+    static func isLater(_ action: SupervisorCardAction) -> Bool {
+        action.op.lowercased() == "defer"
+    }
+
+    /// Completions and "open chat" cards are notices, not decisions: clearing
+    /// one loses nothing, so their Done is not confirmed.
+    static func isNotice(_ card: SupervisorCard) -> Bool {
+        card.kind == "completed" || card.primaryAction?.op == "open_chat"
+    }
+
+    /// A preference prompt ("Ping less often?") is put away with its own
+    /// secondary action ("Keep current", value keep:<id>), which the hub
+    /// records. A generic dismiss is a no-op there and the card comes back.
+    static func isPreference(_ card: SupervisorCard) -> Bool {
+        card.kind == "preference" || card.id.hasPrefix("pref:")
+    }
+
+    /// The preference card's own "keep" action. Without one, a defer with no
+    /// value lets the hub derive keep:<id>.
+    static func keep(for card: SupervisorCard) -> SupervisorCardAction {
+        card.secondaryAction ?? SupervisorCardAction(op: "defer", label: "Keep current")
     }
 }

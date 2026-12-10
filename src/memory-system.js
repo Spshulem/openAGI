@@ -34,6 +34,22 @@ export function isProtectedMemory(item = {}) {
   );
 }
 
+const SELF_PROMPT_NOISE_RE = /(?:^|\n)\s*(?:Session\s+(?:autopilot|cron):|Agent autopilot pulse\.\s*Drain your queue\b|Pattern across \d+ notes:\s*(?:Session\s+(?:autopilot|cron):|Agent autopilot pulse\.\s*Drain your queue\b))|\bAgent autopilot pulse\.\s*Drain your queue\b/i;
+
+// System-generated autopilot/cron self-prompts (such as the recurring
+// `agent-pulse` queue-drain prompt) are operational harness triggers, never
+// user experience or durable principles. Protected user-authored memories are
+// never treated as self-prompt noise.
+export function isAutomatedSelfPromptNoise(item = {}) {
+  if (!item || typeof item !== "object" || isProtectedMemory(item)) return false;
+  const source = String(item.source ?? "").toLowerCase();
+  const tags = new Set((item.tags ?? []).map((tag) => String(tag).toLowerCase()));
+  const content = String(item.content ?? "");
+  if (source === "autopilot" || source === "cron") return true;
+  if (tags.has("autopilot") || tags.has("cron")) return true;
+  return SELF_PROMPT_NOISE_RE.test(content);
+}
+
 // The owner's saved facts are the default memory view. Runtime logs and
 // generated summaries remain available separately for diagnosis.
 export function isSavedMemory(item = {}) {
@@ -67,12 +83,64 @@ function latestIso(values) {
   return latest;
 }
 
+// Learned keep-score (chance an item is recalled) from the optional local
+// scoring service. Live only: a likely-recalled item decays more slowly and is
+// evicted later; an unlikely one the reverse. Protected memories are never
+// affected. In shadow (or with no score) nothing changes.
+const KEEP_MULTIPLIER_MIN = 0.5;
+const KEEP_MULTIPLIER_MAX = 1.5;
+const KEEP_EVICTION_WEIGHT = 0.2;
+const KEEP_SCORE_NEUTRAL = 0.5;
+
+function keepScoreOf(item) {
+  const score = item?.metadata?.keepScore;
+  return typeof score === "number" && Number.isFinite(score) ? score : null;
+}
+
 export class MemorySystem {
   constructor(options = {}) {
     this.items = new Map();
     this.limits = { ...DEFAULT_LIMITS, ...(options.limits ?? {}) };
     this.ttlMs = { ...DEFAULT_TTL_MS, ...(options.ttlMs ?? {}) };
     this.vectors = null;
+    // "off" | "shadow" | "live". AbiRuntime sets it from OPENAGI_LEARNED_MEMORY.
+    this.learnedMode = options.learnedMode ?? "off";
+    // Optional gate from the runtime: whether the service reports its keep
+    // head as usable. Live scores act only while it answers true.
+    this.keepScoresUsable = typeof options.keepScoresUsable === "function" ? options.keepScoresUsable : null;
+  }
+
+  /** Store a learned keep-score on an item. Ids and numbers only. */
+  setKeepScore(id, score, version = null) {
+    const item = this.items.get(id);
+    if (!item || typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) return null;
+    item.metadata = {
+      ...(item.metadata ?? {}),
+      keepScore: score,
+      keepScoreVersion: typeof version === "string" ? version : null,
+      keepScoredAt: nowIso()
+    };
+    return item;
+  }
+
+  // Whether stored keep-scores act right now: live mode, and a usable head
+  // when the runtime supplied that check.
+  keepScoresLive() {
+    if (this.learnedMode !== "live") return false;
+    if (!this.keepScoresUsable) return true;
+    try {
+      return this.keepScoresUsable() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Factor on an item's decay: 1 unless a live keep-score applies to it. */
+  keepMultiplier(item, live = this.keepScoresLive()) {
+    if (!live) return 1;
+    const score = keepScoreOf(item);
+    if (score === null || isProtectedMemory(item)) return 1;
+    return Math.min(KEEP_MULTIPLIER_MAX, Math.max(KEEP_MULTIPLIER_MIN, KEEP_MULTIPLIER_MAX - score));
   }
 
   bindVectorStore(vectorStore) {
@@ -291,9 +359,14 @@ export class MemorySystem {
    * are superseded, so a fuzzy query can't bury unrelated memories.
    * Returns { item, superseded } where `item` is the new locked correction.
    */
-  correct({ id = null, query = null, content, tags = [], scope = "main", source = "correction", metadata = {} } = {}) {
+  correct({ id = null, query = null, content, tags = [], scope = "main", source = "correction", metadata = {}, protectedTags = [] } = {}) {
     const text = String(content ?? "").trim();
     if (!text) throw new Error("correct() requires the corrected content.");
+    // protectedTags: rows this caller may not supersede (the owner's
+    // standing rules, for a correction the owner did not make). An exact id
+    // refuses; a query simply never selects them.
+    const guarded = new Set((protectedTags ?? []).map((tag) => String(tag).toLowerCase()));
+    const isGuarded = (item) => guarded.size > 0 && (item?.tags ?? []).some((tag) => guarded.has(String(tag).toLowerCase()));
 
     // Shared recall grants read access, not permission to supersede another
     // scope's evidence. Resolve legacy unscoped rows as shared main memory.
@@ -304,6 +377,7 @@ export class MemorySystem {
       if (item && (item.scope ?? "main") !== scope) {
         throw new Error("Cannot correct a memory outside the current scope.");
       }
+      if (isGuarded(item)) throw new Error("Only the owner can correct this memory.");
       // A prior correction CAN be re-corrected (9:00 → 9:30 → 10:00): supersede
       // even locked items, just not one already superseded.
       if (item && !item.metadata?.supersededBy) targets.push(item);
@@ -312,11 +386,30 @@ export class MemorySystem {
       // A correction must find the saved fact itself, even if five newer logs
       // quote it. Match text without reinforcing memories just by searching.
       const matches = [...this.items.values()]
-        .filter(item => !item.metadata?.supersededBy && (item.scope ?? "main") === scope)
+        .filter(item => !item.metadata?.supersededBy && (item.scope ?? "main") === scope && !isGuarded(item))
         .map(item => ({ item, score: tokenOverlapScore(correctionText(query), correctionText(`${item.content} ${(item.tags ?? []).join(" ")}`)) }))
         .filter(hit => hit.score > 0).sort((a, b) => b.score - a.score);
-      const saved = matches.filter(hit => isSavedMemory(hit.item) && hit.score >= 0.5);
-      const hits = saved.length ? saved : matches;
+      const strongest = matches[0];
+      // Condensed principles inherit protected tags. Follow their same-scope
+      // evidence so a stronger principle can still lead back to its saved fact.
+      const principleSources = new Set();
+      const lineage = [strongest?.item];
+      for (const principle of lineage) {
+        if (principle?.kind !== "principle" || !Array.isArray(principle.metadata?.sources)) continue;
+        for (const id of principle.metadata.sources) {
+          const source = this.items.get(id);
+          if (principleSources.has(id) || !source || source.metadata?.supersededBy || (source.scope ?? "main") !== scope) continue;
+          principleSources.add(id);
+          lineage.push(source);
+        }
+      }
+      // Prefer saved facts tied for the strongest match, or quoted by an
+      // automatic memory or a principle derived from that saved fact.
+      const saved = matches.filter(hit => isSavedMemory(hit.item) && hit.score >= 0.5 && (
+        hit.score >= strongest.score || ((!isProtectedMemory(strongest.item) || principleSources.has(hit.item.id))
+          && tokenOverlapScore(correctionText(hit.item.content), correctionText(strongest.item.content)) >= 0.75)
+      ));
+      const hits = saved.length ? saved : matches.filter(hit => !isSavedMemory(hit.item) || hit.score >= strongest.score);
       const top = hits[0]?.score ?? 0;
       for (const { item, score } of hits) {
         // retrieve() already hides superseded items; corrections themselves are
@@ -324,11 +417,13 @@ export class MemorySystem {
         if (score >= 0.15 && score >= top * 0.8) targets.push(item);
         if (targets.length >= 3) break;
       }
-      // Hide automatic quotations of the replaced fact too, but never widen
-      // an explicit-id correction or supersede another owner's saved fact.
-      if (saved.length) for (const { item, score } of matches) {
-        if (isProtectedMemory(item) || score < top * 0.8) continue;
-        if (targets.some(target => tokenOverlapScore(correctionText(target.content), correctionText(item.content)) >= 0.75)) targets.push(item);
+      // Retire near-tied saved copies and automatic quotations of the winning
+      // fact. Compare with the original saved targets so copies cannot pull
+      // in progressively less related facts. Explicit-id corrections stay exact.
+      const savedTargets = targets.filter(isSavedMemory);
+      if (savedTargets.length) for (const { item, score } of matches) {
+        if (targets.includes(item) || score < top * 0.8 || (isProtectedMemory(item) && !isSavedMemory(item))) continue;
+        if (savedTargets.some(target => tokenOverlapScore(correctionText(target.content), correctionText(item.content)) >= 0.75)) targets.push(item);
       }
     }
 
@@ -393,6 +488,7 @@ export class MemorySystem {
 
   decay(now = new Date()) {
     const current = now instanceof Date ? now : new Date(now);
+    const keepLive = this.keepScoresLive();
     const removed = [];
     const promoted = [];
     const decayed = [];
@@ -436,7 +532,7 @@ export class MemorySystem {
           } else {
             const periods = Math.floor(Math.max(0, current.getTime() - lastDecayMs) / DECAY_INTERVAL_MS);
             if (periods > 0) {
-              item.strength = clamp(item.strength - this.decayRate(item.tier) * periods);
+              item.strength = clamp(item.strength - this.decayRate(item.tier) * periods * this.keepMultiplier(item, keepLive));
               item.lastDecayedAt = new Date(lastDecayMs + periods * DECAY_INTERVAL_MS).toISOString();
               decayed.push(item);
             }
@@ -471,7 +567,7 @@ export class MemorySystem {
         if (!item.locked && Number.isFinite(lastDecayMs)) {
           const periods = Math.floor(Math.max(0, current.getTime() - lastDecayMs) / DECAY_INTERVAL_MS);
           if (periods > 0) {
-            item.strength = clamp(item.strength - this.decayRate(item.tier) * periods);
+            item.strength = clamp(item.strength - this.decayRate(item.tier) * periods * this.keepMultiplier(item, keepLive));
             item.lastDecayedAt = new Date(lastDecayMs + periods * DECAY_INTERVAL_MS).toISOString();
             decayed.push(item);
           }
@@ -607,6 +703,29 @@ export class MemorySystem {
       })
       .sort((a, b) => String(a.lastObservedAt ?? a.createdAt).localeCompare(String(b.lastObservedAt ?? b.createdAt)));
 
+    for (const item of candidates.slice(0, cap)) {
+      try {
+        archive?.({ at: at.toISOString(), item });
+      } catch {
+        continue;
+      }
+      this.items.delete(item.id);
+      this.dropPrincipleVector(item.id);
+      removed.push(item);
+    }
+    return { removed, deferred: Math.max(0, candidates.length - removed.length) };
+  }
+
+  // Retires unprotected autopilot/cron self-prompt rows and condenser
+  // principles polluted with recurring `agent-pulse` prompts so sleep/condense
+  // maintenance purges harness noise from active recall.
+  retireSelfPromptNoise({ maxRemovals = 100, archive = null, now = new Date() } = {}) {
+    const at = now instanceof Date ? now : new Date(now);
+    const cap = Math.max(0, Math.min(500, Number(maxRemovals) || 0));
+    const removed = [];
+    const candidates = [...this.items.values()]
+      .filter((item) => !item.metadata?.supersededBy && isAutomatedSelfPromptNoise(item))
+      .sort((a, b) => String(a.lastObservedAt ?? a.createdAt).localeCompare(String(b.lastObservedAt ?? b.createdAt)));
     for (const item of candidates.slice(0, cap)) {
       try {
         archive?.({ at: at.toISOString(), item });
@@ -759,7 +878,7 @@ export class MemorySystem {
     if (Number.isFinite(lastDecayMs) && atMs > lastDecayMs) {
       periods = Math.floor((atMs - lastDecayMs) / DECAY_INTERVAL_MS);
       if (periods > 0) {
-        item.strength = clamp((item.strength ?? 0) - this.decayRate(item.tier) * periods);
+        item.strength = clamp((item.strength ?? 0) - this.decayRate(item.tier) * periods * this.keepMultiplier(item));
       }
     }
     // A repeat is a new evidence boundary even when less than one full decay
@@ -782,9 +901,17 @@ export class MemorySystem {
 
     // Locked corrections are exempt from cap eviction (low volume by nature;
     // a tier may briefly exceed its cap rather than forget a correction).
+    // Live keep-scores shift the eviction order: strength plus a small bonus
+    // for items likely to be recalled (unscored and protected items count as
+    // neutral).
+    const keepRank = this.keepScoresLive()
+      ? (item) => item.strength + KEEP_EVICTION_WEIGHT * ((isProtectedMemory(item) ? null : keepScoreOf(item)) ?? KEEP_SCORE_NEUTRAL)
+      : null;
     tierItems
       .filter((item) => !item.locked)
-      .sort((a, b) => a.strength - b.strength || a.lastAccessedAt.localeCompare(b.lastAccessedAt))
+      .sort(keepRank
+        ? (a, b) => keepRank(a) - keepRank(b) || a.lastAccessedAt.localeCompare(b.lastAccessedAt)
+        : (a, b) => a.strength - b.strength || a.lastAccessedAt.localeCompare(b.lastAccessedAt))
       .slice(0, Math.max(0, tierItems.length - limit))
       .forEach((item) => {
         this.items.delete(item.id);

@@ -39,7 +39,7 @@ test('repeated maximum photo turns rotate by bytes and keep all original pixels 
   const data = Buffer.alloc(768 * 1024, 1).toString('base64');
   for (let turn = 0; turn < 4; turn++) {
     s.appendMessage('photos', { role: 'user', content: `Photo turn ${turn}`, metadata: {
-      attachments: Array.from({ length: 4 }, (_, i) => ({ id: `photo-${turn}-${i}`, mimeType: 'image/jpeg', name: 'Synthetic.jpg', data }))
+      attachments: Array.from({ length: 10 }, (_, i) => ({ id: `photo-${turn}-${i}`, mimeType: 'image/jpeg', name: 'Synthetic.jpg', data }))
     } });
     s.appendMessage('photos', { role: 'assistant', content: `Reply ${turn}` });
   }
@@ -50,7 +50,7 @@ test('repeated maximum photo turns rotate by bytes and keep all original pixels 
   assert.equal(history.length, 8);
   assert.deepEqual(history.map(m => m.content), Array.from({ length: 4 }, (_, i) => [`Photo turn ${i}`, `Reply ${i}`]).flat());
   for (const message of history.filter(m => m.role === 'user')) {
-    assert.equal(message.metadata.attachments.length, 4);
+    assert.equal(message.metadata.attachments.length, 10);
     assert.ok(message.metadata.attachments.every(image => image.data === data));
   }
   s.appendMessage('photos', { role: 'user', content: 'A later text request still works' });

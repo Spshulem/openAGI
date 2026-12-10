@@ -44,6 +44,32 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertNil(SupervisorFormat.warning(FleetState()))
     }
 
+    // The hub's freshness banner (src/fleet/freshness.js): each paused or
+    // failing source keeps its own reason line; a failed scan still wins.
+    func testFreshnessBannerNamesEachSourceAndItsReason() throws {
+        let json = """
+        {"mode":"auto","enabled":true,"questions":[],"actions":[],
+         "freshness":{"status":"degraded","banner":{"tone":"notice",
+           "headline":"2 sources are not live. Others keep updating.",
+           "lines":["GitHub PRs paused: GitHub API quota (GraphQL budget used up). PR states are from the last good check 15:49 UTC; next try 16:28 UTC.",
+                    "Supervisor models paused: OpenAGI model budget is spent for today."],
+           "reasons":["github-quota","model-budget"]}}}
+        """
+        let state = try JSONDecoder().decode(FleetState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.freshness?.banner?.reasons, ["github-quota", "model-budget"])
+        let warning = try XCTUnwrap(SupervisorFormat.warning(state))
+        XCTAssertTrue(warning.hasPrefix("2 sources are not live."))
+        XCTAssertTrue(warning.contains("GitHub API quota"))
+        XCTAssertTrue(warning.contains("model budget"))
+        var failed = state
+        failed.lastError = .string("boom")
+        XCTAssertEqual(SupervisorFormat.warning(failed), "Last scan failed: boom")
+        // An older hub, or an all-live one: no banner.
+        let live = try JSONDecoder().decode(FleetState.self, from: Data(#"{"freshness":{"status":"live","banner":null}}"#.utf8))
+        XCTAssertNil(live.freshness?.banner)
+        XCTAssertNil(SupervisorFormat.warning(live))
+    }
+
     func testPullRequestChipAndLink() {
         let pr = FleetPR(ref: "Spshulem/openAGI#112", ci: FleetCI(state: "FAILURE"))
         XCTAssertEqual(SupervisorFormat.prChip(pr), "#112 · CI failing")
@@ -53,14 +79,39 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertEqual(SupervisorFormat.prNumber("local-branch"), "local-branch")
     }
 
+    // The hub's outcome decides an answer's line: four outcomes, four lines.
+    func testCardAnswerOutcomes() throws {
+        func note(_ json: String) throws -> SupervisorFormat.Note {
+            SupervisorFormat.cardActNote(try JSONDecoder().decode(FleetCardActResult.self, from: Data(json.utf8)))
+        }
+        XCTAssertEqual(try note(#"{"result":{"ok":true,"kind":"answer","status":"sent","outcome":"delivered","delivery":{"status":"sent","outcome":"delivered"}}}"#),
+                       .init(text: "Sent to the agent.", isAlert: false))
+        XCTAssertEqual(try note(#"{"result":{"ok":true,"kind":"answer","status":"queued","outcome":"queued","delivery":{"status":"queued","outcome":"queued"}}}"#),
+                       .init(text: "Queued. It goes to the agent as soon as it can take it.", isAlert: false))
+        XCTAssertEqual(try note(#"{"result":{"ok":true,"kind":"answer","status":"queued","outcome":"queued","delivery":{"status":"queued","outcome":"queued","detail":"Saved. It goes to the agent once the Mac can type (secure input is on)."}}}"#),
+                       .init(text: "Saved. It goes to the agent once the Mac can type (secure input is on).", isAlert: false))
+        XCTAssertEqual(try note(#"{"result":{"ok":false,"kind":"answer","status":"blocked","outcome":"ambiguous","delivery":{"status":"blocked","outcome":"ambiguous","detail":"turn confirmation timed out"}}}"#),
+                       .init(text: "May have reached the agent; not confirmed yet. Not sent again: check the chat before answering again.", isAlert: true))
+        XCTAssertEqual(try note(#"{"result":{"ok":false,"kind":"answer","status":"blocked","outcome":"refused","delivery":{"status":"blocked","outcome":"refused","detail":"the chat is archived; nothing was sent"}}}"#),
+                       .init(text: "Not sent: the chat is archived; nothing was sent", isAlert: true))
+        // An older hub: no outcome, status decides as before.
+        XCTAssertEqual(SupervisorFormat.deliveryNote(FleetDelivery(status: "queued", detail: "Saved."), fallback: "x").isAlert, false)
+    }
+
     func testDeliveryNotesAndFailures() {
         XCTAssertEqual(SupervisorFormat.deliveryNote(FleetDelivery(status: "sent"), fallback: "Answered."),
                        .init(text: "Sent to the agent.", isAlert: false))
         XCTAssertEqual(SupervisorFormat.deliveryNote(FleetDelivery(status: "blocked", detail: " offline "), fallback: "x"),
                        .init(text: "Not sent. Couldn't reach the agent: offline", isAlert: true))
         XCTAssertEqual(SupervisorFormat.deliveryNote(nil, fallback: "Answered."), .init(text: "Answered.", isAlert: false))
+        // Held behind a permission prompt only when the hub queued it; one it
+        // could not queue is a failure (and the reply text is kept).
+        XCTAssertFalse(SupervisorFormat.deliveryNote(FleetDelivery(status: "queued", permissionRequired: true), fallback: "x").isAlert)
+        let notQueued = SupervisorFormat.deliveryNote(FleetDelivery(status: "blocked", detail: "the queue is full", permissionRequired: true), fallback: "x")
+        XCTAssertTrue(notQueued.isAlert)
+        XCTAssertFalse(notQueued.text.hasPrefix("Held"), notQueued.text)
         XCTAssertFalse(SupervisorFormat.failureNote(.transport(URLError(.timedOut))).isAlert)
-        XCTAssertEqual(SupervisorFormat.failureNote(.conflict).text, "That's already been handled.")
+        XCTAssertEqual(SupervisorFormat.failureNote(.conflict).text, "Already answered or changed. Nothing was sent.")
         XCTAssertEqual(SupervisorFormat.errorCopy(.unauthorized).headline, "Supervisor isn't open to this phone.")
     }
 
@@ -197,5 +248,118 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertEqual(hits.map(\.key), ["codex:auth"])
         XCTAssertEqual(hits.first?.snippet, "Added refresh retry")
         XCTAssertTrue(hits.first?.live == true)
+    }
+
+    func testFormatsOpaqueKeysFiltersWorkspaceIdsAndDecodesRichCardContext() throws {
+        XCTAssertEqual(
+            SupervisorFormat.name(FleetThread(key: "paseo:srv_4x2crHynU7yi.2ba43988-ba6b-4f7d-b8df-a8feb2378572")),
+            "Paseo session · 2ba43988"
+        )
+        XCTAssertEqual(
+            SupervisorFormat.name(FleetThread(key: "paseo:srv_4x2crHynU7yi.2ba43988", title: "Mobile Auth Fix", workspace: "wks_9f8e7d6c")),
+            "Mobile Auth Fix"
+        )
+
+        let readyCard = SupervisorCard(
+            id: "fq_9869",
+            kind: "merge_ready",
+            kindLabel: "PR Ready",
+            headline: "#9869 · fix(auth): retry expired mobile session tokens",
+            ciState: "SUCCESS"
+        )
+        let badge = SupervisorFormat.statusBadge(
+            thread: FleetThread(key: "paseo:srv_4x2crHynU7yi.2ba43988", state: "ready-needs-human"),
+            card: readyCard
+        )
+        XCTAssertEqual(badge.health, .green)
+        XCTAssertEqual(badge.label, "PR Ready · CI passing")
+
+        let failedBadge = SupervisorFormat.statusBadge(
+            thread: FleetThread(key: "paseo:srv_4x2crHynU7yi.red1", state: "waiting-ci"),
+            card: SupervisorCard(id: "fq_red", kind: "ci_failed", kindLabel: "CI Failed", headline: "#9899", ciState: "FAILURE")
+        )
+        XCTAssertEqual(failedBadge.health, .red)
+        XCTAssertEqual(failedBadge.label, "CI Failed · CI failing")
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let richCardJSON = Data("""
+        {
+          "id": "fq_207632e8558d4641",
+          "questionId": "fq_207632e8558d4641",
+          "kind": "merge_ready",
+          "kindLabel": "PR Ready",
+          "headline": "#9869 · fix(auth): retry expired mobile session tokens",
+          "sessionTitle": "Fix mobile auth token refresh & drawer",
+          "summary": "+142 / -38 · 4 files — Fixes silent token expiry on resume.",
+          "agentSummary": "Implemented token refresh retry and verified drawer state.",
+          "threadKey": "paseo:srv_4x2crHynU7yi.2ba43988-ba6b-4f7d-b8df-a8feb2378572",
+          "prRef": "buildbetter-app/buildbetter#9869",
+          "prUrl": "https://github.com/buildbetter-app/buildbetter/pull/9869",
+          "ciState": "SUCCESS",
+          "options": ["approved", "later"],
+          "primaryAction": {"op": "merge", "label": "Merge PR"},
+          "extraActions": [{"op": "merge_and_deploy", "label": "Merge & Deploy"}],
+          "prContext": {
+            "ref": "buildbetter-app/buildbetter#9869",
+            "url": "https://github.com/buildbetter-app/buildbetter/pull/9869",
+            "title": "fix(auth): retry expired mobile session tokens",
+            "bodySummary": "Fixes silent token expiry on resume.",
+            "additions": 142,
+            "deletions": 38,
+            "changedFiles": 4,
+            "files": ["src/auth/refresh.ts", "src/ui/Drawer.tsx"],
+            "gates": [{"label": "UI QA", "state": "missing"}],
+            "ciState": "SUCCESS"
+          },
+          "recentMessages": [
+            {"role": "user", "text": "Ship the mobile auth token refresh fix", "at": "2026-11-15T08:00:00Z"},
+            {"role": "assistant", "text": "Implemented token refresh retry.", "at": "2026-11-15T08:15:00Z"}
+          ],
+          "openChat": {
+            "app": "paseo",
+            "serverId": "srv_4x2crHynU7yi",
+            "agentId": "2ba43988-ba6b-4f7d-b8df-a8feb2378572"
+          }
+        }
+        """.utf8)
+        let card = try decoder.decode(SupervisorCard.self, from: richCardJSON)
+        XCTAssertEqual(card.sessionTitle, "Fix mobile auth token refresh & drawer")
+        XCTAssertEqual(card.agentSummary, "Implemented token refresh retry and verified drawer state.")
+        XCTAssertEqual(card.extraActions.map(\.label), ["Merge & Deploy"])
+        XCTAssertEqual(SupervisorFormat.diffStatLine(card.prContext), "+142 / -38 · 4 files")
+        XCTAssertEqual(card.prContext?.files.count, 2)
+        XCTAssertEqual(card.prContext?.gates.first?.label, "UI QA")
+        XCTAssertEqual(card.recentMessages.count, 2)
+        XCTAssertEqual(card.openChat?.serverId, "srv_4x2crHynU7yi")
+    }
+
+    func test503ErrorCopyDistinguishesSupervisorDisabledFromRealServerReasons() {
+        // Explicit supervisor disabled -> "Supervisor isn't running on this daemon."
+        let disabled = DaemonError.server(503, "Fleet supervisor is not available.")
+        XCTAssertTrue(SupervisorFormat.isUnavailable(disabled))
+        XCTAssertEqual(SupervisorFormat.errorCopy(disabled).headline, "Supervisor isn't running on this daemon.")
+
+        let agentDisabled = DaemonError.server(503, "agent-host-disabled")
+        XCTAssertTrue(SupervisorFormat.isUnavailable(agentDisabled))
+        XCTAssertEqual(SupervisorFormat.errorCopy(agentDisabled).headline, "Supervisor isn't running on this daemon.")
+
+        // Remote node offline -> clear host offline copy, NOT "Supervisor isn't running"!
+        let offline = DaemonError.server(503, "remote_node_offline: Mac Studio unreachable")
+        XCTAssertFalse(SupervisorFormat.isUnavailable(offline))
+        XCTAssertNotEqual(SupervisorFormat.errorCopy(offline).headline, "Supervisor isn't running on this daemon.")
+        XCTAssertTrue(SupervisorFormat.errorCopy(offline).headline.lowercased().contains("offline"))
+
+        // Overloaded / 503 -> clear overload copy
+        let overloaded = DaemonError.server(503, "Upstream model overloaded (503)")
+        XCTAssertFalse(SupervisorFormat.isUnavailable(overloaded))
+        XCTAssertTrue(SupervisorFormat.errorCopy(overloaded).headline.lowercased().contains("overloaded"))
+
+        // Specific server error -> surfaces exact message and LocalizedError never prints raw enum debug
+        let specific = DaemonError.server(503, "Transcript reading is not available.")
+        XCTAssertFalse(SupervisorFormat.isUnavailable(specific))
+        XCTAssertEqual(SupervisorFormat.errorCopy(specific).headline, "Transcript reading is not available.")
+        XCTAssertEqual(specific.localizedDescription, "Transcript reading is not available.")
+        XCTAssertFalse(specific.localizedDescription.contains("DaemonError"))
     }
 }

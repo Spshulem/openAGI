@@ -3,7 +3,7 @@ import type { LiveCue } from '../openagi/live-cues'
 import type { SpeechModel } from '../openagi/live-speech'
 import type { HomeMode } from '../openagi/store'
 import type { LifelogHomeState } from './openagi-glasses-renderer'
-import type { InboxItem, InboxOperation, ProactiveSettings } from '../openagi/proactive'
+import type { InboxItem, InboxOperation, ProactiveSettings, SupervisorWalkthrough } from '../openagi/proactive'
 import { PhoneExperience, experienceStyles } from './phone-experience'
 import { parseConnectionCard } from '../openagi/connection-card'
 import type { G2Capabilities, G2History } from '../openagi/experience-client'
@@ -38,6 +38,8 @@ export interface OpenAGIPhoneActions {
   // A supervisor question answered with one of its fixed choices.
   answerQuestion?(id: string, answer: string): Promise<{ ok: boolean; detail: string }>
   actCard?(id: string, cardOp: 'primary' | 'defer' | 'fix_ci'): Promise<{ ok: boolean; detail: string }>
+  startSupervisorWalkthrough?(): void
+  supervisorWalkthroughAction?(operation: 'next' | 'back' | 'skip' | 'pause' | 'resume'): void
   markMoment?(): void
   configureHomeMode?(mode: HomeMode): void
   recordingConsent?(consent: boolean): void
@@ -105,7 +107,7 @@ export class OpenAGIPhoneCompanion {
           <section id="cue-panel" class="ambient" data-page="listen"><h2>Live cues</h2><button id="toggle-transcript" aria-pressed="false">Show transcript on glasses</button><label><input id="live-cues-enabled" type="checkbox"> Offer brief answers and context while I listen</label><p>Requires consented lifelog. Uses your main model and read-only connected data, at most 20 checks per hour. Suggested tasks need confirmation. Transcript visibility does not change recording.</p><p id="cue-status" role="status">Live cues off.</p><div id="live-cues"></div></section>
           <button id="last-answer">Last answer</button>
           <button id="previous-page">Previous page</button><button id="next-page">Next page</button>
-          <button id="blank-display">Blank glasses display</button>
+          <button id="blank-display">Quiet display (clock only)</button>
           <section class="ambient" data-page="inbox"><h2>Inbox</h2><details><summary>Notification and retention settings</summary>
             <label><input type="checkbox" id="proactive-enabled"> Show updates from my main</label>
             <div id="proactive-categories">${['approvals', 'tasks', 'discoveries', 'email', 'calendar'].map(c => `<label><input type="checkbox" value="${c}" checked> ${c}</label>`).join('')}</div>
@@ -118,6 +120,7 @@ export class OpenAGIPhoneCompanion {
             <section id="lifelog-panel" hidden><h2>Saved conversations on main</h2><label>Search this G2’s history<input id="lifelog-query" maxlength="200" type="search"></label><button id="lifelog-search">Search / refresh</button><p id="lifelog-status" role="status"></p><div id="lifelog-moments"></div><button id="lifelog-previous" hidden>Previous conversations</button><button id="lifelog-next" hidden>Older conversations</button><button id="lifelog-close">Close history</button></section>
             <details><summary>Advanced owner controls · main sign-in required</summary><p>This G2 pairing can read its own history here. Owner sign-in is still required for analysis models, speaker edits, screen context and other devices. Your owner token is never put in a link.</p><a id="main-inbox" target="_blank" rel="noopener noreferrer" hidden>Main owner inbox</a><a id="main-lifelog" target="_blank" rel="noopener noreferrer" hidden>Owner lifelog settings</a></details><div id="proactive-items"></div>
           </section>
+          <section id="supervisor-walkthrough" class="ambient"><h2>Needs You walkthrough</h2><p id="supervisor-walkthrough-status">Start a shared walkthrough of the live Supervisor cards. The current card is identified on main before any action.</p><div class="walkthrough-controls"><button id="start-supervisor-walkthrough">Start / refresh</button><button data-walkthrough="back">Back</button><button data-walkthrough="next">Next</button><button data-walkthrough="skip">Skip</button><button data-walkthrough="pause">Pause</button><button data-walkthrough="resume">Resume</button></div></section>
           <section id="mode-picker" class="ambient"><h2>Glasses mode</h2>
             <div class="mode-options" role="radiogroup" aria-label="Glasses mode">
               <label><input type="radio" name="home-mode" value="talk"> <span><strong>Talk</strong> · tap the glasses to talk to your agent, tap again to send. Microphone off otherwise.</span></label>
@@ -180,6 +183,8 @@ export class OpenAGIPhoneCompanion {
     root.querySelector('#live-cues-enabled')?.addEventListener('change', () => actions.configureLiveCues?.(root.querySelector<HTMLInputElement>('#live-cues-enabled')!.checked))
     root.querySelector('#find-server')?.addEventListener('click', () => { void this.findServers(allowedOrigins) })
     root.querySelector('#pause-lifelog')?.addEventListener('click', () => { if (this.currentLifelog === 'listening' || this.currentLifelog === 'starting') actions.pauseLifelog?.(); else actions.resumeLifelog?.() })
+    root.querySelector('#start-supervisor-walkthrough')?.addEventListener('click', () => actions.startSupervisorWalkthrough?.())
+    root.querySelectorAll<HTMLButtonElement>('[data-walkthrough]').forEach(button => button.addEventListener('click', () => actions.supervisorWalkthroughAction?.(button.dataset.walkthrough as 'next' | 'back' | 'skip' | 'pause' | 'resume')))
     root.querySelector('#resume-request')?.addEventListener('click', () => actions.resumeRequest?.())
     root.querySelector('#dismiss-request')?.addEventListener('click', () => { if (window.confirm('Have you checked History? Clearing this local reminder does not cancel main work or undo completed actions.')) actions.dismissRequest?.() })
     root.querySelector('#refresh-history')?.addEventListener('click', () => { this.historyContinuation = undefined; actions.readHistory?.(undefined, 0, root.querySelector<HTMLInputElement>('#history-query')!.value) })
@@ -394,6 +399,16 @@ export class OpenAGIPhoneCompanion {
     const root = document.querySelector<HTMLElement>('#app'); if (root) root.dataset.homeMode = mode
     for (const radio of this.actionsSection.querySelectorAll<HTMLInputElement>('input[name="home-mode"]')) radio.checked = radio.value === mode
   }
+  supervisorWalkthrough(state: SupervisorWalkthrough | null): void {
+    const panel = this.actionsSection.querySelector<HTMLElement>('#supervisor-walkthrough')
+    if (!panel) return
+    const status = panel.querySelector<HTMLElement>('#supervisor-walkthrough-status')
+    if (!state?.active || !state.current) {
+      if (status) status.textContent = 'Start a shared walkthrough of the live Supervisor cards. The current card is identified on main before any action.'
+      return
+    }
+    if (status) status.textContent = `${state.paused ? 'Paused' : 'Live'} · ${state.current.title} · ${state.total ? `${Math.max(1, state.items.findIndex(item => item.id === state.currentId) + 1)}/${state.total}` : '0 items'}\n${state.current.summary}`
+  }
   recordingConsent(consent: boolean): void { const input = this.actionsSection.querySelector<HTMLInputElement>('#recording-consent'); if (input) input.checked = consent }
   lifelogState(state: LifelogHomeState, detail = ''): void {
     this.currentLifelog = state
@@ -468,7 +483,7 @@ export class OpenAGIPhoneCompanion {
   speechTiming(text: string): void { const node = this.actionsSection.querySelector('#speech-timing'); if (node) node.textContent = text }
   displaySleeping(sleeping: boolean): void {
     const button = this.actionsSection.querySelector('#blank-display')
-    if (button) button.textContent = sleeping ? 'Wake display (or double-tap glasses)' : 'Blank glasses display'
+    if (button) button.textContent = sleeping ? 'Show display (or tap or swipe on the glasses)' : 'Quiet display (clock only)'
   }
   activity(text: string): void {
     const list = this.actionsSection.querySelector('#activity-log')

@@ -27,7 +27,9 @@ final class CaptureStorage {
   static let shared = CaptureStorage()
 
   private var db: OpaquePointer?
-  private let queue = DispatchQueue(label: "openagi.capture.storage")
+  private let queue = DispatchQueue(label: "openagi.capture.storage", qos: .background)
+  /// Used strictly on `queue` to avoid allocating ISO8601DateFormatter per capture tick.
+  private let isoFormatter = ISO8601DateFormatter()
 
   private init() {
     let dbPath = CaptureSettings.captureDir.appendingPathComponent("index.db").path
@@ -75,7 +77,7 @@ final class CaptureStorage {
       var stmt: OpaquePointer?
       defer { sqlite3_finalize(stmt) }
       guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-      sqlite3_bind_text(stmt, 1, ISO8601DateFormatter().string(from: at), -1, SQLITE_TRANSIENT)
+      sqlite3_bind_text(stmt, 1, isoFormatter.string(from: at), -1, SQLITE_TRANSIENT)
       bindOptionalText(stmt, 2, app)
       bindOptionalText(stmt, 3, window)
       sqlite3_bind_text(stmt, 4, event, -1, SQLITE_TRANSIENT)
@@ -89,7 +91,7 @@ final class CaptureStorage {
       var stmt: OpaquePointer?
       if sqlite3_prepare_v2(db, frameSql, -1, &stmt, nil) == SQLITE_OK {
         sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, ISO8601DateFormatter().string(from: capturedAt), -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, isoFormatter.string(from: capturedAt), -1, SQLITE_TRANSIENT)
         bindOptionalText(stmt, 3, app)
         bindOptionalText(stmt, 4, window)
         bindOptionalText(stmt, 5, thumbnailPath)
@@ -195,8 +197,8 @@ final class CaptureStorage {
 
   func prune(framesOlderThan: Date, textOlderThan: Date) {
     queue.sync {
-      let fIso = ISO8601DateFormatter().string(from: framesOlderThan)
-      let tIso = ISO8601DateFormatter().string(from: textOlderThan)
+      let fIso = isoFormatter.string(from: framesOlderThan)
+      let tIso = isoFormatter.string(from: textOlderThan)
       // Find thumbnails to unlink
       var paths: [String] = []
       let qsql = "SELECT thumbnail_path FROM frames WHERE captured_at < ? AND thumbnail_path IS NOT NULL"
@@ -272,7 +274,7 @@ final class CaptureStorage {
     guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
           sqlite3_step(stmt) == SQLITE_ROW,
           let raw = columnText(stmt, 0) else { return nil }
-    return ISO8601DateFormatter().date(from: raw)
+    return isoFormatter.date(from: raw)
   }
 
   /// The database path is not enough: older builds recorded the intended path
@@ -295,7 +297,7 @@ final class CaptureStorage {
             let attrs = try? FileManager.default.attributesOfItem(atPath: path),
             let size = attrs[.size] as? NSNumber,
             size.int64Value > 0 else { continue }
-      if let date = ISO8601DateFormatter().date(from: rawDate) { return date }
+      if let date = isoFormatter.date(from: rawDate) { return date }
     }
     return nil
   }

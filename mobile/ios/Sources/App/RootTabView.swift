@@ -1,4 +1,5 @@
 import SwiftUI
+import SupervisorChannelsKit
 
 // mobile/FEATURES.md's destinations, five so none fold into More;
 // Settings opens from Today's toolbar. The Inbox badge — "the one number
@@ -6,8 +7,11 @@ import SwiftUI
 // besides the tab names themselves.
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.themeAccentPalette) private var accentPalette
     @State private var model: AppModel
     @AppStorage("workspace.chatPaneOpen") private var chatPaneOpen = false
+    // A verified-outcome alert's catch-up, once loaded.
+    @State private var catchUpSheet: SupervisorCatchUp?
     let onRevoked: () -> Void
     // A pairing link that arrived while this phone was already paired. It
     // used to be dropped silently: the app stayed on the old daemon, the new
@@ -64,10 +68,8 @@ struct RootTabView: View {
     }
 
     var body: some View {
-        WorkspaceWithChat(chatPaneOpen: $chatPaneOpen,
-                          showsChatPane: model.selectedTab != .chat && model.selectedTab != .supervisor,
-                          content: nativeTabs)
-        .tint(Theme.live)
+        nativeTabs
+        .tint(accentPalette.color)
         .environment(model)
         .alert("Switch to another OpenAGI?", isPresented: switchAlertShown) {
             Button("Switch", role: .destructive) {
@@ -102,15 +104,75 @@ struct RootTabView: View {
             await model.refreshData()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
+            switch phase {
+            case .active:
+                // Wake up any sleeping backoff timer immediately or restart a
+                // stream stopped on background; its `hello` refreshes open chats.
+                if runsBackgroundServices { model.handleForeground() }
+                model.conversations.resumeOpenChats()
+                SupervisorActionCenter.shared.drain()
+                if runsBackgroundServices { WatchBridge.shared.scheduleSnapshot() }
                 Task { await model.refreshData() }
+            case .background:
+                model.conversations.enterBackground()
+                model.stopEventStream()
+            default:
+                break
             }
         }
         .task { if runsBackgroundServices { await PushRegistrar.shared.start() } }
+        // Confirmed actions (here, from notifications, from the Watch) go out
+        // with this pairing's client; the Watch link starts with the app.
+        .task {
+            // Released when the owner disconnects or leaves this pairing
+            // (AppModel.revoke / detach).
+            SupervisorActionCenter.shared.use(model.client)
+            SupervisorActionCenter.shared.start()
+            // Also in the app-to-hub smoke (--ui-hub), so the paired Watch
+            // simulator reaches the QA hub through this phone.
+            if runsBackgroundServices || ProcessInfo.processInfo.arguments.contains("--ui-hub") { WatchBridge.shared.start() }
+        }
+        .sheet(isPresented: Binding(
+            get: { PushRouter.shared.pendingNotificationAction != nil },
+            set: { if !$0 { PushRouter.shared.pendingNotificationAction = nil } }
+        )) {
+            if let pending = PushRouter.shared.pendingNotificationAction {
+                SupervisorActionConfirmSheet(pending: pending) { PushRouter.shared.pendingNotificationAction = nil }
+                    .environment(model)
+            }
+        }
+        .onChange(of: PushRouter.shared.wantsCatchUp, initial: true) { _, wants in
+            guard wants else { return }
+            PushRouter.shared.wantsCatchUp = false
+            Task { catchUpSheet = try? await model.client.fleetCatchUp() }
+        }
+        .sheet(item: $catchUpSheet) { catchUp in
+            SupervisorCatchUpView(catchUp: catchUp) {
+                catchUpSheet = nil
+                Task { try? await model.client.fleetCatchUpSeen(catchUp.seenToken) }
+            }
+        }
         .onChange(of: PushRouter.shared.wantsSupervisor, initial: true) { _, wants in
             guard wants else { return }
-            model.selectedTab = .supervisor
+            if let qid = PushRouter.shared.pendingQuestionID {
+                model.requestedFocusCardID = qid
+                model.requestedOpenContextCardID = qid
+                PushRouter.shared.pendingQuestionID = nil
+            }
+            if let tk = PushRouter.shared.pendingThreadKey {
+                model.requestedOpenThreadKey = tk
+                PushRouter.shared.pendingThreadKey = nil
+            }
+            model.bumpFleetGeneration()
+            model.requestedChatThread = .supervisor
+            model.selectedTab = .chat
             PushRouter.shared.wantsSupervisor = false
+        }
+        .onChange(of: model.selectedTab, initial: true) { _, nextTab in
+            if nextTab == .supervisor {
+                model.requestedChatThread = .supervisor
+                model.selectedTab = .chat
+            }
         }
         .onChange(of: PushRouter.shared.wantsTab, initial: true) { _, tab in
             guard let tab else { return }
@@ -129,22 +191,29 @@ struct RootTabView: View {
         @Bindable var model = model
         return TabView(selection: $model.selectedTab) {
             Tab("Today", systemImage: "sun.max", value: AppTab.today) {
-                TodayView(onRevoked: onRevoked)
+                withSupportingChat(TodayView(onRevoked: onRevoked))
             }
             Tab("Tasks", systemImage: "checklist", value: AppTab.tasks) {
-                TasksView()
+                withSupportingChat(TasksView())
             }
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
-                InboxView()
+                withSupportingChat(InboxView())
             }.badge(model.inboxBadgeCount)
             Tab("Chat", systemImage: "bubble.left.and.bubble.right", value: AppTab.chat) { ChatView() }
-            Tab("Supervisor", systemImage: "binoculars", value: AppTab.supervisor) {
-                SupervisorView()
-            }
         }
         // iOS 27.1 places the system tab and navigation bars around Duo's
         // status bar and camera. Keep this same hierarchy across every pose
         // so each destination retains its own NavigationStack and state.
+    }
+
+    // The supporting chat splits a tab's own content, never the TabView: the
+    // tab rail then always spans the window. Wrapping the whole TabView put
+    // it in the left page on Today/Tasks/Inbox and the full window on Chat
+    // and Supervisor, so on an unfolded Duo the rail jumped between the
+    // hinge and the edge as tabs changed. Chat and Supervisor have no pane:
+    // they are a conversation already.
+    private func withSupportingChat<Content: View>(_ content: Content) -> some View {
+        WorkspaceWithChat(chatPaneOpen: $chatPaneOpen, showsChatPane: true, content: content)
     }
 }
 

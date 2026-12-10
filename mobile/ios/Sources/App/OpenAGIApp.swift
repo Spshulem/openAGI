@@ -3,7 +3,7 @@ import SwiftUI
 
 @main
 struct OpenAGIApp: App {
-    static let refreshTaskIdentifier = "sh.openagi.refresh"
+    nonisolated static let refreshTaskIdentifier = "sh.openagi.refresh"
 
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
@@ -12,13 +12,10 @@ struct OpenAGIApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTaskIdentifier, using: nil) { task in
-            guard let appRefreshTask = task as? BGAppRefreshTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            Self.handleBackgroundRefresh(appRefreshTask)
-        }
+        #if DEBUG
+        if UITestProtocol.isEnabled { UITestProtocol.divertConsoleOutput() }
+        #endif
+        Self.registerBackgroundRefresh()
     }
 
     var body: some Scene {
@@ -47,7 +44,7 @@ struct OpenAGIApp: App {
                 if WebSignIn.handleCallback(url) { return }
                 // The Live Activity's tap target.
                 if url.scheme == "openagi", url.host == "supervisor" {
-                    PushRouter.shared.openSupervisor()
+                    PushRouter.shared.openSupervisor(threadKey: SupervisorLink.threadKey(in: url))
                     return
                 }
                 guard let payload = PairingPayload(url: url) else { return }
@@ -92,7 +89,7 @@ struct OpenAGIApp: App {
             // new deep link arrives; SwiftUI would otherwise keep the
             // already-appeared view's state and ignore a later prefill.
             PairingView(
-                prefillServer: pendingPairing?.serverURL,
+                prefillServer: pendingPairing?.serverURL ?? session.pairingServer,
                 prefillCode: pendingPairing?.code,
                 onCancel: { session.goBack() },
                 onPaired: {
@@ -103,7 +100,7 @@ struct OpenAGIApp: App {
                     session.paired()
                 }
             )
-            .id(pendingPairing)
+            .id(PairingViewKey(link: pendingPairing, discovered: session.pairingServer))
         case .ready(let credentials):
             RootTabView(
                 credentials: credentials,
@@ -137,7 +134,38 @@ struct OpenAGIApp: App {
 
     // MARK: - Background refresh
 
-    private static func scheduleBackgroundRefresh() {
+    // BackgroundTasks invokes both the launch handler (when `using: nil`) and
+    // `task.expirationHandler` on a private background serial queue. Keep
+    // registration, scheduling, launch handling, and expiration `nonisolated`
+    // so Swift 6 never inherits `@MainActor` from `OpenAGIApp: App` and traps
+    // on `_dispatch_assert_queue_fail` during background wakes.
+    @discardableResult
+    nonisolated static func registerBackgroundRefresh() -> Bool {
+        registerBackgroundRefresh(
+            register: { identifier, queue, handler in
+                BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: queue) { task in
+                    guard let appRefreshTask = task as? BGAppRefreshTask else {
+                        task.setTaskCompleted(success: false)
+                        return
+                    }
+                    handler(appRefreshTask)
+                }
+            },
+            handle: { Self.handleBackgroundRefresh($0) }
+        )
+    }
+
+    @discardableResult
+    nonisolated static func registerBackgroundRefresh(
+        register: (String, DispatchQueue?, @escaping @Sendable (any BackgroundRefreshTask) -> Void) -> Bool,
+        handle: @escaping @Sendable (any BackgroundRefreshTask) -> Void = { Self.handleBackgroundRefresh($0) }
+    ) -> Bool {
+        register(refreshTaskIdentifier, nil) { @Sendable task in
+            handle(task)
+        }
+    }
+
+    nonisolated static func scheduleBackgroundRefresh() {
         let request = BGAppRefreshTaskRequest(identifier: refreshTaskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)
@@ -146,49 +174,69 @@ struct OpenAGIApp: App {
     // Reschedules itself immediately: the system only wakes this once per
     // request, so a completed (or failed, or expired) run must ask for the
     // next one right away or the phone stops getting background refreshes.
-    private static func handleBackgroundRefresh(_ task: BGAppRefreshTask) {
-        scheduleBackgroundRefresh()
+    nonisolated static func handleBackgroundRefresh(
+        _ task: any BackgroundRefreshTask,
+        reschedule: @escaping @Sendable () -> Void = { scheduleBackgroundRefresh() },
+        work: @escaping @Sendable () async -> Bool = { await runBackgroundRefresh() }
+    ) {
+        reschedule()
 
-        let completion = BackgroundRefreshCompletion { success in task.setTaskCompleted(success: success) }
-        let refreshTask = Task { @MainActor in
+        let boxedTask = UncheckedSendableBox(value: task)
+        let completion = BackgroundRefreshCompletion { success in
+            boxedTask.value.setTaskCompleted(success: success)
+        }
+        let refreshTask = Task {
             guard !Task.isCancelled else { completion.finish(success: false); return }
-            // Phone-only mode: the daemon must be up before anything can
-            // refresh from it, and its due cron jobs run while it is.
-            let credentials = AppMode.current == .onPhone
-                ? try? await PhoneAgent.bringUp()
-                : Credentials.load()
-            guard !Task.isCancelled, let credentials else {
-                completion.finish(success: false)
-                return
-            }
-            let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token)
-            let outcome = await RefreshCoordinator(client: client).refresh()
+            let success = await work()
             guard !Task.isCancelled else { completion.finish(success: false); return }
-            if credentials.isEmbedded {
-                await DailyDigestNotifier.refresh(client: client)
-            } else {
-                switch outcome {
-                case .updated, .unchanged: await OfflineCopy.shared.sync(from: client)
-                default: break
-                }
-            }
-            guard !Task.isCancelled else { completion.finish(success: false); return }
-            // A push registration that failed earlier retries here too.
-            await PushRegistrar.shared.sync()
-            guard !Task.isCancelled else { completion.finish(success: false); return }
-            switch outcome {
-            case .updated, .unchanged:
-                completion.finish(success: true)
-            case .unauthorized, .offline, .mainUnavailable:
-                completion.finish(success: false)
-            }
+            completion.finish(success: success)
         }
         task.expirationHandler = {
             refreshTask.cancel()
             completion.finish(success: false)
         }
     }
+
+    private static func runBackgroundRefresh() async -> Bool {
+        // Phone-only mode: the daemon must be up before anything can
+        // refresh from it, and its due cron jobs run while it is.
+        let credentials = AppMode.current == .onPhone
+            ? try? await PhoneAgent.bringUp()
+            : Credentials.load()
+        guard !Task.isCancelled, let credentials else { return false }
+        let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token)
+        let outcome = await RefreshCoordinator(client: client).refresh()
+        guard !Task.isCancelled else { return false }
+        if credentials.isEmbedded {
+            await DailyDigestNotifier.refresh(client: client)
+        } else {
+            switch outcome {
+            case .updated, .unchanged: await OfflineCopy.shared.sync(from: client)
+            default: break
+            }
+        }
+        guard !Task.isCancelled else { return false }
+        // A push registration that failed earlier retries here too.
+        await PushRegistrar.shared.sync()
+        guard !Task.isCancelled else { return false }
+        switch outcome {
+        case .updated, .unchanged:
+            return true
+        case .unauthorized, .offline, .mainUnavailable:
+            return false
+        }
+    }
 }
+
+// Seam over BGTask / BGAppRefreshTask (whose initializer is unavailable in
+// unit tests) so registration, launch handling, and expiration can be verified
+// on a real background queue under Swift 6 strict concurrency.
+protocol BackgroundRefreshTask: AnyObject {
+    var expirationHandler: (() -> Void)? { get set }
+    func setTaskCompleted(success: Bool)
+}
+
+extension BGAppRefreshTask: BackgroundRefreshTask {}
 
 // Expiration and the async work can race. Report completion once, including
 // immediately on expiration rather than after a cancelled network call exits.
@@ -205,4 +253,11 @@ final class BackgroundRefreshCompletion: @unchecked Sendable {
         }
         callback?(success)
     }
+}
+
+// Identity for the pairing screen: a new deep link or a newly selected
+// discovered server must rebuild it so the prefill is applied.
+private struct PairingViewKey: Hashable {
+    let link: PairingPayload?
+    let discovered: URL?
 }

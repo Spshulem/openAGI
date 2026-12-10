@@ -10,20 +10,18 @@ access. A browser or paired phone connects to that host.
 
 | Platform | Available install path | What you get |
 | --- | --- | --- |
-| macOS | Download the release's `OpenAGI-<version>.dmg`, drag OpenAGI to Applications, then open it | Native menu bar app, bundled runtime, updates, optional screen capture and computer control |
-| Windows | [Download source ZIP](https://github.com/Spshulem/openAGI/archive/refs/heads/main.zip), install Node.js 22+, then follow the Windows steps below | Browser dashboard and CLI runtime; native macOS capture/control features are not included |
-| Linux / Raspberry Pi | [Download source archive](https://github.com/Spshulem/openAGI/archive/refs/heads/main.tar.gz), use the installer below, or run Docker | Browser dashboard and an always-on agent on a desktop, server, or supported SBC |
+| macOS | [Download the latest release's `OpenAGI-<version>.dmg`](https://github.com/Spshulem/openAGI/releases/latest), drag OpenAGI to Applications, then open it | Native menu bar app, bundled runtime, updates, optional screen capture and computer control |
+| Windows | [Download `OpenAGI-Windows-x64.zip` from the latest release](https://github.com/Spshulem/openAGI/releases/latest), extract it, then run `Start-OpenAGI.cmd` | Browser dashboard and CLI runtime with Node included; native macOS capture/control features are not included |
+| Linux x64 | [Download `OpenAGI-Linux-x64.tar.gz` from the latest release](https://github.com/Spshulem/openAGI/releases/latest), use the shell installer below, or run Docker | Browser dashboard and an always-on agent on a desktop or server |
+| Linux arm64 / Raspberry Pi | [Download `OpenAGI-Linux-arm64.tar.gz` from the latest release](https://github.com/Spshulem/openAGI/releases/latest), use the shell installer below, or run Docker | Browser dashboard and an always-on agent on a compatible 64-bit SBC |
 | iPhone / Android | [Companion-app source and pairing guide](../mobile/README.md) | A paired mobile client; no public App Store, TestFlight, or Play Store link is advertised here |
 
-The source archive links track `main`; use **Source code** on a specific release
-for that release's exact source. Choose the Mac app for native screen features.
-
-Releases produced after the portable-download workflow lands also attach
-`OpenAGI-Windows-x64.zip`, `OpenAGI-Linux-x64.tar.gz`, and
-`OpenAGI-Linux-arm64.tar.gz`, each with a `.sha256` checksum. These contain
-Node.js and the installed runtime dependencies. Until those files appear on a
-release, use the available source install above. We do not advertise missing
-assets as working downloads.
+The latest release attaches the Mac DMG, the Windows x64 ZIP, and the Linux
+x64/arm64 archives, with `.sha256` checksums for the portable archives. The
+[latest release page](https://github.com/Spshulem/openAGI/releases/latest) also offers that
+release's exact **Source code** archive. The portable archives contain
+Node.js and the installed runtime dependencies; they are the browser/CLI
+runtime, not native Windows or Linux capture apps.
 
 For a portable download, extract the **whole** archive into a folder you own.
 Double-click `Start-OpenAGI.cmd` on Windows, or run `./start-openagi.sh` on Linux.
@@ -32,6 +30,10 @@ Ctrl+C stops it. No administrator access, Git, Node install, or npm command is
 needed for these bundles. After saving setup, relaunch if the page asks you to.
 Check a downloaded file with `Get-FileHash <file> -Algorithm SHA256` in
 PowerShell or `sha256sum <file>` on Linux against its accompanying checksum.
+
+The links above open GitHub Releases, the all-platform download index, while
+`https://openagi.sh/download` is a convenience redirect that currently points
+to the Mac DMG.
 
 ## macOS
 
@@ -65,6 +67,8 @@ script execution policy. Keep the terminal open. State lives under
 If setup asks for a restart, stop the process with Ctrl+C, run
 `npm.cmd run serve` again, then open **Get started**.
 
+A native WinUI 3 Windows client (Supervisor chat, #needs-you, Workspaces) now lives in [`windows/`](../windows/README.md); CI builds its installer as a workflow artifact. It is not yet attached to releases.
+
 Windows runs the web/CLI agent. The Swift menu bar app and its native capture
 and input adapters are macOS features. A Windows node does not gain those
 capabilities merely by pairing with a Mac.
@@ -75,10 +79,13 @@ For a supported Debian/Ubuntu/Raspberry Pi OS installation, download and inspect
 the installer before running it:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh -o install-openagi.sh
+curl -fL https://openagi.sh/install.sh -o install-openagi.sh
 less install-openagi.sh
 sh install-openagi.sh
 ```
+
+The same script is available from the source tree at
+`https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh`.
 
 The installer chooses an existing Docker installation or a native Node/systemd
 path and prints the setup address. It may request sudo to install a system
@@ -112,6 +119,10 @@ message and requires a model answer before handing off to chat.
 - **Anthropic / OpenAI:** enter your API key. Existing keys stay private and are
   kept when a field is blank. The model can be changed in Model options.
 - **ChatGPT plan:** sign in to an eligible account, then verify the connection.
+- **Claude Code / Codex subscription:** run `claude auth login` or `codex login`
+  on this computer, as the user OpenAGI runs as, then verify. No API key is
+  needed. If you chose one with `openagi provider use`, it is preselected
+  here, and verifying also saves your dashboard login.
 - **Ollama / LM Studio:** start the server, enter its URL ending in `/v1`, and
   the exact installed model name. Ollama defaults to
   `http://localhost:11434/v1`; for example, run `ollama pull llama3.2` and enter
@@ -126,10 +137,54 @@ agent**. Add integrations, devices, or screen access when you need them.
 Reopen **Model & settings** from the sidebar to change models. Existing
 integration and channel settings remain under **Advanced settings**.
 
+## Guided setup with a coding agent
+
+If you use Claude Code or Codex, it can walk you through the rest of setup.
+The versioned skill lives in [`skills/openagi-setup`](../skills/openagi-setup/SKILL.md).
+At the end of a run, `install.sh` offers to install it. You can also run it
+any time from an OpenAGI checkout or portable folder:
+
+```sh
+sh scripts/setup-agent.sh                      # asks what to do
+sh scripts/setup-agent.sh --agent claude       # or: --agent codex | manual
+```
+
+It asks before each change. The default answer is no.
+
+- **Skill install:** copies the skill to `~/.claude/skills/openagi-setup`
+  and/or `~/.codex/skills/openagi-setup` (`$CODEX_HOME` is respected). An
+  identical copy is left alone. A different copy is kept unless you choose to
+  replace it, or pass `--force`, and a timestamped backup is made either way.
+- **Handoff file:** writes `~/.openagi-setup/HANDOFF.md` with the install
+  mode, CLI path and dashboard address. It never contains keys or tokens.
+- **Open the agent:** starts Claude Code or Codex in `~/.openagi-setup` in its
+  normal permission mode. The first prompt names those files and nothing else.
+
+The skill then checks prerequisites with `openagi doctor`. It has you sign in
+with `claude auth login` or `codex login` in your own terminal. It selects
+that sign-in with `openagi provider use claude-cli|codex-cli`, which sends one
+real test prompt and saves the choice only if it gets an answer. It does not
+replace a different working provider unless you add `--replace`. You save the
+dashboard login in the browser. The skill finishes with
+`openagi chat "Reply with exactly: openagi-setup-ok"`.
+
+API keys, ChatGPT sign-in and local models stay in the browser at `/setup`. The
+skill never asks for a key or token.
+
+Without a terminal (CI, provisioning), nothing is installed and the manual
+steps are printed. Installer controls: `OPENAGI_AGENT_SETUP=skip`,
+`OPENAGI_AGENT=claude|codex|manual` and `OPENAGI_NONINTERACTIVE=1`. Run as your
+normal user; as root it only prints the command to run.
+
+A CLI sign-in only works for the OS user the daemon runs as. A system service
+running as `openagi`, or a Docker container, cannot use your personal Claude
+Code or Codex sign-in. Use the browser providers there.
+
 ## Docker
 
-Use the version tag you selected from GitHub Releases. Replace `<version>`
-below, for example with `v0.0.58`. The volume keeps state across replacements.
+Use the version tag you selected from GitHub Releases, such as the tag shown on
+the [latest release](https://github.com/Spshulem/openAGI/releases/latest). Replace `<version>` below
+with that tag. The volume keeps state across replacements.
 Binding the published port to loopback keeps setup on this computer.
 
 ```sh
@@ -171,6 +226,7 @@ See the [first-use guide](GETTING_STARTED.md) for the six flows.
 | Agent cannot answer | Reopen Settings, check provider sign-in/key, model availability, balance, and limits. Saving a key is not a successful provider test. |
 | Phone cannot connect | A phone cannot use your computer's `localhost`. Use a reachable private address or authenticated HTTPS, then follow the pairing guide. |
 | Screen history but no computer input | Check the intended node, its advertised capabilities, current permissions, screen lock, and the separate Computer Use approval. |
+| Mac is visible but desktop says main authorization is missing | On that Mac run `openagi reconnect`, then approve the short-lived request from an already paired owner phone. This keeps the node and phone pairing; it does not use a phone code or export the main owner token. |
 
 ## Updates and data
 
