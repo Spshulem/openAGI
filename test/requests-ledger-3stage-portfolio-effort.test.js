@@ -970,3 +970,63 @@ test("Requests Ledger filters multi-confirmation replies, strips [Replying to: .
   assert.equal(doneItem.stage, "done");
   assert.deepEqual(doneItem.suggestedActions, []);
 });
+
+test("Requests Ledger never attaches unrelated PR chips via weak topic match or multi-PR digest replies", () => {
+  const now = Date.parse("2026-12-10T04:50:00.000Z");
+  const ledger = buildOwnerRequestsLedger({
+    messages: [
+      {
+        id: "m-multi-req",
+        role: "user",
+        content: "There's 66 requests that are waiting for me. Can you go through them and see which ones you can take care of?",
+        createdAt: "2026-12-10T04:39:00.000Z"
+      },
+      {
+        id: "m-multi-reply",
+        role: "assistant",
+        content: "I couldn't complete that request: The agent couldn't complete that request.",
+        createdAt: "2026-12-10T04:39:30.000Z"
+      },
+      {
+        id: "m-crm-req",
+        role: "user",
+        content: "What is the status of the CRM stuff that we have? And what's missing in the scope there?",
+        createdAt: "2026-12-10T04:40:00.000Z"
+      },
+      {
+        id: "m-crm-reply",
+        role: "assistant",
+        content: "Active PRs include buildbetter-app/bb-website#380 and buildbetter-app/buildbetter#11022 — checking CRM scope now.",
+        createdAt: "2026-12-10T04:41:00.000Z"
+      }
+    ],
+    state: {
+      threads: [
+        {
+          key: "paseo:t-website-376",
+          title: "Waiting requests review on website",
+          repo: "buildbetter-app/bb-website",
+          state: "waiting-ci",
+          pr: { ref: "buildbetter-app/bb-website#376", state: "OPEN", url: "https://github.com/buildbetter-app/bb-website/pull/376" }
+        },
+        {
+          key: "paseo:t-crm-380",
+          title: "CRM status scope copy update",
+          repo: "buildbetter-app/bb-website",
+          state: "waiting-ci",
+          pr: { ref: "buildbetter-app/bb-website#380", state: "OPEN", url: "https://github.com/buildbetter-app/bb-website/pull/380" }
+        }
+      ],
+      questions: []
+    },
+    now
+  });
+
+  const multi = ledger.items.find((r) => r.summary.includes("66 requests"));
+  assert.ok(multi, "expected 66-requests item");
+  assert.equal(multi.prRef, null, "weak topic overlap must NOT attach unrelated open PR bb-website#376");
+
+  const crm = ledger.items.find((r) => r.summary.includes("CRM stuff"));
+  assert.ok(crm, "expected CRM status item");
+  assert.equal(crm.prRef, null, "multi-PR digest reply + weak topic overlap must NOT attach bb-website#380");
+});

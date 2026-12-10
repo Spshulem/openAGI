@@ -291,6 +291,22 @@ function resolveRepoLeaf(leafOrFull, knownRepos) {
   return matched ?? clean;
 }
 
+function countDistinctPrNumbers(text) {
+  const s = String(text ?? "");
+  if (!s) return 0;
+  const nums = new Set();
+  for (const m of s.matchAll(/https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d+)/gi)) {
+    nums.add(Number(m[1]));
+  }
+  for (const m of s.matchAll(/\b(?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+#(\d{2,6})\b/g)) {
+    nums.add(Number(m[1]));
+  }
+  for (const m of s.matchAll(/\b(?:pr|pull request)\s*#?(\d{2,6})\b/gi)) {
+    nums.add(Number(m[1]));
+  }
+  return nums.size;
+}
+
 function extractPrFromText(text, knownRepos, projectRepo = null, knownPrsByNumber = null) {
   const str = String(text ?? "");
   const urlMatch = str.match(GITHUB_PR_URL_RE);
@@ -684,7 +700,12 @@ export function buildOwnerRequestsLedger({
     // Initial project guess (before thread match) to help resolve bare PR #N
     const initialProj = inferProject(entry.text, entry.replyText, projects, null, null);
     const prFromReq = extractPrFromText(entry.text, knownRepos, initialProj?.repo ?? null, knownPrsByNumber);
-    const prFromReply = extractPrFromText(entry.replyText, knownRepos, initialProj?.repo ?? null, knownPrsByNumber);
+    // Do not scrape a single PR out of a failed reply or a broad multi-PR status digest when the request named no PR.
+    const replyIsFailed = Boolean(entry.replyText && FAILED_HANDOFF_RE.test(entry.replyText));
+    const replyIsMultiPrDigest = !prFromReq.prRef && !prFromReq.prNumber && countDistinctPrNumbers(entry.replyText) >= 2;
+    const prFromReply = (!replyIsFailed && !replyIsMultiPrDigest)
+      ? extractPrFromText(entry.replyText, knownRepos, initialProj?.repo ?? null, knownPrsByNumber)
+      : { prRef: null, prUrl: null, prNumber: null, fromFallback: false };
     const preferReplyPr = Boolean(prFromReq.fromFallback && prFromReply.prRef && !prFromReply.fromFallback);
     let prRef = (preferReplyPr ? prFromReply.prRef : (prFromReq.prRef ?? prFromReply.prRef)) ?? null;
     let prUrl = (preferReplyPr ? prFromReply.prUrl : (prFromReq.prUrl ?? prFromReply.prUrl)) ?? null;
@@ -703,10 +724,9 @@ export function buildOwnerRequestsLedger({
     const matchedThread = threadMatch.thread;
     const matchQuality = threadMatch.quality;
 
-    // Only inherit a thread's PR ref when matched explicitly/by PR/by active work,
-    // or when a topic-matched thread has an OPEN PR (never attach an unrelated MERGED PR via topic guess).
-    const matchedPrState = String(matchedThread?.pr?.state ?? "").toUpperCase();
-    const allowThreadPrInherit = matchQuality !== "topic" || matchedPrState === "OPEN" || matchedPrState === "";
+    // Only inherit a thread's PR ref when matched explicitly, by PR, or via active_work —
+    // NEVER attach an unrelated PR onto a general request from a weak "topic" overlap.
+    const allowThreadPrInherit = matchQuality === "explicit" || matchQuality === "pr" || matchQuality === "active_work";
     if (!prRef && matchedThread?.pr?.ref && allowThreadPrInherit) {
       prRef = matchedThread.pr.ref;
       prUrl = matchedThread.pr.url ?? prUrlForRef(prRef);

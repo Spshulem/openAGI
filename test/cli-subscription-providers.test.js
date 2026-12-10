@@ -7,9 +7,11 @@ import {
   ClaudeCliProvider,
   CodexCliProvider,
   claudeCliStatus,
-  codexCliStatus
+  codexCliStatus,
+  extractCliFailureDetail
 } from "../src/cli-subscription-providers.js";
-import { createModelProvider } from "../src/model-provider.js";
+import { FailoverModelProvider, createModelProvider } from "../src/model-provider.js";
+import { classifyAgentFailure, isTransientProviderError } from "../src/agent-failure.js";
 
 test("claudeCliStatus and codexCliStatus detect host binary and account config safely", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-cli-status-"));
@@ -237,4 +239,89 @@ test("ClaudeCliProvider and CodexCliProvider handle >256KB prompts without overs
   assert.equal(xRes.text, "Codex huge ok");
   assert.ok(codexArgs.every((a) => Buffer.byteLength(String(a), "utf8") < 4096), "no Codex argv entry may exceed 4KB");
   assert.ok(Buffer.byteLength(codexInput, "utf8") >= 560 * 1024, "Codex combined huge prompt must travel over stdin");
+});
+
+test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, retries once, and enables FailoverModelProvider to Claude", async () => {
+  const noisy503Stderr = [
+    '2026-12-10T04:52:38.726Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed',
+    '2026-12-10T04:52:38.728Z  WARN codex_mcp_startup: MCP server unavailable server_name="pixellab" reason="initialization failed"',
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively.",
+    "OpenAI Codex v0.174.0",
+    "--------",
+    "workdir: /tmp/openagi-codex-turn-abc",
+    "model: gpt-6.2-sol",
+    "provider: codex-lb",
+    "approval: never",
+    "sandbox: read-only",
+    "--------",
+    'ERROR: unexpected status 503 Service Unavailable: auth_unavailable: no auth available (providers=codex, model=gpt-6.2-sol; last upstream error: server_is_overloaded: Our servers are currently overloaded. Please try again later.)'
+  ].join("\n");
+
+  const extracted = extractCliFailureDetail({ stderr: noisy503Stderr });
+  assert.equal(extracted.status, 503);
+  assert.match(extracted.detail, /503 Service Unavailable/i);
+  assert.match(extracted.detail, /server_is_overloaded/i);
+  assert.doesNotMatch(extracted.detail, /pixellab/i);
+
+  // 1) Transient retry recovers on attempt 2
+  let retryCalls = 0;
+  const recoveringCodex = new CodexCliProvider({
+    bin: "/fake/codex",
+    model: "gpt-6.2-sol",
+    transientRetries: 1,
+    retryDelayMs: 1,
+    run: async (_bin, args) => {
+      retryCalls += 1;
+      if (retryCalls === 1) {
+        return { code: 1, stdout: "", stderr: noisy503Stderr };
+      }
+      const outIdx = args.indexOf("-o");
+      fs.writeFileSync(args[outIdx + 1], JSON.stringify({ reply: "Recovered on attempt 2", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+  const recovered = await recoveringCodex.generate({ input: "yes 92", messages: [] });
+  assert.equal(retryCalls, 2);
+  assert.equal(recovered.text, "Recovered on attempt 2");
+
+  // 2) Persistent 503 classifies as provider-transient (not agent-error) and fails over to ClaudeCliProvider
+  let persistentCodexCalls = 0;
+  const overloadedCodex = new CodexCliProvider({
+    bin: "/fake/codex",
+    model: "gpt-6.2-sol",
+    transientRetries: 1,
+    retryDelayMs: 1,
+    run: async () => {
+      persistentCodexCalls += 1;
+      return { code: 1, stdout: "", stderr: noisy503Stderr };
+    }
+  });
+  await assert.rejects(
+    () => overloadedCodex.generate({ input: "yes 92", messages: [] }),
+    (err) => {
+      assert.equal(err.status, 503);
+      assert.equal(err.openagiProvider, "codex-cli");
+      assert.equal(isTransientProviderError(err), true);
+      const pub = classifyAgentFailure(err);
+      assert.equal(pub.code, "provider-transient");
+      assert.match(pub.message, /codex-cli, HTTP 503/i);
+      return true;
+    }
+  );
+  assert.equal(persistentCodexCalls, 2);
+
+  const claudeFallback = new ClaudeCliProvider({
+    bin: "/fake/claude",
+    model: "claude-sonnet-5-5",
+    run: async () => ({
+      code: 0,
+      stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "Handled by Claude failover.", tool_calls: [] } }),
+      stderr: ""
+    })
+  });
+  const failover = new FailoverModelProvider(overloadedCodex, [claudeFallback]);
+  const failoverRes = await failover.generate({ input: "yes 92", messages: [] });
+  assert.equal(failoverRes.provider, "claude-cli");
+  assert.equal(failoverRes.failoverFrom, "codex-cli");
+  assert.equal(failoverRes.text, "Handled by Claude failover.");
 });
