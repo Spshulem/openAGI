@@ -100,6 +100,36 @@ final class WatchLinkTests: XCTestCase {
         XCTAssertEqual(watch.choices.map(\.label), ["Do it"], "a clarification to write or a plan to read stays on the iPhone")
     }
 
+    // Spencer: "I can reply, but I don't get the quick actions" on a card
+    // whose agent waits for an answer. Its suggested replies are the quick
+    // actions; they go out as a reply after the same confirmation.
+    func testAnAgentWaitingForAnAnswerOffersItsSuggestedRepliesAsQuickRepliesOnTheWatch() {
+        var card = SupervisorCard(id: "fq_ask", kind: "agent-ask", headline: "Which accent for dark mode?",
+                                  primaryAction: SupervisorCardAction(op: "answer", label: "Do it", value: "do it"),
+                                  secondaryAction: SupervisorCardAction(op: "open_chat", label: "Review & decide"),
+                                  extraActions: [])
+        card.canReply = true
+        card.suggestedReplies = ["Indigo", "  Teal ", "Indigo", "", "do it", "Match the light theme", "A fourth"]
+        let watch = SupervisorWatchCards.card(card)
+        XCTAssertEqual(watch.choices.map(\.label), ["Do it"])
+        XCTAssertEqual(watch.quickReplies, ["Indigo", "Teal", "Match the light theme"],
+                       "trimmed, de-duplicated, not repeating a choice, at most three")
+        let action = watch.replyAction(watch.quickReplies![0], origin: .watch)
+        guard case let .card(op, value) = action.kind else { return XCTFail("a quick reply is a card reply") }
+        XCTAssertEqual(op, "reply")
+        XCTAssertEqual(value, "Indigo", "the exact suggested text goes out, after the same confirmation")
+
+        card.canReply = false
+        XCTAssertNil(SupervisorWatchCards.card(card).quickReplies, "no reply, no quick replies")
+    }
+
+    func testAWatchCardFromAnOlderIPhoneWithoutQuickRepliesStillDecodes() throws {
+        let json = #"{"id":"fq_old","headline":"Merge?","recipient":"Supervisor","choices":[],"items":[],"canReply":true,"risky":false}"#
+        let card = try JSONDecoder().decode(SupervisorWatchCard.self, from: Data(json.utf8))
+        XCTAssertNil(card.quickReplies)
+        XCTAssertTrue(card.canReply)
+    }
+
     func testAnswersDifferingOnlyInCaseBothReachTheWatch() {
         let card = SupervisorCard(id: "fq_branch", kind: "decision", headline: "Which branch?",
                                   primaryAction: SupervisorCardAction(op: "answer", label: "delete Feature", value: "delete Feature"),

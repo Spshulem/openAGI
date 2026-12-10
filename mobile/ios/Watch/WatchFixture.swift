@@ -3,7 +3,7 @@ import SupervisorChannelsKit
 import SwiftUI
 
 /// Synthetic data for screenshots and UI tests (`--ui-watch-fixture`), and
-/// `--ui-watch-screen=<home|card|items|confirm|talk|outbox|catchup>` to open
+/// `--ui-watch-screen=<home|card|ask|items|confirm|talk|outbox|catchup>` to open
 /// one screen directly. Never used without the launch argument.
 @MainActor
 enum WatchFixture {
@@ -12,6 +12,11 @@ enum WatchFixture {
         project: "fixture", prRef: "fixture/repo#12", headSha: "abc1234def", recommendation: "Merge", recipient: "Fixture docs session",
         choices: [.init(label: "Merge", op: "merge", value: "merge", recommended: true), .init(label: "Hold", op: "defer", value: "hold")],
         canReply: true)
+    /// An agent waiting on an answer: no decision choices, only quick replies.
+    static let ask = SupervisorWatchCard(
+        id: "fq_fixture_ask", revision: "a1b2c3d4e5f60708", headline: "Which accent for dark mode?",
+        detail: "The agent is waiting for your answer before it can continue.", project: "fixture",
+        recipient: "Fixture design session", canReply: true, quickReplies: ["Indigo", "Teal", "Match the light theme"])
     static let items = SupervisorWatchCard(
         id: "fq_fixture_items", revision: "fedcba9876543210", headline: "Release plan: 2 questions", project: "fixture", recipient: "Fixture release session",
         items: [.init(itemId: "q1", question: "Use the staging bucket?", choices: ["Yes", "No"], recommendation: "Yes", status: "delivered"),
@@ -38,7 +43,7 @@ enum WatchFixture {
         outbox.enqueue(stale)
         outbox.apply(stale.id, state: .notSent(reason: "answered", detail: "Those questions were already answered. Nothing was sent."))
         store.loadFixture(
-            snapshot: SupervisorWatchSnapshot(generatedAt: Date().addingTimeInterval(-120), hubReachable: true, cards: [merge, items], catchUp: catchUp),
+            snapshot: SupervisorWatchSnapshot(generatedAt: Date().addingTimeInterval(-120), hubReachable: true, cards: [merge, ask, items], catchUp: catchUp),
             outbox: outbox,
             transcripts: ["rec-fixture": .ready("What does that unblock?")])
     }
@@ -56,6 +61,7 @@ enum WatchFixture {
               let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-watch-screen=") }) else { return nil }
         switch String(arg.dropFirst("--ui-watch-screen=".count)) {
         case "card": return AnyView(WatchCardView(cardId: merge.id))
+        case "ask": return AnyView(WatchCardView(cardId: ask.id))
         case "items": return AnyView(WatchCardView(cardId: items.id))
         case "confirm": return AnyView(WatchConfirmView(action: merge.action(for: merge.choices[0], origin: .watch), onClose: {}))
         case "talk": return AnyView(WatchTalkView())
