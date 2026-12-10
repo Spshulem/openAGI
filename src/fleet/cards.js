@@ -220,15 +220,17 @@ function ownerActionHeadline(question, { kind = null } = {}) {
   const source = itemQuestion || `${title ?? ""} ${body ?? ""}`.trim();
   if (!source) return "Review this decision";
 
-  // Preserve a specific question title (e.g. "BuildBetter workspace: approve desktop release",
-  // "BuildBetter #11142: provide Windows QA access") instead of downgrading it to a generic
-  // label like "Approve deployment & QA" or "Sign in to the requested portals".
+  // Preserve a specific project/PR-scoped question title (e.g.
+  // "BuildBetter workspace: approve desktop release", "BuildBetter #11142: provide Windows QA access")
+  // instead of downgrading it to a generic label like "Approve deployment & QA" or
+  // "Sign in to the requested portals". Still rewrite completed-status or unscoped titles.
   const specificCandidate = (itemQuestion || title || "")
     .replace(/^(?:please|can you|could you|would you)\s+/i, "")
     .replace(/\s*\(\d+\s+open\)\s*$/i, "")
     .replace(/^(?:question\s+\d+|needs? your (?:call|decision))[: -]*/i, "")
     .trim();
-  if (specificCandidate && !GENERIC_QUESTION_TITLE_RE.test(specificCandidate)) {
+  const isProjectOrPrScoped = kind !== "completed" && (/:/.test(specificCandidate) || /#\d+\b/.test(specificCandidate));
+  if (specificCandidate && isProjectOrPrScoped && !GENERIC_QUESTION_TITLE_RE.test(specificCandidate)) {
     return clampText(specificCandidate, 120);
   }
 
