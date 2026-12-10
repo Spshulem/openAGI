@@ -129,7 +129,7 @@ export const DEFAULTS = Object.freeze({
   // wedged/stuck turn (prevents 15-16h hangs when the host daemon stays up).
   liveServerStallMs: 2 * 60 * MIN,
   // Maximum age of an idle declarative blocker/snag that Supervisor auto-unblocks.
-  snagMaxAgeMs: 24 * 60 * MIN,
+  snagMaxAgeMs: 7 * 24 * 60 * MIN,
   // An idle-report nudge only for a turn that stopped within this long.
   idleReportMaxAgeMs: 6 * 60 * MIN,
   gateBlockedEscalateMs: 30 * MIN,
