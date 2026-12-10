@@ -1361,6 +1361,11 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var chatgptSignedIn = false
   @Published private(set) var anthropicConfigured = false
   @Published private(set) var isSwitchingModel = false
+  @Published private(set) var reasoningEffort: String? = nil
+  @Published private(set) var reasoningEffortOptions: [String] = ["low", "medium", "high", "xhigh"]
+  @Published private(set) var reasoningEffortSupported: Bool = true
+  @Published private(set) var reasoningEffortUnavailableReason: String? = nil
+  @Published private(set) var isUpdatingReasoningEffort = false
   @Published private(set) var budgetStatus: MacBudgetStatus? = nil
   @Published private(set) var isUpdatingBudget = false
   @Published private(set) var lastError: String? = nil
@@ -1975,6 +1980,7 @@ final class SharedSupervisorClient: ObservableObject {
       group.addTask { await self.refreshMessages() }
       group.addTask { await self.refreshTasks() }
       group.addTask { await self.refreshModelSettings() }
+      group.addTask { await self.refreshReasoningEffort() }
       group.addTask { await self.refreshBudget() }
     }
   }
@@ -2079,8 +2085,112 @@ final class SharedSupervisorClient: ObservableObject {
       if activeProvider == nil { activeProvider = preference }
       if activeModelId == nil, let modelId { activeModelId = modelId }
       lastError = nil
+      await refreshReasoningEffort()
     } catch {
       lastError = error.localizedDescription
+    }
+  }
+
+  private struct SupervisorReasoningEffortResponse: Decodable {
+    let supported: Bool?
+    let options: [String]?
+    let effort: String?
+    let sessionOverride: String?
+    let effective: String?
+    let configuredDefault: String?
+    let unavailableReason: String?
+    let reason: String?
+
+    var resolvedEffort: String? {
+      let candidates: [String?] = [effort, sessionOverride, effective, configuredDefault]
+      for candidate in candidates {
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { continue }
+        let lower = trimmed.lowercased()
+        if lower == "provider default" || lower == "default" || lower == "none" { continue }
+        return lower
+      }
+      return nil
+    }
+  }
+
+  private nonisolated static let defaultReasoningEffortOptions: [String] = ["low", "medium", "high", "xhigh"]
+
+  private nonisolated static func isLikelyReasoningCapable(modelId: String?, provider: String?) -> Bool {
+    let m = (modelId ?? "").lowercased()
+    let p = (provider ?? "").lowercased()
+    if m.contains("gpt-5") || m.contains("gpt-6") || m.contains("o1") || m.contains("o3") || m.contains("o4") { return true }
+    if m.contains("claude") || m.contains("opus") || m.contains("sonnet") { return true }
+    if p == "openai" || p == "codex-cli" || p == "chatgpt" || p == "anthropic" || p == "claude-cli" || p.isEmpty { return true }
+    return true
+  }
+
+  func refreshReasoningEffort() async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/reasoning-effort"))
+    authed(&req)
+    req.timeoutInterval = 8
+    do {
+      let (data, response) = try await session.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if (200..<300).contains(code),
+         let decoded = try? JSONDecoder().decode(SupervisorReasoningEffortResponse.self, from: data) {
+        reasoningEffort = decoded.resolvedEffort
+        if let opts = decoded.options, !opts.isEmpty {
+          reasoningEffortOptions = opts
+        } else {
+          reasoningEffortOptions = Self.defaultReasoningEffortOptions
+        }
+        reasoningEffortSupported = decoded.supported ?? Self.isLikelyReasoningCapable(modelId: activeModelId, provider: activeProvider)
+        reasoningEffortUnavailableReason = decoded.unavailableReason ?? decoded.reason
+        return
+      }
+      if code == 404 || code == 405 {
+        reasoningEffortOptions = Self.defaultReasoningEffortOptions
+        reasoningEffortSupported = Self.isLikelyReasoningCapable(modelId: activeModelId, provider: activeProvider)
+        reasoningEffortUnavailableReason = nil
+      }
+    } catch {
+      // Non-fatal on older Hubs or while daemon restarts.
+      if reasoningEffortOptions.isEmpty {
+        reasoningEffortOptions = Self.defaultReasoningEffortOptions
+      }
+    }
+  }
+
+  @discardableResult
+  func setReasoningEffort(_ effort: String) async -> Bool {
+    let clean = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !clean.isEmpty, !isUpdatingReasoningEffort else { return false }
+    isUpdatingReasoningEffort = true
+    defer { isUpdatingReasoningEffort = false }
+
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/conversations/supervisor/reasoning-effort"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["effort": clean])
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      if let decoded = try? JSONDecoder().decode(SupervisorReasoningEffortResponse.self, from: data) {
+        reasoningEffort = decoded.resolvedEffort ?? clean
+        if let opts = decoded.options, !opts.isEmpty {
+          reasoningEffortOptions = opts
+        }
+        reasoningEffortSupported = decoded.supported ?? true
+        reasoningEffortUnavailableReason = decoded.unavailableReason ?? decoded.reason
+      } else {
+        reasoningEffort = clean
+      }
+      lastError = nil
+      return true
+    } catch {
+      lastError = error.localizedDescription
+      return false
     }
   }
 
@@ -2163,23 +2273,133 @@ final class SharedSupervisorClient: ObservableObject {
     return false
   }
 
+  private nonisolated static func isOptimisticLocalId(_ id: String) -> Bool {
+    id.hasPrefix("local_") || id.hasPrefix("local_parallel_")
+  }
+
+  private nonisolated static func trimmedMessageText(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private nonisolated static func parseMessageDate(_ raw: String?) -> Date? {
+    guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+    let frac = ISO8601DateFormatter()
+    frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = frac.date(from: s) { return d }
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return plain.date(from: s)
+  }
+
+  private nonisolated static func requestDedupeKey(for msg: SyncedSupervisorMessage) -> String? {
+    guard let raw = msg.requestId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    return "\(msg.role.lowercased())::\(raw)"
+  }
+
   /// Merges the latest server page onto an already-expanded transcript so
-  /// background refreshes keep earlier pages loaded via `loadEarlierMessages`.
+  /// background refreshes keep earlier pages loaded via `loadEarlierMessages`,
+  /// while strictly stripping superseded optimistic `local_*` / `local_parallel_*`
+  /// bubbles and deduplicating by `id` and `(role, requestId)`.
   nonisolated static func mergeLatestHistoryPage(
     existing: [SyncedSupervisorMessage],
     latestPage: [SyncedSupervisorMessage],
     preserveOlder: Bool
   ) -> [SyncedSupervisorMessage] {
-    guard preserveOlder, !existing.isEmpty else { return latestPage }
-    guard let firstLatest = latestPage.first else { return existing }
-    let latestIds = Set(latestPage.map(\.id))
-    let prefix: [SyncedSupervisorMessage]
-    if let overlapIdx = existing.firstIndex(where: { $0.id == firstLatest.id }) {
-      prefix = existing[..<overlapIdx].filter { !latestIds.contains($0.id) }
-    } else {
-      prefix = existing.filter { !latestIds.contains($0.id) }
+    let confirmedLatest = latestPage.filter { !isOptimisticLocalId($0.id) }
+    var latestRequestKeys = Set<String>()
+    for msg in confirmedLatest {
+      if let key = requestDedupeKey(for: msg) {
+        latestRequestKeys.insert(key)
+      }
     }
-    return prefix + latestPage
+    let latestUserMessages = confirmedLatest.filter { $0.role == "user" }
+    let latestTailUserTexts = Set(
+      confirmedLatest
+        .suffix(12)
+        .filter { $0.role == "user" }
+        .map { trimmedMessageText($0.text) }
+        .filter { !$0.isEmpty }
+    )
+    let latestAssistantTexts = Set(
+      confirmedLatest
+        .suffix(12)
+        .filter { $0.role == "assistant" }
+        .map { trimmedMessageText($0.text) }
+        .filter { !$0.isEmpty }
+    )
+
+    func isSupersededOptimistic(_ msg: SyncedSupervisorMessage) -> Bool {
+      guard isOptimisticLocalId(msg.id) else { return false }
+      if let reqKey = requestDedupeKey(for: msg), latestRequestKeys.contains(reqKey) {
+        return true
+      }
+      let norm = trimmedMessageText(msg.text)
+      guard !norm.isEmpty else { return false }
+      if msg.role == "user" {
+        if latestTailUserTexts.contains(norm) { return true }
+        let msgDate = parseMessageDate(msg.at)
+        for srv in latestUserMessages where trimmedMessageText(srv.text) == norm {
+          if let d1 = msgDate, let d2 = parseMessageDate(srv.at) {
+            if abs(d1.timeIntervalSince(d2)) <= 300 { return true }
+          } else {
+            return true
+          }
+        }
+      } else if msg.role == "assistant", msg.id.hasPrefix("local_reply_") {
+        if latestAssistantTexts.contains(norm) { return true }
+      }
+      return false
+    }
+
+    let rawMerged: [SyncedSupervisorMessage]
+    if preserveOlder, !existing.isEmpty {
+      if let firstLatest = latestPage.first {
+        let latestIds = Set(latestPage.map(\.id))
+        let cleanedExisting = existing.filter { !isSupersededOptimistic($0) }
+        let prefix: [SyncedSupervisorMessage]
+        if let overlapIdx = cleanedExisting.firstIndex(where: { $0.id == firstLatest.id }) {
+          prefix = cleanedExisting[..<overlapIdx].filter { !latestIds.contains($0.id) }
+        } else {
+          prefix = cleanedExisting.filter { !latestIds.contains($0.id) }
+        }
+        rawMerged = prefix + latestPage
+      } else {
+        rawMerged = existing
+      }
+    } else {
+      rawMerged = latestPage
+    }
+
+    // Final deduplication pass: deduplicate by `id` AND by non-nil `(role, requestId)`,
+    // always preferring confirmed server messages over optimistic `local_*` bubbles.
+    var confirmedReqKeysInMerged = Set<String>()
+    for msg in rawMerged where !isOptimisticLocalId(msg.id) {
+      if let key = requestDedupeKey(for: msg) {
+        confirmedReqKeysInMerged.insert(key)
+      }
+    }
+
+    var seenIds = Set<String>()
+    var seenReqKeys = Set<String>()
+    var deduped: [SyncedSupervisorMessage] = []
+    deduped.reserveCapacity(rawMerged.count)
+
+    for msg in rawMerged {
+      if !seenIds.insert(msg.id).inserted { continue }
+      if let reqKey = requestDedupeKey(for: msg) {
+        if isOptimisticLocalId(msg.id) && confirmedReqKeysInMerged.contains(reqKey) {
+          continue
+        }
+        if !seenReqKeys.insert(reqKey).inserted {
+          continue
+        }
+      }
+      deduped.append(msg)
+    }
+
+    return deduped
   }
 
   /// Client/validation 4xx responses prove the hub answered and must never
@@ -2576,7 +2796,8 @@ final class SharedSupervisorClient: ObservableObject {
       sourceName: "Mac",
       sourceNodeId: nil,
       attachments: nil,
-      localThumbnailData: attachments.map(\.previewData)
+      localThumbnailData: attachments.map(\.previewData),
+      requestId: requestId
     )
     messages.append(optimistic)
 

@@ -301,7 +301,11 @@ struct SupervisorWorkspaceView: View {
   }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
-  @State private var isInspectorOpen: Bool = false
+  @State private var isInspectorOpen: Bool = true
+  @State private var rightRailTab: SupervisorRightRailTab = .requests
+  @State private var rightRailInspectedProjectId: String? = nil
+  @State private var selectedBoardProjectId: String? = nil
+  @State private var previousChannelWasProjects: Bool = false
   @State private var selectedTaskStateFilter: SupervisorBoardTaskState = .all
   @State private var activeLabelFilters: Set<String> = []
   @State private var composerMode: WorkspaceComposerMode = .chat
@@ -336,18 +340,7 @@ struct SupervisorWorkspaceView: View {
   @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
   @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
   @State private var cachedThreadsByKey: [String: FleetThread] = [:]
-  @State private var cachedProjectsSummary: ProjectsBoardSummary = ProjectsBoardSummary(
-    pinnedProjects: 0,
-    activeProjects: 0,
-    totalProjects: 0,
-    runningAgents: 0,
-    waitingCI: 0,
-    needsYouDecisions: 0,
-    needsYouProjects: 0,
-    blockedOrStalled: 0,
-    isUsingPortfolioAPI: false,
-    snapshotAt: nil
-  )
+  @State private var cachedProjectsSummary: ProjectsBoardSummary = .empty
 
   private var pulseCacheKey: String {
     SupervisorChatPulseCalculator.cacheKey(
@@ -495,8 +488,14 @@ struct SupervisorWorkspaceView: View {
     )
   }
 
+  /// Single canonical live running/waiting-CI count shared across the top bar pill,
+  /// sidebar Supervisor badge, and Projects Status Board.
+  private var liveCounts: FleetLiveCount.Snapshot {
+    FleetLiveCount.compute(threads: fleet.threads, portfolio: fleet.portfolio)
+  }
+
   private var runningCount: Int {
-    fleet.threads.filter { $0.state == "running" }.count
+    liveCounts.running
   }
 
   private var decisionItems: [SupervisorDecisionItem] {
@@ -746,10 +745,11 @@ struct SupervisorWorkspaceView: View {
     case .projects:
       let s = cachedProjectsSummary
       var parts: [String] = []
-      if s.pinnedProjects > 0 { parts.append("\(s.pinnedProjects) pinned") }
-      parts.append("\(s.totalProjects) project\(s.totalProjects == 1 ? "" : "s")")
+      if s.waitingOnYouProjects > 0 { parts.append("\(s.waitingOnYouProjects) waiting on you") }
+      if s.movingForwardProjects > 0 { parts.append("\(s.movingForwardProjects) moving forward") }
       if s.runningAgents > 0 { parts.append("\(s.runningAgents) running") }
-      if s.needsYouDecisions > 0 { parts.append("\(s.needsYouDecisions) needs you") }
+      if s.doneProjects > 0 { parts.append("\(s.doneProjects) done") }
+      if parts.isEmpty { parts.append("\(s.totalProjects) project\(s.totalProjects == 1 ? "" : "s")") }
       return parts.joined(separator: " · ")
     case .tasks:
       return "\(supervisor.tasks.count) open task\(supervisor.tasks.count == 1 ? "" : "s") · \(supervisor.allTasks.count) total"
@@ -937,6 +937,17 @@ struct SupervisorWorkspaceView: View {
     inspectorSelection = list[nextIdx]
   }
 
+  private var showsRightPanel: Bool {
+    guard isInspectorOpen else { return false }
+    if activeChannel == .projects {
+      return selectedBoardProjectId != nil || inspectorSelection != nil
+    }
+    if activeChannel == .codingWorkspace {
+      return inspectorSelection != nil
+    }
+    return true
+  }
+
   var body: some View {
     HStack(spacing: 0) {
       if sidebarVisible {
@@ -950,12 +961,12 @@ struct SupervisorWorkspaceView: View {
       detailStage
         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-      if isInspectorOpen {
+      if showsRightPanel {
         Rectangle()
           .fill(appearance.edge)
           .frame(width: 0.5)
         inspectorPane
-          .frame(width: 360)
+          .frame(width: 372)
       }
     }
     .background(appearance.canvas)
@@ -966,6 +977,7 @@ struct SupervisorWorkspaceView: View {
       await fleet.refresh()
       await fleet.loadHierarchy()
       await fleet.fetchPortfolio()
+      await fleet.fetchOwnerRequests()
       await approvals.refresh()
       await infraStore.refreshNodes()
       await infraStore.refreshCron()
@@ -1011,9 +1023,24 @@ struct SupervisorWorkspaceView: View {
     .onChange(of: pinnedAgentKeysRaw) { _, _ in
       syncPinnedDetailKeys()
     }
-    .onChange(of: activeChannel) { _, _ in
+    .onChange(of: activeChannel) { oldChannel, nextChannel in
       dictation.stop()
       syncPinnedDetailKeys()
+      if oldChannel == .projects {
+        switch nextChannel {
+        case .project, .subchannel, .agentChat:
+          previousChannelWasProjects = true
+        default:
+          previousChannelWasProjects = false
+        }
+      } else {
+        switch nextChannel {
+        case .projects, .general, .needsYou, .tasks, .sessions, .codingWorkspace, .activity, .hosts, .schedules:
+          previousChannelWasProjects = false
+        case .project, .subchannel, .agentChat:
+          break
+        }
+      }
     }
     .onChange(of: nav.requestedQuestionID, initial: true) { _, id in
       guard let id else { return }
@@ -1238,8 +1265,8 @@ struct SupervisorWorkspaceView: View {
               }
 
               let projSummary = cachedProjectsSummary
-              let projBadgeText: String? = projSummary.needsYouProjects > 0
-                ? "\(projSummary.needsYouProjects)"
+              let projBadgeText: String? = projSummary.waitingOnYouProjects > 0
+                ? "\(projSummary.waitingOnYouProjects)"
                 : (projSummary.pinnedProjects > 0
                   ? "\(projSummary.pinnedProjects)"
                   : (projSummary.totalProjects > 0 ? "\(projSummary.totalProjects)" : nil))
@@ -1247,7 +1274,7 @@ struct SupervisorWorkspaceView: View {
                 title: "Projects",
                 systemImage: "square.grid.2x2",
                 trailingText: projBadgeText,
-                trailingTone: projSummary.needsYouProjects > 0 ? .warnPill : .muted,
+                trailingTone: projSummary.waitingOnYouProjects > 0 ? .warnPill : .muted,
                 isActive: activeSidebarRowID == "nav:projects"
               ) {
                 nav.selectedChannel = .projects
@@ -2475,7 +2502,14 @@ struct SupervisorWorkspaceView: View {
                   case .projects:
                     ProjectsStatusBoardView(
                       fleet: fleet,
+                      selectedProjectId: selectedBoardProjectId,
+                      onSelectProject: { projectId in
+                        selectedBoardProjectId = projectId
+                        inspectorSelection = nil
+                        isInspectorOpen = true
+                      },
                       onOpenProject: { projectName in
+                        previousChannelWasProjects = true
                         nav.selectedChannel = .project(projectName)
                       },
                       onOpenNeedsYou: { questionId in
@@ -2485,6 +2519,7 @@ struct SupervisorWorkspaceView: View {
                         }
                       },
                       onOpenThread: { threadKey in
+                        previousChannelWasProjects = true
                         nav.selectedChannel = .agentChat(threadKey)
                       },
                       onAskSupervisorForBrief: { prompt in
@@ -2659,7 +2694,7 @@ struct SupervisorWorkspaceView: View {
         .foregroundStyle(activeWatchCount > 0 ? appearance.accent : appearance.inkSecondary)
       }
       .buttonStyle(.plain)
-      .help("\(activeWatchCount) active threads · \(waitingTotal) waiting · \(sessionBriefs.count) total tracked sessions")
+      .help("\(liveCounts.running) running · \(liveCounts.waitingCI) waiting CI · \(waitingTotal) waiting · \(sessionBriefs.count) total tracked sessions")
       .popover(isPresented: $showBackgroundWatchesPopover, arrowEdge: .bottom) {
         backgroundWatchesPopoverView
       }
@@ -2703,19 +2738,39 @@ struct SupervisorWorkspaceView: View {
           await fleet.scan()
           await fleet.loadHierarchy()
           await fleet.fetchPortfolio()
+          await fleet.fetchOwnerRequests()
         }
       }
       .disabled(fleet.scanning)
 
       WorkspaceHeaderIconButton(
         systemImage: "sidebar.trailing",
-        isActive: isInspectorOpen,
-        help: "Toggle Thread Inspector"
+        isActive: showsRightPanel,
+        help: activeChannel == .general ? "Toggle Requests & Projects Rail" : "Toggle Inspector"
       ) {
-        if inspectorSelection == nil, let first = orderedInspectorSelections.first {
-          inspectorSelection = first
+        if activeChannel == .general {
+          isInspectorOpen.toggle()
+        } else if activeChannel == .projects {
+          if showsRightPanel {
+            selectedBoardProjectId = nil
+            inspectorSelection = nil
+            isInspectorOpen = false
+          } else {
+            let firstProj = ProjectsBoardBuilder.build(
+              portfolio: fleet.portfolio,
+              hierarchyProjects: fleet.hierarchyProjects,
+              threads: fleet.threads,
+              questions: fleet.questions
+            ).items.first?.id
+            selectedBoardProjectId = selectedBoardProjectId ?? firstProj
+            isInspectorOpen = true
+          }
+        } else {
+          if inspectorSelection == nil, let first = orderedInspectorSelections.first {
+            inspectorSelection = first
+          }
+          isInspectorOpen.toggle()
         }
-        isInspectorOpen.toggle()
       }
 
       headerMoreMenu
@@ -2737,6 +2792,9 @@ struct SupervisorWorkspaceView: View {
       let sessionTitle = agentDisplayName(for: threadKey)
       let branchOrHost = detail?.branch ?? displayHostLabel(thread?.host ?? brief?.host)
       HStack(spacing: 6) {
+        if previousChannelWasProjects {
+          backToProjectsBreadcrumbButton
+        }
         if let projectLabel {
           Button {
             nav.selectedChannel = .project(projectLabel)
@@ -2783,6 +2841,9 @@ struct SupervisorWorkspaceView: View {
     case let .project(name):
       let count = SupervisorChannelGrouping.filterSessions(sessionBriefs, project: name).count
       HStack(spacing: 6) {
+        if previousChannelWasProjects {
+          backToProjectsBreadcrumbButton
+        }
         Text("#")
           .font(.system(size: 12.5, design: .monospaced))
           .foregroundStyle(appearance.muted)
@@ -2798,6 +2859,9 @@ struct SupervisorWorkspaceView: View {
     case let .subchannel(project, sub):
       let leaf = sub.split(separator: "/").dropFirst().joined(separator: "/")
       HStack(spacing: 6) {
+        if previousChannelWasProjects {
+          backToProjectsBreadcrumbButton
+        }
         Button {
           nav.selectedChannel = .project(project)
         } label: {
@@ -2833,59 +2897,177 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  private var backToProjectsBreadcrumbButton: some View {
+    Button {
+      previousChannelWasProjects = false
+      nav.selectedChannel = .projects
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: "chevron.left")
+          .font(.system(size: 9.5, weight: .semibold))
+        Text("Projects")
+          .font(.system(size: 11.5, weight: .medium))
+      }
+      .foregroundStyle(appearance.inkSecondary)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 3)
+      .background(appearance.surface, in: Capsule())
+      .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .fixedSize(horizontal: true, vertical: false)
+    .help("Back to Projects Status Board")
+  }
+
+  private func sendSupervisorMessageAboutProject(projectName: String, text: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let scoped = trimmed.localizedCaseInsensitiveContains(projectName)
+      ? trimmed
+      : "[Project: #\(projectName)] \(trimmed)"
+    Task {
+      _ = await supervisor.sendMessage(
+        scoped,
+        attachments: [],
+        override: nil,
+        parallel: parallelDefault
+      )
+      await fleet.fetchOwnerRequests()
+    }
+  }
+
+  private var selectedBoardProjectItem: ProjectBoardItem? {
+    guard let projId = selectedBoardProjectId else { return nil }
+    return ProjectsBoardBuilder.build(
+      portfolio: fleet.portfolio,
+      hierarchyProjects: fleet.hierarchyProjects,
+      threads: fleet.threads,
+      questions: fleet.questions
+    ).items.first { $0.id == projId }
+  }
+
   private var inspectorPane: some View {
     Group {
-      if let selection = inspectorSelection {
+      if activeChannel == .projects, let projectItem = selectedBoardProjectItem {
+        ProjectDetailInspectorView(
+          item: projectItem,
+          fleet: fleet,
+          onClose: { selectedBoardProjectId = nil },
+          onOpenProject: { name in
+            previousChannelWasProjects = true
+            nav.selectedChannel = .project(name)
+          },
+          onOpenThread: { tk in
+            previousChannelWasProjects = true
+            nav.selectedChannel = .agentChat(tk)
+          },
+          onMessageSupervisor: { projName, text in
+            sendSupervisorMessageAboutProject(projectName: projName, text: text)
+          }
+        )
+      } else if let selection = inspectorSelection {
         let list = orderedInspectorSelections
         let idx = list.firstIndex(of: selection)
-        SupervisorThreadInspectorView(
-          selection: selection,
-          fleet: fleet,
-          supervisor: supervisor,
-          activeLabelFilters: $activeLabelFilters,
-          canStepBackward: (idx ?? 0) > 0,
-          canStepForward: idx.map { $0 + 1 < list.count } ?? (!list.isEmpty),
-          onStep: { delta in stepInspector(delta) },
-          onClose: { isInspectorOpen = false },
-          onOpenQuestionInChat: { q in
-            SupervisorOnCall.shared.selectTarget(q)
-            composerMode = .chat
-            composerText = "About \"\(q.title)\": "
-            if activeChannel.showsSupervisorBottomDock {
-              inlineChatOpen = true
-              composerFocused = true
-            } else {
-              nav.selectedChannel = .general
-              Task { @MainActor in
+        VStack(spacing: 0) {
+          if activeChannel == .general {
+            HStack(spacing: 6) {
+              Button {
+                inspectorSelection = nil
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .semibold))
+                  Text("Back to \(rightRailTab.title)")
+                    .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(appearance.inkSecondary)
+              }
+              .buttonStyle(.plain)
+              Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Rectangle().fill(appearance.edge).frame(height: 0.5)
+          }
+          SupervisorThreadInspectorView(
+            selection: selection,
+            fleet: fleet,
+            supervisor: supervisor,
+            activeLabelFilters: $activeLabelFilters,
+            canStepBackward: (idx ?? 0) > 0,
+            canStepForward: idx.map { $0 + 1 < list.count } ?? (!list.isEmpty),
+            onStep: { delta in stepInspector(delta) },
+            onClose: {
+              if activeChannel == .general {
+                inspectorSelection = nil
+              } else {
+                isInspectorOpen = false
+              }
+            },
+            onOpenQuestionInChat: { q in
+              SupervisorOnCall.shared.selectTarget(q)
+              composerMode = .chat
+              composerText = "About \"\(q.title)\": "
+              if activeChannel.showsSupervisorBottomDock {
+                inlineChatOpen = true
                 composerFocused = true
+              } else {
+                nav.selectedChannel = .general
+                Task { @MainActor in
+                  composerFocused = true
+                }
               }
-            }
-          },
-          onClaimTask: { task in
-            Task {
-              claimingTaskIDs.insert(task.id)
-              defer { claimingTaskIDs.remove(task.id) }
-              if let tk = await supervisor.claimTaskInPaseo(task) {
-                openInspector(.session(tk))
+            },
+            onClaimTask: { task in
+              Task {
+                claimingTaskIDs.insert(task.id)
+                defer { claimingTaskIDs.remove(task.id) }
+                if let tk = await supervisor.claimTaskInPaseo(task) {
+                  openInspector(.session(tk))
+                }
               }
+            },
+            onPromoteSessionToTask: { thread in
+              let proj = SupervisorChannelGrouping.normalizeProject(repo: thread.repo, workspace: thread.workspace, cwd: thread.cwd)
+              Task {
+                await supervisor.createBoardTask(
+                  title: "Follow up: \(thread.name)",
+                  description: thread.lastAgentText ?? "",
+                  project: proj,
+                  subchannel: thread.subchannel,
+                  labels: thread.labels,
+                  startSession: false
+                )
+              }
+            },
+            onOpenFullChat: { key in
+              nav.selectedChannel = .agentChat(key)
+              isInspectorOpen = false
             }
+          )
+        }
+      } else if activeChannel == .general {
+        SupervisorRightRailView(
+          fleet: fleet,
+          selectedTab: $rightRailTab,
+          inspectedProjectId: $rightRailInspectedProjectId,
+          onClose: { isInspectorOpen = false },
+          onJumpToMessage: { msgId in
+            jumpToSupervisorMessage(msgId)
           },
-          onPromoteSessionToTask: { thread in
-            let proj = SupervisorChannelGrouping.normalizeProject(repo: thread.repo, workspace: thread.workspace, cwd: thread.cwd)
-            Task {
-              await supervisor.createBoardTask(
-                title: "Follow up: \(thread.name)",
-                description: thread.lastAgentText ?? "",
-                project: proj,
-                subchannel: thread.subchannel,
-                labels: thread.labels,
-                startSession: false
-              )
-            }
+          onOpenThread: { tk in
+            nav.selectedChannel = .agentChat(tk)
           },
-          onOpenFullChat: { key in
-            nav.selectedChannel = .agentChat(key)
-            isInspectorOpen = false
+          onOpenProjectChannel: { name in
+            nav.selectedChannel = .project(name)
+          },
+          onOpenProjectsBoard: { projId in
+            selectedBoardProjectId = projId
+            nav.selectedChannel = .projects
+          },
+          onMessageSupervisorAboutProject: { projName, text in
+            sendSupervisorMessageAboutProject(projectName: projName, text: text)
           }
         )
       } else {
@@ -2895,94 +3077,99 @@ struct SupervisorWorkspaceView: View {
     .background(appearance.sidebarBg)
   }
 
+  @ViewBuilder
+  private var supervisorModelMenuContent: some View {
+    if supervisor.claudeCliAvailable || supervisor.codexCliAvailable || supervisor.chatgptSignedIn {
+      Section("Accounts (Pass-Through)") {
+        if supervisor.claudeCliAvailable {
+          ForEach(MacModelOption.curatedClaude) { option in
+            Button {
+              Task {
+                await supervisor.selectModelPreference(
+                  preference: "claude-cli",
+                  modelField: "claudeCliModel",
+                  modelId: option.id
+                )
+              }
+            } label: {
+              if supervisor.activeProvider == "claude-cli" && supervisor.activeModelId == option.id {
+                Label("Claude Account · \(option.label)", systemImage: "checkmark")
+              } else {
+                Text("Claude Account · \(option.label)")
+              }
+            }
+          }
+        }
+        if supervisor.codexCliAvailable {
+          Button {
+            Task {
+              await supervisor.selectModelPreference(
+                preference: "codex-cli",
+                modelField: "codexCliModel",
+                modelId: "gpt-6.2-sol"
+              )
+            }
+          } label: {
+            if supervisor.activeProvider == "codex-cli" {
+              Label("Codex Account · GPT-5.4", systemImage: "checkmark")
+            } else {
+              Text("Codex Account · GPT-5.4")
+            }
+          }
+        }
+        if supervisor.chatgptSignedIn {
+          Button {
+            Task { await supervisor.selectModelPreference(preference: "chatgpt") }
+          } label: {
+            if supervisor.activeProvider == "chatgpt" {
+              Label("ChatGPT Plan", systemImage: "checkmark")
+            } else {
+              Text("ChatGPT Plan")
+            }
+          }
+        }
+      }
+    }
+    Section("OpenAI API") {
+      ForEach(MacModelOption.curatedOpenAI) { option in
+        Button {
+          Task { await supervisor.selectOpenAIModel(option.id) }
+        } label: {
+          if supervisor.activeProvider == "openai" && supervisor.activeModelId == option.id {
+            Label(option.label, systemImage: "checkmark")
+          } else {
+            Text(option.label)
+          }
+        }
+      }
+    }
+    if supervisor.anthropicConfigured {
+      Section("Claude API") {
+        ForEach(MacModelOption.curatedClaude) { option in
+          Button {
+            Task {
+              await supervisor.selectModelPreference(
+                preference: "anthropic",
+                modelField: "anthropicModel",
+                modelId: option.id
+              )
+            }
+          } label: {
+            if supervisor.activeProvider == "anthropic" && supervisor.activeModelId == option.id {
+              Label(option.label, systemImage: "checkmark")
+            } else {
+              Text(option.label)
+            }
+          }
+        }
+      }
+    }
+  }
+
   private var headerMoreMenu: some View {
     Menu {
       Menu {
-        if supervisor.claudeCliAvailable || supervisor.codexCliAvailable || supervisor.chatgptSignedIn {
-          Section("Accounts (Pass-Through)") {
-            if supervisor.claudeCliAvailable {
-              ForEach(MacModelOption.curatedClaude) { option in
-                Button {
-                  Task {
-                    await supervisor.selectModelPreference(
-                      preference: "claude-cli",
-                      modelField: "claudeCliModel",
-                      modelId: option.id
-                    )
-                  }
-                } label: {
-                  if supervisor.activeProvider == "claude-cli" && supervisor.activeModelId == option.id {
-                    Label("Claude Account · \(option.label)", systemImage: "checkmark")
-                  } else {
-                    Text("Claude Account · \(option.label)")
-                  }
-                }
-              }
-            }
-            if supervisor.codexCliAvailable {
-              Button {
-                Task {
-                  await supervisor.selectModelPreference(
-                    preference: "codex-cli",
-                    modelField: "codexCliModel",
-                    modelId: "gpt-6.2-sol"
-                  )
-                }
-              } label: {
-                if supervisor.activeProvider == "codex-cli" {
-                  Label("Codex Account · GPT-5.4", systemImage: "checkmark")
-                } else {
-                  Text("Codex Account · GPT-5.4")
-                }
-              }
-            }
-            if supervisor.chatgptSignedIn {
-              Button {
-                Task { await supervisor.selectModelPreference(preference: "chatgpt") }
-              } label: {
-                if supervisor.activeProvider == "chatgpt" {
-                  Label("ChatGPT Plan", systemImage: "checkmark")
-                } else {
-                  Text("ChatGPT Plan")
-                }
-              }
-            }
-          }
-        }
-        Section("OpenAI API") {
-          ForEach(MacModelOption.curatedOpenAI) { option in
-            Button {
-              Task { await supervisor.selectOpenAIModel(option.id) }
-            } label: {
-              if supervisor.activeProvider == "openai" && supervisor.activeModelId == option.id {
-                Label(option.label, systemImage: "checkmark")
-              } else {
-                Text(option.label)
-              }
-            }
-          }
-        }
-        if supervisor.anthropicConfigured {
-          Section("Claude API") {
-            ForEach(MacModelOption.curatedClaude) { option in
-              Button {
-                Task {
-                  await supervisor.selectModelPreference(
-                    preference: "anthropic",
-                    modelField: "anthropicModel",
-                    modelId: option.id
-                  )
-                }
-              } label: {
-                if supervisor.activeProvider == "anthropic" && supervisor.activeModelId == option.id {
-                  Label(option.label, systemImage: "checkmark")
-                } else {
-                  Text(option.label)
-                }
-              }
-            }
-          }
-        }
+        supervisorModelMenuContent
       } label: {
         Label("Model · \(supervisor.isSwitchingModel ? "Switching…" : supervisor.activeModelLabel)", systemImage: "cpu")
       }
@@ -3155,6 +3342,8 @@ struct SupervisorWorkspaceView: View {
           await supervisor.refreshAll()
           await fleet.refresh()
           await fleet.loadHierarchy()
+          await fleet.fetchPortfolio()
+          await fleet.fetchOwnerRequests()
           await approvals.refresh()
           for key in expandedThreadKeys {
             await fleet.loadDetail(key)
@@ -4257,7 +4446,8 @@ struct SupervisorWorkspaceView: View {
     case "low", "minimal": return "Low"
     case "medium", "med", "default", "normal": return "Medium"
     case "high": return "High"
-    case "max", "xhigh", "extra_high", "extra-high": return "Max"
+    case "xhigh", "extra_high", "extra-high": return "Extra High"
+    case "max": return "Max"
     default: return id.prefix(1).uppercased() + id.dropFirst()
     }
   }
@@ -5959,9 +6149,9 @@ struct SupervisorWorkspaceView: View {
     cachedBackgroundWatches
   }
 
-  /// Active running/initializing + CI-waiting threads (never historical idle sessions).
+  /// Unified live running count (agrees with sidebar badge and Projects Board).
   private var activeWatchCount: Int {
-    backgroundWatches.filter { $0.kind == .runningAgent || $0.kind == .monitoringCI }.count
+    liveCounts.running
   }
 
   private func computeBackgroundWatches() -> [SupervisorBackgroundWatch] {
@@ -6509,11 +6699,7 @@ struct SupervisorWorkspaceView: View {
 
       floatingPillBar
 
-      HStack(spacing: 10) {
-        Text(activeTargetLabel)
-          .font(.caption2)
-          .foregroundStyle(WorkspaceTheme.muted)
-      }
+      supervisorComposerSettingsBar
     }
     .frame(maxWidth: 740)
     .padding(.horizontal, WorkspaceTheme.Spacing.x5)
@@ -6528,6 +6714,89 @@ struct SupervisorWorkspaceView: View {
             .frame(height: 0.5)
         }
     )
+  }
+
+  /// Bottom-bar `[Model ▾]` and `[🧠 Effort ▾]` capsule pills for Supervisor chat,
+  /// matching the coding chat composer settings strip.
+  private var supervisorComposerSettingsBar: some View {
+    let effortOptions = supervisor.reasoningEffortOptions.isEmpty
+      ? ["low", "medium", "high", "xhigh"]
+      : supervisor.reasoningEffortOptions
+    let effortLabel = supervisor.reasoningEffort.map { friendlyEffortLabel($0) } ?? "Effort"
+
+    return HStack(spacing: 8) {
+      // Model Picker capsule
+      Menu {
+        supervisorModelMenuContent
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: "cpu")
+            .font(.system(size: 10, weight: .semibold))
+          Text(supervisor.isSwitchingModel ? "Switching…" : supervisor.activeModelLabel)
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .foregroundStyle(WorkspaceTheme.ink)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(supervisor.isSwitchingModel)
+      .help("Select Supervisor model")
+
+      // Reasoning Effort Picker capsule
+      Menu {
+        ForEach(effortOptions, id: \.self) { opt in
+          Button {
+            Task { _ = await supervisor.setReasoningEffort(opt) }
+          } label: {
+            let label = friendlyEffortLabel(opt)
+            if supervisor.reasoningEffort?.lowercased() == opt.lowercased() {
+              Label(label, systemImage: "checkmark")
+            } else {
+              Text(label)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: "brain")
+            .font(.system(size: 10, weight: .semibold))
+          Text(effortLabel)
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .foregroundStyle(supervisor.reasoningEffortSupported ? WorkspaceTheme.ink : WorkspaceTheme.muted)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(supervisor.isUpdatingReasoningEffort || !supervisor.reasoningEffortSupported)
+      .help(
+        supervisor.reasoningEffortSupported
+          ? "Supervisor reasoning effort (\(effortOptions.map { friendlyEffortLabel($0) }.joined(separator: " / ")))"
+          : (supervisor.reasoningEffortUnavailableReason ?? "Current Supervisor model does not expose reasoning effort")
+      )
+
+      if supervisor.isSwitchingModel || supervisor.isUpdatingReasoningEffort {
+        ProgressView().controlSize(.mini)
+      }
+
+      Spacer(minLength: 4)
+
+      Text(activeTargetLabel)
+        .font(.caption2)
+        .foregroundStyle(WorkspaceTheme.muted)
+        .lineLimit(1)
+        .truncationMode(.tail)
+    }
+    .padding(.horizontal, 4)
   }
 
   private var floatingPillBar: some View {
@@ -7267,6 +7536,8 @@ struct SupervisorWorkspaceView: View {
           if !ok {
             if composerText.isEmpty { composerText = rawDraft }
             if composerImages.isEmpty && !imgs.isEmpty { composerImages = imgs }
+          } else {
+            await fleet.fetchOwnerRequests()
           }
         }
         return
@@ -7305,6 +7576,8 @@ struct SupervisorWorkspaceView: View {
         if composerImages.isEmpty && !imgs.isEmpty {
           composerImages = imgs
         }
+      } else {
+        await fleet.fetchOwnerRequests()
       }
     }
   }

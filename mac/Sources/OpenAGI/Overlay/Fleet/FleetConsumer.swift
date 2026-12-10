@@ -94,6 +94,11 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var portfolio: FleetPortfolioSnapshot? = nil
   @Published private(set) var isLoadingPortfolio: Bool = false
   @Published private(set) var portfolioError: String? = nil
+  @Published private(set) var ownerRequests: FleetOwnerRequestsSnapshot? = nil
+  @Published private(set) var isLoadingOwnerRequests: Bool = false
+  @Published private(set) var ownerRequestsError: String? = nil
+  @Published private(set) var updatingProjectNames: Set<String> = []
+  @Published private(set) var updatingRequestIds: Set<String> = []
   /// Active index in the compact overlay single-card deck.
   @Published var currentQuestionIndex: Int = 0
   /// Whether the collapsible session list in the overlay is expanded.
@@ -118,9 +123,11 @@ final class FleetConsumer: ObservableObject {
   private(set) var stateRevision: UInt64 = 0
   private(set) var hierarchyRevision: UInt64 = 0
   private(set) var portfolioRevision: UInt64 = 0
+  private(set) var ownerRequestsRevision: UInt64 = 0
   private(set) var lastFetchedAt: Date? = nil
   private var lastHierarchyFetchedAt: Date? = nil
   private var lastPortfolioFetchedAt: Date? = nil
+  private var lastOwnerRequestsFetchedAt: Date? = nil
   /// Depth counter, not a Bool: overlapping refreshes each own one decrement.
   private var loadingDepth = 0
   /// True when `lastError` came from a refresh, so the next good refresh may
@@ -195,6 +202,10 @@ final class FleetConsumer: ObservableObject {
           lastPortfolioFetchedAt = Date()
           Task { await self.fetchPortfolio() }
         }
+        if let last = lastOwnerRequestsFetchedAt, Date().timeIntervalSince(last) >= 45 {
+          lastOwnerRequestsFetchedAt = Date()
+          Task { await self.fetchOwnerRequests() }
+        }
       case 404, 503:
         // No supervisor on this daemon (or a daemon too old to have one).
         clearState()
@@ -218,6 +229,55 @@ final class FleetConsumer: ObservableObject {
       return
     }
     await decide(question, body: ["answer": option], option: option, dismissed: false)
+  }
+
+  /// Convenience alias for inline decision cards (e.g. Project Inspector).
+  func answerQuestion(_ question: FleetQuestion, option: String) async {
+    await answer(question, option: option)
+  }
+
+  /// Executes a card action (`merge`, `merge_and_deploy`, `dismiss`, `answer`, or custom hub op).
+  func actOnCard(_ question: FleetQuestion, op: String, value: String? = nil) async {
+    let normalized = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if normalized == "merge" || normalized == "merge_and_deploy" {
+      await mergeCard(question, op: normalized, optionKey: value ?? normalized)
+      return
+    }
+    if normalized == "dismiss" {
+      await dismiss(question)
+      return
+    }
+    if normalized == "answer" || normalized.isEmpty {
+      await answer(question, option: value ?? "Approve")
+      return
+    }
+    let id = question.id
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return }
+    inFlight.insert(id)
+    inFlightOption[id] = value ?? normalized
+    defer {
+      inFlight.remove(id)
+      inFlightOption[id] = nil
+    }
+    notes[id] = nil
+    let cardId = cardBriefs[id]?.id ?? id
+    var req = request(path: Self.cardActPath(cardId), method: "POST", timeout: 150)
+    var payload: [String: Any] = ["op": normalized]
+    if let value, !value.isEmpty { payload["value"] = value }
+    req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+    do {
+      let (data, response) = try await send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
+      if (200..<300).contains(code) {
+        let result = (try? JSONDecoder().decode(FleetCardActResponse.self, from: data))?.result
+        report(question, result?.detail ?? "Done.", isError: result?.ok == false)
+      } else {
+        report(question, Self.serverError(data) ?? "Action failed (HTTP \(code)).", isError: true)
+      }
+    } catch {
+      report(question, "Couldn't reach the supervisor. Try again.", isError: true)
+    }
   }
 
   func dismiss(_ question: FleetQuestion) async {
@@ -633,8 +693,100 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
+  /// Fetches the Owner Requests Ledger from `GET /fleet/api/requests`.
+  /// Degrades cleanly on older Hubs (404/503).
+  func fetchOwnerRequests(limit: Int = 80) async {
+    let clamped = max(1, min(120, limit))
+    isLoadingOwnerRequests = true
+    defer { isLoadingOwnerRequests = false }
+    let req = request(path: "/fleet/api/requests?limit=\(clamped)", method: "GET", timeout: 20)
+    do {
+      let (data, response) = try await fetchDetail(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      switch code {
+      case 200..<300:
+        let decoded = await Task.detached(priority: .userInitiated) {
+          try? JSONDecoder().decode(FleetOwnerRequestsSnapshot.self, from: data)
+        }.value
+        if let decoded {
+          lastOwnerRequestsFetchedAt = Date()
+          ownerRequestsRevision &+= 1
+          ownerRequests = decoded
+          ownerRequestsError = nil
+        } else {
+          ownerRequestsError = "Couldn't decode requests ledger."
+        }
+      case 404, 503:
+        ownerRequestsError = nil
+      case 401:
+        ownerRequestsError = "Daemon sign-in failed."
+      default:
+        ownerRequestsError = "Requests unavailable (HTTP \(code))."
+      }
+    } catch {
+      ownerRequestsError = nil
+    }
+  }
+
+  /// Updates an owner request status (`done` / `open` / `dismissed`) via `POST /fleet/api/requests/:id/status`.
   @discardableResult
-  func upsertProject(name: String, theme: String? = nil, alias: String? = nil, pinned: Bool? = nil) async -> Bool {
+  func updateOwnerRequestStatus(id: String, status: String) async -> Bool {
+    let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanStatus = status.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanId.isEmpty, !cleanStatus.isEmpty else { return false }
+    guard !updatingRequestIds.contains(cleanId) else { return false }
+    updatingRequestIds.insert(cleanId)
+    defer { updatingRequestIds.remove(cleanId) }
+
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-_.")
+    let encodedId = cleanId.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanId
+    var req = request(path: "/fleet/api/requests/\(encodedId)/status", method: "POST", timeout: 15)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["status": cleanStatus])
+    do {
+      let (_, response) = try await send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      guard (200..<300).contains(code) else { return false }
+      await fetchOwnerRequests()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /// Updates project metadata (`pinned`, `approvedDone`) via `POST /fleet/api/projects` and refreshes portfolio & hierarchy.
+  @discardableResult
+  func updateProjectMeta(name: String, pinned: Bool? = nil, approvedDone: Bool? = nil) async -> Bool {
+    let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanName.isEmpty else { return false }
+    let key = cleanName.lowercased()
+    guard !updatingProjectNames.contains(key) else { return false }
+    updatingProjectNames.insert(key)
+    defer { updatingProjectNames.remove(key) }
+
+    var payload: [String: Any] = ["name": cleanName]
+    if let pinned { payload["pinned"] = pinned }
+    if let approvedDone { payload["approvedDone"] = approvedDone }
+
+    var req = request(path: "/fleet/api/projects", method: "POST", timeout: 15)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+    do {
+      let (_, response) = try await send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      guard (200..<300).contains(code) else { return false }
+      async let p: Void = fetchPortfolio()
+      async let h: Void = loadHierarchy()
+      _ = await (p, h)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  @discardableResult
+  func upsertProject(name: String, theme: String? = nil, alias: String? = nil, pinned: Bool? = nil, approvedDone: Bool? = nil) async -> Bool {
     let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanName.isEmpty else { return false }
     var payload: [String: Any] = ["name": cleanName]
@@ -647,6 +799,9 @@ final class FleetConsumer: ObservableObject {
     if let pinned {
       payload["pinned"] = pinned
     }
+    if let approvedDone {
+      payload["approvedDone"] = approvedDone
+    }
     var req = request(path: "/fleet/api/projects", method: "POST", timeout: 15)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
@@ -654,8 +809,10 @@ final class FleetConsumer: ObservableObject {
       let (_, response) = try await send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       guard (200..<300).contains(code) else { return false }
-      await loadHierarchy()
-      await refresh()
+      async let p: Void = fetchPortfolio()
+      async let h: Void = loadHierarchy()
+      async let r: Void = refresh()
+      _ = await (p, h, r)
       return true
     } catch {
       return false
@@ -1815,6 +1972,9 @@ final class FleetConsumer: ObservableObject {
     portfolio = nil
     portfolioError = nil
     lastPortfolioFetchedAt = nil
+    ownerRequests = nil
+    ownerRequestsError = nil
+    lastOwnerRequestsFetchedAt = nil
     notes = [:]
     stillSending = []
     sendingDeadline = [:]
