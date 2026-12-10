@@ -23,11 +23,14 @@ export const REQUEST_STATUS_VALUES = Object.freeze([
   "moving_forward"
 ]);
 
-const NOISE_ONLY_RE = /^(?:yes|no|y|n|ok|okay|k|yep|yup|nope|sure|thanks|thank you|thx|got it|sounds good|continue|keep going|go ahead|try again|retry|retry please|do it|ship it|approve|approved|cancel|stop|nevermind|never mind)(?:\s+\d{1,6})?[.!?]*$/i;
-const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b)/i;
-const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+is\s+unavailable|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b|\bblocked\b/i;
+const NOISE_ONLY_RE = /^(?:yes|no|y|n|ok|okay|k|yep|yup|nope|sure|thanks|thank you|thx|got it|sounds good|continue|keep going|go ahead|try again|try now|retry|retry please|do it|ship it|approve|approved|cancel|stop|nevermind|never mind|get this moving|you can do both[\w\s']{0,30})(?:\s+\d{1,6})?[.!?]*$/i;
+const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
+const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+is\s+unavailable|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
 const REPLY_NEEDS_OWNER_RE = /\b(?:waiting\s+on\s+you|needs?\s+your|confirm\s+whether|which\s+option|please\s+confirm|approval\s+(?:needed|required)|reply\s+with|let\s+me\s+know\s+(?:which|if|whether))\b/i;
 const REPLY_SHIPPED_RE = /\b(?:merged|shipped|live\s+on|deployed|landed|completed\s+cleanly|now\s+live|is\s+live)\b/i;
+const REPLY_HANDED_OFF_RE = /\b(?:sent\s+to|delivered\s+to|nudged|dispatched\s+to|handed\s+off\s+to|queued\s+(?:on|behind|to)|routed\s+to|followed\s+up\s+(?:with|on)|restarted\s+the)\b/i;
+const PURE_STATUS_QUERY_RE = /^(?:(?:so|hey|and|also|ok|okay),?\s+)*(?:what(?:'s| is)\s+(?:the\s+)?(?:status|update|state|latest)\b|where\s+(?:are\s+we|does\s+.*?\s+stand|is\s+.*?\s+at)\b|any\s+update\s+on\b|how(?:'s| is)\s+.*?\s+(?:going|looking|doing)\??$|can\s+you\s+(?:give\s+me\s+an?\s+update|check\s+(?:the\s+)?status|tell\s+me\s+(?:the\s+)?status)\b|did\s+.*?\s+(?:finish|ship|merge|land|deploy|pass|succeed)\b|is\s+.*?\s+(?:done|live|merged|shipped|deployed|ready|fixed)\b|have\s+we\s+(?:shipped|merged|deployed|fixed)\b|[\w\s,/&-]{2,40}\s+update\??$)/i;
+const IMPERATIVE_ACTION_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|ask|nudge|ping|rewrite|update\s+the|push|open\s+a?\s*pr|spin\s+up|start|run|make\s+sure\s+it|get\s+this|please\s+(?:do|fix|build|send|update|add|push|merge|deploy))\b/i;
 
 const GITHUB_PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\b/i;
 const EXPLICIT_PR_REF_RE = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)#(\d{1,7})\b/;
@@ -37,9 +40,14 @@ const THREAD_KEY_IN_TEXT_RE = /\b((?:paseo|coding|conductor|codex|claude):[A-Za-
 const STOP_WORDS = new Set([
   "this", "that", "with", "from", "have", "what", "when", "where", "which", "about",
   "please", "make", "sure", "into", "your", "them", "they", "their", "there", "here",
-  "then", "than", "just", "also", "need", "needs", "want", "check", "update", "status",
+  "then", "than", "just", "also", "need", "needs", "want", "check", "update", "updates", "status",
   "still", "should", "would", "could", "after", "before", "being", "been", "were", "will",
-  "does", "doing", "done", "over", "only", "some", "more", "most", "very", "like", "know"
+  "does", "doing", "done", "over", "only", "some", "more", "most", "very", "like", "know",
+  "found", "find", "session", "sessions", "agent", "agents", "thread", "threads", "work", "working",
+  "thing", "things", "stuff", "right", "going", "already", "actually", "really", "maybe",
+  "looks", "look", "show", "showing", "tell", "told", "asked", "asking", "give", "getting",
+  "project", "projects", "issue", "issues", "change", "changes", "build", "today", "yesterday",
+  "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current"
 ]);
 
 function toMs(value) {
@@ -86,11 +94,12 @@ export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
 }
 
 function summarizeRequest(text) {
-  const lines = String(text ?? "")
+  const withoutQuote = String(text ?? "").replace(/^\s*\[Replying to:[\s\S]*?\]\s*/i, "").trim();
+  const lines = withoutQuote
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, "").trim())
     .filter(Boolean);
-  const first = lines[0] ?? String(text ?? "").trim();
+  const first = lines[0] ?? withoutQuote;
   return clampText(redactSecrets(first.replace(/\s+/g, " ")), 110);
 }
 
@@ -278,8 +287,8 @@ function findMatchedThread({ text, replyText, prRef, prNumber, project, threads,
   const explicitKey = fromReply?.[1] ?? fromReq?.[1] ?? null;
   if (explicitKey) {
     const found = threadsByKey.get(explicitKey);
-    if (found) return found;
-    return { key: explicitKey, title: explicitKey, state: null };
+    if (found) return { thread: found, quality: "explicit" };
+    return { thread: { key: explicitKey, title: explicitKey, state: null }, quality: "explicit" };
   }
 
   // 2. Match by PR ref / number
@@ -288,7 +297,7 @@ function findMatchedThread({ text, replyText, prRef, prNumber, project, threads,
       const tRefs = [t.pr?.ref, ...(Array.isArray(t.prRefs) ? t.prRefs : [])].filter(Boolean);
       return tRefs.some((ref) => prMatches(prRef, ref, prNumber));
     });
-    if (byPr) return byPr;
+    if (byPr) return { thread: byPr, quality: "pr" };
   }
 
   // 3. Match via Active Work items
@@ -312,35 +321,42 @@ function findMatchedThread({ text, replyText, prRef, prNumber, project, threads,
       }
     }
     if (bestAw) {
-      return threadsByKey.get(bestAw) ?? { key: bestAw, title: bestAw, state: null };
+      return {
+        thread: threadsByKey.get(bestAw) ?? { key: bestAw, title: bestAw, state: null },
+        quality: "active_work"
+      };
     }
   }
 
-  // 4. Strong topic overlap on live threads (preferring same project)
+  // 4. Strong topic overlap on live threads (preferring same project; never cross-contaminating repos on weak 2-word overlap)
   if (reqWords.length >= 2) {
     let best = null;
     let bestScore = 0;
+    const reqRepoLower = project?.repo ? String(project.repo).toLowerCase() : null;
     for (const t of threads) {
       if (!t?.key || !t.title) continue;
       const titleLower = String(t.title).toLowerCase();
       const hits = reqWords.filter((w) => titleLower.includes(w)).length;
       if (hits < 2) continue;
-      let score = hits * 10;
-      if (project && (
-        String(t.repo ?? "").toLowerCase().includes(project.id)
+      const threadRepoLower = String(t.repo ?? "").toLowerCase();
+      const sameProject = Boolean(project && (
+        (reqRepoLower && threadRepoLower === reqRepoLower)
+        || threadRepoLower.includes(project.id)
         || String(t.workspace ?? "").toLowerCase().includes(project.id)
-      )) {
-        score += 5;
-      }
+      ));
+      // If request belongs to a known repo and candidate thread is from a different repo, require >= 3 strong hits
+      if (reqRepoLower && threadRepoLower && threadRepoLower !== reqRepoLower && hits < 3) continue;
+      let score = hits * 10;
+      if (sameProject) score += 8;
       if (t.state === "running" || t.state === "waiting-ci" || t.state === "needs-human") score += 2;
       if (score > bestScore) {
         bestScore = score;
         best = t;
       }
     }
-    if (best) return best;
+    if (best) return { thread: best, quality: "topic" };
   }
-  return null;
+  return { thread: null, quality: null };
 }
 
 function isPrMerged(prRef, matchedThread, state) {
@@ -413,43 +429,68 @@ export function buildOwnerRequestsLedger({
     ...(Array.isArray(portfolio?.projects) ? portfolio.projects.flatMap((p) => p.activeWork ?? []) : [])
   ];
 
-  // Pair each substantive owner request with its immediate Supervisor reply,
-  // collapsing consecutive retry copies of the exact same message.
+  // Pair each substantive owner request with its matching Supervisor reply
+  // (preferring explicit replyToMessageId / requestId correlation so parallel
+  // turns never cross-contaminate replies or PR numbers), collapsing consecutive
+  // retry copies of the exact same message.
   const rawList = Array.isArray(messages) ? messages : [];
+  const usedReplyIndices = new Set();
   const paired = [];
-  let i = 0;
-  while (i < rawList.length) {
-    const msg = rawList[i];
-    if (!msg || msg.role !== "user") {
-      i += 1;
-      continue;
-    }
+  for (let idx = 0; idx < rawList.length; idx += 1) {
+    const msg = rawList[idx];
+    if (!msg || msg.role !== "user") continue;
     const cleaned = messageText(msg);
     const tsIso = messageTimestampIso(msg);
     const tsMs = toMs(tsIso);
-    // Collect any immediate assistant replies up to the next user message
-    let j = i + 1;
-    const replyParts = [];
-    let replyAt = null;
-    while (j < rawList.length && rawList[j]?.role !== "user") {
-      if (rawList[j]?.role === "assistant") {
-        const rText = messageText(rawList[j]);
-        if (rText) {
-          replyParts.push(rText);
-          replyAt = messageTimestampIso(rawList[j]) ?? replyAt;
-        }
-      }
-      j += 1;
-    }
-    i = j;
-
     if (tsMs !== null && tsMs < cutoffMs) continue;
     if (!isSubstantiveOwnerRequest(msg, cleaned)) continue;
+
+    const msgId = msg.id ?? null;
+    const msgReqId = msg.requestId ?? msg.metadata?.requestId ?? null;
+    const replyParts = [];
+    let replyAt = null;
+
+    // Pass 1: exact reply correlation across nearby messages (handles parallel lanes!)
+    if (msgId || msgReqId) {
+      for (let k = idx + 1; k < Math.min(rawList.length, idx + 12); k += 1) {
+        const cand = rawList[k];
+        if (!cand || cand.role !== "assistant") continue;
+        const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
+        const candReqId = cand.requestId ?? cand.metadata?.requestId ?? null;
+        const exactMatch = (msgId && replyTo && replyTo === msgId) || (msgReqId && candReqId && candReqId === msgReqId);
+        if (exactMatch) {
+          const rText = messageText(cand);
+          if (rText) {
+            replyParts.push(rText);
+            replyAt = messageTimestampIso(cand) ?? replyAt;
+            usedReplyIndices.add(k);
+          }
+        }
+      }
+    }
+
+    // Pass 2: fallback to immediate assistant replies before the next user turn
+    // (skipping any reply explicitly correlated to a DIFFERENT user message)
+    if (!replyParts.length) {
+      for (let k = idx + 1; k < rawList.length && rawList[k]?.role !== "user"; k += 1) {
+        if (usedReplyIndices.has(k)) continue;
+        const cand = rawList[k];
+        if (!cand || cand.role !== "assistant") continue;
+        const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
+        if (replyTo && msgId && replyTo !== msgId) continue;
+        const rText = messageText(cand);
+        if (rText) {
+          replyParts.push(rText);
+          replyAt = messageTimestampIso(cand) ?? replyAt;
+          usedReplyIndices.add(k);
+        }
+      }
+    }
 
     const normalizedText = normalizeForDedup(cleaned);
     const replyText = replyParts.join("\n\n");
     const entry = {
-      messageId: msg.id ?? null,
+      messageId: msgId,
       createdAt: tsIso ?? new Date(nowMs).toISOString(),
       updatedAt: replyAt ?? tsIso ?? new Date(nowMs).toISOString(),
       text: cleaned,
@@ -485,7 +526,7 @@ export function buildOwnerRequestsLedger({
     let prUrl = prFromReq.prUrl ?? prFromReply.prUrl ?? null;
     const prNumber = prFromReq.prNumber ?? prFromReply.prNumber ?? null;
 
-    const matchedThread = findMatchedThread({
+    const threadMatch = findMatchedThread({
       text: entry.text,
       replyText: entry.replyText,
       prRef,
@@ -495,8 +536,14 @@ export function buildOwnerRequestsLedger({
       threadsByKey,
       activeWorkItems
     });
+    const matchedThread = threadMatch.thread;
+    const matchQuality = threadMatch.quality;
 
-    if (!prRef && matchedThread?.pr?.ref) {
+    // Only inherit a thread's PR ref when matched explicitly/by PR/by active work,
+    // or when a topic-matched thread has an OPEN PR (never attach an unrelated MERGED PR via topic guess).
+    const matchedPrState = String(matchedThread?.pr?.state ?? "").toUpperCase();
+    const allowThreadPrInherit = matchQuality !== "topic" || matchedPrState === "OPEN" || matchedPrState === "";
+    if (!prRef && matchedThread?.pr?.ref && allowThreadPrInherit) {
       prRef = matchedThread.pr.ref;
       prUrl = matchedThread.pr.url ?? prUrlForRef(prRef);
     } else if (prRef && !prUrl && prRef.includes("/")) {
@@ -526,6 +573,9 @@ export function buildOwnerRequestsLedger({
     let stage;
     let status;
     let statusReason;
+
+    const strippedText = entry.text.replace(/^\[Replying to:\s*[^\]]*\]\s*/i, "").trim();
+    const isPureStatusQuery = PURE_STATUS_QUERY_RE.test(strippedText) && !IMPERATIVE_ACTION_RE.test(strippedText);
 
     if (overrideStatus === "done") {
       stage = "done";
@@ -561,6 +611,10 @@ export function buildOwnerRequestsLedger({
       stage = "waiting_on_you";
       status = "waiting_on_you";
       statusReason = "Supervisor reply is waiting on your input or confirmation";
+    } else if (isPureStatusQuery) {
+      stage = "done";
+      status = "done";
+      statusReason = "Status question answered by Supervisor";
     } else if (matchedThread?.state === "running" || matchedThread?.state === "waiting-ci") {
       stage = "moving_forward";
       status = "moving_forward";
@@ -571,6 +625,10 @@ export function buildOwnerRequestsLedger({
       stage = "waiting_on_you";
       status = "blocked";
       statusReason = clampText(redactSecrets(matchedThread.reason || "Linked session is blocked"), 140);
+    } else if (REPLY_HANDED_OFF_RE.test(entry.replyText)) {
+      stage = "moving_forward";
+      status = "moving_forward";
+      statusReason = "Handed off to owning agent — in progress";
     } else {
       stage = "waiting_on_you";
       status = "waiting_on_you";
@@ -605,10 +663,13 @@ export function buildOwnerRequestsLedger({
   // Sort newest-first
   derived.sort((a, b) => (toMs(b.updatedAt) ?? toMs(b.createdAt) ?? 0) - (toMs(a.updatedAt) ?? toMs(a.createdAt) ?? 0));
 
+  const waitingOnYouCount = derived.filter((r) => r.stage === "waiting_on_you").length;
+  const movingForwardCount = derived.filter((r) => r.stage === "moving_forward").length;
   const counts = {
     total: derived.length,
-    waitingOnYou: derived.filter((r) => r.stage === "waiting_on_you").length,
-    movingForward: derived.filter((r) => r.stage === "moving_forward").length,
+    open: waitingOnYouCount + movingForwardCount,
+    waitingOnYou: waitingOnYouCount,
+    movingForward: movingForwardCount,
     done: derived.filter((r) => r.stage === "done" && r.status !== "dismissed").length,
     dismissed: derived.filter((r) => r.status === "dismissed").length,
     blocked: derived.filter((r) => r.status === "blocked").length
