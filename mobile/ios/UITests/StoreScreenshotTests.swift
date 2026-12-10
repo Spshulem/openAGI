@@ -16,6 +16,8 @@ final class StoreScreenshotTests: XCTestCase {
     ]
 
     private func capture(_ name: String, app: XCUIApplication) {
+        // Let iOS 27 Liquid Glass toolbar/sheet transitions settle before capture.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.75))
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "store-\(name)"
         attachment.lifetime = .keepAlways
