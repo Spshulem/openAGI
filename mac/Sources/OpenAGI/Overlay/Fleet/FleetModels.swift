@@ -2232,19 +2232,9 @@ struct FleetPortfolioPR: Codable, Equatable, Identifiable, Sendable {
     return String(trimmed[trimmed.index(after: slash)...])
   }
 
-  /// Safe GitHub pull request URL, derived from `url` or `owner/repo#123`.
+  /// Safe GitHub pull request URL, derived from `ref` and `url` via `GitHubPRLink`.
   var githubURL: URL? {
-    if let raw = url?.trimmingCharacters(in: .whitespacesAndNewlines),
-       raw.range(of: #"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$"#, options: .regularExpression) != nil {
-      return URL(string: raw)
-    }
-    let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let match = trimmed.range(of: #"^[\w.-]+/[\w.-]+#\d+$"#, options: .regularExpression) else {
-      return nil
-    }
-    let parts = trimmed[match].split(separator: "#")
-    guard parts.count == 2 else { return nil }
-    return URL(string: "https://github.com/\(parts[0])/pull/\(parts[1])")
+    GitHubPRLink.url(fromRef: ref, explicitURL: url)
   }
 }
 
@@ -2638,6 +2628,44 @@ struct FleetPortfolioSnapshot: Codable, Equatable, Sendable {
 
 // MARK: - Owner Requests Ledger (GET /fleet/api/requests)
 
+/// Concrete suggested follow-up action returned on an owner request (`GET /fleet/api/requests`).
+struct FleetOwnerRequestAction: Codable, Equatable, Identifiable, Sendable {
+  let id: String
+  let label: String
+  let kind: String
+  let prompt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, label, kind, prompt
+  }
+
+  init(id: String, label: String, kind: String, prompt: String? = nil) {
+    self.id = id
+    self.label = label
+    self.kind = kind
+    self.prompt = prompt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawLabel = (try? c.decodeIfPresent(String.self, forKey: .label))?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawLabel.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .label, in: c, debugDescription: "owner request action missing label")
+    }
+    label = rawLabel
+    let rawKind = (try? c.decodeIfPresent(String.self, forKey: .kind))?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    kind = rawKind.isEmpty ? "nudge" : rawKind
+    let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    id = rawId.isEmpty ? "\(kind):\(rawLabel.lowercased())" : rawId
+    let rawPrompt = (try? c.decodeIfPresent(String.self, forKey: .prompt))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    prompt = (rawPrompt?.isEmpty == false) ? rawPrompt : nil
+  }
+}
+
 /// One owner request tracked in the Hub Requests Ledger.
 struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let id: String
@@ -2653,10 +2681,15 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let prUrl: String?
   let createdAt: String?
   let updatedAt: String?
+  let questionId: String?
+  let handoffConfirmed: Bool
+  let lastReply: String?
+  let suggestedActions: [FleetOwnerRequestAction]
 
   enum CodingKeys: String, CodingKey {
     case id, messageId, requestId, summary, project, stage, status, statusReason
     case threadKey, prRef, prUrl, createdAt, updatedAt
+    case questionId, handoffConfirmed, lastReply, suggestedActions
   }
 
   private enum AltKeys: String, CodingKey {
@@ -2676,7 +2709,11 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     prRef: String? = nil,
     prUrl: String? = nil,
     createdAt: String? = nil,
-    updatedAt: String? = nil
+    updatedAt: String? = nil,
+    questionId: String? = nil,
+    handoffConfirmed: Bool = true,
+    lastReply: String? = nil,
+    suggestedActions: [FleetOwnerRequestAction] = []
   ) {
     self.id = id
     self.messageId = messageId
@@ -2691,6 +2728,10 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     self.prUrl = prUrl
     self.createdAt = createdAt
     self.updatedAt = updatedAt
+    self.questionId = questionId
+    self.handoffConfirmed = handoffConfirmed
+    self.lastReply = lastReply
+    self.suggestedActions = suggestedActions
   }
 
   init(from decoder: Decoder) throws {
@@ -2736,6 +2777,10 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     prUrl = Self.clean(rawPrUrl) ?? Self.clean(altPrURL)
     createdAt = Self.clean(try? c.decodeIfPresent(String.self, forKey: .createdAt))
     updatedAt = Self.clean(try? c.decodeIfPresent(String.self, forKey: .updatedAt))
+    questionId = Self.clean(try? c.decodeIfPresent(String.self, forKey: .questionId))
+    handoffConfirmed = (try? c.decodeIfPresent(Bool.self, forKey: .handoffConfirmed)) ?? true
+    lastReply = Self.clean(try? c.decodeIfPresent(String.self, forKey: .lastReply))
+    suggestedActions = ((try? c.decodeIfPresent([Lossy<FleetOwnerRequestAction>].self, forKey: .suggestedActions)) ?? []).compactMap(\.value)
   }
 
   private static func clean(_ raw: String?) -> String? {
@@ -2767,14 +2812,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   }
 
   var githubURL: URL? {
-    if let ref = prRef {
-      return FleetPortfolioPR(ref: ref, url: prUrl).githubURL
-    }
-    if let raw = prUrl,
-       raw.range(of: #"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$"#, options: .regularExpression) != nil {
-      return URL(string: raw)
-    }
-    return nil
+    GitHubPRLink.url(fromRef: prRef, explicitURL: prUrl)
   }
 }
 

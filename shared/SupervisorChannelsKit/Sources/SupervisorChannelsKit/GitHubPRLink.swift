@@ -11,21 +11,27 @@ public enum GitHubPRLink {
 
     /// Resolves a GitHub PR URL from an explicit URL, a PR ref (`owner/repo#123` or `#123`),
     /// and an optional fallback repository (`owner/repo` or GitHub repo URL).
+    ///
+    /// Precedence:
+    /// 1. If `fromRef` already specifies a qualified repo (`owner/repo#N`) or full PR URL,
+    ///    always build from `fromRef` (only using `explicitURL` if it has the exact same repo & PR number).
+    /// 2. If `fromRef` is a bare PR number (`#N` or `N`), only use `explicitURL` when its PR number matches `N`;
+    ///    otherwise ignore `explicitURL` and resolve `N` with `fallbackRepo`.
+    /// 3. If `fromRef` is nil or empty, use `sanitizedExplicitURL(explicitURL)`.
     public static func url(
         fromRef ref: String?,
         fallbackRepo: String? = nil,
         explicitURL: String? = nil
     ) -> URL? {
-        if let explicit = sanitizedExplicitURL(explicitURL) {
-            return explicit
+        let parsedExplicit = parsedExplicitURL(explicitURL)
+        let trimmed = (ref ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return parsedExplicit?.url
         }
 
-        let trimmed = (ref ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
         // Allow passing a full GitHub PR URL as the ref itself.
-        if let explicit = sanitizedExplicitURL(trimmed) {
-            return explicit
+        if let refURL = parsedExplicitURL(trimmed) {
+            return refURL.url
         }
 
         // Strip common leading labels like "PR " or "Pull request ".
@@ -40,19 +46,35 @@ public enum GitHubPRLink {
             return trimmed
         }()
 
+        if let strippedURL = parsedExplicitURL(stripped) {
+            return strippedURL.url
+        }
+
+        // 1. Qualified owner/repo#N ref always wins over a stale/wrong-repo explicitURL.
         if let match = firstMatch(stripped, pattern: fullRefPattern),
            let repo = match[1],
            let number = match[2],
            isValidRepoSlug(repo),
            let num = Int(number), num > 0 {
+            if let explicit = parsedExplicit,
+               explicit.number == num,
+               explicit.repo.lowercased() == repo.lowercased() {
+                return explicit.url
+            }
             return URL(string: "https://github.com/\(repo)/pull/\(num)")
         }
 
+        // 2. Bare PR number (#N or N): only reuse explicitURL if its PR number matches N.
         if let match = firstMatch(stripped, pattern: shortNumberPattern),
            let number = match[1],
-           let num = Int(number), num > 0,
-           let repo = normalizedRepo(fallbackRepo) {
-            return URL(string: "https://github.com/\(repo)/pull/\(num)")
+           let num = Int(number), num > 0 {
+            if let explicit = parsedExplicit, explicit.number == num {
+                return explicit.url
+            }
+            if let repo = normalizedRepo(fallbackRepo) {
+                return URL(string: "https://github.com/\(repo)/pull/\(num)")
+            }
+            return nil
         }
 
         return nil
@@ -80,16 +102,21 @@ public enum GitHubPRLink {
     }
 
     private static func sanitizedExplicitURL(_ raw: String?) -> URL? {
+        parsedExplicitURL(raw)?.url
+    }
+
+    private static func parsedExplicitURL(_ raw: String?) -> (repo: String, number: Int, url: URL)? {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let match = firstMatch(trimmed, pattern: explicitPRURLPattern),
               let repo = match[1],
               let number = match[2],
               isValidRepoSlug(repo),
-              let num = Int(number), num > 0 else {
+              let num = Int(number), num > 0,
+              let url = URL(string: "https://github.com/\(repo)/pull/\(num)") else {
             return nil
         }
-        return URL(string: "https://github.com/\(repo)/pull/\(num)")
+        return (repo, num, url)
     }
 
     private static func normalizedRepo(_ raw: String?) -> String? {

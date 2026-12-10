@@ -652,6 +652,12 @@ struct SupervisorView: View {
                     onJumpInSupervisor: { messageID in
                         activeSheet = nil
                         jumpToSupervisorMessage(serverID: messageID)
+                    },
+                    onSendToSupervisor: { prompt in
+                        let supervisorConv = model.conversations.selected(.supervisor)
+                        Task { @MainActor in
+                            await supervisorConv.send(prompt)
+                        }
                     }
                 )
                 .environment(model)

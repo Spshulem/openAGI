@@ -586,7 +586,6 @@ struct SupervisorThreadInspectorView: View {
 
   private func resolvedFallbackRepo(question: FleetQuestion?, card: FleetCardBrief?) -> String? {
     for candidate in [
-      resolvedThread?.repo,
       GitHubPRLink.repo(fromRef: card?.prRef),
       GitHubPRLink.repo(fromRef: question?.prRef),
       GitHubPRLink.repo(fromRef: resolvedThread?.prRef),
@@ -594,7 +593,8 @@ struct SupervisorThreadInspectorView: View {
       GitHubPRLink.repo(fromRef: card?.prUrl),
       GitHubPRLink.repo(fromRef: resolvedThread?.prURL),
       GitHubPRLink.repo(fromRef: resolvedDetail?.pr?.url),
-      GitHubPRLink.repo(fromRef: resolvedActivity?.prRef)
+      GitHubPRLink.repo(fromRef: resolvedActivity?.prRef),
+      resolvedThread?.repo
     ] {
       if let clean = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
         return clean

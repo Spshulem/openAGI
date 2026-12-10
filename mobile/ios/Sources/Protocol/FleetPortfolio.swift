@@ -26,19 +26,60 @@ enum FleetPortfolioLinkHelper {
     }
 
     static func githubPRURL(ref: String?, explicitURL: String?, fallbackRepo: String? = nil) -> URL? {
-        if let rawURL = clean(explicitURL),
-           rawURL.range(of: #"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+(?:/.*)?$"#, options: .regularExpression) != nil,
-           let parsed = URL(string: rawURL) {
-            return parsed
+        func parseExplicit(_ raw: String?) -> (repo: String, number: Int, url: URL)? {
+            guard let cleanURL = clean(raw),
+                  let regex = try? NSRegularExpression(
+                    pattern: #"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)(?:[/?#].*)?$"#
+                  ),
+                  let match = regex.firstMatch(in: cleanURL, range: NSRange(cleanURL.startIndex..., in: cleanURL)),
+                  let repoRange = Range(match.range(at: 1), in: cleanURL),
+                  let numRange = Range(match.range(at: 2), in: cleanURL),
+                  let num = Int(cleanURL[numRange]), num > 0,
+                  let parsed = URL(string: cleanURL) else {
+                return nil
+            }
+            return (String(cleanURL[repoRange]), num, parsed)
         }
-        guard let cleanRef = clean(ref) else { return nil }
-        let parts = cleanRef.split(separator: "#", maxSplits: 1).map(String.init)
+
+        let explicit = parseExplicit(explicitURL)
+        guard let cleanRef = clean(ref) else {
+            return explicit?.url
+        }
+        if let refAsURL = parseExplicit(cleanRef) {
+            return refAsURL.url
+        }
+
+        let stripped: String = {
+            let lower = cleanRef.lowercased()
+            if lower.hasPrefix("pull request ") {
+                return String(cleanRef.dropFirst("pull request ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if lower.hasPrefix("pr ") {
+                return String(cleanRef.dropFirst("pr ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return cleanRef
+        }()
+
+        let parts = stripped.split(separator: "#", maxSplits: 1).map(String.init)
         if parts.count == 2 {
             let numStr = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
             guard let num = Int(numStr), num > 0 else { return nil }
             let rawRepo = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let repo: String? = rawRepo.contains("/") ? rawRepo : clean(fallbackRepo)
-            if let repo,
+            if rawRepo.contains("/"),
+               rawRepo.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil {
+                // Qualified owner/repo#N always wins over a stale/wrong-repo explicitURL.
+                if let explicit,
+                   explicit.number == num,
+                   explicit.repo.lowercased() == rawRepo.lowercased() {
+                    return explicit.url
+                }
+                return URL(string: "https://github.com/\(rawRepo)/pull/\(num)")
+            }
+            // Bare #N: only reuse explicitURL if its PR number matches N.
+            if let explicit, explicit.number == num {
+                return explicit.url
+            }
+            if let repo = clean(fallbackRepo),
                repo.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil {
                 return URL(string: "https://github.com/\(repo)/pull/\(num)")
             }
@@ -762,6 +803,68 @@ public struct FleetPortfolio: Codable, Sendable, Equatable {
 
 // MARK: - Owner Requests Ledger (GET /fleet/api/requests)
 
+public struct FleetOwnerRequestAction: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var label: String
+    public var kind: String
+    public var prompt: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        label: String,
+        kind: String = "nudge",
+        prompt: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+        self.prompt = prompt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, kind, prompt
+    }
+
+    private enum AliasKeys: String, CodingKey {
+        case title, type, text, message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let alias = try? decoder.container(keyedBy: AliasKeys.self)
+
+        let rawLabel = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .label))
+        let altTitle = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .title))
+        let resolvedLabel = rawLabel ?? altTitle ?? ""
+
+        guard !resolvedLabel.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .label,
+                in: c,
+                debugDescription: "FleetOwnerRequestAction requires non-empty label"
+            )
+        }
+
+        let rawPrompt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .prompt))
+        let altText = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .text))
+        let altMessage = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .message))
+        let promptPrimary = rawPrompt ?? altText
+        let resolvedPrompt = promptPrimary ?? altMessage
+
+        let rawKind = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .kind))
+        let altType = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .type))
+        let resolvedKind = rawKind ?? altType ?? "nudge"
+
+        let decodedID = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .id))
+        let fallbackID = "\(resolvedKind):\(resolvedLabel.lowercased())"
+
+        id = decodedID ?? fallbackID
+        label = resolvedLabel
+        kind = resolvedKind
+        prompt = resolvedPrompt
+    }
+}
+
 public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var messageId: String?
@@ -771,6 +874,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var stage: String
     public var status: String?
     public var statusReason: String?
+    public var lastReply: String?
     public var threadKey: String?
     public var threadTitle: String?
     public var questionId: String?
@@ -779,6 +883,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var handoffConfirmed: Bool?
     public var createdAt: String?
     public var updatedAt: String?
+    public var suggestedActions: [FleetOwnerRequestAction]
 
     public init(
         id: String,
@@ -796,7 +901,9 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         prUrl: String? = nil,
         handoffConfirmed: Bool? = nil,
         createdAt: String? = nil,
-        updatedAt: String? = nil
+        updatedAt: String? = nil,
+        lastReply: String? = nil,
+        suggestedActions: [FleetOwnerRequestAction] = []
     ) {
         self.id = id
         self.messageId = messageId
@@ -806,6 +913,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         self.stage = stage
         self.status = status
         self.statusReason = statusReason
+        self.lastReply = lastReply
         self.threadKey = threadKey
         self.threadTitle = threadTitle
         self.questionId = questionId
@@ -814,16 +922,17 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         self.handoffConfirmed = handoffConfirmed
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.suggestedActions = suggestedActions
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, messageId, requestId, summary, project, stage, status, statusReason
-        case threadKey, threadTitle, questionId, prRef, prUrl, handoffConfirmed
-        case createdAt, updatedAt
+        case lastReply, threadKey, threadTitle, questionId, prRef, prUrl, handoffConfirmed
+        case createdAt, updatedAt, suggestedActions
     }
 
     private enum AliasKeys: String, CodingKey {
-        case title, text, prompt, reason, stageReason, prURL
+        case title, text, prompt, reason, stageReason, prURL, replyText, reply, actions
     }
 
     public init(from decoder: Decoder) throws {
@@ -868,6 +977,12 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         let reasonPrimary = rawReason ?? altReason
         statusReason = reasonPrimary ?? altStageReason
 
+        let rawLastReply = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .lastReply))
+        let altReplyText = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .replyText))
+        let altReply = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .reply))
+        let replyPrimary = rawLastReply ?? altReplyText
+        lastReply = replyPrimary ?? altReply
+
         threadKey = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .threadKey))
         threadTitle = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .threadTitle))
         questionId = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .questionId))
@@ -878,6 +993,15 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         handoffConfirmed = c.lenient(Bool.self, .handoffConfirmed)
         createdAt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .createdAt))
         updatedAt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .updatedAt))
+
+        let directActions = c.lenientList(FleetOwnerRequestAction.self, .suggestedActions)
+        if !directActions.isEmpty {
+            suggestedActions = directActions
+        } else if let alias {
+            suggestedActions = alias.lenientList(FleetOwnerRequestAction.self, .actions)
+        } else {
+            suggestedActions = []
+        }
     }
 
     public var normalizedStage: String {
@@ -896,6 +1020,10 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         if normalizedStage == "done" { return true }
         let st = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return st == "done" || st == "completed" || st == "dismissed"
+    }
+
+    public var isDismissed: Bool {
+        status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dismissed"
     }
 
     public var shortPrRef: String? {

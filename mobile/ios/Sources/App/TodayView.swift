@@ -215,8 +215,15 @@ struct TodayView: View {
                     .environment(model)
             }
             .sheet(isPresented: $showingRequestsSheet) {
-                OwnerRequestsSheet()
-                    .environment(model)
+                OwnerRequestsSheet(
+                    onSendToSupervisor: { prompt in
+                        let supervisorConv = model.conversations.selected(.supervisor)
+                        Task { @MainActor in
+                            await supervisorConv.send(prompt)
+                        }
+                    }
+                )
+                .environment(model)
             }
         }
     }

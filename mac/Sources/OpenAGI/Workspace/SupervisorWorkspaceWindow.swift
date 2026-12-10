@@ -2933,9 +2933,15 @@ struct SupervisorWorkspaceView: View {
     let scoped = trimmed.localizedCaseInsensitiveContains(projectName)
       ? trimmed
       : "[Project: #\(projectName)] \(trimmed)"
+    sendDirectMessageToSupervisor(scoped)
+  }
+
+  private func sendDirectMessageToSupervisor(_ text: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
     Task {
       _ = await supervisor.sendMessage(
-        scoped,
+        trimmed,
         attachments: [],
         override: nil,
         parallel: parallelDefault
@@ -3075,6 +3081,15 @@ struct SupervisorWorkspaceView: View {
           },
           onMessageSupervisorAboutProject: { projName, text in
             sendSupervisorMessageAboutProject(projectName: projName, text: text)
+          },
+          onSendToSupervisor: { text in
+            sendDirectMessageToSupervisor(text)
+          },
+          onOpenQuestion: { questionId in
+            nav.selectedChannel = .needsYou
+            if !questionId.isEmpty {
+              openInspector(.question(questionId))
+            }
           }
         )
       } else {
@@ -5508,7 +5523,10 @@ struct SupervisorWorkspaceView: View {
                 WorkspaceLabelChipsRow(
                   labels: SupervisorBoardLabel.extract(from: tLabels),
                   activeFilters: $activeLabelFilters,
-                  fallbackRepo: thread?.repo ?? GitHubPRLink.repo(fromRef: thread?.prRef),
+                  fallbackRepo: GitHubPRLink.repo(fromRef: thread?.prRef)
+                    ?? GitHubPRLink.repo(fromRef: thread?.prURL)
+                    ?? GitHubPRLink.repo(fromRef: detail?.pr?.url)
+                    ?? thread?.repo,
                   fallbackPRURL: thread?.prURL ?? detail?.pr?.url
                 )
               }
