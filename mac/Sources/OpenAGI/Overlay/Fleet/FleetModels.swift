@@ -2461,6 +2461,120 @@ struct FleetPortfolioWaitingCIItem: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+/// Strategic charter metadata attached to a project in `GET /fleet/api/portfolio`.
+struct FleetProjectCharter: Codable, Equatable, Sendable {
+  let mode: String?
+  let objective: String?
+  let strategy: String?
+  let successCriteria: [String]
+  let metrics: [String]
+  let safeAutonomy: [String]
+  let approvalGates: [String]
+  let cadence: String?
+  let lastScorecardAt: String?
+  let updatedAt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case mode, objective, strategy, successCriteria, metrics
+    case safeAutonomy, approvalGates, cadence, lastScorecardAt, updatedAt
+  }
+
+  init(
+    mode: String? = nil,
+    objective: String? = nil,
+    strategy: String? = nil,
+    successCriteria: [String] = [],
+    metrics: [String] = [],
+    safeAutonomy: [String] = [],
+    approvalGates: [String] = [],
+    cadence: String? = nil,
+    lastScorecardAt: String? = nil,
+    updatedAt: String? = nil
+  ) {
+    self.mode = mode
+    self.objective = objective
+    self.strategy = strategy
+    self.successCriteria = successCriteria
+    self.metrics = metrics
+    self.safeAutonomy = safeAutonomy
+    self.approvalGates = approvalGates
+    self.cadence = cadence
+    self.lastScorecardAt = lastScorecardAt
+    self.updatedAt = updatedAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    func cleanOptional(_ key: CodingKeys) -> String? {
+      guard let raw = (try? c.decodeIfPresent(String.self, forKey: key))?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+        !raw.isEmpty else {
+        return nil
+      }
+      return raw
+    }
+    func cleanList(_ key: CodingKeys) -> [String] {
+      ((try? c.decodeIfPresent([Lossy<String>].self, forKey: key)) ?? [])
+        .compactMap(\.value)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    }
+    mode = cleanOptional(.mode)
+    objective = cleanOptional(.objective)
+    strategy = cleanOptional(.strategy)
+    successCriteria = cleanList(.successCriteria)
+    metrics = cleanList(.metrics)
+    safeAutonomy = cleanList(.safeAutonomy)
+    approvalGates = cleanList(.approvalGates)
+    cadence = cleanOptional(.cadence)
+    lastScorecardAt = cleanOptional(.lastScorecardAt)
+    updatedAt = cleanOptional(.updatedAt)
+  }
+
+  var normalizedMode: String {
+    switch (mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "continuous_iteration", "continuous-iteration":
+      return "continuous_iteration"
+    case "milestone_ship", "milestone-ship":
+      return "milestone_ship"
+    case "ongoing_ops", "ongoing-ops":
+      return "ongoing_ops"
+    default:
+      return "ongoing_ops"
+    }
+  }
+
+  var modeLabel: String {
+    switch normalizedMode {
+    case "continuous_iteration":
+      return "Continuous Iteration"
+    case "milestone_ship":
+      return "Milestone Ship"
+    default:
+      return "Ongoing Ops"
+    }
+  }
+
+  var cadenceLabel: String? {
+    switch (cadence ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "daily": return "Daily"
+    case "weekly": return "Weekly"
+    default: return nil
+    }
+  }
+
+  var hasContent: Bool {
+    let hasObjective = !(objective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    let hasStrategy = !(strategy?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    return hasObjective
+      || hasStrategy
+      || !successCriteria.isEmpty
+      || !metrics.isEmpty
+      || !safeAutonomy.isEmpty
+      || !approvalGates.isEmpty
+  }
+}
+
 /// One project bucket returned by `GET /fleet/api/portfolio`.
 /// All newly enriched metadata fields are optional so this decodes cleanly
 /// against both older and enriched Hub responses.
@@ -2486,12 +2600,13 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
   let openPrs: [FleetPortfolioPR]?
   let blockedItems: [FleetPortfolioBlockedItem]?
   let waitingCiItems: [FleetPortfolioWaitingCIItem]?
+  let charter: FleetProjectCharter?
 
   enum CodingKeys: String, CodingKey {
     case id, name, counts, latestActivityAt, openQuestions, activeWork, threads
     case pinned, priority, repo, status, stage, stageReason, approvedDone
     case headline, monitoringHeadline, goal, deadlineAt, openPrs
-    case blockedItems, waitingCiItems
+    case blockedItems, waitingCiItems, charter
   }
 
   private enum AltKeys: String, CodingKey {
@@ -2519,7 +2634,8 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
     deadlineAt: String? = nil,
     openPrs: [FleetPortfolioPR]? = nil,
     blockedItems: [FleetPortfolioBlockedItem]? = nil,
-    waitingCiItems: [FleetPortfolioWaitingCIItem]? = nil
+    waitingCiItems: [FleetPortfolioWaitingCIItem]? = nil,
+    charter: FleetProjectCharter? = nil
   ) {
     self.id = id
     self.name = name
@@ -2542,6 +2658,7 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
     self.openPrs = openPrs
     self.blockedItems = blockedItems
     self.waitingCiItems = waitingCiItems
+    self.charter = charter
   }
 
   init(from decoder: Decoder) throws {
@@ -2591,6 +2708,7 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
     } else {
       waitingCiItems = nil
     }
+    charter = try? c.decodeIfPresent(FleetProjectCharter.self, forKey: .charter)
   }
 }
 

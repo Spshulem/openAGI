@@ -112,6 +112,7 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
   let activeWork: [FleetPortfolioActiveWork]
   let openPRs: [FleetPortfolioPR]
   let threads: [FleetPortfolioThread]
+  let charter: FleetProjectCharter?
 
   var totalNeedsYou: Int {
     max(needsYouCount + orphanedNeedsHumanCount, openQuestions.count)
@@ -186,6 +187,12 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
     if stageReason.lowercased().contains(query) { return true }
     if let repo, repo.lowercased().contains(query) { return true }
     if let headline, headline.lowercased().contains(query) { return true }
+    if let charter {
+      if let obj = charter.objective, obj.lowercased().contains(query) { return true }
+      if let strat = charter.strategy, strat.lowercased().contains(query) { return true }
+      if charter.metrics.contains(where: { $0.lowercased().contains(query) }) { return true }
+      if charter.successCriteria.contains(where: { $0.lowercased().contains(query) }) { return true }
+    }
     if openPRs.contains(where: { pr in
       pr.ref.lowercased().contains(query)
         || (pr.title?.lowercased().contains(query) ?? false)
@@ -801,7 +808,8 @@ enum ProjectsBoardBuilder {
         waitingCiItems: waitingCiItems,
         activeWork: proj.activeWork,
         openPRs: openPRs,
-        threads: proj.threads
+        threads: proj.threads,
+        charter: proj.charter
       )
       itemsByKey[canonicalKey] = item
     }
@@ -919,7 +927,8 @@ enum ProjectsBoardBuilder {
         waitingCiItems: waitingCiItems,
         activeWork: [],
         openPRs: openPRs,
-        threads: mappedThreads
+        threads: mappedThreads,
+        charter: nil
       )
     }
 
@@ -1014,7 +1023,8 @@ enum ProjectsBoardBuilder {
           waitingCiItems: waitingCiItems,
           activeWork: [],
           openPRs: openPRs,
-          threads: mappedThreads
+          threads: mappedThreads,
+          charter: nil
         )
       }
     }
@@ -1172,7 +1182,8 @@ struct ProjectsStatusBoardView: View {
                 }
               },
               onOpenProject: { onOpenProject(item.name) },
-              onOpenThread: onOpenThread
+              onOpenThread: onOpenThread,
+              onAskSupervisor: onAskSupervisorForBrief
             )
           }
         }
@@ -1526,6 +1537,7 @@ private struct ProjectCompactRowView: View {
   let onToggleExpand: () -> Void
   let onOpenProject: () -> Void
   let onOpenThread: (String) -> Void
+  let onAskSupervisor: (String) -> Void
 
   @State private var isHovering = false
 
@@ -1669,6 +1681,16 @@ private struct ProjectCompactRowView: View {
           .font(.system(size: 11, design: .monospaced))
           .foregroundStyle(appearance.muted)
       }
+
+      ProjectStrategicCharterCard(
+        projectName: item.name,
+        charter: item.charter,
+        appearance: appearance,
+        useElevatedSurface: true,
+        onUpdateStrategy: { prompt in
+          onAskSupervisor(prompt)
+        }
+      )
 
       if !item.openQuestions.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
@@ -2064,6 +2086,17 @@ struct ProjectDetailInspectorView: View {
       // Scrollable Inspector Sections
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
+          // 0. Strategic Charter (Goal & Strategy)
+          ProjectStrategicCharterCard(
+            projectName: item.name,
+            charter: item.charter,
+            appearance: appearance,
+            useElevatedSurface: false,
+            onUpdateStrategy: { prompt in
+              sendCharterPromptToSupervisor(prompt)
+            }
+          )
+
           // 1. Pending Decisions (Actionable Inline!)
           let liveQs = liveProjectQuestions
           let orphanedQs = orphanedPortfolioQuestions
@@ -2281,7 +2314,11 @@ struct ProjectDetailInspectorView: View {
     let trimmed = supervisorPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     supervisorPromptDraft = ""
-    onMessageSupervisor(item.name, trimmed)
+    sendCharterPromptToSupervisor(trimmed)
+  }
+
+  private func sendCharterPromptToSupervisor(_ message: String) {
+    onMessageSupervisor(item.name, message)
     sentConfirmation = "Sent to Supervisor."
     Task { @MainActor in
       try? await Task.sleep(nanoseconds: 2_200_000_000)
@@ -2935,5 +2972,259 @@ private struct ProjectInlineDecisionCard: View {
         showReplyBox = false
       }
     }
+  }
+}
+
+// MARK: - Strategic Charter Card (Goal & Strategy)
+
+private struct CharterChipFlow: Layout {
+  var spacing: CGFloat = 5
+  var lineSpacing: CGFloat = 5
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard !subviews.isEmpty else { return .zero }
+    let maxWidth = proposal.width ?? .infinity
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var rowHeight: CGFloat = 0
+    var usedWidth: CGFloat = 0
+
+    for subview in subviews {
+      let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil))
+      if x > 0 && x + size.width > maxWidth {
+        x = 0
+        y += rowHeight + lineSpacing
+        rowHeight = 0
+      }
+      x += size.width + spacing
+      usedWidth = max(usedWidth, min(x - spacing, maxWidth))
+      rowHeight = max(rowHeight, size.height)
+    }
+    return CGSize(width: usedWidth, height: y + rowHeight)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    var x = bounds.minX
+    var y = bounds.minY
+    var rowHeight: CGFloat = 0
+
+    for subview in subviews {
+      let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+      if x > bounds.minX && x + size.width > bounds.maxX {
+        x = bounds.minX
+        y += rowHeight + lineSpacing
+        rowHeight = 0
+      }
+      subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+      x += size.width + spacing
+      rowHeight = max(rowHeight, size.height)
+    }
+  }
+}
+
+private struct ProjectStrategicCharterCard: View {
+  let projectName: String
+  let charter: FleetProjectCharter?
+  @ObservedObject var appearance: WorkspaceAppearanceStore
+  let useElevatedSurface: Bool
+  let onUpdateStrategy: (String) -> Void
+
+  private var updatePrompt: String {
+    "Let's review and update the strategic charter (goal, success criteria, metrics, strategy, and approval gates) for #\(projectName)."
+  }
+
+  private func modeTint(for charter: FleetProjectCharter) -> Color {
+    switch charter.normalizedMode {
+    case "continuous_iteration":
+      return Color.purple
+    case "milestone_ship":
+      return Color.blue
+    default:
+      return appearance.muted
+    }
+  }
+
+  var body: some View {
+    if let charter, charter.hasContent {
+      populatedCard(charter)
+    } else {
+      emptySetButton
+    }
+  }
+
+  private var emptySetButton: some View {
+    HStack(spacing: 6) {
+      Button {
+        onUpdateStrategy(updatePrompt)
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "scope")
+            .font(.system(size: 10, weight: .semibold))
+          Text("Set Goal & Strategy")
+            .font(.system(size: 11, weight: .medium))
+        }
+        .foregroundStyle(appearance.inkSecondary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(
+          useElevatedSurface ? appearance.elevated : appearance.surface,
+          in: Capsule()
+        )
+        .overlay(
+          Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+        )
+        .contentShape(Capsule())
+      }
+      .buttonStyle(.plain)
+      .help("Ask Supervisor to define a goal, strategy, and metrics for #\(projectName)")
+      Spacer(minLength: 0)
+    }
+  }
+
+  private func populatedCard(_ charter: FleetProjectCharter) -> some View {
+    let tint = modeTint(for: charter)
+    let isMutedMode = charter.normalizedMode == "ongoing_ops"
+    let metricChips: [(icon: String, text: String)] =
+      charter.metrics.map { ("chart.line.uptrend.xyaxis", $0) }
+      + charter.successCriteria.map { ("checkmark.circle", $0) }
+    let shownChips = Array(metricChips.prefix(4))
+    let extraCount = max(0, metricChips.count - shownChips.count)
+
+    return VStack(alignment: .leading, spacing: 7) {
+      // Header row: Goal & Strategy + Mode pill + optional Cadence badge (wraps cleanly in narrow panes) + Update Strategy button
+      HStack(alignment: .top, spacing: 6) {
+        CharterChipFlow(spacing: 6, lineSpacing: 4) {
+          HStack(spacing: 5) {
+            Image(systemName: "scope")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(isMutedMode ? appearance.inkSecondary : tint)
+            Text("Goal & Strategy")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(appearance.ink)
+              .lineLimit(1)
+          }
+          .fixedSize(horizontal: true, vertical: false)
+
+          Text(charter.modeLabel)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(isMutedMode ? appearance.inkSecondary : tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+              isMutedMode ? appearance.surfaceActive : tint.opacity(0.14),
+              in: Capsule()
+            )
+            .overlay(
+              Capsule().strokeBorder(
+                isMutedMode ? appearance.edgeStrong : tint.opacity(0.3),
+                lineWidth: 0.5
+              )
+            )
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+
+          if let cadenceLabel = charter.cadenceLabel {
+            Text(cadenceLabel)
+              .font(.system(size: 9.5, weight: .medium))
+              .foregroundStyle(appearance.muted)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(appearance.surfaceActive, in: Capsule())
+              .overlay(Capsule().strokeBorder(appearance.edge, lineWidth: 0.5))
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
+          }
+        }
+
+        Spacer(minLength: 4)
+
+        Button {
+          onUpdateStrategy(updatePrompt)
+        } label: {
+          Text("Update Strategy")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(appearance.accent.opacity(0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.accent.opacity(0.28), lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("Ask Supervisor to review and update the strategic charter for #\(projectName)")
+      }
+
+      if let objective = charter.objective, !objective.isEmpty {
+        VStack(alignment: .leading, spacing: 1.5) {
+          Text("OBJECTIVE")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(appearance.muted)
+            .tracking(0.35)
+          Text(objective)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.ink)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+
+      if let strategy = charter.strategy, !strategy.isEmpty {
+        VStack(alignment: .leading, spacing: 1.5) {
+          Text("STRATEGY")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(appearance.muted)
+            .tracking(0.35)
+          Text(strategy)
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.inkSecondary)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+
+      if !shownChips.isEmpty {
+        CharterChipFlow(spacing: 5, lineSpacing: 5) {
+          ForEach(Array(shownChips.enumerated()), id: \.offset) { _, chip in
+            HStack(spacing: 4) {
+              Image(systemName: chip.icon)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(appearance.muted)
+              Text(chip.text)
+                .font(.system(size: 10.5))
+                .foregroundStyle(appearance.inkSecondary)
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+              useElevatedSurface ? appearance.surface : appearance.surfaceActive,
+              in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(appearance.edge, lineWidth: 0.5)
+            )
+          }
+          if extraCount > 0 {
+            Text("+\(extraCount) more")
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(appearance.muted)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 3)
+          }
+        }
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      useElevatedSurface ? appearance.elevated : appearance.surface,
+      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(isMutedMode ? appearance.edge : tint.opacity(0.26), lineWidth: 0.5)
+    )
   }
 }

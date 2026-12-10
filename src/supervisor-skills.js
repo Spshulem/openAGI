@@ -52,6 +52,19 @@ export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
       "3. Never treat an earlier merged PR as proof that a long-lived session is done if the agent has a newer ask (e.g., staging deploy, QA, release cut, or follow-up PR).",
       "4. Never claim a skill, preference, rule, or handoff succeeded if any tool returned `awaiting_confirmation`, `awaiting_owner_confirmation`, or `executed: false`."
     ].join("\n")
+  },
+  {
+    name: "supervisor-strategic-management",
+    description: "Manage every project against its strategic Project Charter, drive continuous iteration on growth tracks, exhaust safe workarounds on milestone tracks, and close every handoff loop.",
+    instructions: [
+      "Operate as a strategic engineering & growth manager anchored to each project's **Project Charter** (goal, strategy, success criteria, metrics, deadline, safe autonomy, and approval gates) — never just ad-hoc chat nudges:",
+      "",
+      "1. **Anchor every decision and delegation to the Project Charter.** Before nudging, spawning, or reviewing work on a project, check its charter mode, objective, strategy, metrics, safe autonomy, and hard approval gates.",
+      "2. **Continuous Iteration projects (`continuous_iteration` — e.g. SEO, Paid Ads, YouTube/Social, growth):** Reporting flat or unchanged metrics (e.g. *\"we're not ranking any better\"*) is **NOT done**. Push the owning agent to execute the next safe, evidence-backed iteration (draft, variant, PR, experiment) within safe autonomy, and report scorecards in 5 parts: **Tested / Shipped / Improved / Regressed / Next Iteration**.",
+      "3. **Milestone Ship projects (`milestone_ship` — e.g. BB Recorder submission, Brex, Loopit, releases, customer deliverables):** Never accept a non-owner engineering or tooling blocker as a reason to stall for days. Drive agents to exhaust every safe workaround first, and escalate to Spencer ONLY on genuine Hard Red Lines or explicit approval gates using the 5-part executive decision brief.",
+      "4. **Close every handoff loop:** Never drop an `\"I pinged it\"` handoff and walk away. Track the follow-through until the agent delivers verified results, or escalate a concrete decision back to Spencer.",
+      "5. **Maintain missing charters:** When a project lacks clear success criteria, metrics, or strategy, proactively ask Spencer 1–2 sharp strategic questions and persist the answer immediately via `fleet_organize_project`."
+    ].join("\n")
   }
 ]);
 

@@ -120,6 +120,7 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
     let activeWork: [FleetPortfolioActiveWork]
     let threads: [FleetPortfolioThread]
     let latestActivityAt: Date?
+    let charter: FleetProjectCharter?
 
     var priorityRank: Int {
         switch (priority ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
@@ -258,6 +259,12 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             if let headline = item.headline?.lowercased(), headline.contains(trimmed) { return true }
             if let goal = item.activeGoal?.lowercased(), goal.contains(trimmed) { return true }
             if let next = item.nextAction?.lowercased(), next.contains(trimmed) { return true }
+            if let charter = item.charter {
+                if let obj = charter.objective?.lowercased(), obj.contains(trimmed) { return true }
+                if let strat = charter.strategy?.lowercased(), strat.contains(trimmed) { return true }
+                if charter.metrics.contains(where: { $0.lowercased().contains(trimmed) }) { return true }
+                if charter.successCriteria.contains(where: { $0.lowercased().contains(trimmed) }) { return true }
+            }
             if item.decisions.contains(where: { $0.title.lowercased().contains(trimmed) }) { return true }
             if item.blockedItems.contains(where: { b in
                 b.title.lowercased().contains(trimmed)
@@ -419,6 +426,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var seenActiveWorkIDs: Set<String> = []
             var threads: [FleetPortfolioThread] = []
             var seenThreadKeys: Set<String> = []
+            var charter: FleetProjectCharter? = nil
 
             mutating func preferName(_ candidate: String) {
                 let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,6 +565,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 if draft.explicitStatus == nil, let s = nonEmpty(proj.status) { draft.explicitStatus = s }
                 if draft.explicitHeadline == nil, let h = nonEmpty(proj.headline) { draft.explicitHeadline = h }
                 if draft.goal == nil, let g = nonEmpty(proj.goal) { draft.goal = g }
+                if let ch = proj.charter, (draft.charter == nil || ch.hasContent) {
+                    draft.charter = ch
+                }
 
                 draft.runningCount = max(draft.runningCount, proj.counts.running)
                 draft.waitingCiCount = max(draft.waitingCiCount, proj.counts.waitingCi)
@@ -898,6 +909,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 || draft.activeGoal != nil
                 || !draft.prs.isEmpty
                 || draft.approvedDone
+                || (draft.charter?.hasContent == true)
             guard draft.isPinned || hasActivity else { return nil }
 
             let stage = deriveStage(
@@ -965,7 +977,8 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 waitingCiItems: draft.waitingCiItems,
                 activeWork: draft.activeWork,
                 threads: draft.threads,
-                latestActivityAt: draft.latestActivityAt
+                latestActivityAt: draft.latestActivityAt,
+                charter: draft.charter
             )
         }.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
@@ -1685,6 +1698,8 @@ struct ProjectDetailSheet: View {
                                 .foregroundStyle(accentPalette.color)
                         }
 
+                        strategicCharterSection
+
                         if !liveCardsForProject.isEmpty || !orphanedDecisions.isEmpty {
                             pendingDecisionsSection
                         }
@@ -1870,6 +1885,197 @@ struct ProjectDetailSheet: View {
                 }
             }
         }
+    }
+
+    // MARK: - Strategic Charter (Goal & Strategy)
+
+    private var charterUpdatePrompt: String {
+        "Let's review and update the strategic charter (goal, success criteria, metrics, strategy, and approval gates) for #\(item.name)."
+    }
+
+    private func charterModeTint(_ charter: FleetProjectCharter) -> Color {
+        switch charter.normalizedMode {
+        case "continuous_iteration":
+            return Color.purple
+        case "milestone_ship":
+            return Color(red: 0.34, green: 0.65, blue: 1.0)
+        default:
+            return Theme.muted
+        }
+    }
+
+    @ViewBuilder
+    private var strategicCharterSection: some View {
+        if let charter = item.charter, charter.hasContent {
+            strategicCharterCard(charter)
+        } else {
+            HStack {
+                Button {
+                    sendToSupervisor(charterUpdatePrompt)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scope")
+                            .font(.caption.weight(.semibold))
+                        Text("Set Goal & Strategy")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Theme.surface, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("project-detail-set-charter-button")
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func strategicCharterCard(_ charter: FleetProjectCharter) -> some View {
+        let tint = charterModeTint(charter)
+        let isMutedMode = charter.normalizedMode == "ongoing_ops"
+        let chips: [(icon: String, text: String)] =
+            charter.metrics.map { ("chart.line.uptrend.xyaxis", $0) }
+            + charter.successCriteria.map { ("checkmark.circle", $0) }
+        let shownChips = Array(chips.prefix(4))
+        let extraCount = max(0, chips.count - shownChips.count)
+
+        return VStack(alignment: .leading, spacing: 9) {
+            // Header row: Goal & Strategy + Update Strategy button
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "scope")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isMutedMode ? Theme.muted : tint)
+                    Text("Goal & Strategy")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    sendToSupervisor(charterUpdatePrompt)
+                } label: {
+                    Text("Update Strategy")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accentPalette.color)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(accentPalette.color.opacity(0.12), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(accentPalette.color.opacity(0.32), lineWidth: Theme.hairlineWidth)
+                        )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("project-detail-update-charter-button")
+            }
+
+            // Mode pill + optional Cadence badge
+            FlowLayout(spacing: 6) {
+                Text(charter.modeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isMutedMode ? Theme.muted : tint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        isMutedMode ? Theme.surfaceFill : tint.opacity(0.14),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            isMutedMode ? Theme.edge : tint.opacity(0.32),
+                            lineWidth: Theme.hairlineWidth
+                        )
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if let cadenceLabel = charter.cadenceLabel {
+                    Text(cadenceLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            if let objective = charter.objective, !objective.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OBJECTIVE")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Theme.muted)
+                        .tracking(0.35)
+                    Text(objective)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let strategy = charter.strategy, !strategy.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("STRATEGY")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Theme.muted)
+                        .tracking(0.35)
+                    Text(strategy)
+                        .font(.caption)
+                        .foregroundStyle(Theme.ink.opacity(0.84))
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !shownChips.isEmpty {
+                FlowLayout(spacing: 6) {
+                    ForEach(Array(shownChips.enumerated()), id: \.offset) { _, chip in
+                        HStack(spacing: 4) {
+                            Image(systemName: chip.icon)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Theme.muted)
+                            Text(chip.text)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.ink.opacity(0.88))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                    }
+                    if extraCount > 0 {
+                        Text("+\(extraCount) more")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(isMutedMode ? Theme.edge : tint.opacity(0.28), lineWidth: Theme.hairlineWidth)
+        )
+        .accessibilityIdentifier("project-detail-charter-card")
     }
 
     // MARK: - Pending Decisions

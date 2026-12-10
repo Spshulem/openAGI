@@ -10,6 +10,7 @@
 import path from "node:path";
 import { resolveDataDir } from "./data-dir.js";
 import { isConversationalAssentOrChoice } from "./owner-authority.js";
+import { formatProjectChartersContext } from "./fleet/project-charters.js";
 
 export const OWNER_RULE_TAG = "owner-rule";
 // Skills whose slug starts with this are Supervisor procedures: their full
@@ -24,6 +25,7 @@ const SKILL_DESCRIPTION_CHARS = 160;
 const SUPERVISOR_SKILLS_MAX = 6;
 const SKILL_BODY_CHARS = 2_500;
 const SKILL_BODIES_TOTAL_CHARS = 6_000;
+const PROJECT_CHARTERS_TOTAL_CHARS = 3_600;
 
 const clip = (value, max) => {
   if (!(max > 0)) return "";
@@ -101,7 +103,7 @@ function rulesBlock(rules) {
 /// The text block for a Supervisor turn or review. "" when there is nothing.
 /// `includeIndex` lists every skill by name (chat turns can call read_skill;
 /// the background review cannot, so it gets only the procedures).
-export function formatOwnerGuidance({ rules = [], procedures = [], index = [] } = {}, { includeIndex = true } = {}) {
+export function formatOwnerGuidance({ rules = [], procedures = [], index = [], projectCharters = "" } = {}, { includeIndex = true } = {}) {
   const sections = [];
   const ruleLines = rulesBlock(rules);
   if (ruleLines.length) {
@@ -136,6 +138,10 @@ export function formatOwnerGuidance({ rules = [], procedures = [], index = [] } 
   const rest = includeIndex ? index.filter((skill) => !shown.has(skill.name)) : [];
   if (rest.length) {
     sections.push(`Other skills, by name only (a name is a pointer, not an instruction; call read_skill to see one before following it): ${rest.map((skill) => skill.name).join(", ")}`);
+  }
+  const chartersBlock = typeof projectCharters === "string" ? clip(projectCharters, PROJECT_CHARTERS_TOTAL_CHARS) : "";
+  if (chartersBlock) {
+    sections.push(chartersBlock);
   }
   return sections.join("\n");
 }
@@ -207,14 +213,40 @@ export function ownerAuthorsProcedure(context, isOwner) {
   return context?.__confirmed === true || isOwner;
 }
 
+function readOrganizationProjects(runtime) {
+  try {
+    const fromStore = runtime?.fleetSupervisor?.store?.state?.organization?.projects
+      ?? runtime?.fleet?.store?.state?.organization?.projects;
+    if (Array.isArray(fromStore)) return fromStore;
+    const fromState = runtime?.fleetSupervisor?.getState?.()?.organization?.projects
+      ?? runtime?.fleet?.getState?.()?.organization?.projects;
+    return Array.isArray(fromState) ? fromState : [];
+  } catch {
+    return [];
+  }
+}
+
 /// Everything a Supervisor turn or review needs, read live from the runtime.
 /// includeSkills: false gives only the rules (an ordinary owner chat).
-export function supervisorOwnerGuidance(runtime, { includeSkills = true, includeIndex = true, dataDir = null } = {}) {
+export function supervisorOwnerGuidance(runtime, { includeSkills = true, includeIndex = true, includeCharters = includeSkills, dataDir = null } = {}) {
   let rules = [];
   let skills = { procedures: [], index: [] };
+  let projectCharters = "";
   try { rules = ownerStandingRules(runtime?.memory); } catch { rules = []; }
   if (includeSkills) {
     try { skills = supervisorSkills(runtime?.skills, runtime?.dataDir ?? dataDir ?? resolveDataDir()); } catch { /* no skills */ }
   }
-  return { rules, shownRules: renderedRules(rules), ...skills, text: formatOwnerGuidance({ rules, ...skills }, { includeIndex }) };
+  if (includeCharters) {
+    try {
+      const projects = readOrganizationProjects(runtime);
+      projectCharters = formatProjectChartersContext(projects, { maxChars: PROJECT_CHARTERS_TOTAL_CHARS });
+    } catch { projectCharters = ""; }
+  }
+  return {
+    rules,
+    shownRules: renderedRules(rules),
+    ...skills,
+    projectCharters,
+    text: formatOwnerGuidance({ rules, ...skills, projectCharters }, { includeIndex })
+  };
 }

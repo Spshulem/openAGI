@@ -38,6 +38,7 @@ import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorD
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
+import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
@@ -1425,6 +1426,8 @@ export class FleetSupervisor {
     // One Merge / Admin Merge per PR at a time across every card naming it,
     // and each PR's last outcome for its cards (merge-attempts.js).
     this.mergeAttempts = new MergeAttempts({ now: () => this.now() });
+    // Closed-loop handoff watches for owner directives & strategic iteration enforcement.
+    this.handoffWatches = new HandoffWatchStore({ dir: path.join(this.dataDir, "fleet"), now: () => this.now() });
     // `${stewardThreadKey}|${domain}|${scope}` -> timestamp of last delegated ops ping.
     this.stewardDelegations = new Map();
     // `${stewardThreadKey}|${domain}|${scope}` -> { started, done } for in-flight background sends.
@@ -6410,40 +6413,132 @@ export class FleetSupervisor {
     return { text: raw, files: refs.length ? refs : null };
   }
 
+  resolveProjectForThread(threadKey, thread = null) {
+    const cleanKey = String(threadKey ?? "").trim();
+    const org = this.store?.organization?.() ?? this.store?.organizationState?.() ?? null;
+    const projects = Array.isArray(org?.projects) ? org.projects : [];
+    if (!projects.length) return null;
+
+    const assignment = cleanKey
+      ? (this.store?.threadAssignment?.(cleanKey) ?? org?.threadAssignments?.[cleanKey] ?? null)
+      : null;
+    if (assignment?.project) {
+      const assignedLower = String(assignment.project).trim().toLowerCase();
+      const byAssigned = projects.find((p) => {
+        const nameLower = String(p?.name ?? "").trim().toLowerCase();
+        const idLower = String(p?.id ?? "").trim().toLowerCase();
+        return (nameLower && nameLower === assignedLower) || (idLower && idLower === assignedLower);
+      });
+      if (byAssigned) return byAssigned;
+    }
+
+    const resolvedThread = thread
+      ?? (cleanKey ? (this.lastThreads.get(cleanKey) ?? this.knownThreads.get(cleanKey) ?? null) : null);
+    const repoLower = String(resolvedThread?.repo ?? "").trim().toLowerCase();
+    if (repoLower) {
+      const byRepo = projects.find((p) => {
+        const projRepo = String(p?.repo ?? "").trim().toLowerCase();
+        if (projRepo && projRepo === repoLower) return true;
+        const matchers = Array.isArray(p?.matchers) ? p.matchers : [];
+        return matchers.some((m) => String(m ?? "").trim().toLowerCase() === repoLower);
+      });
+      if (byRepo) return byRepo;
+    }
+
+    const hay = [
+      resolvedThread?.project,
+      resolvedThread?.repo,
+      resolvedThread?.title,
+      resolvedThread?.workspace,
+      resolvedThread?.cwd,
+      cleanKey
+    ].filter(Boolean).join(" ").toLowerCase();
+    if (!hay) return null;
+
+    for (const p of projects) {
+      const matchers = Array.isArray(p?.matchers)
+        ? p.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      if (matchers.some((m) => hay.includes(m))) return p;
+    }
+    for (const p of projects) {
+      const nameLower = String(p?.name ?? "").trim().toLowerCase();
+      if (nameLower && nameLower.length >= 3 && hay.includes(nameLower)) return p;
+    }
+    return null;
+  }
+
   async sendOwnerMessage(threadKey, message, opts = {}) {
     const { idempotencyKey = null, resume = false } = opts ?? {};
     const raw = String(message ?? "").trim();
-    let text = raw;
-    const prepared = this.prepareHandoffPayload(raw, opts?.files, {
+    const cleanKey = String(threadKey ?? "").trim();
+    const isSupervisorInternal = Boolean(
+      opts?.resume
+      || opts?.sensitive
+      || opts?.questionId
+      || !raw
+      || isSupervisorOwnPrompt(raw)
+      || raw.startsWith(SUPERVISOR_PREFIX)
+      || /^\[OpenAGI\s+supervisor\]/i.test(raw)
+    );
+    const priorThread = cleanKey
+      ? (this.lastThreads.get(cleanKey) ?? this.knownThreads.get(cleanKey) ?? null)
+      : null;
+    const priorAgentTextBeforeSend = String(priorThread?.lastAgentFull || priorThread?.lastAgentTail || priorThread?.lastAgentText || "").trim();
+    let matchedProject = null;
+    try {
+      matchedProject = this.resolveProjectForThread(cleanKey, priorThread);
+    } catch { /* project lookup never blocks sends */ }
+
+    let payloadRaw = raw;
+    if (
+      !isSupervisorInternal
+      && opts?.skipCharterContext !== true
+      && raw.length >= 15
+      && !raw.includes("[Project Charter:")
+      && matchedProject
+    ) {
+      const charterHeader = formatCharterHeaderForWorker(matchedProject);
+      if (charterHeader && (raw.length + charterHeader.length + 2) < INLINE_TEXT_MAX) {
+        payloadRaw = `${charterHeader}\n\n${raw}`;
+      }
+    }
+
+    let text = payloadRaw;
+    const prepared = this.prepareHandoffPayload(payloadRaw, opts?.files, {
       noBlobSpill: opts?.noDurableHold === true || opts?.sensitive === true
     });
     if (prepared.error) {
-      const action = this.store.recordAction({ threadKey: String(threadKey ?? "").trim() || null, playbook: "owner-message", status: "blocked", route: null, detail: prepared.error });
+      const action = this.store.recordAction({ threadKey: cleanKey || null, playbook: "owner-message", status: "blocked", route: null, detail: prepared.error });
       return { delivery: { status: "blocked", route: null, detail: prepared.error, actionId: action?.id ?? null } };
     }
     text = prepared.text;
     opts = { ...(opts ?? {}), files: prepared.files };
     if (!text) return { delivery: { status: "blocked", route: null, detail: "empty message" } };
     const recordManualFollowupIfEligible = (result) => {
-      if (
-        opts?.questionId
-        || opts?.resume
-        || opts?.sensitive
-        || !raw
-        || isSupervisorOwnPrompt(raw)
-        || raw.startsWith(SUPERVISOR_PREFIX)
-        || /^\[OpenAGI\s+supervisor\]/i.test(raw)
-      ) {
+      if (isSupervisorInternal) {
         return;
       }
       const deliveryStatus = String(result?.delivery?.status ?? "").toLowerCase();
+      const heldOffline = result?.delivery?.delivered === false
+        && Boolean(this.handoffs?.waiting?.().some((entry) => entry.threadKey === (priorThread?.key ?? cleanKey)));
+      if (!heldOffline && (deliveryStatus === "sent" || deliveryStatus === "queued" || deliveryStatus === "delivered")) {
+        if (opts?.skipHandoffWatch !== true && cleanKey && this.handoffWatches) {
+          try {
+            this.handoffWatches.register({
+              threadKey: priorThread?.key ?? cleanKey,
+              projectName: matchedProject?.name ?? priorThread?.project ?? null,
+              charterMode: matchedProject?.charter?.mode ?? null,
+              ownerGoal: raw,
+              baselineLastAgentAt: priorThread?.lastAgentAt ?? null,
+              baselineMsgHash: priorAgentTextBeforeSend ? shortHash(priorAgentTextBeforeSend) : null
+            });
+          } catch { /* non-fatal handoff watch registration */ }
+        }
+      }
       if (deliveryStatus !== "sent" && deliveryStatus !== "queued") return;
       try {
-        const cleanKey = String(threadKey ?? "").trim();
-        const priorThread = cleanKey
-          ? (this.lastThreads.get(cleanKey) ?? this.knownThreads.get(cleanKey) ?? null)
-          : null;
-        let priorAgentText = String(priorThread?.lastAgentFull || priorThread?.lastAgentText || "").trim();
+        let priorAgentText = priorAgentTextBeforeSend;
         if (!priorAgentText && cleanKey.startsWith("coding:")) {
           const codingStore = this.deps?.codingStore ?? this.codingStore ?? this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
           const chatId = cleanKey.slice("coding:".length).trim();
@@ -7583,7 +7678,7 @@ export class FleetSupervisor {
     // already closed, so it is sent unreviewed (as when the provider refuses
     // for budget), never dropped.
     const budgetPaused = reviewedByModel && Boolean(this.modelBudgetPause());
-    const sendUnreviewed = budgetPaused && metadata?.kind === "follow_through_verification";
+    const sendUnreviewed = budgetPaused && (metadata?.kind === "follow_through_verification" || metadata?.kind === "handoff-watch-result");
     if (budgetPaused) {
       this.usage.model("proactive", { skipped: "budget" });
       if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
@@ -7827,6 +7922,99 @@ export class FleetSupervisor {
 
       this.store.resolveFollowThroughWatch(watch.id, { outcome: outcomeKind, detail });
       outcomes.push({ watchId: watch.id, threadKey: thread.key, outcome: outcomeKind, detail });
+    }
+    return outcomes;
+  }
+
+  async reconcileHandoffWatches(rows = null) {
+    if (this.mode === "read-only" || !this.handoffWatches) return [];
+    const active = this.handoffWatches.listActive();
+    if (!active.length) return [];
+
+    let rowMap = null;
+    if (rows instanceof Map) {
+      rowMap = rows;
+    } else if (Array.isArray(rows)) {
+      rowMap = new Map();
+      for (const entry of rows) {
+        const t = entry?.thread ?? entry;
+        const k = t?.key ?? entry?.threadKey ?? null;
+        if (k) rowMap.set(k, t);
+      }
+    }
+
+    const nowMs = this.now();
+    const waitingOfflineKeys = new Set((this.handoffs?.waiting?.() ?? []).map((entry) => entry.threadKey));
+    const outcomes = [];
+    for (const watch of active) {
+      if (waitingOfflineKeys.has(watch.threadKey)) continue;
+      const thread = rowMap?.get(watch.threadKey)
+        ?? this.lastThreads.get(watch.threadKey)
+        ?? this.knownThreads.get(watch.threadKey)
+        ?? null;
+      const project = this.resolveProjectForThread(watch.threadKey, thread);
+      const decision = evaluateHandoffWatch({ watch, thread, project, now: nowMs });
+      if (!decision || decision.action === "wait") continue;
+
+      if (decision.action === "push_iteration") {
+        try {
+          const sent = await this.sendOwnerMessage(watch.threadKey, decision.prompt, {
+            skipHandoffWatch: true,
+            skipCharterContext: true
+          });
+          const status = String(sent?.delivery?.status ?? "").toLowerCase();
+          if (status === "sent" || status === "queued" || status === "delivered") {
+            const replyText = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "").trim();
+            this.handoffWatches.update(watch.id, {
+              status: "iterating",
+              iterationPushes: Number(watch.iterationPushes ?? 0) + 1,
+              lastPushAt: new Date(nowMs).toISOString(),
+              lastPushKind: decision.kind,
+              lastPushReason: decision.reason ?? null,
+              baselineLastAgentAt: thread?.lastAgentAt ?? new Date(nowMs).toISOString(),
+              baselineMsgHash: replyText ? shortHash(replyText) : (watch.baselineMsgHash ?? null)
+            }, nowMs);
+            outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action, kind: decision.kind });
+          }
+        } catch { /* never break watch reconciliation on send error */ }
+        continue;
+      }
+
+      if (decision.action === "stall_nudge") {
+        try {
+          const sent = await this.sendOwnerMessage(watch.threadKey, decision.prompt, {
+            skipHandoffWatch: true,
+            skipCharterContext: true
+          });
+          const status = String(sent?.delivery?.status ?? "").toLowerCase();
+          if (status === "sent" || status === "queued" || status === "delivered") {
+            this.handoffWatches.update(watch.id, {
+              stallNudges: Number(watch.stallNudges ?? 0) + 1,
+              lastNudgeAt: new Date(nowMs).toISOString()
+            }, nowMs);
+            outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action });
+          }
+        } catch { /* never break watch reconciliation on send error */ }
+        continue;
+      }
+
+      if (decision.action === "report_outcome" || decision.action === "report_stalled") {
+        try {
+          const postRes = await this.postSupervisorChatUpdate(decision.message, {
+            dedupeKey: `handoff-watch:${watch.id}`,
+            minGapMs: 5 * 60_000,
+            metadata: {
+              kind: "handoff-watch-result",
+              threadKey: watch.threadKey,
+              project: watch.projectName ?? project?.name ?? null
+            }
+          });
+          if (postRes?.deferred !== true) {
+            this.handoffWatches.markReported(watch.id, decision.summary ?? decision.message, nowMs);
+            outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action });
+          }
+        } catch { /* never break watch reconciliation on chat post error */ }
+      }
     }
     return outcomes;
   }
@@ -9006,8 +9194,8 @@ export class FleetSupervisor {
     return this.store.organization();
   }
 
-  upsertProject({ name, theme = null, alias = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined } = {}) {
-    const project = this.store.upsertProject({ name, theme, pinned, approvedDone, priority, deadlineAt, goal, matchers });
+  upsertProject({ name, theme = null, alias = null, pinned = undefined, approvedDone = undefined, priority = undefined, deadlineAt = undefined, goal = undefined, matchers = undefined, charter = undefined } = {}) {
+    const project = this.store.upsertProject({ name, theme, pinned, approvedDone, priority, deadlineAt, goal, matchers, charter });
     if (typeof alias === "string" && alias.trim()) {
       this.store.setProjectAlias(alias, project.name);
     }
@@ -9033,7 +9221,8 @@ export class FleetSupervisor {
         priority: item?.priority,
         deadlineAt: item?.deadlineAt,
         goal: item?.goal,
-        matchers: item?.matchers
+        matchers: item?.matchers,
+        charter: item?.charter
       });
       if (typeof item?.alias === "string" && item.alias.trim()) {
         this.store.setProjectAlias(item.alias, project.name);
@@ -12519,6 +12708,11 @@ export class FleetSupervisor {
     }
     try {
       await this.reconcileFollowThroughWatches({ byKey, items, started });
+      if (this.mode !== "read-only") {
+        try {
+          await this.reconcileHandoffWatches(byKey);
+        } catch { /* handoff watch reconciliation never breaks a tick */ }
+      }
       await this.reconcileUrgentDeadlines({ started });
       await this.maybePostProactiveSupervisorDigest({
         snapshot,

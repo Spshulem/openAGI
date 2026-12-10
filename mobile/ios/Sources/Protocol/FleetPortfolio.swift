@@ -571,6 +571,109 @@ public struct FleetPortfolioWaitingCIItem: Codable, Sendable, Equatable, Identif
     }
 }
 
+public struct FleetProjectCharter: Codable, Sendable, Equatable {
+    public var mode: String?
+    public var objective: String?
+    public var strategy: String?
+    public var successCriteria: [String]
+    public var metrics: [String]
+    public var safeAutonomy: [String]
+    public var approvalGates: [String]
+    public var cadence: String?
+    public var lastScorecardAt: String?
+    public var updatedAt: String?
+
+    public init(
+        mode: String? = nil,
+        objective: String? = nil,
+        strategy: String? = nil,
+        successCriteria: [String] = [],
+        metrics: [String] = [],
+        safeAutonomy: [String] = [],
+        approvalGates: [String] = [],
+        cadence: String? = nil,
+        lastScorecardAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.mode = mode
+        self.objective = objective
+        self.strategy = strategy
+        self.successCriteria = successCriteria
+        self.metrics = metrics
+        self.safeAutonomy = safeAutonomy
+        self.approvalGates = approvalGates
+        self.cadence = cadence
+        self.lastScorecardAt = lastScorecardAt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, objective, strategy, successCriteria, metrics
+        case safeAutonomy, approvalGates, cadence, lastScorecardAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .mode))
+        objective = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .objective))
+        strategy = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .strategy))
+        successCriteria = c.lenientList(String.self, .successCriteria)
+            .compactMap { FleetPortfolioLinkHelper.clean($0) }
+        metrics = c.lenientList(String.self, .metrics)
+            .compactMap { FleetPortfolioLinkHelper.clean($0) }
+        safeAutonomy = c.lenientList(String.self, .safeAutonomy)
+            .compactMap { FleetPortfolioLinkHelper.clean($0) }
+        approvalGates = c.lenientList(String.self, .approvalGates)
+            .compactMap { FleetPortfolioLinkHelper.clean($0) }
+        cadence = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .cadence))
+        lastScorecardAt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .lastScorecardAt))
+        updatedAt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .updatedAt))
+    }
+
+    public var normalizedMode: String {
+        switch (mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "continuous_iteration", "continuous-iteration":
+            return "continuous_iteration"
+        case "milestone_ship", "milestone-ship":
+            return "milestone_ship"
+        case "ongoing_ops", "ongoing-ops":
+            return "ongoing_ops"
+        default:
+            return "ongoing_ops"
+        }
+    }
+
+    public var modeLabel: String {
+        switch normalizedMode {
+        case "continuous_iteration":
+            return "Continuous Iteration"
+        case "milestone_ship":
+            return "Milestone Ship"
+        default:
+            return "Ongoing Ops"
+        }
+    }
+
+    public var cadenceLabel: String? {
+        switch (cadence ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "daily": return "Daily"
+        case "weekly": return "Weekly"
+        default: return nil
+        }
+    }
+
+    public var hasContent: Bool {
+        let hasObjective = !(objective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasStrategy = !(strategy?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasObjective
+            || hasStrategy
+            || !successCriteria.isEmpty
+            || !metrics.isEmpty
+            || !safeAutonomy.isEmpty
+            || !approvalGates.isEmpty
+    }
+}
+
 public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
@@ -592,6 +695,7 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
     public var openPrs: [FleetPortfolioPR]?
     public var blockedItems: [FleetPortfolioBlockedItem]?
     public var waitingCiItems: [FleetPortfolioWaitingCIItem]?
+    public var charter: FleetProjectCharter?
 
     public init(
         id: String,
@@ -613,7 +717,8 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
         threads: [FleetPortfolioThread] = [],
         openPrs: [FleetPortfolioPR]? = nil,
         blockedItems: [FleetPortfolioBlockedItem]? = nil,
-        waitingCiItems: [FleetPortfolioWaitingCIItem]? = nil
+        waitingCiItems: [FleetPortfolioWaitingCIItem]? = nil,
+        charter: FleetProjectCharter? = nil
     ) {
         self.id = id
         self.name = name
@@ -635,12 +740,13 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
         self.openPrs = openPrs
         self.blockedItems = blockedItems
         self.waitingCiItems = waitingCiItems
+        self.charter = charter
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, pinned, priority, repo, status, stage, stageReason, approvedDone
         case headline, goal, deadlineAt, counts, latestActivityAt, openQuestions
-        case activeWork, threads, openPrs, blockedItems, waitingCiItems
+        case activeWork, threads, openPrs, blockedItems, waitingCiItems, charter
     }
 
     private enum AliasKeys: String, CodingKey {
@@ -690,6 +796,7 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
         } else {
             waitingCiItems = nil
         }
+        charter = c.lenient(FleetProjectCharter.self, .charter)
     }
 }
 
