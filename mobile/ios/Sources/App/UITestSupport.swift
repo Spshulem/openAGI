@@ -18,6 +18,8 @@ struct UITestRoot: View {
                             onCancel: { session.goBack() }, onPaired: { session.paired() })
             } else if ProcessInfo.processInfo.arguments.contains("--ui-guided-setup") {
                 WelcomeView(availability: .unsupported, prefersChat: true)
+            } else if StoreScreenshotProtocol.isOnboardingMode {
+                WelcomeView(availability: .available, prefersChat: false)
             } else {
                 RootTabView(testingModel: model)
             }

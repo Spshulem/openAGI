@@ -412,10 +412,20 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     if (!answer || answer.length > ANSWER_MAX) return fail(400, "Pick one of the question's options.");
     if (!open) return fail(404, "No open question with that id.");
     const options = Array.isArray(open.options) ? open.options : [];
+    const lowerAnswer = answer.toLowerCase();
     const isSessionErrorRetry = open.kind === "session-error"
       && Boolean(open.threadKey)
-      && (answer === "Retry session" || answer === "Retry the previous step and continue toward the goal.");
-    if (answer !== "dismiss" && !isSessionErrorRetry && !options.includes(answer)) return fail(400, "Pick one of the question's options.");
+      && (lowerAnswer === "retry" || answer === "Retry session" || answer === "Retry the previous step and continue toward the goal.");
+    const isRecoveryAction = ["limit", "session-error", "infra", "stuck", "deliver"].includes(open.kind)
+      && (
+        answer === "Switch model"
+        || answer === "Try another provider"
+        || answer === "Switch model & retry"
+        || (lowerAnswer === "retry" && options.some((o) => String(o).toLowerCase() === "retry"))
+      );
+    const hasExactOrCaseOption = options.includes(answer)
+      || (lowerAnswer === "retry" && options.some((o) => String(o).toLowerCase() === "retry"));
+    if (answer !== "dismiss" && !isSessionErrorRetry && !isRecoveryAction && !hasExactOrCaseOption) return fail(400, "Pick one of the question's options.");
     if (answer === "Answer question" && typeof body.clarification === "string" && body.clarification.length > 2000) {
       return fail(400, "Provide a clarification of 1 to 2000 characters.");
     }

@@ -411,7 +411,8 @@ test("countThreadNudgesInWindow, lastStaleNudgeAt, hard 24h nudge cap, and 15m s
     detail: "not sent: linked active work is no longer active"
   });
   assert.equal(lastStaleNudgeAt(sup.store, threadKey), staleAt);
-  assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 1);
+  // Failed/stale delivery attempts do NOT burn the daily nudge cap.
+  assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 0);
 
   // 2 minutes after stale -> MUST be skipped by STALE_NUDGE_COOLDOWN_MS (15m)
   const d1 = makeDecision("Batch try 1");
@@ -438,10 +439,10 @@ test("countThreadNudgesInWindow, lastStaleNudgeAt, hard 24h nudge cap, and 15m s
   assert.equal(deliveries.length, 1, "delivery allowed once 15m stale backoff expires");
   // Most recent autonomous nudge is now "sent", so lastStaleNudgeAt is null
   assert.equal(lastStaleNudgeAt(sup.store, threadKey), null);
-  // Action + ledger pair for the single delivery must NOT double-count (1 stale + 1 sent = 2)
-  assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 2);
+  // Action + ledger pair for the single delivery must NOT double-count (stale excluded -> 1 sent)
+  assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 1);
 
-  // Explicit owner actions and >24h old nudges must NOT count toward the 24h cap
+  // Explicit owner actions, failed/stale attempts, and >24h old nudges must NOT count toward the 24h cap
   sup.store.recordNudge(threadKey, {
     playbook: "owner-answer",
     route: "paseo-send",
@@ -463,24 +464,22 @@ test("countThreadNudgesInWindow, lastStaleNudgeAt, hard 24h nudge cap, and 15m s
     status: "stale",
     at: new Date(nowMs - 25 * 60 * 60_000).toISOString()
   });
-  assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 2);
+  sup.store.recordAction({
+    kind: "nudge",
+    playbook: "resume",
+    threadKey,
+    status: "failed",
+    at: new Date(nowMs - 10 * 60_000).toISOString()
+  });
+  assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 1);
 
-  // 2. Hit the hard 24h cap (default maxNudgesPerThreadPerDay = 6) with mix of sent + stale nudges
-  for (let i = 0; i < 2; i += 1) {
+  // 2. Hit the hard 24h cap (default maxNudgesPerThreadPerDay = 6) with sent/queued nudges
+  for (let i = 0; i < 5; i += 1) {
     sup.store.recordNudge(threadKey, {
       playbook: "resume",
       route: "paseo-send",
       status: "sent",
       at: new Date(nowMs - (50 + i * 10) * 60_000).toISOString()
-    });
-  }
-  for (let i = 0; i < 2; i += 1) {
-    sup.store.recordAction({
-      kind: "nudge",
-      playbook: "goal-continuation",
-      threadKey,
-      status: "stale",
-      at: new Date(nowMs - (90 + i * 10) * 60_000).toISOString()
     });
   }
   assert.equal(countThreadNudgesInWindow(sup.store, threadKey, { now: nowMs }), 6);

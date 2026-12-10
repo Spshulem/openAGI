@@ -294,7 +294,12 @@ test("remote Paseo host threads (isLocalHost: false) are never autonomously fail
 
   const sup = new FleetSupervisor({
     dataDir: dir,
-    runtime: { events: { emit() {} } },
+    runtime: {
+      events: { emit() {} },
+      nodeCapabilities: {
+        list: (capId) => (capId === "fleet-supervisor" ? [{ nodeId: "srv_4x2crHynU7yi", serverId: "srv_4x2crHynU7yi", online: true, ready: true }] : [])
+      }
+    },
     config: { enabled: true, mode: "auto", paseo: { enabled: true, only: true }, review: { enabled: false }, decisions: { enabled: false } },
     deps: {
       now: () => nowMs,
@@ -398,7 +403,12 @@ test("auto-failover skips stale >24h historical error sessions and adopts existi
 
   const sup = new FleetSupervisor({
     dataDir: dir,
-    runtime: { events: { emit() {} } },
+    runtime: {
+      events: { emit() {} },
+      nodeCapabilities: {
+        list: (capId) => (capId === "fleet-supervisor" ? [{ nodeId: "srv_4x2crHynU7yi", serverId: "srv_4x2crHynU7yi", online: true, ready: true }] : [])
+      }
+    },
     config: { enabled: true, mode: "auto", paseo: { enabled: true, only: true }, review: { enabled: false }, decisions: { enabled: false } },
     deps: {
       now: () => nowMs,

@@ -534,6 +534,10 @@ struct TodayView: View {
             Text(project.runningCount > 0 ? "\(project.runningCount) moving" : (project.waitingCiCount > 0 ? "\(project.waitingCiCount) CI" : "Moving"))
                 .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(accentPalette.color)
+        case .idle:
+            Text("Quiet")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Theme.muted)
         case .done:
             Text("100% Done")
                 .font(.caption2.weight(.semibold))

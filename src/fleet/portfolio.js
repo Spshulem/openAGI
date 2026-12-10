@@ -205,12 +205,46 @@ function recommendedActionForBlocked(thread) {
     : "Inspect the blocker on this session and push a fix or retry.";
 }
 
+function remediationStatusForBlocker(thread) {
+  const decisionAction = String(thread?.decision?.action ?? "").trim().toLowerCase();
+  const decisionReason = String(thread?.decision?.reason ?? "");
+  const errKind = String(thread?.error?.kind ?? "").trim().toLowerCase();
+  const reason = String(thread?.reason ?? "");
+  const combined = `${reason} ${decisionReason} ${errKind}`;
+  if (
+    decisionAction === "ask-user"
+    || thread?.decision?.question
+    || errKind === "logged-out"
+    || errKind === "disk-full"
+    || /\b(?:exhausted|logged[- ]?out|disk[- ]?full|needs owner|owner blocker|manual)\b/i.test(combined)
+  ) {
+    return "needs_owner";
+  }
+  if (
+    errKind === "model-limit"
+    || /\b(?:switch(?:ing)?\s+model|failover|model[- ]?limit|server_is_overloaded|at capacity|503)\b/i.test(combined)
+  ) {
+    if (decisionAction === "nudge" || decisionAction === "wait" || errKind === "model-limit") {
+      return "switching_model";
+    }
+  }
+  if (decisionAction === "nudge" || decisionAction === "wait") {
+    return "auto_retrying";
+  }
+  return "needs_owner";
+}
+
 function deriveProjectStage(bucket) {
   const c = bucket.counts;
   const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
-  const blockedCount = c.blocked ?? 0;
+  const blockedItems = Array.isArray(bucket.blockedItems) ? bucket.blockedItems : [];
+  const ownerBlockedCount = blockedItems.length > 0
+    ? blockedItems.filter((item) => item?.remediationStatus === "needs_owner").length
+    : (c.blocked ?? 0);
+  const autoRecoveringCount = Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
   const runningCount = c.running ?? 0;
   const waitingCiCount = c.waitingCi ?? 0;
+  const agentWorkCount = c.agentWork ?? 0;
   const approvedDone = bucket.approvedDone === true;
 
   if (needsCount > 0) {
@@ -219,16 +253,18 @@ function deriveProjectStage(bucket) {
       stageReason: `${needsCount} decision${needsCount === 1 ? "" : "s"} waiting on you`
     };
   }
-  if (blockedCount > 0) {
+  if (ownerBlockedCount > 0) {
     return {
       stage: "waiting_on_you",
-      stageReason: `${blockedCount} blocked session${blockedCount === 1 ? "" : "s"} need${blockedCount === 1 ? "s" : ""} unblocking`
+      stageReason: `${ownerBlockedCount} blocked session${ownerBlockedCount === 1 ? "" : "s"} need${ownerBlockedCount === 1 ? "s" : ""} unblocking`
     };
   }
-  if (runningCount > 0 || waitingCiCount > 0) {
+  if (runningCount > 0 || waitingCiCount > 0 || agentWorkCount > 0 || autoRecoveringCount > 0) {
     const parts = [];
     if (runningCount > 0) parts.push(`${runningCount} running`);
     if (waitingCiCount > 0) parts.push(`${waitingCiCount} waiting on CI`);
+    if (agentWorkCount > 0) parts.push(`${agentWorkCount} agent work`);
+    if (autoRecoveringCount > 0) parts.push(`${autoRecoveringCount} auto-recovering`);
     return {
       stage: "moving_forward",
       stageReason: parts.join(" · ")
@@ -240,15 +276,9 @@ function deriveProjectStage(bucket) {
       stageReason: "Confirmed 100% done"
     };
   }
-  if (bucket.pinned === true || (c.activeWork ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0) {
-    return {
-      stage: "waiting_on_you",
-      stageReason: "No active agent — needs direction or confirm 100% done"
-    };
-  }
   return {
-    stage: "done",
-    stageReason: "No active work"
+    stage: "idle",
+    stageReason: "Quiet — no active work or pending decisions"
   };
 }
 
@@ -259,7 +289,7 @@ function deriveProjectStatus(bucket) {
     && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
   if ((c.blocked ?? 0) > 0 || hasFailingPr) return "blocked";
   if ((c.running ?? 0) > 0) return "working";
-  if ((c.waitingCi ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0 || (c.activeWork ?? 0) > 0) return "waiting";
+  if ((c.waitingCi ?? 0) > 0 || (c.agentWork ?? 0) > 0 || (bucket.openPrs?.length ?? 0) > 0 || (c.activeWork ?? 0) > 0) return "waiting";
   return "quiet";
 }
 
@@ -313,7 +343,7 @@ function deriveProjectHeadline(bucket, configuredGoal = null) {
   if (bucket.stage === "done") {
     return bucket.approvedDone ? "Confirmed 100% done" : "No active work";
   }
-  return "No active agent — needs direction or confirm 100% done";
+  return "Quiet — no active work or pending decisions";
 }
 
 function repoFromConfiguredProject(proj) {
@@ -502,8 +532,8 @@ export function buildCanonicalPortfolio({
         repo: null,
         charter: null,
         status: "quiet",
-        stage: "waiting_on_you",
-        stageReason: "No active agent — needs direction or confirm 100% done",
+        stage: "idle",
+        stageReason: "Quiet — no active work or pending decisions",
         headline: "Quiet — no active threads",
         openPrs: [],
         blockedItems: [],
@@ -515,6 +545,8 @@ export function buildCanonicalPortfolio({
           orphanedNeedsHuman: 0,
           blocked: 0,
           stalled: 0,
+          agentWork: 0,
+          prNotReady: 0,
           done: 0,
           total: 0,
           activeWork: 0
@@ -669,7 +701,14 @@ export function buildCanonicalPortfolio({
         bucket.orphanedDecisions.push(orphan);
         orphanedDecisions.push(orphan);
       }
-    } else if (t.state === "infra-blocked" || t.state === "stopped" || (t.state === "pr-not-ready" && !threadMuted)) {
+    } else if (!threadMuted && t.state === "pr-not-ready") {
+      bucket.counts.prNotReady += 1;
+      bucket.counts.agentWork += 1;
+    } else if (!threadMuted && t.state === "stopped" && t.agentStatus !== "error" && !t.error && t.decision?.action !== "ask-user") {
+      bucket.counts.agentWork += 1;
+      bucket.counts.stalled += 1;
+    } else if (!threadMuted && (t.state === "infra-blocked" || t.state === "stopped" || t.agentStatus === "error")) {
+      const remediationStatus = remediationStatusForBlocker(t);
       bucket.counts.blocked += 1;
       bucket.counts.stalled += 1;
       bucket.blockedItems.push({
@@ -680,6 +719,7 @@ export function buildCanonicalPortfolio({
         state: t.state,
         reason: clampText(redactSecrets(t.reason ?? t.state), 180),
         recommendedAction: clampText(recommendedActionForBlocked(t), 180),
+        remediationStatus,
         lastActivityAt: actAt
       });
     }
@@ -820,8 +860,11 @@ export function buildCanonicalPortfolio({
     orphanedNeedsHuman: scopedOrphaned.length,
     blocked: matchingProjects.reduce((sum, p) => sum + p.counts.blocked, 0),
     stalled: matchingProjects.reduce((sum, p) => sum + p.counts.stalled, 0),
+    agentWork: matchingProjects.reduce((sum, p) => sum + (p.counts.agentWork ?? 0), 0),
+    prNotReady: matchingProjects.reduce((sum, p) => sum + (p.counts.prNotReady ?? 0), 0),
     waitingOnYou: matchingProjects.filter((p) => p.stage === "waiting_on_you").length,
     movingForward: matchingProjects.filter((p) => p.stage === "moving_forward").length,
+    idle: matchingProjects.filter((p) => p.stage === "idle").length,
     done: matchingProjects.filter((p) => p.stage === "done").length,
     pinned: matchingProjects.filter((p) => p.pinned === true).length,
     activeWorkItems: scopedActiveWorkTotal,

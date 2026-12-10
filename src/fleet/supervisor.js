@@ -28,7 +28,7 @@ import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
 import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
-import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
+import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
@@ -62,7 +62,7 @@ import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
 import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
-import { inferProviderFamilyFromModel, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
+import { getModelDegradationPenalty, inferProviderFamilyFromModel, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
@@ -158,7 +158,8 @@ const HELD_BEHIND_PERMISSION = "Paseo session is paused at a permission prompt; 
 const FOLLOW_THROUGH_PROMPT_GRACE_MS = 2 * 60 * 60_000;
 export const STALE_NUDGE_COOLDOWN_MS = 15 * 60_000;
 export const DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY = 6;
-const AUTONOMOUS_NUDGE_COUNTED_STATUSES = new Set(["sent", "queued", "stale", "failed"]);
+const AUTONOMOUS_NUDGE_COUNTED_STATUSES = new Set(["sent", "queued"]);
+const ALL_TRACKED_NUDGE_STATUSES = new Set(["sent", "queued", "stale", "failed"]);
 const OWNER_ACTION_PLAYBOOKS = new Set([
   "owner-answer",
   "owner-message",
@@ -195,7 +196,7 @@ function lastNudgeCapResetAt(store, threadKey) {
   return maxMs;
 }
 
-function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, afterResetMs = 0 } = {}) {
+function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, afterResetMs = 0, countedStatuses = AUTONOMOUS_NUDGE_COUNTED_STATUSES } = {}) {
   if (!store || !threadKey) return [];
   const rawActions = Array.isArray(store?.state?.actions)
     ? store.state.actions
@@ -207,7 +208,7 @@ function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, after
     if (action.kind !== "nudge") continue;
     if (isOwnerNudgeEntry(action)) continue;
     const status = String(action.status ?? "").trim().toLowerCase();
-    if (!AUTONOMOUS_NUDGE_COUNTED_STATUSES.has(status)) continue;
+    if (!ALL_TRACKED_NUDGE_STATUSES.has(status)) continue;
     const ts = Date.parse(action.at ?? action.updatedAt ?? "");
     if (!Number.isFinite(ts) || ts < minMs || (afterResetMs > 0 && ts <= afterResetMs)) continue;
     actionEvents.push({
@@ -228,7 +229,7 @@ function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, after
   for (const entry of rawNudges) {
     if (!entry || isOwnerNudgeEntry(entry)) continue;
     const status = String(entry.status ?? "").trim().toLowerCase();
-    if (!AUTONOMOUS_NUDGE_COUNTED_STATUSES.has(status)) continue;
+    if (!ALL_TRACKED_NUDGE_STATUSES.has(status)) continue;
     const startTs = Date.parse(entry.sentAt ?? entry.at ?? "");
     const endTs = Date.parse(entry.at ?? entry.sentAt ?? "");
     const refTs = Number.isFinite(endTs) ? endTs : startTs;
@@ -268,7 +269,9 @@ function collectAutonomousThreadNudgeEvents(store, threadKey, { minMs = 0, after
     }
   }
 
-  return [...actionEvents, ...ledgerOnlyEvents].sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
+  return [...actionEvents, ...ledgerOnlyEvents]
+    .filter((event) => countedStatuses.has(event.status))
+    .sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
 }
 
 export function countThreadNudgesInWindow(store, threadKey, { now = Date.now(), windowMs = 24 * 60 * 60_000 } = {}) {
@@ -277,13 +280,13 @@ export function countThreadNudgesInWindow(store, threadKey, { now = Date.now(), 
   const winMs = Number.isFinite(Number(windowMs)) && Number(windowMs) > 0 ? Number(windowMs) : (24 * 60 * 60_000);
   const resetMs = lastNudgeCapResetAt(store, threadKey);
   const minMs = nowMs - winMs;
-  return collectAutonomousThreadNudgeEvents(store, threadKey, { minMs, afterResetMs: resetMs }).length;
+  return collectAutonomousThreadNudgeEvents(store, threadKey, { minMs, afterResetMs: resetMs, countedStatuses: AUTONOMOUS_NUDGE_COUNTED_STATUSES }).length;
 }
 
 export function lastStaleNudgeAt(store, threadKey) {
   if (!store || !threadKey) return null;
   const resetMs = lastNudgeCapResetAt(store, threadKey);
-  const events = collectAutonomousThreadNudgeEvents(store, threadKey, { afterResetMs: resetMs });
+  const events = collectAutonomousThreadNudgeEvents(store, threadKey, { afterResetMs: resetMs, countedStatuses: ALL_TRACKED_NUDGE_STATUSES });
   if (!events.length) return null;
   const latest = events[events.length - 1];
   return latest.status === "stale" ? latest.ts : null;
@@ -402,8 +405,19 @@ const GROUPED_KINDS = Object.freeze({
   limit: { dedupeKey: "limit:group", options: ["wait", "added"], match: ["wait", "added"], title: (n, reset) => `${n} thread${n === 1 ? "" : "s"} capped. Reset ${reset}. Add acct?`, body: (labels) => `Waiting on reset: ${labels}.` },
   open: { dedupeKey: "open:group", options: ["opened", "skip"], title: (n) => `${n} stuck, can't reach. Open ${n === 1 ? "it" : "them"}?`, body: (labels) => `No live session to message: ${labels}.` },
   // Always one question, even for one thread, so the owner's answer holds
-  // while the set of failing threads changes under it.
-  deliver: { dedupeKey: "deliver:group", options: ["done", "skip"], match: ["done", "skip"], minSize: 1, title: (n) => `${n} stopped. Nudges can't get through. Nudge ${n === 1 ? "it" : "them"}?`, body: (labels) => `Sends keep failing: ${labels}.` }
+  // while the set of failing threads changes under it. Summarizes diagnosed
+  // root causes instead of a generic "Nudges can't get through" prompt.
+  deliver: {
+    dedupeKey: "deliver:group",
+    options: ["Switch model & retry", "Retry", "Skip"],
+    match: ["Switch model & retry", "Retry", "Skip"],
+    legacyMatch: ["done", "skip"],
+    minSize: 1,
+    title: (n, _reset, summary) => (summary
+      ? `${n} thread${n === 1 ? "" : "s"} blocked (${summary})`
+      : `${n} thread${n === 1 ? "" : "s"} failed delivery — recover?`),
+    body: (labels) => `Root causes: ${labels}.`
+  }
 });
 // A question card item is the agent's own words, read from the card itself:
 // the review never closes or rewrites one either.
@@ -785,8 +799,10 @@ export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
     const kind = decision.question.kind;
     // Only questions with the group's exact choices merge; a model-limit
     // question ("switched" / "wait") keeps its own wording and buttons.
-    const match = GROUPED_KINDS[kind]?.match;
-    const sameChoices = !match || JSON.stringify(decision.question.options) === JSON.stringify(match);
+    const specMatch = GROUPED_KINDS[kind]?.match;
+    const legacyMatch = GROUPED_KINDS[kind]?.legacyMatch;
+    const optsJson = JSON.stringify(decision.question.options);
+    const sameChoices = !specMatch || optsJson === JSON.stringify(specMatch) || (legacyMatch && optsJson === JSON.stringify(legacyMatch));
     if (groups[kind] && sameChoices) { groups[kind].push(decision); continue; }
     const titleKey = kind === "infra" && !decision.question.options?.includes("retry")
       ? `infra:${decision.question.title}`
@@ -806,15 +822,37 @@ export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
     // members reassessed this scan and no longer asked drop out of it.
     if (!list.length || (list.length < minSize && !list.every((decision) => decision.carried))) continue;
     const threads = list.map((decision) => byKey.get(decision.threadKey)).filter(Boolean);
-    // A delivery failure names its reason, so the owner knows what to fix.
+    // A delivery failure names its diagnosed root cause, so the owner knows what to fix.
+    let causeSummary = "";
+    if (kind === "deliver") {
+      const causeCounts = new Map();
+      for (const decision of list) {
+        const t = byKey.get(decision.threadKey);
+        const fk = decision.question?.meta?.deliveryFailureKind
+          || classifyDeliveryFailure(decision.reason ?? decision.question?.body ?? "", t);
+        const lbl = deliveryFailureLabel(fk);
+        causeCounts.set(lbl, (causeCounts.get(lbl) ?? 0) + 1);
+      }
+      causeSummary = [...causeCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([lbl, count]) => `${count} ${lbl}`)
+        .join(", ");
+    }
     const labels = kind === "deliver"
-      ? list.map((decision) => (decision.carried ? threadLabel(byKey.get(decision.threadKey)) : `${threadLabel(byKey.get(decision.threadKey))} (${String(decision.reason ?? "").replace(/^can't deliver: /, "")})`)).join(", ")
+      ? list.map((decision) => {
+          const t = byKey.get(decision.threadKey);
+          if (decision.carried) return threadLabel(t);
+          const fk = decision.question?.meta?.deliveryFailureKind
+            || classifyDeliveryFailure(decision.reason ?? decision.question?.body ?? "", t);
+          const rawReason = String(decision.reason ?? "").replace(/^can't deliver(?:\s*\([^)]*\))?:\s*/i, "");
+          return `${threadLabel(t)} [${deliveryFailureLabel(fk)}: ${rawReason}]`;
+        }).join(", ")
       : threads.map(threadLabel).join(", ");
     const resets = threads.map((thread) => thread.error?.resetAt).filter(Boolean).sort();
     out.push({
       kind, dedupeKey: part ? `${spec.dedupeKey}:${part + 1}` : spec.dedupeKey, options: spec.options, playbook: null, threadKey: null, prRef: null,
       threadKeys: list.map((decision) => decision.threadKey),
-      title: spec.title(list.length, formatReset(resets[0])),
+      title: spec.title(list.length, formatReset(resets[0]), causeSummary),
       body: spec.body(labels)
     });
   }
@@ -947,14 +985,39 @@ function failoverSignature(thread) {
 const AUTO_FAILOVER_MAX_AGE_MS = 24 * 60 * 60_000;
 
 // Autonomous background Paseo actions (auto-failover, precedent nudges, and
-// goal-continuation) only act on this host's own Paseo sessions unless remote
-// management is explicitly enabled. This prevents multiple paired OpenAGI
-// supervisors (e.g. Mac + BuildBot3) from double-spawning failovers or
-// tag-teaming the same remote session with separate ledgers.
-function allowsAutonomousPaseoAction(thread, config) {
+// goal-continuation) act on local Paseo sessions, and on remote Paseo hosts
+// when `manageRemoteHosts` is true OR when unset and no peer supervisor is
+// actively heartbeating for that host. Explicit `manageRemoteHosts === false`
+// (e.g. OPENAGI_PASEO_MANAGE_REMOTE=false) always keeps remote hosts hands-off.
+function hasActivePeerSupervisorForHost(thread, runtime) {
+  const peers = runtime?.nodeCapabilities?.list?.("fleet-supervisor");
+  if (!Array.isArray(peers) || peers.length === 0) return false;
+  const serverId = String(thread?.meta?.serverId ?? "").trim().toLowerCase();
+  const hostName = String(thread?.meta?.hostName ?? thread?.meta?.hostLabel ?? "").trim().toLowerCase();
+  const hostUrl = String(thread?.meta?.hostUrl ?? "").trim().toLowerCase();
+  for (const peer of peers) {
+    if (!peer) continue;
+    if (peer.online === false || peer.connected === false || peer.ready === false) continue;
+    const ids = [peer.nodeId, peer.hostName, peer.label, peer.paseoServerId, peer.serverId]
+      .map((v) => String(v ?? "").trim().toLowerCase())
+      .filter(Boolean);
+    if (
+      (serverId && ids.includes(serverId))
+      || (hostName && ids.includes(hostName))
+      || (hostUrl && ids.some((id) => hostUrl.includes(id)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function allowsAutonomousPaseoAction(thread, config, runtime = null) {
   if (thread?.kind !== "paseo") return true;
   if (config?.paseo?.manageRemoteHosts === true) return true;
-  return thread?.meta?.isLocalHost !== false;
+  if (config?.paseo?.manageRemoteHosts === false) return thread?.meta?.isLocalHost !== false;
+  if (thread?.meta?.isLocalHost !== false) return true;
+  return !hasActivePeerSupervisorForHost(thread, runtime);
 }
 
 // Detects when an agent's latest reply explicitly reports that the tracked
@@ -1277,21 +1340,27 @@ const STALE_AGENT_ASK_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const STALE_CODING_AGENT_ASK_MAX_AGE_MS = 24 * 60 * 60_000;
 const AUTO_MODEL_FAILOVER_COOLDOWN_MS = 30 * 60_000;
 
-function pickFallbackPaseoModel(supportedModels, failedModel) {
+function pickFallbackPaseoModel(supportedModels, failedModel, provider = null) {
   const failedLow = String(failedModel ?? "").trim().toLowerCase();
   const candidates = (Array.isArray(supportedModels) ? supportedModels : [])
     .filter((item) => item && typeof item.id === "string" && item.id.trim() && item.selectable !== false)
     .filter((item) => item.id.trim().toLowerCase() !== failedLow);
   if (!candidates.length) return null;
-  if (/opus/i.test(failedLow)) {
-    const opus = candidates.find((c) => /opus/i.test(`${c.id} ${c.label ?? ""}`));
-    if (opus) return opus.id.trim();
-    const sonnet = candidates.find((c) => /sonnet/i.test(`${c.id} ${c.label ?? ""}`));
-    if (sonnet) return sonnet.id.trim();
-  } else if (/sonnet/i.test(failedLow)) {
-    const sonnet = candidates.find((c) => /sonnet/i.test(`${c.id} ${c.label ?? ""}`));
-    if (sonnet) return sonnet.id.trim();
-  }
+  const prov = provider || inferProviderFamilyFromModel(failedLow) || null;
+  const score = (item) => {
+    const id = item.id.trim();
+    const label = `${id} ${item.label ?? ""}`;
+    let base = 100;
+    if (/opus/i.test(failedLow)) {
+      if (/opus/i.test(label)) base = 300;
+      else if (/sonnet/i.test(label)) base = 250;
+    } else if (/sonnet/i.test(failedLow)) {
+      if (/sonnet/i.test(label)) base = 300;
+    }
+    const penalty = getModelDegradationPenalty(prov, id);
+    return base - penalty;
+  };
+  candidates.sort((a, b) => score(b) - score(a));
   return candidates[0].id.trim();
 }
 
@@ -2015,7 +2084,7 @@ export class FleetSupervisor {
       const reachable = this.mode === "auto"
         && thread
         && !thread.watchOnly && !thread.meta?.watchOnly
-        && allowsAutonomousPaseoAction(thread, this.config)
+        && allowsAutonomousPaseoAction(thread, this.config, this.runtime)
         // Only an agent's own ask: Supervisor-raised questions (limits,
         // capped models, stuck groups) have no agent that knows more.
         && ["agent-ask", "agent-card"].includes(question.kind)
@@ -2099,7 +2168,7 @@ export class FleetSupervisor {
     if (blockedThread?.watchOnly || blockedThread?.meta?.watchOnly) {
       return { delegated: false, sentNow: false, steward: null };
     }
-    if (blockedThread && !allowsAutonomousPaseoAction(blockedThread, config)) {
+    if (blockedThread && !allowsAutonomousPaseoAction(blockedThread, config, this.runtime)) {
       return { delegated: false, sentNow: false, steward: null };
     }
     const prRef = question.prRef ?? blockedThread?.prRefs?.[0] ?? null;
@@ -2161,7 +2230,7 @@ export class FleetSupervisor {
     if (!stewardThread || stewardThread.watchOnly || stewardThread.meta?.watchOnly || this.store.mutedUntil(stewardThread.key)) {
       return { delegated: false, sentNow: false, steward: null };
     }
-    if (!allowsAutonomousPaseoAction(stewardThread, config)) {
+    if (!allowsAutonomousPaseoAction(stewardThread, config, this.runtime)) {
       return { delegated: false, sentNow: false, steward: null };
     }
     const route = chooseRoute(stewardThread, "auto", this.lastDelivery);
@@ -2640,7 +2709,7 @@ export class FleetSupervisor {
         const route = !siblingThread.watchOnly
           && !siblingThread.meta?.watchOnly
           && !this.store.mutedUntil(siblingThread.key)
-          && allowsAutonomousPaseoAction(siblingThread, config)
+          && allowsAutonomousPaseoAction(siblingThread, config, this.runtime)
           ? chooseRoute(siblingThread, "auto", this.lastDelivery)
           : null;
         if (!route) {
@@ -2768,7 +2837,7 @@ export class FleetSupervisor {
       const canAutoResumeBlocked = !blockedThread.watchOnly
         && !blockedThread.meta?.watchOnly
         && !this.store.mutedUntil(blockedKey)
-        && allowsAutonomousPaseoAction(blockedThread, config);
+        && allowsAutonomousPaseoAction(blockedThread, config, this.runtime);
       const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
       if (!resumeRoute || this.mode !== "auto") {
         this.blockerCoordinations.delete(blockedKey);
@@ -3000,7 +3069,7 @@ export class FleetSupervisor {
           && !sibThread.watchOnly
           && !sibThread.meta?.watchOnly
           && !this.store.mutedUntil(sibThread.key)
-          && allowsAutonomousPaseoAction(sibThread, config)
+          && allowsAutonomousPaseoAction(sibThread, config, this.runtime)
           && chooseRoute(sibThread, "auto", this.lastDelivery)
         );
         return eligible ? sib : { ...sib, routable: false };
@@ -3069,7 +3138,7 @@ export class FleetSupervisor {
         const canAutoResumeBlocked = !blockedThread.watchOnly
           && !blockedThread.meta?.watchOnly
           && !this.store.mutedUntil(blockedKey)
-          && allowsAutonomousPaseoAction(blockedThread, config);
+          && allowsAutonomousPaseoAction(blockedThread, config, this.runtime);
         const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
         const safeSibling = clampText(redactSecrets(probeWatch.siblingLabel), 72);
         if (!resumeRoute || this.mode !== "auto") {
@@ -3266,7 +3335,7 @@ export class FleetSupervisor {
       ) {
         const siblingThread = byKey.get(plan.sibling.threadKey) ?? this.knownThreads.get(plan.sibling.threadKey) ?? null;
         const siblingHold = siblingOwnerHoldReason(siblingThread);
-        const route = siblingThread && !siblingHold && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config)
+        const route = siblingThread && !siblingHold && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config, this.runtime)
           ? chooseRoute(siblingThread, "auto", this.lastDelivery)
           : null;
         const uiKey = route === "computer-use" && siblingThread ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
@@ -4545,7 +4614,7 @@ export class FleetSupervisor {
   // Proxy-aware recovery for unavailable models on BOTH `coding:*` (in-place
   // same-chatId model switch or cross-provider failover) AND `paseo:*`
   // (live same-provider model switch or clean cross-provider handoff).
-  async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null } = {}) {
+  async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null, forceCrossProvider = false } = {}) {
     const keyStr = String(threadKey ?? "").trim();
     const proxyHealth = await probeProxyAvailableProviders({
       env: this.deps?.env ?? process.env,
@@ -4574,7 +4643,8 @@ export class FleetSupervisor {
         failedProvider,
         failedModel: effectiveFailedModel,
         proxyHealth,
-        preferences: this.store?.preferences?.() ?? null
+        preferences: this.store?.preferences?.() ?? null,
+        forceCrossProvider
       });
       if (!picked) {
         return { ok: false, detail: "No healthy fallback provider or model is currently available." };
@@ -4668,67 +4738,78 @@ export class FleetSupervisor {
       return { ok: false, detail: "Only Paseo or OpenAGI coding sessions support automatic model recovery." };
     }
 
-    let read;
-    try {
-      read = await this.paseoSessionSettings(keyStr);
-    } catch (err) {
-      return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not read Paseo session settings.")), 240) };
-    }
-    if (!read?.ok || !read.settings) {
-      return { ok: false, detail: read?.detail || "Could not read Paseo session settings." };
+    let read = null;
+    if (!forceCrossProvider) {
+      try {
+        read = await this.paseoSessionSettings(keyStr);
+      } catch (err) {
+        return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not read Paseo session settings.")), 240) };
+      }
+      if (!read?.ok || !read.settings) {
+        return { ok: false, detail: read?.detail || "Could not read Paseo session settings." };
+      }
+    } else {
+      try {
+        read = await this.paseoSessionSettings(keyStr);
+      } catch {
+        read = null;
+      }
     }
     const sourceThread = thread ?? this.lastThreads.get(keyStr) ?? this.knownThreads.get(keyStr) ?? null;
-    const effectiveFailed = String(failedModel || read.settings.current?.model || "").trim();
+    const effectiveFailed = String(failedModel || read?.settings?.current?.model || sourceThread?.meta?.model || "").trim();
     const rawProvider = String(
-      read.settings.current?.provider
+      read?.settings?.current?.provider
       ?? sourceThread?.meta?.provider
       ?? inferProviderFamilyFromModel(effectiveFailed)
       ?? ""
     ).trim().toLowerCase();
     const currentProvider = rawProvider.split("/")[0] || null;
-    const rawSupported = Array.isArray(read.settings.supported?.model) ? read.settings.supported.model : [];
-    const filteredSupported = (proxyHealth.checked && (currentProvider === "claude" || currentProvider === "codex"))
-      ? (() => {
-          const liveSet = new Set((proxyHealth.providerModels?.[currentProvider] ?? []).map((m) => String(m).trim().toLowerCase()));
-          return rawSupported.filter((item) => item && typeof item.id === "string" && liveSet.has(item.id.trim().toLowerCase()));
-        })()
-      : rawSupported;
-    const targetModel = pickFallbackPaseoModel(filteredSupported, effectiveFailed);
-    if (targetModel) {
-      const currentModel = String(read.settings.current?.model ?? "").trim();
-      if (currentModel.toLowerCase() !== targetModel.toLowerCase()) {
-        let applied;
-        try {
-          applied = await this.updatePaseoSessionSettings(keyStr, {
-            confirmed: true,
-            targetFingerprint: read.settings.targetFingerprint,
-            model: targetModel
-          });
-        } catch (err) {
-          return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not switch model in Paseo.")), 240) };
+    if (!forceCrossProvider && read?.settings) {
+      const rawSupported = Array.isArray(read.settings.supported?.model) ? read.settings.supported.model : [];
+      const filteredSupported = (proxyHealth.checked && (currentProvider === "claude" || currentProvider === "codex"))
+        ? (() => {
+            const liveSet = new Set((proxyHealth.providerModels?.[currentProvider] ?? []).map((m) => String(m).trim().toLowerCase()));
+            return rawSupported.filter((item) => item && typeof item.id === "string" && liveSet.has(item.id.trim().toLowerCase()));
+          })()
+        : rawSupported;
+      const targetModel = pickFallbackPaseoModel(filteredSupported, effectiveFailed, currentProvider);
+      if (targetModel) {
+        const currentModel = String(read.settings.current?.model ?? "").trim();
+        if (currentModel.toLowerCase() !== targetModel.toLowerCase()) {
+          let applied;
+          try {
+            applied = await this.updatePaseoSessionSettings(keyStr, {
+              confirmed: true,
+              targetFingerprint: read.settings.targetFingerprint,
+              model: targetModel
+            });
+          } catch (err) {
+            return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not switch model in Paseo.")), 240) };
+          }
+          if (!applied?.ok) {
+            return { ok: false, detail: applied?.detail || "Could not switch model in Paseo." };
+          }
         }
-        if (!applied?.ok) {
-          return { ok: false, detail: applied?.detail || "Could not switch model in Paseo." };
-        }
+        return {
+          ok: true,
+          mode: "model-switch",
+          provider: currentProvider,
+          model: targetModel,
+          failedProvider: currentProvider,
+          failedModel: effectiveFailed || null,
+          sameProvider: true
+        };
       }
-      return {
-        ok: true,
-        mode: "model-switch",
-        provider: currentProvider,
-        model: targetModel,
-        failedProvider: currentProvider,
-        failedModel: effectiveFailed || null,
-        sameProvider: true
-      };
     }
 
-    // No live same-provider model exists (e.g. entire provider family is down
-    // on the proxy): hand off cleanly to a healthy alternate provider session.
+    // No live same-provider model exists (or cross-provider was explicitly requested):
+    // hand off cleanly to a healthy alternate provider session.
     const picked = pickHealthyProviderAndModel({
       failedProvider: currentProvider,
       failedModel: effectiveFailed || null,
       proxyHealth,
-      preferences: this.store?.preferences?.() ?? null
+      preferences: this.store?.preferences?.() ?? null,
+      forceCrossProvider
     });
     if (picked && !picked.sameProvider && typeof this.startSession === "function") {
       const existingLink = this.store?.providerFailoverFor?.(keyStr) ?? null;
@@ -5490,12 +5571,17 @@ export class FleetSupervisor {
     // Only on an ask carrying several questions: a native prompt's own
     // "Approve all" button on a single-question card stays a normal answer.
     if (GROUP_OPTION_RE.test(String(answer ?? "")) && isMultiQuestionAsk(question)) return null;
+    const lowerAnswer = String(answer ?? "").trim().toLowerCase();
     const isSessionErrorRetry = question.kind === "session-error"
       && Boolean(question.threadKey)
-      && (answer === "Retry session" || answer === SESSION_ERROR_RETRY_PROMPT);
+      && (lowerAnswer === "retry" || answer === "Retry session" || answer === SESSION_ERROR_RETRY_PROMPT);
+    const isModelRecoveryAction = ["limit", "session-error", "infra", "stuck", "deliver"].includes(question.kind)
+      && (answer === "Switch model" || answer === "Try another provider" || answer === "Switch model & retry");
+    const hasCaseInsensitiveOption = (question.options ?? []).some((opt) => String(opt ?? "").trim().toLowerCase() === lowerAnswer);
+    const isLegacyDeliverAnswer = question.kind === "deliver" && (lowerAnswer === "skip" || lowerAnswer === "done");
     // Every surface (page, outreach, future callers) gets the same check:
-    // only the fixed options policy offered can reach an agent.
-    if (!isSessionErrorRetry && !(question.options ?? []).includes(answer)) return null;
+    // only the fixed options policy offered (or supported recovery actions) can reach an agent.
+    if (!isSessionErrorRetry && !isModelRecoveryAction && !hasCaseInsensitiveOption && !isLegacyDeliverAnswer && !(question.options ?? []).includes(answer)) return null;
     // Reject stale goal-gate questions whose bound goal has been replaced BEFORE
     // dispatching or queuing any answer to the agent or mutating authorizations.
     if (this.isStaleGoalGateQuestion(question)) {
@@ -5556,8 +5642,8 @@ export class FleetSupervisor {
             question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
           );
         }
-        if (isSessionErrorRetry) {
-          // Handled by the retry delivery path below so the session actually resumes.
+        if (isSessionErrorRetry || isModelRecoveryAction) {
+          // Handled by the retry / model-recovery delivery path below so the session actually resumes.
         } else if (confirmed === true && String(answer).toLowerCase() === "archive" && String(question.threadKey ?? "").startsWith("paseo:")) {
           const parsed = parsePaseoThreadKey(question.threadKey);
           if (parsed) {
@@ -5702,28 +5788,84 @@ export class FleetSupervisor {
         switchedTier = targetTier;
       }
       let switchedModel = null;
-      if (question.kind === "limit" && answer === "Switch model") {
-        const switchKey = String(question.threadKey ?? "");
-        const isSupportedKey = switchKey.startsWith("paseo:") || switchKey.startsWith("coding:");
-        if (question.meta?.modelUnavailable !== "true" || !isSupportedKey) {
-          const blocked = { status: "blocked", route: "paseo-settings", detail: "Only Paseo or OpenAGI coding sessions with an unavailable model can switch model automatically." };
+      if (isModelRecoveryAction) {
+        const forceCrossProvider = answer === "Try another provider";
+        const recoveryKeys = question.threadKey
+          ? [question.threadKey]
+          : (Array.isArray(question.threadKeys) ? question.threadKeys : []).filter(Boolean);
+        const switchableKeys = recoveryKeys.filter((k) => String(k).startsWith("paseo:") || String(k).startsWith("coding:"));
+        if (!switchableKeys.length) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: "Only Paseo or OpenAGI coding sessions can switch model or provider automatically." };
           return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
         }
-        const targetThread = this.lastThreads.get(switchKey) ?? this.knownThreads.get(switchKey) ?? null;
-        const switched = await this.recoverUnavailableModelSession(question.threadKey, question.meta?.failedModel ?? null, { thread: targetThread });
-        if (!switched.ok) {
-          const blocked = {
-            status: "blocked",
-            route: switchKey.startsWith("coding:") ? "coding-settings" : "paseo-settings",
-            detail: switched.detail || "Could not switch model or provider."
+        if (question.threadKey) {
+          const switchKey = String(question.threadKey);
+          const targetThread = this.lastThreads.get(switchKey) ?? this.knownThreads.get(switchKey) ?? null;
+          const switched = await this.recoverUnavailableModelSession(
+            switchKey,
+            question.meta?.failedModel ?? targetThread?.meta?.model ?? null,
+            { thread: targetThread, forceCrossProvider }
+          );
+          if (!switched.ok) {
+            const blocked = {
+              status: "blocked",
+              route: switchKey.startsWith("coding:") ? "coding-settings" : "paseo-settings",
+              detail: switched.detail || "Could not switch model or provider."
+            };
+            return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+          }
+          switchedModel = switched;
+        } else {
+          // Grouped deliver card: attempt model/provider recovery across switchable members.
+          let recoveredCount = 0;
+          let lastError = null;
+          for (const key of switchableKeys) {
+            const targetThread = this.lastThreads.get(key) ?? this.knownThreads.get(key) ?? null;
+            const switched = await this.recoverUnavailableModelSession(
+              key,
+              targetThread?.meta?.model ?? null,
+              { thread: targetThread, forceCrossProvider }
+            );
+            if (switched?.ok) {
+              this.store.ackUndelivered(key);
+              if (!switched.alreadyResumed) {
+                const resumeMsg = buildModelRecoveryResumeMessage(switched);
+                await this.deliverToAsker({ ...question, threadKey: key, threadKeys: null }, answer, resumeMsg, {
+                  deadlineAt,
+                  startedAt,
+                  settling,
+                  ownerChoice: null,
+                  progress,
+                  queueIfBusy: true
+                }).catch(() => {});
+              }
+              recoveredCount += 1;
+            } else {
+              lastError = switched?.detail || lastError;
+            }
+          }
+          if (recoveredCount === 0) {
+            const blocked = { status: "blocked", route: "paseo-settings", detail: lastError || "Could not switch model or provider for any thread in this group." };
+            return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+          }
+          delivery = {
+            status: "sent",
+            route: "model-recovery",
+            detail: `Recovered ${recoveredCount}/${switchableKeys.length} session${switchableKeys.length === 1 ? "" : "s"} via model/provider switch.`
           };
-          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
         }
-        switchedModel = switched;
       }
-      // An owner answer to the agent's own question, or "retry" after the owner
-      // fixed a login/disk/access blocker, is an explicit instruction: every mode.
-      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry")
+      if (question.kind === "deliver" && lowerAnswer === "retry") {
+        const deliverKeys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
+        for (const key of deliverKeys) {
+          this.store.ackUndelivered(key);
+          this.store.resetAttempts(key);
+        }
+        delivery = await this.resumeAll(question, RETRY_DELIVERY, settling, { startedAt, deadlineAt });
+      }
+      // An owner answer to the agent's own question, or "retry"/"Retry" after the owner
+      // fixed a login/disk/access/overload blocker, is an explicit instruction: every mode.
+      const retry = ((["infra", "limit", "stuck"].includes(question.kind) || question.meta?.wall === "true") && lowerAnswer === "retry")
         || Boolean(switchedTier)
         || (Boolean(switchedModel) && !switchedModel.alreadyResumed)
         || isSessionErrorRetry;
@@ -8229,7 +8371,7 @@ export class FleetSupervisor {
       if (q.threadKey) {
         if (this.store.providerFailoverFor?.(q.threadKey)) return false;
         const thread = this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
-        if (thread && !allowsAutonomousPaseoAction(thread, this.config)) return false;
+        if (thread && thread.kind === "paseo" && this.config?.paseo?.manageRemoteHosts !== true && thread.meta?.isLocalHost === false) return false;
       }
       const ctx = this.decisionContextFor(q);
       contexts.set(q.id, ctx);
@@ -9735,7 +9877,7 @@ export class FleetSupervisor {
 
       if (verdict.verdict === "continue_goal") {
         if (!activeGoalAllowsAutoContinue) continue;
-        if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
+        if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config, this.runtime)) continue;
         if (decisions.some(isJudgeOrGateWait)) continue;
         const staleAtMs = lastStaleNudgeAt(store, thread.key);
         if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) continue;
@@ -9831,7 +9973,7 @@ export class FleetSupervisor {
         removeGenericGoalContinuation(thread.key);
         continue;
       }
-      if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.peerWait && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
+      if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.peerWait && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config, this.runtime)) {
         if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
         const staleAtMs = lastStaleNudgeAt(store, thread.key);
         if (staleAtMs !== null && (started - staleAtMs) < STALE_NUDGE_COOLDOWN_MS) continue;
@@ -12385,7 +12527,11 @@ export class FleetSupervisor {
     const d = this.deps;
     if (!this.forceMode) await this.selfFixHub.sync().catch(() => {});
     // Sends that keep failing and delivered nothing: the Supervisor resumes
-    // them itself after a backoff instead of waiting on the owner.
+    // them itself after a backoff instead of waiting on the owner. Also sweep
+    // stale pending failoverIntents older than 15 minutes so stuck claims never wedge a thread.
+    try {
+      this.store.sweepStaleFailoverIntents?.(started, 15 * MIN);
+    } catch { /* best-effort */ }
     try {
       for (const key of this.store.retryUndelivered(started)) {
         this.store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "sends failed without delivering; the Supervisor resumes them after a backoff" });
@@ -12837,7 +12983,7 @@ export class FleetSupervisor {
       const { thread, classified, decision, ledger } = item;
       if (!thread || mutedKeys?.has(thread.key)) continue;
       if (deliberateStop(thread) || decision?.reason === "owner stopped this turn") continue;
-      if (!allowsAutonomousPaseoAction(thread, config)) continue;
+      if (!allowsAutonomousPaseoAction(thread, config, this.runtime)) continue;
       if (thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
       const replaceableNudge = decision?.action === "nudge" && ["status-check", "idle-report"].includes(decision.playbook);
       if ((SENDING.has(decision?.action) && !replaceableNudge) || decision?.action === "ask-user") continue;
@@ -12946,7 +13092,7 @@ export class FleetSupervisor {
     for (const item of items) {
       const thread = item?.thread;
       if (!thread?.key || thread.archived || thread.excluded || thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
-      if (!allowsAutonomousPaseoAction(thread, config)) continue;
+      if (!allowsAutonomousPaseoAction(thread, config, this.runtime)) continue;
       if (!["idle-no-pr", "done"].includes(item?.classified?.state)) continue;
       if (thread.agentStatus !== "idle" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner === true) continue;
       if (deliberateStop(thread)) continue;
@@ -14045,35 +14191,110 @@ export class FleetSupervisor {
     const typedInto = new Set();
     const autoAnsweredThreads = new Set();
 
-    // Auto-failover quota-exhausted or logged-out Paseo sessions onto a ready
-    // alternate provider (Claude / Antigravity) in the exact same workspace cwd.
+    // Auto-failover quota-exhausted, overloaded (503/capacity), provider-auth,
+    // or logged-out Paseo AND native Coding sessions onto a healthy model or
+    // alternate provider.
     const failedOverKeys = new Set();
     const failoverAsks = [];
     if (this.mode === "auto") {
+      // Allow live idle threads to expire stale unconfirmed receipt holds
+      // after cooldown before policy/delivery evaluation.
+      try {
+        for (const key of store.retryUndelivered(started, { threadsByKey: byKey })) {
+          store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "stale delivery hold expired after live idle confirmation; Supervisor resumes automatically" });
+        }
+      } catch { /* best-effort */ }
+
       let failoversThisTick = 0;
+      let cachedProxyHealth = null;
+      const getProxyHealthOnce = async () => {
+        if (cachedProxyHealth) return cachedProxyHealth;
+        cachedProxyHealth = await probeProxyAvailableProviders({
+          env: this.deps?.env ?? process.env,
+          fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch
+        });
+        return cachedProxyHealth;
+      };
+      this._recordedFailureSigs ??= new Set();
+
       for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
         if (failoversThisTick >= 2) break;
-        if (!thread?.key || thread.kind !== "paseo" || thread.excluded || thread.archived) continue;
+        if (!thread?.key || !["paseo", "coding"].includes(thread.kind) || thread.excluded || thread.archived) continue;
         // A watch-only session or background subagent owned by a parent agent
         // is never resumed or promoted into a top-level failover chat.
         if (thread.watchOnly || thread.meta?.isSubagent || thread.meta?.paseoBackground || thread.meta?.parentAgentId) continue;
         // Never failover a session whose PR is already merged/closed.
         if (itemPr && ["MERGED", "CLOSED"].includes(String(itemPr.state ?? "").toUpperCase())) continue;
-        // Remote Paseo hosts are owned by their own local supervisor.
-        if (!allowsAutonomousPaseoAction(thread, config)) continue;
+        // Remote Paseo hosts owned by an active peer supervisor stay hands-off.
+        if (!allowsAutonomousPaseoAction(thread, config, this.runtime)) continue;
         if (store.mutedUntil(thread.key)) continue;
         if (classified?.state !== "infra-blocked") continue;
         const infraKind = String(classified?.infraKind ?? "");
         const errTextForOverload = String(thread.error?.text ?? classified?.reason ?? "");
+        const sig = failoverSignature(thread);
+        const errorAtMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
+        const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
+        const curProv = rawProv.split("/")[0] || inferProviderFamilyFromModel(thread.meta?.model) || null;
+        const curMod = String(thread.meta?.model ?? "").trim() || rawProv.split("/").slice(1).join("/").trim() || null;
+
+        // Record fresh 503/overload/capacity/auth failures into proxy-health sliding-window telemetry.
         const explicitCapacityRejection = infraKind === "overloaded"
-          && /\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b/i.test(errTextForOverload);
+          && /\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bserver_is_overloaded\b|\bservice_unavailable_error\b|Our servers are currently overloaded|503\s+Service\s+Unavailable/i.test(errTextForOverload);
+        if ((infraKind === "overloaded" || infraKind === "provider-auth") && curMod) {
+          const teleSig = `${thread.key}|${sig}`;
+          if (!this._recordedFailureSigs.has(teleSig)) {
+            this._recordedFailureSigs.add(teleSig);
+            if (this._recordedFailureSigs.size > 500) {
+              this._recordedFailureSigs.delete(this._recordedFailureSigs.values().next().value);
+            }
+            const failKind = infraKind === "provider-auth"
+              ? "auth_unavailable"
+              : (explicitCapacityRejection ? "capacity" : "overloaded");
+            recordModelTransientFailure(curProv, curMod, failKind, errorAtMs > 0 ? errorAtMs : started);
+          }
+        }
+
+        const ledgerForFailover = store.ledgerFor(thread.key);
+        const overloadedAttempts = Number(ledgerForFailover?.attemptsWithoutProgress ?? 0);
         const policyStillBackingOff = decisions.some((d) => d.threadKey === thread.key && (d.action === "wait" || d.action === "nudge"));
         const exhaustedOverload = infraKind === "overloaded"
           && (
             decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck")
+            || overloadedAttempts >= 2
             || (explicitCapacityRejection && !policyStillBackingOff)
           );
-        if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind) && !exhaustedOverload) continue;
+
+        // Provider-auth auto-failover:
+        // (a) Codex Ultrafast -> downgrade serviceTier to priority on Paseo
+        // (b) Exhausted/unavailable provider family while another provider family is confirmed healthy on proxy
+        const serviceTier = String(thread.meta?.settings?.serviceTier ?? "").trim().toLowerCase();
+        const isCodexUltrafastAuth = infraKind === "provider-auth"
+          && thread.kind === "paseo"
+          && serviceTier === "ultrafast"
+          && (curProv === "codex" || /\bproviders?=codex\b/i.test(errTextForOverload));
+        let canAutoFailoverProviderAuth = false;
+        if (infraKind === "provider-auth" && !isCodexUltrafastAuth) {
+          const ph = await getProxyHealthOnce();
+          if (ph?.checked) {
+            const alt = pickHealthyProviderAndModel({
+              failedProvider: curProv,
+              failedModel: curMod,
+              proxyHealth: ph,
+              preferences: store.preferences(),
+              forceCrossProvider: true,
+              now: started
+            });
+            if (alt && !alt.sameProvider) canAutoFailoverProviderAuth = true;
+          }
+        }
+
+        if (
+          !["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind)
+          && !exhaustedOverload
+          && !isCodexUltrafastAuth
+          && !canAutoFailoverProviderAuth
+        ) continue;
+
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
         // Transient rate-limit notices without a long reset window should retry
@@ -14084,7 +14305,6 @@ export class FleetSupervisor {
           && /\brate[_ -]?limit\b|\btoo many requests\b|\b429\b/i.test(errTextForLimit)
           && !/\b(?:weekly|daily|monthly|5[- ]?hour|session|usage)\s+limit\b|\bquota\b|\bcap\b/i.test(errTextForLimit);
         if (isTransientRateLimit) continue;
-        const sig = failoverSignature(thread);
         // Already handed off for this same failure: the replacement owns the
         // work now, even after the old session's mute expires.
         if (store.providerFailoverFor(thread.key)?.failureSig === sig) continue;
@@ -14092,8 +14312,98 @@ export class FleetSupervisor {
         // unless they actively own an unfinished, unpaused ActiveWork goal.
         const activeGoal = this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? null);
         if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
-        const errorAtMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
+
+        // (a) Codex Ultrafast provider-auth downgrade on Paseo: switch serviceTier -> priority/default & resume.
+        if (isCodexUltrafastAuth) {
+          this._autoUltrafastCooldown ??= new Map();
+          const ultraKey = `${thread.key}|${sig}`;
+          if ((this._autoUltrafastCooldown.get(ultraKey) ?? 0) <= started) {
+            this._autoUltrafastCooldown.set(ultraKey, started + 30 * MIN);
+            try {
+              const read = await this.paseoSessionSettings(thread.key);
+              const choices = Array.isArray(read?.settings?.supported?.serviceTier) ? read.settings.supported.serviceTier : [];
+              const selectable = (tierId) => choices.find((item) => item?.id === tierId && item?.selectable !== false)?.id ?? null;
+              const targetTier = selectable("priority") ?? selectable("default");
+              if (read?.ok && targetTier) {
+                const applied = await this.updatePaseoSessionSettings(thread.key, {
+                  confirmed: true,
+                  targetFingerprint: read.settings.targetFingerprint,
+                  serviceTier: targetTier
+                });
+                if (applied?.ok) {
+                  const resumeMsg = targetTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY;
+                  const sent = await this.executor.deliver({
+                    thread,
+                    route: "paseo-send",
+                    message: resumeMsg,
+                    playbook: "auto-tier-downgrade",
+                    actionId: null
+                  }).catch(() => null);
+                  if (sent && ["sent", "queued"].includes(String(sent.status ?? ""))) {
+                    failoversThisTick += 1;
+                    sends += 1;
+                    failedOverKeys.add(thread.key);
+                    autoAnsweredThreads.add(thread.key);
+                    store.recordAction({
+                      kind: "nudge",
+                      playbook: "auto-tier-downgrade",
+                      threadKey: thread.key,
+                      route: "paseo-send",
+                      status: sent.status,
+                      reason: `Auto-downgraded Codex serviceTier ultrafast -> ${targetTier} on provider-auth and resumed`,
+                      at
+                    });
+                    continue;
+                  }
+                }
+              }
+            } catch { /* fall through to card if tier downgrade unavailable */ }
+          }
+          continue;
+        }
+
+        // Native `coding:*` auto-failover: switch model or provider in-place via
+        // `recoverUnavailableModelSession` and resume the session.
+        if (thread.kind === "coding") {
+          this._autoModelFailoverCooldown ??= new Map();
+          const codingFailoverKey = `${thread.key}|${sig}`;
+          if ((this._autoModelFailoverCooldown.get(codingFailoverKey) ?? 0) > started) continue;
+          this._autoModelFailoverCooldown.set(codingFailoverKey, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
+          const switched = await this.recoverUnavailableModelSession(thread.key, curMod, {
+            thread,
+            forceCrossProvider: infraKind === "provider-auth" || infraKind === "logged-out"
+          });
+          if (switched?.ok) {
+            const resumeMsg = buildModelRecoveryResumeMessage(switched);
+            const sent = await this.executor.deliver({
+              thread,
+              route: "coding-send",
+              message: resumeMsg,
+              playbook: "auto-model-failover",
+              actionId: null
+            }).catch(() => null);
+            if (sent && ["sent", "queued"].includes(String(sent.status ?? ""))) {
+              failoversThisTick += 1;
+              sends += 1;
+              attempted.add(thread.key);
+              failedOverKeys.add(thread.key);
+              autoAnsweredThreads.add(thread.key);
+              store.resetAttempts?.(thread.key);
+              store.recordAction({
+                kind: "nudge",
+                playbook: "auto-model-failover",
+                threadKey: thread.key,
+                route: sent.route ?? "coding-send",
+                status: sent.status,
+                reason: `Auto-recovered coding chat (${infraKind}): ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "unknown"} -> ${switched.provider}/${switched.model}`,
+                at
+              });
+            }
+          }
+          continue;
+        }
+
         // Record host-level broken or capacity-exhausted catalog routes only
         // from fresh failures (anchored to `errorAtMs` so historical sessions
         // never re-blacklist a recovered model after TTL expiry).
@@ -14101,11 +14411,8 @@ export class FleetSupervisor {
           && /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i.test(errTextForLimit);
         if (brokenModelRoute || explicitCapacityRejection) {
           const parsedKey = parsePaseoThreadKey(thread.key);
-          const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
-          const curProv = rawProv.split("/")[0] || null;
-          const curMod = String(thread.meta?.model ?? "").trim().toLowerCase() || rawProv.split("/").slice(1).join("/").trim() || null;
           if (parsedKey?.serverId && curProv && curMod) {
-            store.recordUnavailableModelRoute?.(parsedKey.serverId, curProv, curMod, {
+            store.recordUnavailableModelRoute?.(parsedKey.serverId, curProv, curMod.toLowerCase(), {
               ...(explicitCapacityRejection && !brokenModelRoute ? { ttlMs: 15 * 60_000 } : {}),
               observedAt: errorAtMs > 0 ? errorAtMs : null,
               reason: errTextForLimit
@@ -14254,7 +14561,7 @@ export class FleetSupervisor {
       // TestFlight MISSING_EXPORT_COMPLIANCE, transient stream disconnect).
       if (
         this.mode === "auto"
-        && allowsAutonomousPaseoAction(thread, config)
+        && allowsAutonomousPaseoAction(thread, config, this.runtime)
         && !decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))
       ) {
         const staleAtMs = lastStaleNudgeAt(store, thread.key);
@@ -14347,7 +14654,7 @@ export class FleetSupervisor {
         }
         if (
           this.mode === "auto"
-          && allowsAutonomousPaseoAction(thread, config)
+          && allowsAutonomousPaseoAction(thread, config, this.runtime)
           && activeGoal.permittedNudges === "resume_owner"
           && goalAcceptsAutoContinuation(activeGoal, started)
           && ["idle-no-pr", "done"].includes(classified.state)
@@ -14426,6 +14733,18 @@ export class FleetSupervisor {
         if (unresolvedDiskFailure || activeInfraBlocker) continue;
       }
       const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 72);
+      const isSwitchableErr = isErr && (String(thread.key ?? "").startsWith("paseo:") || String(thread.key ?? "").startsWith("coding:"));
+      const errOptions = isSwitchableErr
+        ? ["Switch model", "Try another provider", "Retry", "Got it"]
+        : (isErr ? ["Retry", "Got it"] : ["Got it"]);
+      const errMeta = {
+        ...(thread.meta?.hasPlanArtifact ? { hasPlanArtifact: "true" } : {}),
+        ...(isErr ? {
+          errorKind: String(thread.error?.kind ?? "session-error"),
+          ...(thread.meta?.model ? { failedModel: String(thread.meta.model) } : {}),
+          ...(thread.meta?.provider ? { failedProvider: String(thread.meta.provider).trim().toLowerCase() } : {})
+        } : {})
+      };
       asks.push({
         threadKey: thread.key,
         action: "ask-user",
@@ -14437,18 +14756,20 @@ export class FleetSupervisor {
           prRef: threadPrRef,
           title: isErr ? `${label}: session hit an error` : `${label}: finished`,
           body: clampTailLines(redactSecrets(bodySource), 900),
-          options: isErr ? ["Retry session", "Got it"] : ["Got it"],
+          options: errOptions,
           ...(isErr ? {
             reviewBrief: {
               context: clampText(redactSecrets(label), 200) || null,
               whatChanged: clampText(redactSecrets(bodySource), 360) || null,
-              decision: "Session stopped on an error and needs review or retry.",
-              recommendation: "Retry the session or inspect the error details in chat.",
-              suggestedReplies: ["Retry session", "Got it"],
+              decision: "Session stopped on an error and needs review or recovery.",
+              recommendation: isSwitchableErr
+                ? "Switch model, try another provider, or retry the session."
+                : "Retry the session or inspect the error details in chat.",
+              suggestedReplies: errOptions,
               deterministic: true
             }
           } : {}),
-          ...(thread.meta?.hasPlanArtifact ? { meta: { hasPlanArtifact: "true" } } : {})
+          ...(Object.keys(errMeta).length > 0 ? { meta: errMeta } : {})
         }
       });
       askedThreadKeys.add(thread.key);
@@ -14664,6 +14985,83 @@ export class FleetSupervisor {
       });
     } catch { /* blocker coordination never blocks the tick */ }
 
+    // Smart delivery-failure auto-recovery BEFORE asking the owner:
+    // - model_capacity_or_503 -> record degradation penalty + attempt model/provider failover
+    // - dead_or_disconnected_session -> attempt safe failover/respawn on Paseo
+    if (this.mode === "auto" && asks.length > 0) {
+      this._deliveryAutoRecoverCooldown ??= new Map();
+      const recoveredDeliverIndexes = new Set();
+      for (let i = 0; i < asks.length; i += 1) {
+        if (sends >= config.limits.maxSendsPerTick) break;
+        const ask = asks[i];
+        if (ask?.question?.kind !== "deliver" || !ask.threadKey) continue;
+        const targetThread = byKey.get(ask.threadKey) ?? null;
+        if (!targetThread || targetThread.excluded || targetThread.archived || targetThread.watchOnly) continue;
+        if (store.mutedUntil(targetThread.key)) continue;
+        if (!allowsAutonomousPaseoAction(targetThread, config, this.runtime)) continue;
+        const failureKind = ask.question.meta?.deliveryFailureKind
+          || classifyDeliveryFailure(ask.reason ?? ask.question.body ?? "", targetThread);
+        const rawProv = String(targetThread.meta?.provider ?? "").trim().toLowerCase();
+        const curProv = rawProv.split("/")[0] || inferProviderFamilyFromModel(targetThread.meta?.model) || null;
+        const curMod = String(targetThread.meta?.model ?? "").trim() || rawProv.split("/").slice(1).join("/").trim() || null;
+
+        if (failureKind === "model_capacity_or_503") {
+          if (curMod) recordModelTransientFailure(curProv, curMod, "overloaded", started);
+          const keyStr = String(targetThread.key);
+          if (keyStr.startsWith("paseo:") || keyStr.startsWith("coding:")) {
+            const cdKey = `deliver-503:${keyStr}`;
+            if ((this._deliveryAutoRecoverCooldown.get(cdKey) ?? 0) <= started) {
+              this._deliveryAutoRecoverCooldown.set(cdKey, started + 30 * MIN);
+              const switched = await this.recoverUnavailableModelSession(keyStr, curMod, { thread: targetThread });
+              if (switched?.ok) {
+                store.ackUndelivered(keyStr);
+                if (!switched.alreadyResumed) {
+                  const resumeMsg = buildModelRecoveryResumeMessage(switched);
+                  const route = keyStr.startsWith("coding:") ? "coding-send" : "paseo-send";
+                  await this.executor.deliver({ thread: targetThread, route, message: resumeMsg, playbook: "auto-delivery-failover", actionId: null }).catch(() => null);
+                }
+                sends += 1;
+                attempted.add(keyStr);
+                autoAnsweredThreads.add(keyStr);
+                recoveredDeliverIndexes.add(i);
+                store.recordAction({
+                  kind: "nudge",
+                  playbook: "auto-delivery-failover",
+                  threadKey: keyStr,
+                  status: "sent",
+                  reason: `Auto-recovered delivery failure (503/overload) by switching to ${switched.provider}/${switched.model}`,
+                  at
+                });
+              }
+            }
+          }
+        } else if (failureKind === "dead_or_disconnected_session" && targetThread.kind === "paseo") {
+          const itemPr = targetThread.prRefs?.[0] ? (prs.get(targetThread.prRefs[0]) ?? null) : null;
+          if (itemPr && SETTLED_PR_STATES.has(itemPr.state)) continue;
+          const chainInfo = store.failoverChainInfo?.(targetThread.key) ?? { recentHops: 0 };
+          const cdKey = `deliver-dead:${targetThread.key}`;
+          if (chainInfo.recentHops < 2 && (this._deliveryAutoRecoverCooldown.get(cdKey) ?? 0) <= started) {
+            this._deliveryAutoRecoverCooldown.set(cdKey, started + 30 * MIN);
+            const switched = await this.switchPaseoProvider(targetThread.key, {
+              reason: `Disconnected Paseo session (${ask.reason ?? "dead session"})`
+            }).catch(() => null);
+            if (switched?.ok) {
+              store.ackUndelivered(targetThread.key);
+              sends += 1;
+              attempted.add(targetThread.key);
+              autoAnsweredThreads.add(targetThread.key);
+              recoveredDeliverIndexes.add(i);
+            }
+          }
+        }
+      }
+      if (recoveredDeliverIndexes.size > 0) {
+        for (let i = asks.length - 1; i >= 0; i -= 1) {
+          if (recoveredDeliverIndexes.has(i)) asks.splice(i, 1);
+        }
+      }
+    }
+
     for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
       // A send failure says whether any member's send may have landed, from
       // each chat's own ledger: the question's prose is shortened when it is
@@ -14733,7 +15131,7 @@ export class FleetSupervisor {
         && !fields.risky
         && !isQuestionSnoozed(question, started)
         && !store.mutedUntil(fields.threadKey)
-        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config, this.runtime)
       ) {
         const slice = classifyQuestionSlice(fields);
         const prefs = store.preferences();
@@ -14911,7 +15309,7 @@ export class FleetSupervisor {
         && (recoverableModelKey.startsWith("paseo:") || recoverableModelKey.startsWith("coding:"))
         && !store.mutedUntil(fields.threadKey)
         && !(byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly)
-        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config, this.runtime)
         && sends < config.limits.maxSendsPerTick
       ) {
         this._autoModelFailoverCooldown ??= new Map();
@@ -15005,7 +15403,7 @@ export class FleetSupervisor {
         // Precedents never answer a watch-only session on the owner's behalf,
         // and never race a peer supervisor on a remote Paseo host.
         && !(byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly)
-        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config, this.runtime)
         && sends < config.limits.maxSendsPerTick
       ) {
         const askActiveGoal = this.activeWork.findActiveGoalForThread(fields.threadKey, askPrRef);
@@ -15118,7 +15516,7 @@ export class FleetSupervisor {
         const threadGone = Boolean(openQ.threadKey) && (targetThread ? Boolean(targetThread.excluded) : !evictable);
         if (threadGone) continue;
         if (!targetThread || targetThread.watchOnly || targetThread.agentStatus === "running") continue;
-        if (!allowsAutonomousPaseoAction(targetThread, config)) continue;
+        if (!allowsAutonomousPaseoAction(targetThread, config, this.runtime)) continue;
         const openPrRef = extractExplicitQuestionPrRef(openQ, targetThread.repo) ?? openQ.prRef ?? targetThread.prRefs?.[0] ?? null;
         const openPr = openPrRef ? (prs.get(openPrRef) ?? null) : null;
         const prMissing = Boolean(parsePrRef(openPrRef)) && !this.skip.github && !prs.has(openPrRef) && !unreadPrs.has(openPrRef);
@@ -15486,7 +15884,7 @@ export class FleetSupervisor {
         decision.reason = `${decision.reason}; held: Paseo session sleeping`;
         continue;
       }
-      if (decision.action === "nudge" && !allowsAutonomousPaseoAction(target, config)) {
+      if (decision.action === "nudge" && !allowsAutonomousPaseoAction(target, config, this.runtime)) {
         decision.reason = `${decision.reason}; held: remote Paseo host owned by peer supervisor`;
         continue;
       }
@@ -15568,7 +15966,7 @@ export class FleetSupervisor {
           ?? null;
         if (!targetThread || targetThread.watchOnly || targetThread.excluded || targetThread.archived) continue;
         if (targetThread.agentStatus === "running" || targetThread.meta?.paseoClosed) continue;
-        if (!allowsAutonomousPaseoAction(targetThread, config)) continue;
+        if (!allowsAutonomousPaseoAction(targetThread, config, this.runtime)) continue;
         const route = chooseRoute(targetThread, "auto", this.lastDelivery);
         if (!DIRECT_CODING_ROUTES.has(route)) continue;
         const openPrRef = extractExplicitQuestionPrRef(openQ, targetThread.repo) ?? openQ.prRef ?? targetThread.prRefs?.[0] ?? null;

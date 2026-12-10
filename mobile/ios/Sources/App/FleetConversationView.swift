@@ -78,6 +78,7 @@ struct FleetConversationView: View {
     @State private var olderLoadError: String?
     @State private var suppressBottomScroll = false
     @State private var error: String?
+    @State private var errorDetail: String?
     @State private var requestID = UUID()
 
     @State private var sessionSettings: FleetSessionSettings?
@@ -402,6 +403,7 @@ struct FleetConversationView: View {
         .task(id: activeThread.key + "|" + model.credentials.server.absoluteString) {
             dictation.stop()
             error = nil
+            errorDetail = nil
             olderLoadError = nil
             loadingOlder = false
             settingsNote = nil
@@ -553,12 +555,49 @@ struct FleetConversationView: View {
                     .padding(.vertical, 24)
             }
             if let error, !hasRenderableContent {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(error).font(Theme.Typography.body).foregroundStyle(Theme.alert)
-                    Button("Try again") { Task { await load() } }
-                        .font(Theme.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(Theme.live)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.alert)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(error)
+                                .font(Theme.Typography.body.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let errorDetail, !errorDetail.isEmpty {
+                                Text(errorDetail)
+                                    .font(Theme.Typography.secondary)
+                                    .foregroundStyle(Theme.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    Button {
+                        Task { await load() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                            Text("Retry")
+                                .font(Theme.Typography.secondary.weight(.semibold))
+                        }
+                        .foregroundStyle(accentPalette.onAccentColor)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(accentPalette.color, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-error-retry-button")
                 }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .strokeBorder(Theme.alert.opacity(0.32), lineWidth: Theme.hairlineWidth)
+                )
                 .padding(.top, Theme.Spacing.x3)
             } else if !loading && !hasRenderableContent {
                 VStack(alignment: .leading, spacing: 10) {
@@ -593,22 +632,22 @@ struct FleetConversationView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.circle")
                 .font(.system(size: Theme.iconSize, weight: .regular))
-                .foregroundStyle(Theme.muted)
-            Text("Couldn't load full conversation")
+                .foregroundStyle(Theme.caution)
+            Text(error ?? "Couldn't load full conversation")
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Theme.muted)
+                .foregroundStyle(Theme.ink)
                 .lineLimit(2)
-            Text("·")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.muted.opacity(0.6))
+            Spacer(minLength: 4)
             Button("Retry") {
                 Task { await load() }
             }
             .font(.caption.weight(.semibold))
-            .foregroundStyle(accentPalette.color)
+            .foregroundStyle(accentPalette.onAccentColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(accentPalette.color, in: Capsule())
             .buttonStyle(.plain)
             .accessibilityIdentifier("conversation-retry-full-transcript-button")
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -1223,6 +1262,7 @@ struct FleetConversationView: View {
         requestID = request
         loading = true
         error = nil
+        errorDetail = nil
         defer { if requestID == request { loading = false } }
         let codingChatId = targetKey.hasPrefix("coding:") ? String(targetKey.dropFirst("coding:".count)) : nil
         do {
@@ -1248,9 +1288,14 @@ struct FleetConversationView: View {
                 model.cachedThreadDetails[targetKey] = fallback
                 return
             }
-            error = failure == .notFound
-                ? "This thread is no longer in the connected host’s scan. Refresh Supervisor and open it again."
-                : SupervisorFormat.errorCopy(failure).headline
+            if failure == .notFound {
+                error = "This thread is no longer in the connected host’s scan. Refresh Supervisor and open it again."
+                errorDetail = nil
+            } else {
+                let copy = SupervisorFormat.errorCopy(failure)
+                error = copy.headline
+                errorDetail = copy.detail
+            }
         } catch {
             if requestID == request, activeThread.key == targetKey {
                 if let codingChatId,
@@ -1260,6 +1305,7 @@ struct FleetConversationView: View {
                     return
                 }
                 self.error = "Couldn’t read this conversation. Check the connection and try again."
+                self.errorDetail = nil
             }
         }
     }

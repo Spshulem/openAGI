@@ -173,7 +173,7 @@ test("unavailable Paseo model-limit emits Switch model action and switchUnavaila
   const classified = classifyThread(thread, { now });
   const intent = decideThread(classified, thread, { ledger: { nudges: [] }, now, mode: "auto" });
   assert.equal(intent.action, "ask-user");
-  assert.deepEqual(intent.question.options, ["Switch model", "wait"]);
+  assert.deepEqual(intent.question.options, ["Switch model", "Try another provider", "Retry", "wait"]);
   assert.equal(intent.question.meta?.modelUnavailable, "true");
   assert.equal(intent.question.meta?.failedModel, "claude-opus-5-5");
 

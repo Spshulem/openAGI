@@ -316,10 +316,8 @@ function infraIntent(ctx) {
     const unavailable = isModelUnavailableError(errText)
       || /\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(errText);
     const keyStr = String(thread.key ?? "");
-    const canSwitchModel = unavailable && (
-      (thread.kind === "paseo" && keyStr.startsWith("paseo:"))
-      || (thread.kind === "coding" && keyStr.startsWith("coding:"))
-    );
+    const canSwitchModel = (thread.kind === "paseo" && keyStr.startsWith("paseo:"))
+      || (thread.kind === "coding" && keyStr.startsWith("coding:"));
     return {
       type: "ask", reason: unavailable ? "model unavailable on provider; continue on the same model fails" : "model limit; continue on the same model fails",
       question: {
@@ -329,13 +327,14 @@ function infraIntent(ctx) {
           unavailable
             ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
             : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
-          canSwitchModel ? ["Switch model", "wait"] : ["switched", "wait"],
+          canSwitchModel ? ["Switch model", "Try another provider", "Retry", "wait"] : ["switched", "wait"],
           `limit:${thread.key}:model`,
           "limit"
         ),
         ...(canSwitchModel ? {
           meta: {
-            modelUnavailable: "true",
+            modelUnavailable: unavailable ? "true" : "false",
+            errorKind: "model-limit",
             failedModel: model,
             failedProvider: String(thread.meta?.provider ?? "").trim().toLowerCase()
           }
@@ -387,10 +386,15 @@ function providerAuthIntent(ctx) {
   const isCodexAuth = providers.length
     ? providers.some((name) => name.toLowerCase() === "codex")
     : String(thread.meta?.provider ?? "").trim().toLowerCase() === "codex";
+  const keyStr = String(thread.key ?? "");
+  const canSwitchRecovery = (thread.kind === "paseo" && keyStr.startsWith("paseo:"))
+    || (thread.kind === "coding" && keyStr.startsWith("coding:"));
   if (serviceTier === "ultrafast" && isCodexAuth) {
     const fingerprint = shortHash(`${providers.join(",")}|${model}|ultrafast`).slice(0, 8);
-    const canSwitchTier = thread.kind === "paseo" && String(thread.key ?? "").startsWith("paseo:");
-    const options = canSwitchTier ? ["Switch to Fast", "retry", "later"] : ["retry", "later"];
+    const canSwitchTier = thread.kind === "paseo" && keyStr.startsWith("paseo:");
+    const options = canSwitchTier
+      ? ["Switch to Fast", "Switch model", "Try another provider", "Retry"]
+      : (canSwitchRecovery ? ["Switch model", "Try another provider", "Retry", "later"] : ["Retry", "later"]);
     const guidance = canSwitchTier
       ? "Normal/Fast tiers work. Choose Switch to Fast to change speed and retry."
       : "Normal/Fast tiers work. Switch speed from Ultrafast to Fast/Normal, then answer retry.";
@@ -406,17 +410,43 @@ function providerAuthIntent(ctx) {
           `provider-auth:${thread.key}:${fingerprint}`,
           "infra"
         ),
-        ...(canSwitchTier ? { meta: { providerAuthKind: "codex-ultrafast", targetServiceTier: "priority" } } : {})
+        ...(canSwitchTier ? {
+          meta: {
+            providerAuthKind: "codex-ultrafast",
+            targetServiceTier: "priority",
+            errorKind: "provider-auth",
+            failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+            failedModel: model || String(thread.meta?.model ?? "").trim()
+          }
+        } : (canSwitchRecovery ? {
+          meta: {
+            errorKind: "provider-auth",
+            failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+            failedModel: model || String(thread.meta?.model ?? "").trim()
+          }
+        } : {}))
       }
     };
   }
   const fingerprint = shortHash(`${providers.join(",")}|${model}`).slice(0, 8);
+  const authOptions = canSwitchRecovery
+    ? ["Switch model", "Try another provider", "Retry", "later"]
+    : ["Retry", "later"];
   return {
     type: "ask", reason: `provider auth missing${scope ? ` (${scope})` : ""}; auto-resume held until it is fixed`,
-    question: question(ctx, `${ctx.facts.label}: no ${who} auth on the proxy. Fix and retry?`,
-      `${ctx.facts.label} stopped: the model proxy has no signed-in ${who} account${model ? ` for ${model}` : ""} (auth_not_found). `
-        + "Resending continue fails the same way, so the supervisor will not resume it. Sign the account in on the proxy, then answer retry.",
-      ["retry", "later"], `provider-auth:${thread.key}:${fingerprint}`, "infra")
+    question: {
+      ...question(ctx, `${ctx.facts.label}: no ${who} auth on the proxy. Fix and retry?`,
+        `${ctx.facts.label} stopped: the model proxy has no signed-in ${who} account${model ? ` for ${model}` : ""} (auth_not_found). `
+          + "Resending continue fails the same way, so the supervisor will not resume it. Sign the account in on the proxy, or switch model/provider.",
+        authOptions, `provider-auth:${thread.key}:${fingerprint}`, "infra"),
+      ...(canSwitchRecovery ? {
+        meta: {
+          errorKind: "provider-auth",
+          failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+          failedModel: model || String(thread.meta?.model ?? "").trim()
+        }
+      } : {})
+    }
   };
 }
 
@@ -1135,18 +1165,37 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
   const says = blockedOnLine(ctx.thread);
   const what = held ? `agent ${held}` : `${attempts} nudges, no new head, no thread resolved`;
   const isBlockerEscalation = ["unblock-snag", "unblock-dependency"].includes(playbook.id) || Boolean(ctx.classified?.snag);
+  const isOverloadedExhausted = ctx.classified?.infraKind === "overloaded" || ctx.thread?.error?.kind === "overloaded";
+  const keyStr = String(ctx.thread?.key ?? "");
+  const canSwitchRecovery = isOverloadedExhausted && (
+    (ctx.thread?.kind === "paseo" && keyStr.startsWith("paseo:"))
+    || (ctx.thread?.kind === "coding" && keyStr.startsWith("coding:"))
+  );
+  const options = canSwitchRecovery
+    ? ["Switch model", "Try another provider", "Retry", "stop"]
+    : ["keep going", "stop"];
   const baseQ = question(ctx, renderTemplate(playbook.ask, vars),
-    `${ctx.facts.label}: ${what}.${says ? ` Agent: blocked on ${says}.` : ""} Left: ${left}.`, ["keep going", "stop"],
+    `${ctx.facts.label}: ${what}.${says ? ` Agent: blocked on ${says}.` : ""} Left: ${left}.`, options,
     `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck");
+  const extraMeta = {
+    ...(isBlockerEscalation ? {
+      ownerBlocker: "true",
+      ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
+    } : {}),
+    ...(canSwitchRecovery ? {
+      errorKind: "overloaded",
+      failedModel: modelName(ctx.thread),
+      failedProvider: String(ctx.thread?.meta?.provider ?? "").trim().toLowerCase()
+    } : {})
+  };
   return {
     ...decision, action: "ask-user", reason: held ? `agent ${held}` : `${attempts} nudges without progress`,
-    question: isBlockerEscalation
+    question: Object.keys(extraMeta).length > 0
       ? {
         ...baseQ,
         meta: {
           ...(baseQ.meta ?? {}),
-          ownerBlocker: "true",
-          ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
+          ...extraMeta
         }
       }
       : baseQ
@@ -1177,6 +1226,56 @@ const IDENTITY_ASK_COUNT = 2;
 // return `blocked` until the owner intervenes or a real new turn lands.
 // Escalate immediately instead of burning 3+ retries and judge calls.
 const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
+const PERMANENT_DISCONNECT_DELIVERY_RE = /\b(?:acp agent disconnected|runtime disconnected|disconnected\s*\(exit code|exit code|process_exit|session not found|agent not found|closed unexpectedly|broken pipe|terminated)\b/i;
+const HOST_OFFLINE_DELIVERY_RE = /Paseo host unavailable|host\s+\S+\s+is\s+offline|selected\s+(?:fleet\s+computer|node)\s+is\s+(?:offline|not\s+connected)|remote node dispatch is unavailable|ECONNREFUSED|ENOTFOUND|\bhost offline\b|\bunreachable\b/i;
+const MODEL_CAPACITY_OR_503_DELIVERY_RE = /\b(?:503|529)\b|503\s+Service\s+Unavailable|\bserver_is_overloaded\b|\bserver_overloaded\b|\bservice_unavailable_error\b|Our servers are currently overloaded|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\boverloaded\b|\bauth_unavailable\b|\bauth_not_found\b|\bno auth available\b|\bmodel_not_found\b|\bunknown provider for model\b/i;
+
+export function classifyDeliveryFailure(errText, thread = null) {
+  const text = String(errText ?? "").trim();
+  const threadErrText = String(thread?.error?.text ?? "").trim();
+  const combined = `${text} ${threadErrText}`.trim();
+  if (UNCONFIRMED_DELIVERY_HOLD_RE.test(text) || /\bboth unconfirmed\b|no automatic resend|has no confirmed turn/i.test(text)) {
+    return "unconfirmed_receipt_hold";
+  }
+  if (
+    MODEL_CAPACITY_OR_503_DELIVERY_RE.test(text)
+    || (MODEL_CAPACITY_OR_503_DELIVERY_RE.test(combined) && ["overloaded", "model-limit", "provider-auth"].includes(String(thread?.error?.kind ?? "")))
+  ) {
+    return "model_capacity_or_503";
+  }
+  if (HOST_OFFLINE_DELIVERY_RE.test(text)) {
+    return "host_offline";
+  }
+  if (
+    PERMANENT_DISCONNECT_DELIVERY_RE.test(text)
+    || thread?.meta?.paseoClosed === true
+    || /^Paseo chat is active, closed, or unavailable/i.test(text)
+    || /\bsession (?:was )?closed\b|\bchat is closed\b/i.test(text)
+  ) {
+    return "dead_or_disconnected_session";
+  }
+  return "stuck_no_progress";
+}
+
+export function deliveryFailureLabel(kind) {
+  switch (kind) {
+    case "model_capacity_or_503": return "503/overload";
+    case "dead_or_disconnected_session": return "disconnected session";
+    case "host_offline": return "host offline";
+    case "unconfirmed_receipt_hold": return "unconfirmed receipt";
+    default: return "stuck/no progress";
+  }
+}
+
+export function deliveryRecoveryStrategy(kind) {
+  switch (kind) {
+    case "model_capacity_or_503": return "failover";
+    case "dead_or_disconnected_session": return "respawn";
+    case "host_offline": return "wait_host";
+    case "unconfirmed_receipt_hold": return "verify_or_expire_hold";
+    default: return "retry";
+  }
+}
 function isUnconfirmedDeliveryHold(streak) {
   return Boolean(streak?.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak?.reason ?? "")));
 }
@@ -1225,11 +1324,29 @@ function deliveryHint(reason) {
 
 function undeliveredDecision(ctx, decision, streak) {
   const minutesStuck = minutes(ctx.now - Date.parse(streak.since));
+  const failureKind = classifyDeliveryFailure(streak.reason, ctx.thread);
+  const failureLabel = deliveryFailureLabel(failureKind);
+  const recoveryStrategy = deliveryRecoveryStrategy(failureKind);
   return {
-    ...decision, action: "ask-user", reason: `can't deliver: ${streak.reason}.${deliveryHint(streak.reason)}`,
-    question: question(ctx, `${ctx.facts.label} stopped. Can't nudge it. Nudge it?`,
-      `${ctx.facts.label} needs "${decision.playbook}". ${streak.count} sends failed over ${minutesStuck}m: ${streak.reason}.${deliveryHint(streak.reason)}`,
-      ["done", "skip"], `deliver:${ctx.thread.key}`, "deliver")
+    ...decision,
+    action: "ask-user",
+    reason: `can't deliver (${failureLabel}): ${streak.reason}.${deliveryHint(streak.reason)}`,
+    question: {
+      ...question(
+        ctx,
+        `${ctx.facts.label}: delivery blocked (${failureLabel}). Recover?`,
+        `${ctx.facts.label} needs "${decision.playbook}". ${streak.count} sends failed over ${minutesStuck}m (${failureLabel}): ${streak.reason}.${deliveryHint(streak.reason)}`,
+        ["Switch model & retry", "Retry", "Skip"],
+        `deliver:${ctx.thread.key}`,
+        "deliver"
+      ),
+      meta: {
+        deliveryFailureKind: failureKind,
+        recoveryStrategy,
+        failedModel: modelName(ctx.thread),
+        failedProvider: String(ctx.thread?.meta?.provider ?? "").trim().toLowerCase()
+      }
+    }
   };
 }
 

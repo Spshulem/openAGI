@@ -416,17 +416,19 @@ test("2b. session-error card exposes actionable Retry session primary button, re
 
   const card = buildSupervisorCard(legacyErr, { now: NOW });
   assert.equal(card.primaryAction?.op, "answer");
-  assert.equal(card.primaryAction?.label, "Retry session");
-  assert.equal(card.primaryAction?.value, "Retry the previous step and continue toward the goal.");
-  assert.equal(card.secondaryAction?.op, "dismiss");
+  assert.equal(card.primaryAction?.label, "Switch model");
+  assert.equal(card.primaryAction?.value, "Switch model");
+  assert.equal(card.secondaryAction?.op, "answer");
+  assert.equal(card.secondaryAction?.label, "Try another provider");
+  assert.ok(card.extraActions.some((a) => a.op === "answer" && a.label === "Retry"));
   assert.ok(card.extraActions.some((a) => a.op === "open_chat"));
+  assert.ok(card.extraActions.some((a) => a.op === "dismiss"));
   assert.doesNotMatch(card.recommendation ?? "", /in Paseo/i);
   assert.match(card.recommendation ?? "", /Retry the session or inspect the error details in chat\./);
   assert.doesNotMatch(card.decisionContext?.recommendation ?? "", /in Paseo/i);
 
-  // Clicking primary ("Retry session") delivers the retry prompt to coding:chat-err-1!
-  const outcome = await supervisor.actCard(legacyErr.id, { op: "primary", actor: "owner" });
-  assert.equal(outcome.ok, true);
+  // Clicking "Retry" (or legacy "Retry session") delivers the retry prompt to coding:chat-err-1!
+  const outcome = await supervisor.answerQuestion(legacyErr.id, "Retry");
   assert.equal(outcome.delivery?.status, "sent");
   assert.equal(outcome.delivery?.route, "coding-send");
   assert.equal(delivered.length, 1);

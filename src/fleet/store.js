@@ -694,15 +694,31 @@ export class FleetStore {
   // would be, so sends resume without an owner answer. A streak that may
   // have landed (UNCERTAIN_DELIVERY_RE) waits for the owner. Returns the
   // retried thread keys.
-  retryUndelivered(now = this.now()) {
+  retryUndelivered(now = this.now(), { threadsByKey = null } = {}) {
     const retried = [];
     for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
       const streak = ledger?.undelivered;
-      if (!streak?.count || streak.ackedAt || streak.safe !== true || streak.uncertain === true) continue;
+      if (!streak?.count || streak.ackedAt) continue;
       const lastAt = Date.parse(streak.lastAt ?? "");
       if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
+      const isSafeRetry = streak.safe === true && streak.uncertain !== true;
+      let isExpiredUnconfirmedHold = false;
+      if (!isSafeRetry && (streak.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? "")))) {
+        const liveThread = threadsByKey?.get?.(key)
+          ?? (Array.isArray(this.state.snapshot?.threads) ? this.state.snapshot.threads.find((t) => t?.key === key) : null);
+        if (
+          liveThread
+          && liveThread.agentStatus === "idle"
+          && !liveThread.meta?.activeTurn
+          && liveThread.state !== "running"
+        ) {
+          isExpiredUnconfirmedHold = true;
+        }
+      }
+      if (!isSafeRetry && !isExpiredUnconfirmedHold) continue;
       streak.ackedAt = iso(now);
       streak.retriedBy = "supervisor";
+      if (isExpiredUnconfirmedHold) streak.holdExpiredAt = iso(now);
       retried.push(key);
     }
     if (retried.length) this._save();
@@ -3083,6 +3099,24 @@ export class FleetStore {
     delete this.state.failoverIntents[key];
     this._save();
     return true;
+  }
+
+  // Sweep stale pending failoverIntents older than maxAgeMs (default 15m) so
+  // crashed/timed-out failover claims never permanently wedge a thread.
+  sweepStaleFailoverIntents(now = this.now(), maxAgeMs = 15 * 60_000) {
+    const intents = this.state.failoverIntents;
+    if (!isObject(intents)) return [];
+    const swept = [];
+    for (const [key, entry] of Object.entries(intents)) {
+      if (!entry || entry.status !== "pending") continue;
+      const atMs = Date.parse(entry.at ?? "");
+      if (!Number.isFinite(atMs) || now - atMs >= maxAgeMs) {
+        delete intents[key];
+        swept.push(key);
+      }
+    }
+    if (swept.length) this._save();
+    return swept;
   }
 
   // Which "provider failover held" question a source is on. It moves on

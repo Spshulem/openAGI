@@ -1,21 +1,24 @@
 import SupervisorChannelsKit
 import SwiftUI
 
-// MARK: - 3-Stage Project Lifecycle Model
+// MARK: - 4-Stage Project Lifecycle Model
 
-/// Spencer's 3-stage project lifecycle model:
-/// - `waitingOnYou`: pending decisions, real blockers, or idle/pinned work not yet approved 100% done
-/// - `movingForward`: agents actively executing, CI checks running, or open PRs/active work advancing
-/// - `done`: ONLY when `approvedDone == true` and nothing pending/blocked/running
+/// Spencer's 4-stage honest project lifecycle model:
+/// - `waitingOnYou`: genuine open decisions or real escalated owner blockers
+/// - `movingForward`: agents actively executing, CI checks running, Supervisor auto-recovering, or open PRs advancing
+/// - `idle` ("Quiet"): no active agents, no open questions, no owner blockers, not yet marked 100% done
+/// - `done`: when `approvedDone == true` (or Hub explicitly marks done with no open items)
 enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
     case waitingOnYou = "waiting_on_you"
     case movingForward = "moving_forward"
+    case idle = "idle"
     case done = "done"
 
     var label: String {
         switch self {
         case .waitingOnYou: return "Waiting on You"
         case .movingForward: return "Moving Forward"
+        case .idle: return "Quiet"
         case .done: return "100% Done"
         }
     }
@@ -24,6 +27,7 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
         switch self {
         case .waitingOnYou: return "Waiting on You"
         case .movingForward: return "Moving Forward"
+        case .idle: return "Quiet"
         case .done: return "100% Done"
         }
     }
@@ -32,6 +36,7 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
         switch self {
         case .waitingOnYou: return "exclamationmark.circle.fill"
         case .movingForward: return "bolt.fill"
+        case .idle: return "moon.zzz.fill"
         case .done: return "checkmark.circle.fill"
         }
     }
@@ -39,8 +44,9 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
     /// Higher number = higher urgency when sorting rows within a tier.
     var urgencyRank: Int {
         switch self {
-        case .waitingOnYou: return 3
-        case .movingForward: return 2
+        case .waitingOnYou: return 4
+        case .movingForward: return 3
+        case .idle: return 2
         case .done: return 1
         }
     }
@@ -53,12 +59,17 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
         switch normalized {
         case "waiting_on_you", "waiting-on-you", "waitingonyou",
              "needs_you", "needs-you", "needsyou", "attention", "needs_decision",
+             "owner_blocker", "owner-blocker",
              "blocked", "error", "red", "failed", "infra-blocked":
             return .waitingOnYou
         case "moving_forward", "moving-forward", "movingforward",
              "working", "running", "active", "in_progress", "in-progress",
-             "waiting_ci", "waiting-ci", "waitingci", "ci":
+             "waiting_ci", "waiting-ci", "waitingci", "ci",
+             "agent_work", "agent-work", "pr_not_ready", "pr-not-ready",
+             "auto_retrying", "auto_recovering", "switching_model":
             return .movingForward
+        case "idle", "quiet", "paused", "inactive", "sleeping":
+            return .idle
         case "done", "100_done", "100-done", "approved_done", "approved-done", "completed":
             return .done
         default:
@@ -73,6 +84,7 @@ enum ProjectBoardFilter: String, CaseIterable, Identifiable, Equatable, Sendable
     case waitingOnYou = "Waiting on You"
     case movingForward = "Moving Forward"
     case waitingCI = "Waiting CI"
+    case idle = "Quiet"
     case done = "100% Done"
 
     var id: String { rawValue }
@@ -180,6 +192,7 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
         if parts.isEmpty {
             if approvedDone && stage == .done { return "Approved done" }
             if totalThreads > 0 { return "\(totalThreads) chat\(totalThreads == 1 ? "" : "s")" }
+            if stage == .idle { return "Quiet" }
             return "No active agent"
         }
         return parts.prefix(2).joined(separator: " · ")
@@ -209,10 +222,10 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
         return s == "waiting-ci" || s == "waiting_ci"
     }
 
-    /// Real blocker thread states ONLY (never historical `idle-no-pr` or generic `stalled`).
+    /// Real blocker thread states ONLY (never historical `idle-no-pr`, `stopped`, routine `pr-not-ready`, or generic `stalled`).
     static func isRealBlockedThreadState(_ state: String?) -> Bool {
         let s = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return s == "infra-blocked" || s == "failed" || s == "error" || s == "blocked" || s == "stopped" || s == "pr-not-ready"
+        return s == "infra-blocked" || s == "failed" || s == "error" || s == "blocked"
     }
 }
 
@@ -222,6 +235,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
     let waitingOnYouCount: Int
     let movingForwardCount: Int
     let waitingCiCount: Int
+    let idleCount: Int
     let doneCount: Int
     let blockedCount: Int
     let needsYouCount: Int
@@ -234,6 +248,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         case .waitingOnYou: return waitingOnYouCount
         case .movingForward: return movingForwardCount
         case .waitingCI: return projects.filter(\.hasWaitingCI).count
+        case .idle: return idleCount
         case .done: return doneCount
         }
     }
@@ -248,6 +263,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 case .waitingOnYou: return item.stage == .waitingOnYou
                 case .movingForward: return item.stage == .movingForward
                 case .waitingCI: return item.hasWaitingCI
+                case .idle: return item.stage == .idle
                 case .done: return item.stage == .done
                 }
             }()
@@ -284,15 +300,21 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         }
     }
 
-    /// Derives Spencer's exact 3-stage lifecycle for a project.
-    /// `.done` is ONLY returned when `approvedDone == true` and nothing is pending, blocked, or running.
+    /// Derives Spencer's honest 4-stage lifecycle for a project:
+    /// - `.waitingOnYou`: ONLY when there is a real open Needs You question or non-auto-retrying owner blocker.
+    /// - `.movingForward`: agents running, waiting on CI, Supervisor auto-recovering, or active PR/goal work.
+    /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done.
+    /// - `.done`: when `approvedDone == true` (or Hub explicitly marks done with no open items and `approvedDoneExplicit != false`).
     static func deriveStage(
         hubStage: String?,
         approvedDone: Bool,
+        approvedDoneExplicit: Bool? = nil,
         isPinned: Bool,
         needsYou: Int,
         decisionsCount: Int,
         blockedCount: Int,
+        autoRecoveringCount: Int = 0,
+        agentWorkCount: Int = 0,
         running: Int,
         waitingCI: Int,
         hasOpenPRs: Bool,
@@ -304,29 +326,34 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         if blockedCount > 0 {
             return .waitingOnYou
         }
-        if running > 0 || waitingCI > 0 {
+        if running > 0 || waitingCI > 0 || autoRecoveringCount > 0 || agentWorkCount > 0 {
             return .movingForward
         }
         if approvedDone {
             return .done
         }
-        if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
-            if explicit == .done {
-                // Never allow an unapproved project to appear 100% Done.
-                return .waitingOnYou
-            }
-            if explicit == .movingForward {
-                return .movingForward
-            }
-            return .waitingOnYou
-        }
-        if isPinned {
-            return .waitingOnYou
-        }
         if hasOpenPRs || activeWorkCount > 0 {
             return .movingForward
         }
-        return .waitingOnYou
+        if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
+            switch explicit {
+            case .movingForward:
+                return .movingForward
+            case .done:
+                return approvedDoneExplicit == false ? .idle : .done
+            case .idle:
+                return .idle
+            case .waitingOnYou:
+                // Never force an idle/quiet project with 0 open questions and 0 owner blockers into Waiting on You.
+                return .idle
+            }
+        }
+        return .idle
+    }
+
+    private static func isLegacyQuietDirectionReason(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("needs direction") || lower.contains("confirm 100% done") || lower.hasPrefix("no active agent")
     }
 
     static func synthesizeStageReason(
@@ -344,14 +371,20 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         blockedCount: Int,
         headline: String?
     ) -> String {
-        if let explicit = nonEmpty(explicitReason) {
+        if stage == .idle {
+            if let explicit = nonEmpty(explicitReason), !isLegacyQuietDirectionReason(explicit) {
+                return explicit
+            }
+            return "Quiet — no active agents or open questions"
+        }
+        if let explicit = nonEmpty(explicitReason), !(stage == .movingForward && isLegacyQuietDirectionReason(explicit)) {
             return explicit
         }
         if let firstDecision = decisions.first {
             return firstDecision.title
         }
-        if let firstBlock = blockedItems.first {
-            let detail = nonEmpty(firstBlock.reason) ?? firstBlock.title
+        if let firstOwnerBlock = blockedItems.first(where: { !$0.isAutoRecovering }) {
+            let detail = nonEmpty(firstOwnerBlock.reason) ?? firstOwnerBlock.title
             return "Blocked: \(detail)"
         }
         if blockedCount > 0 {
@@ -360,6 +393,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         if runningCount > 0 {
             if let goal = nonEmpty(activeGoal) { return goal }
             return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
+        }
+        if let firstAuto = blockedItems.first(where: \.isAutoRecovering) {
+            let badge = firstAuto.autoRecoveryBadgeLabel ?? "Auto-recovering"
+            return "\(badge) · \(firstAuto.title)"
         }
         if let firstCI = waitingCiItems.first {
             if let ref = firstCI.shortPrRef {
@@ -370,19 +407,16 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         if waitingCiCount > 0 {
             return "\(waitingCiCount) check\(waitingCiCount == 1 ? "" : "s") waiting on CI"
         }
-        if stage == .done && approvedDone {
-            return "Confirmed 100% done"
+        if stage == .done {
+            return approvedDone ? "Confirmed 100% done" : "Done"
         }
         if let firstPR = openPrs.first {
             return "Open PR · \(firstPR.label)"
         }
-        if isPinned {
-            return "Pinned · no active agent — needs direction or confirm done"
-        }
         if let h = nonEmpty(headline), !h.lowercased().hasPrefix("quiet") {
             return h
         }
-        return "No active agent — needs direction or confirm 100% done"
+        return "Quiet — no active agents or open questions"
     }
 
     static func build(
@@ -396,6 +430,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var repo: String?
             var isPinned: Bool = false
             var approvedDone: Bool = false
+            var approvedDoneExplicit: Bool? = nil
             var priority: String?
             var explicitStage: String?
             var explicitStageReason: String?
@@ -407,6 +442,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var nextAction: String?
             var runningCount: Int = 0
             var waitingCiCount: Int = 0
+            var agentWorkCount: Int = 0
             var needsYouCount: Int = 0
             var explicitBlockedCount: Int? = nil
             var totalThreads: Int = 0
@@ -558,7 +594,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 var draft = ensureDraft(key: resolved.key, display: resolved.display)
                 if draft.repo == nil, let r = nonEmpty(proj.repo) { draft.repo = r }
                 if proj.pinned == true { draft.isPinned = true }
-                if proj.approvedDone == true { draft.approvedDone = true }
+                if let explicitDone = proj.approvedDone {
+                    draft.approvedDoneExplicit = explicitDone
+                    if explicitDone { draft.approvedDone = true }
+                }
                 if draft.priority == nil, let p = nonEmpty(proj.priority) { draft.priority = p }
                 if draft.explicitStage == nil, let st = nonEmpty(proj.stage) { draft.explicitStage = st }
                 if draft.explicitStageReason == nil, let sr = nonEmpty(proj.stageReason) { draft.explicitStageReason = sr }
@@ -571,6 +610,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
 
                 draft.runningCount = max(draft.runningCount, proj.counts.running)
                 draft.waitingCiCount = max(draft.waitingCiCount, proj.counts.waitingCi)
+                draft.agentWorkCount = max(draft.agentWorkCount, max(proj.counts.agentWork ?? 0, proj.counts.prNotReady ?? 0))
                 let portfolioNeedsYou = max(proj.counts.needsYou + proj.counts.orphanedNeedsHuman, proj.openQuestions.count)
                 draft.needsYouCount = max(draft.needsYouCount, portfolioNeedsYou)
                 // Real blocked count ONLY (NEVER historical `idle-no-pr` `stalled`!).
@@ -648,7 +688,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                 ciState: pr.ciStatus ?? "PENDING",
                                 lastActivityAt: nil
                             ))
-                        } else if ProjectBoardItem.isFailingCIState(pr.ciStatus) {
+                        } else if ProjectBoardItem.isFailingCIState(pr.ciStatus), proj.counts.blocked == nil, (proj.blockedItems ?? []).isEmpty {
                             draft.addBlockedItem(FleetPortfolioBlockedItem(
                                 threadKey: pr.threadKey,
                                 title: nonEmpty(pr.title) ?? pr.shortRef ?? "PR CI Failing",
@@ -708,7 +748,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 var draft = ensureDraft(key: resolved.key, display: resolved.display)
                 if draft.repo == nil, let r = nonEmpty(proj.repo) { draft.repo = r }
                 if proj.pinned { draft.isPinned = true }
-                if proj.approvedDone == true { draft.approvedDone = true }
+                if let explicitDone = proj.approvedDone {
+                    if draft.approvedDoneExplicit == nil { draft.approvedDoneExplicit = explicitDone }
+                    if explicitDone { draft.approvedDone = true }
+                }
                 if draft.priority == nil, let p = nonEmpty(proj.priority) { draft.priority = p }
                 if draft.monitoringHeadline == nil, let h = nonEmpty(proj.monitoringHeadline) { draft.monitoringHeadline = h }
                 if draft.goal == nil, let g = nonEmpty(proj.goal) { draft.goal = g }
@@ -719,14 +762,15 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
 
                 if let prSummary = proj.prSummary {
                     draft.reportedOpenPrCount = max(draft.reportedOpenPrCount, prSummary.open)
-                    if prSummary.blocked > 0 || prSummary.ciFailing > 0 {
-                        let prBlockTotal = prSummary.blocked + prSummary.ciFailing
-                        draft.explicitBlockedCount = max(draft.explicitBlockedCount ?? 0, prBlockTotal)
+                    // Never double-inflate explicitBlockedCount with routine `prSummary.ciFailing`
+                    // when Hub already classifies real `counts.blocked`.
+                    if draft.explicitBlockedCount == nil, prSummary.blocked > 0 {
+                        draft.explicitBlockedCount = prSummary.blocked
                     }
                 }
 
                 if let activeWork = proj.activeWork {
-                    if activeWork.blocked > 0 {
+                    if draft.explicitBlockedCount == nil, activeWork.blocked > 0 {
                         draft.explicitBlockedCount = max(draft.explicitBlockedCount ?? 0, activeWork.blocked)
                     }
                     for item in activeWork.items {
@@ -868,7 +912,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                     ciState: pr.ci?.state ?? "PENDING",
                                     lastActivityAt: nil
                                 ))
-                            } else if ProjectBoardItem.isFailingCIState(pr.ci?.state) {
+                            } else if ProjectBoardItem.isFailingCIState(pr.ci?.state), draft.explicitBlockedCount == nil, draft.blockedItems.isEmpty {
                                 draft.addBlockedItem(FleetPortfolioBlockedItem(
                                     threadKey: thread.key,
                                     title: nonEmpty(pr.title) ?? threadTitle,
@@ -897,8 +941,12 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         }
 
         let items: [ProjectBoardItem] = drafts.values.compactMap { draft in
-            let realBlockedCount = draft.explicitBlockedCount ?? draft.blockedItems.count
-            let effectiveBlockedCount = max(realBlockedCount, draft.blockedItems.count)
+            let autoRecoveringCount = draft.blockedItems.filter(\.isAutoRecovering).count
+            let nonAutoBlockedItemsCount = draft.blockedItems.count - autoRecoveringCount
+            let rawBlockedCount = draft.explicitBlockedCount ?? draft.blockedItems.count
+            let effectiveBlockedCount = draft.blockedItems.isEmpty
+                ? rawBlockedCount
+                : max(nonAutoBlockedItemsCount, max(0, rawBlockedCount - autoRecoveringCount))
             let effectiveWaitingCiCount = max(draft.waitingCiCount, draft.waitingCiItems.count)
 
             let hasActivity = draft.totalThreads > 0
@@ -906,6 +954,8 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 || effectiveWaitingCiCount > 0
                 || draft.needsYouCount > 0
                 || effectiveBlockedCount > 0
+                || autoRecoveringCount > 0
+                || draft.agentWorkCount > 0
                 || draft.activeGoal != nil
                 || !draft.prs.isEmpty
                 || draft.approvedDone
@@ -915,10 +965,13 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             let stage = deriveStage(
                 hubStage: draft.explicitStage ?? draft.explicitStatus,
                 approvedDone: draft.approvedDone,
+                approvedDoneExplicit: draft.approvedDoneExplicit,
                 isPinned: draft.isPinned,
                 needsYou: draft.needsYouCount,
                 decisionsCount: draft.decisions.count,
                 blockedCount: effectiveBlockedCount,
+                autoRecoveringCount: autoRecoveringCount,
+                agentWorkCount: draft.agentWorkCount,
                 running: draft.runningCount,
                 waitingCI: effectiveWaitingCiCount,
                 hasOpenPRs: !draft.prs.isEmpty,
@@ -994,6 +1047,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         let pinnedCount = items.filter(\.isPinned).count
         let waitingOnYouCount = items.filter { $0.stage == .waitingOnYou }.count
         let movingForwardCount = items.filter { $0.stage == .movingForward }.count
+        let idleCount = items.filter { $0.stage == .idle }.count
         let doneCount = items.filter { $0.stage == .done }.count
         let blockedTotal = items.reduce(0) { $0 + $1.blockedCount }
         let needsYouTotal = items.reduce(0) { $0 + $1.totalNeedsYou }
@@ -1006,6 +1060,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             waitingOnYouCount: waitingOnYouCount,
             movingForwardCount: movingForwardCount,
             waitingCiCount: waitingCiTotal,
+            idleCount: idleCount,
             doneCount: doneCount,
             blockedCount: blockedTotal,
             needsYouCount: needsYouTotal,
@@ -1184,6 +1239,16 @@ struct ProjectsStatusBoardView: View {
                     id: "projects-summary-pinned"
                 ) {
                     toggleFilter(.pinned)
+                }
+
+                summaryPill(
+                    label: "Quiet",
+                    value: current.idleCount,
+                    tint: Theme.muted,
+                    isActive: selectedFilter == .idle,
+                    id: "projects-summary-quiet"
+                ) {
+                    toggleFilter(.idle)
                 }
 
                 summaryPill(
@@ -1518,6 +1583,7 @@ struct ProjectsStatusBoardView: View {
         switch stage {
         case .waitingOnYou: return Theme.caution
         case .movingForward: return accentPalette.color
+        case .idle: return Theme.muted
         case .done: return Color.green
         }
     }
@@ -1655,6 +1721,7 @@ struct ProjectDetailSheet: View {
         switch item.stage {
         case .waitingOnYou: return Theme.caution
         case .movingForward: return accentPalette.color
+        case .idle: return Theme.muted
         case .done: return Color.green
         }
     }
@@ -1700,6 +1767,10 @@ struct ProjectDetailSheet: View {
 
                         strategicCharterSection
 
+                        if item.stage == .idle {
+                            quietProjectBar
+                        }
+
                         if !liveCardsForProject.isEmpty || !orphanedDecisions.isEmpty {
                             pendingDecisionsSection
                         }
@@ -1720,7 +1791,7 @@ struct ProjectDetailSheet: View {
                             agentChatsSection
                         }
 
-                        if liveCardsForProject.isEmpty && orphanedDecisions.isEmpty
+                        if item.stage != .idle && liveCardsForProject.isEmpty && orphanedDecisions.isEmpty
                             && item.blockedItems.isEmpty && item.waitingCiItems.isEmpty
                             && item.openPrs.isEmpty && item.threads.isEmpty {
                             emptyDetailCard
@@ -2347,15 +2418,102 @@ struct ProjectDetailSheet: View {
         }
     }
 
+    private var quietProjectBar: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                Text("Quiet — no active agents or open questions")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.ink.opacity(0.86))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            let ok = await model.updateProjectMeta(name: item.name, approvedDone: true)
+                            if ok {
+                                actionFeedback = "Marked #\(item.name) 100% Done"
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                            Text("Mark 100% Done")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.green.opacity(0.13), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.green.opacity(0.35), lineWidth: Theme.hairlineWidth))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(isUpdatingMeta)
+                    .accessibilityIdentifier("project-detail-quiet-mark-done")
+
+                    Button {
+                        sendToSupervisor("Check in on #\(item.name) — let's decide whether to start next work or mark it 100% done.")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                                .font(.caption.weight(.semibold))
+                            Text("Start / Check In with Supervisor")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("project-detail-quiet-check-in")
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+        .accessibilityIdentifier("project-detail-quiet-bar")
+    }
+
     private func blockedItemCard(_ blocker: FleetPortfolioBlockedItem) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isRecovering = blocker.isAutoRecovering
+        let isModelErr = blocker.isModelOrCapacityError
+        let cardTint: Color = isRecovering ? accentPalette.color : Theme.alert
+        let threadCtx = blocker.threadKey.map { " (thread \($0))" } ?? ""
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 6) {
                 Text(blocker.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(2)
                 Spacer(minLength: 4)
-                if let st = blocker.state, !st.isEmpty {
+                if let recoveryLabel = blocker.autoRecoveryBadgeLabel {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(recoveryLabel)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(accentPalette.color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(accentPalette.color.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accentPalette.color.opacity(0.32), lineWidth: Theme.hairlineWidth))
+                    .fixedSize(horizontal: true, vertical: false)
+                } else if let st = blocker.state, !st.isEmpty {
                     Text(st)
                         .font(.caption2.monospaced())
                         .foregroundStyle(Theme.alert)
@@ -2421,28 +2579,75 @@ struct ProjectDetailSheet: View {
                         .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    Button {
-                        let detail = blocker.reason.map { " (\($0))" } ?? ""
-                        sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
-                    } label: {
-                        Text("Ask Supervisor to Unblock")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accentPalette.onAccentColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(accentPalette.color, in: Capsule())
+                    if isModelErr {
+                        Button {
+                            sendToSupervisor("Switch \"\(blocker.title)\"\(threadCtx) on #\(item.name) to a healthy fallback model and retry immediately.")
+                        } label: {
+                            Text("Switch model")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentPalette.onAccentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(accentPalette.color, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                        Button {
+                            sendToSupervisor("Retry \"\(blocker.title)\"\(threadCtx) on #\(item.name) now and report back if it hits another error.")
+                        } label: {
+                            Text("Retry")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Theme.surfaceFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
+
+                    if !isRecovering {
+                        if blocker.needsOwnerUnblock {
+                            Button {
+                                let detail = blocker.reason.map { " (\($0))" } ?? ""
+                                sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+                            } label: {
+                                Text("Ask Supervisor to Unblock")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(accentPalette.onAccentColor)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(accentPalette.color, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                        } else {
+                            Menu {
+                                Button("Ask Supervisor to Unblock") {
+                                    let detail = blocker.reason.map { " (\($0))" } ?? ""
+                                    sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.muted)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                 }
             }
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.alert.opacity(0.07), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .background(cardTint.opacity(0.07), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.alert.opacity(0.28), lineWidth: Theme.hairlineWidth)
+                .strokeBorder(cardTint.opacity(0.28), lineWidth: Theme.hairlineWidth)
         )
     }
 

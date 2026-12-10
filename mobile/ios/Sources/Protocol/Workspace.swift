@@ -52,6 +52,14 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
     public let preference: String
     public let active: Active
     public let providers: Providers
+    public let wordOfModel: Bool?
+
+    public init(preference: String, active: Active, providers: Providers, wordOfModel: Bool? = nil) {
+        self.preference = preference
+        self.active = active
+        self.providers = providers
+        self.wordOfModel = wordOfModel
+    }
 
     // A stored key for a different provider does not make the selected model
     // usable. Phones without a local model need an active cloud provider.
@@ -75,11 +83,13 @@ public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
     public var openaiModel: String?
     public var claudeCliModel: String?
     public var codexCliModel: String?
+    public var wordOfModel: Bool?
     public var clear: [String]?
 
     public init(preference: String? = nil, anthropicKey: String? = nil, openaiKey: String? = nil,
                 anthropicModel: String? = nil, openaiModel: String? = nil,
-                claudeCliModel: String? = nil, codexCliModel: String? = nil, clear: [String]? = nil) {
+                claudeCliModel: String? = nil, codexCliModel: String? = nil,
+                wordOfModel: Bool? = nil, clear: [String]? = nil) {
         self.preference = preference
         self.anthropicKey = anthropicKey
         self.openaiKey = openaiKey
@@ -87,6 +97,7 @@ public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
         self.openaiModel = openaiModel
         self.claudeCliModel = claudeCliModel
         self.codexCliModel = codexCliModel
+        self.wordOfModel = wordOfModel
         self.clear = clear
     }
 }

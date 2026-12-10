@@ -109,7 +109,7 @@ export const DEFAULTS = Object.freeze({
   idleBeforeNudgeMs: 15 * MIN,
   nudgeCooldownMs: 12 * MIN,
   maxNudgesWithoutProgress: 3,
-  maxSendsPerTick: 4,
+  maxSendsPerTick: 12,
   // Leave a thread alone if the owner typed into it this recently.
   ownerRecentMs: 10 * MIN,
   // No playbook nudge this long after the owner's own message in a thread:
@@ -576,7 +576,11 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         password: env.OPENAGI_PASEO_PASSWORD ?? localPaseo.password,
         serverIds: String(env.OPENAGI_PASEO_SERVER_IDS ?? "").split(/[,\s]+/).filter(Boolean),
         autoHosts: overrides.paseo?.autoHosts ?? !envOff(env.OPENAGI_PASEO_AUTO_HOSTS),
-        manageRemoteHosts: overrides.paseo?.manageRemoteHosts ?? envFlag(env.OPENAGI_PASEO_MANAGE_REMOTE),
+        manageRemoteHosts: overrides.paseo?.manageRemoteHosts !== undefined
+          ? overrides.paseo.manageRemoteHosts
+          : (env.OPENAGI_PASEO_MANAGE_REMOTE !== undefined && String(env.OPENAGI_PASEO_MANAGE_REMOTE).trim() !== ""
+            ? envFlag(env.OPENAGI_PASEO_MANAGE_REMOTE)
+            : null),
         ...overrides.paseo
       };
     })(),

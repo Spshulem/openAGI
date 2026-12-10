@@ -325,9 +325,9 @@ final class FleetPortfolioBoardTests: XCTestCase {
 
     let byName = Dictionary(merged.items.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
 
-    // Pinned idle project with approvedDone == false -> Waiting on You (never Done, never Quiet!)
-    XCTAssertEqual(byName["Paid Ads"]?.stage, .waitingOnYou)
-    XCTAssertEqual(byName["Unapproved Idle"]?.stage, .waitingOnYou)
+    // Pinned / unapproved idle projects with 0 open questions and 0 owner blockers -> Honest `.idle` ("Quiet")!
+    XCTAssertEqual(byName["Paid Ads"]?.stage, .idle)
+    XCTAssertEqual(byName["Unapproved Idle"]?.stage, .idle)
     XCTAssertEqual(byName["openAGI"]?.stage, .waitingOnYou)
     XCTAssertEqual(byName["CI Runner"]?.stage, .movingForward)
     XCTAssertEqual(byName["Shipped App"]?.stage, .done)
@@ -336,9 +336,13 @@ final class FleetPortfolioBoardTests: XCTestCase {
     XCTAssertEqual(byName["openAGI"]?.blockedCount, 0)
     XCTAssertEqual(byName["CI Runner"]?.blockedCount, 0)
     XCTAssertEqual(merged.summary.blockedCount, 0)
+    XCTAssertEqual(merged.summary.idleProjects, 2)
+    XCTAssertEqual(merged.summary.waitingOnYouProjects, 1)
 
-    // Waiting CI filter works and returns the exact project waiting on CI!
+    // Waiting CI & Quiet filters work cleanly!
     XCTAssertEqual(merged.items.filter { $0.matches(filter: .waitingCI) }.map(\.name), ["CI Runner"])
+    XCTAssertEqual(merged.items.filter { $0.matches(filter: .idle) }.count, 2)
+    XCTAssertEqual(merged.items.filter { $0.matches(filter: .waitingOnYou) }.map(\.name), ["openAGI"])
     XCTAssertEqual(merged.items.filter { $0.matches(filter: .done) }.map(\.name), ["Shipped App"])
     XCTAssertEqual(merged.items.filter { $0.matches(filter: .movingForward) }.map(\.name), ["CI Runner"])
     XCTAssertEqual(merged.items.filter { $0.matches(filter: .pinned) }.count, 3)
@@ -355,6 +359,44 @@ final class FleetPortfolioBoardTests: XCTestCase {
     XCTAssertEqual(counts.waitingCI, 1)
     let withThreads = ProjectsBoardBuilder.build(portfolio: portfolio, hierarchyProjects: hierarchy, threads: liveThreads, questions: [])
     XCTAssertEqual(withThreads.summary.runningAgents, counts.running)
+  }
+
+  func testBlockedItemRemediationStatusAndAutoRecoveryStageDerivation() throws {
+    let json = """
+    {
+      "id": "blk_503",
+      "threadKey": "paseo:bb3.m1",
+      "title": "Build iOS archive",
+      "reason": "Provider returned 503 overloaded",
+      "state": "error",
+      "remediationStatus": "switching_model",
+      "failureKind": "model_capacity_or_503"
+    }
+    """
+    let item = try JSONDecoder().decode(FleetPortfolioBlockedItem.self, from: Data(json.utf8))
+    XCTAssertEqual(item.remediationStatus, "switching_model")
+    XCTAssertEqual(item.failureKind, "model_capacity_or_503")
+    XCTAssertTrue(item.isAutoRecovering)
+    XCTAssertEqual(item.autoRecoveryBadgeLabel, "Switching model")
+    XCTAssertTrue(item.isModelOrCapacityError)
+    XCTAssertFalse(item.needsOwnerUnblock)
+
+    // Auto-recovering blocker should place project in `.movingForward`, NOT `.waitingOnYou`.
+    let portfolio = FleetPortfolioSnapshot(
+      projects: [
+        FleetPortfolioProject(
+          id: "auto-rec",
+          name: "AutoRec",
+          counts: FleetPortfolioCounts(running: 0, waitingCi: 0, needsYou: 0, total: 1, blocked: 1),
+          blockedItems: [item]
+        )
+      ]
+    )
+    let board = ProjectsBoardBuilder.build(portfolio: portfolio, hierarchyProjects: [], threads: [], questions: [])
+    XCTAssertEqual(board.items.first?.stage, .movingForward)
+    XCTAssertEqual(board.items.first?.blockedCount, 0)
+    XCTAssertEqual(ProjectBoardStage.fromHubStage("idle"), .idle)
+    XCTAssertEqual(ProjectBoardStage.fromHubStage("quiet"), .idle)
   }
 
   func testMergeLatestHistoryPageDeduplicatesOptimisticLocalAndParallelUserBubbles() {

@@ -573,8 +573,9 @@ final class FleetPortfolioTests: XCTestCase {
         XCTAssertEqual(board.projects.count, 6)
         XCTAssertEqual(board.pinnedCount, 2)
         XCTAssertEqual(board.movingForwardCount, 1)
+        XCTAssertEqual(board.idleCount, 2)
         XCTAssertEqual(board.doneCount, 1)
-        XCTAssertEqual(board.waitingOnYouCount, 4)
+        XCTAssertEqual(board.waitingOnYouCount, 2)
         // Bogus stalled=4 on CIRunner is NOT counted; only real blocker on Infra counts!
         XCTAssertEqual(board.blockedCount, 1)
 
@@ -586,11 +587,11 @@ final class FleetPortfolioTests: XCTestCase {
         XCTAssertTrue(openagi.isPinned)
         XCTAssertEqual(openagi.openPrs.first?.url?.absoluteString, "https://github.com/spencer/openAGI/pull/77")
 
-        // PinnedIdle: pinned with 0 sessions -> Waiting on You (NEVER "Quiet"!)
+        // PinnedIdle: pinned with 0 sessions and 0 open questions -> Honest `.idle` ("Quiet")!
         let pinnedIdle = try XCTUnwrap(byName["PinnedIdle"])
-        XCTAssertEqual(pinnedIdle.stage, .waitingOnYou)
+        XCTAssertEqual(pinnedIdle.stage, .idle)
         XCTAssertTrue(pinnedIdle.isPinned)
-        XCTAssertFalse(pinnedIdle.stageReason.lowercased().hasPrefix("quiet"))
+        XCTAssertTrue(pinnedIdle.stageReason.lowercased().hasPrefix("quiet"))
 
         // CIRunner: Moving Forward, blockedCount == 0 despite stalled == 4, hasWaitingCI == true
         let ciRunner = try XCTUnwrap(byName["CIRunner"])
@@ -610,16 +611,83 @@ final class FleetPortfolioTests: XCTestCase {
         XCTAssertEqual(shipped.stage, .done)
         XCTAssertTrue(shipped.approvedDone)
 
-        // UnapprovedDone: hubStage == "done" but approvedDone == false -> .waitingOnYou!
+        // UnapprovedDone: hubStage == "done" but approvedDone == false -> .idle ("Quiet", never falsely Done or Waiting on You!)
         let unapproved = try XCTUnwrap(byName["UnapprovedDone"])
-        XCTAssertEqual(unapproved.stage, .waitingOnYou)
+        XCTAssertEqual(unapproved.stage, .idle)
 
         // Filters & search
         XCTAssertEqual(board.filtered(by: .pinned, query: "").map(\.name), ["openAGI", "PinnedIdle"])
+        XCTAssertEqual(board.filtered(by: .waitingOnYou, query: "").map(\.name), ["openAGI", "Infra"])
         XCTAssertEqual(board.filtered(by: .movingForward, query: "").map(\.name), ["CIRunner"])
         XCTAssertEqual(board.filtered(by: .waitingCI, query: "").map(\.name), ["CIRunner"])
+        XCTAssertEqual(board.filtered(by: .idle, query: "").count, 2)
         XCTAssertEqual(board.filtered(by: .done, query: "").map(\.name), ["ShippedApp"])
         XCTAssertEqual(board.filtered(by: .all, query: "disk").map(\.name), ["Infra"])
         XCTAssertEqual(board.filtered(by: .all, query: "#77").map(\.name), ["openAGI"])
+    }
+
+    func testBlockedItemRemediationStatusAndNoPRSummaryCIFailingInflation() throws {
+        let json = Data(#"""
+        {
+          "threadKey": "paseo:srv.a1",
+          "title": "Fix iOS build",
+          "reason": "HTTP 503 model overloaded",
+          "state": "error",
+          "remediationStatus": "auto_retrying",
+          "failureKind": "model_capacity_or_503"
+        }
+        """#.utf8)
+        let blocker = try ProtocolDecoder.json.decode(FleetPortfolioBlockedItem.self, from: json)
+        XCTAssertEqual(blocker.remediationStatus, "auto_retrying")
+        XCTAssertEqual(blocker.failureKind, "model_capacity_or_503")
+        XCTAssertTrue(blocker.isAutoRecovering)
+        XCTAssertEqual(blocker.autoRecoveryBadgeLabel, "Auto-recovering")
+        XCTAssertTrue(blocker.isModelOrCapacityError)
+        XCTAssertFalse(blocker.needsOwnerUnblock)
+
+        let portfolio = FleetPortfolio(
+            projects: [
+                FleetPortfolioProject(
+                    id: "auto-rec",
+                    name: "AutoRec",
+                    counts: FleetPortfolioCounts(running: 0, total: 1, blocked: 1),
+                    blockedItems: [blocker]
+                ),
+                FleetPortfolioProject(
+                    id: "routine-ci",
+                    name: "RoutineCI",
+                    counts: FleetPortfolioCounts(running: 1, total: 1, blocked: 0)
+                )
+            ]
+        )
+        let hierarchyJSON = Data(#"""
+        {
+          "totalProjects": 1,
+          "totalThemes": 0,
+          "totalSessions": 1,
+          "projects": [
+            {
+              "id": "routine-ci",
+              "name": "RoutineCI",
+              "pinned": false,
+              "counts": { "running": 1, "idle": 0, "sleeping": 0, "total": 1 },
+              "needsYouCount": 0,
+              "prSummary": { "open": 1, "blocked": 0, "ciFailing": 2 },
+              "themes": []
+            }
+          ]
+        }
+        """#.utf8)
+        let hierarchy = try ProtocolDecoder.json.decode(FleetHierarchyResponse.self, from: hierarchyJSON)
+        let board = ProjectStatusBoardSnapshot.build(portfolio: portfolio, hierarchy: hierarchy, fleetState: nil)
+        let byName = Dictionary(uniqueKeysWithValues: board.projects.map { ($0.name, $0) })
+
+        // Auto-recovering blocker moves project to `.movingForward` with 0 escalated owner blockers.
+        XCTAssertEqual(byName["AutoRec"]?.stage, .movingForward)
+        XCTAssertEqual(byName["AutoRec"]?.blockedCount, 0)
+
+        // Routine prSummary.ciFailing must NOT double-inflate blockedCount when Hub classified counts.blocked == 0!
+        XCTAssertEqual(byName["RoutineCI"]?.stage, .movingForward)
+        XCTAssertEqual(byName["RoutineCI"]?.blockedCount, 0)
     }
 }

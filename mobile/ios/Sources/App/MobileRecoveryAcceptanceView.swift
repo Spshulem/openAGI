@@ -87,7 +87,7 @@ struct MobileRecoveryAcceptanceView: View {
         case .unauthorized: "saved-enrollment-rejected"
         case .notFound: "server-update-required"
         case .mainConnection(let issue): issue.rawValue
-        case .server(let code): "server-http-\(code)"
+        case .server(let code, _): "server-http-\(code)"
         case .malformedResponse: "unexpected-server-response"
         case .transport(let error): "network-\((error as NSError).code)"
         default: "connection-check-failed"

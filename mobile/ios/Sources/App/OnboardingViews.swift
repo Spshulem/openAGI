@@ -10,7 +10,78 @@ struct StepByStepWelcomeView: View {
     @Environment(AppSession.self) private var session
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
     @Environment(\.themeAccentPalette) private var accentPalette
+    @AppStorage("appearance.theme") private var appearanceTheme = AppAppearance.system
+    @AppStorage(Theme.surfaceSchemaKey) private var surfaceSchemaRaw = Theme.defaultSurfaceSchema.rawValue
+    @AppStorage(WordOfModelPreference.defaultsKey) private var wordOfModelEnabled = WordOfModelPreference.defaultValue
     var showChat: (() -> Void)? = nil
+
+    private enum QuickLookOption: String, CaseIterable, Identifiable {
+        case system, dark, pureBlack
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .system: return "System"
+            case .dark: return "Dark"
+            case .pureBlack: return "Pure Black OLED"
+            }
+        }
+
+        var shortTitle: String {
+            switch self {
+            case .system: return "System"
+            case .dark: return "Dark"
+            case .pureBlack: return "Pure Black"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .system: return "circle.lefthalf.filled"
+            case .dark: return "moon.fill"
+            case .pureBlack: return "sparkles"
+            }
+        }
+
+        var accessibilityID: String {
+            switch self {
+            case .system: return "onboarding-look-system"
+            case .dark: return "onboarding-look-dark"
+            case .pureBlack: return "onboarding-look-oled"
+            }
+        }
+    }
+
+    private var selectedLook: QuickLookOption {
+        switch appearanceTheme {
+        case .pureBlack:
+            return .pureBlack
+        case .dark:
+            return surfaceSchemaRaw == ThemeSurfaceSchema.pureOLED.rawValue ? .pureBlack : .dark
+        case .system, .light:
+            return .system
+        }
+    }
+
+    private func applyQuickLook(_ option: QuickLookOption) {
+        switch option {
+        case .system:
+            appearanceTheme = .system
+            if surfaceSchemaRaw == ThemeSurfaceSchema.pureWhite.rawValue {
+                surfaceSchemaRaw = ThemeSurfaceSchema.pureOLED.rawValue
+            }
+        case .dark:
+            appearanceTheme = .dark
+            if surfaceSchemaRaw == ThemeSurfaceSchema.pureWhite.rawValue
+                || surfaceSchemaRaw == ThemeSurfaceSchema.pureOLED.rawValue {
+                surfaceSchemaRaw = ThemeSurfaceSchema.obsidian.rawValue
+            }
+        case .pureBlack:
+            appearanceTheme = .pureBlack
+            surfaceSchemaRaw = ThemeSurfaceSchema.pureOLED.rawValue
+        }
+    }
 
     var body: some View {
         let _ = surfaceSchema
@@ -19,10 +90,21 @@ struct StepByStepWelcomeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text("OpenAGI 1.2")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(accentPalette.color)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(accentPalette.color.opacity(0.14), in: Capsule())
+                            Text("No account required")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Theme.muted)
+                        }
                         Text("Your personal AI agent & Coding Supervisor.")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(Theme.ink)
-                        Text("Start privately on this iPhone with zero server setup, or pair with your Mac / Linux hub. No OpenAGI account required.")
+                        Text("Run privately on this iPhone with Apple Intelligence or pair with your Mac / Linux hub for full fleet supervision across iPhone, iPad, Watch, and iPhone Duo.")
                             .font(.subheadline)
                             .foregroundStyle(Theme.muted)
                     }
@@ -36,7 +118,7 @@ struct StepByStepWelcomeView: View {
                             .background(Theme.alert.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
                     }
 
-                    // Mode 1: Personal Chat Agent (Hermes-style)
+                    // Mode 1: Personal Chat Agent
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 8) {
                             Image(systemName: "apple.intelligence")
@@ -55,7 +137,7 @@ struct StepByStepWelcomeView: View {
                         }
 
                         Text(session.canRunOnPhone
-                             ? "Run directly on iPhone (Apple Intelligence) or with Claude, OpenAI, or ChatGPT — personal assistant for chat, tasks, voice notes, and memory with zero server setup."
+                             ? "Run directly on iPhone with Apple Intelligence — or connect Claude, OpenAI, ChatGPT, or local Ollama / LM Studio models — for chat, tasks, voice notes, and memory."
                              : "This build doesn't include the on-phone runtime.")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
@@ -89,7 +171,7 @@ struct StepByStepWelcomeView: View {
                                 .font(.headline)
                                 .foregroundStyle(Theme.ink)
                             Spacer()
-                            Text("All agents")
+                            Text("Full 1.2 Fleet")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 8)
@@ -97,7 +179,7 @@ struct StepByStepWelcomeView: View {
                                 .background(Theme.surfaceFill, in: Capsule())
                         }
 
-                        Text("Pair with your Mac or Linux hub to supervise all coding agents (Paseo, Claude Code, Codex, Conductor, Antigravity, OpenCode), approve PRs, and run Computer Use.")
+                        Text("Supervisor Needs You decision deck & reasoning Effort picker, Projects Status Board & Strategic Charters, Requests Ledger, Cmd-K coding search across 6 harnesses, Load Balancer pools, Voice Mode, Live Activities, Watch & iPhone Duo.")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -129,6 +211,94 @@ struct StepByStepWelcomeView: View {
                         RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                             .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
                     )
+
+                    // Quick Look & Feel + Word of Model Preferences
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("LOOK & MODEL INTELLIGENCE")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+
+                        HStack(spacing: 8) {
+                            ForEach(QuickLookOption.allCases) { option in
+                                let isSelected = selectedLook == option
+                                Button {
+                                    applyQuickLook(option)
+                                } label: {
+                                    VStack(spacing: 5) {
+                                        Image(systemName: option.symbol)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(isSelected ? accentPalette.color : Theme.muted)
+                                        Text(option.shortTitle)
+                                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? Theme.ink : Theme.muted)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 6)
+                                    .background(isSelected ? Theme.surfaceActive : Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                                            .strokeBorder(isSelected ? accentPalette.color : Theme.edge, lineWidth: isSelected ? 1.2 : Theme.hairlineWidth)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(option.title)
+                                .accessibilityIdentifier(option.accessibilityID)
+                            }
+                        }
+
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "chart.bar.doc.horizontal")
+                                .font(.system(size: Theme.iconSize, weight: .semibold))
+                                .foregroundStyle(wordOfModelEnabled ? accentPalette.color : Theme.muted)
+                                .frame(width: 26, height: 26)
+                                .background(wordOfModelEnabled ? accentPalette.color.opacity(0.14) : Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("Word of Model")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Theme.ink)
+                                    Text("Read-only · Default")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(accentPalette.color)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(accentPalette.color.opacity(0.12), in: Capsule())
+                                }
+                                Text("Task-aware model intelligence from word-of-model.com (no account needed).")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 4)
+                            Toggle("Word of Model", isOn: $wordOfModelEnabled)
+                                .labelsHidden()
+                                .accessibilityIdentifier("onboarding-word-of-model-toggle")
+                        }
+                        .padding(12)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                                .strokeBorder(wordOfModelEnabled ? accentPalette.color.opacity(0.35) : Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                    }
+
+                    // OpenAGI 1.2 Highlights
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("BUILT FOR OPENAGI 1.2")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                            capabilityTile(icon: "binoculars", title: "Supervisor & Effort", detail: "Needs You deck, Effort picker & Catch-Up")
+                            capabilityTile(icon: "folder.badge.gearshape", title: "Projects & Charters", detail: "Status board, PRs, CI & strategic goals")
+                            capabilityTile(icon: "checklist", title: "Requests Ledger", detail: "Track every handoff & confirm done")
+                            capabilityTile(icon: "magnifyingglass", title: "Unified Cmd-K", detail: "Claude Code, Codex, Paseo, Antigravity")
+                            capabilityTile(icon: "gauge.with.dots.needle.67percent", title: "Local + Load Balancer", detail: "Apple Intelligence, Ollama & quota pools")
+                            capabilityTile(icon: "waveform", title: "Voice, Watch & Duo", detail: "Live Activities & split-pane workspace")
+                        }
+                    }
 
                     // How Connecting Works
                     VStack(alignment: .leading, spacing: 10) {
@@ -193,6 +363,30 @@ struct StepByStepWelcomeView: View {
         }
     }
 
+    private func capabilityTile(icon: String, title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: Theme.iconSize, weight: .semibold))
+                .foregroundStyle(accentPalette.color)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(Theme.muted)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+    }
+
     private func connectionMethodCard(icon: String, title: String, badge: String?, detail: String) -> some View {
         HStack(alignment: .top, spacing: 11) {
             Image(systemName: icon)
@@ -235,6 +429,8 @@ struct StepByStepWelcomeView: View {
 struct PhoneSetupView: View {
     @Environment(AppSession.self) private var session
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.themeAccentPalette) private var accentPalette
+    @AppStorage(WordOfModelPreference.defaultsKey) private var wordOfModelEnabled = WordOfModelPreference.defaultValue
 
     private enum Step: Equatable {
         case model
@@ -361,32 +557,100 @@ struct PhoneSetupView: View {
             .disabled(isWorking || name.trimmingCharacters(in: .whitespaces).isEmpty)
     }
 
-    // A cloud model is optional only when this iPhone has a local model.
+    // Always surface the brain/model step so users can see when Apple
+    // Intelligence is active and still inspect or switch to an API key / local model.
     @ViewBuilder private var brainStep: some View {
-        header(modelStatus == .available ? "Choose your model" : "Connect a model",
+        header(modelStatus == .available ? "Model & intelligence" : "Connect a model",
                modelStatus == .available
-                ? "Apple Intelligence can chat, remember things and manage your tasks on this iPhone. A cloud model is optional and sends your requests to that provider."
-                : "This iPhone needs a Claude or OpenAI key, or ChatGPT sign-in, to reply. Cloud models require an internet connection.")
+                ? "Apple Intelligence is active on this iPhone for private offline replies. You can continue as-is or add a cloud API key or local model anytime."
+                : "This iPhone needs a Claude or OpenAI key, ChatGPT sign-in, or a local model to reply. Cloud models require an internet connection.")
         if let errorText { statusLine(errorText, color: Theme.alert) }
         if modelStatus == .available {
-            Button {
-                selectLocalModel()
-            } label: {
-                HStack {
-                    Label("Use Apple Intelligence", systemImage: "apple.intelligence")
-                    if isWorking { Spacer(); ProgressView() }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "apple.intelligence")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                    Text("Apple Intelligence active")
+                        .font(.headline)
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Text("On-device")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Theme.live.opacity(0.14), in: Capsule())
+                }
+                Text("Inference, tasks and memory stay on this iPhone with zero server setup. Online integrations contact only the services you choose to connect.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.live.opacity(0.35), lineWidth: 1)
+            )
+            .accessibilityIdentifier("setup-apple-intelligence-active")
+        }
+
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "chart.bar.doc.horizontal")
+                .font(.system(size: Theme.iconSize, weight: .semibold))
+                .foregroundStyle(wordOfModelEnabled ? accentPalette.color : Theme.muted)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Word of Model")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Text("Task-aware model benchmarks from word-of-model.com (read-only).")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Toggle("Word of Model", isOn: $wordOfModelEnabled)
+                .labelsHidden()
+        }
+        .padding(12)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+        )
+
+        if modelStatus == .available {
+            PrimaryButton(title: "Continue with Apple Intelligence", isLoading: isWorking) {
+                if usingLocalModel {
+                    step = .notifications
+                } else {
+                    selectLocalModel()
                 }
             }
             .disabled(isWorking)
             .accessibilityIdentifier("setup-use-local")
-            Text("Inference, tasks and memory stay on this device. Online integrations contact the services you choose to connect.")
-                .font(.footnote).foregroundStyle(.secondary)
+
+            Button {
+                errorText = nil
+                showingModelSettings = true
+            } label: {
+                Label("Configure API key / Local model", systemImage: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isWorking)
+            .accessibilityIdentifier("setup-configure-model")
+        } else {
+            PrimaryButton(title: "Configure API key / Local model", isLoading: isWorking) {
+                errorText = nil
+                showingModelSettings = true
+            }
+            .disabled(isWorking)
+            .accessibilityIdentifier("setup-configure-model")
         }
-        Button("Choose a cloud model") {
-            errorText = nil
-            showingModelSettings = true
-        }
-        .disabled(isWorking)
     }
 
     @ViewBuilder private var notificationsStep: some View {
@@ -407,6 +671,11 @@ struct PhoneSetupView: View {
             do {
                 let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token)
                 let settings = try await client.modelSettings()
+                if settings.active.provider == "on-device", modelStatus == .available {
+                    usingLocalModel = true
+                    errorText = nil
+                    return
+                }
                 guard settings.hasUsableCloudModel else {
                     errorText = "Add a key or finish ChatGPT sign-in, then select that provider to continue."
                     return
@@ -416,6 +685,7 @@ struct PhoneSetupView: View {
                     errorText = result.message ?? "The selected model couldn't answer. Check its settings and try again."
                     return
                 }
+                usingLocalModel = false
                 step = .notifications
             } catch {
                 errorText = "Couldn't check the model. Open model settings and try again."
@@ -471,7 +741,7 @@ struct PhoneSetupView: View {
                     "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
                     "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)
                 ])
-                step = usingLocalModel ? .notifications : .brain
+                step = .brain
             } catch {
                 errorText = "Couldn't save that. Try again."
             }

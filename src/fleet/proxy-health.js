@@ -6,13 +6,22 @@
 
 const PROXY_HEALTH_TTL_MS = 20_000;
 const PROXY_HEALTH_TIMEOUT_MS = 1_500;
+const MODEL_FAILURE_WINDOW_MS = 10 * 60_000;
+const MODEL_FAILURE_MAX_EVENTS = 50;
+const MODEL_FAILURE_MAX_KEYS = 200;
 
-export const MODEL_UNAVAILABLE_ERROR_RE = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\bprovider (?:is )?(?:disabled|unavailable)\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\bserver_overloaded\b|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
+export const MODEL_UNAVAILABLE_ERROR_RE = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\bprovider (?:is )?(?:disabled|unavailable)\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\bserver_overloaded\b|\bserver_is_overloaded\b|\bservice_unavailable_error\b|503\s+Service\s+Unavailable|Our servers are currently overloaded|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
 
 export const DEFAULT_FALLBACK_MODELS = Object.freeze({
   claude: "claude-opus-5-5",
   codex: "gpt-6.2-sol",
   antigravity: "gemini-4-carbon-high"
+});
+
+const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
+  codex: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+  claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
+  antigravity: ["gemini-4-carbon-high"]
 });
 
 const PROVIDER_FALLBACK_ORDER = Object.freeze({
@@ -22,6 +31,62 @@ const PROVIDER_FALLBACK_ORDER = Object.freeze({
 });
 
 const cacheByBaseUrl = new Map();
+const modelFailureEvents = new Map();
+
+function telemetryKey(provider, model) {
+  const normModel = String(model ?? "").trim().toLowerCase();
+  if (!normModel) return null;
+  const rawProv = String(provider ?? "").trim().toLowerCase().split("/")[0] || inferProviderFamilyFromModel(normModel) || "unknown";
+  return `${rawProv}:${normModel}`;
+}
+
+export function recordModelTransientFailure(provider, model, kind = "overloaded", now = Date.now()) {
+  const key = telemetryKey(provider, model);
+  if (!key) return 0;
+  const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const cutoff = ts - MODEL_FAILURE_WINDOW_MS;
+  const existing = (modelFailureEvents.get(key) ?? []).filter((e) => e.at >= cutoff);
+  existing.push({ at: ts, kind: String(kind ?? "overloaded").trim().toLowerCase() || "overloaded" });
+  if (existing.length > MODEL_FAILURE_MAX_EVENTS) {
+    existing.splice(0, existing.length - MODEL_FAILURE_MAX_EVENTS);
+  }
+  modelFailureEvents.set(key, existing);
+  if (modelFailureEvents.size > MODEL_FAILURE_MAX_KEYS) {
+    const oldestKey = modelFailureEvents.keys().next().value;
+    if (oldestKey !== undefined) modelFailureEvents.delete(oldestKey);
+  }
+  return existing.length;
+}
+
+export function getModelDegradationPenalty(provider, model, now = Date.now()) {
+  const key = telemetryKey(provider, model);
+  if (!key) return 0;
+  const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const cutoff = ts - MODEL_FAILURE_WINDOW_MS;
+  const events = modelFailureEvents.get(key);
+  if (!events?.length) return 0;
+  const fresh = events.filter((e) => e.at >= cutoff);
+  if (fresh.length === 0) {
+    modelFailureEvents.delete(key);
+    return 0;
+  }
+  if (fresh.length !== events.length) {
+    modelFailureEvents.set(key, fresh);
+  }
+  let penalty = 0;
+  for (const ev of fresh) {
+    if (ev.kind === "auth_unavailable" || ev.kind === "provider-auth" || ev.kind === "capacity") {
+      penalty += 180;
+    } else {
+      penalty += 150;
+    }
+  }
+  return Math.min(480, penalty);
+}
+
+export function clearModelFailureTelemetry() {
+  modelFailureEvents.clear();
+}
 
 export function isModelUnavailableError(text) {
   return MODEL_UNAVAILABLE_ERROR_RE.test(String(text ?? ""));
@@ -74,6 +139,7 @@ function resolveProxyConfig(env = process.env) {
 
 export function clearProxyHealthCache() {
   cacheByBaseUrl.clear();
+  modelFailureEvents.clear();
 }
 
 export async function probeProxyAvailableProviders({
@@ -158,9 +224,8 @@ export async function probeProxyAvailableProviders({
   }
 }
 
-function rankModelForProvider(provider, modelId, preferredModel = null) {
+function baseRankModelForProvider(provider, modelId) {
   const m = String(modelId ?? "").toLowerCase();
-  if (preferredModel && m === String(preferredModel).toLowerCase()) return 1000;
   if (provider === "codex") {
     if (m === "gpt-6.2-sol") return 500;
     if (/gpt-6\.2/.test(m) && !/image/.test(m)) return 460;
@@ -187,12 +252,28 @@ function rankModelForProvider(provider, modelId, preferredModel = null) {
   return 100;
 }
 
+function rankModelForProvider(provider, modelId, preferredModel = null, now = Date.now()) {
+  const m = String(modelId ?? "").toLowerCase();
+  const base = baseRankModelForProvider(provider, m);
+  if (base <= 0) return base;
+  const penalty = getModelDegradationPenalty(provider, m, now);
+  if (penalty > 0) {
+    // A degraded model loses its preferredModel bonus and is demoted below
+    // healthier peers so failover does not pile onto an overloaded model.
+    return base - penalty;
+  }
+  if (preferredModel && m === String(preferredModel).toLowerCase()) return 1000;
+  return base;
+}
+
 export function pickHealthyProviderAndModel({
   failedProvider = null,
   failedModel = null,
   proxyHealth = null,
   preferences = null,
-  allowedProviders = ["claude", "codex", "antigravity"]
+  allowedProviders = ["claude", "codex", "antigravity"],
+  forceCrossProvider = false,
+  now = Date.now()
 } = {}) {
   const normFailedProv = String(failedProvider ?? inferProviderFamilyFromModel(failedModel) ?? "").trim().toLowerCase() || null;
   const normFailedModel = String(failedModel ?? "").trim().toLowerCase() || null;
@@ -206,22 +287,21 @@ export function pickHealthyProviderAndModel({
     if (checked && (prov === "claude" || prov === "codex")) {
       const liveModels = (proxyHealth.providerModels?.[prov] ?? [])
         .filter((m) => !excludeFailed || !normFailedModel || m.toLowerCase() !== normFailedModel)
-        .filter((m) => rankModelForProvider(prov, m, prefModel) > 0);
+        .filter((m) => baseRankModelForProvider(prov, m) > 0);
       if (liveModels.length === 0) return null;
-      liveModels.sort((a, b) => rankModelForProvider(prov, b, prefModel) - rankModelForProvider(prov, a, prefModel));
+      liveModels.sort((a, b) => rankModelForProvider(prov, b, prefModel, now) - rankModelForProvider(prov, a, prefModel, now));
       return liveModels[0];
     }
-    if (excludeFailed && normFailedModel && prefModel && prefModel.toLowerCase() === normFailedModel) {
-      if (prov === "claude") return "claude-sonnet-5-5";
-      if (prov === "codex") return "gpt-6.1-sol";
-      return null;
-    }
-    return prefModel || DEFAULT_FALLBACK_MODELS[prov] || null;
+    const candidates = [...new Set([prefModel, ...(UNCHECKED_FALLBACK_CANDIDATES[prov] ?? []), DEFAULT_FALLBACK_MODELS[prov]].filter(Boolean))]
+      .filter((m) => !excludeFailed || !normFailedModel || m.toLowerCase() !== normFailedModel);
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => rankModelForProvider(prov, b, prefModel, now) - rankModelForProvider(prov, a, prefModel, now));
+    return candidates[0];
   };
 
   // 1. Try another healthy model on the SAME provider first (only if proxy confirms
-  //    at least one different model on that provider is live).
-  if (normFailedProv && allowed.has(normFailedProv) && checked) {
+  //    at least one different model on that provider is live, and cross-provider was not forced).
+  if (!forceCrossProvider && normFailedProv && allowed.has(normFailedProv) && checked) {
     const sameProvModel = pickBestModel(normFailedProv, true);
     if (sameProvModel) {
       return { provider: normFailedProv, model: sameProvModel, sameProvider: true };

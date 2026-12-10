@@ -424,7 +424,7 @@ final class AppModel {
             } catch let error as DaemonError {
                 guard isActive, !Task.isCancelled else { return }
                 switch error {
-                case .server(let code) where code == 404 || code == 503:
+                case .server(let code, _) where code == 404 || code == 503:
                     requestsError = nil
                 default:
                     requestsError = InboxLoader.message(for: error)

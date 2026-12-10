@@ -2,21 +2,24 @@ import AppKit
 import SupervisorChannelsKit
 import SwiftUI
 
-// MARK: - Projects Status Board 3-Stage Models & Pure Merge Logic
+// MARK: - Projects Status Board 4-Stage Models & Pure Merge Logic
 
-/// Spencer's 3-stage project lifecycle model:
-/// - `waitingOnYou`: pending decisions, real blockers, or pinned/idle work not yet approved 100% done
-/// - `movingForward`: agents actively executing, CI checks running, or open PRs/active work advancing
-/// - `done`: ONLY when `approvedDone == true` and nothing pending/blocked/running
+/// Spencer's 4-stage honest project lifecycle model:
+/// - `waitingOnYou`: genuine open decisions, unmuted orphaned needs-human, or escalated owner blockers
+/// - `movingForward`: agents actively executing, CI checks running, Supervisor auto-recovering, or open PRs advancing
+/// - `idle` ("Quiet"): no active agents, no open questions, no owner blockers, not yet marked 100% done
+/// - `done`: when `approvedDone == true` (or Hub explicitly marks done with no open items)
 enum ProjectBoardStage: String, CaseIterable, Equatable, Sendable {
   case waitingOnYou = "waiting_on_you"
   case movingForward = "moving_forward"
+  case idle = "idle"
   case done = "done"
 
   var label: String {
     switch self {
     case .waitingOnYou: return "Waiting on You"
     case .movingForward: return "Moving Forward"
+    case .idle: return "Quiet"
     case .done: return "100% Done"
     }
   }
@@ -25,6 +28,7 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Sendable {
     switch self {
     case .waitingOnYou: return "Waiting on You"
     case .movingForward: return "Moving Forward"
+    case .idle: return "Quiet"
     case .done: return "100% Done"
     }
   }
@@ -33,6 +37,7 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Sendable {
     switch self {
     case .waitingOnYou: return "exclamationmark.circle.fill"
     case .movingForward: return "bolt.fill"
+    case .idle: return "moon.zzz.fill"
     case .done: return "checkmark.circle.fill"
     }
   }
@@ -40,8 +45,9 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Sendable {
   /// Higher number = higher urgency when sorting rows within a tier.
   var urgencyRank: Int {
     switch self {
-    case .waitingOnYou: return 3
-    case .movingForward: return 2
+    case .waitingOnYou: return 4
+    case .movingForward: return 3
+    case .idle: return 2
     case .done: return 1
     }
   }
@@ -53,12 +59,17 @@ enum ProjectBoardStage: String, CaseIterable, Equatable, Sendable {
     switch normalized {
     case "waiting_on_you", "waiting-on-you", "waitingonyou",
          "needs_you", "needs-you", "needsyou", "attention", "needs_decision",
-         "blocked", "stalled", "error", "red", "failed", "infra-blocked":
+         "owner_blocker", "owner-blocker",
+         "blocked", "error", "red", "failed", "infra-blocked":
       return .waitingOnYou
     case "moving_forward", "moving-forward", "movingforward",
          "working", "running", "active", "in_progress", "in-progress",
-         "waiting_ci", "waiting-ci", "waitingci", "ci":
+         "waiting_ci", "waiting-ci", "waitingci", "ci",
+         "agent_work", "agent-work", "pr_not_ready", "pr-not-ready",
+         "auto_retrying", "auto_recovering", "switching_model":
       return .movingForward
+    case "idle", "quiet", "paused", "inactive", "sleeping":
+      return .idle
     case "done", "100_done", "100-done", "approved_done", "approved-done", "completed":
       return .done
     default:
@@ -73,6 +84,7 @@ enum ProjectsBoardFilter: String, CaseIterable, Identifiable, Equatable, Sendabl
   case waitingOnYou
   case movingForward
   case waitingCI
+  case idle
   case done
 
   var id: String { rawValue }
@@ -84,6 +96,7 @@ enum ProjectsBoardFilter: String, CaseIterable, Identifiable, Equatable, Sendabl
     case .waitingOnYou: return "Waiting on You"
     case .movingForward: return "Moving Forward"
     case .waitingCI: return "Waiting CI"
+    case .idle: return "Quiet"
     case .done: return "100% Done"
     }
   }
@@ -155,8 +168,9 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
       parts.append("\(openPRs.count) PR\(openPRs.count == 1 ? "" : "s")")
     }
     if parts.isEmpty {
-      if approvedDone { return "Approved done" }
+      if approvedDone && stage == .done { return "Approved done" }
       if totalThreads > 0 { return "\(totalThreads) chat\(totalThreads == 1 ? "" : "s")" }
+      if stage == .idle { return "Quiet" }
       return "No active agent"
     }
     return parts.prefix(3).joined(separator: " · ")
@@ -174,6 +188,8 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
       return stage == .movingForward
     case .waitingCI:
       return hasWaitingCI
+    case .idle:
+      return stage == .idle
     case .done:
       return stage == .done
     }
@@ -232,6 +248,7 @@ struct ProjectsBoardSummary: Equatable, Sendable {
   let needsYouDecisions: Int
   let waitingOnYouProjects: Int
   let movingForwardProjects: Int
+  let idleProjects: Int
   let doneProjects: Int
   let blockedCount: Int
   let isUsingPortfolioAPI: Bool
@@ -246,6 +263,7 @@ struct ProjectsBoardSummary: Equatable, Sendable {
     needsYouDecisions: 0,
     waitingOnYouProjects: 0,
     movingForwardProjects: 0,
+    idleProjects: 0,
     doneProjects: 0,
     blockedCount: 0,
     isUsingPortfolioAPI: false,
@@ -306,16 +324,22 @@ enum ProjectsBoardBuilder {
     return cur
   }
 
-  /// Derives Spencer's exact 3-stage lifecycle for a project.
-  /// `done` is ONLY returned when `approvedDone == true` and nothing is pending, blocked, or running.
+  /// Derives Spencer's honest 4-stage lifecycle for a project:
+  /// - `.waitingOnYou`: ONLY when there is a real open Needs You question, unmuted orphaned needs-human, or non-auto-retrying owner blocker.
+  /// - `.movingForward`: agents running, waiting on CI, Supervisor auto-recovering, or active PR/goal work.
+  /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done.
+  /// - `.done`: when `approvedDone == true` (or Hub explicitly marks done with no open items and `approvedDoneExplicit != false`).
   static func deriveStage(
     hubStage: String?,
     approvedDone: Bool,
+    approvedDoneExplicit: Bool? = nil,
     isPinned: Bool,
     needsYou: Int,
     orphanedNeedsHuman: Int,
     openQuestionsCount: Int,
     blockedCount: Int,
+    autoRecoveringCount: Int = 0,
+    agentWorkCount: Int = 0,
     running: Int,
     waitingCI: Int,
     hasOpenPRs: Bool,
@@ -327,30 +351,34 @@ enum ProjectsBoardBuilder {
     if blockedCount > 0 {
       return .waitingOnYou
     }
-    if running > 0 || waitingCI > 0 {
+    if running > 0 || waitingCI > 0 || autoRecoveringCount > 0 || agentWorkCount > 0 {
       return .movingForward
     }
     if approvedDone {
       return .done
     }
-    if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
-      if explicit == .done {
-        // Never allow an unapproved project to appear 100% Done.
-        return .waitingOnYou
-      }
-      if explicit == .movingForward {
-        return .movingForward
-      }
-      return .waitingOnYou
-    }
-    if isPinned {
-      // Pinned project with no active agent and not yet marked 100% done.
-      return .waitingOnYou
-    }
     if hasOpenPRs || activeWorkCount > 0 {
       return .movingForward
     }
-    return .waitingOnYou
+    if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
+      switch explicit {
+      case .movingForward:
+        return .movingForward
+      case .done:
+        return approvedDoneExplicit == false ? .idle : .done
+      case .idle:
+        return .idle
+      case .waitingOnYou:
+        // Never force an idle/quiet project with 0 open questions and 0 owner blockers into Waiting on You.
+        return .idle
+      }
+    }
+    return .idle
+  }
+
+  private static func isLegacyQuietDirectionReason(_ text: String) -> Bool {
+    let lower = text.lowercased()
+    return lower.contains("needs direction") || lower.contains("confirm 100% done") || lower.hasPrefix("no active agent")
   }
 
   private static func synthesizeStageReason(
@@ -369,14 +397,20 @@ enum ProjectsBoardBuilder {
     blockedCount: Int,
     headline: String?
   ) -> String {
-    if let explicit = cleaned(explicitReason) {
+    if stage == .idle {
+      if let explicit = cleaned(explicitReason), !isLegacyQuietDirectionReason(explicit) {
+        return explicit
+      }
+      return "Quiet — no active agents or open questions"
+    }
+    if let explicit = cleaned(explicitReason), !(stage == .movingForward && isLegacyQuietDirectionReason(explicit)) {
       return explicit
     }
     if let firstQ = openQuestions.first {
       return firstQ.title
     }
-    if let firstBlock = blockedItems.first {
-      let detail = cleaned(firstBlock.reason) ?? firstBlock.title
+    if let firstOwnerBlock = blockedItems.first(where: { !$0.isAutoRecovering }) {
+      let detail = cleaned(firstOwnerBlock.reason) ?? firstOwnerBlock.title
       return "Blocked: \(detail)"
     }
     if blockedCount > 0 {
@@ -391,6 +425,10 @@ enum ProjectsBoardBuilder {
       }
       return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
     }
+    if let firstAuto = blockedItems.first(where: \.isAutoRecovering) {
+      let badge = firstAuto.autoRecoveryBadgeLabel ?? "Auto-recovering"
+      return "\(badge) · \(firstAuto.title)"
+    }
     if let firstCI = waitingCiItems.first {
       if let ref = firstCI.shortPrRef {
         return "Waiting on CI · \(ref)"
@@ -400,19 +438,16 @@ enum ProjectsBoardBuilder {
     if waitingCICount > 0 {
       return "\(waitingCICount) check\(waitingCICount == 1 ? "" : "s") waiting on CI"
     }
-    if stage == .done && approvedDone {
-      return "Approved 100% done"
+    if stage == .done {
+      return approvedDone ? "Approved 100% done" : "Done"
     }
     if let firstPR = openPRs.first {
       return "Open PR · \(firstPR.shortRef)"
     }
-    if isPinned {
-      return "Pinned · no active agent running"
-    }
     if let h = cleaned(headline), !h.lowercased().hasPrefix("quiet") {
       return h
     }
-    return "No active agent · not marked done"
+    return "Quiet — no active agents or open questions"
   }
 
   /// Collects concrete real blockers from Hub `blockedItems`, real blocked threads
@@ -439,7 +474,7 @@ enum ProjectsBoardBuilder {
       add(item)
     }
 
-    if order.isEmpty {
+    if order.isEmpty && explicit == nil {
       for t in liveThreads where FleetLiveCount.isBlockedState(t.state) || t.health?.lowercased() == "red" {
         let reasonText = cleaned(t.decision?.reason) ?? "Session \(t.state ?? "blocked")"
         add(FleetPortfolioBlockedItem(
@@ -732,8 +767,14 @@ enum ProjectsBoardBuilder {
         liveThreads: liveThreads,
         openPRs: openPRs
       )
-      // Real blocked count ONLY (never historical `idle-no-pr` `stalled` counts!).
-      let realBlockedCount = proj.counts.blocked ?? blockedItems.count
+      // Real owner-blocked count ONLY (never historical `idle-no-pr` `stalled` counts,
+      // and never items Supervisor is actively auto-recovering).
+      let autoRecoveringCount = blockedItems.filter(\.isAutoRecovering).count
+      let nonAutoBlockedCount = blockedItems.count - autoRecoveringCount
+      let rawBlockedCount = proj.counts.blocked ?? blockedItems.count
+      let realBlockedCount = blockedItems.isEmpty
+        ? rawBlockedCount
+        : max(nonAutoBlockedCount, max(0, rawBlockedCount - autoRecoveringCount))
 
       let waitingCiItems = collectWaitingCIItems(
         explicit: proj.waitingCiItems,
@@ -746,14 +787,18 @@ enum ProjectsBoardBuilder {
       let liveRunningForProject = liveThreads.filter { FleetLiveCount.isRunningState($0.state) }.count
       let effectiveRunning = liveThreads.isEmpty ? proj.counts.running : liveRunningForProject
 
+      let agentWorkCount = max(proj.counts.agentWork ?? 0, proj.counts.prNotReady ?? 0)
       let stage = deriveStage(
         hubStage: proj.stage ?? proj.status,
         approvedDone: approvedDone,
+        approvedDoneExplicit: proj.approvedDone ?? matchedH?.approvedDone,
         isPinned: isPinned,
         needsYou: proj.counts.needsYou,
         orphanedNeedsHuman: proj.counts.orphanedNeedsHuman,
         openQuestionsCount: enrichedQuestions.count,
         blockedCount: realBlockedCount,
+        autoRecoveringCount: autoRecoveringCount,
+        agentWorkCount: agentWorkCount,
         running: effectiveRunning,
         waitingCI: waitingCICount,
         hasOpenPRs: !openPRs.isEmpty,
@@ -1044,6 +1089,7 @@ enum ProjectsBoardBuilder {
     let pinnedCount = sortedItems.filter(\.isPinned).count
     let waitingOnYouProjects = sortedItems.filter { $0.stage == .waitingOnYou }.count
     let movingForwardProjects = sortedItems.filter { $0.stage == .movingForward }.count
+    let idleProjects = sortedItems.filter { $0.stage == .idle }.count
     let doneProjects = sortedItems.filter { $0.stage == .done }.count
     let activeCount = waitingOnYouProjects + movingForwardProjects
     let uniqueQuestionIDs = Set(sortedItems.flatMap { $0.openQuestions.map(\.id) })
@@ -1063,6 +1109,7 @@ enum ProjectsBoardBuilder {
       needsYouDecisions: needsYouTotal,
       waitingOnYouProjects: waitingOnYouProjects,
       movingForwardProjects: movingForwardProjects,
+      idleProjects: idleProjects,
       doneProjects: doneProjects,
       blockedCount: realBlockedTotal,
       isUsingPortfolioAPI: portfolio != nil,
@@ -1081,6 +1128,7 @@ extension ProjectBoardStage {
     switch self {
     case .waitingOnYou: return appearance.caution
     case .movingForward: return appearance.accent
+    case .idle: return appearance.muted
     case .done: return Color.green.opacity(0.72)
     }
   }
@@ -1126,7 +1174,7 @@ struct ProjectsStatusBoardView: View {
     let s = board.summary
     let pinnedNames = board.items.filter(\.isPinned).prefix(6).map(\.name)
     let pinnedContext = pinnedNames.isEmpty ? "" : " Focus on pinned projects (\(pinnedNames.joined(separator: ", ")))."
-    return "Give me a concise live portfolio status brief (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked).\(pinnedContext) Highlight decisions waiting on me, concrete blockers, open PRs ready to move, and the highest-leverage next action."
+    return "Give me a concise live portfolio status brief (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.idleProjects) quiet, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked).\(pinnedContext) Highlight decisions waiting on me, concrete blockers, open PRs ready to move, and the highest-leverage next action."
   }
 
   var body: some View {
@@ -1329,6 +1377,17 @@ struct ProjectsStatusBoardView: View {
         isHighlighted: selectedFilter == .pinned
       ) {
         selectedFilter = selectedFilter == .pinned ? .all : .pinned
+      }
+
+      summaryMetricCard(
+        title: "Quiet",
+        value: "\(summary.idleProjects)",
+        subtitle: summary.idleProjects > 0 ? "no active agents" : "none quiet",
+        icon: "moon.zzz.fill",
+        tint: appearance.muted,
+        isHighlighted: selectedFilter == .idle
+      ) {
+        selectedFilter = selectedFilter == .idle ? .all : .idle
       }
 
       summaryMetricCard(
@@ -1717,16 +1776,23 @@ private struct ProjectCompactRowView: View {
         VStack(alignment: .leading, spacing: 4) {
           ForEach(Array(item.blockedItems.prefix(2))) { b in
             HStack(spacing: 6) {
-              Image(systemName: "exclamationmark.octagon.fill")
+              Image(systemName: b.isAutoRecovering ? "arrow.triangle.2.circlepath" : "exclamationmark.octagon.fill")
                 .font(.system(size: 10))
-                .foregroundStyle(appearance.alert)
+                .foregroundStyle(b.isAutoRecovering ? appearance.accent : appearance.alert)
               Text("\(b.title)\(b.reason.map { " — \($0)" } ?? "")")
                 .font(.system(size: 11.5))
                 .foregroundStyle(appearance.inkSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
               Spacer(minLength: 4)
-              if let tk = b.threadKey {
+              if let recoveryLabel = b.autoRecoveryBadgeLabel {
+                Text(recoveryLabel)
+                  .font(.system(size: 10, weight: .semibold))
+                  .foregroundStyle(appearance.accent)
+                  .padding(.horizontal, 6)
+                  .padding(.vertical, 1.5)
+                  .background(appearance.accent.opacity(0.12), in: Capsule())
+              } else if let tk = b.threadKey {
                 Button("Open Chat") { onOpenThread(tk) }
                   .buttonStyle(.borderless)
                   .font(.system(size: 11, weight: .medium))
@@ -2097,6 +2163,11 @@ struct ProjectDetailInspectorView: View {
             }
           )
 
+          // 0b. Quiet Project Action Bar (Honest `.idle` state instead of blank / "Needs direction")
+          if item.stage == .idle {
+            quietProjectBar
+          }
+
           // 1. Pending Decisions (Actionable Inline!)
           let liveQs = liveProjectQuestions
           let orphanedQs = orphanedPortfolioQuestions
@@ -2248,7 +2319,7 @@ struct ProjectDetailInspectorView: View {
             }
           }
 
-          if liveQs.isEmpty && orphanedQs.isEmpty && item.blockedItems.isEmpty && item.waitingCiItems.isEmpty && item.openPRs.isEmpty && item.threads.isEmpty {
+          if item.stage != .idle && liveQs.isEmpty && orphanedQs.isEmpty && item.blockedItems.isEmpty && item.waitingCiItems.isEmpty && item.openPRs.isEmpty && item.threads.isEmpty {
             VStack(spacing: 6) {
               Image(systemName: item.approvedDone ? "checkmark.seal.fill" : "sparkles")
                 .font(.system(size: 20))
@@ -2339,15 +2410,87 @@ struct ProjectDetailInspectorView: View {
     }
   }
 
+  private var quietProjectBar: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        Image(systemName: "moon.zzz.fill")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+        Text("Quiet — no active agents or open questions")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(appearance.inkSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      HStack(spacing: 8) {
+        Button {
+          Task { _ = await fleet.updateProjectMeta(name: item.name, approvedDone: true) }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+              .font(.system(size: 10.5, weight: .semibold))
+            Text("Mark 100% Done")
+              .font(.system(size: 11, weight: .semibold))
+          }
+          .foregroundStyle(Color.green.opacity(0.85))
+          .padding(.horizontal, 9)
+          .padding(.vertical, 5)
+          .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.green.opacity(0.32), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .disabled(isUpdatingMeta)
+
+        Button {
+          sendCharterPromptToSupervisor("Check in on #\(item.name) — let's decide whether to start next work or mark it 100% done.")
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "sparkles")
+              .font(.system(size: 10.5, weight: .semibold))
+            Text("Start / Check In with Supervisor")
+              .font(.system(size: 11, weight: .semibold))
+          }
+          .foregroundStyle(appearance.ink)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 5)
+          .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edgeStrong, lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+  }
+
   private func blockedItemCard(_ blocker: FleetPortfolioBlockedItem) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
+    let isRecovering = blocker.isAutoRecovering
+    let isModelErr = blocker.isModelOrCapacityError
+    let cardTint: Color = isRecovering ? appearance.accent : appearance.alert
+    let threadCtx = blocker.threadKey.map { " (thread \($0))" } ?? ""
+
+    return VStack(alignment: .leading, spacing: 6) {
       HStack(alignment: .top, spacing: 6) {
         Text(blocker.title)
           .font(.system(size: 12, weight: .semibold))
           .foregroundStyle(appearance.ink)
           .lineLimit(2)
         Spacer(minLength: 4)
-        if let state = blocker.state {
+        if let recoveryLabel = blocker.autoRecoveryBadgeLabel {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.2.circlepath")
+              .font(.system(size: 9, weight: .semibold))
+            Text(recoveryLabel)
+              .font(.system(size: 10, weight: .semibold))
+          }
+          .foregroundStyle(appearance.accent)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2)
+          .background(appearance.accent.opacity(0.14), in: Capsule())
+          .overlay(Capsule().strokeBorder(appearance.accent.opacity(0.3), lineWidth: 0.5))
+          .fixedSize(horizontal: true, vertical: false)
+        } else if let state = blocker.state {
           Text(state)
             .font(.system(size: 10, design: .monospaced))
             .foregroundStyle(appearance.alert)
@@ -2392,18 +2535,49 @@ struct ProjectDetailInspectorView: View {
           .buttonStyle(.bordered)
           .controlSize(.mini)
         }
-        Button("Ask Supervisor to Unblock") {
-          let detail = blocker.reason.map { " (\($0))" } ?? ""
-          onMessageSupervisor(item.name, "Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+        if isModelErr {
+          Button("Switch model") {
+            sendCharterPromptToSupervisor("Switch \"\(blocker.title)\"\(threadCtx) on #\(item.name) to a healthy fallback model and retry immediately.")
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.mini)
+
+          Button("Retry") {
+            sendCharterPromptToSupervisor("Retry \"\(blocker.title)\"\(threadCtx) on #\(item.name) now and report back if it hits another error.")
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.mini)
+        if !isRecovering {
+          if blocker.needsOwnerUnblock {
+            Button("Ask Supervisor to Unblock") {
+              let detail = blocker.reason.map { " (\($0))" } ?? ""
+              sendCharterPromptToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+          } else {
+            Menu {
+              Button("Ask Supervisor to Unblock") {
+                let detail = blocker.reason.map { " (\($0))" } ?? ""
+                sendCharterPromptToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+              }
+            } label: {
+              Image(systemName: "ellipsis.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(appearance.muted)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("More recovery options")
+          }
+        }
       }
     }
     .padding(9)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(appearance.alert.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.alert.opacity(0.25), lineWidth: 0.5))
+    .background(cardTint.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(cardTint.opacity(0.25), lineWidth: 0.5))
   }
 
   private func waitingCIRow(_ ci: FleetPortfolioWaitingCIItem) -> some View {

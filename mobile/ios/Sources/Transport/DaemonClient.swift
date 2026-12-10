@@ -23,7 +23,7 @@ public enum DaemonError: Error {
     case unauthorized
     case notFound
     case conflict
-    case server(Int)
+    case server(Int, String? = nil)
     case malformedResponse
     case transport(Error)
     // `POST /message` (and `/setup/test`) 503 with `{"error":"agent-host-
@@ -61,13 +61,45 @@ extension DaemonError: Equatable {
         case (.unauthorized, .unauthorized): return true
         case (.notFound, .notFound): return true
         case (.conflict, .conflict): return true
-        case let (.server(a), .server(b)): return a == b
+        case let (.server(a, _), .server(b, _)): return a == b
         case (.malformedResponse, .malformedResponse): return true
         case (.transport, .transport): return true
         case (.agentHostDisabled, .agentHostDisabled), (.imagesUnsupported, .imagesUnsupported): return true
         case let (.invalidImages(a), .invalidImages(b)): return a == b
         case let (.mainConnection(a), .mainConnection(b)): return a == b
         default: return false
+        }
+    }
+}
+
+extension DaemonError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .unreachableHost(let host):
+            return "Can't reach \(host)."
+        case .unauthorized:
+            return "This phone is no longer authorized by the OpenAGI server."
+        case .notFound:
+            return "The requested item or route wasn't found on this OpenAGI server."
+        case .conflict:
+            return "That item already changed on the server."
+        case .server(let code, let message):
+            if let clean = message?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+                return clean
+            }
+            return "Server returned HTTP \(code)."
+        case .malformedResponse:
+            return "The server returned an unexpected response."
+        case .transport(let underlying):
+            return underlying.localizedDescription
+        case .agentHostDisabled:
+            return "No agent host is configured on this OpenAGI daemon."
+        case .imagesUnsupported:
+            return "Update OpenAGI on your main server to send images."
+        case .invalidImages(let detail):
+            return detail
+        case .mainConnection(let issue):
+            return issue.message
         }
     }
 }
@@ -438,7 +470,7 @@ public actor DaemonClient {
         if status == 413 {
             return .invalidImages("Attached images exceed this server's upload limit. If you attached more than 4 images, update your main server to v0.0.118+ or switch to an updated host.")
         }
-        return .server(status)
+        return .server(status, parseServerErrorMessage(from: Data(text.utf8)))
     }
 
     private func requireImageSupport() async throws {
@@ -509,6 +541,7 @@ public actor DaemonClient {
             if http.statusCode == 503 {
                 let text = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
                 if text.contains("agent-host-disabled") { throw DaemonError.agentHostDisabled }
+                _ = try validate(response, data: Data(text.utf8))
             }
             // src/hosted-interface.js before shared threads: "node message
             // contains unsupported fields". Only meaningful when `thread`
@@ -532,8 +565,10 @@ public actor DaemonClient {
                    let parsed = Self.parseInvalidImagesRejection(text: text) {
                     throw DaemonError.invalidImages(parsed)
                 }
+                _ = try validate(response, data: Data(text.utf8))
             }
-            _ = try validate(response)
+            let errorText = (try? await Self.collectText(bytes, byteLimit: 4096)) ?? ""
+            _ = try validate(response, data: errorText.isEmpty ? nil : Data(errorText.utf8))
         }
         return bytes
     }
@@ -615,7 +650,9 @@ public actor DaemonClient {
         let (data, response) = try await Self.networkCall(request, session: session)
         guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
         if http.statusCode == 404 || http.statusCode == 401 { return nil }
-        guard (200...299).contains(http.statusCode) else { throw DaemonError.server(http.statusCode) }
+        guard (200...299).contains(http.statusCode) else {
+            throw DaemonError.server(http.statusCode, Self.parseServerErrorMessage(from: data))
+        }
         return try ProtocolDecoder.json.decode(TurnStates.self, from: data)
     }
 
@@ -1425,7 +1462,7 @@ public actor DaemonClient {
         // phone reported a 403 as a server fault. Android maps all three.
         case 401, 403, 429: throw DaemonError.unauthorized
         case 409: throw DaemonError.conflict
-        default: throw DaemonError.server(http.statusCode)
+        default: throw DaemonError.server(http.statusCode, parseServerErrorMessage(from: data))
         }
     }
 
@@ -1443,14 +1480,14 @@ public actor DaemonClient {
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["deviceName": deviceName])
-        let (_, response) = try await networkCall(request, session: session)
+        let (data, response) = try await networkCall(request, session: session)
         guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
         switch http.statusCode {
         case 200...299: return
         case 404: throw DaemonError.notFound
         case 429: throw DaemonError.conflict
         case 401, 403: throw DaemonError.unauthorized
-        default: throw DaemonError.server(http.statusCode)
+        default: throw DaemonError.server(http.statusCode, parseServerErrorMessage(from: data))
         }
     }
 
@@ -1605,6 +1642,32 @@ public actor DaemonClient {
         }
     }
 
+    static func parseServerErrorMessage(from data: Data?) -> String? {
+        guard let data, !data.isEmpty else { return nil }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let candidates: [String?] = [
+                json["message"] as? String,
+                json["detail"] as? String,
+                json["error"] as? String,
+                json["reason"] as? String
+            ]
+            for raw in candidates {
+                if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            if let errObj = json["error"] as? [String: Any] {
+                for key in ["message", "detail", "code"] {
+                    if let raw = errObj[key] as? String {
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { return trimmed }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     @discardableResult
     private func validate(_ response: URLResponse, data: Data? = nil) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
@@ -1624,7 +1687,7 @@ public actor DaemonClient {
         case 401, 403: throw DaemonError.unauthorized
         case 404: throw DaemonError.notFound
         case 409: throw DaemonError.conflict
-        default: throw DaemonError.server(http.statusCode)
+        default: throw DaemonError.server(http.statusCode, Self.parseServerErrorMessage(from: data))
         }
     }
 }

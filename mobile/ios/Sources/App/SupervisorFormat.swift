@@ -294,14 +294,47 @@ enum SupervisorFormat {
         }
     }
 
-    // "Needs you" wording when the daemon can't serve these routes. 503, or
-    // 404 on state/scan/mode, means no supervisor on this daemon; a refused
-    // phone credential on these routes alone most likely means a main from
-    // before the supervisor was opened to phones, not a revoked pairing.
+    // True only when a 503 payload explicitly says the fleet supervisor or
+    // agent host is disabled — never for transient 503s like remote node
+    // offline, model capacity/overload, or upstream timeouts.
+    static func isSupervisorDisabledMessage(_ message: String?) -> Bool {
+        guard let clean = nonBlank(message)?.lowercased() else { return false }
+        return clean.contains("fleet supervisor is not available")
+            || clean.contains("fleet supervisor disabled")
+            || clean.contains("agent-host-disabled")
+            || clean.contains("agent host disabled")
+    }
+
+    // "Needs you" wording when the daemon can't serve these routes. Only a
+    // 404 or an explicit supervisor-disabled 503 means Supervisor isn't
+    // running; other 503s surface their real server reason with retry guidance.
     static func errorCopy(_ error: DaemonError) -> (headline: String, detail: String) {
         switch error {
-        case .server(503), .notFound:
+        case .notFound, .agentHostDisabled:
             return ("Supervisor isn't running on this daemon.", "Turn it on from the dashboard on your main, then pull to refresh.")
+        case .server(503, let message):
+            if isSupervisorDisabledMessage(message) {
+                return ("Supervisor isn't running on this daemon.", "Turn it on from the dashboard on your main, then pull to refresh.")
+            }
+            if let clean = nonBlank(message) {
+                let lower = clean.lowercased()
+                if lower.contains("remote_node_offline") || lower.contains("remote node dispatch") {
+                    return ("Remote coding host is offline or unreachable.", "\(clean) Check that the host is online, then tap Retry.")
+                }
+                if lower.contains("overloaded") || lower.contains("at capacity") || lower.contains("503") {
+                    return ("Service is temporarily overloaded.", "\(clean) Tap Retry in a moment.")
+                }
+                if lower.contains("unreachable") {
+                    return ("Host is temporarily unreachable.", "\(clean) Check connectivity and tap Retry.")
+                }
+                return (clean, "This service is temporarily unavailable. Tap Retry to try again.")
+            }
+            return ("Service is temporarily unavailable (HTTP 503).", "The host or upstream service may be busy or restarting. Tap Retry in a moment.")
+        case .server(let code, let message):
+            if let clean = nonBlank(message) {
+                return (clean, "Server returned HTTP \(code). Tap Retry to try again.")
+            }
+            return ("Server returned HTTP \(code).", "Check your OpenAGI server and tap Retry.")
         case .unauthorized:
             return ("Supervisor isn't open to this phone.", "Update OpenAGI on your main. If the other tabs fail too, re-pair in Settings.")
         case .conflict:
@@ -314,7 +347,14 @@ enum SupervisorFormat {
     }
 
     static func isUnavailable(_ error: DaemonError) -> Bool {
-        error == .server(503) || error == .notFound
+        switch error {
+        case .notFound, .agentHostDisabled:
+            return true
+        case .server(503, let message):
+            return isSupervisorDisabledMessage(message)
+        default:
+            return false
+        }
     }
 
     static func isTimeout(_ error: DaemonError) -> Bool {

@@ -99,6 +99,8 @@ public struct FleetPortfolioCounts: Codable, Sendable, Equatable {
     public var activeWork: Int
     public var blocked: Int?
     public var openPrs: Int?
+    public var agentWork: Int?
+    public var prNotReady: Int?
 
     public init(
         running: Int = 0,
@@ -110,7 +112,9 @@ public struct FleetPortfolioCounts: Codable, Sendable, Equatable {
         total: Int = 0,
         activeWork: Int = 0,
         blocked: Int? = nil,
-        openPrs: Int? = nil
+        openPrs: Int? = nil,
+        agentWork: Int? = nil,
+        prNotReady: Int? = nil
     ) {
         self.running = running
         self.waitingCi = waitingCi
@@ -122,11 +126,13 @@ public struct FleetPortfolioCounts: Codable, Sendable, Equatable {
         self.activeWork = activeWork
         self.blocked = blocked
         self.openPrs = openPrs
+        self.agentWork = agentWork
+        self.prNotReady = prNotReady
     }
 
     private enum CodingKeys: String, CodingKey {
         case running, waitingCi, needsYou, orphanedNeedsHuman, stalled, done, total, activeWork
-        case blocked, openPrs
+        case blocked, openPrs, agentWork, prNotReady
     }
 
     public init(from decoder: Decoder) throws {
@@ -141,6 +147,8 @@ public struct FleetPortfolioCounts: Codable, Sendable, Equatable {
         activeWork = c.lenient(Int.self, .activeWork) ?? 0
         blocked = c.lenient(Int.self, .blocked)
         openPrs = c.lenient(Int.self, .openPrs)
+        agentWork = c.lenient(Int.self, .agentWork)
+        prNotReady = c.lenient(Int.self, .prNotReady)
     }
 }
 
@@ -385,6 +393,8 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
     public var reason: String?
     public var recommendedAction: String?
     public var lastActivityAt: String?
+    public var remediationStatus: String?
+    public var failureKind: String?
 
     public init(
         threadKey: String? = nil,
@@ -394,7 +404,9 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         state: String? = nil,
         reason: String? = nil,
         recommendedAction: String? = nil,
-        lastActivityAt: String? = nil
+        lastActivityAt: String? = nil,
+        remediationStatus: String? = nil,
+        failureKind: String? = nil
     ) {
         self.threadKey = threadKey
         self.title = title
@@ -404,14 +416,18 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         self.reason = reason
         self.recommendedAction = recommendedAction
         self.lastActivityAt = lastActivityAt
+        self.remediationStatus = remediationStatus
+        self.failureKind = failureKind
     }
 
     private enum CodingKeys: String, CodingKey {
         case threadKey, title, prRef, prUrl, state, reason, recommendedAction, lastActivityAt
+        case remediationStatus, failureKind
     }
 
     private enum AliasKeys: String, CodingKey {
         case key, name, threadTitle, pr, prURL, status, blocker, summary, detail, nextAction, action, updatedAt, at
+        case remediation_status, remediationState, failure_kind
     }
 
     public init(from decoder: Decoder) throws {
@@ -461,6 +477,15 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         let lastPrimary = rawLast ?? altUpdated
         let resolvedLast = lastPrimary ?? altAt
 
+        let rawRemediation = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .remediationStatus))
+        let altRemediationSnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .remediation_status))
+        let altRemediationState = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .remediationState))
+        let resolvedRemediation = rawRemediation ?? altRemediationSnake ?? altRemediationState
+
+        let rawFailureKind = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .failureKind))
+        let altFailureKindSnake = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .failure_kind))
+        let resolvedFailureKind = rawFailureKind ?? altFailureKindSnake
+
         threadKey = resolvedThreadKey
         title = resolvedTitle
         prRef = resolvedPrRef
@@ -469,6 +494,62 @@ public struct FleetPortfolioBlockedItem: Codable, Sendable, Equatable, Identifia
         reason = resolvedReason
         recommendedAction = resolvedRec
         lastActivityAt = resolvedLast
+        remediationStatus = resolvedRemediation
+        failureKind = resolvedFailureKind
+    }
+
+    public var normalizedRemediationStatus: String? {
+        FleetPortfolioLinkHelper.clean(remediationStatus)?.lowercased()
+    }
+
+    public var isAutoRecovering: Bool {
+        guard let st = normalizedRemediationStatus else { return false }
+        return st == "auto_retrying" || st == "switching_model" || st == "auto_recovering" || st == "retrying"
+    }
+
+    public var autoRecoveryBadgeLabel: String? {
+        switch normalizedRemediationStatus {
+        case "switching_model":
+            return "Switching model"
+        case "auto_retrying", "auto_recovering", "retrying":
+            return "Auto-recovering"
+        default:
+            return nil
+        }
+    }
+
+    public var needsOwnerUnblock: Bool {
+        normalizedRemediationStatus == "needs_owner"
+    }
+
+    public var isModelOrCapacityError: Bool {
+        if let fk = FleetPortfolioLinkHelper.clean(failureKind)?.lowercased() {
+            if fk == "model_capacity_or_503"
+                || fk == "provider_auth"
+                || fk == "auth_unavailable"
+                || fk == "unknown_provider"
+                || fk.contains("503")
+                || fk.contains("capacity")
+                || fk.contains("overloaded")
+                || fk.contains("provider_auth")
+                || fk.contains("auth_unavailable")
+                || fk.contains("unknown_provider")
+            {
+                return true
+            }
+        }
+        let haystack = [reason, state, recommendedAction]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        return haystack.contains("503")
+            || haystack.contains("overloaded")
+            || haystack.contains("at capacity")
+            || haystack.contains("auth_unavailable")
+            || haystack.contains("unknown provider")
+            || haystack.contains("provider auth")
+            || haystack.contains("model unavailable")
+            || haystack.contains("service unavailable")
+            || haystack.contains("rate limit")
     }
 
     public var shortPrRef: String? {

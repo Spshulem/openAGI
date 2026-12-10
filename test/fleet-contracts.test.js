@@ -43,7 +43,7 @@ test("resolveFleetConfig defaults to observe and disabled", () => {
   assert.equal(config.enabled, false);
   assert.equal(config.push, null);
   assert.equal(config.paths.codexHome, "/home/fixture/.codex");
-  assert.equal(config.limits.maxSendsPerTick, 4);
+  assert.equal(config.limits.maxSendsPerTick, 12);
 });
 
 test("resolveFleetConfig reads env and lets overrides win", () => {
