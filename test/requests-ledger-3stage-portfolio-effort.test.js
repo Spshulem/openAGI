@@ -833,11 +833,12 @@ test("Requests Ledger filters multi-confirmation replies, strips [Replying to: .
       content: "Noted — let me know which staging URL you want tested first."
     },
     // 2. [Replying to: "..."] with nothing remaining after stripping -> clean "Follow-up on: ..." + blocked (retry)
+    //    (distinct topic so it stays separate from m_reply_body and tests the wrapper-only summary shape)
     {
       id: "m_reply_only",
       role: "user",
       createdAt: "2026-12-10T02:15:00.000Z",
-      content: '[Replying to: "## BuildBetter — QA Agent page overhaul - **Status:** I found the likel..."]'
+      content: '[Replying to: "## Vocaleo — Onboarding copy polish - **Status:** Draft ready for review..."]'
     },
     {
       id: "a_reply_only",
@@ -943,7 +944,7 @@ test("Requests Ledger filters multi-confirmation replies, strips [Replying to: .
   // [Replying to: ...] with nothing left falls back to clean "Follow-up on: <inner topic>"
   const replyOnly = ledger.items.find((r) => r.messageId === "m_reply_only");
   assert.ok(replyOnly);
-  assert.match(replyOnly.summary, /^Follow-up on: BuildBetter — QA Agent page overhaul/i);
+  assert.match(replyOnly.summary, /^Follow-up on: Vocaleo — Onboarding copy polish/i);
   assert.doesNotMatch(replyOnly.summary, /\[Replying to:|##|\*\*/);
   assert.equal(replyOnly.stage, "moving_forward");
   assert.equal(replyOnly.status, "retrying");
@@ -1185,7 +1186,7 @@ test("Requests Ledger: non-inverted stages, 'yes 261' confirmation follow-up, re
             key: "paseo:s1.sidebar_done",
             title: "Sidebar spacing cleanup",
             repo: "Spshulem/openAGI",
-            state: "completed"
+            state: "idle"
           }
         ]
       },

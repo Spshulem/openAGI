@@ -1992,9 +1992,17 @@ struct FleetPortfolioQuestion: Codable, Equatable, Identifiable, Sendable {
   let threadKey: String?
   let prRef: String?
   let createdAt: String?
+  let body: String?
+  let goal: String?
+  let recommendation: String?
+  let options: [String]?
 
   enum CodingKeys: String, CodingKey {
-    case id, kind, title, threadKey, prRef, createdAt
+    case id, kind, title, threadKey, prRef, createdAt, body, goal, recommendation, options
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case context
   }
 
   init(
@@ -2003,7 +2011,11 @@ struct FleetPortfolioQuestion: Codable, Equatable, Identifiable, Sendable {
     title: String,
     threadKey: String? = nil,
     prRef: String? = nil,
-    createdAt: String? = nil
+    createdAt: String? = nil,
+    body: String? = nil,
+    goal: String? = nil,
+    recommendation: String? = nil,
+    options: [String]? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -2011,21 +2023,44 @@ struct FleetPortfolioQuestion: Codable, Equatable, Identifiable, Sendable {
     self.threadKey = threadKey
     self.prRef = prRef
     self.createdAt = createdAt
+    self.body = body
+    self.goal = goal
+    self.recommendation = recommendation
+    self.options = options
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
     let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !rawId.isEmpty else {
       throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "portfolio question missing id")
     }
+    func clean(_ raw: String?) -> String? {
+      guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+      return s
+    }
     id = rawId
-    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    kind = clean(try? c.decodeIfPresent(String.self, forKey: .kind))
     let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     title = rawTitle.isEmpty ? "(untitled decision)" : rawTitle
-    threadKey = try? c.decodeIfPresent(String.self, forKey: .threadKey)
-    prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
-    createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+    threadKey = clean(try? c.decodeIfPresent(String.self, forKey: .threadKey))
+    prRef = clean(try? c.decodeIfPresent(String.self, forKey: .prRef))
+    createdAt = clean(try? c.decodeIfPresent(String.self, forKey: .createdAt))
+    body = clean(try? c.decodeIfPresent(String.self, forKey: .body))
+    let directGoal: String? = try? c.decodeIfPresent(String.self, forKey: .goal)
+    let altContext: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .context) }
+    goal = clean(directGoal) ?? clean(altContext)
+    recommendation = clean(try? c.decodeIfPresent(String.self, forKey: .recommendation))
+    if c.contains(.options), (try? c.decodeNil(forKey: .options)) != true {
+      let decoded = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .options)) ?? [])
+        .compactMap(\.value)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      options = decoded
+    } else {
+      options = nil
+    }
   }
 }
 
@@ -2260,15 +2295,22 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
   let updatedAt: String?
   let remediationStatus: String?
   let failureKind: String?
+  let goal: String?
+  let blockerDetail: String?
+  let supervisorTried: String?
+  let nextRetryAt: String?
+  let attempts: Int?
 
   enum CodingKeys: String, CodingKey {
     case id, threadKey, title, reason, recommendedAction, prRef, prUrl, state, updatedAt
     case remediationStatus, failureKind
+    case goal, blockerDetail, supervisorTried, nextRetryAt, attempts
   }
 
   private enum AltKeys: String, CodingKey {
     case key, name, threadTitle, blocker, summary, detail, nextAction, action, pr, prURL, status, lastActivityAt, at
     case remediation_status, remediationState, failure_kind
+    case blocker_detail, supervisor_tried, next_retry_at, retryAttempts, retry_attempts
   }
 
   init(
@@ -2282,7 +2324,12 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     state: String? = nil,
     updatedAt: String? = nil,
     remediationStatus: String? = nil,
-    failureKind: String? = nil
+    failureKind: String? = nil,
+    goal: String? = nil,
+    blockerDetail: String? = nil,
+    supervisorTried: String? = nil,
+    nextRetryAt: String? = nil,
+    attempts: Int? = nil
   ) {
     self.id = id
     self.threadKey = threadKey
@@ -2295,6 +2342,11 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     self.updatedAt = updatedAt
     self.remediationStatus = remediationStatus
     self.failureKind = failureKind
+    self.goal = goal
+    self.blockerDetail = blockerDetail
+    self.supervisorTried = supervisorTried
+    self.nextRetryAt = nextRetryAt
+    self.attempts = attempts
   }
 
   init(from decoder: Decoder) throws {
@@ -2347,6 +2399,28 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     let rawFailureKind: String? = try? c.decodeIfPresent(String.self, forKey: .failureKind)
     let altFailureKindSnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .failure_kind) }
 
+    let rawGoal: String? = try? c.decodeIfPresent(String.self, forKey: .goal)
+
+    let rawBlockerDetail: String? = try? c.decodeIfPresent(String.self, forKey: .blockerDetail)
+    let altBlockerDetailSnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .blocker_detail) }
+
+    let rawSupervisorTried: String? = try? c.decodeIfPresent(String.self, forKey: .supervisorTried)
+    let altSupervisorTriedSnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .supervisor_tried) }
+
+    let rawNextRetryAt: String? = try? c.decodeIfPresent(String.self, forKey: .nextRetryAt)
+    let altNextRetryAtSnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .next_retry_at) }
+    let numericNextRetryAt: Double? = (try? c.decodeIfPresent(Double.self, forKey: .nextRetryAt))
+      ?? alt.flatMap { try? $0.decodeIfPresent(Double.self, forKey: .next_retry_at) }
+    let formattedNumericRetry: String? = numericNextRetryAt.flatMap { ms -> String? in
+      guard ms > 0 else { return nil }
+      let seconds = ms > 10_000_000_000 ? ms / 1000.0 : ms
+      return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    let rawAttempts: Int? = try? c.decodeIfPresent(Int.self, forKey: .attempts)
+    let altRetryAttempts: Int? = alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .retryAttempts) }
+    let altRetryAttemptsSnake: Int? = alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .retry_attempts) }
+
     id = resolvedId
     threadKey = resolvedThreadKey
     title = resolvedTitle
@@ -2360,6 +2434,11 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     updatedAt = Self.clean(rawUpdated) ?? Self.clean(altLastAct) ?? Self.clean(altAt)
     remediationStatus = Self.clean(rawRemediation) ?? Self.clean(altRemediationSnake) ?? Self.clean(altRemediationState)
     failureKind = Self.clean(rawFailureKind) ?? Self.clean(altFailureKindSnake)
+    goal = Self.clean(rawGoal)
+    blockerDetail = Self.clean(rawBlockerDetail) ?? Self.clean(altBlockerDetailSnake)
+    supervisorTried = Self.clean(rawSupervisorTried) ?? Self.clean(altSupervisorTriedSnake)
+    nextRetryAt = Self.clean(rawNextRetryAt) ?? Self.clean(altNextRetryAtSnake) ?? formattedNumericRetry
+    attempts = rawAttempts ?? altRetryAttempts ?? altRetryAttemptsSnake
   }
 
   private static func clean(_ raw: String?) -> String? {
@@ -2371,20 +2450,42 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     Self.clean(remediationStatus)?.lowercased()
   }
 
+  /// When talking to an older Hub that omitted `remediationStatus`, infer
+  /// auto-recovery for transient 503/overload/ci-failed blockers so cards don't
+  /// falsely demand manual owner unblocking.
+  var isTransientAutoRecoverableFallback: Bool {
+    guard normalizedRemediationStatus == nil else { return false }
+    let st = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if st == "ci-failed" || st == "ci_failed" { return true }
+    let haystack = [blockerDetail, reason, state, failureKind]
+      .compactMap { $0?.lowercased() }
+      .joined(separator: " ")
+    return haystack.contains("503")
+      || haystack.contains("overloaded")
+      || haystack.contains("at capacity")
+      || haystack.contains("rate limit")
+      || haystack.contains("service unavailable")
+  }
+
   var isAutoRecovering: Bool {
-    guard let st = normalizedRemediationStatus else { return false }
-    return st == "auto_retrying" || st == "switching_model" || st == "auto_recovering" || st == "retrying"
+    if let st = normalizedRemediationStatus {
+      return st == "auto_retrying" || st == "switching_model" || st == "auto_recovering" || st == "retrying"
+    }
+    return isTransientAutoRecoverableFallback
   }
 
   var autoRecoveryBadgeLabel: String? {
-    switch normalizedRemediationStatus {
-    case "switching_model":
-      return "Switching model"
-    case "auto_retrying", "auto_recovering", "retrying":
-      return "Auto-recovering"
-    default:
-      return nil
+    if let st = normalizedRemediationStatus {
+      switch st {
+      case "switching_model":
+        return "Switching model"
+      case "auto_retrying", "auto_recovering", "retrying":
+        return "Auto-recovering"
+      default:
+        return nil
+      }
     }
+    return isTransientAutoRecoverableFallback ? "Auto-recovering" : nil
   }
 
   var needsOwnerUnblock: Bool {
@@ -2407,7 +2508,7 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
         return true
       }
     }
-    let haystack = [reason, state, recommendedAction]
+    let haystack = [blockerDetail, reason, state, recommendedAction]
       .compactMap { $0?.lowercased() }
       .joined(separator: " ")
     return haystack.contains("503")
@@ -2864,6 +2965,77 @@ struct FleetOwnerRequestAction: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+/// One consolidated turn inside a living owner request thread (`GET /fleet/api/requests`).
+struct FleetOwnerRequestTurn: Codable, Equatable, Identifiable, Sendable {
+  let id: String
+  let messageId: String?
+  let summary: String
+  let createdAt: String?
+  let replySummary: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, messageId, summary, createdAt, replySummary
+  }
+
+  private enum AltKeys: String, CodingKey {
+    case message_id, created_at, reply_summary, lastReply, reply, text, title
+  }
+
+  init(
+    id: String,
+    messageId: String? = nil,
+    summary: String,
+    createdAt: String? = nil,
+    replySummary: String? = nil
+  ) {
+    self.id = id
+    self.messageId = messageId
+    self.summary = summary
+    self.createdAt = createdAt
+    self.replySummary = replySummary
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
+    func clean(_ raw: String?) -> String? {
+      guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+      return s
+    }
+    let rawMsgId: String? = try? c.decodeIfPresent(String.self, forKey: .messageId)
+    let altMsgId: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .message_id) }
+    let resolvedMsgId = clean(rawMsgId) ?? clean(altMsgId)
+
+    let rawSummary: String? = try? c.decodeIfPresent(String.self, forKey: .summary)
+    let altText: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .text) }
+    let altTitle: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .title) }
+    let resolvedSummary = clean(rawSummary) ?? clean(altText) ?? clean(altTitle) ?? ""
+
+    let rawCreated: String? = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+    let altCreated: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .created_at) }
+    let resolvedCreated = clean(rawCreated) ?? clean(altCreated)
+
+    let rawReply: String? = try? c.decodeIfPresent(String.self, forKey: .replySummary)
+    let altReplySnake: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .reply_summary) }
+    let altLastReply: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .lastReply) }
+    let altReply: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .reply) }
+    let resolvedReply = clean(rawReply) ?? clean(altReplySnake) ?? clean(altLastReply) ?? clean(altReply)
+
+    let rawId = clean(try? c.decodeIfPresent(String.self, forKey: .id))
+    let resolvedId = rawId ?? resolvedMsgId ?? resolvedCreated ?? (resolvedSummary.isEmpty ? UUID().uuidString : resolvedSummary)
+
+    guard !resolvedSummary.isEmpty || resolvedReply != nil else {
+      throw DecodingError.dataCorruptedError(forKey: .summary, in: c, debugDescription: "owner request turn missing summary")
+    }
+
+    id = resolvedId
+    messageId = resolvedMsgId
+    summary = resolvedSummary.isEmpty ? "(follow-up)" : resolvedSummary
+    createdAt = resolvedCreated
+    replySummary = resolvedReply
+  }
+}
+
 /// One owner request tracked in the Hub Requests Ledger.
 struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let id: String
@@ -2884,15 +3056,24 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let lastReply: String?
   let suggestedActions: [FleetOwnerRequestAction]
   let readyToVerify: Bool?
+  let theme: String?
+  let turnCount: Int?
+  let latestSummary: String?
+  let rootMessageId: String?
+  let mergedIds: [String]?
+  let closedBy: String?
+  let turns: [FleetOwnerRequestTurn]?
 
   enum CodingKeys: String, CodingKey {
     case id, messageId, requestId, summary, project, stage, status, statusReason
     case threadKey, prRef, prUrl, createdAt, updatedAt
     case questionId, handoffConfirmed, lastReply, suggestedActions, readyToVerify
+    case theme, turnCount, latestSummary, rootMessageId, mergedIds, closedBy, turns
   }
 
   private enum AltKeys: String, CodingKey {
     case title, text, prompt, reason, stageReason, prURL
+    case turn_count, latest_summary, root_message_id, merged_ids, closed_by
   }
 
   init(
@@ -2913,7 +3094,14 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     handoffConfirmed: Bool = true,
     lastReply: String? = nil,
     suggestedActions: [FleetOwnerRequestAction] = [],
-    readyToVerify: Bool? = false
+    readyToVerify: Bool? = false,
+    theme: String? = nil,
+    turnCount: Int? = nil,
+    latestSummary: String? = nil,
+    rootMessageId: String? = nil,
+    mergedIds: [String]? = nil,
+    closedBy: String? = nil,
+    turns: [FleetOwnerRequestTurn]? = nil
   ) {
     self.id = id
     self.messageId = messageId
@@ -2933,6 +3121,13 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     self.lastReply = lastReply
     self.suggestedActions = suggestedActions
     self.readyToVerify = readyToVerify
+    self.theme = theme
+    self.turnCount = turnCount
+    self.latestSummary = latestSummary
+    self.rootMessageId = rootMessageId
+    self.mergedIds = mergedIds
+    self.closedBy = closedBy
+    self.turns = turns
   }
 
   init(from decoder: Decoder) throws {
@@ -2983,11 +3178,54 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     lastReply = Self.clean(try? c.decodeIfPresent(String.self, forKey: .lastReply))
     suggestedActions = ((try? c.decodeIfPresent([Lossy<FleetOwnerRequestAction>].self, forKey: .suggestedActions)) ?? []).compactMap(\.value)
     readyToVerify = (try? c.decodeIfPresent(Bool.self, forKey: .readyToVerify)) ?? false
+
+    theme = Self.clean(try? c.decodeIfPresent(String.self, forKey: .theme))
+    let rawTurnCount: Int? = try? c.decodeIfPresent(Int.self, forKey: .turnCount)
+    let altTurnCount: Int? = alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .turn_count) }
+    turnCount = rawTurnCount ?? altTurnCount
+
+    let rawLatestSummary: String? = try? c.decodeIfPresent(String.self, forKey: .latestSummary)
+    let altLatestSummary: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .latest_summary) }
+    latestSummary = Self.clean(rawLatestSummary) ?? Self.clean(altLatestSummary)
+
+    let rawRootMsg: String? = try? c.decodeIfPresent(String.self, forKey: .rootMessageId)
+    let altRootMsg: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .root_message_id) }
+    rootMessageId = Self.clean(rawRootMsg) ?? Self.clean(altRootMsg)
+
+    if c.contains(.mergedIds), (try? c.decodeNil(forKey: .mergedIds)) != true {
+      mergedIds = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .mergedIds)) ?? [])
+        .compactMap(\.value)
+        .compactMap(Self.clean)
+    } else if let alt, alt.contains(.merged_ids), (try? alt.decodeNil(forKey: .merged_ids)) != true {
+      mergedIds = ((try? alt.decodeIfPresent([Lossy<String>].self, forKey: .merged_ids)) ?? [])
+        .compactMap(\.value)
+        .compactMap(Self.clean)
+    } else {
+      mergedIds = nil
+    }
+
+    let rawClosedBy: String? = try? c.decodeIfPresent(String.self, forKey: .closedBy)
+    let altClosedBy: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .closed_by) }
+    closedBy = Self.clean(rawClosedBy) ?? Self.clean(altClosedBy)
+
+    if c.contains(.turns), (try? c.decodeNil(forKey: .turns)) != true {
+      turns = ((try? c.decodeIfPresent([Lossy<FleetOwnerRequestTurn>].self, forKey: .turns)) ?? []).compactMap(\.value)
+    } else {
+      turns = nil
+    }
   }
 
   private static func clean(_ raw: String?) -> String? {
     guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
     return s
+  }
+
+  var resolvedTurnCount: Int {
+    max(1, turnCount ?? turns?.count ?? 1)
+  }
+
+  var isAutoClosed: Bool {
+    isDone && (closedBy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("auto_") == true)
   }
 
   var normalizedStage: String {
@@ -3025,26 +3263,49 @@ struct FleetOwnerRequestsCounts: Codable, Equatable, Sendable {
   let waitingOnYou: Int
   let movingForward: Int
   let done: Int
+  let autoClosed: Int?
+  let turnsConsolidated: Int?
 
   enum CodingKeys: String, CodingKey {
-    case total, open, waitingOnYou, movingForward, done
+    case total, open, waitingOnYou, movingForward, done, autoClosed, turnsConsolidated
   }
 
-  init(total: Int = 0, open: Int = 0, waitingOnYou: Int = 0, movingForward: Int = 0, done: Int = 0) {
+  private enum AltKeys: String, CodingKey {
+    case auto_closed, turns_consolidated
+  }
+
+  init(
+    total: Int = 0,
+    open: Int = 0,
+    waitingOnYou: Int = 0,
+    movingForward: Int = 0,
+    done: Int = 0,
+    autoClosed: Int? = nil,
+    turnsConsolidated: Int? = nil
+  ) {
     self.total = total
     self.open = open
     self.waitingOnYou = waitingOnYou
     self.movingForward = movingForward
     self.done = done
+    self.autoClosed = autoClosed
+    self.turnsConsolidated = turnsConsolidated
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    let alt = try? decoder.container(keyedBy: AltKeys.self)
     total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? 0
     open = (try? c.decodeIfPresent(Int.self, forKey: .open)) ?? 0
     waitingOnYou = (try? c.decodeIfPresent(Int.self, forKey: .waitingOnYou)) ?? 0
     movingForward = (try? c.decodeIfPresent(Int.self, forKey: .movingForward)) ?? 0
     done = (try? c.decodeIfPresent(Int.self, forKey: .done)) ?? 0
+    let directAutoClosed: Int? = try? c.decodeIfPresent(Int.self, forKey: .autoClosed)
+    let altAutoClosed: Int? = alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .auto_closed) }
+    autoClosed = directAutoClosed ?? altAutoClosed
+    let directConsolidated: Int? = try? c.decodeIfPresent(Int.self, forKey: .turnsConsolidated)
+    let altConsolidated: Int? = alt.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .turns_consolidated) }
+    turnsConsolidated = directConsolidated ?? altConsolidated
   }
 }
 

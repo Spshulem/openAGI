@@ -216,6 +216,9 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
     if blockedItems.contains(where: { b in
       b.title.lowercased().contains(query)
         || (b.reason?.lowercased().contains(query) ?? false)
+        || (b.blockerDetail?.lowercased().contains(query) ?? false)
+        || (b.goal?.lowercased().contains(query) ?? false)
+        || (b.supervisorTried?.lowercased().contains(query) ?? false)
         || (b.prRef?.lowercased().contains(query) ?? false)
     }) { return true }
     if waitingCiItems.contains(where: { ci in
@@ -229,6 +232,9 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
     }) { return true }
     if openQuestions.contains(where: { q in
       q.title.lowercased().contains(query)
+        || (q.goal?.lowercased().contains(query) ?? false)
+        || (q.body?.lowercased().contains(query) ?? false)
+        || (q.recommendation?.lowercased().contains(query) ?? false)
         || (q.prRef?.lowercased().contains(query) ?? false)
     }) { return true }
     if threads.contains(where: { t in
@@ -381,7 +387,28 @@ enum ProjectsBoardBuilder {
     return lower.contains("needs direction") || lower.contains("confirm 100% done") || lower.hasPrefix("no active agent")
   }
 
-  private static func synthesizeStageReason(
+  /// Detects generic count-only Hub stage reasons (e.g. `"2 decisions waiting on you"`,
+  /// `"1 blocked session needs unblocking"`, `"1 running · 1 waiting on CI"`) so collapsed
+  /// project rows can display the actual top decision title, concrete blocker detail, or active goal instead.
+  static func isGenericHubCountReason(_ text: String) -> Bool {
+    let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !lower.isEmpty else { return false }
+    if lower.range(of: #"^\d+\s+decisions?\s+waiting\s+on\s+you$"#, options: .regularExpression) != nil {
+      return true
+    }
+    if lower.range(of: #"^\d+\s+blocked\s+sessions?\s+needs?\s+unblocking$"#, options: .regularExpression) != nil {
+      return true
+    }
+    if lower.range(of: #"^\d+\s+blockers?\s+needs?\s+attention$"#, options: .regularExpression) != nil {
+      return true
+    }
+    let segments = lower.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    guard !segments.isEmpty else { return false }
+    let segmentPattern = #"^\d+\s+(running|waiting\s+on\s+ci|agent\s+work|auto-recovering|auto\s+recovering|agents?\s+actively\s+running|checks?\s+waiting\s+on\s+ci|ci|prs?|blocked|decisions?)$"#
+    return segments.allSatisfy { !$0.isEmpty && $0.range(of: segmentPattern, options: .regularExpression) != nil }
+  }
+
+  static func synthesizeStageReason(
     explicitReason: String?,
     stage: ProjectBoardStage,
     isPinned: Bool,
@@ -397,37 +424,41 @@ enum ProjectsBoardBuilder {
     blockedCount: Int,
     headline: String?
   ) -> String {
+    let cleanedExplicit = cleaned(explicitReason)
+    let isSpecificExplicit: Bool = {
+      guard let text = cleanedExplicit else { return false }
+      if isLegacyQuietDirectionReason(text) { return false }
+      if isGenericHubCountReason(text) { return false }
+      return true
+    }()
+
     if stage == .idle {
-      if let explicit = cleaned(explicitReason), !isLegacyQuietDirectionReason(explicit) {
-        return explicit
+      if isSpecificExplicit, let text = cleanedExplicit {
+        return text
       }
       return "Quiet — no active agents or open questions"
     }
-    if let explicit = cleaned(explicitReason), !(stage == .movingForward && isLegacyQuietDirectionReason(explicit)) {
-      return explicit
+    if isSpecificExplicit, let text = cleanedExplicit {
+      return text
     }
     if let firstQ = openQuestions.first {
       return firstQ.title
     }
     if let firstOwnerBlock = blockedItems.first(where: { !$0.isAutoRecovering }) {
-      let detail = cleaned(firstOwnerBlock.reason) ?? firstOwnerBlock.title
+      let detail = cleaned(firstOwnerBlock.blockerDetail) ?? cleaned(firstOwnerBlock.reason) ?? firstOwnerBlock.title
       return "Blocked: \(detail)"
     }
-    if blockedCount > 0 {
-      return "\(blockedCount) blocker\(blockedCount == 1 ? "" : "s") need attention"
-    }
     if runningCount > 0 {
-      let runningTitle: String? = threads.first(where: { FleetLiveCount.isRunningState($0.state) })?.title
       let goalTitle: String? = activeWork.compactMap { cleaned($0.goal) }.first
-      let detail = runningTitle ?? goalTitle
-      if let detail {
+      let runningTitle: String? = threads.first(where: { FleetLiveCount.isRunningState($0.state) })?.title
+      if let detail = goalTitle ?? runningTitle {
         return detail
       }
-      return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
     }
     if let firstAuto = blockedItems.first(where: \.isAutoRecovering) {
       let badge = firstAuto.autoRecoveryBadgeLabel ?? "Auto-recovering"
-      return "\(badge) · \(firstAuto.title)"
+      let detail = cleaned(firstAuto.blockerDetail) ?? firstAuto.title
+      return "\(badge) · \(detail)"
     }
     if let firstCI = waitingCiItems.first {
       if let ref = firstCI.shortPrRef {
@@ -435,8 +466,8 @@ enum ProjectsBoardBuilder {
       }
       return "Waiting on CI · \(firstCI.title)"
     }
-    if waitingCICount > 0 {
-      return "\(waitingCICount) check\(waitingCICount == 1 ? "" : "s") waiting on CI"
+    if let firstGoal = activeWork.compactMap({ cleaned($0.goal) }).first {
+      return firstGoal
     }
     if stage == .done {
       return approvedDone ? "Approved 100% done" : "Done"
@@ -444,8 +475,20 @@ enum ProjectsBoardBuilder {
     if let firstPR = openPRs.first {
       return "Open PR · \(firstPR.shortRef)"
     }
-    if let h = cleaned(headline), !h.lowercased().hasPrefix("quiet") {
+    if let h = cleaned(headline), !h.lowercased().hasPrefix("quiet"), !isGenericHubCountReason(h) {
       return h
+    }
+    if let fallbackExplicit = cleanedExplicit, !isLegacyQuietDirectionReason(fallbackExplicit) {
+      return fallbackExplicit
+    }
+    if blockedCount > 0 {
+      return "\(blockedCount) blocker\(blockedCount == 1 ? "" : "s") need attention"
+    }
+    if runningCount > 0 {
+      return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
+    }
+    if waitingCICount > 0 {
+      return "\(waitingCICount) check\(waitingCICount == 1 ? "" : "s") waiting on CI"
     }
     return "Quiet — no active agents or open questions"
   }
@@ -482,7 +525,7 @@ enum ProjectsBoardBuilder {
           threadKey: t.key,
           title: t.name,
           reason: reasonText,
-          recommendedAction: "Inspect session or ask Supervisor to unblock",
+          recommendedAction: nil,
           prRef: t.pr?.ref ?? t.prRef,
           prUrl: t.pr?.url ?? t.prURL,
           state: t.state,
@@ -495,7 +538,7 @@ enum ProjectsBoardBuilder {
           threadKey: t.key,
           title: t.title,
           reason: cleaned(t.reason) ?? "Session \(t.state)",
-          recommendedAction: "Inspect session or ask Supervisor to unblock",
+          recommendedAction: nil,
           prRef: t.prRef,
           prUrl: t.prUrl,
           state: t.state,
@@ -508,7 +551,7 @@ enum ProjectsBoardBuilder {
           threadKey: pr.threadKey,
           title: pr.title ?? pr.shortRef,
           reason: "CI failing on \(pr.shortRef)",
-          recommendedAction: "Inspect failing CI check or ask Supervisor to fix",
+          recommendedAction: "Inspect failing CI check",
           prRef: pr.ref,
           prUrl: pr.url,
           state: "ci-failed",
@@ -740,14 +783,19 @@ enum ProjectsBoardBuilder {
 
       // Enrich question titles with decisionHeadline when live FleetQuestion exists.
       let enrichedQuestions = proj.openQuestions.map { pq -> FleetPortfolioQuestion in
-        if let live = questionById[pq.id], let dl = cleaned(live.decisionHeadline) {
+        if let live = questionById[pq.id] {
+          let resolvedTitle = cleaned(live.decisionHeadline) ?? pq.title
           return FleetPortfolioQuestion(
             id: pq.id,
             kind: pq.kind ?? live.kind,
-            title: dl,
+            title: resolvedTitle,
             threadKey: pq.threadKey ?? live.threadKey,
             prRef: pq.prRef ?? live.prRef,
-            createdAt: pq.createdAt ?? live.askedTime
+            createdAt: pq.createdAt ?? live.askedTime,
+            body: pq.body ?? cleaned(live.body),
+            goal: pq.goal,
+            recommendation: pq.recommendation,
+            options: pq.options ?? (live.tappableOptions.isEmpty ? nil : live.tappableOptions)
           )
         }
         return pq
@@ -889,7 +937,9 @@ enum ProjectsBoardBuilder {
           title: cleaned(q.decisionHeadline) ?? q.title,
           threadKey: q.threadKey,
           prRef: q.prRef,
-          createdAt: q.askedTime
+          createdAt: q.askedTime,
+          body: cleaned(q.body),
+          options: q.tappableOptions.isEmpty ? nil : q.tappableOptions
         )
       }
       let mappedThreads = liveThreads.map { t in
@@ -995,7 +1045,9 @@ enum ProjectsBoardBuilder {
             title: cleaned(q.decisionHeadline) ?? q.title,
             threadKey: q.threadKey,
             prRef: q.prRef,
-            createdAt: q.askedTime
+            createdAt: q.askedTime,
+            body: cleaned(q.body),
+            options: q.tappableOptions.isEmpty ? nil : q.tappableOptions
           )
         }
         let mappedThreads = liveThreads.map { t in
@@ -1773,30 +1825,60 @@ private struct ProjectCompactRowView: View {
       }
 
       if !item.blockedItems.isEmpty {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
           ForEach(Array(item.blockedItems.prefix(2))) { b in
-            HStack(spacing: 6) {
-              Image(systemName: b.isAutoRecovering ? "arrow.triangle.2.circlepath" : "exclamationmark.octagon.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(b.isAutoRecovering ? appearance.accent : appearance.alert)
-              Text("\(b.title)\(b.reason.map { " — \($0)" } ?? "")")
-                .font(.system(size: 11.5))
-                .foregroundStyle(appearance.inkSecondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-              Spacer(minLength: 4)
-              if let recoveryLabel = b.autoRecoveryBadgeLabel {
-                Text(recoveryLabel)
-                  .font(.system(size: 10, weight: .semibold))
-                  .foregroundStyle(appearance.accent)
-                  .padding(.horizontal, 6)
-                  .padding(.vertical, 1.5)
-                  .background(appearance.accent.opacity(0.12), in: Capsule())
-              } else if let tk = b.threadKey {
-                Button("Open Chat") { onOpenThread(tk) }
+            let blockerText = b.blockerDetail ?? b.reason
+            VStack(alignment: .leading, spacing: 3) {
+              HStack(spacing: 6) {
+                Image(systemName: b.isAutoRecovering ? "arrow.triangle.2.circlepath" : "exclamationmark.octagon.fill")
+                  .font(.system(size: 10))
+                  .foregroundStyle(b.isAutoRecovering ? appearance.accent : appearance.alert)
+                Text("\(b.title)\(blockerText.map { " — \($0)" } ?? "")")
+                  .font(.system(size: 11.5, weight: .medium))
+                  .foregroundStyle(appearance.ink)
+                  .lineLimit(2)
+                  .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let recoveryLabel = b.autoRecoveryBadgeLabel {
+                  Text(recoveryLabel)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(appearance.accent.opacity(0.12), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+                } else if let tk = b.threadKey {
+                  Button(b.needsOwnerUnblock || b.isModelOrCapacityError ? "Open Chat" : "Inspect") {
+                    onOpenThread(tk)
+                  }
                   .buttonStyle(.borderless)
                   .font(.system(size: 11, weight: .medium))
                   .foregroundStyle(appearance.accent)
+                  .fixedSize(horizontal: true, vertical: false)
+                }
+              }
+
+              if let goal = b.goal, !goal.isEmpty {
+                Text("Goal: \(goal)")
+                  .font(.system(size: 10.5))
+                  .foregroundStyle(appearance.muted)
+                  .lineLimit(1)
+                  .padding(.leading, 16)
+              }
+
+              if let tried = b.supervisorTried, !tried.isEmpty {
+                let etaSuffix = ProjectDetailInspectorView.retryETALabel(from: b.nextRetryAt).map { " · next retry \($0)" } ?? ""
+                Text("Supervisor tried: \(tried)\(etaSuffix)")
+                  .font(.system(size: 10.5))
+                  .foregroundStyle(appearance.inkSecondary)
+                  .lineLimit(1)
+                  .padding(.leading, 16)
+              } else if let nextStep = b.recommendedAction, !nextStep.isEmpty {
+                Text("Next step: \(nextStep)")
+                  .font(.system(size: 10.5))
+                  .foregroundStyle(appearance.muted)
+                  .lineLimit(1)
+                  .padding(.leading, 16)
               }
             }
           }
@@ -2191,6 +2273,25 @@ struct ProjectDetailInspectorView: View {
                   Text(pq.title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(appearance.ink)
+                  if let goal = pq.goal, !goal.isEmpty {
+                    Text("Goal: \(goal)")
+                      .font(.system(size: 11))
+                      .foregroundStyle(appearance.muted)
+                      .fixedSize(horizontal: false, vertical: true)
+                  }
+                  if let body = pq.body, !body.isEmpty {
+                    Text(body)
+                      .font(.system(size: 11))
+                      .foregroundStyle(appearance.inkSecondary)
+                      .lineLimit(3)
+                      .fixedSize(horizontal: false, vertical: true)
+                  }
+                  if let rec = pq.recommendation, !rec.isEmpty {
+                    Text("Recommended: \(rec)")
+                      .font(.system(size: 11, weight: .medium))
+                      .foregroundStyle(appearance.accent)
+                      .fixedSize(horizontal: false, vertical: true)
+                  }
                   HStack(spacing: 8) {
                     if let tk = pq.threadKey {
                       Button("Open Chat") { onOpenThread(tk) }
@@ -2464,13 +2565,56 @@ struct ProjectDetailInspectorView: View {
     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
   }
 
+  static func retryETALabel(from iso: String?, now: Date = Date()) -> String? {
+    guard let iso, !iso.isEmpty, let date = FleetWatching.parseDate(iso) else { return nil }
+    let seconds = Int(date.timeIntervalSince(now).rounded())
+    if seconds <= 10 { return "shortly" }
+    if seconds < 60 { return "in \(seconds)s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "in \(minutes)m" }
+    let hours = minutes / 60
+    let remMinutes = minutes % 60
+    return remMinutes > 0 ? "in \(hours)h \(remMinutes)m" : "in \(hours)h"
+  }
+
+  private func blockerContextField(label: String, text: String, tone: Color) -> some View {
+    VStack(alignment: .leading, spacing: 1.5) {
+      Text(label.uppercased())
+        .font(.system(size: 9, weight: .bold))
+        .foregroundStyle(appearance.muted)
+        .tracking(0.3)
+      Text(text)
+        .font(.system(size: 11))
+        .foregroundStyle(tone)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+  }
+
   private func blockedItemCard(_ blocker: FleetPortfolioBlockedItem) -> some View {
     let isRecovering = blocker.isAutoRecovering
     let isModelErr = blocker.isModelOrCapacityError
     let cardTint: Color = isRecovering ? appearance.accent : appearance.alert
     let threadCtx = blocker.threadKey.map { " (thread \($0))" } ?? ""
+    let blockerText = blocker.blockerDetail ?? blocker.reason
+    let retryETA = Self.retryETALabel(from: blocker.nextRetryAt)
+    let supervisorTriedSummary: String? = {
+      var parts: [String] = []
+      if let tried = blocker.supervisorTried, !tried.isEmpty {
+        parts.append(tried)
+      }
+      if let attempts = blocker.attempts, attempts > 0 {
+        parts.append("\(attempts) attempt\(attempts == 1 ? "" : "s")")
+      }
+      if let eta = retryETA {
+        parts.append("next retry \(eta)")
+      }
+      return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }()
+    let showProminentUnblock = !isRecovering && blocker.needsOwnerUnblock && !isModelErr
+    let showNeutralInspectLabel = !isRecovering && !blocker.needsOwnerUnblock && !isModelErr
 
-    return VStack(alignment: .leading, spacing: 6) {
+    return VStack(alignment: .leading, spacing: 7) {
       HStack(alignment: .top, spacing: 6) {
         Text(blocker.title)
           .font(.system(size: 12, weight: .semibold))
@@ -2499,24 +2643,23 @@ struct ProjectDetailInspectorView: View {
             .background(appearance.alert.opacity(0.12), in: Capsule())
         }
       }
-      if let reason = blocker.reason, !reason.isEmpty {
-        Text(reason)
-          .font(.system(size: 11.5))
-          .foregroundStyle(appearance.inkSecondary)
-          .fixedSize(horizontal: false, vertical: true)
+
+      if let goal = blocker.goal, !goal.isEmpty {
+        blockerContextField(label: "Goal", text: goal, tone: appearance.inkSecondary)
       }
+
+      if let blockerText, !blockerText.isEmpty {
+        blockerContextField(label: "Blocker", text: blockerText, tone: appearance.ink)
+      }
+
+      if let supervisorTriedSummary {
+        blockerContextField(label: "Supervisor tried", text: supervisorTriedSummary, tone: appearance.inkSecondary)
+      }
+
       if let rec = blocker.recommendedAction, !rec.isEmpty {
-        HStack(alignment: .top, spacing: 4) {
-          Image(systemName: "arrow.turn.down.right")
-            .font(.system(size: 9.5))
-            .foregroundStyle(appearance.muted)
-            .padding(.top, 2)
-          Text(rec)
-            .font(.system(size: 11))
-            .foregroundStyle(appearance.muted)
-            .fixedSize(horizontal: false, vertical: true)
-        }
+        blockerContextField(label: "Next step", text: rec, tone: appearance.muted)
       }
+
       HStack(spacing: 6) {
         if let url = blocker.githubURL, let ref = blocker.shortPrRef {
           Button {
@@ -2529,8 +2672,14 @@ struct ProjectDetailInspectorView: View {
           .controlSize(.mini)
         }
         if let tk = blocker.threadKey {
-          Button("Open Chat") {
+          Button(showNeutralInspectLabel ? "Inspect" : "Open Chat") {
             onOpenThread(tk)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+        } else if showNeutralInspectLabel && blocker.githubURL == nil {
+          Button("Inspect") {
+            onOpenProject(item.name)
           }
           .buttonStyle(.bordered)
           .controlSize(.mini)
@@ -2548,29 +2697,27 @@ struct ProjectDetailInspectorView: View {
           .buttonStyle(.bordered)
           .controlSize(.mini)
         }
-        if !isRecovering {
-          if blocker.needsOwnerUnblock {
+        if showProminentUnblock {
+          Button("Ask Supervisor to Unblock") {
+            let detail = blockerText.map { " (\($0))" } ?? ""
+            sendCharterPromptToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.mini)
+        } else if !isRecovering && !isModelErr {
+          Menu {
             Button("Ask Supervisor to Unblock") {
-              let detail = blocker.reason.map { " (\($0))" } ?? ""
+              let detail = blockerText.map { " (\($0))" } ?? ""
               sendCharterPromptToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-          } else {
-            Menu {
-              Button("Ask Supervisor to Unblock") {
-                let detail = blocker.reason.map { " (\($0))" } ?? ""
-                sendCharterPromptToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
-              }
-            } label: {
-              Image(systemName: "ellipsis.circle")
-                .font(.system(size: 12))
-                .foregroundStyle(appearance.muted)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("More recovery options")
+          } label: {
+            Image(systemName: "ellipsis.circle")
+              .font(.system(size: 12))
+              .foregroundStyle(appearance.muted)
           }
+          .menuStyle(.borderlessButton)
+          .fixedSize()
+          .help("More recovery options")
         }
       }
     }

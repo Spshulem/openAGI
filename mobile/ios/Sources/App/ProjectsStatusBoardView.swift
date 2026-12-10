@@ -105,6 +105,30 @@ struct ProjectBoardDecision: Identifiable, Equatable, Sendable {
     let title: String
     let threadKey: String?
     let kind: String?
+    let body: String?
+    let goal: String?
+    let recommendation: String?
+    let options: [String]?
+
+    init(
+        id: String,
+        title: String,
+        threadKey: String? = nil,
+        kind: String? = nil,
+        body: String? = nil,
+        goal: String? = nil,
+        recommendation: String? = nil,
+        options: [String]? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.threadKey = threadKey
+        self.kind = kind
+        self.body = body
+        self.goal = goal
+        self.recommendation = recommendation
+        self.options = options
+    }
 }
 
 struct ProjectBoardItem: Identifiable, Equatable, Sendable {
@@ -281,10 +305,18 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 if charter.metrics.contains(where: { $0.lowercased().contains(trimmed) }) { return true }
                 if charter.successCriteria.contains(where: { $0.lowercased().contains(trimmed) }) { return true }
             }
-            if item.decisions.contains(where: { $0.title.lowercased().contains(trimmed) }) { return true }
+            if item.decisions.contains(where: { d in
+                d.title.lowercased().contains(trimmed)
+                    || (d.goal?.lowercased().contains(trimmed) ?? false)
+                    || (d.body?.lowercased().contains(trimmed) ?? false)
+                    || (d.recommendation?.lowercased().contains(trimmed) ?? false)
+            }) { return true }
             if item.blockedItems.contains(where: { b in
                 b.title.lowercased().contains(trimmed)
                     || (b.reason?.lowercased().contains(trimmed) ?? false)
+                    || (b.blockerDetail?.lowercased().contains(trimmed) ?? false)
+                    || (b.goal?.lowercased().contains(trimmed) ?? false)
+                    || (b.supervisorTried?.lowercased().contains(trimmed) ?? false)
                     || (b.prRef?.lowercased().contains(trimmed) ?? false)
             }) { return true }
             if item.waitingCiItems.contains(where: { ci in
@@ -356,6 +388,24 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         return lower.contains("needs direction") || lower.contains("confirm 100% done") || lower.hasPrefix("no active agent")
     }
 
+    static func isGenericHubCountReason(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.range(of: #"^\d+\s+decisions?\s+waiting\s+on\s+you$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if lower.range(of: #"^\d+\s+blocked\s+sessions?\s+needs?\s+unblocking$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if lower.range(of: #"^\d+\s+blockers?\s+needs?\s+attention$"#, options: .regularExpression) != nil {
+            return true
+        }
+        let segments = lower.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !segments.isEmpty else { return false }
+        let segmentPattern = #"^\d+\s+(running|waiting\s+on\s+ci|agent\s+work|auto-recovering|auto\s+recovering|agents?\s+actively\s+running|checks?\s+waiting\s+on\s+ci|ci|prs?|blocked|decisions?)$"#
+        return segments.allSatisfy { !$0.isEmpty && $0.range(of: segmentPattern, options: .regularExpression) != nil }
+    }
+
     static func synthesizeStageReason(
         explicitReason: String?,
         stage: ProjectBoardStage,
@@ -371,32 +421,37 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         blockedCount: Int,
         headline: String?
     ) -> String {
+        let cleanedExplicit = nonEmpty(explicitReason)
+        let isSpecificExplicit: Bool = {
+            guard let text = cleanedExplicit else { return false }
+            if isLegacyQuietDirectionReason(text) { return false }
+            if isGenericHubCountReason(text) { return false }
+            return true
+        }()
+
         if stage == .idle {
-            if let explicit = nonEmpty(explicitReason), !isLegacyQuietDirectionReason(explicit) {
-                return explicit
+            if isSpecificExplicit, let text = cleanedExplicit {
+                return text
             }
             return "Quiet — no active agents or open questions"
         }
-        if let explicit = nonEmpty(explicitReason), !(stage == .movingForward && isLegacyQuietDirectionReason(explicit)) {
-            return explicit
+        if isSpecificExplicit, let text = cleanedExplicit {
+            return text
         }
         if let firstDecision = decisions.first {
             return firstDecision.title
         }
         if let firstOwnerBlock = blockedItems.first(where: { !$0.isAutoRecovering }) {
-            let detail = nonEmpty(firstOwnerBlock.reason) ?? firstOwnerBlock.title
+            let detail = nonEmpty(firstOwnerBlock.blockerDetail) ?? nonEmpty(firstOwnerBlock.reason) ?? firstOwnerBlock.title
             return "Blocked: \(detail)"
         }
-        if blockedCount > 0 {
-            return "\(blockedCount) blocker\(blockedCount == 1 ? "" : "s") need attention"
-        }
-        if runningCount > 0 {
-            if let goal = nonEmpty(activeGoal) { return goal }
-            return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
+        if runningCount > 0, let goal = nonEmpty(activeGoal) {
+            return goal
         }
         if let firstAuto = blockedItems.first(where: \.isAutoRecovering) {
             let badge = firstAuto.autoRecoveryBadgeLabel ?? "Auto-recovering"
-            return "\(badge) · \(firstAuto.title)"
+            let detail = nonEmpty(firstAuto.blockerDetail) ?? firstAuto.title
+            return "\(badge) · \(detail)"
         }
         if let firstCI = waitingCiItems.first {
             if let ref = firstCI.shortPrRef {
@@ -404,8 +459,8 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             }
             return "Waiting on CI · \(firstCI.title)"
         }
-        if waitingCiCount > 0 {
-            return "\(waitingCiCount) check\(waitingCiCount == 1 ? "" : "s") waiting on CI"
+        if let goal = nonEmpty(activeGoal) {
+            return goal
         }
         if stage == .done {
             return approvedDone ? "Confirmed 100% done" : "Done"
@@ -413,8 +468,20 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         if let firstPR = openPrs.first {
             return "Open PR · \(firstPR.label)"
         }
-        if let h = nonEmpty(headline), !h.lowercased().hasPrefix("quiet") {
+        if let h = nonEmpty(headline), !h.lowercased().hasPrefix("quiet"), !isGenericHubCountReason(h) {
             return h
+        }
+        if let fallbackExplicit = cleanedExplicit, !isLegacyQuietDirectionReason(fallbackExplicit) {
+            return fallbackExplicit
+        }
+        if blockedCount > 0 {
+            return "\(blockedCount) blocker\(blockedCount == 1 ? "" : "s") need attention"
+        }
+        if runningCount > 0 {
+            return "\(runningCount) agent\(runningCount == 1 ? "" : "s") actively running"
+        }
+        if waitingCiCount > 0 {
+            return "\(waitingCiCount) check\(waitingCiCount == 1 ? "" : "s") waiting on CI"
         }
         return "Quiet — no active agents or open questions"
     }
@@ -456,6 +523,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var seenPRKeys: Set<String> = []
             var blockedItems: [FleetPortfolioBlockedItem] = []
             var seenBlockedKeys: Set<String> = []
+            var hasHubBlockedItemsField: Bool = false
             var waitingCiItems: [FleetPortfolioWaitingCIItem] = []
             var seenWaitingCiKeys: Set<String> = []
             var activeWork: [FleetPortfolioActiveWork] = []
@@ -483,7 +551,16 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 }
             }
 
-            mutating func addDecision(id: String, title: String, threadKey: String?, kind: String?) {
+            mutating func addDecision(
+                id: String,
+                title: String,
+                threadKey: String?,
+                kind: String?,
+                body: String? = nil,
+                goal: String? = nil,
+                recommendation: String? = nil,
+                options: [String]? = nil
+            ) {
                 let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleanID.isEmpty, seenDecisionIDs.insert(cleanID).inserted else { return }
@@ -491,7 +568,11 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                     id: cleanID,
                     title: cleanTitle.isEmpty ? "Needs your decision" : cleanTitle,
                     threadKey: threadKey,
-                    kind: kind
+                    kind: kind,
+                    body: ProjectStatusBoardSnapshot.nonEmpty(body),
+                    goal: ProjectStatusBoardSnapshot.nonEmpty(goal),
+                    recommendation: ProjectStatusBoardSnapshot.nonEmpty(recommendation),
+                    options: options
                 ))
             }
 
@@ -627,14 +708,26 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 }
 
                 for q in proj.openQuestions {
-                    draft.addDecision(id: q.id, title: q.title, threadKey: q.threadKey, kind: q.kind)
+                    draft.addDecision(
+                        id: q.id,
+                        title: q.title,
+                        threadKey: q.threadKey,
+                        kind: q.kind,
+                        body: q.body,
+                        goal: q.goal,
+                        recommendation: q.recommendation,
+                        options: q.options
+                    )
                     if let prRef = nonEmpty(q.prRef) {
                         draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil, threadKey: q.threadKey)
                     }
                 }
 
-                for blocker in proj.blockedItems ?? [] {
-                    draft.addBlockedItem(blocker)
+                if let explicitBlockedItems = proj.blockedItems {
+                    draft.hasHubBlockedItemsField = true
+                    for blocker in explicitBlockedItems {
+                        draft.addBlockedItem(blocker)
+                    }
                 }
 
                 for ciItem in proj.waitingCiItems ?? [] {
@@ -649,7 +742,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                     if draft.nextAction == nil, let n = nonEmpty(work.nextAction) {
                         draft.nextAction = n
                     }
-                    if let blocker = nonEmpty(work.blocker) {
+                    if let blocker = nonEmpty(work.blocker), !draft.hasHubBlockedItemsField {
                         draft.addBlockedItem(FleetPortfolioBlockedItem(
                             threadKey: work.ownerThreadKey,
                             title: nonEmpty(work.goal) ?? "Active goal blocked",
@@ -657,8 +750,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                             prUrl: nil,
                             state: "blocked",
                             reason: blocker,
-                            recommendedAction: "Inspect blocker or ask Supervisor to unblock",
-                            lastActivityAt: nil
+                            recommendedAction: nil,
+                            lastActivityAt: nil,
+                            goal: nonEmpty(work.goal)
                         ))
                     }
                     if let prRef = nonEmpty(work.prRef) {
@@ -688,7 +782,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                 ciState: pr.ciStatus ?? "PENDING",
                                 lastActivityAt: nil
                             ))
-                        } else if ProjectBoardItem.isFailingCIState(pr.ciStatus), proj.counts.blocked == nil, (proj.blockedItems ?? []).isEmpty {
+                        } else if ProjectBoardItem.isFailingCIState(pr.ciStatus), !draft.hasHubBlockedItemsField, proj.counts.blocked == nil, (proj.blockedItems ?? []).isEmpty {
                             draft.addBlockedItem(FleetPortfolioBlockedItem(
                                 threadKey: pr.threadKey,
                                 title: nonEmpty(pr.title) ?? pr.shortRef ?? "PR CI Failing",
@@ -696,7 +790,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                 prUrl: pr.url,
                                 state: "ci-failed",
                                 reason: "CI failing on \(pr.shortRef ?? "PR")",
-                                recommendedAction: "Inspect failing CI checks or ask Supervisor to fix",
+                                recommendedAction: "Inspect failing CI checks",
                                 lastActivityAt: nil
                             ))
                         }
@@ -723,7 +817,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                             ciState: "PENDING",
                             lastActivityAt: th.lastActivityAt
                         ))
-                    } else if ProjectBoardItem.isRealBlockedThreadState(th.state), !th.muted, (proj.blockedItems ?? []).isEmpty {
+                    } else if ProjectBoardItem.isRealBlockedThreadState(th.state), !th.muted, !draft.hasHubBlockedItemsField, (proj.blockedItems ?? []).isEmpty {
                         draft.addBlockedItem(FleetPortfolioBlockedItem(
                             threadKey: th.key,
                             title: nonEmpty(th.title) ?? th.key,
@@ -731,7 +825,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                             prUrl: nil,
                             state: th.state,
                             reason: nonEmpty(th.reason) ?? "Session \(th.state ?? "blocked")",
-                            recommendedAction: "Inspect session or ask Supervisor to unblock",
+                            recommendedAction: nil,
                             lastActivityAt: th.lastActivityAt
                         ))
                     }
@@ -874,7 +968,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                             ciState: thread.pr?.ci?.state ?? "PENDING",
                             lastActivityAt: nil
                         ))
-                    } else if ProjectBoardItem.isRealBlockedThreadState(st) {
+                    } else if ProjectBoardItem.isRealBlockedThreadState(st), !draft.hasHubBlockedItemsField, draft.blockedItems.isEmpty {
                         draft.addBlockedItem(FleetPortfolioBlockedItem(
                             threadKey: thread.key,
                             title: threadTitle.isEmpty ? thread.key : threadTitle,
@@ -882,7 +976,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                             prUrl: thread.pr?.url,
                             state: thread.state,
                             reason: nonEmpty(thread.reason) ?? "Session \(thread.state ?? "blocked")",
-                            recommendedAction: "Inspect session or ask Supervisor to unblock",
+                            recommendedAction: nil,
                             lastActivityAt: nil
                         ))
                     }
@@ -912,7 +1006,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                     ciState: pr.ci?.state ?? "PENDING",
                                     lastActivityAt: nil
                                 ))
-                            } else if ProjectBoardItem.isFailingCIState(pr.ci?.state), draft.explicitBlockedCount == nil, draft.blockedItems.isEmpty {
+                            } else if ProjectBoardItem.isFailingCIState(pr.ci?.state), !draft.hasHubBlockedItemsField, draft.explicitBlockedCount == nil, draft.blockedItems.isEmpty {
                                 draft.addBlockedItem(FleetPortfolioBlockedItem(
                                     threadKey: thread.key,
                                     title: nonEmpty(pr.title) ?? threadTitle,
@@ -920,7 +1014,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                                     prUrl: pr.url,
                                     state: "ci-failed",
                                     reason: "CI failing on \(pr.ref ?? "PR")",
-                                    recommendedAction: "Inspect failing CI check or ask Supervisor to fix",
+                                    recommendedAction: "Inspect failing CI check",
                                     lastActivityAt: nil
                                 ))
                             }
@@ -2152,7 +2246,9 @@ struct ProjectDetailSheet: View {
     // MARK: - Pending Decisions
 
     private var pendingDecisionsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let decisionByID = Dictionary(item.decisions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+        return VStack(alignment: .leading, spacing: 8) {
             sectionHeader(
                 title: "Pending Decisions (\(liveCardsForProject.count + orphanedDecisions.count))",
                 icon: "exclamationmark.circle.fill",
@@ -2160,223 +2256,50 @@ struct ProjectDetailSheet: View {
             )
 
             ForEach(liveCardsForProject) { card in
-                liveDecisionCard(card)
+                let matchedDecision = decisionByID[card.questionId ?? card.id] ?? decisionByID[card.id]
+                ProjectInlineDecisionCardView(
+                    card: card,
+                    portfolioDecision: matchedDecision,
+                    isBusy: busyCardIDs.contains(card.id),
+                    onExecuteAction: { action in
+                        Task { await executeCardAction(card: card, action: action) }
+                    },
+                    onAnswerOption: { option in
+                        Task { await executeCardOption(card: card, option: option) }
+                    },
+                    onSendReply: { reply in
+                        await sendCardReply(card: card, reply: reply)
+                    },
+                    onDismiss: {
+                        Task { await dismissCard(card: card) }
+                    },
+                    onOpenNeedsYou: {
+                        onOpenNeedsYou(card.questionId ?? card.id, card.threadKey)
+                    },
+                    onOpenThread: onOpenThread
+                )
             }
 
             ForEach(orphanedDecisions) { decision in
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(decision.title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Theme.ink)
-                    HStack(spacing: 8) {
-                        Button("Review in #needs-you") {
-                            onOpenNeedsYou(decision.id, decision.threadKey)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.caution)
-                        .buttonStyle(.plain)
-
-                        if let tk = decision.threadKey, !tk.isEmpty {
-                            Button("Open Chat") {
-                                onOpenThread(tk)
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(accentPalette.color)
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                        .strokeBorder(Theme.caution.opacity(0.3), lineWidth: Theme.hairlineWidth)
+                ProjectOrphanedDecisionCardView(
+                    decision: decision,
+                    isBusy: busyCardIDs.contains(decision.id),
+                    onAnswerOption: { option in
+                        Task { await answerOrphanedDecision(decision: decision, option: option) }
+                    },
+                    onSendReply: { reply in
+                        await replyToOrphanedDecision(decision: decision, reply: reply)
+                    },
+                    onDismiss: {
+                        Task { await dismissOrphanedDecision(decision: decision) }
+                    },
+                    onOpenNeedsYou: {
+                        onOpenNeedsYou(decision.id, decision.threadKey)
+                    },
+                    onOpenThread: onOpenThread
                 )
             }
         }
-    }
-
-    private static let genericCardTitles: Set<String> = [
-        "approve deployment & qa",
-        "approve staging deployment",
-        "authorize the production release",
-        "sign in to the requested portals",
-        "sign in to the publisher portals",
-        "review this decision",
-        "needs your decision"
-    ]
-
-    private static let boilerplateCardFacts: Set<String> = [
-        "the agent is waiting for your answer before it can continue.",
-        "the session is waiting for your authorization before it can continue."
-    ]
-
-    private func liveDecisionCard(_ card: SupervisorCard) -> some View {
-        let isBusy = busyCardIDs.contains(card.id)
-        let title: String = {
-            let cleanHeadline = card.headline.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanHeadline.isEmpty, !Self.genericCardTitles.contains(cleanHeadline.lowercased()) {
-                return cleanHeadline
-            }
-            return card.decisionHeadline ?? card.headline
-        }()
-        let goalText: String? = {
-            let g = card.brief?.context?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let g, !g.isEmpty, g.lowercased() != title.lowercased() { return g }
-            return nil
-        }()
-        let whyText: String? = {
-            let candidates: [String?] = [
-                card.summary,
-                card.brief?.currentState,
-                card.brief?.whatChanged,
-                card.brief?.blocked,
-                card.decisionFact
-            ]
-            for raw in candidates {
-                if let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !clean.isEmpty,
-                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
-                   clean.lowercased() != (goalText ?? "").lowercased() {
-                    return clean
-                }
-            }
-            return nil
-        }()
-        let decisionText: String? = {
-            let d = card.brief?.decision?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let d, !d.isEmpty, d.lowercased() != (whyText ?? "").lowercased() { return d }
-            return nil
-        }()
-        let prLink: (label: String, url: URL)? = {
-            if let rawUrl = card.prUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawUrl.isEmpty,
-               let url = URL(string: rawUrl) {
-                if let ref = card.prRef, let idx = ref.lastIndex(of: "#") {
-                    return ("PR \(ref[idx...])", url)
-                }
-                return ("View PR", url)
-            }
-            return nil
-        }()
-        let quickAction: SupervisorCardAction? = {
-            if let primary = card.primaryAction, !primary.destructive, primary.requiresInput != true {
-                return primary
-            }
-            return nil
-        }()
-
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Theme.ink)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let prLink {
-                Link(destination: prLink.url) {
-                    HStack(spacing: 4) {
-                        Text(prLink.label)
-                            .font(.caption2.monospaced().weight(.semibold))
-                        Image(systemName: "arrow.up.right")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .foregroundStyle(accentPalette.color)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(accentPalette.color.opacity(0.12), in: Capsule())
-                }
-            }
-
-            if let goalText {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("GOAL")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.muted)
-                    Text(goalText)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if let whyText {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("WHY IT NEEDS YOU")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.muted)
-                    Text(whyText)
-                        .font(.caption)
-                        .foregroundStyle(Theme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if let decisionText {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("DECISION")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.muted)
-                    Text(decisionText)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if let action = quickAction {
-                Button {
-                    Task { await executeCardAction(card: card, action: action) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isBusy {
-                            ProgressView().controlSize(.mini)
-                        }
-                        Text(action.label)
-                            .font(.caption.weight(.semibold))
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(accentPalette.onAccentColor)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(accentPalette.color, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    onOpenNeedsYou(card.questionId ?? card.id, card.threadKey)
-                } label: {
-                    Text("Full Review & Options")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.caution)
-                }
-                .buttonStyle(.plain)
-
-                if let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
-                    Button {
-                        onOpenThread(tk)
-                    } label: {
-                        Text("Open Chat")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Theme.ink)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.caution.opacity(0.32), lineWidth: Theme.hairlineWidth)
-        )
     }
 
     private func executeCardAction(card: SupervisorCard, action: SupervisorCardAction) async {
@@ -2388,7 +2311,7 @@ struct ProjectDetailSheet: View {
                 id: card.id,
                 op: action.op,
                 value: action.value,
-                confirmed: false
+                confirmed: action.destructive
             )
             if let fresh = result.state {
                 model.latestFleetState = fresh
@@ -2399,7 +2322,150 @@ struct ProjectDetailSheet: View {
             model.bumpFleetGeneration()
             actionFeedback = "Sent \"\(action.label)\" ✓"
         } catch {
-            actionFeedback = "Couldn't send action — tap Review to answer in #needs-you."
+            actionFeedback = "Couldn't send action — tap Full Review to answer in #needs-you."
+        }
+    }
+
+    private func executeCardOption(card: SupervisorCard, option: String) async {
+        guard !busyCardIDs.contains(card.id) else { return }
+        busyCardIDs.insert(card.id)
+        defer { busyCardIDs.remove(card.id) }
+        do {
+            if let qid = card.questionId, !qid.isEmpty {
+                let result = try await model.client.fleetAnswer(questionID: qid, answer: option)
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            } else {
+                let result = try await model.client.fleetActCard(
+                    id: card.id,
+                    op: "answer",
+                    value: option,
+                    confirmed: false
+                )
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Sent \"\(option)\" ✓"
+        } catch {
+            actionFeedback = "Couldn't send answer — tap Full Review to answer in #needs-you."
+        }
+    }
+
+    private func sendCardReply(card: SupervisorCard, reply: String) async -> Bool {
+        guard !busyCardIDs.contains(card.id) else { return false }
+        busyCardIDs.insert(card.id)
+        defer { busyCardIDs.remove(card.id) }
+        do {
+            if let qid = card.questionId, !qid.isEmpty {
+                let result = try await model.client.fleetReply(questionID: qid, reply: reply)
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            } else if let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
+                let result = try await model.client.fleetSendMessage(threadKey: tk, message: reply)
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            } else {
+                let result = try await model.client.fleetActCard(id: card.id, op: "reply", value: reply)
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Reply sent ✓"
+            return true
+        } catch {
+            actionFeedback = "Couldn't send reply — try again or open #needs-you."
+            return false
+        }
+    }
+
+    private func dismissCard(card: SupervisorCard) async {
+        guard !busyCardIDs.contains(card.id) else { return }
+        busyCardIDs.insert(card.id)
+        defer { busyCardIDs.remove(card.id) }
+        do {
+            if let qid = card.questionId, !qid.isEmpty {
+                let result = try await model.client.fleetDismiss(questionID: qid)
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            } else {
+                let result = try await model.client.fleetActCard(id: card.id, op: "dismiss")
+                if let fresh = result.state {
+                    model.latestFleetState = fresh
+                }
+            }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Dismissed ✓"
+        } catch {
+            actionFeedback = "Couldn't dismiss — try again."
+        }
+    }
+
+    private func answerOrphanedDecision(decision: ProjectBoardDecision, option: String) async {
+        guard !busyCardIDs.contains(decision.id) else { return }
+        busyCardIDs.insert(decision.id)
+        defer { busyCardIDs.remove(decision.id) }
+        do {
+            let result = try await model.client.fleetAnswer(questionID: decision.id, answer: option)
+            if let fresh = result.state { model.latestFleetState = fresh }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Sent \"\(option)\" ✓"
+        } catch {
+            actionFeedback = "Couldn't send answer — open #needs-you."
+        }
+    }
+
+    private func replyToOrphanedDecision(decision: ProjectBoardDecision, reply: String) async -> Bool {
+        guard !busyCardIDs.contains(decision.id) else { return false }
+        busyCardIDs.insert(decision.id)
+        defer { busyCardIDs.remove(decision.id) }
+        do {
+            let result = try await model.client.fleetReply(questionID: decision.id, reply: reply)
+            if let fresh = result.state { model.latestFleetState = fresh }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Reply sent ✓"
+            return true
+        } catch {
+            actionFeedback = "Couldn't send reply — open #needs-you."
+            return false
+        }
+    }
+
+    private func dismissOrphanedDecision(decision: ProjectBoardDecision) async {
+        guard !busyCardIDs.contains(decision.id) else { return }
+        busyCardIDs.insert(decision.id)
+        defer { busyCardIDs.remove(decision.id) }
+        do {
+            let result = try await model.client.fleetDismiss(questionID: decision.id)
+            if let fresh = result.state { model.latestFleetState = fresh }
+            async let p: Void = model.refreshPortfolio(force: true)
+            async let f: Void = model.refreshFleet(force: true)
+            _ = await (p, f)
+            model.bumpFleetGeneration()
+            actionFeedback = "Dismissed ✓"
+        } catch {
+            actionFeedback = "Couldn't dismiss decision."
         }
     }
 
@@ -2487,13 +2553,55 @@ struct ProjectDetailSheet: View {
         .accessibilityIdentifier("project-detail-quiet-bar")
     }
 
+    private static func retryETALabel(from iso: String?, now: Date = Date()) -> String? {
+        guard let iso, !iso.isEmpty, let date = CachedISO8601Parser.parse(iso) else { return nil }
+        let seconds = Int(date.timeIntervalSince(now).rounded())
+        if seconds <= 10 { return "shortly" }
+        if seconds < 60 { return "in \(seconds)s" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "in \(minutes)m" }
+        let hours = minutes / 60
+        let remMinutes = minutes % 60
+        return remMinutes > 0 ? "in \(hours)h \(remMinutes)m" : "in \(hours)h"
+    }
+
+    private func blockerContextField(label: String, text: String, tone: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label.uppercased())
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(Theme.muted)
+                .tracking(0.3)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(tone)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private func blockedItemCard(_ blocker: FleetPortfolioBlockedItem) -> some View {
         let isRecovering = blocker.isAutoRecovering
         let isModelErr = blocker.isModelOrCapacityError
         let cardTint: Color = isRecovering ? accentPalette.color : Theme.alert
         let threadCtx = blocker.threadKey.map { " (thread \($0))" } ?? ""
+        let blockerText = blocker.blockerDetail ?? blocker.reason
+        let retryETA = Self.retryETALabel(from: blocker.nextRetryAt)
+        let supervisorTriedSummary: String? = {
+            var parts: [String] = []
+            if let tried = blocker.supervisorTried, !tried.isEmpty {
+                parts.append(tried)
+            }
+            if let attempts = blocker.attempts, attempts > 0 {
+                parts.append("\(attempts) attempt\(attempts == 1 ? "" : "s")")
+            }
+            if let eta = retryETA {
+                parts.append("next retry \(eta)")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }()
+        let showProminentUnblock = !isRecovering && blocker.needsOwnerUnblock && !isModelErr
+        let showNeutralInspectLabel = !isRecovering && !blocker.needsOwnerUnblock && !isModelErr
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 6) {
                 Text(blocker.title)
                     .font(.subheadline.weight(.semibold))
@@ -2524,24 +2632,20 @@ struct ProjectDetailSheet: View {
                 }
             }
 
-            if let reason = blocker.reason, !reason.isEmpty {
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(Theme.ink.opacity(0.86))
-                    .fixedSize(horizontal: false, vertical: true)
+            if let goal = blocker.goal, !goal.isEmpty {
+                blockerContextField(label: "Goal", text: goal, tone: Theme.ink.opacity(0.84))
+            }
+
+            if let blockerText, !blockerText.isEmpty {
+                blockerContextField(label: "Blocker", text: blockerText, tone: Theme.ink)
+            }
+
+            if let supervisorTriedSummary {
+                blockerContextField(label: "Supervisor tried", text: supervisorTriedSummary, tone: Theme.ink.opacity(0.84))
             }
 
             if let rec = blocker.recommendedAction, !rec.isEmpty {
-                HStack(alignment: .top, spacing: 5) {
-                    Image(systemName: "arrow.turn.down.right")
-                        .font(.caption2)
-                        .foregroundStyle(Theme.muted)
-                        .padding(.top, 2)
-                    Text(rec)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                blockerContextField(label: "Next step", text: rec, tone: Theme.muted)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -2568,7 +2672,20 @@ struct ProjectDetailSheet: View {
                         Button {
                             onOpenThread(tk)
                         } label: {
-                            Text("Open Chat")
+                            Text(showNeutralInspectLabel ? "Inspect" : "Open Chat")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Theme.surfaceFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else if showNeutralInspectLabel && blocker.githubURL == nil {
+                        Button {
+                            onOpenProject(item.name)
+                        } label: {
+                            Text("Inspect")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.ink)
                                 .padding(.horizontal, 9)
@@ -2608,36 +2725,34 @@ struct ProjectDetailSheet: View {
                         .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    if !isRecovering {
-                        if blocker.needsOwnerUnblock {
-                            Button {
-                                let detail = blocker.reason.map { " (\($0))" } ?? ""
-                                sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
-                            } label: {
-                                Text("Ask Supervisor to Unblock")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(accentPalette.onAccentColor)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(accentPalette.color, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                        } else {
-                            Menu {
-                                Button("Ask Supervisor to Unblock") {
-                                    let detail = blocker.reason.map { " (\($0))" } ?? ""
-                                    sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.muted)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
+                    if showProminentUnblock {
+                        Button {
+                            let detail = blockerText.map { " (\($0))" } ?? ""
+                            sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+                        } label: {
+                            Text("Ask Supervisor to Unblock")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentPalette.onAccentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(accentPalette.color, in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else if !isRecovering && !isModelErr {
+                        Menu {
+                            Button("Ask Supervisor to Unblock") {
+                                let detail = blockerText.map { " (\($0))" } ?? ""
+                                sendToSupervisor("Unblock \"\(blocker.title)\"\(detail) on #\(item.name) and report back once it is moving.")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -2936,6 +3051,772 @@ struct ProjectDetailSheet: View {
         switch (ciStatus ?? "").lowercased() {
         case "passing", "success", "green": return accentPalette.color
         default: return Theme.muted
+        }
+    }
+}
+
+// MARK: - Inline Actionable Decision Cards (iOS Parity with Mac)
+
+private struct ProjectInlineDecisionCardView: View {
+    let card: SupervisorCard
+    let portfolioDecision: ProjectBoardDecision?
+    let isBusy: Bool
+    let onExecuteAction: (SupervisorCardAction) -> Void
+    let onAnswerOption: (String) -> Void
+    let onSendReply: (String) async -> Bool
+    let onDismiss: () -> Void
+    let onOpenNeedsYou: () -> Void
+    let onOpenThread: (String) -> Void
+
+    @Environment(\.themeAccentPalette) private var accentPalette
+
+    @State private var showFullDetails = false
+    @State private var showReplyBox = false
+    @State private var replyPromptHint: String? = nil
+    @State private var replyDraft = ""
+    @State private var sendingReply = false
+
+    private static let genericCardTitles: Set<String> = [
+        "approve deployment & qa",
+        "approve staging deployment",
+        "authorize the production release",
+        "sign in to the requested portals",
+        "sign in to the publisher portals",
+        "review this decision",
+        "needs your decision",
+        "needs your call",
+        "approval needed"
+    ]
+
+    private static let boilerplateCardFacts: Set<String> = [
+        "the agent is waiting for your answer before it can continue.",
+        "the session is waiting for your authorization before it can continue."
+    ]
+
+    private static func clean(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func isDuplicate(_ candidate: String, of existing: [String]) -> Bool {
+        let norm = candidate.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !norm.isEmpty else { return true }
+        for other in existing {
+            let otherNorm = other.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if norm == otherNorm || otherNorm.contains(norm) || norm.contains(otherNorm) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var effectiveBusy: Bool {
+        isBusy || sendingReply
+    }
+
+    private var allActions: [SupervisorCardAction] {
+        var seen: Set<String> = []
+        var result: [SupervisorCardAction] = []
+        let raw = [card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions
+        for action in raw {
+            let op = action.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let label = action.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty, op != "defer", op != "dismiss" else { continue }
+            let key = "\(op)::\(action.value ?? label)".lowercased()
+            if seen.insert(key).inserted {
+                result.append(action)
+            }
+        }
+        return result
+    }
+
+    private var fallbackOptions: [String] {
+        let raw = card.options.isEmpty ? (portfolioDecision?.options ?? []) : card.options
+        return raw
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                let lower = $0.lowercased()
+                return !lower.isEmpty && lower != "dismiss" && lower != "open thread"
+            }
+    }
+
+    private var prLink: (label: String, url: URL)? {
+        if let rawUrl = Self.clean(card.prUrl), let url = URL(string: rawUrl) {
+            if let ref = card.prRef, let idx = ref.lastIndex(of: "#") {
+                return ("PR \(ref[idx...])", url)
+            }
+            return ("View PR", url)
+        }
+        if let url = GitHubPRLink.url(fromRef: card.prRef, fallbackRepo: card.repo, explicitURL: card.prUrl) {
+            if let ref = card.prRef, let idx = ref.lastIndex(of: "#") {
+                return ("PR \(ref[idx...])", url)
+            }
+            return ("View PR", url)
+        }
+        return nil
+    }
+
+    private var ciDotColor: Color? {
+        guard let ci = Self.clean(card.ciState)?.lowercased() else { return nil }
+        if ci.contains("fail") || ci.contains("err") || ci == "red" { return Theme.alert }
+        if ci.contains("pass") || ci.contains("success") || ci == "green" { return Color.green }
+        return Color(red: 0.34, green: 0.65, blue: 1.0)
+    }
+
+    var body: some View {
+        let title: String = {
+            if let cleanHeadline = Self.clean(card.headline), !Self.genericCardTitles.contains(cleanHeadline.lowercased()) {
+                return cleanHeadline
+            }
+            return Self.clean(card.decisionHeadline) ?? Self.clean(card.headline) ?? "Needs decision"
+        }()
+
+        var seenTexts: [String] = [title]
+        let goalText: String? = {
+            for raw in [card.brief?.context, card.decisionView?.goal.text, portfolioDecision?.goal] {
+                if let clean = Self.clean(raw),
+                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
+                   !Self.isDuplicate(clean, of: seenTexts) {
+                    seenTexts.append(clean)
+                    return clean
+                }
+            }
+            return nil
+        }()
+
+        let whyText: String? = {
+            let candidates: [String?] = [
+                card.summary,
+                card.brief?.currentState,
+                card.brief?.whatChanged,
+                card.brief?.blocked,
+                card.decisionFact,
+                portfolioDecision?.body
+            ]
+            for raw in candidates {
+                if let clean = Self.clean(raw),
+                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
+                   !Self.isDuplicate(clean, of: seenTexts) {
+                    seenTexts.append(clean)
+                    return clean
+                }
+            }
+            return nil
+        }()
+
+        let decisionText: String? = {
+            for raw in [card.brief?.decision, card.decisionView?.decision.question] {
+                if let clean = Self.clean(raw),
+                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
+                   !Self.isDuplicate(clean, of: seenTexts) {
+                    seenTexts.append(clean)
+                    return clean
+                }
+            }
+            return nil
+        }()
+
+        let decisionViewRecommendation: String? = {
+            guard let rec = card.decisionView?.recommendation, !rec.unknown else { return nil }
+            let parts = [Self.clean(rec.label) ?? Self.clean(rec.option), Self.clean(rec.why)].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " — ")
+        }()
+
+        let recommendationText: String? = {
+            for raw in [card.recommendation, decisionViewRecommendation, portfolioDecision?.recommendation] {
+                if let clean = Self.clean(raw),
+                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
+                   !Self.isDuplicate(clean, of: seenTexts) {
+                    seenTexts.append(clean)
+                    return clean
+                }
+            }
+            return nil
+        }()
+
+        let extraDetailsText: String? = {
+            var parts: [String] = []
+            if let details = Self.clean(card.brief?.details), !Self.isDuplicate(details, of: seenTexts) {
+                parts.append(details)
+            }
+            if let qBody = Self.clean(portfolioDecision?.body),
+               !Self.boilerplateCardFacts.contains(qBody.lowercased()),
+               !Self.isDuplicate(qBody, of: seenTexts + parts) {
+                parts.append(qBody)
+            }
+            if let agentSum = Self.clean(card.agentSummary), !Self.isDuplicate(agentSum, of: seenTexts + parts) {
+                parts.append(agentSum)
+            }
+            if let verified = Self.clean(card.brief?.verified), !Self.isDuplicate(verified, of: seenTexts + parts) {
+                parts.append("Verified: \(verified)")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        }()
+
+        let actions = allActions
+        let options = fallbackOptions
+
+        VStack(alignment: .leading, spacing: 8) {
+            // Header: Title + Age
+            HStack(alignment: .top, spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let noticed = card.noticedAt {
+                    let mins = max(0, Int(Date().timeIntervalSince(noticed) / 60))
+                    Text(RelativeTime.compact(minutes: mins))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+
+            // PR link with CI status indicator + Session title chip
+            if prLink != nil || Self.clean(card.sessionTitle) != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if let prLink {
+                            Link(destination: prLink.url) {
+                                HStack(spacing: 4) {
+                                    if let dotColor = ciDotColor {
+                                        Circle()
+                                            .fill(dotColor)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Text(prLink.label)
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                    if let ci = Self.clean(card.ciState) {
+                                        Text("· \(ci.lowercased())")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(ciDotColor ?? Theme.muted)
+                                    }
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Theme.surfaceFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if let sessionTitle = Self.clean(card.sessionTitle),
+                           let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
+                            Button {
+                                onOpenThread(tk)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "bubble.left.and.text.bubble.right")
+                                        .font(.system(size: 9))
+                                    Text(sessionTitle)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Theme.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                }
+            }
+
+            // Structured Decision Brief
+            if let goalText {
+                decisionField(label: "Goal", text: goalText, tone: Theme.muted)
+            }
+            if let whyText {
+                decisionField(label: "Why it needs you", text: whyText, tone: Theme.ink)
+            }
+            if let decisionText {
+                decisionField(label: "Decision", text: decisionText, tone: Theme.muted)
+            }
+            if let recommendationText {
+                decisionField(label: "Recommended", text: recommendationText, tone: accentPalette.color)
+            }
+
+            // Expandable Show full details
+            if let extraDetailsText {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showFullDetails.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showFullDetails ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                            Text(showFullDetails ? "Hide full details" : "Show full details")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(accentPalette.color)
+                    }
+                    .buttonStyle(.plain)
+
+                    if showFullDetails {
+                        Text(extraDetailsText)
+                            .font(.caption)
+                            .foregroundStyle(Theme.ink.opacity(0.86))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                            )
+                    }
+                }
+            }
+
+            // ALL Option Buttons (stacked full-width)
+            if !actions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(actions.prefix(4).enumerated()), id: \.offset) { idx, action in
+                        let isHighlighted = action.recommended || (idx == 0 && !actions.contains(where: \.recommended))
+                        let needsInput = NeedsYouInputDetector.requiresCustomInput(
+                            label: action.label,
+                            explicitFlag: action.requiresInput
+                        )
+                        Button {
+                            if needsInput {
+                                replyPromptHint = action.inputPrompt ?? "Enter details for \"\(action.label)\"…"
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    showReplyBox = true
+                                }
+                            } else {
+                                onExecuteAction(action)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if effectiveBusy && idx == 0 {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(action.label)
+                                    .font(.caption.weight(isHighlighted ? .semibold : .medium))
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                if needsInput {
+                                    Image(systemName: "text.bubble")
+                                        .font(.caption2)
+                                        .opacity(0.8)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle(
+                                action.destructive
+                                    ? Theme.alert
+                                    : (isHighlighted ? accentPalette.onAccentColor : Theme.ink)
+                            )
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(
+                                action.destructive
+                                    ? Theme.alert.opacity(0.13)
+                                    : (isHighlighted ? accentPalette.color : Theme.surfaceFill),
+                                in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                    .strokeBorder(
+                                        action.destructive
+                                            ? Theme.alert.opacity(0.35)
+                                            : (isHighlighted ? Color.clear : Theme.edge),
+                                        lineWidth: Theme.hairlineWidth
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(effectiveBusy)
+                    }
+                }
+            } else if !options.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(options.prefix(4).enumerated()), id: \.offset) { idx, option in
+                        let isPrimary = idx == 0
+                        let needsInput = option.lowercased() == "answer question"
+                            || NeedsYouInputDetector.requiresCustomInput(label: option)
+                        Button {
+                            if needsInput {
+                                replyPromptHint = "Enter details for \"\(option)\"…"
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    showReplyBox = true
+                                }
+                            } else {
+                                onAnswerOption(option)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(option)
+                                    .font(.caption.weight(isPrimary ? .semibold : .medium))
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                if needsInput {
+                                    Image(systemName: "text.bubble")
+                                        .font(.caption2)
+                                        .opacity(0.8)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle(isPrimary ? accentPalette.onAccentColor : Theme.ink)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(
+                                isPrimary ? accentPalette.color : Theme.surfaceFill,
+                                in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                    .strokeBorder(isPrimary ? Color.clear : Theme.edge, lineWidth: Theme.hairlineWidth)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(effectiveBusy)
+                    }
+                }
+            }
+
+            // Utility footer row: Reply · Open Chat · Full Review · Dismiss
+            HStack(spacing: 12) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        replyPromptHint = nil
+                        showReplyBox.toggle()
+                    }
+                } label: {
+                    Label(showReplyBox ? "Cancel" : "Reply", systemImage: showReplyBox ? "xmark" : "arrowshape.turn.up.left")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(showReplyBox ? accentPalette.color : Theme.ink)
+                }
+                .buttonStyle(.plain)
+                .disabled(effectiveBusy)
+
+                if let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
+                    Button {
+                        onOpenThread(tk)
+                    } label: {
+                        Label("Chat", systemImage: "bubble.left")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.ink)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    onOpenNeedsYou()
+                } label: {
+                    Text("Full Review")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.caution)
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if effectiveBusy {
+                    ProgressView().controlSize(.mini)
+                }
+
+                Button("Dismiss") {
+                    onDismiss()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.muted)
+                .buttonStyle(.plain)
+                .disabled(effectiveBusy)
+            }
+            .padding(.top, 2)
+
+            if showReplyBox {
+                HStack(alignment: .bottom, spacing: 7) {
+                    TextField(replyPromptHint ?? "Custom reply…", text: $replyDraft, axis: .vertical)
+                        .font(.caption)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                        .submitLabel(.send)
+                        .onSubmit { submitReply() }
+
+                    let canSend = !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !effectiveBusy
+                    Button {
+                        submitReply()
+                    } label: {
+                        Text("Send")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(canSend ? accentPalette.onAccentColor : Theme.muted)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(canSend ? accentPalette.color : Theme.surfaceFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.caution.opacity(0.32), lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    private func decisionField(label: String, text: String, tone: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label.uppercased())
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(Theme.muted)
+                .tracking(0.3)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(tone)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func submitReply() {
+        let trimmed = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !effectiveBusy else { return }
+        sendingReply = true
+        Task {
+            defer { sendingReply = false }
+            let ok = await onSendReply(trimmed)
+            if ok {
+                replyDraft = ""
+                replyPromptHint = nil
+                withAnimation(.easeOut(duration: 0.15)) {
+                    showReplyBox = false
+                }
+            }
+        }
+    }
+}
+
+private struct ProjectOrphanedDecisionCardView: View {
+    let decision: ProjectBoardDecision
+    let isBusy: Bool
+    let onAnswerOption: (String) -> Void
+    let onSendReply: (String) async -> Bool
+    let onDismiss: () -> Void
+    let onOpenNeedsYou: () -> Void
+    let onOpenThread: (String) -> Void
+
+    @Environment(\.themeAccentPalette) private var accentPalette
+
+    @State private var showFullDetails = false
+    @State private var showReplyBox = false
+    @State private var replyDraft = ""
+    @State private var sendingReply = false
+
+    private var effectiveBusy: Bool { isBusy || sendingReply }
+
+    private var tappableOptions: [String] {
+        (decision.options ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                let lower = $0.lowercased()
+                return !lower.isEmpty && lower != "dismiss" && lower != "open thread"
+            }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(decision.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let goal = decision.goal, !goal.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GOAL")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Theme.muted)
+                    Text(goal)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let rec = decision.recommendation, !rec.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("RECOMMENDED")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Theme.muted)
+                    Text(rec)
+                        .font(.caption)
+                        .foregroundStyle(accentPalette.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let body = decision.body, !body.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showFullDetails.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showFullDetails ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                        Text(showFullDetails ? "Hide full details" : "Show full details")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(accentPalette.color)
+                }
+                .buttonStyle(.plain)
+
+                if showFullDetails {
+                    Text(body)
+                        .font(.caption)
+                        .foregroundStyle(Theme.ink.opacity(0.86))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                }
+            }
+
+            if !tappableOptions.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(tappableOptions.prefix(4).enumerated()), id: \.offset) { idx, opt in
+                        let isPrimary = idx == 0
+                        Button {
+                            onAnswerOption(opt)
+                        } label: {
+                            Text(opt)
+                                .font(.caption.weight(isPrimary ? .semibold : .medium))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .foregroundStyle(isPrimary ? accentPalette.onAccentColor : Theme.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    isPrimary ? accentPalette.color : Theme.surfaceFill,
+                                    in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(effectiveBusy)
+                    }
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showReplyBox.toggle()
+                    }
+                } label: {
+                    Label(showReplyBox ? "Cancel" : "Reply", systemImage: showReplyBox ? "xmark" : "arrowshape.turn.up.left")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(showReplyBox ? accentPalette.color : Theme.ink)
+                }
+                .buttonStyle(.plain)
+                .disabled(effectiveBusy)
+
+                Button("Review in #needs-you") {
+                    onOpenNeedsYou()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.caution)
+                .buttonStyle(.plain)
+
+                if let tk = decision.threadKey, !tk.isEmpty {
+                    Button("Chat") {
+                        onOpenThread(tk)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(accentPalette.color)
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 4)
+
+                Button("Dismiss") {
+                    onDismiss()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.muted)
+                .buttonStyle(.plain)
+                .disabled(effectiveBusy)
+            }
+
+            if showReplyBox {
+                HStack(alignment: .bottom, spacing: 7) {
+                    TextField("Custom reply…", text: $replyDraft, axis: .vertical)
+                        .font(.caption)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                        .submitLabel(.send)
+                        .onSubmit { submitReply() }
+
+                    let canSend = !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !effectiveBusy
+                    Button("Send") {
+                        submitReply()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(canSend ? accentPalette.onAccentColor : Theme.muted)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(canSend ? accentPalette.color : Theme.surfaceFill, in: Capsule())
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                .strokeBorder(Theme.caution.opacity(0.3), lineWidth: Theme.hairlineWidth)
+        )
+    }
+
+    private func submitReply() {
+        let trimmed = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !effectiveBusy else { return }
+        sendingReply = true
+        Task {
+            defer { sendingReply = false }
+            let ok = await onSendReply(trimmed)
+            if ok {
+                replyDraft = ""
+                withAnimation(.easeOut(duration: 0.15)) {
+                    showReplyBox = false
+                }
+            }
         }
     }
 }

@@ -56,6 +56,7 @@ const TOOL_NAMES = [
   "fleet_session_settings", "fleet_update_session_settings",
   "fleet_switch_provider", "fleet_precedents",
   "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
+  "fleet_requests",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -2111,6 +2112,127 @@ export function registerFleetTools(registry, supervisor) {
           scrubbedOutcomesCount: scrubbedOutcomes.scrubbedOutcomesCount,
           scrubbedTasksCount: scrubbedTasks.scrubbedTasksCount,
           scrubbedIndexRowsCount: scrubbedIndexCount
+        };
+      }
+    });
+  }
+  if (typeof supervisor.getRequests === "function" || typeof supervisor.updateRequestStatus === "function") {
+    const ALLOWED_TOOL_REQUEST_STATUSES = ["done", "dismissed", "moving_forward", "waiting_on_you", "reopen"];
+    registry.register({
+      name: "fleet_requests",
+      source: SOURCE,
+      needsConfirmation: true,
+      supervisorAutoApprove: true,
+      untrustedOutput: true,
+      description:
+        "List (`action: 'list'`, default) or update (`action: 'update'`) tracked owner requests in the Requests Ledger (consolidated living request threads with project, theme, PR, thread, #needs-you question, stage/status, closedBy, turnCount, and latest Supervisor reply). Use `action: 'update'` with `id` and `status` (`done`, `dismissed`, `moving_forward`, `waiting_on_you`, or `reopen`) to close completed requests or track status.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "update"],
+            description: "Whether to list tracked requests ('list', default) or update a request's status ('update')."
+          },
+          project: { type: "string", maxLength: 120, description: "Optional project name or id filter for 'list' (e.g. 'BuildBetter', 'openAGI', 'AI-SEO')." },
+          id: { type: "string", minLength: 1, maxLength: 80, description: "Request ID for 'update' (e.g. 'req_...')." },
+          status: {
+            type: "string",
+            enum: ["open", "waiting_on_you", "moving_forward", "done", "dismissed", "blocked", "retrying", "unblocking", "reopen", "all"],
+            description: "Status filter for 'list' (defaults to 'open') or new status for 'update' (`done`, `dismissed`, `moving_forward`, `waiting_on_you`, `reopen`)."
+          },
+          note: { type: "string", maxLength: 200, description: "Optional short status note when updating a request." },
+          windowDays: { type: "integer", minimum: 1, maximum: 90, description: "Lookback window in days for 'list' (default 14)." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max requests to return for 'list' (default 40)." }
+        },
+        additionalProperties: false
+      },
+      prepareApprovalArgs: (args = {}) => {
+        const action = typeof args.action === "string" && args.action.trim().toLowerCase() === "update" ? "update" : "list";
+        if (action === "list") {
+          return {
+            action: "list",
+            ...(typeof args.project === "string" && args.project.trim() ? { project: args.project.trim() } : {}),
+            ...(typeof args.status === "string" && args.status.trim() ? { status: args.status.trim().toLowerCase() } : {}),
+            ...(Number.isInteger(args.windowDays) ? { windowDays: args.windowDays } : {}),
+            ...(Number.isInteger(args.limit) ? { limit: args.limit } : {})
+          };
+        }
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        if (!id) throw new Error("Pass a request id from fleet_requests.");
+        const rawStatus = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";
+        const status = rawStatus === "reopened" ? "reopen" : rawStatus;
+        if (!ALLOWED_TOOL_REQUEST_STATUSES.includes(status)) {
+          throw new Error(`Invalid request status "${clip(rawStatus, 40)}". Use one of: ${ALLOWED_TOOL_REQUEST_STATUSES.join(", ")}.`);
+        }
+        const note = typeof args.note === "string" && args.note.trim() ? clip(args.note.trim(), 200) : null;
+        return { action: "update", id, status, ...(note ? { note } : {}) };
+      },
+      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalDedupeKey: (args, context) => `fleet-requests:${digest([context?.sessionId ?? null, args.action ?? "list", args.id ?? null, args.status ?? null, args.note ?? null])}`,
+      summarize: (args) => (args?.action === "update"
+        ? `Mark request ${args.id} as ${args.status}${args.note ? ` — ${clip(args.note, 100)}` : ""}`
+        : `List owner requests${args?.project ? ` for ${args.project}` : ""}`),
+      handler: async (args = {}, context) => {
+        const action = typeof args.action === "string" && args.action.trim().toLowerCase() === "update" ? "update" : "list";
+        if (action === "update") {
+          if (typeof supervisor.updateRequestStatus !== "function") {
+            throw new Error("Requests Ledger update is not available.");
+          }
+          if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+          const actorMeta = resolveFleetToolActor(context);
+          return supervisor.updateRequestStatus(args.id, {
+            status: args.status,
+            note: args.note ?? null,
+            updatedBy: actorMeta.by
+          });
+        }
+        if (typeof supervisor.getRequests !== "function") {
+          throw new Error("Requests Ledger listing is not available.");
+        }
+        const project = typeof args.project === "string" && args.project.trim() ? args.project.trim() : null;
+        const status = typeof args.status === "string" && args.status.trim() ? args.status.trim().toLowerCase() : "open";
+        const windowDays = Number.isInteger(args.windowDays) ? Math.max(1, Math.min(90, args.windowDays)) : 14;
+        const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(200, args.limit)) : 40;
+        const fetchLimit = project ? 250 : limit;
+        const ledger = await supervisor.getRequests({
+          limit: fetchLimit,
+          status: status === "all" ? null : status,
+          ...(project ? { project } : {}),
+          windowDays
+        });
+        let items = Array.isArray(ledger?.items) ? ledger.items : [];
+        if (project) {
+          const pLower = project.toLowerCase();
+          const pSlug = pLower.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+          items = items.filter((item) => {
+            const nameLower = String(item?.project ?? "").toLowerCase();
+            const nameSlug = nameLower.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+            return nameLower === pLower || nameSlug === pSlug || nameLower.includes(pLower);
+          });
+        }
+        return {
+          at: ledger?.at ?? null,
+          windowDays: ledger?.windowDays ?? windowDays,
+          counts: ledger?.counts ?? null,
+          byProject: Array.isArray(ledger?.byProject) ? ledger.byProject : [],
+          items: items.slice(0, limit).map((item) => ({
+            id: item.id,
+            summary: item.summary,
+            ...(item.latestSummary && item.latestSummary !== item.summary ? { latestSummary: item.latestSummary } : {}),
+            project: item.project,
+            ...(item.theme ? { theme: item.theme } : {}),
+            stage: item.stage,
+            status: item.status,
+            ...(item.closedBy ? { closedBy: item.closedBy } : {}),
+            statusReason: item.statusReason,
+            ...(item.prRef ? { prRef: item.prRef } : {}),
+            ...(item.threadKey ? { threadKey: item.threadKey } : {}),
+            ...(item.questionId ? { questionId: item.questionId } : {}),
+            turnCount: item.turnCount ?? 1,
+            updatedAt: item.updatedAt,
+            ...(item.lastReply ? { lastReply: clip(item.lastReply, 200) } : {})
+          }))
         };
       }
     });

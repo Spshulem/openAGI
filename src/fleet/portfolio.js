@@ -162,20 +162,261 @@ function higherPriority(a, b) {
   return (PRIORITY_RANK[nb] ?? 0) > (PRIORITY_RANK[na] ?? 0) ? nb : na;
 }
 
-function recommendedActionForBlocked(thread) {
-  const reason = String(thread?.reason ?? "").trim();
-  const state = String(thread?.state ?? "").trim();
+function failingCiCheckNames(thread) {
+  const failing = thread?.pr?.ci?.failing;
+  if (!Array.isArray(failing) || !failing.length) return [];
+  return failing
+    .map((entry) => {
+      if (typeof entry === "string") return entry.trim();
+      if (entry && typeof entry === "object") return String(entry.name ?? entry.context ?? entry.label ?? "").trim();
+      return "";
+    })
+    .filter(Boolean);
+}
+
+function prNumberForThread(thread) {
   const prRef = thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
   const parsedPr = parsePrRef(prRef);
-  const prNum = Number.isFinite(Number(thread?.pr?.number)) && Number(thread.pr.number) > 0
+  return Number.isFinite(Number(thread?.pr?.number)) && Number(thread.pr.number) > 0
     ? Number(thread.pr.number)
     : (parsedPr?.number ?? null);
-  const ci = String(thread?.pr?.ci?.state ?? (typeof thread?.pr?.ci === "string" ? thread.pr.ci : "") ?? thread?.pr?.ciState ?? "").toUpperCase();
+}
 
-  if (ci === "FAILURE" || ci === "ERROR" || /\b(?:ci\b.*fail|checks?\s+fail|tests?\s+fail|red\s+ci|build\s+fail)/i.test(reason)) {
+function formatEtaMinutes(isoOrMs, now = Date.now()) {
+  const targetMs = toMs(isoOrMs);
+  if (targetMs === null || targetMs <= now) return null;
+  const mins = Math.max(1, Math.ceil((targetMs - now) / 60_000));
+  if (mins >= 120) return `${Math.round(mins / 60)}h`;
+  return `${mins}m`;
+}
+
+function isOwnerOnlyWall(thread, combined, errKind) {
+  if (errKind === "disk-full") return true;
+  if (
+    thread?.ownerBlocker === true
+    || thread?.meta?.ownerBlocker === true
+    || thread?.meta?.ownerBlocker === "true"
+    || thread?.hardRedLine === true
+    || thread?.meta?.hardRedLine === true
+  ) {
+    return true;
+  }
+  return /\b(?:disk[- ]?full|enospc|no\s+space\s+left\s+on\s+device|hard\s+red\s*line|needs\s+owner|owner\s+blocker|owner\s+gate|owner\s+approval|manual\s+(?:intervention|action)\s+required)\b/i.test(combined);
+}
+
+function classifyBlockerFailureKind(thread) {
+  const errKind = String(thread?.error?.kind ?? "").trim().toLowerCase();
+  const errText = String(thread?.error?.text ?? "");
+  const reason = String(thread?.reason ?? "");
+  const decisionReason = String(thread?.decision?.reason ?? "");
+  const combined = `${reason} ${decisionReason} ${errKind} ${errText}`;
+  const ci = String(thread?.pr?.ci?.state ?? (typeof thread?.pr?.ci === "string" ? thread.pr.ci : "") ?? thread?.pr?.ciState ?? "").toUpperCase();
+  const failingChecks = failingCiCheckNames(thread);
+
+  if (isOwnerOnlyWall(thread, combined, errKind)) return "owner_wall";
+  if (
+    thread?.paseoClosed === true
+    || thread?.meta?.paseoClosed === true
+    || /\bpaseo\s+session\s+sleeping\b|\bpaseo\s+chat\s+closed\b/i.test(combined)
+  ) {
+    return "paseo_closed";
+  }
+  if (
+    errKind === "provider-auth"
+    || errKind === "logged-out"
+    || /\b(?:provider[- ]?auth|auth_unavailable|auth_not_found|no\s+auth\s+available|logged[- ]?out|not\s+logged\s+in|401\b)\b/i.test(combined)
+  ) {
+    return "provider_auth";
+  }
+  if (
+    errKind === "model-limit"
+    || errKind === "usage-limit"
+    || errKind === "session-limit"
+    || /\b(?:model[- ]?limit|usage[- ]?limit|session[- ]?limit|unknown\s+provider\s+for\s+model|model_not_found|unsupported\s+model|invalid\s+model)\b/i.test(combined)
+  ) {
+    return "model_limit";
+  }
+  if (
+    errKind === "overloaded"
+    || /\b(?:overloaded|server_is_overloaded|service_unavailable_error|at\s+capacity|model_capacity_exhausted|503\b|529\b)\b/i.test(combined)
+  ) {
+    return "model_capacity_or_503";
+  }
+  if (
+    ci === "FAILURE"
+    || ci === "ERROR"
+    || failingChecks.length > 0
+    || /\b(?:ci\b.*fail|checks?\s+fail|tests?\s+fail|red\s+ci|build\s+fail)\b/i.test(combined)
+  ) {
+    return "ci_failed";
+  }
+  if (
+    thread?.watchdog?.diagnosis
+    || (thread?.state === "stopped" && /\b(?:snag|tool|command|timeout|lockfile|port\s+in\s+use|econnreset|enetunreach|disconnected|env|environment)\b/i.test(combined))
+  ) {
+    return "tool_snag";
+  }
+  return "session_error";
+}
+
+function isBareGenericBlockerText(text) {
+  const clean = String(text ?? "").trim().toLowerCase();
+  if (!clean) return true;
+  return /^(?:blocked(?:\s*:\s*|\s+)(?:overloaded|infra[- ]?blocked|stopped|error|503|unknown)?|overloaded|infra[- ]?blocked|stopped|error|503|session[- ]?error|other)$/.test(clean);
+}
+
+function extractBlockerDetail(thread, failureKind) {
+  const errText = String(thread?.error?.text ?? "").trim();
+  if (errText && !isBareGenericBlockerText(errText)) {
+    return clampText(redactSecrets(errText), 240);
+  }
+  const failingChecks = failingCiCheckNames(thread);
+  if (failingChecks.length > 0) {
+    return clampText(redactSecrets(`Failing CI checks: ${failingChecks.slice(0, 5).join(", ")}`), 240);
+  }
+  const blockers = Array.isArray(thread?.blockers)
+    ? thread.blockers.map((b) => String(b ?? "").trim()).filter((b) => b && !isBareGenericBlockerText(b))
+    : [];
+  if (blockers.length > 0) {
+    return clampText(redactSecrets(blockers.slice(0, 3).join("; ")), 240);
+  }
+  const diagLabel = String(thread?.watchdog?.diagnosis?.label ?? "").trim();
+  if (diagLabel && !isBareGenericBlockerText(diagLabel)) {
+    return clampText(redactSecrets(diagLabel), 240);
+  }
+  const agentExcerpt = String(thread?.lastAgentText ?? thread?.lastAgentTail ?? "").trim();
+  if (agentExcerpt && !isBareGenericBlockerText(agentExcerpt)) {
+    return clampText(redactSecrets(agentExcerpt), 240);
+  }
+  const decisionReason = String(thread?.decision?.reason ?? "").trim();
+  if (decisionReason && !isBareGenericBlockerText(decisionReason)) {
+    return clampText(redactSecrets(decisionReason), 240);
+  }
+  const rawReason = String(thread?.reason ?? "").trim();
+  if (rawReason && !isBareGenericBlockerText(rawReason)) {
+    return clampText(redactSecrets(rawReason), 240);
+  }
+  switch (failureKind) {
+    case "model_capacity_or_503":
+      return "Model provider returned HTTP 503 / capacity overload";
+    case "provider_auth":
+      return "Provider authentication unavailable on model proxy";
+    case "model_limit":
+      return "Selected model hit usage cap or is unavailable on provider";
+    case "ci_failed":
+      return "PR CI checks are failing";
+    case "paseo_closed":
+      return "Paseo session was unloaded/closed before completing work";
+    case "tool_snag":
+      return "Session stopped after a tool or environment snag";
+    case "owner_wall":
+      return "Blocked on an owner-only decision or host action";
+    default:
+      return "Session stopped with an unrecovered error";
+  }
+}
+
+function buildSupervisorTriedSummary(thread, remediationStatus, { now = Date.now(), nextRetryAt = null, attempts = 0, failureKind = "session_error" } = {}) {
+  const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
+  const recentHops = Number(rem?.recentHops ?? thread?.recentHops ?? 0) || 0;
+  const lastFailover = rem?.lastFailover ?? null;
+  const fromProv = rem?.fromProvider ?? lastFailover?.fromProvider ?? null;
+  const fromMod = rem?.fromModel ?? lastFailover?.fromModel ?? null;
+  const toProv = rem?.toProvider ?? lastFailover?.toProvider ?? null;
+  const toMod = rem?.toModel ?? lastFailover?.toModel ?? null;
+  const switchDesc = (fromProv || fromMod) && (toProv || toMod)
+    ? `${fromProv && fromMod ? `${fromProv}/${fromMod}` : (fromProv || fromMod)} → ${toProv && toMod ? `${toProv}/${toMod}` : (toProv || toMod)}`
+    : null;
+  const maxAtt = Number(rem?.maxAttempts) > 0 ? Number(rem.maxAttempts) : 2;
+  const attemptNum = Number(rem?.attempt) > 0 ? Number(rem.attempt) : attempts;
+  const eta = formatEtaMinutes(nextRetryAt, now);
+
+  const parts = [];
+  if (remediationStatus === "switching_model") {
+    if (attemptNum > 0) parts.push(`Auto-retrying (attempt ${attemptNum}/${maxAtt})`);
+    if (switchDesc) {
+      parts.push(`switching ${switchDesc}`);
+    } else if (rem?.queued) {
+      parts.push("Queued for automatic model/provider failover next tick");
+    } else if (rem?.summary) {
+      parts.push(String(rem.summary));
+    } else {
+      parts.push("Switching model/provider automatically");
+    }
+  } else if (remediationStatus === "auto_retrying") {
+    if (attemptNum > 0) {
+      parts.push(`Auto-retrying (attempt ${attemptNum}/${maxAtt})`);
+    } else if (rem?.summary) {
+      parts.push(String(rem.summary));
+    } else {
+      parts.push("Auto-retrying session");
+    }
+    if (switchDesc) parts.push(`last switch ${switchDesc}`);
+  } else {
+    if (recentHops >= 2) {
+      parts.push(`Exhausted automatic failover (${recentHops} switches in 6h)`);
+    } else if (attempts > 0) {
+      parts.push(`Tried ${attempts} automatic ${attempts === 1 ? "retry" : "retries"} without progress`);
+    } else if (rem?.summary) {
+      parts.push(String(rem.summary));
+    } else if (thread?.lastActionSummary) {
+      parts.push(String(thread.lastActionSummary));
+    } else if (failureKind === "owner_wall") {
+      parts.push("Held for owner — requires manual decision or host action");
+    } else {
+      parts.push("No automatic recovery path remaining");
+    }
+    if (switchDesc && !parts.some((p) => p.includes("→"))) {
+      parts.push(`tried ${switchDesc}`);
+    }
+  }
+  if (eta) parts.push(`next retry in ${eta}`);
+  return clampText(redactSecrets(parts.join(" · ")), 220);
+}
+
+function recommendedActionForBlocked(thread, { remediationStatus = "needs_owner", failureKind = null, blockerDetail = null, nextRetryAt = null, attempts = 0, now = Date.now() } = {}) {
+  const reason = String(thread?.reason ?? "").trim();
+  const state = String(thread?.state ?? "").trim();
+  const prNum = prNumberForThread(thread);
+  const ci = String(thread?.pr?.ci?.state ?? (typeof thread?.pr?.ci === "string" ? thread.pr.ci : "") ?? thread?.pr?.ciState ?? "").toUpperCase();
+  const failingChecks = failingCiCheckNames(thread);
+  const kind = failureKind ?? classifyBlockerFailureKind(thread);
+  const detail = blockerDetail || extractBlockerDetail(thread, kind);
+  const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
+  const eta = formatEtaMinutes(nextRetryAt, now);
+
+  if (remediationStatus === "switching_model") {
+    const toDesc = rem?.toProvider && rem?.toModel
+      ? `${rem.toProvider}/${rem.toModel}`
+      : (rem?.toProvider || rem?.toModel || null);
+    if (toDesc) {
+      return `No action needed — Supervisor is switching to ${toDesc} and resuming automatically.`;
+    }
+    if (rem?.queued) {
+      return "No action needed — Supervisor queued this session for automatic model/provider failover next tick.";
+    }
+    return "No action needed — Supervisor is automatically switching to a healthy model/provider.";
+  }
+
+  if (remediationStatus === "auto_retrying") {
+    const maxAtt = Number(rem?.maxAttempts) > 0 ? Number(rem.maxAttempts) : 2;
+    const att = Math.max(1, Number(rem?.attempt) || attempts || 1);
+    return eta
+      ? `No action needed — Supervisor will auto-retry in ${eta} (attempt ${att}/${maxAtt}).`
+      : `No action needed — Supervisor is auto-retrying this session (attempt ${att}/${maxAtt}).`;
+  }
+
+  if (kind === "owner_wall") {
+    if (String(thread?.error?.kind ?? "").toLowerCase() === "disk-full" || /\b(?:disk[- ]?full|enospc|no\s+space\s+left)\b/i.test(`${reason} ${detail}`)) {
+      return "Free disk space on the host, then resume the session.";
+    }
+    return `Review owner blocker (${clampText(redactSecrets(detail), 90)}) and reply in chat.`;
+  }
+  if (kind === "ci_failed" || ci === "FAILURE" || ci === "ERROR" || /\b(?:ci\b.*fail|checks?\s+fail|tests?\s+fail|red\s+ci|build\s+fail)/i.test(reason)) {
+    const checkList = failingChecks.length ? ` (${failingChecks.slice(0, 3).join(", ")})` : "";
     return prNum
-      ? `Fix failing CI checks on PR #${prNum} and rerun verification.`
-      : "Fix failing CI checks and rerun verification.";
+      ? `Inspect failing CI${checkList} on PR #${prNum} and decide whether to fix or rerun.`
+      : `Inspect failing CI${checkList} and push a fix.`;
   }
   if (/\b(?:conflicts?|merge\s+conflicts?|rebase|behind\s+main|dirty)\b/i.test(reason)) {
     return prNum
@@ -192,55 +433,149 @@ function recommendedActionForBlocked(thread) {
       ? `Address review feedback on PR #${prNum} and request re-review.`
       : "Address review feedback and request re-review.";
   }
-  if (state === "infra-blocked" || /\b(?:auth|token|rate\s*limit|quota|offline|unreachable|infra|503|401)\b/i.test(reason)) {
-    return reason
-      ? `Resolve infrastructure blocker (${clampText(redactSecrets(reason), 90)}) and retry.`
-      : "Resolve the infrastructure or provider blocker and retry the session.";
+  if (kind === "provider_auth") {
+    return "Sign in / restore provider auth on the model proxy, or switch provider in chat.";
+  }
+  if (kind === "model_capacity_or_503" || kind === "model_limit") {
+    return "Automatic failovers were exhausted — pick a working model/provider or pause this session.";
+  }
+  if (kind === "paseo_closed") {
+    return "Open or respawn this sleeping Paseo session if the work still needs to continue.";
+  }
+  if (state === "infra-blocked") {
+    return `Resolve infrastructure blocker (${clampText(redactSecrets(detail), 90)}) and retry.`;
   }
   if (state === "stopped") {
-    return "Unblock or retry the stopped session so it can complete its task.";
+    return `Inspect the stopped session (${clampText(redactSecrets(detail), 90)}) and retry or close it.`;
   }
   return prNum
-    ? `Inspect PR #${prNum} blockers (${clampText(redactSecrets(reason || "not ready"), 80)}) and push a fix.`
-    : "Inspect the blocker on this session and push a fix or retry.";
+    ? `Inspect PR #${prNum} blocker (${clampText(redactSecrets(detail), 80)}) and decide next step.`
+    : `Inspect the error (${clampText(redactSecrets(detail), 80)}) and switch model, retry, or close.`;
 }
 
-function remediationStatusForBlocker(thread) {
+export function remediationStatusForBlocker(thread, { mode = null } = {}) {
   const decisionAction = String(thread?.decision?.action ?? "").trim().toLowerCase();
   const decisionReason = String(thread?.decision?.reason ?? "");
   const errKind = String(thread?.error?.kind ?? "").trim().toLowerCase();
+  const errText = String(thread?.error?.text ?? "");
   const reason = String(thread?.reason ?? "");
-  const combined = `${reason} ${decisionReason} ${errKind}`;
-  if (
-    decisionAction === "ask-user"
-    || thread?.decision?.question
-    || errKind === "logged-out"
-    || errKind === "disk-full"
-    || /\b(?:exhausted|logged[- ]?out|disk[- ]?full|needs owner|owner blocker|manual)\b/i.test(combined)
-  ) {
+  const combined = `${reason} ${decisionReason} ${errKind} ${errText}`;
+  const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
+  const recentHops = Number(rem?.recentHops ?? thread?.recentHops ?? 0) || 0;
+  const attempts = Number(thread?.attemptsWithoutProgress ?? rem?.attempts ?? 0) || 0;
+  const normalizedMode = mode ? String(mode).trim().toLowerCase() : null;
+  const canAutoRemediate = !normalizedMode || normalizedMode === "auto";
+  const keyStr = String(thread?.key ?? "");
+  const isRoutable = !thread?.kind
+    || thread.kind === "paseo"
+    || thread.kind === "coding"
+    || keyStr.startsWith("paseo:")
+    || keyStr.startsWith("coding:");
+
+  // 1. Check genuine owner-only walls and exhausted failover chains FIRST.
+  if (rem?.exhausted === true || rem?.status === "needs_owner") {
+    return "needs_owner";
+  }
+  if (isOwnerOnlyWall(thread, combined, errKind)) {
     return "needs_owner";
   }
   if (
-    errKind === "model-limit"
-    || /\b(?:switch(?:ing)?\s+model|failover|model[- ]?limit|server_is_overloaded|at capacity|503)\b/i.test(combined)
+    recentHops >= 2
+    || /\b(?:failover\s+(?:exhausted|stopped|blocked)|no\s+healthy\s+alternate|all\s+providers?\s+(?:exhausted|unavailable)|automatic\s+failover\s+stopped|retry\s+budget\s+exhausted|max\s+(?:retries|attempts)\s+(?:reached|exhausted))\b/i.test(combined)
   ) {
-    if (decisionAction === "nudge" || decisionAction === "wait" || errKind === "model-limit") {
+    return "needs_owner";
+  }
+
+  // Respect explicit active remediation recorded by Supervisor during act().
+  if (rem?.status === "switching_model") return "switching_model";
+  if (rem?.status === "auto_retrying") return "auto_retrying";
+
+  // 2. Model/provider failover-eligible classes BEFORE checking decisionAction === "ask-user".
+  const isModelLimit = errKind === "model-limit"
+    || /\b(?:model[- ]?limit|unknown\s+provider\s+for\s+model|model_not_found|unsupported\s+model|invalid\s+model)\b/i.test(combined);
+  const isOverloaded = errKind === "overloaded"
+    || /\b(?:overloaded|server_is_overloaded|service_unavailable_error|at\s+capacity|model_capacity_exhausted|503\b|529\b)\b/i.test(combined);
+  const isProviderAuth = errKind === "provider-auth"
+    || /\b(?:provider[- ]?auth|auth_unavailable|auth_not_found|no\s+auth\s+available)\b/i.test(combined);
+  const isUsageLimit = errKind === "usage-limit"
+    || errKind === "session-limit"
+    || /\b(?:usage[- ]?limit|session[- ]?limit)\b/i.test(combined);
+  const isLoggedOut = errKind === "logged-out"
+    || /\blogged[- ]?out\b/i.test(combined);
+  const isExplicitSwitch = /\b(?:switch(?:ing)?\s+model|provider\s+failover|auto[- ]failover|failover)\b/i.test(combined);
+
+  const isFailoverClass = isModelLimit || isOverloaded || isProviderAuth || isUsageLimit || isLoggedOut || isExplicitSwitch;
+  if (isFailoverClass && isRoutable) {
+    const hasStructuredFailoverSignal = Boolean(
+      normalizedMode === "auto"
+      || ["model-limit", "overloaded", "provider-auth", "usage-limit", "session-limit", "logged-out"].includes(errKind)
+      || decisionAction === "nudge"
+      || decisionAction === "wait"
+      || decisionAction === "ask-user"
+      || isExplicitSwitch
+    );
+    if (canAutoRemediate && hasStructuredFailoverSignal) {
+      return "switching_model";
+    }
+    if (!canAutoRemediate && (decisionAction === "nudge" || decisionAction === "wait")) {
       return "switching_model";
     }
   }
-  if (decisionAction === "nudge" || decisionAction === "wait") {
+
+  // 3. Auto-retrying states: active nudge/wait (except un-respawned sleeping hold),
+  //    tool/env snag stopped threads under retry budget, and retryable generic errors under budget.
+  const isUnrespawnedSleepingHold = /\bheld:\s*paseo\s+session\s+sleeping\b/i.test(decisionReason);
+  if (!isUnrespawnedSleepingHold && (decisionAction === "nudge" || decisionAction === "wait")) {
     return "auto_retrying";
   }
+  const hasToolSnag = Boolean(
+    thread?.watchdog?.diagnosis
+    || /\b(?:snag|tool|command|timeout|econnreset|enetunreach|lockfile|port\s+in\s+use|transient|disconnected)\b/i.test(combined)
+  );
+  if (canAutoRemediate && !isUnrespawnedSleepingHold && thread?.state === "stopped" && hasToolSnag && attempts < 3) {
+    return "auto_retrying";
+  }
+  if (
+    canAutoRemediate
+    && !isUnrespawnedSleepingHold
+    && isRoutable
+    && thread?.agentStatus === "error"
+    && (!errKind || errKind === "other")
+    && attempts < 2
+  ) {
+    return "auto_retrying";
+  }
+
   return "needs_owner";
+}
+
+function concreteBlockerStageReason(item, count = 1) {
+  if (!item) return `${count} blocked session${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} unblocking`;
+  const parsedPr = parsePrRef(item.prRef);
+  const prTag = parsedPr?.number ? `PR #${parsedPr.number}` : null;
+  const suffix = count > 1 ? ` (+${count - 1} more)` : "";
+  if (item.failureKind === "ci_failed") {
+    const detailClean = String(item.blockerDetail ?? "").replace(/^Failing CI checks:\s*/i, "").trim();
+    const lead = prTag ? `${prTag} CI red` : `${item.title || "CI"} red`;
+    return clampText(redactSecrets(`${lead}${detailClean ? `: ${detailClean}` : ""}${suffix}`), 140);
+  }
+  const lead = prTag || item.title || "Blocked session";
+  const detail = item.blockerDetail || item.reason || "";
+  if (detail && detail.toLowerCase() !== lead.toLowerCase()) {
+    return clampText(redactSecrets(`${lead}: ${detail}${suffix}`), 140);
+  }
+  return clampText(redactSecrets(`${lead}${suffix}`), 140);
 }
 
 function deriveProjectStage(bucket) {
   const c = bucket.counts;
   const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
   const blockedItems = Array.isArray(bucket.blockedItems) ? bucket.blockedItems : [];
+  const ownerBlockedItems = blockedItems.filter((item) => item?.remediationStatus === "needs_owner");
   const ownerBlockedCount = blockedItems.length > 0
-    ? blockedItems.filter((item) => item?.remediationStatus === "needs_owner").length
+    ? ownerBlockedItems.length
     : (c.blocked ?? 0);
+  const autoRecoveringItems = blockedItems.filter((item) => item?.remediationStatus && item.remediationStatus !== "needs_owner");
   const autoRecoveringCount = Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
   const runningCount = c.running ?? 0;
   const waitingCiCount = c.waitingCi ?? 0;
@@ -248,15 +583,20 @@ function deriveProjectStage(bucket) {
   const approvedDone = bucket.approvedDone === true;
 
   if (needsCount > 0) {
+    const topDecision = bucket.openQuestions?.[0]?.title || bucket.orphanedDecisions?.[0]?.title || null;
+    const stageReason = topDecision
+      ? clampText(redactSecrets(needsCount > 1 ? `${topDecision} (+${needsCount - 1} more)` : topDecision), 140)
+      : `${needsCount} decision${needsCount === 1 ? "" : "s"} waiting on you`;
     return {
       stage: "waiting_on_you",
-      stageReason: `${needsCount} decision${needsCount === 1 ? "" : "s"} waiting on you`
+      stageReason
     };
   }
   if (ownerBlockedCount > 0) {
+    const topOwnerBlocker = ownerBlockedItems[0] ?? blockedItems[0] ?? null;
     return {
       stage: "waiting_on_you",
-      stageReason: `${ownerBlockedCount} blocked session${ownerBlockedCount === 1 ? "" : "s"} need${ownerBlockedCount === 1 ? "s" : ""} unblocking`
+      stageReason: concreteBlockerStageReason(topOwnerBlocker, ownerBlockedCount)
     };
   }
   if (runningCount > 0 || waitingCiCount > 0 || agentWorkCount > 0 || autoRecoveringCount > 0) {
@@ -265,9 +605,27 @@ function deriveProjectStage(bucket) {
     if (waitingCiCount > 0) parts.push(`${waitingCiCount} waiting on CI`);
     if (agentWorkCount > 0) parts.push(`${agentWorkCount} agent work`);
     if (autoRecoveringCount > 0) parts.push(`${autoRecoveringCount} auto-recovering`);
+    const topGoal = bucket.activeWork?.[0]?.goal || null;
+    const topRunning = (bucket.threads ?? []).find((t) => t.state === "running" && t.title)?.title || null;
+    const topWaitingCi = bucket.waitingCiItems?.[0] ?? null;
+    const topAuto = autoRecoveringItems[0] ?? null;
+    let stageReason = parts.join(" · ");
+    if (runningCount > 0 && (topGoal || topRunning)) {
+      stageReason = clampText(redactSecrets(`${topGoal || topRunning} (${parts.join(" · ")})`), 140);
+    } else if (waitingCiCount > 0 && topWaitingCi?.prRef) {
+      const prNum = parsePrRef(topWaitingCi.prRef)?.number;
+      const prLabel = prNum ? `PR #${prNum}` : topWaitingCi.prRef;
+      stageReason = clampText(redactSecrets(`${prLabel} waiting on CI (${parts.join(" · ")})`), 140);
+    } else if (autoRecoveringCount > 0 && topAuto) {
+      const lead = topAuto.title || "Session";
+      const summary = topAuto.supervisorTried || topAuto.blockerDetail || "auto-recovering";
+      stageReason = clampText(redactSecrets(`${lead}: ${summary}`), 140);
+    } else if (topGoal) {
+      stageReason = clampText(redactSecrets(`${topGoal} (${parts.join(" · ")})`), 140);
+    }
     return {
       stage: "moving_forward",
-      stageReason: parts.join(" · ")
+      stageReason
     };
   }
   if (approvedDone) {
@@ -620,6 +978,53 @@ export function buildCanonicalPortfolio({
     });
   }
 
+  const awGoalByThread = new Map();
+  const awGoalByPrRef = new Map();
+  for (const item of awItems) {
+    if (!item || item.state === "done" || item.state === "archived") continue;
+    const g = typeof item.goal === "string" && item.goal.trim() ? item.goal.trim() : null;
+    if (!g) continue;
+    if (item.owner?.threadKey && !awGoalByThread.has(item.owner.threadKey)) {
+      awGoalByThread.set(item.owner.threadKey, g);
+    }
+    if (typeof item.prRef === "string" && item.prRef.trim()) {
+      const normRef = item.prRef.trim().toLowerCase();
+      if (!awGoalByPrRef.has(normRef)) awGoalByPrRef.set(normRef, g);
+    }
+  }
+  const resolveGoalContext = (bucket, { thread = null, prRef = null, threadKey = null } = {}) => {
+    const tk = threadKey ?? thread?.key ?? null;
+    const ref = prRef ?? thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+    const raw = (tk ? awGoalByThread.get(tk) : null)
+      ?? (ref ? awGoalByPrRef.get(String(ref).trim().toLowerCase()) : null)
+      ?? (typeof thread?.firstUserText === "string" && thread.firstUserText.trim() ? thread.firstUserText.trim() : null)
+      ?? (typeof thread?.meta?.firstUserText === "string" && thread.meta.firstUserText.trim() ? thread.meta.firstUserText.trim() : null)
+      ?? (typeof bucket?.charter?.objective === "string" && bucket.charter.objective.trim() ? bucket.charter.objective.trim() : null)
+      ?? configuredMetaByBucket.get(bucket?.id)?.goal
+      ?? null;
+    return raw ? clampText(redactSecrets(raw), 180) : null;
+  };
+  const formatPortfolioQuestion = (q, { bucket, thread = null, prRef = null } = {}) => {
+    const rawBody = q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
+    const rawRec = q.reviewBrief?.recommendation || q.recommendation || null;
+    const opts = Array.isArray(q.options)
+      ? q.options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
+      : [];
+    return {
+      id: q.id,
+      kind: q.kind ?? null,
+      title: clampText(redactSecrets(q.title ?? ""), 140),
+      body: rawBody ? clampText(redactSecrets(String(rawBody)), 320) : null,
+      goal: resolveGoalContext(bucket, { thread, prRef: prRef ?? q.prRef ?? null, threadKey: q.threadKey ?? thread?.key ?? null }),
+      recommendation: rawRec ? clampText(redactSecrets(String(rawRec)), 200) : null,
+      options: opts,
+      threadKey: q.threadKey ?? thread?.key ?? null,
+      prRef: q.prRef ?? prRef ?? null,
+      createdAt: q.createdAt ?? null
+    };
+  };
+  const snapshotMode = snapshot?.mode ?? null;
+
   const orphanedDecisions = [];
   const attachedOpenQIds = new Set();
 
@@ -651,14 +1056,7 @@ export function buildCanonicalPortfolio({
       if (bucketSeenQ.has(q.id)) continue;
       bucketSeenQ.add(q.id);
       bucket.counts.needsYou += 1;
-      bucket.openQuestions.push({
-        id: q.id,
-        kind: q.kind ?? null,
-        title: clampText(q.title ?? "", 140),
-        threadKey: q.threadKey ?? t.key,
-        prRef: q.prRef ?? t.pr?.ref ?? null,
-        createdAt: q.createdAt ?? null
-      });
+      bucket.openQuestions.push(formatPortfolioQuestion(q, { bucket, thread: t, prRef: q.prRef ?? t.pr?.ref ?? null }));
     }
 
     const threadMuted = isMutedThread(muted, t.key, now);
@@ -692,6 +1090,7 @@ export function buildCanonicalPortfolio({
           title: clampText(t.title ?? t.key, 140),
           state: t.state,
           reason: clampText(t.reason ?? "needs owner decision", 160),
+          goal: resolveGoalContext(bucket, { thread: t, prRef: threadPrRef }),
           prRef: threadPrRef,
           lastAgentAt: t.lastAgentAt ?? null,
           lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
@@ -708,7 +1107,15 @@ export function buildCanonicalPortfolio({
       bucket.counts.agentWork += 1;
       bucket.counts.stalled += 1;
     } else if (!threadMuted && (t.state === "infra-blocked" || t.state === "stopped" || t.agentStatus === "error")) {
-      const remediationStatus = remediationStatusForBlocker(t);
+      const remediationStatus = remediationStatusForBlocker(t, { mode: snapshotMode });
+      const failureKind = classifyBlockerFailureKind(t);
+      const blockerDetail = extractBlockerDetail(t, failureKind);
+      const nextRetryAt = t.decision?.notBefore ?? t.remediation?.nextRetryAt ?? t.error?.resetAt ?? null;
+      const attempts = Number.isFinite(Number(t.attemptsWithoutProgress))
+        ? Number(t.attemptsWithoutProgress)
+        : (Number.isFinite(Number(t.remediation?.attempts)) ? Number(t.remediation.attempts) : 0);
+      const supervisorTried = buildSupervisorTriedSummary(t, remediationStatus, { now, nextRetryAt, attempts, failureKind });
+      const goal = resolveGoalContext(bucket, { thread: t, prRef: threadPrRef });
       bucket.counts.blocked += 1;
       bucket.counts.stalled += 1;
       bucket.blockedItems.push({
@@ -717,8 +1124,14 @@ export function buildCanonicalPortfolio({
         prRef: threadPrRef,
         prUrl: threadPrUrl,
         state: t.state,
+        failureKind,
+        goal,
         reason: clampText(redactSecrets(t.reason ?? t.state), 180),
-        recommendedAction: clampText(recommendedActionForBlocked(t), 180),
+        blockerDetail,
+        supervisorTried,
+        nextRetryAt,
+        attempts,
+        recommendedAction: clampText(recommendedActionForBlocked(t, { remediationStatus, failureKind, blockerDetail, nextRetryAt, attempts, now }), 200),
         remediationStatus,
         lastActivityAt: actAt
       });
@@ -753,14 +1166,7 @@ export function buildCanonicalPortfolio({
     if (bucketSeenQ.has(q.id)) continue;
     bucketSeenQ.add(q.id);
     bucket.counts.needsYou += 1;
-    bucket.openQuestions.push({
-      id: q.id,
-      kind: q.kind ?? null,
-      title: clampText(q.title ?? "", 140),
-      threadKey: q.threadKey ?? null,
-      prRef: q.prRef ?? null,
-      createdAt: q.createdAt ?? null
-    });
+    bucket.openQuestions.push(formatPortfolioQuestion(q, { bucket, thread: null, prRef: q.prRef ?? null }));
   }
 
   // Merge Active Work goals into the exact same case-normalized project buckets

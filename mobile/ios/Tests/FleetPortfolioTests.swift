@@ -690,4 +690,229 @@ final class FleetPortfolioTests: XCTestCase {
         XCTAssertEqual(byName["RoutineCI"]?.stage, .movingForward)
         XCTAssertEqual(byName["RoutineCI"]?.blockedCount, 0)
     }
+
+    func testDecodesLivingRequestThreadsRichBlockersAndQuestionsAndRoundTrips() throws {
+        let requestsJSON = Data(#"""
+        {
+          "at": "2026-12-10T16:15:00Z",
+          "totals": {
+            "total": 2,
+            "open": 1,
+            "waitingOnYou": 1,
+            "movingForward": 0,
+            "done": 1,
+            "auto_closed": 1,
+            "turns_consolidated": 5
+          },
+          "requests": [
+            {
+              "id": "req_living",
+              "messageId": "msg_5",
+              "root_message_id": "msg_1",
+              "summary": "Ship BB Recorder offline queue",
+              "latest_summary": "Add exponential retry backoff",
+              "project": "BB Recorder",
+              "theme": "Offline Sync",
+              "stage": "waiting_on_you",
+              "status": "open",
+              "turn_count": 5,
+              "merged_ids": ["req_2", "req_3"],
+              "turns": [
+                {
+                  "id": "turn_1",
+                  "message_id": "msg_1",
+                  "summary": "Ship BB Recorder offline queue",
+                  "created_at": "2026-12-10T13:00:00Z",
+                  "reply_summary": "Created queue store and unit tests."
+                },
+                {
+                  "id": "turn_2",
+                  "messageId": "msg_5",
+                  "summary": "Add exponential retry backoff",
+                  "createdAt": "2026-12-10T16:00:00Z",
+                  "replySummary": "Added backoff + jitter."
+                }
+              ]
+            },
+            {
+              "id": "req_closed",
+              "summary": "Bump build 2188",
+              "project": "openAGI",
+              "stage": "done",
+              "status": "done",
+              "closed_by": "auto_verified"
+            }
+          ]
+        }
+        """#.utf8)
+
+        let decoded = try ProtocolDecoder.json.decode(FleetOwnerRequestsSnapshot.self, from: requestsJSON)
+        XCTAssertEqual(decoded.totals?.autoClosed, 1)
+        XCTAssertEqual(decoded.totals?.turnsConsolidated, 5)
+        let living = try XCTUnwrap(decoded.requests.first)
+        XCTAssertEqual(living.theme, "Offline Sync")
+        XCTAssertEqual(living.resolvedTurnCount, 5)
+        XCTAssertEqual(living.latestSummary, "Add exponential retry backoff")
+        XCTAssertEqual(living.rootMessageId, "msg_1")
+        XCTAssertEqual(living.mergedIds, ["req_2", "req_3"])
+        XCTAssertEqual(living.turns?.count, 2)
+        XCTAssertFalse(living.isAutoClosed)
+        XCTAssertTrue(decoded.requests[1].isAutoClosed)
+
+        let encodedReq = try JSONEncoder().encode(decoded)
+        let roundTrippedReq = try JSONDecoder().decode(FleetOwnerRequestsSnapshot.self, from: encodedReq)
+        XCTAssertEqual(roundTrippedReq, decoded)
+
+        let blockerJSON = Data(#"""
+        {
+          "threadKey": "paseo:bb3.b2",
+          "title": "Provision TestFlight",
+          "state": "infra-blocked",
+          "goal": "Upload build 2188 to TestFlight",
+          "blocker_detail": "App Store Connect API key expired",
+          "supervisor_tried": "Retried upload twice with cached token",
+          "next_retry_at": "2026-12-10T17:15:00Z",
+          "retry_attempts": 2,
+          "remediation_status": "needs_owner"
+        }
+        """#.utf8)
+        let blocker = try ProtocolDecoder.json.decode(FleetPortfolioBlockedItem.self, from: blockerJSON)
+        XCTAssertEqual(blocker.goal, "Upload build 2188 to TestFlight")
+        XCTAssertEqual(blocker.blockerDetail, "App Store Connect API key expired")
+        XCTAssertEqual(blocker.supervisorTried, "Retried upload twice with cached token")
+        XCTAssertEqual(blocker.nextRetryAt, "2026-12-10T17:15:00Z")
+        XCTAssertEqual(blocker.attempts, 2)
+        XCTAssertTrue(blocker.needsOwnerUnblock)
+        XCTAssertFalse(blocker.isAutoRecovering)
+
+        let transient = FleetPortfolioBlockedItem(
+            threadKey: "paseo:bb3.t1",
+            title: "CI worker",
+            state: "ci-failed",
+            reason: "Flaky UI test",
+            remediationStatus: nil
+        )
+        XCTAssertTrue(transient.isAutoRecovering)
+        XCTAssertEqual(transient.autoRecoveryBadgeLabel, "Auto-recovering")
+
+        let questionJSON = Data(#"""
+        {
+          "id": "q_ios_rich",
+          "kind": "decision",
+          "title": "Roll out new onboarding?",
+          "body": "A/B test hit +18% activation across 500 signups.",
+          "goal": "Improve Day-1 activation",
+          "recommendation": "Ship to 100% of users",
+          "options": ["Ship to 100%", "Keep at 50%"]
+        }
+        """#.utf8)
+        let question = try ProtocolDecoder.json.decode(FleetPortfolioQuestion.self, from: questionJSON)
+        XCTAssertEqual(question.body, "A/B test hit +18% activation across 500 signups.")
+        XCTAssertEqual(question.goal, "Improve Day-1 activation")
+        XCTAssertEqual(question.recommendation, "Ship to 100% of users")
+        XCTAssertEqual(question.options, ["Ship to 100%", "Keep at 50%"])
+    }
+
+    func testOwnerRequestGroupingByProjectSortingAndConcreteStageReason() throws {
+        let requests = [
+            FleetOwnerRequest(id: "g1", summary: "General follow-up", project: nil, stage: "waiting_on_you", updatedAt: "2026-12-10T16:40:00Z"),
+            FleetOwnerRequest(id: "b1", summary: "Brex sync", project: "Brex", stage: "moving_forward", updatedAt: "2026-12-10T16:30:00Z"),
+            FleetOwnerRequest(id: "l1", summary: "Loopit pinned", project: "Loopit", stage: "moving_forward", updatedAt: "2026-12-10T14:00:00Z"),
+            FleetOwnerRequest(id: "r1", summary: "BB Recorder 1", project: "BB Recorder", stage: "waiting_on_you", updatedAt: "2026-12-10T15:00:00Z"),
+            FleetOwnerRequest(id: "r2", summary: "BB Recorder 2", project: "BB Recorder", stage: "waiting_on_you", updatedAt: "2026-12-10T15:10:00Z")
+        ]
+
+        let sections = OwnerRequestGrouping.group(
+            requests,
+            mode: .byProject,
+            pinnedProjectKeys: ["loopit"]
+        )
+        XCTAssertEqual(sections.map(\.title), ["BB Recorder", "Loopit", "Brex", "General"])
+        XCTAssertEqual(sections[0].waitingOnYouCount, 2)
+        XCTAssertTrue(sections.last?.isGeneral == true)
+
+        XCTAssertTrue(ProjectStatusBoardSnapshot.isGenericHubCountReason("2 decisions waiting on you"))
+        XCTAssertTrue(ProjectStatusBoardSnapshot.isGenericHubCountReason("1 blocked session needs unblocking"))
+        XCTAssertTrue(ProjectStatusBoardSnapshot.isGenericHubCountReason("1 running · 1 waiting on CI"))
+        XCTAssertFalse(ProjectStatusBoardSnapshot.isGenericHubCountReason("Waiting on App Store Connect key"))
+
+        // Concrete stageReason overrides generic Hub counts, and Hub blockedItems prevents fallback thread injection
+        let portfolio = FleetPortfolio(
+            projects: [
+                FleetPortfolioProject(
+                    id: "openagi",
+                    name: "openAGI",
+                    stage: "waiting_on_you",
+                    stageReason: "2 decisions waiting on you",
+                    counts: FleetPortfolioCounts(running: 1, needsYou: 2, total: 2),
+                    openQuestions: [
+                        FleetPortfolioQuestion(
+                            id: "q1",
+                            title: "Approve build 2188 for TestFlight?",
+                            body: "All tests green.",
+                            goal: "Ship iOS parity",
+                            recommendation: "Ship now",
+                            options: ["Ship now", "Wait"]
+                        )
+                    ],
+                    blockedItems: [
+                        FleetPortfolioBlockedItem(
+                            threadKey: "paseo:bb3.auto",
+                            title: "Model worker",
+                            state: "error",
+                            reason: "503 overloaded",
+                            remediationStatus: "auto_retrying"
+                        )
+                    ]
+                ),
+                FleetPortfolioProject(
+                    id: "loopit",
+                    name: "Loopit",
+                    stage: "waiting_on_you",
+                    stageReason: "1 blocked session needs unblocking",
+                    counts: FleetPortfolioCounts(total: 1, blocked: 1),
+                    blockedItems: [
+                        FleetPortfolioBlockedItem(
+                            threadKey: "paseo:bb3.blk",
+                            title: "Billing deploy",
+                            state: "infra-blocked",
+                            reason: "Generic",
+                            remediationStatus: "needs_owner",
+                            blockerDetail: "Missing STRIPE_SECRET in production"
+                        )
+                    ]
+                )
+            ]
+        )
+
+        let stateJSON = Data(#"""
+        {
+          "snapshot": {
+            "threads": [
+              {
+                "key": "paseo:bb3.stale",
+                "title": "Stale error thread",
+                "project": "openAGI",
+                "state": "error",
+                "reason": "Old unhandled error"
+              }
+            ]
+          }
+        }
+        """#.utf8)
+        let fleetState = try ProtocolDecoder.json.decode(FleetState.self, from: stateJSON)
+        let board = ProjectStatusBoardSnapshot.build(portfolio: portfolio, hierarchy: nil, fleetState: fleetState)
+        let byName = Dictionary(uniqueKeysWithValues: board.projects.map { ($0.name, $0) })
+
+        let openagi = try XCTUnwrap(byName["openAGI"])
+        XCTAssertEqual(openagi.stageReason, "Approve build 2188 for TestFlight?")
+        // Hub supplied blockedItems (1 auto_retrying item); fallback fleetState thread must NOT be injected on top!
+        XCTAssertEqual(openagi.blockedItems.count, 1)
+        XCTAssertEqual(openagi.blockedItems.first?.threadKey, "paseo:bb3.auto")
+        XCTAssertEqual(openagi.decisions.first?.recommendation, "Ship now")
+        XCTAssertEqual(openagi.decisions.first?.options, ["Ship now", "Wait"])
+
+        let loopit = try XCTUnwrap(byName["Loopit"])
+        XCTAssertEqual(loopit.stageReason, "Blocked: Missing STRIPE_SECRET in production")
+    }
 }

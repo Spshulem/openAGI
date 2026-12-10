@@ -287,7 +287,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
-  const requestsLedger = new RequestsLedgerStore({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  const requestsLedger = supervisor?.requestsLedger ?? new RequestsLedgerStore({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   // Every card carries its `revision`, so a device can say which decision it
   // showed and the hub can tell at send time whether it is still that one.
   const state = () => slimHttpState(withCardRevisions(supervisor.getState()));
@@ -635,6 +635,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const limit = Number(url?.searchParams?.get("limit") ?? 250);
           const windowDays = Number(url?.searchParams?.get("windowDays") ?? 14);
           const status = (url?.searchParams?.get("status") ?? "").trim();
+          const project = (url?.searchParams?.get("project") ?? "").trim();
           if (!Number.isInteger(limit) || limit < 1 || limit > 400) {
             return fail(400, "Pass a limit of 1-400.");
           }
@@ -644,11 +645,28 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (status.length > 40) {
             return fail(400, "Pass status up to 40 characters.");
           }
+          if (project.length > 120) {
+            return fail(400, "Pass project up to 120 characters.");
+          }
           if (typeof getSupervisorChatMessages === "function" || typeof supervisor.getRequests !== "function") {
             const messages = typeof getSupervisorChatMessages === "function"
               ? (getSupervisorChatMessages() ?? [])
               : (typeof supervisor.getSupervisorChatMessages === "function" ? supervisor.getSupervisorChatMessages() : []);
-            const currentState = supervisor.getState();
+            const rawState = supervisor.getState();
+            const organization = rawState?.organization
+              ?? (typeof supervisor.getOrganization === "function" ? supervisor.getOrganization() : null)
+              ?? (typeof supervisor.store?.organization === "function" ? supervisor.store.organization() : null);
+            const storeTerminalPrs = typeof supervisor.store?.terminalPrs === "function"
+              ? supervisor.store.terminalPrs()
+              : null;
+            const mergedTerminalPrs = (storeTerminalPrs || rawState?.terminalPrs)
+              ? { ...(storeTerminalPrs ?? {}), ...(rawState?.terminalPrs ?? {}) }
+              : undefined;
+            const currentState = {
+              ...(rawState ?? {}),
+              ...(organization ? { organization } : {}),
+              ...(mergedTerminalPrs ? { terminalPrs: mergedTerminalPrs } : {})
+            };
             let portfolio = null;
             if (typeof supervisor.getPortfolio === "function") {
               try { portfolio = await supervisor.getPortfolio(); } catch { portfolio = null; }
@@ -663,7 +681,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             }
             let activeWork = null;
             if (typeof supervisor.getActiveWork === "function") {
-              try { activeWork = await supervisor.getActiveWork({ limit: 100 }); } catch { activeWork = null; }
+              try { activeWork = await supervisor.getActiveWork({ includeDone: true, limit: 200 }); } catch { activeWork = null; }
             }
             const ledger = buildOwnerRequestsLedger({
               messages,
@@ -673,13 +691,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               overrides: requestsLedger.getOverrides(),
               limit,
               statusFilter: status || null,
+              projectFilter: project || null,
               windowDays,
               now: clock()
             });
             requestsLedger.recordCaptured(ledger.items);
             return ok(ledger);
           }
-          return ok(await supervisor.getRequests({ limit, status: status || null, windowDays }));
+          return ok(await supervisor.getRequests({ limit, status: status || null, ...(project ? { project } : {}), windowDays }));
         }
         if (parts.length === 3 && parts[2] === "status") {
           if (method !== "POST") return fail(405, "Use POST.");
@@ -700,6 +719,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               updatedBy: resolvedActor,
               now: clock()
             });
+            try { supervisor?.emitFleet?.("requests-updated"); } catch { /* best-effort */ }
             return ok({ ok: true, id: reqId, override });
           }
           return ok(await supervisor.updateRequestStatus(reqId, {
