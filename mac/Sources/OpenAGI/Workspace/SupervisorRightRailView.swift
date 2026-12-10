@@ -28,9 +28,9 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
 
   var title: String {
     switch self {
-    case .open: return "Open"
-    case .waitingOnYou: return "Waiting on You"
-    case .movingForward: return "Moving Forward"
+    case .open: return "All Open"
+    case .waitingOnYou: return "Needs You"
+    case .movingForward: return "In Progress"
     case .done: return "Done"
     }
   }
@@ -89,6 +89,45 @@ struct SupervisorRightRailView: View {
       if let lr = req.lastReply, lr.lowercased().contains(q) { return true }
       if let pr = req.prRef, pr.lowercased().contains(q) { return true }
       return false
+    }
+  }
+
+  private struct RequestBucketSection: Identifiable {
+    let title: String
+    let items: [FleetOwnerRequest]
+    var id: String { title }
+  }
+
+  private static let requestBucketOrder = ["Today", "Yesterday", "This Week", "Earlier"]
+
+  private static func bucket(for isoDate: String?, now: Date = Date(), calendar: Calendar = .current) -> String {
+    guard let isoDate, !isoDate.isEmpty, let date = FleetWatching.parseDate(isoDate) else {
+      return "Earlier"
+    }
+    if calendar.isDateInToday(date) {
+      return "Today"
+    }
+    if calendar.isDateInYesterday(date) {
+      return "Yesterday"
+    }
+    if let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: now)),
+       date >= sevenDaysAgo {
+      return "This Week"
+    }
+    return "Earlier"
+  }
+
+  private var groupedFilteredRequests: [RequestBucketSection] {
+    var buckets: [String: [FleetOwnerRequest]] = [:]
+    let now = Date()
+    let calendar = Calendar.current
+    for req in filteredRequests {
+      let key = Self.bucket(for: req.updatedAt ?? req.createdAt, now: now, calendar: calendar)
+      buckets[key, default: []].append(req)
+    }
+    return Self.requestBucketOrder.compactMap { title in
+      guard let items = buckets[title], !items.isEmpty else { return nil }
+      return RequestBucketSection(title: title, items: items)
     }
   }
 
@@ -326,17 +365,32 @@ struct SupervisorRightRailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
+        let sections = groupedFilteredRequests
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 8) {
-            ForEach(visible) { req in
-              OwnerRequestRowCard(
-                req: req,
-                fleet: fleet,
-                onJumpToMessage: onJumpToMessage,
-                onOpenThread: onOpenThread,
-                onSendToSupervisor: onSendToSupervisor,
-                onOpenQuestion: onOpenQuestion
-              )
+            ForEach(sections) { section in
+              HStack(spacing: 5) {
+                Text("\(section.title) · \(section.items.count)")
+                  .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                  .foregroundStyle(appearance.muted)
+                  .textCase(.uppercase)
+                Rectangle()
+                  .fill(appearance.edge)
+                  .frame(height: 0.5)
+              }
+              .padding(.top, section.id == sections.first?.id ? 0 : 4)
+              .padding(.bottom, 1)
+
+              ForEach(section.items) { req in
+                OwnerRequestRowCard(
+                  req: req,
+                  fleet: fleet,
+                  onJumpToMessage: onJumpToMessage,
+                  onOpenThread: onOpenThread,
+                  onSendToSupervisor: onSendToSupervisor,
+                  onOpenQuestion: onOpenQuestion
+                )
+              }
             }
           }
           .padding(10)
@@ -476,10 +530,14 @@ private struct OwnerRequestRowCard: View {
     }
     switch req.normalizedStage {
     case "moving_forward":
-      return ("Moving Forward", appearance.accent)
+      return ("In Progress", appearance.accent)
     default:
-      return ("Waiting on You", appearance.caution)
+      return ("Needs You", appearance.caution)
     }
+  }
+
+  private var isReadyToVerify: Bool {
+    !req.isDone && req.normalizedStage == "moving_forward" && req.readyToVerify == true
   }
 
   /// Primary concrete follow-up action from Hub `suggestedActions`, or a smart fallback for older Hubs.
@@ -748,123 +806,55 @@ private struct OwnerRequestRowCard: View {
       }
 
       // Footer Row 2: Utilities (Jump · Chat · PR #N ↗ · ✓ Done / Reopen · Dismiss)
-      HStack(spacing: 5) {
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 5) {
-            if let msgId = req.messageId, !msgId.isEmpty {
-              Button {
-                onJumpToMessage(msgId)
-              } label: {
-                HStack(spacing: 3) {
-                  Image(systemName: "arrow.up.left")
-                    .font(.system(size: 9, weight: .semibold))
-                  Text("Jump")
-                    .font(.system(size: 10, weight: .medium))
-                }
-                .foregroundStyle(appearance.inkSecondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .fixedSize(horizontal: true, vertical: false)
-              }
-              .buttonStyle(.plain)
-              .help("Scroll Supervisor chat to this request turn")
-            }
-
-            if let tk = req.threadKey, !tk.isEmpty {
-              Button {
-                onOpenThread(tk)
-              } label: {
-                HStack(spacing: 3) {
-                  Image(systemName: "terminal")
-                    .font(.system(size: 9, weight: .semibold))
-                  Text("Chat")
-                    .font(.system(size: 10, weight: .medium))
-                }
-                .foregroundStyle(appearance.accent)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .fixedSize(horizontal: true, vertical: false)
-              }
-              .buttonStyle(.plain)
-              .help("Open linked agent chat")
-            }
-
-            if let prURL = req.githubURL {
-              Button {
-                NSWorkspace.shared.open(prURL)
-              } label: {
-                HStack(spacing: 3) {
-                  Image(systemName: "arrow.triangle.pull")
-                    .font(.system(size: 9, weight: .semibold))
-                  Text(prButtonLabel)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                }
-                .foregroundStyle(Color.blue)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Color.blue.opacity(0.11), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .fixedSize(horizontal: true, vertical: false)
-              }
-              .buttonStyle(.plain)
-              .help("Open \(req.prRef ?? "PR") on GitHub")
-            }
+      if isReadyToVerify {
+        VStack(alignment: .leading, spacing: 6) {
+          ScrollView(.horizontal, showsIndicators: false) {
+            utilityLinksRow
           }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
 
-        HStack(spacing: 4) {
-          Button {
-            Task {
-              _ = await fleet.updateOwnerRequestStatus(id: req.id, status: req.isDone ? "open" : "done")
-            }
-          } label: {
-            if isUpdating {
-              ProgressView().controlSize(.mini)
-            } else {
-              HStack(spacing: 3) {
-                Image(systemName: req.isDone ? "arrow.uturn.backward" : "checkmark")
-                  .font(.system(size: 9, weight: .bold))
-                Text(req.isDone ? "Reopen" : "Done")
-                  .font(.system(size: 10, weight: .semibold))
+          HStack(spacing: 5) {
+            Button {
+              Task {
+                _ = await fleet.updateOwnerRequestStatus(id: req.id, status: "done")
               }
-              .foregroundStyle(req.isDone ? appearance.muted : Color.green.opacity(0.85))
-              .padding(.horizontal, 6)
+            } label: {
+              HStack(spacing: 3.5) {
+                Image(systemName: "checkmark.circle")
+                  .font(.system(size: 9.5, weight: .semibold))
+                Text("Looks done? Confirm")
+                  .font(.system(size: 10, weight: .semibold))
+                  .lineLimit(1)
+              }
+              .foregroundStyle(Color.green.opacity(0.9))
+              .padding(.horizontal, 7)
               .padding(.vertical, 3)
-              .background(
-                (req.isDone ? appearance.surfaceActive : Color.green.opacity(0.12)),
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+              .background(Color.green.opacity(0.11), in: Capsule())
+              .overlay(
+                Capsule().strokeBorder(Color.green.opacity(0.28), lineWidth: 0.5)
               )
               .fixedSize(horizontal: true, vertical: false)
             }
-          }
-          .buttonStyle(.plain)
-          .disabled(isUpdating)
-          .help(req.isDone ? "Reopen request" : "Mark request done")
-
-          if !req.isDone {
-            Button {
-              Task {
-                _ = await fleet.updateOwnerRequestStatus(id: req.id, status: "dismissed")
-              }
-            } label: {
-              Text("Dismiss")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(appearance.muted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(appearance.surfaceActive.opacity(0.7), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .fixedSize(horizontal: true, vertical: false)
-            }
             .buttonStyle(.plain)
             .disabled(isUpdating)
-            .help("Dismiss this request")
+            .help("Confirm this work looks done and mark request complete")
+
+            Spacer(minLength: 4)
+
+            statusButtonsRow
           }
         }
-        .fixedSize(horizontal: true, vertical: false)
+      } else {
+        HStack(spacing: 5) {
+          ScrollView(.horizontal, showsIndicators: false) {
+            utilityLinksRow
+          }
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+          statusButtonsRow
+        }
       }
     }
     .padding(9)
@@ -877,6 +867,123 @@ private struct OwnerRequestRowCard: View {
           lineWidth: 0.5
         )
     )
+  }
+
+  private var utilityLinksRow: some View {
+    HStack(spacing: 5) {
+      if let msgId = req.messageId, !msgId.isEmpty {
+        Button {
+          onJumpToMessage(msgId)
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "arrow.up.left")
+              .font(.system(size: 9, weight: .semibold))
+            Text("Jump")
+              .font(.system(size: 10, weight: .medium))
+          }
+          .foregroundStyle(appearance.inkSecondary)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 3)
+          .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+          .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .help("Scroll Supervisor chat to this request turn")
+      }
+
+      if let tk = req.threadKey, !tk.isEmpty {
+        Button {
+          onOpenThread(tk)
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "terminal")
+              .font(.system(size: 9, weight: .semibold))
+            Text("Chat")
+              .font(.system(size: 10, weight: .medium))
+          }
+          .foregroundStyle(appearance.accent)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 3)
+          .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+          .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .help("Open linked agent chat")
+      }
+
+      if let prURL = req.githubURL {
+        Button {
+          NSWorkspace.shared.open(prURL)
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "arrow.triangle.pull")
+              .font(.system(size: 9, weight: .semibold))
+            Text(prButtonLabel)
+              .font(.system(size: 10, weight: .medium, design: .monospaced))
+              .lineLimit(1)
+          }
+          .foregroundStyle(Color.blue)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 3)
+          .background(Color.blue.opacity(0.11), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+          .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .help("Open \(req.prRef ?? "PR") on GitHub")
+      }
+    }
+  }
+
+  private var statusButtonsRow: some View {
+    HStack(spacing: 4) {
+      Button {
+        Task {
+          _ = await fleet.updateOwnerRequestStatus(id: req.id, status: req.isDone ? "open" : "done")
+        }
+      } label: {
+        if isUpdating {
+          ProgressView().controlSize(.mini)
+        } else {
+          HStack(spacing: 3) {
+            Image(systemName: req.isDone ? "arrow.uturn.backward" : "checkmark")
+              .font(.system(size: 9, weight: .bold))
+            Text(req.isDone ? "Reopen" : "Done")
+              .font(.system(size: 10, weight: .semibold))
+          }
+          .foregroundStyle(req.isDone ? appearance.muted : Color.green.opacity(0.85))
+          .padding(.horizontal, 6)
+          .padding(.vertical, 3)
+          .background(
+            (req.isDone ? appearance.surfaceActive : Color.green.opacity(0.12)),
+            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+          )
+          .fixedSize(horizontal: true, vertical: false)
+        }
+      }
+      .buttonStyle(.plain)
+      .disabled(isUpdating)
+      .help(req.isDone ? "Reopen request" : "Mark request done")
+
+      if !req.isDone {
+        Button {
+          Task {
+            _ = await fleet.updateOwnerRequestStatus(id: req.id, status: "dismissed")
+          }
+        } label: {
+          Text("Dismiss")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(appearance.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(appearance.surfaceActive.opacity(0.7), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .disabled(isUpdating)
+        .help("Dismiss this request")
+      }
+    }
+    .fixedSize(horizontal: true, vertical: false)
   }
 
   private func actionIcon(for kind: String) -> String {

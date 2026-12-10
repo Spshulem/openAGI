@@ -2803,11 +2803,12 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let handoffConfirmed: Bool
   let lastReply: String?
   let suggestedActions: [FleetOwnerRequestAction]
+  let readyToVerify: Bool?
 
   enum CodingKeys: String, CodingKey {
     case id, messageId, requestId, summary, project, stage, status, statusReason
     case threadKey, prRef, prUrl, createdAt, updatedAt
-    case questionId, handoffConfirmed, lastReply, suggestedActions
+    case questionId, handoffConfirmed, lastReply, suggestedActions, readyToVerify
   }
 
   private enum AltKeys: String, CodingKey {
@@ -2831,7 +2832,8 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     questionId: String? = nil,
     handoffConfirmed: Bool = true,
     lastReply: String? = nil,
-    suggestedActions: [FleetOwnerRequestAction] = []
+    suggestedActions: [FleetOwnerRequestAction] = [],
+    readyToVerify: Bool? = false
   ) {
     self.id = id
     self.messageId = messageId
@@ -2850,6 +2852,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     self.handoffConfirmed = handoffConfirmed
     self.lastReply = lastReply
     self.suggestedActions = suggestedActions
+    self.readyToVerify = readyToVerify
   }
 
   init(from decoder: Decoder) throws {
@@ -2899,6 +2902,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     handoffConfirmed = (try? c.decodeIfPresent(Bool.self, forKey: .handoffConfirmed)) ?? true
     lastReply = Self.clean(try? c.decodeIfPresent(String.self, forKey: .lastReply))
     suggestedActions = ((try? c.decodeIfPresent([Lossy<FleetOwnerRequestAction>].self, forKey: .suggestedActions)) ?? []).compactMap(\.value)
+    readyToVerify = (try? c.decodeIfPresent(Bool.self, forKey: .readyToVerify)) ?? false
   }
 
   private static func clean(_ raw: String?) -> String? {

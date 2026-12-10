@@ -6648,6 +6648,42 @@ export class FleetSupervisor {
     return { status: "blocked", detail: "OpenAGI native coding runner is unavailable for this chat." };
   }
 
+  resolveAnsweredQuestionsOnThread(threadKeys, answerText, { questionId = null, excludeQuestionId = null, resumeOnlyAlerts = false } = {}) {
+    const keys = new Set(
+      (Array.isArray(threadKeys) ? threadKeys : [threadKeys])
+        .map((k) => String(k ?? "").trim())
+        .filter(Boolean)
+    );
+    const resolved = [];
+    for (const q of this.store.openQuestions()) {
+      if (excludeQuestionId && q.id === excludeQuestionId) continue;
+      const explicitTarget = Boolean(questionId && q.id === questionId);
+      const matchesThread = Boolean(q.threadKey && keys.has(q.threadKey));
+      if (!explicitTarget && !matchesThread) continue;
+      if (resumeOnlyAlerts && !["completed", "session-error", "undelivered-handoff"].includes(q.kind)) {
+        continue;
+      }
+      if (!explicitTarget) {
+        // Keep explicit Hard Red Line gates open until the owner explicitly acts on that gate,
+        // while immediately resolving regular policy/clarification/stuck/error questions once
+        // the owner's reply is delivered to the owning session.
+        const isHardGate = q.mergeAsk === true
+          || q.kind === "merge"
+          || q.kind === "permission"
+          || q.kind === "prompt"
+          || isDeployApprovalGoalGate(q)
+          || q.meta?.ownerGate === "global_flag_rollout"
+          || q.meta?.ownerGate === "store_submit"
+          || (q.risky === true && q.kind === "approval");
+        if (isHardGate) continue;
+      }
+      this.store.answerQuestion(q.id, answerText);
+      this.resolveOutreach(q, "reply", "acted");
+      resolved.push(q.id);
+    }
+    return resolved;
+  }
+
   async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false } = {}) {
     const blockDurableText = noDurableHold === true || sensitive === true;
     const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : text;
@@ -6669,12 +6705,12 @@ export class FleetSupervisor {
       const chatQueue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.() ?? null;
       const writeRouter = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.() ?? null;
       const requestId = key ?? `fleet_${Date.now()}_${randomBytes(4).toString("hex")}`;
-      const transferredPaseoRef = this.config.paseo?.enabled
-        && chat?.executionBinding?.transferredFrom === "paseo"
+      const linkedPaseoRef = chat?.executionBinding?.transferredFrom === "paseo"
         && typeof chat?.executionBinding?.transferredExternalRef === "string"
         && chat.executionBinding.transferredExternalRef.includes(".")
         ? `paseo:${chat.executionBinding.transferredExternalRef.trim()}`
         : null;
+      const transferredPaseoRef = this.config.paseo?.enabled ? linkedPaseoRef : null;
 
       // Preflight: if a live Paseo process currently holds the writer lock on this
       // transferred native session (or holds an active live Antigravity ACP turn),
@@ -6733,6 +6769,12 @@ export class FleetSupervisor {
             }
           } else {
             this.ownerAnsweredAt.set(effectiveKey, this.now());
+            this.store.markCompletionReviewed(effectiveKey, this.now());
+            this.resolveAnsweredQuestionsOnThread(
+              [effectiveKey, threadKey, linkedPaseoRef, transferredPaseoRef, redirectedFrom],
+              safeDurableText,
+              { questionId, resumeOnlyAlerts: resume }
+            );
             const action = this.store.recordAction({
               threadKey: effectiveKey,
               playbook: "owner-message",
@@ -6760,6 +6802,12 @@ export class FleetSupervisor {
         try {
           const res = await writeRouter.sendTurn({ chatId, requestId, text, senderDevice: "fleet" });
           this.ownerAnsweredAt.set(effectiveKey, this.now());
+          this.store.markCompletionReviewed(effectiveKey, this.now());
+          this.resolveAnsweredQuestionsOnThread(
+            [effectiveKey, threadKey, linkedPaseoRef, transferredPaseoRef, redirectedFrom],
+            safeDurableText,
+            { questionId, resumeOnlyAlerts: resume }
+          );
           const action = this.store.recordAction({
             threadKey: effectiveKey,
             playbook: "owner-message",
@@ -6988,12 +7036,16 @@ export class FleetSupervisor {
     let followThroughWatch = null;
     if (delivery.status === "sent") {
       this.store.markCompletionReviewed(thread.key, this.now());
-      for (const q of this.store.openQuestions()) {
-        if (["completed", "session-error", "undelivered-handoff"].includes(q.kind) && q.threadKey === thread.key) {
-          this.store.answerQuestion(q.id, safeDurableText);
-          this.resolveOutreach(q, "reply", "acted");
+      const hasAsyncDeliveryDone = Boolean(delivery.done && typeof delivery.done.then === "function");
+      this.resolveAnsweredQuestionsOnThread(
+        [thread.key, effectiveKey, redirectedFrom],
+        safeDurableText,
+        {
+          questionId: hasAsyncDeliveryDone ? null : questionId,
+          excludeQuestionId: hasAsyncDeliveryDone ? questionId : null,
+          resumeOnlyAlerts: resume
         }
-      }
+      );
       // A send that recovered into a replacement session is verified on the
       // session that actually received it, not the disconnected original.
       const recovered = delivery.recoveredSession?.key ? delivery.recoveredSession : null;
@@ -9165,7 +9217,7 @@ export class FleetSupervisor {
     return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
   }
 
-  getRequests({ limit = 80, status = null, windowDays = 14, messages = null } = {}) {
+  getRequests({ limit = 250, status = null, windowDays = 14, messages = null } = {}) {
     const msgs = Array.isArray(messages) ? messages : this.getSupervisorChatMessages();
     const portfolio = this.getPortfolio();
     const activeWork = typeof this.getActiveWork === "function" ? this.getActiveWork({ limit: 100 }) : null;

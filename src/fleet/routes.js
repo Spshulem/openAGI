@@ -622,11 +622,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now());
         if (parts.length === 1) {
           if (method !== "GET") return fail(405, "Use GET.");
-          const limit = Number(url?.searchParams?.get("limit") ?? 80);
+          const limit = Number(url?.searchParams?.get("limit") ?? 250);
           const windowDays = Number(url?.searchParams?.get("windowDays") ?? 14);
           const status = (url?.searchParams?.get("status") ?? "").trim();
-          if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
-            return fail(400, "Pass a limit of 1-200.");
+          if (!Number.isInteger(limit) || limit < 1 || limit > 400) {
+            return fail(400, "Pass a limit of 1-400.");
           }
           if (!Number.isInteger(windowDays) || windowDays < 1 || windowDays > 90) {
             return fail(400, "Pass windowDays of 1-90.");

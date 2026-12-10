@@ -1203,8 +1203,8 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetPortfolio.self, from: data)
     }
 
-    public func fleetRequests(limit: Int = 80, status: String? = nil) async throws -> FleetOwnerRequestsSnapshot {
-        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200)))]
+    public func fleetRequests(limit: Int = 250, status: String? = nil) async throws -> FleetOwnerRequestsSnapshot {
+        var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 300)))]
         if let status, !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             items.append(URLQueryItem(name: "status", value: status.trimmingCharacters(in: .whitespacesAndNewlines)))
         }

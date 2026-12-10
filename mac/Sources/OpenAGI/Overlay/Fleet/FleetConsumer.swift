@@ -696,8 +696,8 @@ final class FleetConsumer: ObservableObject {
 
   /// Fetches the Owner Requests Ledger from `GET /fleet/api/requests`.
   /// Degrades cleanly on older Hubs (404/503).
-  func fetchOwnerRequests(limit: Int = 80) async {
-    let clamped = max(1, min(120, limit))
+  func fetchOwnerRequests(limit: Int = 250) async {
+    let clamped = max(1, min(300, limit))
     isLoadingOwnerRequests = true
     defer { isLoadingOwnerRequests = false }
     let req = request(path: "/fleet/api/requests?limit=\(clamped)", method: "GET", timeout: 20)
@@ -1678,6 +1678,13 @@ final class FleetConsumer: ObservableObject {
   /// Opens or closes a Watching group that starts collapsed.
   func toggleWatchGroup(_ group: String) {
     if openWatchGroups.contains(group) { openWatchGroups.remove(group) } else { openWatchGroups.insert(group) }
+  }
+
+  /// The currently focused question in the compact overlay single-card deck.
+  var currentQuestion: FleetQuestion? {
+    guard !questions.isEmpty else { return nil }
+    let idx = min(max(0, currentQuestionIndex), questions.count - 1)
+    return questions[idx]
   }
 
   func stepQuestion(_ delta: Int) {
