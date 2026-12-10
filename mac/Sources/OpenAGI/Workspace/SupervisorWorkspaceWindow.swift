@@ -318,6 +318,10 @@ struct SupervisorWorkspaceView: View {
   @State private var expandedUserMessageIDs: Set<String> = []
   @State private var newProjectName: String = ""
   @State private var isSupervisorScrollAtBottom: Bool = true
+  /// Bumped when a history read replaces the conversation: the transcript
+  /// is rebuilt (a fresh scroll container that opens at the latest message)
+  /// rather than kept with a lazy size estimate from the old conversation.
+  @State private var transcriptGeneration = 0
   @State private var isAgentScrollAtBottom: Bool = true
   @State private var newProjectTheme: String = ""
   @State private var newProjectAlias: String = ""
@@ -2596,10 +2600,27 @@ struct SupervisorWorkspaceView: View {
                 .help("Jump to latest messages")
               }
             }
-            .onChange(of: supervisor.messages.count) { _, _ in
+            // Follow new messages while at the end. Keyed on the newest
+            // message, not the count: history is a short window, so once it
+            // is full a new reply keeps the count and the view stopped
+            // following.
+            .onChange(of: supervisor.messages.last?.id) { _, _ in
               if activeChannel == .general && isSupervisorScrollAtBottom {
                 proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
               }
+            }
+            // A history read replaced the conversation (empty then full
+            // again, or no messages in common: a restarted or failed-over
+            // main). The lazy transcript kept the old conversation's size
+            // estimate and offset, stopped updating, and no scrollTo could
+            // reach a row: the pane sat blank with Latest showing. Rebuild
+            // the transcript instead; the new container opens at the latest
+            // message (onAppear above), as coming back from an agent chat
+            // does.
+            .onChange(of: supervisor.messages.map(\.id)) { old, new in
+              guard SupervisorTranscriptState.replacesConversation(old: old, new: new) else { return }
+              isSupervisorScrollAtBottom = true
+              transcriptGeneration += 1
             }
             .onChange(of: supervisor.streamingReplyText) { _, text in
               if activeChannel == .general && isSupervisorScrollAtBottom, text != nil {
@@ -2639,6 +2660,7 @@ struct SupervisorWorkspaceView: View {
               performSupervisorMessageJump(messageId, proxy: proxy)
             }
           }
+          .id(transcriptGeneration)
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3481,7 +3503,23 @@ struct SupervisorWorkspaceView: View {
     }
 
     if supervisor.messages.isEmpty {
-      generalEmptyHero
+      switch SupervisorTranscriptState.make(messageCount: 0, link: supervisor.hubLink) {
+      case .loading:
+        transcriptNotice(
+          title: "Loading the Supervisor conversation…",
+          detail: nil,
+          showsProgress: true
+        )
+      case .unreachable:
+        transcriptNotice(
+          title: "Can't reach OpenAGI main",
+          detail: "The conversation will appear once main answers. Your draft stays here.",
+          showsProgress: false,
+          retry: { Task { await supervisor.refreshMessages() } }
+        )
+      case .empty, .messages:
+        generalEmptyHero
+      }
     } else if visibleMessages.isEmpty {
       Text("No messages matching \"\(trimmedQuery)\".")
         .font(WorkspaceTheme.Typography.secondary)
@@ -3519,6 +3557,41 @@ struct SupervisorWorkspaceView: View {
       }
       supervisorMessagesView(visibleMessages)
     }
+  }
+
+  /// The conversation is loading, or main is out of reach: said in the
+  /// pane, so neither looks like a blank conversation or the welcome.
+  private func transcriptNotice(title: String, detail: String?, showsProgress: Bool,
+                                retry: (() -> Void)? = nil) -> some View {
+    VStack(spacing: WorkspaceTheme.Spacing.x3) {
+      if showsProgress {
+        ProgressView()
+          .controlSize(.small)
+      } else {
+        Image(systemName: "wifi.exclamationmark")
+          .font(.title2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      Text(title)
+        .font(WorkspaceTheme.Typography.body.weight(.semibold))
+        .foregroundStyle(WorkspaceTheme.ink)
+      if let detail {
+        Text(detail)
+          .font(WorkspaceTheme.Typography.secondary)
+          .foregroundStyle(WorkspaceTheme.muted)
+          .multilineTextAlignment(.center)
+          .frame(maxWidth: 420)
+      }
+      if let retry {
+        WorkspaceActionButton(small: true, action: retry) {
+          Text("Try again")
+        }
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, WorkspaceTheme.Spacing.x8)
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("supervisor-transcript-notice")
   }
 
   private var generalEmptyHero: some View {
@@ -5973,73 +6046,82 @@ struct SupervisorWorkspaceView: View {
 
   // MARK: - Shared Supervisor Messages (DESIGN.md Alignment + Markdown)
 
-  @ViewBuilder
+  /// The conversation as one block of exact height. Not lazy: the history
+  /// is a short window (20 messages, more on "load earlier"), and lazy rows
+  /// in the stage's lazy stack worked from estimated heights, so scrolling
+  /// to the end (on returning, on a new reply, after a replaced
+  /// conversation) could land where no row was laid out: a blank pane with
+  /// Latest showing (reproduced on CI). As one child of the stage's lazy
+  /// stack, this block is laid out whenever any of it is on screen, and the
+  /// end-of-chat anchor after it still reports when it is visible.
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
-    ForEach(messages) { msg in
-      let isHighlighted = highlightedMessageID == msg.id
-      let retryPrompt = msg.isFailedTurn ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages) : nil
-      Group {
-        if msg.role == "user" {
-          userBubbleRow(msg)
-        } else {
-          assistantDocumentRow(
-            msg,
-            showsActions: msg.id == lastAssistantId && !supervisor.isSending,
-            retryPrompt: retryPrompt
-          )
+    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+      ForEach(messages) { msg in
+        let isHighlighted = highlightedMessageID == msg.id
+        let retryPrompt = msg.isFailedTurn ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages) : nil
+        Group {
+          if msg.role == "user" {
+            userBubbleRow(msg)
+          } else {
+            assistantDocumentRow(
+              msg,
+              showsActions: msg.id == lastAssistantId && !supervisor.isSending,
+              retryPrompt: retryPrompt
+            )
+          }
         }
+        .padding(isHighlighted ? 6 : 0)
+        .background(
+          isHighlighted ? appearance.accentSoft : Color.clear,
+          in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
+        )
+        .id(SupervisorChatPulseCalculator.messageScrollAnchorID(for: msg.id))
       }
-      .padding(isHighlighted ? 6 : 0)
-      .background(
-        isHighlighted ? appearance.accentSoft : Color.clear,
-        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
-      )
-      .id(SupervisorChatPulseCalculator.messageScrollAnchorID(for: msg.id))
-    }
 
-    // Where the current turn stands, from main's own record of it
-    // (whichever device sent it, streaming here or not) and this Mac's
-    // send: working / slow / stalled / waiting / reconnecting / offline.
-    // Only mount the 1 Hz TimelineView when a send or hub turn is active so
-    // idle sessions incur zero per-second SwiftUI layout wakeups.
-    if SupervisorTimelineGating.shouldTickTurnStatus(
-      isSending: supervisor.isSending,
-      turnStatusActive: supervisor.turnStatus(now: Date()).isActive
-    ) {
-      TimelineView(.periodic(from: .now, by: 1)) { context in
-        let status = supervisor.turnStatus(now: context.date)
-        if supervisor.isSending || status.isActive {
-          // The transcript may already hold this reply (a sync mid-stream):
-          // then only the status line shows, never a second copy.
-          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
-            if supervisor.isSending, let liveText = supervisor.liveReplyText {
-              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
-            }
-            if status.isActive {
-              SupervisorTurnStatusRow(status: status)
-            } else {
-              HStack(spacing: 8) {
-                ProgressView()
-                  .controlSize(.small)
-                Text(sendingStageLabel)
-                  .font(WorkspaceTheme.Typography.caption)
-                  .foregroundStyle(WorkspaceTheme.muted)
+      // Where the current turn stands, from main's own record of it
+      // (whichever device sent it, streaming here or not) and this Mac's
+      // send: working / slow / stalled / waiting / reconnecting / offline.
+      // Only mount the 1 Hz TimelineView when a send or hub turn is active so
+      // idle sessions incur zero per-second SwiftUI layout wakeups.
+      if SupervisorTimelineGating.shouldTickTurnStatus(
+        isSending: supervisor.isSending,
+        turnStatusActive: supervisor.turnStatus(now: Date()).isActive
+      ) {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          let status = supervisor.turnStatus(now: context.date)
+          if supervisor.isSending || status.isActive {
+            // The transcript may already hold this reply (a sync mid-stream):
+            // then only the status line shows, never a second copy.
+            VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+              if supervisor.isSending, let liveText = supervisor.liveReplyText {
+                WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+              }
+              if status.isActive {
+                SupervisorTurnStatusRow(status: status)
+              } else {
+                HStack(spacing: 8) {
+                  ProgressView()
+                    .controlSize(.small)
+                  Text(sendingStageLabel)
+                    .font(WorkspaceTheme.Typography.caption)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                }
+              }
+              if !supervisor.liveTurnSteps.isEmpty {
+                liveWorkTracePill(steps: supervisor.liveTurnSteps, now: context.date)
               }
             }
-            if !supervisor.liveTurnSteps.isEmpty {
-              liveWorkTracePill(steps: supervisor.liveTurnSteps, now: context.date)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
+      Color.clear.frame(height: 20)
     }
-    Color.clear.frame(height: 20)
   }
 
   private func userBubbleRow(_ msg: SyncedSupervisorMessage) -> some View {
