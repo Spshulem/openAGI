@@ -441,6 +441,56 @@ async function listAllPaseoAgents(api, signal) {
 // the caller can record the attempt durably first; if it throws, nothing
 // is created. excludeAgentIds: sessions that must not be adopted (the
 // source's own failover ancestors).
+export function formatFailoverExcerpt(raw, max) {
+  const clean = redactSecrets(String(raw ?? "")).replace(/\r\n/g, "\n").trim();
+  if (!clean) return "";
+  if (!Number.isFinite(max) || max <= 0 || clean.length <= max) return clean;
+  const slice = clean.slice(0, max - 1);
+  // Prefer a clean sentence or word boundary so prompts never cut mid-word
+  // (e.g. "default-of...").
+  const lastSentence = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf(".\n"), slice.lastIndexOf("\n"));
+  if (lastSentence >= Math.floor(max * 0.65)) {
+    return `${slice.slice(0, lastSentence + 1).trimEnd()}…`;
+  }
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(max * 0.5)) {
+    return `${slice.slice(0, lastSpace).trimEnd()}…`;
+  }
+  return `${slice.trimEnd()}…`;
+}
+
+export function buildFailoverPriorTail(timelineEntries = [], fallbackConversation = [], { maxMessages = 6, maxPerMessage = 1600 } = {}) {
+  const rawMessages = Array.isArray(timelineEntries) && timelineEntries.length
+    ? timelineEntries
+        .filter((e) => ["user_message", "assistant_message"].includes(e?.item?.type))
+        .map((e) => ({
+          role: e.item.type === "user_message" ? "user" : "assistant",
+          text: String(e?.item?.text ?? "").trim()
+        }))
+    : (Array.isArray(fallbackConversation) ? fallbackConversation : [])
+        .map((m) => ({
+          role: m?.role === "user" ? "user" : "assistant",
+          text: String(m?.text ?? "").trim()
+        }));
+
+  const cleaned = [];
+  for (const msg of rawMessages) {
+    if (!msg.text) continue;
+    if (/^\[System Error\]/i.test(msg.text)) continue;
+    // Strip repetitive supervisor auto-nudge boilerplate so it never crowds out
+    // real owner instructions or assistant progress in failover handoffs.
+    if (msg.role === "user" && /^\[OpenAGI supervisor\]/i.test(msg.text)) continue;
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev.role === msg.role && prev.text === msg.text) continue;
+    cleaned.push(msg);
+  }
+
+  return cleaned
+    .slice(-maxMessages)
+    .map((m) => `${m.role === "user" ? "Owner" : "Assistant"}: ${formatFailoverExcerpt(m.text, maxPerMessage)}`)
+    .join("\n");
+}
+
 export async function failoverPaseoSessionProvider({
   config,
   thread,
@@ -590,18 +640,11 @@ export async function failoverPaseoSessionProvider({
       return { ok: false, exhaustedProvider, detail: `No ready alternate provider on ${serverId} has a selectable model.` };
     }
 
-    const priorTail = (timelineEntries.length
-      ? timelineEntries
-          .filter((e) => ["user_message", "assistant_message"].includes(e?.item?.type) && !/^\[System Error\]/i.test(String(e?.item?.text ?? "").trim()))
-          .slice(-6)
-          .map((e) => `${e.item.type === "user_message" ? "Owner" : "Assistant"}: ${clampText(redactSecrets(String(e.item.text ?? "")), 420)}`)
-      : (thread?.meta?.conversation ?? [])
-          .filter((m) => !/^\[System Error\]/i.test(String(m?.text ?? "").trim()))
-          .slice(-6)
-          .map((m) => `${m.role === "user" ? "Owner" : "Assistant"}: ${clampText(redactSecrets(String(m.text ?? "")), 420)}`)
-    ).join("\n");
+    const priorTail = buildFailoverPriorTail(timelineEntries, thread?.meta?.conversation, { maxMessages: 6, maxPerMessage: 1600 });
 
-    const baseTitle = clampText(redactSecrets(String(agent?.title ?? thread?.title ?? path.basename(cwd))), 72) || path.basename(cwd);
+    const rawSessionTitle = String(agent?.title ?? thread?.title ?? path.basename(cwd));
+    const baseTitle = formatFailoverExcerpt(rawSessionTitle, 72) || path.basename(cwd);
+    const promptTitle = formatFailoverExcerpt(rawSessionTitle, 240) || baseTitle;
 
     // Cross-host / restart guard: if Paseo already has an unarchived
     // alternate-provider continuation in the same cwd with a matching title
@@ -671,10 +714,10 @@ export async function failoverPaseoSessionProvider({
 
     const prLine = thread?.prRefs?.length ? `Linked PR(s): ${thread.prRefs.slice(0, 3).join(", ")}\n` : "";
     const goalLine = goalContext?.goal
-      ? `Tracked Goal: ${clampText(redactSecrets(goalContext.goal), 260)}\nDefinition of Done: ${clampText(redactSecrets(goalContext.doneCriteria || "Verify all in-scope work is complete."), 260)}\n`
+      ? `Tracked Goal: ${formatFailoverExcerpt(goalContext.goal, 1500)}\nDefinition of Done: ${formatFailoverExcerpt(goalContext.doneCriteria || "Verify all in-scope work is complete.", 2000)}\n`
       : "";
     const prompt = [
-      `[OpenAGI supervisor] Automatic provider failover: continuing "${baseTitle}" on ${chosen.provider}/${chosenModel.id} because the previous ${exhaustedProvider} runtime hit ${clampText(redactSecrets(reason), 120)}.`,
+      `[OpenAGI supervisor] Automatic provider failover: continuing "${promptTitle}" on ${chosen.provider}/${chosenModel.id} because the previous ${exhaustedProvider} runtime hit ${formatFailoverExcerpt(reason, 300)}.`,
       prLine + goalLine,
       priorTail ? `Recent conversation before quota block:\n${priorTail}` : "",
       "Instructions: First run `git status -sb` and `git log -n 3 --oneline` in this workspace to inspect what already landed or is uncommitted. Continue the unfinished in-scope work seamlessly without redoing completed steps. Respect hard red lines: do not merge PRs, deploy to production, send external customer messages, or spend money without explicit owner confirmation."
@@ -815,15 +858,13 @@ async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEnt
   });
   if (!ready?.provider || !model?.id) return null;
 
-  const priorTail = (Array.isArray(baselineEntries) ? baselineEntries : [])
-    .filter((e) => ["user_message", "assistant_message"].includes(e?.item?.type) && !/^\[System Error\]/i.test(String(e?.item?.text ?? "")))
-    .slice(-4)
-    .map((e) => `${e.item.type === "user_message" ? "Owner" : "Assistant"}: ${clampText(redactSecrets(String(e.item.text ?? "")), 400)}`)
-    .join("\n");
+  const priorTail = buildFailoverPriorTail(baselineEntries, [], { maxMessages: 6, maxPerMessage: 1600 });
   const cleanOriginal = String(text ?? "").replace(/^\[OpenAGI supervisor\]\s*(?:Owner says:\s*)?/i, "").trim();
-  const baseTitle = clampText(redactSecrets(String(agent?.title ?? thread?.title ?? path.basename(cwd))), 72) || path.basename(cwd);
+  const rawRecoveryTitle = String(agent?.title ?? thread?.title ?? path.basename(cwd));
+  const baseTitle = formatFailoverExcerpt(rawRecoveryTitle, 72) || path.basename(cwd);
+  const promptTitle = formatFailoverExcerpt(rawRecoveryTitle, 240) || baseTitle;
   const recoveryPrompt = priorTail
-    ? `Continuing from Paseo session "${baseTitle}" (whose previous ${agent?.provider ?? "agent"} runtime disconnected).\n\nRecent context:\n${priorTail}\n\nNew owner request:\n${cleanOriginal || text}`
+    ? `Continuing from Paseo session "${promptTitle}" (whose previous ${agent?.provider ?? "agent"} runtime disconnected).\n\nRecent context:\n${priorTail}\n\nNew owner request:\n${cleanOriginal || text}`
     : (cleanOriginal || text);
 
   const executionModeId = selectExecutionModeId(ready, agent, permissionMode);
