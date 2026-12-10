@@ -428,6 +428,7 @@ enum FleetSearchRanking {
                       threads: [FleetSearchThreadCandidate],
                       hits: [FleetSearchHit],
                       actions: [FleetSearchQuickAction] = [],
+                      now: Date = Date(),
                       projectOf: (FleetSearchHit) -> String? = { $0.project ?? $0.workspace }) -> [FleetSearchResult] {
     let terms = FleetSearchQuery.terms(FleetSearchQuery.normalize(raw))
     if terms.isEmpty { return idleResults(projects: projects, threads: threads, actions: actions) }
@@ -524,10 +525,25 @@ enum FleetSearchRanking {
       ))
     }
 
+    let scoredThreads: [FleetSearchResult] = order.compactMap { key in
+      guard let row = threadRows[key] else { return nil }
+      let boost = activityAndRecencyBoost(activity: row.activity, lastActivityAt: row.lastActivityAt, now: now)
+      return FleetSearchResult(
+        destination: row.destination,
+        title: row.title,
+        context: row.context,
+        snippet: row.snippet,
+        activity: row.activity,
+        lastActivityAt: row.lastActivityAt,
+        relevanceTier: row.relevanceTier,
+        score: row.score + boost
+      )
+    }
+
     let rankedProjects = stableSorted(projectRows).prefix(maxProjects)
-    let rankedThreads = stableSorted(order.compactMap { threadRows[$0] }).prefix(maxThreads)
+    let rankedThreads = deduplicateNonActiveThreads(stableSorted(scoredThreads), limit: maxThreads)
     let rankedActions = stableSorted(actionRows)
-    return Array(rankedProjects) + Array(rankedThreads) + rankedActions
+    return Array(rankedProjects) + rankedThreads + rankedActions
   }
 
   /// No query yet: projects waiting on the owner or running, then the
@@ -558,7 +574,7 @@ enum FleetSearchRanking {
         let act = FleetSearchActivity.classify(state: t.state, live: false, inScan: t.inScan)
         return (idx, t, act, t.lastActivityAt.flatMap(parseDate))
       }
-    let recent = scannedThreads
+    let sortedRecent = scannedThreads
       .sorted { a, b in
         let activeA = (a.activity == .needsYou || a.activity == .running) ? 1 : 0
         let activeB = (b.activity == .needsYou || b.activity == .running) ? 1 : 0
@@ -579,7 +595,6 @@ enum FleetSearchRanking {
         }
         return a.offset < b.offset
       }
-      .prefix(idleThreads)
       .map { entry in
         let t = entry.thread
         return FleetSearchResult(
@@ -592,6 +607,7 @@ enum FleetSearchRanking {
           score: 0
         )
       }
+    let recent = deduplicateNonActiveThreads(sortedRecent, limit: idleThreads)
     let actionRows = actions.map { action in
       FleetSearchResult(
         destination: .action(action),
@@ -670,14 +686,75 @@ enum FleetSearchRanking {
     path.split(separator: "/").last.map(String.init) ?? path
   }
 
-  /// Relevance tier first, then recency (`lastActivityAt` descending), then score, then incoming order.
+  /// Active-first & recency scoring adjustment for thread results so live/recent
+  /// chats surface above stale sleeping and archived threads.
+  private static func activityAndRecencyBoost(
+    activity: FleetSearchActivity?,
+    lastActivityAt: String?,
+    now: Date
+  ) -> Double {
+    var adjustment = 0.0
+    let parsedDate = lastActivityAt.flatMap(parseDate)
+    let ageSeconds: TimeInterval? = parsedDate.map { max(0, now.timeIntervalSince($0)) }
+
+    if let activity {
+      switch activity {
+      case .running, .needsYou:
+        adjustment += 5.0
+      case .idle:
+        break
+      case .sleeping:
+        if let ageSeconds, ageSeconds > 14 * 86_400 {
+          adjustment -= 1.5
+        }
+      case .archived:
+        adjustment -= 5.0
+      }
+    }
+
+    if let ageSeconds {
+      if ageSeconds < 86_400 {
+        adjustment += 4.0
+      } else if ageSeconds < 3 * 86_400 {
+        adjustment += 2.0
+      } else if ageSeconds < 7 * 86_400 {
+        adjustment += 0.8
+      }
+    }
+
+    return adjustment
+  }
+
+  /// Collapses identical `(normalizedTitle, context)` rows among non-active
+  /// (`idle`/`sleeping`/`archived`) threads, preserving the highest-scoring / newest one.
+  private static func deduplicateNonActiveThreads(
+    _ rows: [FleetSearchResult],
+    limit: Int
+  ) -> [FleetSearchResult] {
+    var seenNonActive = Set<String>()
+    var out: [FleetSearchResult] = []
+    out.reserveCapacity(min(rows.count, limit))
+    for row in rows {
+      let isActive = row.activity == .running || row.activity == .needsYou
+      if !isActive {
+        let sig = "\(FleetSearchQuery.normalize(row.title))|\(FleetSearchQuery.normalize(row.context))"
+        guard seenNonActive.insert(sig).inserted else { continue }
+      }
+      out.append(row)
+      if out.count >= limit { break }
+    }
+    return out
+  }
+
+  /// Score descending (incorporating active-first & recency boosts), then recency
+  /// (`lastActivityAt` descending), then relevance tier, then incoming order.
   private static func stableSorted(_ rows: [FleetSearchResult]) -> [FleetSearchResult] {
     let keyed = rows.enumerated().map { idx, row in
       (offset: idx, row: row, date: row.lastActivityAt.flatMap(parseDate))
     }
     return keyed.sorted { a, b in
-      if a.row.relevanceTier != b.row.relevanceTier {
-        return a.row.relevanceTier > b.row.relevanceTier
+      if a.row.score != b.row.score {
+        return a.row.score > b.row.score
       }
       if a.date != b.date {
         switch (a.date, b.date) {
@@ -687,8 +764,8 @@ enum FleetSearchRanking {
         case (nil, nil): break
         }
       }
-      if a.row.score != b.row.score {
-        return a.row.score > b.row.score
+      if a.row.relevanceTier != b.row.relevanceTier {
+        return a.row.relevanceTier > b.row.relevanceTier
       }
       return a.offset < b.offset
     }.map(\.row)

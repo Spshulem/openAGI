@@ -13,6 +13,109 @@ const PR_URL_OR_SLUG_RE = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull
 const SHORTHAND_PR_RE = /\b(?:PR|pull\s+request|merge|opened|created|branch|fixes?\s+PR)\s*#(\d{1,7})\b/gi;
 const CREATED_PR_RE = /\b(?:opened|created|submitted|pushed)\b[^.\n]{0,80}(?:github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b|(?:PR|pull\s+request)\s*#(\d{1,7})\b)/gi;
 
+const SOURCE_AGENT_TITLE_ATTR_RE = /(?:^|\s)source-agent-title\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const AGENTS_MD_PREAMBLE_HEADER_RE = /^#\s*AGENTS\.md\s+instructions(?:\s+for\b[^\n]*)?(?:\r?\n|$)/i;
+const SYSTEM_PREAMBLE_TAG_RE = /<(?:INSTRUCTIONS|environment_context|user_instructions|permissions\s+instructions|collaboration_mode|skills_instructions|app-context|turn_aborted)\b[^>]*>[\s\S]*?(?:<\/(?:INSTRUCTIONS|environment_context|user_instructions|permissions\s+instructions|collaboration_mode|skills_instructions|app-context|turn_aborted)>|$)/gi;
+
+function decodeBasicXmlEntities(text) {
+  return String(text ?? "")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function extractSourceAgentTitle(attrs) {
+  const match = SOURCE_AGENT_TITLE_ATTR_RE.exec(String(attrs ?? ""));
+  const raw = match?.[1] ?? match?.[2] ?? "";
+  return decodeBasicXmlEntities(raw).replace(/\s+/g, " ").trim();
+}
+
+export function cleanTranscriptMessageText(raw) {
+  let text = String(raw ?? "")
+    .replace(/<oai-mem-citation\b[\s\S]*?(?:<\/oai-mem-citation>|$)/gi, "")
+    .replace(/<(?:system_instruction|system-reminder|EXTREMELY_IMPORTANT|TASK_INSTRUCTION)\b[\s\S]*?(?:<\/(?:system_instruction|system-reminder|EXTREMELY_IMPORTANT|TASK_INSTRUCTION)>|$)/gi, "");
+
+  text = text.replace(/<paseo-system\b([^>]*)>([\s\S]*?)(?:<\/paseo-system>|$)/gi, (_full, attrs, inner) => {
+    let title = extractSourceAgentTitle(attrs);
+    const unwrapped = String(inner ?? "").replace(/<agent-response\b([^>]*)>([\s\S]*?)(?:<\/agent-response>|$)/gi, (_m, rAttrs, rInner) => {
+      if (!title) title = extractSourceAgentTitle(rAttrs);
+      return String(rInner ?? "").trim();
+    }).trim();
+    if (!unwrapped) return "";
+    return title ? `From agent "${title}":\n${unwrapped}` : unwrapped;
+  });
+
+  text = text.replace(/<agent-response\b([^>]*)>([\s\S]*?)(?:<\/agent-response>|$)/gi, (_full, attrs, inner) => {
+    const title = extractSourceAgentTitle(attrs);
+    const unwrapped = String(inner ?? "").trim();
+    if (!unwrapped) return "";
+    return title ? `From agent "${title}":\n${unwrapped}` : unwrapped;
+  });
+
+  return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function isSystemPreambleUserMessage(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return true;
+  const hasAgentsHeader = AGENTS_MD_PREAMBLE_HEADER_RE.test(text);
+  const startsWithInstructions = /^<INSTRUCTIONS\b/i.test(text);
+  if (!hasAgentsHeader && !startsWithInstructions) return false;
+  const remainder = text
+    .replace(AGENTS_MD_PREAMBLE_HEADER_RE, "")
+    .replace(SYSTEM_PREAMBLE_TAG_RE, "")
+    .trim();
+  return remainder.length === 0;
+}
+
+function isPrefixDuplicateAssistant(prevNorm, currNorm) {
+  if (!prevNorm || !currNorm) return false;
+  if (currNorm.length > prevNorm.length && currNorm.startsWith(prevNorm)) {
+    if (prevNorm.length >= 12) return true;
+    const nextChar = currNorm[prevNorm.length];
+    return !nextChar || /[\s.,:;!?\-\u2014\u2013()[\]"'`/]/.test(nextChar);
+  }
+  const stripped = prevNorm.replace(/(?:\.{3}|\u2026)\s*$/, "").trim();
+  if (stripped.length >= 12 && stripped.length < prevNorm.length && currNorm.length > stripped.length && currNorm.startsWith(stripped)) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeConversationMessages(messages = []) {
+  const out = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || typeof m.text !== "string") continue;
+    if (m.role === "user" && isSystemPreambleUserMessage(m.text)) continue;
+    const cleaned = cleanTranscriptMessageText(m.text);
+    if (!cleaned) continue;
+    if (m.role === "user" && isSystemPreambleUserMessage(cleaned)) continue;
+    const norm = cleaned.replace(/\s+/g, " ").trim();
+    const prev = out.at(-1);
+    if (prev && prev.role === m.role) {
+      if (prev._norm === norm) {
+        prev.at = m.at ?? prev.at;
+        continue;
+      }
+      if (m.role === "assistant" && isPrefixDuplicateAssistant(prev._norm, norm)) {
+        out[out.length - 1] = {
+          ...prev,
+          ...m,
+          text: cleaned,
+          at: m.at ?? prev.at,
+          actor: m.actor ?? prev.actor,
+          _norm: norm
+        };
+        continue;
+      }
+    }
+    out.push({ ...m, text: cleaned, _norm: norm });
+  }
+  return out.map(({ _norm: _ignored, ...rest }) => rest);
+}
+
 export function extractCodingPrRefs(texts = [], fallbackRepo = null) {
   const validFallback = VALID_GITHUB_REPO_RE.test(String(fallbackRepo ?? "").trim())
     ? String(fallbackRepo).trim()
@@ -295,24 +398,33 @@ export function listCodingFleetThreads(
       const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
       for (const ev of tail) {
         if (!ev || ev.type !== "message" || !ev.text) continue;
-        recentTexts.push(ev.text);
+        if (ev.role === "user" && isSystemPreambleUserMessage(ev.text)) continue;
+        const cleanText = cleanTranscriptMessageText(ev.text);
+        if (!cleanText) continue;
+        if (ev.role === "user" && isSystemPreambleUserMessage(cleanText)) continue;
+        recentTexts.push(cleanText);
         if (ev.role === "user") {
-          lastUserText = ev.text;
+          lastUserText = cleanText;
           lastUserAt = ev.ts ?? ev.at ?? lastUserAt;
         } else if (ev.role === "assistant") {
-          assistantTexts.push(ev.text);
-          lastAgentFull = ev.text;
-          lastAgentText = ev.text.length > 300 ? `${ev.text.slice(0, 299)}…` : ev.text;
+          assistantTexts.push(cleanText);
+          lastAgentFull = cleanText;
+          lastAgentText = cleanText.length > 300 ? `${cleanText.slice(0, 299)}…` : cleanText;
           lastAgentAt = ev.ts ?? ev.at ?? lastAgentAt;
         }
       }
     } catch { /* non-fatal */ }
 
     if (!lastAgentText && !lastUserText && chat.lastMessagePreview) {
-      lastAgentText = chat.lastMessagePreview;
-      lastAgentFull = chat.lastMessagePreview;
-      lastAgentAt = chat.updatedAt ?? chat.createdAt ?? null;
-      recentTexts.push(chat.lastMessagePreview);
+      const cleanPreview = isSystemPreambleUserMessage(chat.lastMessagePreview)
+        ? ""
+        : cleanTranscriptMessageText(chat.lastMessagePreview);
+      if (cleanPreview) {
+        lastAgentText = cleanPreview;
+        lastAgentFull = cleanPreview;
+        lastAgentAt = chat.updatedAt ?? chat.createdAt ?? null;
+        recentTexts.push(cleanPreview);
+      }
     }
 
     const explicitPrRefs = [

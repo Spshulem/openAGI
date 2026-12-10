@@ -287,7 +287,7 @@ function buildRows(state, cachedThreads = new Map()) {
       byKey.set(key, {
         ...thread,
         key,
-        state: thread.state || thread.excluded || thread.agentStatus || "unknown",
+        state: thread.archived ? "archived" : (thread.state || thread.excluded || thread.agentStatus || "unknown"),
         openChat: thread.openChat ?? openChatFor(thread)
       });
     }
@@ -1312,7 +1312,122 @@ export function mergeThreadsWithArchives(liveThreads = new Map(), archiveThreads
   return merged;
 }
 
-export function searchFleet(state, { query, limit = 20, natural = false, includeScores = false } = {}, cachedThreads = new Map()) {
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const RUNNING_OR_NEEDS_HUMAN_STATES = new Set([
+  "running",
+  "working",
+  "needs-human",
+  "needs_human",
+  "ready-needs-human",
+  "ready_to_merge"
+]);
+const ACTIVE_SEARCH_STATES = new Set([
+  ...RUNNING_OR_NEEDS_HUMAN_STATES,
+  "waiting-ci",
+  "waiting_ci"
+]);
+const INACTIVE_SEARCH_STATES = new Set([
+  "idle",
+  "sleeping",
+  "done",
+  "archived",
+  "excluded",
+  "closed"
+]);
+const COLLAPSIBLE_SEARCH_STATES = new Set([
+  "idle",
+  "sleeping",
+  "done",
+  "archived"
+]);
+
+function compareLastActivityDesc(aRow, bRow) {
+  const aIso = String(aRow?.lastActivityAt ?? "");
+  const bIso = String(bRow?.lastActivityAt ?? "");
+  const aMs = Date.parse(aIso);
+  const bMs = Date.parse(bIso);
+  const aValid = Number.isFinite(aMs);
+  const bValid = Number.isFinite(bMs);
+  if (aValid && bValid && bMs !== aMs) return bMs - aMs;
+  if (aValid !== bValid) return bValid ? 1 : -1;
+  return bIso.localeCompare(aIso);
+}
+
+export function computeSearchRankingAdjustment(row, nowMs = Date.now()) {
+  const state = String(row?.state ?? "").trim().toLowerCase();
+  const agentStatus = String(row?.agentStatus ?? "").trim().toLowerCase();
+  const isArchived = Boolean(row?.archived || state === "archived");
+  const isLiveObjectActive = Boolean(
+    row?.live
+    && typeof row.live === "object"
+    && ["busy", "running", "working"].includes(String(row.live.status ?? "").trim().toLowerCase())
+  );
+  const isRunningOrNeedsHuman = !isArchived && (
+    RUNNING_OR_NEEDS_HUMAN_STATES.has(state)
+    || agentStatus === "running"
+    || agentStatus === "working"
+    || isLiveObjectActive
+  );
+  const isActive = isRunningOrNeedsHuman || (!isArchived && (
+    ACTIVE_SEARCH_STATES.has(state)
+    || (row?.live === true && !INACTIVE_SEARCH_STATES.has(state) && !INACTIVE_SEARCH_STATES.has(agentStatus))
+  ));
+
+  let adj = 0;
+  if (isArchived) {
+    adj -= 5.0;
+  } else if (isActive) {
+    adj += 5.0;
+  }
+
+  const ts = Date.parse(row?.lastActivityAt ?? "");
+  if (Number.isFinite(ts)) {
+    const ageMs = Math.max(0, nowMs - ts);
+    if (ageMs < DAY_MS) {
+      adj += 4.0;
+    } else if (ageMs < 3 * DAY_MS) {
+      adj += 2.0;
+    } else if (ageMs < 7 * DAY_MS) {
+      adj += 0.8;
+    } else if (ageMs > 14 * DAY_MS && !isRunningOrNeedsHuman) {
+      adj -= 1.5;
+    }
+  }
+  return adj;
+}
+
+function isCollapsibleSearchRow(row) {
+  const state = String(row?.state ?? "").trim().toLowerCase();
+  const agentStatus = String(row?.agentStatus ?? "").trim().toLowerCase();
+  if (row?.archived || state === "archived") return true;
+  if (ACTIVE_SEARCH_STATES.has(state) || agentStatus === "running" || agentStatus === "working") return false;
+  if (COLLAPSIBLE_SEARCH_STATES.has(state)) return true;
+  if ((!state || state === "unknown") && COLLAPSIBLE_SEARCH_STATES.has(agentStatus)) return true;
+  return false;
+}
+
+export function collapseDuplicateSearchRows(entries = [], getRow = (entry) => entry) {
+  const out = [];
+  const seenCollapsible = new Set();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const row = getRow(entry);
+    if (!row) continue;
+    if (isCollapsibleSearchRow(row)) {
+      const normTitle = normalize(row.title).replace(/\s+/g, " ").trim();
+      if (normTitle) {
+        const normProject = normalize(row.project ?? row.repo ?? row.workspace ?? "").replace(/\s+/g, " ").trim();
+        const dedupeKey = `${normTitle}\0${normProject}`;
+        if (seenCollapsible.has(dedupeKey)) continue;
+        seenCollapsible.add(dedupeKey);
+      }
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+export function searchFleet(state, { query, limit = 20, natural = false, includeScores = false, now = Date.now() } = {}, cachedThreads = new Map()) {
   if (typeof query !== "string" || !query.trim() || query.length > 300) {
     throw new Error("Query must be 1-300 characters.");
   }
@@ -1355,9 +1470,11 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
       || doc.row.reason
       || doc.title;
 
-    const liveBonus = doc.row.live || doc.row.agentStatus === "running" ? 1.5 : 0;
     const exactBonus = allRawMatch ? 6 : 0;
     const coverageBonus = matchedTerms > 1 ? matchedTerms * 2.5 : 0;
+    const lexicalScore = score + exactBonus + coverageBonus;
+    const rankingAdjustment = computeSearchRankingAdjustment(doc.row, now);
+    const isArchived = Boolean(doc.row.archived || doc.row.state === "archived");
 
     const createdBySupervisor = Boolean(
       state?.createdSessions?.[doc.row.key]
@@ -1365,8 +1482,7 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
       || doc.row?.createdBySupervisor
     );
     const reusable = Boolean(
-      !doc.row.archived
-      && doc.row.state !== "archived"
+      !isArchived
       && doc.row.state !== "excluded"
       && doc.row.agentStatus !== "error"
       && (doc.row.kind === "paseo" || doc.row.live)
@@ -1386,13 +1502,16 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
       prRef: doc.prRef,
       prTitle: doc.prTitle ?? null,
       live: Boolean(doc.row.live || doc.row.agentStatus === "running"),
-      state: doc.row.state ?? "unknown",
+      state: isArchived ? "archived" : (doc.row.state ?? "unknown"),
+      ...(isArchived ? { archived: true } : {}),
       createdBySupervisor,
       reusable,
       lastActivityAt: doc.row.lastActivityAt ?? null,
       snippet: bounded(snippetLine, 500),
       openChat: doc.row.openChat ?? null,
-      score: score + exactBonus + liveBonus + coverageBonus,
+      score: lexicalScore + rankingAdjustment,
+      _lexicalScore: lexicalScore,
+      _rankingAdjusted: true,
       matchedTerms
     });
   }
@@ -1400,22 +1519,23 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
   matches.sort(
     (a, b) =>
       b.score - a.score
-      || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""))
+      || compareLastActivityDesc(a, b)
       || a.key.localeCompare(b.key)
   );
+  const collapsed = collapseDuplicateSearchRows(matches);
 
   return {
     query: query.trim(),
-    results: matches.slice(0, limit).map(({ score: _score, matchedTerms: _matched, ...row }) => row),
-    ...(includeScores ? { scoredResults: matches.slice(0, limit) } : {}),
-    total: matches.length,
+    results: collapsed.slice(0, limit).map(({ score: _score, matchedTerms: _matched, _lexicalScore: _lex, _rankingAdjusted: _adj, ...row }) => row),
+    ...(includeScores ? { scoredResults: collapsed.slice(0, limit) } : {}),
+    total: collapsed.length,
     scannedAt: state?.snapshot?.at ?? null,
     coverage: { threads: rows.length, withContext },
     scope: "Supervisor scan, cached recent messages, and local/Paseo Antigravity FTS5 & artifact archives."
   };
 }
 
-export function rankCombinedSearchResults(rows = [], query = "") {
+export function rankCombinedSearchResults(rows = [], query = "", { now = Date.now() } = {}) {
   const weights = { title: 4.5, prTitle: 3.5, workspace: 2.5, repo: 2.5, branch: 2.5, pr: 3, text: 1.5 };
   const qLower = normalize(String(query ?? "").trim());
   const { effectiveTerms } = extractQueryTerms(query, { natural: true });
@@ -1433,8 +1553,9 @@ export function rankCombinedSearchResults(rows = [], query = "") {
       pr: normalize(row.prRef),
       text: normalize(row.snippet)
     };
-    let score = typeof row.score === "number" && Number.isFinite(row.score) ? row.score : 0;
-    if (score === 0 && terms.length > 0) {
+    const hasNumericScore = typeof row.score === "number" && Number.isFinite(row.score) && row.score !== 0;
+    let score = hasNumericScore ? row.score : 0;
+    if (!hasNumericScore && terms.length > 0) {
       for (const term of terms) {
         let hit = 0;
         for (const [field, weight] of Object.entries(weights)) {
@@ -1446,23 +1567,23 @@ export function rankCombinedSearchResults(rows = [], query = "") {
         if (fields.title.includes(qLower) || fields.prTitle.includes(qLower) || fields.pr.includes(qLower) || fields.branch.includes(qLower)) score += 6;
         else if (fields.text.includes(qLower)) score += 4;
       }
-      if (row.live) score += 0.4;
-      if (!["done", "excluded", "archived"].includes(row.state)) score += 0.3;
+    }
+    if (!row._rankingAdjusted) {
+      score += computeSearchRankingAdjustment(row, now);
     }
     const prev = byKey.get(row.key);
     if (!prev || score > prev.score) {
-      const { score: _omit, ...cleanRow } = row;
+      const { score: _omit, _lexicalScore: _lex, _rankingAdjusted: _adj, ...cleanRow } = row;
       byKey.set(row.key, { score, row: cleanRow });
     }
   }
-  return [...byKey.values()]
-    .sort(
-      (a, b) =>
-        b.score - a.score
-        || String(b.row.lastActivityAt ?? "").localeCompare(String(a.row.lastActivityAt ?? ""))
-        || a.row.key.localeCompare(b.row.key)
-    )
-    .map((entry) => entry.row);
+  const ordered = [...byKey.values()].sort(
+    (a, b) =>
+      b.score - a.score
+      || compareLastActivityDesc(a.row, b.row)
+      || a.row.key.localeCompare(b.row.key)
+  );
+  return collapseDuplicateSearchRows(ordered, (entry) => entry.row).map((entry) => entry.row);
 }
 
 export function buildBugDispatchMessage(issueText) {
@@ -1518,11 +1639,11 @@ export async function routeCustomerIssue({ text, state, cachedThreads = new Map(
   // Compute deterministic BM25 margin confidence in [0, 0.98].
   const firstScore = top[0].score;
   const secondScore = top[1]?.score ?? 0;
-  const marginRatio = secondScore > 0 ? (firstScore - secondScore) / Math.max(1, firstScore) : 1;
+  const marginRatio = secondScore > 0 ? Math.max(0, (firstScore - secondScore) / Math.max(1, firstScore)) : 1;
   let primaryIndex = 0;
   let confidence = Math.min(
     0.96,
-    0.52 + Math.min(0.24, firstScore * 0.025) + Math.min(0.2, marginRatio * 0.25)
+    0.52 + Math.min(0.24, Math.max(0, firstScore) * 0.025) + Math.min(0.2, marginRatio * 0.25)
   );
   if (!top[0].live || ["done", "excluded", "archived"].includes(top[0].state)) {
     confidence = Math.min(confidence, 0.72);

@@ -53,12 +53,12 @@ import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
 import { mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
-import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
+import { buildBugDispatchMessage, collapseDuplicateSearchRows, collectArchiveThreads, computeSearchRankingAdjustment, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
-import { getTransferredPaseoRefs, isPaseoThreadTransferred, listCodingFleetThreads } from "./sources/coding.js";
+import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { inferProviderFamilyFromModel, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
@@ -8192,21 +8192,25 @@ export class FleetSupervisor {
 
   _mergeHybridAndLexicalResults({ indexRes, lexicalRes, threads = null, limit, includeArchived = true, includeScores = false, searchTier = "index", deepFallbackUsed = false, indexStats = null }) {
     const byKey = new Map();
+    const nowMs = this.now();
     const lexicalScored = lexicalRes?.scoredResults ?? (lexicalRes?.results ?? []).map((r, i) => ({ ...r, score: Math.max(0.5, 5 - i * 0.2) }));
     for (const row of indexRes?.results ?? []) {
       if (!row?.key) continue;
       if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
-      byKey.set(row.key, { ...row, _rankScore: Number(row.score ?? 0) });
+      const baseScore = Number(row.score ?? 0);
+      const adj = row._rankingAdjusted ? 0 : computeSearchRankingAdjustment(row, nowMs);
+      byKey.set(row.key, { ...row, _rankScore: baseScore + adj });
     }
     for (const row of lexicalScored) {
       if (!row?.key) continue;
       if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
       const existing = byKey.get(row.key);
-      const lexScore = Number(row.score ?? 0);
+      const lexScore = Number(row.score ?? 0) + (row._rankingAdjusted ? 0 : computeSearchRankingAdjustment(row, nowMs));
       if (existing) {
         const signals = [...new Set([...(existing.matchSignals ?? []), "bm25"])];
+        const { _lexicalScore: _l, _rankingAdjusted: _r, ...cleanLex } = row;
         byKey.set(row.key, {
-          ...row,
+          ...cleanLex,
           ...existing,
           snippet: existing.snippet || row.snippet,
           openChat: existing.openChat ?? row.openChat ?? null,
@@ -8218,10 +8222,10 @@ export class FleetSupervisor {
           createdBySupervisor: Boolean(existing.createdBySupervisor || row.createdBySupervisor),
           matchTier: searchTier,
           matchSignals: signals,
-          _rankScore: Math.max(existing._rankScore, lexScore) + Math.min(2.0, Math.min(existing._rankScore, lexScore) * 0.35)
+          _rankScore: Math.max(existing._rankScore, lexScore) + Math.min(2.0, Math.min(Math.max(0, existing._rankScore), Math.max(0, lexScore)) * 0.35)
         });
       } else {
-        const { score: _s, matchedTerms: _m, ...clean } = row;
+        const { score: _s, matchedTerms: _m, _lexicalScore: _l, _rankingAdjusted: _r, ...clean } = row;
         byKey.set(row.key, {
           ...clean,
           matchTier: searchTier,
@@ -8230,17 +8234,18 @@ export class FleetSupervisor {
         });
       }
     }
-    const ordered = [...byKey.values()].sort(
+    const sorted = [...byKey.values()].sort(
       (a, b) =>
         b._rankScore - a._rankScore
         || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""))
         || a.key.localeCompare(b.key)
     );
-    const results = ordered.slice(0, limit).map(({ _rankScore, score, ...row }) => (includeScores ? { ...row, score: Number(_rankScore.toFixed(3)) } : row));
+    const ordered = collapseDuplicateSearchRows(sorted);
+    const results = ordered.slice(0, limit).map(({ _rankScore, score, _lexicalScore, _rankingAdjusted, ...row }) => (includeScores ? { ...row, score: Number(_rankScore.toFixed(3)), _rankingAdjusted: true } : row));
     return {
       query: lexicalRes?.query ?? indexRes?.query ?? "",
       results,
-      ...(includeScores ? { scoredResults: ordered.slice(0, limit).map(({ _rankScore, ...row }) => ({ ...row, score: Number(_rankScore.toFixed(3)) })) } : {}),
+      ...(includeScores ? { scoredResults: ordered.slice(0, limit).map(({ _rankScore, _lexicalScore, _rankingAdjusted, ...row }) => ({ ...row, score: Number(_rankScore.toFixed(3)), _rankingAdjusted: true })) } : {}),
       total: ordered.length,
       searchTier,
       deepFallbackUsed,
@@ -8424,7 +8429,7 @@ export class FleetSupervisor {
     const eligibleTier1Lexical = includeArchived
       ? (tier1Lexical?.scoredResults ?? [])
       : (tier1Lexical?.scoredResults ?? []).filter((row) => !this._isArchivedSearchRow(row, threads));
-    const tier1TopLexScore = eligibleTier1Lexical[0]?.score ?? 0;
+    const tier1TopLexScore = eligibleTier1Lexical[0]?._lexicalScore ?? eligibleTier1Lexical[0]?.score ?? 0;
     const tier1Confident = Boolean(tier1Index.confident || tier1TopLexScore >= 8);
 
     if (!forceDeep && (!useDisk || tier1Confident)) {
@@ -11539,9 +11544,8 @@ export class FleetSupervisor {
     }
     const annotate = (conv) => {
       if (!conv || !Array.isArray(conv.messages)) return conv;
-      const cleaned = dedupeConsecutiveMessages(conv.messages).map((m) => ({
+      const cleaned = sanitizeConversationMessages(conv.messages).map((m) => ({
         ...m,
-        text: stripAgentInternalMarkup(m.text),
         actor: m.actor ?? (m.role === "assistant" ? assistantActor : (String(m.text ?? "").startsWith(SUPERVISOR_PREFIX) ? "Supervisor" : "You"))
       }));
       if (!options?.before && typeof this.store?.queuedOwnerMessages === "function") {
@@ -11685,16 +11689,20 @@ export class FleetSupervisor {
       : { text: row.lastAgentText || snap?.agentSummary || matchingQuestions[0]?.askContext || "", at: row.lastAgentAt ?? snap?.lastAgentAt ?? null };
     const ownerAt = thread ? ownerSpokeAt(thread) : (row.lastOwnerAt ?? snap?.lastUserAt ?? null);
     const ownerText = thread && ownerAt ? (thread.lastUserText ?? "") : (snap?.lastUserText ?? "");
+    const cleanReplyText = cleanTranscriptMessageText(redactSecrets(reply.text));
+    const cleanOwnerText = ownerText && !isSystemPreambleUserMessage(ownerText)
+      ? cleanTranscriptMessageText(redactSecrets(ownerText))
+      : "";
     return {
       key: row.key, kind: row.kind, title: row.title ?? snap?.threadTitle ?? null, workspace: row.workspace ?? snap?.workspace ?? null, repo: row.repo ?? snap?.repo ?? null, branch: row.branch ?? snap?.branch ?? null,
       app: row.app ?? null, agentStatus: row.agentStatus ?? null, live: Boolean(row.live), state: row.state ?? null, health: row.health ?? null,
       reason: row.reason ?? null, blockers: row.blockers ?? [], error: row.error ?? null,
-      lastAgentMessage: { text: clampTail(redactSecrets(reply.text), DETAIL_EXCERPT_MAX), at: reply.at ?? null },
+      lastAgentMessage: { text: clampTail(cleanReplyText, DETAIL_EXCERPT_MAX), at: reply.at ?? null },
       lastOwnerAt: ownerAt,
-      lastOwnerMessage: ownerAt && ownerText
-        ? { text: clampTail(redactSecrets(ownerText), DETAIL_EXCERPT_MAX), at: ownerAt }
+      lastOwnerMessage: ownerAt && cleanOwnerText
+        ? { text: clampTail(cleanOwnerText, DETAIL_EXCERPT_MAX), at: ownerAt }
         : null,
-      activityTruncated: reply.text.length > DETAIL_EXCERPT_MAX || (ownerAt ? String(ownerText).length > DETAIL_EXCERPT_MAX : false),
+      activityTruncated: cleanReplyText.length > DETAIL_EXCERPT_MAX || (ownerAt ? cleanOwnerText.length > DETAIL_EXCERPT_MAX : false),
       lastActivityAt: row.lastActivityAt ?? null,
       pr: row.pr ?? null,
       watch: row.watch ?? null,

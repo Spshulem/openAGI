@@ -152,15 +152,15 @@ final class FleetSearchTests: XCTestCase {
                                  state: "needs-human", lastActivityAt: "2026-12-07T08:00:00Z", inScan: true)
     ]
 
-    // Query matching all 4 at the exact same relevance tier (title prefix "Harbor") sorts by recency descending.
+    // Active/waiting threads rank ahead of idle threads (each sorted by recency).
     let queried = FleetSearchRanking.results(query: "harbor", projects: [], threads: threads, hits: [])
     XCTAssertEqual(queried.compactMap(\.threadKey), [
-      "codex:newest-idle",
       "codex:waiting-newest",
       "codex:active-older",
+      "codex:newest-idle",
       "codex:old-idle"
     ])
-    XCTAssertEqual(queried.first?.lastActivityAt, "2026-12-08T08:00:00Z")
+    XCTAssertEqual(queried.first?.lastActivityAt, "2026-12-07T08:00:00Z")
 
     // Empty/idle query puts active/waiting threads first (sorted by recency), then idle threads by recency.
     let idle = FleetSearchRanking.results(query: "", projects: [], threads: threads, hits: [])

@@ -128,7 +128,7 @@ struct FleetConversationView: View {
     }
 
     private static func cleanText(_ raw: String) -> String {
-        raw
+        let stripped = raw
             .replacingOccurrences(
                 of: #"<oai-mem-citation\b[\s\S]*?(?:</oai-mem-citation>|$)"#,
                 with: "",
@@ -139,23 +139,120 @@ struct FleetConversationView: View {
                 with: "",
                 options: [.regularExpression, .caseInsensitive]
             )
+        return ChatMessageDisplay.unwrapSystemWrappers(stripped)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizeForComparison(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isAssistantRole(_ role: String) -> Bool {
+        role.lowercased() != "user"
+    }
+
+    private static func sameSpeaker(_ lhs: FleetConversationMessage, _ rhs: FleetConversationMessage) -> Bool {
+        guard lhs.role.lowercased() == rhs.role.lowercased() else { return false }
+        let leftActor = lhs.actor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let rightActor = rhs.actor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if leftActor.isEmpty || rightActor.isEmpty { return true }
+        return leftActor == rightActor
+    }
+
+    private static func isPrefixDuplicate(shorter: String, longer: String) -> Bool {
+        guard longer.count > shorter.count else { return false }
+        var stem = shorter
+        if stem.hasSuffix("...") {
+            stem = String(stem.dropLast(3)).trimmingCharacters(in: .whitespaces)
+        } else if stem.hasSuffix("…") {
+            stem = String(stem.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        guard stem.count >= 8 || stem.contains(" ") else { return false }
+        guard longer.hasPrefix(stem) else { return false }
+        let boundaryIndex = longer.index(longer.startIndex, offsetBy: stem.count)
+        guard boundaryIndex < longer.endIndex else { return true }
+        let nextChar = longer[boundaryIndex]
+        if nextChar.isWhitespace || nextChar.isPunctuation {
+            return true
+        }
+        if let lastStem = stem.last, lastStem.isPunctuation {
+            return true
+        }
+        return false
     }
 
     private static func dedupe(_ messages: [FleetConversationMessage]) -> [FleetConversationMessage] {
         var out: [FleetConversationMessage] = []
-        var prevRole: String?
-        var prevNorm: String?
+        var norms: [String] = []
+        out.reserveCapacity(messages.count)
+        norms.reserveCapacity(messages.count)
+
         for m in messages {
             let cleaned = cleanText(m.text)
             guard !cleaned.isEmpty else { continue }
-            let norm = cleaned.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            if prevRole == m.role, prevNorm == norm { continue }
-            prevRole = m.role
-            prevNorm = norm
+            let norm = normalizeForComparison(cleaned)
+            guard !norm.isEmpty else { continue }
+
             var copy = m
             copy.text = cleaned
+
+            if let prev = out.last, let prevNorm = norms.last {
+                if prev.role.lowercased() == m.role.lowercased(), prevNorm == norm {
+                    continue
+                }
+                if isAssistantRole(m.role), sameSpeaker(prev, m) {
+                    if isPrefixDuplicate(shorter: prevNorm, longer: norm) {
+                        out[out.count - 1] = copy
+                        norms[norms.count - 1] = norm
+                        continue
+                    }
+                    if isPrefixDuplicate(shorter: norm, longer: prevNorm) {
+                        continue
+                    }
+                }
+            }
+
             out.append(copy)
+            norms.append(norm)
+        }
+        return out
+    }
+
+    private static func dedupeFallback(_ messages: [SupervisorRecentMessage]) -> [SupervisorRecentMessage] {
+        var out: [SupervisorRecentMessage] = []
+        var norms: [String] = []
+        out.reserveCapacity(messages.count)
+        norms.reserveCapacity(messages.count)
+
+        for m in messages {
+            let cleaned = cleanText(m.text)
+            guard !cleaned.isEmpty else { continue }
+            let norm = normalizeForComparison(cleaned)
+            guard !norm.isEmpty else { continue }
+
+            var copy = m
+            copy.text = cleaned
+
+            if let prev = out.last, let prevNorm = norms.last {
+                if prev.role.lowercased() == m.role.lowercased(), prevNorm == norm {
+                    continue
+                }
+                if isAssistantRole(m.role), prev.role.lowercased() == m.role.lowercased() {
+                    if isPrefixDuplicate(shorter: prevNorm, longer: norm) {
+                        out[out.count - 1] = copy
+                        norms[norms.count - 1] = norm
+                        continue
+                    }
+                    if isPrefixDuplicate(shorter: norm, longer: prevNorm) {
+                        continue
+                    }
+                }
+            }
+
+            out.append(copy)
+            norms.append(norm)
         }
         return out
     }
@@ -437,7 +534,7 @@ struct FleetConversationView: View {
     // MARK: - Message Stream
 
     private var messageListContent: some View {
-        LazyVStack(alignment: .leading, spacing: Theme.Spacing.x4) {
+        LazyVStack(alignment: .leading, spacing: 0) {
             if Self.shouldShowInlineTranscriptRetry(
                 loadError: error,
                 isLoading: loading,
@@ -445,6 +542,7 @@ struct FleetConversationView: View {
                 hasRenderableContent: hasRenderableContent
             ) {
                 inlineTranscriptRetryStrip
+                    .padding(.bottom, Theme.Spacing.x3)
             }
             transcriptSection
             if loading && !hasRenderableContent {
@@ -461,6 +559,7 @@ struct FleetConversationView: View {
                         .font(Theme.Typography.secondary.weight(.semibold))
                         .foregroundStyle(Theme.live)
                 }
+                .padding(.top, Theme.Spacing.x3)
             }
             Color.clear.frame(height: 1).id("conversation-bottom")
         }
@@ -502,13 +601,102 @@ struct FleetConversationView: View {
         .accessibilityIdentifier("conversation-retry-full-transcript")
     }
 
+    private struct DisplayTurn: Identifiable {
+        let id: String
+        let actor: String
+        let isOwner: Bool
+        let text: String
+        let at: Date?
+        let showsHeader: Bool
+        let spacingBefore: CGFloat
+    }
+
+    private func buildDisplayTurns(from messages: [FleetConversationMessage]) -> [DisplayTurn] {
+        var turns: [DisplayTurn] = []
+        turns.reserveCapacity(messages.count)
+        let defaultAgentActor = activeThread.actorLabel ?? "Agent"
+        var prevIsOwner: Bool?
+        var prevActorKey: String?
+
+        for (index, message) in messages.enumerated() {
+            let isOwner = message.role.lowercased() == "user"
+            let actorText = message.actor ?? (isOwner ? "You" : defaultAgentActor)
+            let actorKey = actorText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            let sameConsecutiveAssistant = (prevIsOwner == false && !isOwner && prevActorKey == actorKey)
+            let sameConsecutiveOwner = (prevIsOwner == true && isOwner && prevActorKey == actorKey)
+            let showsHeader = isOwner ? !sameConsecutiveOwner : !sameConsecutiveAssistant
+
+            let spacingBefore: CGFloat
+            if index == 0 {
+                spacingBefore = 0
+            } else if sameConsecutiveAssistant || sameConsecutiveOwner {
+                spacingBefore = Theme.Spacing.x2
+            } else {
+                spacingBefore = Theme.Spacing.x4
+            }
+
+            let stableID = message.id.isEmpty ? "turn-\(index)-\(message.role)" : message.id
+            turns.append(DisplayTurn(
+                id: stableID,
+                actor: actorText,
+                isOwner: isOwner,
+                text: message.text,
+                at: message.at,
+                showsHeader: showsHeader,
+                spacingBefore: spacingBefore
+            ))
+
+            prevIsOwner = isOwner
+            prevActorKey = actorKey
+        }
+        return turns
+    }
+
+    private func buildFallbackDisplayTurns(from messages: [SupervisorRecentMessage]) -> [DisplayTurn] {
+        let deduped = Self.dedupeFallback(messages)
+        var turns: [DisplayTurn] = []
+        turns.reserveCapacity(deduped.count)
+        let defaultAgentActor = activeThread.actorLabel ?? "Agent"
+        var prevIsOwner: Bool?
+
+        for (index, message) in deduped.enumerated() {
+            let isOwner = message.role.lowercased() == "user"
+            let actorText = isOwner ? "You" : defaultAgentActor
+            let sameConsecutive = (prevIsOwner == isOwner)
+            let spacingBefore: CGFloat
+            if index == 0 {
+                spacingBefore = 0
+            } else if sameConsecutive {
+                spacingBefore = Theme.Spacing.x2
+            } else {
+                spacingBefore = Theme.Spacing.x4
+            }
+            turns.append(DisplayTurn(
+                id: "fallback-\(index)-\(message.id)",
+                actor: actorText,
+                isOwner: isOwner,
+                text: message.text,
+                at: message.at,
+                showsHeader: !sameConsecutive,
+                spacingBefore: spacingBefore
+            ))
+            prevIsOwner = isOwner
+        }
+        return turns
+    }
+
     @ViewBuilder
     private var transcriptSection: some View {
         if let conversation = detail?.conversation {
             if let reason = conversation.unavailableReason {
-                Text(reason).font(Theme.Typography.secondary).foregroundStyle(Theme.muted)
+                Text(reason)
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.bottom, Theme.Spacing.x3)
             } else if conversation.hasOlder == true || conversation.truncated {
                 loadEarlierMessagesControl(conversation: conversation)
+                    .padding(.bottom, Theme.Spacing.x3)
             }
             if let olderLoadError {
                 HStack(spacing: 8) {
@@ -522,18 +710,20 @@ struct FleetConversationView: View {
                     .foregroundStyle(accentPalette.color)
                     .buttonStyle(.plain)
                 }
+                .padding(.bottom, Theme.Spacing.x3)
             }
-            let cleanedMessages = cleanedDetailMessages
-            ForEach(cleanedMessages) { message in
-                let actorText = message.actor ?? (message.role == "user" ? "You" : (activeThread.actorLabel ?? "Agent"))
-                turnRow(
-                    actor: actorText,
-                    isOwner: message.role == "user",
-                    text: message.text,
-                    at: message.at
+            let turns = buildDisplayTurns(from: cleanedDetailMessages)
+            ForEach(turns) { turn in
+                FleetTurnRow(
+                    actor: turn.actor,
+                    isOwner: turn.isOwner,
+                    text: turn.text,
+                    at: turn.at,
+                    showsHeader: turn.showsHeader
                 )
+                .padding(.top, turn.spacingBefore)
             }
-            if cleanedMessages.isEmpty {
+            if turns.isEmpty {
                 if !effectiveFallbackMessages.isEmpty {
                     fallbackMessagesSection
                 } else if let summary = effectiveFallbackSummary {
@@ -549,11 +739,12 @@ struct FleetConversationView: View {
             if let message = detail.lastAgentMessage?.text {
                 let cleaned = Self.cleanText(message)
                 if !cleaned.isEmpty {
-                    turnRow(
+                    FleetTurnRow(
                         actor: activeThread.actorLabel ?? "Agent",
                         isOwner: false,
                         text: cleaned,
-                        at: detail.lastAgentMessage?.at
+                        at: detail.lastAgentMessage?.at,
+                        showsHeader: true
                     )
                 }
             } else if let summary = effectiveFallbackSummary {
@@ -569,53 +760,28 @@ struct FleetConversationView: View {
 
     @ViewBuilder
     private var fallbackMessagesSection: some View {
-        ForEach(effectiveFallbackMessages) { message in
-            let cleaned = Self.cleanText(message.text)
-            if !cleaned.isEmpty {
-                let actorText = message.role == "user" ? "You" : (activeThread.actorLabel ?? "Agent")
-                turnRow(
-                    actor: actorText,
-                    isOwner: message.role == "user",
-                    text: cleaned,
-                    at: message.at
-                )
-            }
+        let turns = buildFallbackDisplayTurns(from: effectiveFallbackMessages)
+        ForEach(turns) { turn in
+            FleetTurnRow(
+                actor: turn.actor,
+                isOwner: turn.isOwner,
+                text: turn.text,
+                at: turn.at,
+                showsHeader: turn.showsHeader
+            )
+            .padding(.top, turn.spacingBefore)
         }
     }
 
     @ViewBuilder
     private func fallbackSummarySection(_ summary: String) -> some View {
-        turnRow(
+        FleetTurnRow(
             actor: activeThread.actorLabel ?? "Agent",
             isOwner: false,
             text: summary,
-            at: activeThread.lastActivityAt
+            at: activeThread.lastActivityAt,
+            showsHeader: true
         )
-    }
-
-    private func turnRow(actor: String, isOwner: Bool, text: String, at: Date?) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(isOwner ? Theme.live : Theme.muted.opacity(0.6))
-                    .frame(width: 6, height: 6)
-                Text(actor)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isOwner ? Theme.live : Theme.muted)
-                    .lineLimit(1)
-                Spacer()
-                if let at {
-                    Text(at, format: .dateTime.month(.abbreviated).day().hour().minute())
-                        .font(.caption2)
-                        .foregroundStyle(Theme.muted)
-                }
-            }
-            BoardMilestoneStrip(milestones: SupervisorMilestoneParser.parse(from: text))
-            MarkdownContent(blocks: MarkdownParser.parse(text))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            RowHairline(leadingInset: 0)
-        }
     }
 
     // MARK: - Paseo-Grade Composer + Settings Controls
@@ -1201,6 +1367,134 @@ struct FleetConversationView: View {
             appendImages(prepared)
         } catch {
             attachmentError = error.localizedDescription
+        }
+    }
+}
+
+private struct FleetTurnRow: View {
+    @Environment(\.chatFont) private var chatFont
+    @Environment(\.chatFontSize) private var chatFontSize
+    @State private var isExpanded = false
+
+    let actor: String
+    let isOwner: Bool
+    let text: String
+    let at: Date?
+    let showsHeader: Bool
+
+    var body: some View {
+        if isOwner {
+            userTurnCard
+        } else {
+            assistantTurn
+        }
+    }
+
+    private var userTurnCard: some View {
+        let isCollapsible = ChatMessageDisplay.shouldCollapseUserMessage(text)
+        let isCollapsed = isCollapsible && !isExpanded
+        let shownText = isCollapsed ? ChatMessageDisplay.collapsedPreview(text) : text
+        let lineSpacing = MarkdownMetrics.lineSpacing(chatFontSize)
+
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+            if showsHeader || at != nil {
+                HStack(spacing: 6) {
+                    if showsHeader {
+                        Text(actor)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if let at {
+                        Text(at, format: .dateTime.month(.abbreviated).day().hour().minute())
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted.opacity(0.85))
+                    }
+                }
+            }
+
+            Text(shownText)
+                .font(chatFont)
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(lineSpacing)
+                .textSelection(.enabled)
+                .lineLimit(isCollapsed ? ChatMessageDisplay.collapsedLineLimit + 1 : nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isCollapsible {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isExpanded ? "Show less" : "Show more")
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("fleet-user-message-toggle")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.x4)
+        .padding(.vertical, Theme.Spacing.x3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.edge, lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fleet-bubble-user")
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = text
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+        }
+    }
+
+    private var assistantTurn: some View {
+        let milestones = SupervisorMilestoneParser.parse(from: text)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+            if showsHeader {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Theme.muted.opacity(0.6))
+                        .frame(width: 6, height: 6)
+                    Text(actor)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let at {
+                        Text(at, format: .dateTime.month(.abbreviated).day().hour().minute())
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+            if !milestones.isEmpty {
+                BoardMilestoneStrip(milestones: milestones)
+            }
+            MarkdownContent(blocks: MarkdownParser.parse(text))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = text
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
         }
     }
 }

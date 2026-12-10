@@ -315,6 +315,7 @@ struct SupervisorWorkspaceView: View {
   @State private var showBackgroundWatchesPopover: Bool = false
   @State private var expandedLiveTrace: Bool = false
   @State private var expandedMessageTraces: Set<String> = []
+  @State private var expandedUserMessageIDs: Set<String> = []
   @State private var newProjectName: String = ""
   @State private var isSupervisorScrollAtBottom: Bool = true
   @State private var isAgentScrollAtBottom: Bool = true
@@ -952,14 +953,17 @@ struct SupervisorWorkspaceView: View {
     HStack(spacing: 0) {
       if sidebarVisible {
         sidebar
-          .frame(width: 244)
+          .frame(minWidth: 224, idealWidth: 244, maxWidth: 244)
+          .layoutPriority(1)
+          .clipped()
         Rectangle()
           .fill(appearance.edge)
           .frame(width: 0.5)
       }
 
       detailStage
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
 
       if showsRightPanel {
         Rectangle()
@@ -967,6 +971,7 @@ struct SupervisorWorkspaceView: View {
           .frame(width: 0.5)
         inspectorPane
           .frame(width: 372)
+          .clipped()
       }
     }
     .background(appearance.canvas)
@@ -1528,13 +1533,15 @@ struct SupervisorWorkspaceView: View {
             }
           }
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
         .padding(.top, 4)
         .padding(.bottom, 12)
       }
 
       sidebarBottomUtilityBar
     }
+    .frame(minWidth: 200)
     .background(appearance.sidebarBg)
     .sheet(isPresented: Binding(
       get: { organizingSessionKey != nil },
@@ -4492,12 +4499,13 @@ struct SupervisorWorkspaceView: View {
     let slotKey = "agent:\(threadKey)"
     let siblings = siblingWorkspaceSessions(for: threadKey)
     let messages = SupervisorThreadInspectorView.dedupedMessages(detail?.conversation?.messages ?? [], cap: nil)
+    let renderedMessages = Self.prepareAgentTranscriptMessages(messages)
     let visibleOptimistic = AgentChatOptimisticReconciler.reconcile(
       optimisticAgentMessages[slotKey] ?? [],
       against: messages
     )
     let fallbackExcerpt = detail?.lastAgentText ?? thread?.lastAgentText
-    let hasFullMessages = !messages.isEmpty || !visibleOptimistic.isEmpty
+    let hasFullMessages = !renderedMessages.isEmpty || !visibleOptimistic.isEmpty
     let canLoadOlder = hasFullMessages && (detail?.conversation?.hasOlder == true || detail?.conversation?.truncated == true)
     let isLoadingOlder = fleet.loadingOlderDetail.contains(threadKey)
     let isRefreshing = fleet.detailLoading.contains(threadKey)
@@ -4656,13 +4664,13 @@ struct SupervisorWorkspaceView: View {
       ScrollViewReader { proxy in
         ZStack(alignment: .bottomTrailing) {
           ScrollView {
-            LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+            LazyVStack(alignment: .leading, spacing: 10) {
               if hasFullMessages {
                 if canLoadOlder {
                   HStack {
                     Spacer(minLength: 0)
                     Button {
-                      let anchorId = messages.first?.id
+                      let anchorId = renderedMessages.first?.id ?? messages.first?.id
                       Task {
                         await fleet.loadOlderMessages(threadKey)
                         if let anchorId,
@@ -4698,29 +4706,40 @@ struct SupervisorWorkspaceView: View {
                   }
                   .padding(.bottom, 4)
                 }
-                ForEach(messages) { msg in
+                ForEach(Array(renderedMessages.enumerated()), id: \.element.id) { index, msg in
                   agentChatMessageRow(
-                    speaker: msg.displaySpeaker,
+                    id: msg.id,
+                    speaker: msg.speaker,
+                    senderNote: msg.senderNote,
                     isOwner: msg.isOwner,
-                    atISO: msg.at,
-                    text: SupervisorThreadInspectorView.sanitizeTranscriptText(msg.text)
+                    atISO: msg.atISO,
+                    text: msg.body,
+                    showSpeakerHeader: msg.showSpeakerHeader
                   )
+                  .padding(.top, msg.showSpeakerHeader && index > 0 ? 10 : 0)
                   .id(msg.id)
                 }
                 ForEach(visibleOptimistic) { opt in
                   optimisticAgentMessageRow(opt, slotKey: slotKey)
+                    .padding(.top, renderedMessages.isEmpty ? 0 : 10)
                 }
               } else if let excerpt = fallbackExcerpt, !excerpt.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                  Text("Preview from last scan")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(appearance.muted)
-                  agentChatMessageRow(
-                    speaker: actor ?? "Agent",
-                    isOwner: false,
-                    atISO: detail?.lastAgentAt ?? thread?.lastAgentAt,
-                    text: SupervisorThreadInspectorView.sanitizeTranscriptText(excerpt)
-                  )
+                let cleanedExcerpt = Self.cleanChatMessageText(excerpt)
+                if !cleanedExcerpt.body.isEmpty {
+                  VStack(alignment: .leading, spacing: 6) {
+                    Text("Preview from last scan")
+                      .font(.system(size: 11, weight: .medium))
+                      .foregroundStyle(appearance.muted)
+                    agentChatMessageRow(
+                      id: "excerpt:\(threadKey)",
+                      speaker: actor ?? "Agent",
+                      senderNote: cleanedExcerpt.senderNote,
+                      isOwner: false,
+                      atISO: detail?.lastAgentAt ?? thread?.lastAgentAt,
+                      text: cleanedExcerpt.body,
+                      showSpeakerHeader: true
+                    )
+                  }
                 }
               }
 
@@ -5108,10 +5127,139 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  private struct PreparedAgentChatMessage: Identifiable, Equatable {
+    let id: String
+    let speaker: String
+    let senderNote: String?
+    let isOwner: Bool
+    let atISO: String?
+    let body: String
+    var showSpeakerHeader: Bool
+  }
+
+  /// Unwraps `<paseo-system ...>...</paseo-system>` and `<agent-response>...</agent-response>`
+  /// XML wrappers cleanly, extracting `source-agent-title` as a subtle sender note so raw
+  /// XML never leaks into the chat transcript.
+  static func cleanChatMessageText(_ raw: String) -> (senderNote: String?, body: String) {
+    let sanitized = SupervisorThreadInspectorView.sanitizeTranscriptText(raw)
+    let lower = sanitized.lowercased()
+    guard lower.contains("<paseo-system") || lower.contains("</paseo-system")
+      || lower.contains("<agent-response") || lower.contains("</agent-response") else {
+      return (nil, sanitized)
+    }
+
+    var senderNote: String? = nil
+    if let attrRegex = try? NSRegularExpression(
+      pattern: #"source[-_]agent[-_]title\s*=\s*(?:"([^"]+)"|'([^']+)')"#,
+      options: [.caseInsensitive]
+    ) {
+      let ns = sanitized as NSString
+      let fullRange = NSRange(location: 0, length: ns.length)
+      if let match = attrRegex.firstMatch(in: sanitized, options: [], range: fullRange) {
+        let rawTitle: String?
+        if match.range(at: 1).location != NSNotFound {
+          rawTitle = ns.substring(with: match.range(at: 1))
+        } else if match.range(at: 2).location != NSNotFound {
+          rawTitle = ns.substring(with: match.range(at: 2))
+        } else {
+          rawTitle = nil
+        }
+        if let title = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+          senderNote = "From \(title)"
+        }
+      }
+    }
+
+    let cleaned = sanitized
+      .replacingOccurrences(of: #"</?paseo-system\b[^>]*>"#, with: "", options: [.regularExpression, .caseInsensitive])
+      .replacingOccurrences(of: #"<paseo-system\b[^>]*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+      .replacingOccurrences(of: #"</?agent-response\b[^>]*>"#, with: "", options: [.regularExpression, .caseInsensitive])
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    return (senderNote, cleaned)
+  }
+
+  /// Collapses adjacent prefix/duplicate assistant messages (keeping only the longer final
+  /// message) and computes `showSpeakerHeader` so consecutive assistant chunks from the
+  /// same speaker flow cleanly without repeating the speaker header.
+  private static func prepareAgentTranscriptMessages(_ rawMessages: [FleetConversationMessage]) -> [PreparedAgentChatMessage] {
+    var collapsed: [PreparedAgentChatMessage] = []
+    collapsed.reserveCapacity(rawMessages.count)
+
+    for msg in rawMessages {
+      let (senderNote, body) = cleanChatMessageText(msg.text)
+      guard !body.isEmpty else { continue }
+
+      let candidate = PreparedAgentChatMessage(
+        id: msg.id,
+        speaker: msg.displaySpeaker,
+        senderNote: senderNote,
+        isOwner: msg.isOwner,
+        atISO: msg.at,
+        body: body,
+        showSpeakerHeader: true
+      )
+
+      if let prev = collapsed.last, !prev.isOwner, !candidate.isOwner {
+        let prevNorm = prev.body.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let curNorm = candidate.body.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        if curNorm == prevNorm || curNorm.hasPrefix(prevNorm) {
+          collapsed[collapsed.count - 1] = candidate
+          continue
+        }
+        if prevNorm.hasPrefix(curNorm) {
+          continue
+        }
+      }
+
+      collapsed.append(candidate)
+    }
+
+    for idx in collapsed.indices {
+      if collapsed[idx].isOwner {
+        collapsed[idx].showSpeakerHeader = true
+      } else if idx == 0 {
+        collapsed[idx].showSpeakerHeader = true
+      } else {
+        let prev = collapsed[idx - 1]
+        let cur = collapsed[idx]
+        let sameSpeaker = !prev.isOwner
+          && prev.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(cur.speaker.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+          && prev.senderNote == cur.senderNote
+        collapsed[idx].showSpeakerHeader = !sameSpeaker
+      }
+    }
+
+    return collapsed
+  }
+
+  private static func isLongUserMessage(_ text: String) -> Bool {
+    text.filter({ $0 == "\n" }).count > 7 || text.count > 480
+  }
+
+  private static func collapsedUserPreview(_ text: String) -> String {
+    let lines = text.components(separatedBy: "\n")
+    var preview = lines.prefix(6).joined(separator: "\n")
+    if preview.count > 380 {
+      let cut = preview.index(preview.startIndex, offsetBy: 380)
+      var slice = String(preview[..<cut])
+      if let lastSpace = slice.lastIndex(of: " "),
+         slice.distance(from: slice.startIndex, to: lastSpace) > 260 {
+        slice = String(slice[..<lastSpace])
+      }
+      preview = slice
+    }
+    return preview.trimmingCharacters(in: .whitespacesAndNewlines) + "\u{2026}"
+  }
+
   private func optimisticAgentMessageRow(_ opt: OptimisticAgentMessage, slotKey: String) -> some View {
-    VStack(alignment: .leading, spacing: 5) {
+    let ago = FleetThreadSummary.ago(opt.sentAt, now: Date())
+    return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
-        WorkspaceActorPill(actor: "You", isOwner: true)
+        Text("You")
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(appearance.muted)
         HStack(spacing: 4) {
           switch opt.status {
           case .sending:
@@ -5146,9 +5294,9 @@ struct SupervisorWorkspaceView: View {
           .font(.system(size: 10.5, weight: .medium))
           .foregroundStyle(WorkspaceTheme.muted)
         } else {
-          Text(FleetThreadSummary.ago(opt.sentAt, now: Date()))
+          Text(ago)
             .font(WorkspaceTheme.Typography.dataMono)
-            .foregroundStyle(WorkspaceTheme.muted)
+            .foregroundStyle(appearance.muted.opacity(0.85))
         }
       }
       WorkspaceMarkdownContent(
@@ -5173,10 +5321,10 @@ struct SupervisorWorkspaceView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
       appearance.surface,
-      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+      in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
     .overlay(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
         .strokeBorder(
           {
             switch opt.status {
@@ -5192,50 +5340,97 @@ struct SupervisorWorkspaceView: View {
   }
 
   @ViewBuilder
-  private func agentChatMessageRow(speaker: String, isOwner: Bool, atISO: String?, text: String) -> some View {
-    let milestones = SupervisorMilestoneParser.parse(from: text)
+  private func agentChatMessageRow(
+    id: String,
+    speaker: String,
+    senderNote: String?,
+    isOwner: Bool,
+    atISO: String?,
+    text: String,
+    showSpeakerHeader: Bool
+  ) -> some View {
+    let relativeTime: String? = atISO.flatMap(FleetWatching.parseDate).map {
+      FleetThreadSummary.ago($0, now: Date())
+    }
     if isOwner {
-      VStack(alignment: .leading, spacing: 5) {
+      let isLong = Self.isLongUserMessage(text)
+      let isExpanded = !isLong || expandedUserMessageIDs.contains(id)
+      let displayText = isExpanded ? text : Self.collapsedUserPreview(text)
+      let headerLabel: String = {
+        let base = senderNote ?? (speaker.isEmpty ? "You" : speaker)
+        if let relativeTime {
+          return "\(base) · \(relativeTime)"
+        }
+        return base
+      }()
+
+      VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 6) {
-          WorkspaceActorPill(actor: speaker, isOwner: true)
-          Spacer()
-          if let at = atISO.flatMap(FleetWatching.parseDate) {
-            Text(FleetThreadSummary.ago(at, now: Date()))
-              .font(WorkspaceTheme.Typography.dataMono)
-              .foregroundStyle(WorkspaceTheme.muted)
-          }
+          Text(headerLabel)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.muted)
+            .lineLimit(1)
+          Spacer(minLength: 0)
         }
         WorkspaceMarkdownContent(
-          blocks: WorkspaceMarkdownParser.parse(text),
+          blocks: WorkspaceMarkdownParser.parse(displayText),
           bodyFont: WorkspaceTheme.Typography.chatBody,
           textColor: WorkspaceTheme.ink
         )
         .textSelection(.enabled)
+
+        if isLong {
+          Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+              if expandedUserMessageIDs.contains(id) {
+                expandedUserMessageIDs.remove(id)
+              } else {
+                expandedUserMessageIDs.insert(id)
+              }
+            }
+          } label: {
+            HStack(spacing: 4) {
+              Text(isExpanded ? "Show less" : "Show more")
+              Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.inkSecondary)
+            .padding(.top, 2)
+          }
+          .buttonStyle(.plain)
+        }
       }
       .padding(.horizontal, 15)
       .padding(.vertical, 12)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
         appearance.surface,
-        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
       )
       .overlay(
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
           .strokeBorder(appearance.edge, lineWidth: 0.5)
       )
       .contextMenu {
         Button("Copy") { copyText(text) }
       }
     } else {
-      // Full-bleed readable document transcript for agent turns
+      // Full-bleed Paseo-style borderless prose directly on the canvas
+      let milestones = SupervisorMilestoneParser.parse(from: text)
       VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 6) {
-          WorkspaceActorPill(actor: speaker, isOwner: false)
-          Spacer()
-          if let at = atISO.flatMap(FleetWatching.parseDate) {
-            Text(FleetThreadSummary.ago(at, now: Date()))
-              .font(WorkspaceTheme.Typography.dataMono)
-              .foregroundStyle(WorkspaceTheme.muted)
+        if showSpeakerHeader {
+          HStack(spacing: 8) {
+            Text(senderNote ?? speaker)
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(appearance.muted)
+              .lineLimit(1)
+            if let relativeTime {
+              Text(relativeTime)
+                .font(WorkspaceTheme.Typography.dataMono)
+                .foregroundStyle(appearance.muted.opacity(0.8))
+            }
+            Spacer(minLength: 0)
           }
         }
         WorkspaceMilestoneStrip(milestones: milestones)
