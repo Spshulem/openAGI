@@ -10,7 +10,7 @@ concurrency:
 jobs:
   screenshots:
     name: Capture App Store 1.2 screenshots (iPhone 6.9", Duo, iPad 13")
-    runs-on: [self-hosted, macOS, ARM64, xcode-27]
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
