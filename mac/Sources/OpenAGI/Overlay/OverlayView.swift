@@ -71,6 +71,7 @@ struct OverlayView: View {
     // The panel resizes around this content — tell the controller whenever
     // something that changes our height lands (answer, error, nudges, …).
     .onChange(of: state.answer) { _, _ in onContentChange() }
+    .onChange(of: state.chatExpanded) { _, _ in onContentChange() }
     .onChange(of: state.isLoading) { _, _ in onContentChange() }
     .onChange(of: state.progressStage) { _, _ in onContentChange() }
     // The "connection lost" banner's text and buttons change as it checks
@@ -82,6 +83,7 @@ struct OverlayView: View {
     content
     .onChange(of: state.error) { _, _ in onContentChange() }
     .onChange(of: state.contextNote) { _, _ in onContentChange() }
+    .onChange(of: state.question) { _, _ in onContentChange() }
     .onChange(of: state.briefContext) { _, _ in onContentChange() }
     .onChange(of: state.composerFocusRequest) { _, _ in
       fieldFocused = true
@@ -466,7 +468,7 @@ struct OverlayView: View {
           ScrollView {
             answerBody
           }
-          .frame(maxHeight: 220)
+          .frame(minHeight: state.chatExpanded ? 180 : 100, maxHeight: state.chatExpanded ? 440 : 260)
         }
       } else if state.isDetached {
         // Checks back once on its own, then clears itself (OverlayState
@@ -510,8 +512,8 @@ struct OverlayView: View {
         ScrollView {
           answerBody
         }
-        .frame(maxHeight: 220)
-        HStack {
+        .frame(minHeight: state.chatExpanded ? 200 : 120, maxHeight: state.chatExpanded ? 440 : 260)
+        HStack(spacing: 10) {
           // Hands over the SESSION, not the text — see AppState.openChatSession.
           // Without an id (daemon answered 200 but named no session) the label
           // stops promising continuity it cannot deliver.
@@ -522,6 +524,13 @@ struct OverlayView: View {
           .help(app.lastAskSessionId == nil
                 ? "Open the dashboard's chat tab"
                 : "Open this conversation in the dashboard, with the question, the answer and the screen context it used")
+          if state.tab == .supervisor && !fleet.questions.isEmpty {
+            Button(state.chatExpanded ? "Show card" : "Expand chat") {
+              state.toggleChatExpanded()
+            }
+            .font(.caption).buttonStyle(.plain).foregroundStyle(WorkspaceTheme.live)
+            .help(state.chatExpanded ? "Restore the decision card above" : "Collapse the card to give chat more space")
+          }
           Spacer()
           Button(action: { state.clearAnswer() }) {
             Text("Clear").font(.caption).foregroundStyle(.secondary)
@@ -530,10 +539,11 @@ struct OverlayView: View {
           .help("Clear the answer")
         }
       }
-      HStack(spacing: 6) {
-        TextField(askPlaceholder, text: $state.question)
+      HStack(alignment: .bottom, spacing: 6) {
+        TextField(askPlaceholder, text: $state.question, axis: .vertical)
           .textFieldStyle(.plain)
           .font(.system(size: 12.5))
+          .lineLimit(1...5)
           .focused($fieldFocused)
           .disabled(app.status == .down || state.isLoading || state.isDetached)
           .onSubmit { Task { await state.ask() } }

@@ -27,6 +27,11 @@ final class OverlayState: ObservableObject {
   @Published private(set) var detachedPhase: DetachedPhase = .none
   @Published var error: String? = nil
   @Published var contextNote: String? = nil
+  /// When true on the Supervisor tab, collapses the decision card into a 1-line bar
+  /// so the chat reply below gets full room to read and scroll.
+  @Published var chatExpanded = false
+  /// Question ID whose implicit card context was manually cleared by the owner.
+  private var dismissedImplicitCardID: String? = nil
   @Published private(set) var briefContext: BriefChatContext? = nil
   @Published private(set) var tab: OverlayTab = .tasks
   /// The supervisor question the Supervisor tab's ask field is about; nil
@@ -99,6 +104,28 @@ final class OverlayState: ObservableObject {
     composerFocusRequest &+= 1
   }
 
+  /// Whether the bottom chat area currently has content to show.
+  var hasChatContent: Bool {
+    isLoading || isDetached || error != nil || !answer.isEmpty
+  }
+
+  func toggleChatExpanded() {
+    chatExpanded.toggle()
+  }
+
+  /// Called when stepping `< 1/N >` to a different card in the compact overlay.
+  /// Uncollapses the card and clears any non-streaming answer from the prior card.
+  func onFocusedCardChanged() {
+    dismissedImplicitCardID = nil
+    chatExpanded = false
+    if !isLoading && !isDetached {
+      answer = ""
+      error = nil
+      contextNote = nil
+      progressStage = nil
+    }
+  }
+
   /// The chip and the ask follow the visible tab.
   var activeContext: BriefChatContext? {
     tab == .supervisor ? fleetContext : briefContext
@@ -111,6 +138,7 @@ final class OverlayState: ObservableObject {
     // mid-request would show it under the other tab.
     guard tab != newTab, !isLoading, !isDetached else { return }
     tab = newTab
+    chatExpanded = false
     if newTab == .tasks {
       voiceSession.stop()
       FleetConsumer.shared.supervisorTabLeft()
@@ -123,6 +151,7 @@ final class OverlayState: ObservableObject {
 
   func chatAbout(_ question: FleetQuestion) {
     tab = .supervisor
+    dismissedImplicitCardID = nil
     fleetContext = BriefChatContext(question: question)
     selectVoiceContext(.question(question))
     answer = ""
@@ -134,6 +163,9 @@ final class OverlayState: ObservableObject {
 
   func clearActiveContext() {
     if tab == .supervisor {
+      if let focused = FleetConsumer.shared.currentQuestion {
+        dismissedImplicitCardID = focused.id
+      }
       fleetContext = nil
       selectVoiceContext(VoiceFocus())
     } else { briefContext = nil }
@@ -143,6 +175,9 @@ final class OverlayState: ObservableObject {
   /// A question that closed (answered anywhere, dismissed, reviewed away) can
   /// no longer be the ask's subject.
   func pruneFleetContext(openIDs: Set<String>) {
+    if let dismissed = dismissedImplicitCardID, !openIDs.contains(dismissed) {
+      dismissedImplicitCardID = nil
+    }
     guard let id = fleetContext?.entityRef?.id, !openIDs.contains(id) else { return }
     fleetContext = nil
   }
@@ -154,6 +189,7 @@ final class OverlayState: ObservableObject {
     contextNote = nil
     question = ""
     progressStage = nil
+    chatExpanded = false
     endDetached()
   }
 
@@ -210,9 +246,18 @@ final class OverlayState: ObservableObject {
     let chatContext: BriefChatContext?
     if supervisor {
       // The supervisor chat is about coding agents, not the screen: no capture.
+      // Automatically bind the visible focused card (unless explicitly dismissed)
+      // so replying in chat resolves the card the owner is looking at.
       ctx = nil
-      chatContext = fleetContext ?? .fleetOverview
-      contextNote = fleetContext.map { "about \($0.title)" } ?? "about the supervisor"
+      let implicitCard: BriefChatContext? = {
+        guard fleetContext == nil,
+              let visible = FleetConsumer.shared.currentQuestion,
+              visible.id != dismissedImplicitCardID else { return nil }
+        return BriefChatContext(question: visible)
+      }()
+      let effective = fleetContext ?? implicitCard
+      chatContext = effective ?? .fleetOverview
+      contextNote = effective.map { "about \($0.title)" } ?? "about the supervisor"
     } else {
       ctx = await ScreenCapturer.shared.captureFocusedText(excludingWindowNumber: OverlayController.shared.panelWindowNumber)
       chatContext = briefContext
@@ -239,7 +284,17 @@ final class OverlayState: ObservableObject {
       )
       if supervisor && !answer.isEmpty {
         let finalAnswer = answer
-        Task { await SharedSupervisorClient.shared.appendMirror(userText: q, assistantText: finalAnswer) }
+        Task {
+          await SharedSupervisorClient.shared.appendMirror(userText: q, assistantText: finalAnswer)
+        }
+      }
+      if supervisor {
+        // Refresh fleet immediately so any decision card resolved by Supervisor's
+        // handoff disappears right away instead of lingering at 1/N.
+        Task {
+          await FleetConsumer.shared.refresh()
+          await PendingApprovalConsumer.shared.refresh()
+        }
       }
     } catch {
       if AppState.requestMayStillBeRunning(after: error) {

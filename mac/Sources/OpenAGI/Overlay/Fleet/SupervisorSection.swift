@@ -250,6 +250,7 @@ struct SupervisorSection: View {
           HStack(spacing: 3) {
             Button {
               fleet.stepQuestion(-1)
+              overlay.onFocusedCardChanged()
             } label: {
               Image(systemName: "chevron.left")
                 .font(.system(size: 9, weight: .semibold))
@@ -264,6 +265,7 @@ struct SupervisorSection: View {
 
             Button {
               fleet.stepQuestion(1)
+              overlay.onFocusedCardChanged()
             } label: {
               Image(systemName: "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
@@ -273,6 +275,16 @@ struct SupervisorSection: View {
             .buttonStyle(.plain)
           }
         }
+        Button {
+          overlay.toggleChatExpanded()
+        } label: {
+          Image(systemName: overlay.chatExpanded ? "chevron.down" : "chevron.up")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(WorkspaceTheme.muted)
+            .frame(width: 16, height: 16)
+        }
+        .buttonStyle(.plain)
+        .help(overlay.chatExpanded ? "Show decision card" : "Collapse card to expand chat")
         Button {
           Task { await fleet.dismiss(question) }
         } label: {
@@ -286,106 +298,133 @@ struct SupervisorSection: View {
         .help("Dismiss")
       }
 
-      Button {
-        fleet.openQuestion(question)
-      } label: {
-        Text(question.title)
-          .font(.system(size: 12.5, weight: .semibold))
-          .foregroundStyle(WorkspaceTheme.ink)
-          .lineLimit(question.risky ? 4 : 2)
-          .multilineTextAlignment(.leading)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help("Open context and reply")
-
-      if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
-        // Goal, Status, Decision, Recommendation before any button.
-        NeedsYouDecisionSections(presentation: decision, style: .compact)
-      } else if !question.body.isEmpty {
+      if overlay.chatExpanded {
         Button {
-          fleet.openQuestion(question)
+          overlay.toggleChatExpanded()
         } label: {
-          Text(question.body)
-            .font(.system(size: 11))
-            .foregroundStyle(WorkspaceTheme.muted)
-            .lineLimit(question.risky ? 6 : 3)
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+          HStack(spacing: 6) {
+            Text(question.title)
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(WorkspaceTheme.ink)
+              .lineLimit(1)
+              .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Text("Show card")
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(WorkspaceTheme.live)
+          }
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Open context and reply")
-      }
+      } else {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 6) {
+            Button {
+              fleet.openQuestion(question)
+            } label: {
+              Text(question.title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(WorkspaceTheme.ink)
+                .lineLimit(question.risky ? 4 : 2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open context and reply")
 
-      if let itemsCard = fleet.questionItemsCard(for: question) {
-        // Each question inline; "Review N questions" opens them one by one.
-        NeedsYouQuestionList(question: question, card: itemsCard, style: .compact, maxRows: 3)
-      }
+            if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
+              // Goal, Status, Decision, Recommendation before any button.
+              NeedsYouDecisionSections(presentation: decision, style: .compact)
+            } else if !question.body.isEmpty {
+              Button {
+                fleet.openQuestion(question)
+              } label: {
+                Text(question.body)
+                  .font(.system(size: 11))
+                  .foregroundStyle(WorkspaceTheme.muted)
+                  .lineLimit(question.risky ? 6 : 3)
+                  .multilineTextAlignment(.leading)
+                  .fixedSize(horizontal: false, vertical: true)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help("Open context and reply")
+            }
 
-      if let note = fleet.notes[question.id] {
-        FleetNoteRow(note: note) { fleet.clearNote(question.id) }
-      }
+            if let itemsCard = fleet.questionItemsCard(for: question) {
+              // Each question inline; "Review N questions" opens them one by one.
+              NeedsYouQuestionList(question: question, card: itemsCard, style: .compact, maxRows: 3)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxHeight: overlay.hasChatContent ? 185 : 290)
 
-      HStack(spacing: 6) {
+        if let note = fleet.notes[question.id] {
+          FleetNoteRow(note: note) { fleet.clearNote(question.id) }
+        }
+
         if !options.isEmpty || fleet.questionItemsCard(for: question) != nil {
           FleetOptionButtons(question: question, options: options, inlineAnswerDraft: $inlineAnswerDraft)
             .disabled(busy || offline)
         }
-        Button(inlineAnswerDraft == nil ? "Custom answer…" : "Hide custom") {
-          if inlineAnswerDraft != nil {
-            inlineAnswerDraft = nil
-          } else {
-            inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
-              label: nil,
-              headline: question.decisionHeadline ?? question.title
-            )
+
+        HStack(spacing: 8) {
+          Button(inlineAnswerDraft == nil ? "Custom answer…" : "Hide custom") {
+            if inlineAnswerDraft != nil {
+              inlineAnswerDraft = nil
+            } else {
+              inlineAnswerDraft = NeedsYouInlineAnswerDraft.forOption(
+                label: nil,
+                headline: question.decisionHeadline ?? question.title
+              )
+            }
           }
-        }
-        .buttonStyle(.borderless)
-        .font(.system(size: 10, weight: .medium))
-        .foregroundStyle(WorkspaceTheme.ink)
-        .disabled(busy || offline)
-        Spacer(minLength: 4)
-        if busy {
-          ProgressView().controlSize(.small)
-        }
-        Button {
-          fleet.openQuestion(question)
-        } label: {
-          Text("Details ›")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(WorkspaceTheme.live)
-        }
-        .buttonStyle(.plain)
-        if let chat, FleetChatOpener.buttonTitle(chat) != nil {
+          .buttonStyle(.borderless)
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .disabled(busy || offline)
+          Spacer(minLength: 4)
+          if busy {
+            ProgressView().controlSize(.small)
+          }
           Button {
-            fleet.openChat(chat)
+            fleet.openQuestion(question)
           } label: {
-            Image(systemName: "arrow.up.forward.app")
-              .font(.system(size: 11))
-              .foregroundStyle(WorkspaceTheme.muted)
+            Text("Details ›")
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(WorkspaceTheme.live)
           }
           .buttonStyle(.plain)
-          .help(chat.link == nil ? (chat.note ?? chat.label) : "Open \(chat.label)")
-        }
-      }
-
-      if let draftConfig = inlineAnswerDraft {
-        NeedsYouInlineAnswerComposer(
-          draftConfig: draftConfig,
-          isBusy: busy,
-          onSubmit: { answer in
-            inlineAnswerDraft = nil
-            Task { await fleet.answer(question, option: answer) }
-          },
-          onCancel: {
-            inlineAnswerDraft = nil
+          if let chat, FleetChatOpener.buttonTitle(chat) != nil {
+            Button {
+              fleet.openChat(chat)
+            } label: {
+              Image(systemName: "arrow.up.forward.app")
+                .font(.system(size: 11))
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+            .buttonStyle(.plain)
+            .help(chat.link == nil ? (chat.note ?? chat.label) : "Open \(chat.label)")
           }
-        )
+        }
+
+        if let draftConfig = inlineAnswerDraft {
+          NeedsYouInlineAnswerComposer(
+            draftConfig: draftConfig,
+            isBusy: busy,
+            onSubmit: { answer in
+              inlineAnswerDraft = nil
+              Task { await fleet.answer(question, option: answer) }
+            },
+            onCancel: {
+              inlineAnswerDraft = nil
+            }
+          )
+        }
       }
     }
     .onChange(of: question.id) { _, _ in

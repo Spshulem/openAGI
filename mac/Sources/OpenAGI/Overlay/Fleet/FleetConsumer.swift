@@ -1680,6 +1680,13 @@ final class FleetConsumer: ObservableObject {
     if openWatchGroups.contains(group) { openWatchGroups.remove(group) } else { openWatchGroups.insert(group) }
   }
 
+  /// The currently focused question in the compact overlay single-card deck.
+  var currentQuestion: FleetQuestion? {
+    guard !questions.isEmpty else { return nil }
+    let idx = min(max(0, currentQuestionIndex), questions.count - 1)
+    return questions[idx]
+  }
+
   func stepQuestion(_ delta: Int) {
     guard !questions.isEmpty else {
       currentQuestionIndex = 0
