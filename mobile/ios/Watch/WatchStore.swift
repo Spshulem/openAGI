@@ -50,7 +50,7 @@ final class WatchStore: NSObject {
     @ObservationIgnored private var currentHold: UUID?
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var recordingId: String?
-    @ObservationIgnored let isFixture = ProcessInfo.processInfo.arguments.contains("--ui-watch-fixture")
+    @ObservationIgnored let isFixture = WatchFixture.isAnyFixture
 
     override init() {
         super.init()
@@ -314,10 +314,11 @@ final class WatchStore: NSObject {
     }
 
     /// UI-test and screenshot fixtures only.
-    func loadFixture(snapshot: SupervisorWatchSnapshot, outbox: SupervisorActionOutbox, transcripts: [String: Transcript]) {
+    func loadFixture(snapshot: SupervisorWatchSnapshot, outbox: SupervisorActionOutbox, transcripts: [String: Transcript], phoneReachable: Bool = false) {
         self.snapshot = snapshot
         self.outbox = outbox
         self.transcripts = transcripts
+        self.phoneReachable = phoneReachable
         lastRecording = transcripts.keys.sorted().last
     }
 }
