@@ -560,6 +560,26 @@ struct FleetConversationView: View {
                         .foregroundStyle(Theme.live)
                 }
                 .padding(.top, Theme.Spacing.x3)
+            } else if !loading && !hasRenderableContent {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("No messages loaded for this session", systemImage: "text.bubble")
+                        .font(Theme.Typography.body.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    Text("This session (\(activeThread.key)) may be archived, empty, or not yet indexed on the connected host.")
+                        .font(Theme.Typography.secondary)
+                        .foregroundStyle(Theme.muted)
+                    Button("Reload conversation") { Task { await load() } }
+                        .font(Theme.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(accentPalette.color)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+                .padding(.top, Theme.Spacing.x3)
             }
             Color.clear.frame(height: 1).id("conversation-bottom")
         }
@@ -1157,6 +1177,46 @@ struct FleetConversationView: View {
         }
     }
 
+    private func loadCodingArchiveFallback(chatId: String, targetKey: String) async -> FleetThreadDetail? {
+        guard !chatId.isEmpty else { return nil }
+        guard let res = try? await model.client.codingChatEvents(chatId: chatId, beforeSeq: nil, limit: 50) else {
+            return nil
+        }
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let standardFormatter = ISO8601DateFormatter()
+        standardFormatter.formatOptions = [.withInternetDateTime]
+        let mapped: [FleetConversationMessage] = res.events.compactMap { ev in
+            let text = ev.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let parsedDate: Date? = ev.ts.flatMap { raw in
+                fractionalFormatter.date(from: raw) ?? standardFormatter.date(from: raw)
+            }
+            return FleetConversationMessage(
+                id: ev.eventId,
+                role: ev.role,
+                text: ev.text,
+                at: parsedDate,
+                actor: ev.executedBy
+            )
+        }
+        let conv = FleetConversation(
+            messages: mapped,
+            truncated: res.hasMore,
+            unavailableReason: mapped.isEmpty ? "This coding chat has no recorded transcript messages." : nil,
+            hasOlder: res.hasMore,
+            oldestMessageId: res.oldestSeq.map(String.init),
+            totalCount: mapped.count
+        )
+        let lastAssistant = mapped.last(where: { $0.role.lowercased() != "user" })
+        return FleetThreadDetail(
+            key: targetKey,
+            conversation: conv,
+            lastAgentMessage: lastAssistant.map { FleetThreadDetail.Message(text: $0.text, at: $0.at) },
+            scannedAt: Date()
+        )
+    }
+
     private func load() async {
         let request = UUID()
         let targetKey = activeThread.key
@@ -1164,20 +1224,41 @@ struct FleetConversationView: View {
         loading = true
         error = nil
         defer { if requestID == request { loading = false } }
+        let codingChatId = targetKey.hasPrefix("coding:") ? String(targetKey.dropFirst("coding:".count)) : nil
         do {
             let fresh = try await model.client.fleetThreadDetail(key: targetKey, limit: 30)
             try Task.checkCancellation()
             guard requestID == request, activeThread.key == targetKey else { return }
-            detail = fresh
-            model.cachedThreadDetails[targetKey] = fresh
+            let hasMessages = !(fresh.conversation?.messages.isEmpty ?? true)
+            if !hasMessages, let codingChatId,
+               let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey),
+               !(fallback.conversation?.messages.isEmpty ?? true) {
+                detail = fallback
+                model.cachedThreadDetails[targetKey] = fallback
+            } else {
+                detail = fresh
+                model.cachedThreadDetails[targetKey] = fresh
+            }
         } catch is CancellationError {
         } catch let failure as DaemonError {
             guard requestID == request, activeThread.key == targetKey else { return }
+            if let codingChatId,
+               let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey) {
+                detail = fallback
+                model.cachedThreadDetails[targetKey] = fallback
+                return
+            }
             error = failure == .notFound
                 ? "This thread is no longer in the connected host’s scan. Refresh Supervisor and open it again."
                 : SupervisorFormat.errorCopy(failure).headline
         } catch {
             if requestID == request, activeThread.key == targetKey {
+                if let codingChatId,
+                   let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey) {
+                    detail = fallback
+                    model.cachedThreadDetails[targetKey] = fallback
+                    return
+                }
                 self.error = "Couldn’t read this conversation. Check the connection and try again."
             }
         }

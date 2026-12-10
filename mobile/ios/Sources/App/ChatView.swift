@@ -78,6 +78,15 @@ struct ChatView: View {
             thread = requested
             model.requestedChatThread = nil
         }
+        .onChange(of: model.requestedDirectConversationThreadKey, initial: true) { _, threadKey in
+            guard let threadKey, !threadKey.isEmpty else { return }
+            didResolveInitialThread = true
+            thread = .supervisor
+            compactColumn = .detail
+            withAnimation(.easeInOut(duration: 0.2)) {
+                columns = .detailOnly
+            }
+        }
         .onChange(of: model.isOnPhone) { _, isOnPhone in
             if !didResolveInitialThread && !ProcessInfo.processInfo.arguments.contains("--ui-testing") {
                 thread = isOnPhone ? .agent : .supervisor
