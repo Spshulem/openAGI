@@ -135,6 +135,23 @@ final class AppModel {
     private(set) var pendingActionsCount = 0
     private(set) var clarificationsCount = 0
 
+    /// Shared 90s TTL tombstones so acted Needs You cards and approvals vanish
+    /// instantaneously across Inbox, Supervisor, Projects, and badges without
+    /// resurrecting on stale polls.
+    static let actedTombstoneTTL: TimeInterval = 90
+    private(set) var recentlyActedCardIDs: [String: Date] = [:]
+    private(set) var recentlyActedApprovalIDs: [String: Date] = [:]
+
+    struct OptimisticCardRollback {
+        let keys: [String]
+        let previousFleetState: FleetState?
+    }
+
+    struct OptimisticApprovalRollback {
+        let approvalID: String
+        let previousActions: [PendingAction]?
+    }
+
     // Bumped whenever a live event or a manual action means Tasks/Inbox
     // should refetch; views observe this rather than polling on a timer.
     private(set) var tasksGeneration = 0
@@ -146,9 +163,139 @@ final class AppModel {
     @ObservationIgnored private var todayRefresh: Task<Void, Never>?
     private var isActive = true
 
+    nonisolated static func activeTombstoneIDs(
+        from tombstones: [String: Date],
+        now: Date = Date(),
+        ttl: TimeInterval = actedTombstoneTTL
+    ) -> Set<String> {
+        Set(tombstones.compactMap { id, actedAt in
+            now.timeIntervalSince(actedAt) <= ttl ? id : nil
+        })
+    }
+
+    nonisolated static func isCardTombstoned(_ card: SupervisorCard, tombstones: Set<String>) -> Bool {
+        guard !tombstones.isEmpty else { return false }
+        if tombstones.contains(card.id) { return true }
+        if let qid = card.questionId, !qid.isEmpty,
+           tombstones.contains(qid) || tombstones.contains("question:\(qid)") {
+            return true
+        }
+        if card.id.hasPrefix("question:") {
+            let stripped = String(card.id.dropFirst("question:".count))
+            if !stripped.isEmpty && tombstones.contains(stripped) { return true }
+        }
+        return false
+    }
+
+    nonisolated static func filterFleetState(_ state: FleetState, tombstones: Set<String>) -> FleetState {
+        guard !tombstones.isEmpty else { return state }
+        var filtered = state
+        filtered.cards = state.cards.filter { !isCardTombstoned($0, tombstones: tombstones) }
+        filtered.questions = state.questions.filter { q in
+            !tombstones.contains(q.id) && !tombstones.contains("question:\(q.id)")
+        }
+        return filtered
+    }
+
+    nonisolated static func filterPendingActions(_ actions: [PendingAction], tombstones: Set<String>) -> [PendingAction] {
+        guard !tombstones.isEmpty else { return actions }
+        return actions.filter { !tombstones.contains($0.id) }
+    }
+
+    var activeActedCardIDs: Set<String> {
+        Self.activeTombstoneIDs(from: recentlyActedCardIDs)
+    }
+
+    var activeActedApprovalIDs: Set<String> {
+        Self.activeTombstoneIDs(from: recentlyActedApprovalIDs)
+    }
+
+    func isCardTombstoned(_ card: SupervisorCard) -> Bool {
+        Self.isCardTombstoned(card, tombstones: activeActedCardIDs)
+    }
+
+    func actionableFleetCards(from state: FleetState) -> [SupervisorCard] {
+        let active = activeActedCardIDs
+        return SupervisorFormat.allActionableCards(state).filter { !Self.isCardTombstoned($0, tombstones: active) }
+    }
+
+    private func pruneExpiredTombstones(now: Date = Date()) {
+        recentlyActedCardIDs = recentlyActedCardIDs.filter { now.timeIntervalSince($0.value) <= Self.actedTombstoneTTL }
+        recentlyActedApprovalIDs = recentlyActedApprovalIDs.filter { now.timeIntervalSince($0.value) <= Self.actedTombstoneTTL }
+    }
+
+    @discardableResult
+    func acceptFleetState(_ fresh: FleetState, now: Date = Date()) -> FleetState {
+        pruneExpiredTombstones(now: now)
+        let filtered = Self.filterFleetState(fresh, tombstones: activeActedCardIDs)
+        latestFleetState = filtered
+        return filtered
+    }
+
+    @discardableResult
+    func markCardActedOptimistically(cardID: String, questionID: String? = nil, now: Date = Date()) -> OptimisticCardRollback {
+        pruneExpiredTombstones(now: now)
+        var keys: [String] = []
+        if !cardID.isEmpty {
+            recentlyActedCardIDs[cardID] = now
+            keys.append(cardID)
+            if cardID.hasPrefix("question:") {
+                let stripped = String(cardID.dropFirst("question:".count))
+                if !stripped.isEmpty {
+                    recentlyActedCardIDs[stripped] = now
+                    keys.append(stripped)
+                }
+            }
+        }
+        if let qid = questionID, !qid.isEmpty {
+            recentlyActedCardIDs[qid] = now
+            recentlyActedCardIDs["question:\(qid)"] = now
+            keys.append(qid)
+            keys.append("question:\(qid)")
+        }
+        let previous = latestFleetState
+        if let current = latestFleetState {
+            latestFleetState = Self.filterFleetState(current, tombstones: activeActedCardIDs)
+        }
+        return OptimisticCardRollback(keys: keys, previousFleetState: previous)
+    }
+
+    func rollbackCardActed(_ rollback: OptimisticCardRollback) {
+        for key in rollback.keys {
+            recentlyActedCardIDs.removeValue(forKey: key)
+        }
+        if let previous = rollback.previousFleetState {
+            latestFleetState = Self.filterFleetState(previous, tombstones: activeActedCardIDs)
+        }
+    }
+
+    @discardableResult
+    func markApprovalActedOptimistically(id: String, now: Date = Date()) -> OptimisticApprovalRollback {
+        pruneExpiredTombstones(now: now)
+        recentlyActedApprovalIDs[id] = now
+        let previous = workspace.pendingActions
+        if let current = workspace.pendingActions {
+            let filtered = Self.filterPendingActions(current, tombstones: activeActedApprovalIDs)
+            workspace.pendingActions = filtered
+            pendingActionsCount = filtered.count
+        } else {
+            pendingActionsCount = max(0, pendingActionsCount - 1)
+        }
+        return OptimisticApprovalRollback(approvalID: id, previousActions: previous)
+    }
+
+    func rollbackApprovalActed(_ rollback: OptimisticApprovalRollback) {
+        recentlyActedApprovalIDs.removeValue(forKey: rollback.approvalID)
+        if let previous = rollback.previousActions {
+            let filtered = Self.filterPendingActions(previous, tombstones: activeActedApprovalIDs)
+            workspace.pendingActions = filtered
+            pendingActionsCount = filtered.count
+        }
+    }
+
     var fleetNeedsYouCount: Int {
         guard !isOnPhone, let fleet = latestFleetState else { return 0 }
-        return SupervisorFormat.allActionableCards(fleet).count
+        return actionableFleetCards(from: fleet).count
     }
 
     var inboxBadgeCount: Int { pendingActionsCount + clarificationsCount + fleetNeedsYouCount }
@@ -330,9 +477,11 @@ final class AppModel {
             let (freshState, freshHierarchy) = await (stateResult, hierarchyResult)
             guard isActive, !Task.isCancelled else { return }
             if freshState != nil || freshHierarchy != nil {
+                pruneExpiredTombstones()
+                let activeCardTombstones = activeActedCardIDs
                 isUpdatingFleetCache = true
                 if let freshState {
-                    latestFleetState = freshState
+                    latestFleetState = Self.filterFleetState(freshState, tombstones: activeCardTombstones)
                 }
                 if let freshHierarchy {
                     latestFleetHierarchy = freshHierarchy
@@ -565,8 +714,10 @@ final class AppModel {
         do {
             let actions = try await client.pendingActions(status: "pending")
             guard isActive, !Task.isCancelled else { return }
-            workspace.pendingActions = actions
-            pendingActionsCount = actions.count
+            pruneExpiredTombstones()
+            let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
+            workspace.pendingActions = filtered
+            pendingActionsCount = filtered.count
             pendingActionsError = nil
         } catch {
             guard isActive, !Task.isCancelled else { return }

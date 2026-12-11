@@ -905,7 +905,7 @@ export const CARD_STALE_MS = 24 * 60 * MIN;
 export const CARD_DROP_MS = 48 * 60 * MIN;
 // Excluded threads whose open cards still reach the owner (never self or
 // archived ones). They are never read for git or PRs.
-export const CARD_EXCLUSIONS = new Set(["automation", "no-repo"]);
+export const CARD_EXCLUSIONS = new Set(["automation", "no-repo", "history-unavailable"]);
 // One-option acknowledgements ("Okay", "Continue") ask nothing.
 const ACK_LABELS = new Set(["ok", "okay", "continue", "got it", "acknowledge", "acknowledged", "understood"]);
 

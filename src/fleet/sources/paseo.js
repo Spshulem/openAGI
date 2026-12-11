@@ -142,53 +142,70 @@ function extractPaseoPrRefs(messages, title = "") {
 
 const OPAQUE_PASEO_ID = /^(?:wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,})$/i;
 
+const PASEO_QUESTION_TOOL_RE = /^(?:ask_question|AskUserQuestion|request_user_input(?:_async)?)$/i;
+
+function isPaseoQuestionPermission(perm) {
+  return Boolean(
+    perm
+    && typeof perm === "object"
+    && (perm.kind === "question" || PASEO_QUESTION_TOOL_RE.test(String(perm.name ?? "").trim()))
+  );
+}
+
 function extractPaseoPendingCard(agent) {
   const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
-  const questionPerms = perms.filter((p) => p && typeof p === "object" && p.kind === "question");
+  const questionPerms = perms.filter(isPaseoQuestionPermission);
   if (questionPerms.length > 0) {
-    const perm = questionPerms[0];
-    const items = [];
-    const permKey = String(perm.id || "perm");
-    const pQuestions = Array.isArray(perm.input?.questions) ? perm.input.questions : [];
-    if (pQuestions.length > 0) {
-      for (let qIdx = 0; qIdx < pQuestions.length; qIdx += 1) {
-        const q = pQuestions[qIdx];
-        const qText = String(q?.question ?? q?.title ?? "").trim();
-        if (!qText) continue;
+    // Keep each pendingCard scoped to one Paseo permission requestId so answers
+    // route cleanly to that exact permission; any remaining question permissions
+    // surface immediately once the active one is answered.
+    for (const perm of questionPerms) {
+      const items = [];
+      const permKey = String(perm.id || "perm");
+      const pQuestions = Array.isArray(perm.input?.questions) ? perm.input.questions : [];
+      if (pQuestions.length > 0) {
+        for (let qIdx = 0; qIdx < pQuestions.length; qIdx += 1) {
+          const q = pQuestions[qIdx];
+          const qText = String(q?.question ?? q?.title ?? "").trim();
+          if (!qText) continue;
+          items.push(cleanCardItem({
+            index: items.length,
+            itemId: `${permKey}:${String(q?.id ?? qIdx)}`,
+            header: q?.header ?? null,
+            question: qText,
+            options: Array.isArray(q?.options)
+              ? q.options.map((opt) => (typeof opt === "string" ? opt : opt?.label ?? opt?.value ?? "")).filter(Boolean)
+              : [],
+            multiSelect: Boolean(q?.multiSelect),
+            freeText: q?.freeText !== false,
+            at: agent.updatedAt ?? null
+          }));
+        }
+      } else if (String(perm.description ?? perm.input?.prompt ?? perm.input?.question ?? "").trim()) {
         items.push(cleanCardItem({
           index: items.length,
-          itemId: `${permKey}:${String(q?.id ?? qIdx)}`,
-          header: q?.header ?? null,
-          question: qText,
-          options: Array.isArray(q?.options)
-            ? q.options.map((opt) => (typeof opt === "string" ? opt : opt?.label ?? opt?.value ?? "")).filter(Boolean)
+          itemId: permKey,
+          header: perm.title ?? null,
+          question: String(perm.description ?? perm.input?.prompt ?? perm.input?.question ?? "").trim(),
+          options: Array.isArray(perm.input?.options)
+            ? perm.input.options.map((opt) => (typeof opt === "string" ? opt : opt?.label ?? opt?.value ?? "")).filter(Boolean)
             : [],
-          multiSelect: Boolean(q?.multiSelect),
-          freeText: q?.freeText !== false,
+          multiSelect: Boolean(perm.input?.multiSelect),
+          freeText: perm.input?.freeText !== false,
           at: agent.updatedAt ?? null
         }));
       }
-    } else if (String(perm.description ?? perm.input?.prompt ?? "").trim()) {
-      items.push(cleanCardItem({
-        index: items.length,
-        itemId: permKey,
-        header: perm.title ?? null,
-        question: String(perm.description ?? perm.input?.prompt ?? "").trim(),
-        options: [],
-        multiSelect: false,
-        freeText: true,
-        at: agent.updatedAt ?? null
-      }));
-    }
-    if (items.length > 0) {
-      return {
-        app: "paseo",
-        cardId: String(perm.id ?? `paseo-${agent.id}`),
-        requestId: String(perm.id ?? ""),
-        at: items[0].at ?? agent.updatedAt ?? null,
-        count: items.length,
-        items
-      };
+      if (items.length > 0) {
+        return {
+          app: "paseo",
+          cardId: String(perm.id ?? `paseo-${agent.id}`),
+          requestId: String(perm.id ?? ""),
+          at: items[0].at ?? agent.updatedAt ?? null,
+          count: items.length,
+          ...(questionPerms.length > 1 ? { queuedPermissionCount: questionPerms.length - 1 } : {}),
+          items
+        };
+      }
     }
   }
 
@@ -249,7 +266,7 @@ function extractPaseoPendingCard(agent) {
     cardId: firstCardId ?? `paseo-${agent.id}`,
     ...(firstRequestId ? { requestId: firstRequestId } : {}),
     at: items[0].at ?? agent.updatedAt ?? null,
-    count: rawQuestions.length,
+    count: items.length,
     items
   };
 }
@@ -319,7 +336,7 @@ function normalizePaseoPermission(blocking) {
 function extractPaseoPendingPermissions(agent) {
   const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
   return perms
-    .filter((p) => p && typeof p === "object" && p.kind !== "question")
+    .filter((p) => p && typeof p === "object" && !isPaseoQuestionPermission(p))
     .slice(0, 5)
     .map(normalizePaseoPermission);
 }
@@ -697,6 +714,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const pendingCard = extractPaseoPendingCard(agent);
   const pendingPermissions = extractPaseoPendingPermissions(agent);
   const pendingPermission = pendingPermissions[0] ?? null;
+  const hasPendingQuestion = Boolean(pendingCard?.items?.length);
   const hasBlockingPermission = Boolean(pendingPermission) || (Boolean(agent.pendingPermissions?.length) && !pendingCard);
   const permissionFeature = (Array.isArray(agent.features) ? agent.features : [])
     .find((feature) => feature?.type === "select" && /permission|approval|sandbox|tool.?policy/i.test(`${feature.id} ${feature.label}`));
@@ -761,7 +779,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
     // Paseo owns its workspace. No local git/stat probes of its paths: a
     // registered host may use the same path for a different repository.
     cwd: null, workspace: cleanWorkspace, repo: parsePrRef(prRefs[0])?.repo ?? workspaceMeta?.repo ?? null, branch: workspaceMeta?.branch ?? null,
-    agentStatus: hasBlockingPermission ? "waiting" : hardTerminalError ? "error" : silentStuck ? "stalled" : agent.activeTurn || agent.status === "initializing" ? "running"
+    agentStatus: (hasBlockingPermission || hasPendingQuestion) ? "waiting" : hardTerminalError ? "error" : silentStuck ? "stalled" : agent.activeTurn || agent.status === "initializing" ? "running"
       : interruptedTurn ? "aborted"
       : ["running", "idle", "error"].includes(agent.status) ? agent.status
       : (sleepingActive && !agent.archivedAt && agent.status === "closed") ? "idle" : "unknown",
@@ -950,11 +968,17 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
           && scanStartedAt < (prev.nextRetryAt ?? 0)
         );
       };
+      const hasPendingLiveAsk = (a) => Boolean(
+        a?.pendingPermissions?.length > 0
+        || (Array.isArray(a?.persistence?.metadata?.asyncQuestions)
+            && a.persistence.metadata.asyncQuestions.some((q) => q && typeof q === "object" && q.resolution == null))
+      );
       const candidates = inventory.filter(({ agent: a, key }) => !a.archivedAt
-        && (["idle", "error"].includes(a.status) || isRecentSleeping(a) || isSilentRunning(a) || isRunningNeedsErrorProbe(a, key))
+        && (["idle", "error"].includes(a.status) || isRecentSleeping(a) || isSilentRunning(a) || isRunningNeedsErrorProbe(a, key) || hasPendingLiveAsk(a))
         && cache.get(key)?.stamp !== a.updatedAt
         && !isHistoryFailureCoolingDown(a, key)).sort((a, b) =>
-          (Number(isDeprioritizedClosed(a.agent)) - Number(isDeprioritizedClosed(b.agent)))
+          (Number(hasPendingLiveAsk(b.agent)) - Number(hasPendingLiveAsk(a.agent)))
+          || (Number(isDeprioritizedClosed(a.agent)) - Number(isDeprioritizedClosed(b.agent)))
           || ((cache.get(a.key)?.attempted ?? 0) - (cache.get(b.key)?.attempted ?? 0))
           || (Number(Boolean(b.agent.requiresAttention)) - Number(Boolean(a.agent.requiresAttention)))
           || ((Date.parse(b.agent.updatedAt ?? "") || 0) - (Date.parse(a.agent.updatedAt ?? "") || 0)));
@@ -1058,7 +1082,9 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
         const lastProgressMs = (isBusy(a) ? turnProgressMs(a, key) : progressOf(key)?.latestEventMs) ?? 0;
         const known = ["running", "initializing"].includes(a.status)
           || (a.status === "closed" && !sleepingActive)
-          || (history?.stamp === a.updatedAt);
+          || (history?.stamp === a.updatedAt)
+          || Boolean(extractPaseoPendingCard(a))
+          || Boolean(a.pendingPermissions?.length);
         let workspaceMeta = null;
         if (localIndex && id === directory.self?.serverId && a.workspaceId) {
           const wsObj = localIndex.workspacesById.get(String(a.workspaceId));

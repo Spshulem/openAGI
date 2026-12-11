@@ -146,6 +146,8 @@ final class FleetConsumer: ObservableObject {
   /// its "fleet" event, and `running` must not stick.
   private var runningRecheck: Task<Void, Never>?
   private static let stillSendingWait: TimeInterval = 300
+  static let actedTombstoneTTL: TimeInterval = 90
+  private var recentlyActedQuestionIds: [String: Date] = [:]
   /// The scan the opened row's detail was last read for.
   private var lastDetailTick: String?
   private var activeDetailReads: Set<String> = []
@@ -153,20 +155,208 @@ final class FleetConsumer: ObservableObject {
   private let fetchDetail: (URLRequest) async throws -> (Data, URLResponse)
   /// Replies' POSTs; tests stand in for the hub.
   private let send: (URLRequest) async throws -> (Data, URLResponse)
+  /// Direct chat reply transport with bounded 45s request / 90s resource timeouts.
+  private let sendReplyTransport: (URLRequest) async throws -> (Data, URLResponse)
   /// State GETs; defaults to URLSession.shared, injectable so tests never hit a live daemon.
   private let fetchState: (URLRequest) async throws -> (Data, URLResponse)
   private let itemDraftStore: FleetQuestionItemDraftStore
 
+  private nonisolated static let replyURLSession: URLSession = {
+    let config = URLSessionConfiguration.default
+    config.timeoutIntervalForRequest = 45
+    config.timeoutIntervalForResource = 90
+    return URLSession(configuration: config)
+  }()
+
   init(fetchDetail: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
-       send: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
+       send: ((URLRequest) async throws -> (Data, URLResponse))? = nil,
        fetchState: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
        itemDraftDefaults: UserDefaults = .standard,
        maxCachedDetails: Int = FleetConsumer.defaultMaxCachedDetails) {
     self.fetchDetail = fetchDetail
-    self.send = send
+    self.send = send ?? { try await URLSession.shared.data(for: $0) }
+    self.sendReplyTransport = send ?? { try await FleetConsumer.replyURLSession.data(for: $0) }
     self.fetchState = fetchState
     self.itemDraftStore = FleetQuestionItemDraftStore(defaults: itemDraftDefaults)
     self.maxCachedDetails = max(1, maxCachedDetails)
+  }
+
+  /// Snapshot captured before optimistic removal so genuine non-404/409 errors can roll back cleanly.
+  struct OptimisticQuestionRollback {
+    let question: FleetQuestion?
+    let index: Int?
+    let cardBrief: FleetCardBrief?
+    let portfolio: FleetPortfolioSnapshot?
+  }
+
+  var activeActedQuestionIDs: Set<String> {
+    Self.activeTombstoneIDs(from: recentlyActedQuestionIds)
+  }
+
+  static func activeTombstoneIDs(
+    from tombstones: [String: Date],
+    now: Date = Date(),
+    ttl: TimeInterval = actedTombstoneTTL
+  ) -> Set<String> {
+    Set(tombstones.compactMap { id, actedAt in
+      now.timeIntervalSince(actedAt) <= ttl ? id : nil
+    })
+  }
+
+  static func customAnswerPayload(text: String) -> [String: Any] {
+    ["customAnswer": text, "reply": text]
+  }
+
+  static func filterPortfolio(
+    _ snapshot: FleetPortfolioSnapshot,
+    tombstones: Set<String>
+  ) -> FleetPortfolioSnapshot {
+    guard !tombstones.isEmpty else { return snapshot }
+    var totalRemoved = 0
+    var changed = false
+    let updatedProjects = snapshot.projects.map { proj -> FleetPortfolioProject in
+      let remaining = proj.openQuestions.filter { !tombstones.contains($0.id) }
+      let removed = proj.openQuestions.count - remaining.count
+      guard removed > 0 else { return proj }
+      changed = true
+      totalRemoved += removed
+      let nextNeedsYou = max(0, proj.counts.needsYou - removed)
+      let updatedCounts = FleetPortfolioCounts(
+        running: proj.counts.running,
+        waitingCi: proj.counts.waitingCi,
+        needsYou: nextNeedsYou,
+        orphanedNeedsHuman: proj.counts.orphanedNeedsHuman,
+        stalled: proj.counts.stalled,
+        done: proj.counts.done,
+        total: proj.counts.total,
+        activeWork: proj.counts.activeWork,
+        openPrs: proj.counts.openPrs,
+        blocked: proj.counts.blocked,
+        agentWork: proj.counts.agentWork,
+        prNotReady: proj.counts.prNotReady
+      )
+      return FleetPortfolioProject(
+        id: proj.id,
+        name: proj.name,
+        counts: updatedCounts,
+        latestActivityAt: proj.latestActivityAt,
+        openQuestions: remaining,
+        activeWork: proj.activeWork,
+        threads: proj.threads,
+        pinned: proj.pinned,
+        priority: proj.priority,
+        repo: proj.repo,
+        status: proj.status,
+        stage: proj.stage,
+        stageReason: proj.stageReason,
+        approvedDone: proj.approvedDone,
+        headline: proj.headline,
+        monitoringHeadline: proj.monitoringHeadline,
+        goal: proj.goal,
+        hasExplicitGoal: proj.hasExplicitGoal,
+        matchers: proj.matchers,
+        deadlineAt: proj.deadlineAt,
+        openPrs: proj.openPrs,
+        blockedItems: proj.blockedItems,
+        waitingCiItems: proj.waitingCiItems,
+        charter: proj.charter
+      )
+    }
+    guard changed else { return snapshot }
+    let nextTotals = FleetPortfolioTotals(
+      projects: snapshot.totals.projects,
+      threads: snapshot.totals.threads,
+      running: snapshot.totals.running,
+      waitingCi: snapshot.totals.waitingCi,
+      needsYou: max(0, snapshot.totals.needsYou - totalRemoved),
+      orphanedNeedsHuman: snapshot.totals.orphanedNeedsHuman,
+      stalled: snapshot.totals.stalled,
+      activeWorkItems: snapshot.totals.activeWorkItems,
+      activeWorkUnowned: snapshot.totals.activeWorkUnowned,
+      pinned: snapshot.totals.pinned,
+      blocked: snapshot.totals.blocked,
+      openPrs: snapshot.totals.openPrs,
+      waitingOnYou: snapshot.totals.waitingOnYou,
+      movingForward: snapshot.totals.movingForward,
+      done: snapshot.totals.done,
+      shippedLast24hCount: snapshot.totals.shippedLast24hCount,
+      autoUnblockingCount: snapshot.totals.autoUnblockingCount
+    )
+    return FleetPortfolioSnapshot(
+      at: snapshot.at,
+      snapshotAt: snapshot.snapshotAt,
+      totals: nextTotals,
+      projects: updatedProjects,
+      briefPrompt: snapshot.briefPrompt,
+      summary: snapshot.summary
+    )
+  }
+
+  private func pruneExpiredQuestionTombstones(now: Date = Date()) {
+    recentlyActedQuestionIds = recentlyActedQuestionIds.filter { now.timeIntervalSince($0.value) <= Self.actedTombstoneTTL }
+  }
+
+  /// Immediately tombstones `questionId` (90s TTL) and strips it from `questions`,
+  /// `openQuestionIDs`, `cardBriefs`, and cached `portfolio` before awaiting the network.
+  @discardableResult
+  func markOptimisticallyActed(questionId: String, now: Date = Date()) -> OptimisticQuestionRollback {
+    pruneExpiredQuestionTombstones(now: now)
+    recentlyActedQuestionIds[questionId] = now
+    let existingIndex = questions.firstIndex(where: { $0.id == questionId })
+    let existingQuestion = existingIndex.map { questions[$0] }
+    let existingBrief = cardBriefs[questionId]
+    if let cardId = existingBrief?.id, !cardId.isEmpty, cardId != questionId {
+      recentlyActedQuestionIds[cardId] = now
+    }
+    let previousPortfolio = portfolio
+
+    questions.removeAll { $0.id == questionId }
+    openQuestionIDs.remove(questionId)
+    cardBriefs.removeValue(forKey: questionId)
+    if let cardId = existingBrief?.id {
+      cardBriefs = cardBriefs.filter { $0.key != questionId && $0.value.id != cardId }
+    }
+    if currentQuestionIndex >= questions.count {
+      currentQuestionIndex = max(0, questions.count - 1)
+    }
+    if let currentPortfolio = portfolio {
+      let filtered = Self.filterPortfolio(currentPortfolio, tombstones: activeActedQuestionIDs)
+      if filtered != currentPortfolio {
+        portfolio = filtered
+        portfolioRevision &+= 1
+      }
+    }
+    stateRevision &+= 1
+    return OptimisticQuestionRollback(
+      question: existingQuestion,
+      index: existingIndex,
+      cardBrief: existingBrief,
+      portfolio: previousPortfolio
+    )
+  }
+
+  private func rollbackOptimisticallyActed(questionId: String, snapshot: OptimisticQuestionRollback) {
+    recentlyActedQuestionIds.removeValue(forKey: questionId)
+    if let cardId = snapshot.cardBrief?.id {
+      recentlyActedQuestionIds.removeValue(forKey: cardId)
+    }
+    if let q = snapshot.question, !questions.contains(where: { $0.id == q.id }) {
+      if let idx = snapshot.index, idx <= questions.count {
+        questions.insert(q, at: idx)
+      } else {
+        questions.append(q)
+      }
+      openQuestionIDs.insert(q.id)
+    }
+    if let brief = snapshot.cardBrief, cardBriefs[questionId] == nil {
+      cardBriefs[questionId] = brief
+    }
+    if let prevPortfolio = snapshot.portfolio {
+      let filtered = Self.filterPortfolio(prevPortfolio, tombstones: activeActedQuestionIDs)
+      portfolio = filtered
+      portfolioRevision &+= 1
+    }
+    stateRevision &+= 1
   }
 
   func refresh() async {
@@ -237,6 +427,95 @@ final class FleetConsumer: ObservableObject {
     await answer(question, option: option)
   }
 
+  /// Unified custom-answer submission: sends `{ "customAnswer": text, "reply": text }`
+  /// via `POST /fleet/api/questions/:id` (with `actOnCard(op: "reply")` fallback on older hubs),
+  /// removing the card optimistically so custom answers disappear instantly and never hit
+  /// `"Pick one of the question's options."`.
+  func submitCustomAnswer(_ question: FleetQuestion, text: String) async {
+    let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
+    guard !trimmed.isEmpty else { return }
+    if question.isClarificationQuestion {
+      _ = await answerClarification(question, clarification: trimmed)
+      return
+    }
+    let id = question.id
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return }
+    inFlight.insert(id)
+    inFlightOption[id] = trimmed
+    defer {
+      inFlight.remove(id)
+      inFlightOption[id] = nil
+    }
+    notes[id] = nil
+    let rollback = markOptimisticallyActed(questionId: id)
+
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-_.")
+    let encodedId = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+    var req = request(path: "/fleet/api/questions/\(encodedId)", method: "POST", timeout: 90)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: Self.customAnswerPayload(text: trimmed))
+    do {
+      let (data, response) = try await self.send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      switch code {
+      case 200..<300:
+        let decoded = await Task.detached(priority: .userInitiated) {
+          try? JSONDecoder().decode(FleetQuestionResponse.self, from: data)
+        }.value
+        let result = Self.outcome(decoded, dismissed: false)
+        if result.isError && decoded?.question?.status == "open" {
+          rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        }
+        if let state = decoded?.state { apply(state) } else { await refresh() }
+        report(question, result.text, isError: result.isError)
+      case 404, 409:
+        await refresh()
+        report(question, Self.serverError(data) ?? "Question already closed.", isError: false)
+      case 400:
+        // Fallback to `POST /fleet/api/cards/:id/act { op: "reply", value }` if this hub
+        // rejects free-text payloads on `/fleet/api/questions/:id`.
+        let cardId = rollback.cardBrief?.id ?? id
+        var actReq = request(path: Self.cardActPath(cardId), method: "POST", timeout: 90)
+        actReq.httpBody = try? JSONSerialization.data(withJSONObject: ["op": "reply", "value": trimmed])
+        if let (actData, actResp) = try? await self.send(actReq),
+           let actCode = (actResp as? HTTPURLResponse)?.statusCode,
+           (200..<300).contains(actCode) {
+          if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: actData))?.state {
+            apply(state)
+          } else {
+            await refresh()
+          }
+          let result = (try? JSONDecoder().decode(FleetCardActResponse.self, from: actData))?.result
+          if result?.ok == false {
+            rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+          }
+          report(question, result?.detail ?? "Sent to the agent.", isError: result?.ok == false)
+          return
+        }
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        await refresh()
+        report(question, Self.serverError(data) ?? "The supervisor couldn't take that answer.", isError: true)
+      case 503:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        report(question, "Supervisor isn't available.", isError: true)
+      case 401:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        report(question, "Daemon sign-in failed.", isError: true)
+      default:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        report(question, Self.serverError(data) ?? "Couldn't reach the supervisor. Try again.", isError: true)
+      }
+    } catch let error as URLError where error.code == .timedOut {
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+      markStillSending(id)
+      report(question, "No reply yet. It may still be sending.", isError: false)
+      await refresh()
+    } catch {
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+      report(question, "Couldn't reach the supervisor. Try again.", isError: true)
+    }
+  }
+
   /// Executes a card action (`merge`, `merge_and_deploy`, `dismiss`, `answer`, or custom hub op).
   func actOnCard(_ question: FleetQuestion, op: String, value: String? = nil) async {
     let normalized = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -262,6 +541,7 @@ final class FleetConsumer: ObservableObject {
     }
     notes[id] = nil
     let cardId = cardBriefs[id]?.id ?? id
+    let rollback = markOptimisticallyActed(questionId: id)
     var req = request(path: Self.cardActPath(cardId), method: "POST", timeout: 150)
     var payload: [String: Any] = ["op": normalized]
     if let value, !value.isEmpty { payload["value"] = value }
@@ -269,14 +549,23 @@ final class FleetConsumer: ObservableObject {
     do {
       let (data, response) = try await send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-      if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
       if (200..<300).contains(code) {
         let result = (try? JSONDecoder().decode(FleetCardActResponse.self, from: data))?.result
+        if result?.ok == false {
+          rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        }
+        if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
         report(question, result?.detail ?? "Done.", isError: result?.ok == false)
+      } else if code == 404 || code == 409 {
+        if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
+        report(question, Self.serverError(data) ?? "Already handled.", isError: false)
       } else {
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
+        if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
         report(question, Self.serverError(data) ?? "Action failed (HTTP \(code)).", isError: true)
       }
     } catch {
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
       report(question, "Couldn't reach the supervisor. Try again.", isError: true)
     }
   }
@@ -444,6 +733,7 @@ final class FleetConsumer: ObservableObject {
       inFlightOption[id] = nil
     }
     notes[id] = nil
+    let rollback = markOptimisticallyActed(questionId: id)
 
     var allowed = CharacterSet.alphanumerics
     allowed.insert(charactersIn: "-_.")
@@ -458,33 +748,37 @@ final class FleetConsumer: ObservableObject {
         let decoded = await Task.detached(priority: .userInitiated) {
           try? JSONDecoder().decode(FleetQuestionResponse.self, from: data)
         }.value
-        if let state = decoded?.state { apply(state) } else { await refresh() }
         let result = Self.outcome(decoded, dismissed: dismissed)
-        report(question, result.text, isError: result.isError)
-      case 409:
-        // The daemon is still inside an earlier answer to this question
-        // (its in-progress guard), or another surface closed it.
-        await refresh()
-        if isOpen(id) {
-          report(question, "The last answer is still being sent. Check back in a minute.", isError: false)
-        } else {
-          report(question, Self.serverError(data) ?? "Question already closed.", isError: true)
+        if result.isError && decoded?.question?.status == "open" {
+          rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         }
-      case 400, 404, 500:
+        if let state = decoded?.state { apply(state) } else { await refresh() }
+        report(question, result.text, isError: result.isError)
+      case 404, 409:
+        // Already closed or claimed by another surface — keep tombstoned, never rollback.
+        await refresh()
+        report(question, Self.serverError(data) ?? "Question already closed.", isError: false)
+      case 400, 500:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         await refresh()
         report(question, Self.serverError(data) ?? "The supervisor couldn't take that answer.", isError: true)
       case 503:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         report(question, "Supervisor isn't available.", isError: true)
       case 401:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         report(question, "Daemon sign-in failed.", isError: true)
       default:
+        rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         report(question, "Couldn't reach the supervisor. Try again.", isError: true)
       }
     } catch let error as URLError where error.code == .timedOut {
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
       markStillSending(id)
       report(question, "No reply yet. It may still be sending.", isError: false)
       await refresh()
     } catch {
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
       report(question, "Couldn't reach the supervisor. Try again.", isError: true)
     }
   }
@@ -589,6 +883,7 @@ final class FleetConsumer: ObservableObject {
     inFlight.insert(id)
     defer { inFlight.remove(id) }
     notes[id] = nil
+    let rollback = markOptimisticallyActed(questionId: id)
 
     var req = request(path: "/fleet/api/questions/\(id)", method: "POST", timeout: 150)
     req.httpBody = try? JSONSerialization.data(withJSONObject: [
@@ -609,12 +904,20 @@ final class FleetConsumer: ObservableObject {
         report(question, note.text, isError: false)
         return note
       }
+      if code == 404 || code == 409 {
+        await refresh()
+        let note = FleetNote(text: Self.serverError(data) ?? "Question already closed.", isError: false)
+        report(question, note.text, isError: false)
+        return note
+      }
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
       await refresh()
       let msg = Self.serverError(data) ?? "Couldn't save clarification."
       let note = FleetNote(text: msg, isError: true)
       report(question, msg, isError: true)
       return note
     } catch {
+      rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
       let msg = "Couldn't reach the supervisor. Try again."
       report(question, msg, isError: true)
       return FleetNote(text: msg, isError: true)
@@ -676,7 +979,8 @@ final class FleetConsumer: ObservableObject {
         if let decoded {
           lastPortfolioFetchedAt = Date()
           portfolioRevision &+= 1
-          portfolio = decoded
+          pruneExpiredQuestionTombstones()
+          portfolio = Self.filterPortfolio(decoded, tombstones: activeActedQuestionIDs)
           portfolioError = nil
         } else {
           portfolioError = "Couldn't decode portfolio snapshot."
@@ -1104,10 +1408,10 @@ final class FleetConsumer: ObservableObject {
         return
       }
     }
-    var req = request(path: path, method: "POST", timeout: 150)
+    var req = request(path: path, method: "POST", timeout: 45)
     req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     do {
-      let (data, response) = try await send(req)
+      let (data, response) = try await sendReplyTransport(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       let note = Self.replyNote(code: code, data: data, target: target)
       if note.taken {
@@ -1133,7 +1437,7 @@ final class FleetConsumer: ObservableObject {
         }
       }
     } catch let error as URLError where error.code == .timedOut {
-      replyNotes[slot] = FleetNote(text: "No reply yet. It may still be sending; check the chat before sending again.", isError: false)
+      replyNotes[slot] = FleetNote(text: "Timed out while sending — tap Retry or Cancel.", isError: true)
       await refresh()
     } catch {
       replyNotes[slot] = FleetNote(text: "Couldn't reach the supervisor. Try again.", isError: true)
@@ -1920,8 +2224,17 @@ final class FleetConsumer: ObservableObject {
   func apply(_ state: FleetState) {
     generation &+= 1
     stateRevision &+= 1
-    lastFetchedAt = Date()
-    let open = Set(state.questions.map(\.id))
+    let now = Date()
+    lastFetchedAt = now
+    pruneExpiredQuestionTombstones(now: now)
+    let activeTombstones = activeActedQuestionIDs
+    let filteredQuestions = activeTombstones.isEmpty
+      ? state.questions
+      : state.questions.filter { !activeTombstones.contains($0.id) }
+    let filteredCards = activeTombstones.isEmpty
+      ? state.cards
+      : state.cards.filter { !activeTombstones.contains($0.questionKey) && !activeTombstones.contains($0.id) }
+    let open = Set(filteredQuestions.map(\.id))
     // A timed-out answer whose question has since closed: say so, since its
     // row (and the "may still be sending" note in it) is about to go.
     for id in stillSending where !open.contains(id) {
@@ -1931,12 +2244,19 @@ final class FleetConsumer: ObservableObject {
     stillSending.formIntersection(open)
     notes = notes.filter { open.contains($0.key) }
     let oldQuestions = questions
-    questions = state.questions
+    questions = filteredQuestions
     if currentQuestionIndex >= questions.count {
       currentQuestionIndex = max(0, questions.count - 1)
     }
-    openQuestionIDs = Set(state.questions.map(\.id))
-    cardBriefs = Dictionary(state.cards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    openQuestionIDs = open
+    cardBriefs = Dictionary(filteredCards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    if let currentPortfolio = portfolio, !activeTombstones.isEmpty {
+      let filteredPortfolio = Self.filterPortfolio(currentPortfolio, tombstones: activeTombstones)
+      if filteredPortfolio != currentPortfolio {
+        portfolio = filteredPortfolio
+        portfolioRevision &+= 1
+      }
+    }
     reconcileMergeWaits(state)
     reconcileQuestionItems(closed: oldQuestions.map(\.id).filter { !open.contains($0) })
     threads = state.threads

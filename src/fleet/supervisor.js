@@ -1240,6 +1240,8 @@ const APP_ONLY_OPTIONS = new Set(["open thread", "opened"]);
 const ADMIN_MERGE_CONSENT_TTL_MS = 5 * 60_000;
 // An answer that means "merge this PR" (the card's Merge button, not an answer).
 const MERGE_ANSWER_RE = /^\s*(?:merge|merge now|merge pr|merge it|ship|ship it)\s*$/i;
+// Free-text owner reply indicating the card is already resolved / can be closed.
+const ALREADY_DONE_CUSTOM_ANSWER_RE = /\b(?:already\s+(?:did|done|handled|fixed|merged|closed|resolved|sent|refunded|left)|don'?t\s+worry|no\s+longer\s+needed|ignore\s+(?:this|it)|handled\s+it|never\s*mind|close\s+it|skip\s+it|leave\s+it)\b/i;
 const ADMIN_MERGE_OWNER_ONLY = "Admin Merge only runs from the owner's own Admin Merge control, after previewing exactly what it waives.";
 // Asks the owner must read in full before any button: a release or deploy,
 // a delete, a merge.
@@ -4440,7 +4442,15 @@ export class FleetSupervisor {
     try { this.runtime?.hubProactiveGuard?.noteOwnerActivity?.(at); } catch { /* best-effort */ }
   }
 
-  dismissQuestion(id) {
+  _dismissPaseoAgentCard(question) {
+    const isPaseoCard = question?.kind === "agent-card"
+      && Boolean(question?.threadKey)
+      && (question.meta?.app === "paseo" || question.cardApp === "paseo" || String(question.threadKey).startsWith("paseo:"));
+    if (!isPaseoCard) return null;
+    return this.deliverToAsker(question, "dismiss", "dismiss", { ownerChoice: "dismiss" }).catch(() => null);
+  }
+
+  dismissQuestion(id, { skipPaseoNotify = false } = {}) {
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
     try {
@@ -4460,6 +4470,9 @@ export class FleetSupervisor {
       this.recordOwnerActivity();
       this.emitFleet("question-dismissed");
       return closed;
+    }
+    if (!skipPaseoNotify) {
+      this._dismissPaseoAgentCard(question);
     }
     this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "dismiss", question, answer: "dismiss", now: this.now() }));
     if (["completed", "session-error"].includes(question.kind) && question.threadKey) {
@@ -5589,7 +5602,16 @@ export class FleetSupervisor {
       this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
     } catch { /* non-fatal */ }
     if (question.kind === "self-fix" && (question.options ?? []).includes(answer)) return this.selfFixHub.answer(id, answer);
-    if (answer === "dismiss") return { question: this.dismissQuestion(id), delivery: null };
+    const isAgentCardDismiss = question.kind === "agent-card" && String(answer ?? "").trim().toLowerCase() === "dismiss";
+    if (answer === "dismiss" || isAgentCardDismiss) {
+      let delivery = null;
+      const paseoNotify = this._dismissPaseoAgentCard(question);
+      if (paseoNotify) {
+        const res = await paseoNotify;
+        delivery = res?.delivery ?? null;
+      }
+      return { question: this.dismissQuestion(id, { skipPaseoNotify: true }), delivery };
+    }
     // A blanket answer ("Approve recommended choices", "Answer all
     // questions") is never sent from any surface: card, chat tool or API.
     // Only on an ask carrying several questions: a native prompt's own
@@ -6529,6 +6551,255 @@ export class FleetSupervisor {
     }
   }
 
+  async answerWithCustomText(id, rawText, options = {}) {
+    const startedAt = Date.now();
+    const { deadlineAt = null, images = null, fallbackThreadKey = null } = options ?? {};
+    const text = String(rawText ?? "").trim();
+    if (!text || text.length > REPLY_MAX || this.answering.has(id)) return null;
+    const question = this.store.question(id);
+    if (!question || question.status !== "open") return null;
+    try {
+      this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? fallbackThreadKey ?? null, prRef: question.prRef ?? null });
+    } catch { /* non-fatal */ }
+
+    // Preserve MERGE_ANSWER_RE safety guard on ready / mergeAsk cards so a typed
+    // "merge" never silently closes the card without live GitHub merge checks.
+    if ((question.kind === "ready" || question.mergeAsk === true) && question.prRef && MERGE_ANSWER_RE.test(text)) {
+      const detail = `Not merged: "${clampText(text, 40)}" is not sent as an answer, so ${question.prRef} was not merged and this card stays open. Use Merge on the card: it checks the PR live on GitHub first.`;
+      this.store.recordAction({
+        kind: "pr-merge",
+        playbook: "merge-answer-refused",
+        threadKey: question.threadKey ?? null,
+        questionId: id,
+        prRef: question.prRef,
+        status: "blocked",
+        outcome: "refused",
+        haltReason: "merge_answer_not_a_merge",
+        reason: detail
+      });
+      return {
+        ok: false,
+        status: "blocked",
+        closed: false,
+        detail,
+        question: this.store.question(id),
+        delivery: { status: "blocked", route: null, outcome: "refused", detail }
+      };
+    }
+
+    if (this.isStaleGoalGateQuestion(question)) {
+      this.resolveOutreach(question, "dismiss", "superseded");
+      const dismissed = this.dismissQuestion(id);
+      const detail = "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent.";
+      return {
+        ok: false,
+        status: "blocked",
+        closed: true,
+        detail,
+        question: dismissed ?? this.store.question(id),
+        delivery: { status: "blocked", route: null, detail }
+      };
+    }
+
+    if (ALREADY_DONE_CUSTOM_ANSWER_RE.test(text)) {
+      if (["completed", "session-error"].includes(question.kind) && question.threadKey) {
+        this.store.markCompletionReviewed(
+          question.threadKey,
+          question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
+        );
+      }
+      const answered = this.store.answerQuestion(id, text);
+      this.resolveOutreach(question, "reply", "acted");
+      this.recordOwnerActivity();
+      this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+      this.emitFleet("question-answered");
+      return {
+        ok: true,
+        status: "sent",
+        closed: true,
+        detail: "Acknowledged and closed.",
+        question: answered ?? this.store.question(id),
+        delivery: { status: "sent", route: null, detail: "Acknowledged and closed." }
+      };
+    }
+
+    if (question.kind === "suggestion" && Array.isArray(question.options) && question.options.includes("Answer question")) {
+      const result = await this.answerQuestion(id, "Answer question", {
+        deadlineAt,
+        clarification: text.slice(0, 2000)
+      });
+      if (!result) return null;
+      return {
+        ok: true,
+        status: "done",
+        closed: result.question?.status !== "open",
+        detail: "Clarification saved on suggestion plan.",
+        ...result
+      };
+    }
+
+    const hasImages = Array.isArray(images) && images.length > 0;
+    const targetThreadKey = question.threadKey || fallbackThreadKey || null;
+
+    if (targetThreadKey) {
+      if (!hasImages && question.threadKey && canReplyTo(question)) {
+        const replied = await this.replyQuestion(id, text, { deadlineAt });
+        if (!replied) return null;
+        const deliveryStatus = replied.delivery?.status ?? "done";
+        const ok = !replied.delivery || ["sent", "queued"].includes(deliveryStatus);
+        return {
+          ok,
+          status: deliveryStatus,
+          closed: replied.question?.status !== "open",
+          detail: replied.delivery?.detail ?? (ok ? "Delivered reply to coding session." : "Could not deliver reply."),
+          ...replied
+        };
+      }
+
+      this.answering.add(id);
+      this.ownerAnsweredAt.set(targetThreadKey, this.now());
+      const progress = {};
+      try {
+        if (hasImages) {
+          const sent = await this.sendOwnerMessage(targetThreadKey, text, {
+            deadlineAt,
+            questionId: question.id,
+            questionAnswer: text,
+            images
+          });
+          const deliveredOk = ["sent", "queued"].includes(sent?.delivery?.status);
+          if (deliveredOk) {
+            const answered = this.store.answerQuestion(id, text);
+            this.resolveOutreach(question, "reply", "acted");
+            this.recordOwnerActivity();
+            this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+            this.emitFleet("question-answered");
+            return {
+              ok: true,
+              status: sent.delivery.status,
+              closed: true,
+              detail: sent.delivery.detail ?? "Delivered reply to coding session.",
+              question: answered ?? this.store.question(id),
+              delivery: sent.delivery
+            };
+          }
+          const noted = sent?.delivery ? this.noteUndeliveredAnswer(id, text, sent.delivery, "reply") : this.store.question(id);
+          return {
+            ok: false,
+            status: sent?.delivery?.status ?? "blocked",
+            closed: false,
+            detail: sent?.delivery?.detail ?? "Could not deliver reply.",
+            question: noted,
+            delivery: sent?.delivery ?? null
+          };
+        }
+
+        const settling = [];
+        const message = ownerReply(text);
+        const deliveryQuestion = question.threadKey ? question : { ...question, threadKey: targetThreadKey };
+        const sent = await this.deliverToAsker(deliveryQuestion, text, message, {
+          deadlineAt,
+          startedAt,
+          settling,
+          queueMax: message.length,
+          progress,
+          queueIfBusy: true
+        });
+        if (sent.queuedBehindTurn) {
+          const answered = this.store.answerQuestion(id, text);
+          this.resolveOutreach(question, "reply", "acted");
+          this.recordOwnerActivity();
+          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+          this.emitFleet("question-answered");
+          return {
+            ok: true,
+            status: sent.delivery?.status ?? "queued",
+            closed: true,
+            detail: sent.delivery?.detail ?? "Queued reply for coding session.",
+            question: answered ?? this.store.question(id),
+            delivery: sent.delivery
+          };
+        }
+        if (sent.queued) {
+          this.resolveOutreach(question, "reply", "acted");
+          this.recordOwnerActivity();
+          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+          this.emitFleet("question-answered");
+          return {
+            ok: true,
+            status: sent.delivery?.status ?? "queued",
+            closed: true,
+            detail: sent.delivery?.detail ?? "Saved reply for delivery.",
+            question: sent.queued,
+            delivery: sent.delivery
+          };
+        }
+        if (sent.delivery?.status === "sent") {
+          const answered = this.store.answerQuestion(id, text);
+          this.recordOwnerActivity();
+          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+          try {
+            this.precedentMemory.recordOwnerDecision({
+              question,
+              directive: text,
+              repo: question.contextSnapshot?.repo ?? null,
+              project: question.project ?? question.contextSnapshot?.workspace ?? null,
+              at: new Date(this.now()).toISOString()
+            });
+          } catch { /* precedent learning never blocks owner reply */ }
+          this.resolveOutreach(question, "reply", "acted");
+          const targetThread = this.lastThreads.get(targetThreadKey) ?? this.knownThreads.get(targetThreadKey) ?? null;
+          if (targetThread) this.registerFollowThroughWatch(targetThread, text, { source: "owner-reply", question });
+          this.reopenIfUndelivered(id, settling, answered?.answer ?? text);
+          this.emitFleet("question-answered");
+          return {
+            ok: true,
+            status: "sent",
+            closed: true,
+            detail: sent.delivery?.detail ?? "Delivered reply to coding session.",
+            question: answered ?? this.store.question(id),
+            delivery: sent.delivery
+          };
+        }
+        const noted = this.noteUndeliveredAnswer(id, text, sent.delivery, "reply");
+        return {
+          ok: false,
+          status: sent.delivery?.status ?? "blocked",
+          closed: false,
+          detail: sent.delivery?.detail ?? "Could not deliver reply.",
+          question: noted,
+          delivery: sent.delivery
+        };
+      } catch (error) {
+        const failed = this.answerFailed(question, text, error, progress, "reply");
+        return {
+          ok: false,
+          status: failed?.delivery?.status ?? "failed",
+          closed: failed?.question?.status !== "open",
+          detail: failed?.delivery?.detail ?? String(error?.message ?? error),
+          ...failed
+        };
+      } finally {
+        this.answering.delete(id);
+      }
+    }
+
+    // No threadKey linked: record the owner's custom text answer and close cleanly.
+    const answered = this.store.answerQuestion(id, text);
+    this.resolveOutreach(question, "reply", "acted");
+    this.recordOwnerActivity();
+    this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+    this.emitFleet("question-answered");
+    return {
+      ok: true,
+      status: "sent",
+      closed: true,
+      detail: "Recorded answer and closed.",
+      question: answered ?? this.store.question(id),
+      delivery: { status: "sent", route: null, detail: "Recorded answer and closed." }
+    };
+  }
+
   // A background resume reports its exit only later, one thread at a time.
   // Attached after the answer was recorded, so even an instant failure finds
   // the final state; a newer, different answer from the owner stands.
@@ -6697,7 +6968,10 @@ export class FleetSupervisor {
               charterMode: matchedProject?.charter?.mode ?? null,
               ownerGoal: raw,
               baselineLastAgentAt: priorThread?.lastAgentAt ?? null,
-              baselineMsgHash: priorAgentTextBeforeSend ? shortHash(priorAgentTextBeforeSend) : null
+              baselineMsgHash: priorAgentTextBeforeSend ? shortHash(priorAgentTextBeforeSend) : null,
+              originMessageId: opts?.originMessageId ?? opts?.replyToMessageId ?? null,
+              threadRootId: opts?.threadRootId ?? opts?.originMessageId ?? opts?.replyToMessageId ?? null,
+              originTextSnippet: opts?.originTextSnippet ?? null
             });
           } catch { /* non-fatal handoff watch registration */ }
         }
@@ -6850,7 +7124,7 @@ export class FleetSupervisor {
     return resolved;
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null } = {}) {
     const blockDurableText = noDurableHold === true || sensitive === true;
     const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : text;
     const startedAt = Date.now();
@@ -7235,7 +7509,14 @@ export class FleetSupervisor {
         : thread;
       const watchGoalId = goalId
         ?? (recovered ? this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? matchingOpen?.prRef ?? null)?.id ?? null : null);
-      followThroughWatch = this.registerFollowThroughWatch(watchThread, safeDurableText, { source: "owner-message", question: matchingOpen, goalId: watchGoalId });
+      followThroughWatch = this.registerFollowThroughWatch(watchThread, safeDurableText, {
+        source: "owner-message",
+        question: matchingOpen,
+        goalId: watchGoalId,
+        originMessageId: originMessageId ?? replyToMessageId ?? null,
+        threadRootId: threadRootId ?? originMessageId ?? replyToMessageId ?? null,
+        originTextSnippet: originTextSnippet ?? null
+      });
     }
     const raiseUndeliveredNeedsYou = ({ reason, autoRetry = false }) => {
       if (resume || delivery.duplicate === true || delivery.permissionRequired === true) return;
@@ -7794,7 +8075,7 @@ export class FleetSupervisor {
     return results;
   }
 
-  registerFollowThroughWatch(thread, message, { source = "owner-message", question = null, goalId = null } = {}) {
+  registerFollowThroughWatch(thread, message, { source = "owner-message", question = null, goalId = null, originMessageId = null, threadRootId = null, originTextSnippet = null } = {}) {
     if (!thread?.key) return null;
     const requestedGoal = typeof goalId === "string" && goalId.trim()
       ? this.activeWork.state.items.find((item) => item?.id === goalId.trim() && item.state !== "done" && !item.outcomeVerified)
@@ -7809,7 +8090,10 @@ export class FleetSupervisor {
       source,
       sentAt: new Date(this.now()).toISOString(),
       baselineAgentAt: thread.lastAgentAt ?? null,
-      baselineActivityAt: thread.lastActivityAt ?? null
+      baselineActivityAt: thread.lastActivityAt ?? null,
+      ...(originMessageId ? { originMessageId } : {}),
+      ...(threadRootId ? { threadRootId } : {}),
+      ...(originTextSnippet ? { originTextSnippet } : {})
     });
     // When running live (`this.timer` active), schedule a quick follow-up scan
     // ~25s later so fast post-directive blockers (like a 38s idle turn) surface
@@ -7823,7 +8107,7 @@ export class FleetSupervisor {
     return watch;
   }
 
-  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true } = {}) {
+  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
     const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
     let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
     if (!cleanContent) return { posted: false, reason: "empty" };
@@ -7849,6 +8133,21 @@ export class FleetSupervisor {
     const resolvedMedia = Array.isArray(media) && media.length > 0
       ? media
       : (Array.isArray(metadata?.media) && metadata.media.length > 0 ? metadata.media : null);
+    const resolvedReplyToMessageId = (typeof replyToMessageId === "string" && replyToMessageId.trim())
+      ? replyToMessageId.trim().slice(0, 200)
+      : (typeof metadata?.replyToMessageId === "string" && metadata.replyToMessageId.trim()
+          ? metadata.replyToMessageId.trim().slice(0, 200)
+          : null);
+    const resolvedThreadRootId = (typeof threadRootId === "string" && threadRootId.trim())
+      ? threadRootId.trim().slice(0, 200)
+      : (typeof metadata?.threadRootId === "string" && metadata.threadRootId.trim()
+          ? metadata.threadRootId.trim().slice(0, 200)
+          : resolvedReplyToMessageId);
+    const resolvedReplyToText = (typeof replyToText === "string" && replyToText.trim())
+      ? clampText(redactSecrets(replyToText.trim()), 160)
+      : (typeof metadata?.replyToText === "string" && metadata.replyToText.trim()
+          ? clampText(redactSecrets(metadata.replyToText.trim()), 160)
+          : null);
     const buildSharedPayload = (textBody, reviewedFlag) => {
       const proactiveMeta = proactive
         ? {
@@ -7865,6 +8164,9 @@ export class FleetSupervisor {
         text: textBody,
         at: nowIso,
         ...(resolvedMedia ? { media: resolvedMedia } : {}),
+        ...(resolvedReplyToMessageId ? { replyToMessageId: resolvedReplyToMessageId } : {}),
+        ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
+        ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
@@ -7901,7 +8203,11 @@ export class FleetSupervisor {
     // already closed, so it is sent unreviewed (as when the provider refuses
     // for budget), never dropped.
     const budgetPaused = reviewedByModel && Boolean(this.modelBudgetPause());
-    const sendUnreviewed = budgetPaused && (metadata?.kind === "follow_through_verification" || metadata?.kind === "handoff-watch-result");
+    const sendUnreviewed = budgetPaused && (
+      metadata?.kind === "follow_through_verification"
+      || metadata?.kind === "handoff-watch-result"
+      || metadata?.kind === "handoff-watch-question-card"
+    );
     if (budgetPaused) {
       this.usage.model("proactive", { skipped: "budget" });
       if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
@@ -8136,6 +8442,9 @@ export class FleetSupervisor {
         const postRes = await this.postSupervisorChatUpdate(lines.join("\n"), {
           dedupeKey: `ftw:${thread.key}:${shortHash(detail)}`,
           minGapMs: 10 * MIN,
+          replyToMessageId: watch.originMessageId ?? null,
+          threadRootId: watch.threadRootId ?? watch.originMessageId ?? null,
+          replyToText: watch.originTextSnippet || (watch.directiveSummary ? String(watch.directiveSummary).slice(0, 160) : null),
           metadata: { kind: "follow_through_verification", threadKey: thread.key, outcome: outcomeKind, goalId: activeGoal?.id ?? null }
         });
         if (postRes?.deferred === true) {
@@ -8168,16 +8477,101 @@ export class FleetSupervisor {
 
     const nowMs = this.now();
     const waitingOfflineKeys = new Set((this.handoffs?.waiting?.() ?? []).map((entry) => entry.threadKey));
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const transferredRefs = this.lastTransferredRefs ?? (codingStore ? getTransferredPaseoRefs(codingStore) : null);
+    const allCandidateThreads = [];
+    const seenCandidateKeys = new Set();
+    for (const map of [rowMap, this.lastThreads, this.knownThreads]) {
+      if (!(map instanceof Map)) continue;
+      for (const [k, t] of map.entries()) {
+        if (!t || seenCandidateKeys.has(k)) continue;
+        seenCandidateKeys.add(k);
+        allCandidateThreads.push(t);
+      }
+    }
+    const resolveWatchedThread = (watchKey) => {
+      const direct = rowMap?.get(watchKey)
+        ?? this.lastThreads.get(watchKey)
+        ?? this.knownThreads.get(watchKey)
+        ?? null;
+      const hasLiveCard = (t) => Boolean(t?.meta?.pendingCard?.items?.length || t?.meta?.pendingPermission);
+      // Resolve via transferredRefs (paseo -> coding or coding -> preserved paseo with live card) and thread aliases.
+      const lookupAliasOrTransfer = () => {
+        if (watchKey.startsWith("paseo:") && transferredRefs?.byPaseoRef) {
+          const ref = watchKey.slice("paseo:".length).trim();
+          const dotIdx = ref.indexOf(".");
+          const agentId = dotIdx > 0 ? ref.slice(dotIdx + 1) : ref;
+          const mappedChatId = transferredRefs.byPaseoRef.get(ref) ?? transferredRefs.byPaseoRef.get(agentId) ?? null;
+          if (mappedChatId) {
+            const codingKey = `coding:${mappedChatId}`;
+            const mapped = rowMap?.get(codingKey) ?? this.lastThreads.get(codingKey) ?? this.knownThreads.get(codingKey) ?? null;
+            if (mapped) return mapped;
+          }
+        }
+        if (watchKey.startsWith("coding:") && transferredRefs?.byPaseoRef) {
+          const chatId = watchKey.slice("coding:".length).trim();
+          const paseoMatch = allCandidateThreads.find((t) => {
+            if (!t || t.kind !== "paseo") return false;
+            const ref = String(t.key ?? "").startsWith("paseo:") ? String(t.key).slice("paseo:".length).trim() : "";
+            const dotIdx = ref.indexOf(".");
+            const agentId = dotIdx > 0 ? ref.slice(dotIdx + 1) : ref;
+            return transferredRefs.byPaseoRef.get(ref) === chatId
+              || transferredRefs.byPaseoRef.get(agentId) === chatId
+              || transferredRefs.byPaseoRef.get(String(t.id ?? "")) === chatId;
+          });
+          if (paseoMatch) return paseoMatch;
+        }
+        return allCandidateThreads.find((t) => Array.isArray(t?.meta?.aliases) && t.meta.aliases.includes(watchKey)) ?? null;
+      };
+      if (!direct) return lookupAliasOrTransfer();
+      if (!hasLiveCard(direct)) {
+        const sibling = lookupAliasOrTransfer();
+        if (sibling && sibling !== direct && hasLiveCard(sibling)) {
+          return {
+            ...direct,
+            meta: {
+              ...(direct.meta ?? {}),
+              ...(sibling.meta?.pendingCard ? { pendingCard: sibling.meta.pendingCard } : {}),
+              ...(sibling.meta?.pendingPermission ? { pendingPermission: sibling.meta.pendingPermission } : {})
+            }
+          };
+        }
+      }
+      return direct;
+    };
     const outcomes = [];
     for (const watch of active) {
       if (waitingOfflineKeys.has(watch.threadKey)) continue;
-      const thread = rowMap?.get(watch.threadKey)
-        ?? this.lastThreads.get(watch.threadKey)
-        ?? this.knownThreads.get(watch.threadKey)
-        ?? null;
+      const thread = resolveWatchedThread(watch.threadKey);
       const project = this.resolveProjectForThread(watch.threadKey, thread);
       const decision = evaluateHandoffWatch({ watch, thread, project, now: nowMs });
       if (!decision || decision.action === "wait") continue;
+
+      if (decision.action === "report_question_card") {
+        try {
+          const postRes = await this.postSupervisorChatUpdate(decision.message, {
+            dedupeKey: `handoff-watch-card:${watch.id}:${decision.cardSig}`,
+            minGapMs: 5 * 60_000,
+            replyToMessageId: watch.originMessageId ?? null,
+            threadRootId: watch.threadRootId ?? watch.originMessageId ?? null,
+            replyToText: watch.originTextSnippet || (watch.ownerGoal ? String(watch.ownerGoal).slice(0, 160) : null),
+            metadata: {
+              kind: "handoff-watch-question-card",
+              threadKey: watch.threadKey,
+              cardSig: decision.cardSig,
+              project: watch.projectName ?? project?.name ?? null
+            }
+          });
+          if (postRes?.deferred !== true) {
+            this.handoffWatches.update(watch.id, {
+              lastReportedCardSig: decision.cardSig,
+              lastCardReportedAt: new Date(nowMs).toISOString()
+            }, nowMs);
+            outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action, cardSig: decision.cardSig });
+          }
+        } catch { /* never break watch reconciliation on chat post error */ }
+        continue;
+      }
 
       if (decision.action === "push_iteration") {
         try {
@@ -8226,6 +8620,9 @@ export class FleetSupervisor {
           const postRes = await this.postSupervisorChatUpdate(decision.message, {
             dedupeKey: `handoff-watch:${watch.id}`,
             minGapMs: 5 * 60_000,
+            replyToMessageId: watch.originMessageId ?? null,
+            threadRootId: watch.threadRootId ?? watch.originMessageId ?? null,
+            replyToText: watch.originTextSnippet || (watch.ownerGoal ? String(watch.ownerGoal).slice(0, 160) : null),
             metadata: {
               kind: "handoff-watch-result",
               threadKey: watch.threadKey,
@@ -11855,38 +12252,18 @@ export class FleetSupervisor {
           ...result
         };
       }
-      if (!hasImages && canReplyTo(question)) {
-        const replied = await this.replyQuestion(question.id, replyText, { deadlineAt });
-        if (!replied) return { ok: false, kind: "reply", status: "closed", detail: "Question already closed." };
-        return {
-          ok: !replied.delivery || ["sent", "queued"].includes(replied.delivery.status),
-          kind: "reply",
-          status: replied.delivery?.status ?? "done",
-          detail: replied.delivery?.detail ?? "Delivered reply to coding session.",
-          ...replied
-        };
-      }
-      const targetKey = card?.threadKey ?? question.threadKey ?? null;
-      if (!targetKey) return { ok: false, kind: "reply", status: "blocked", detail: "No coding session is linked to this card." };
-      // A reply that only queues behind a running turn stays linked to this
-      // card: if it never reaches the agent, the card is put back.
-      const sent = await this.sendOwnerMessage(targetKey, replyText, { deadlineAt, questionId: question.id, questionAnswer: replyText, ...(hasImages ? { images } : {}) });
-      const deliveredOk = ["sent", "queued"].includes(sent?.delivery?.status);
-      if (deliveredOk) {
-        this.store.answerQuestion(question.id, replyText);
-        this.resolveOutreach(question, "reply", "acted");
-        this.recordOwnerActivity();
-        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: replyText, now: this.now() }));
-        this.emitFleet("card-replied");
-      } else if (sent?.delivery) {
-        this.noteUndeliveredAnswer(question.id, replyText, sent.delivery, "reply");
-      }
+      const result = await this.answerWithCustomText(question.id, replyText, {
+        deadlineAt,
+        fallbackThreadKey: card?.threadKey ?? null,
+        ...(hasImages ? { images } : {})
+      });
+      if (!result) return { ok: false, kind: "reply", status: "closed", detail: "Question already closed." };
       return {
-        ok: deliveredOk,
+        ok: result.ok ?? (!result.delivery || ["sent", "queued"].includes(result.delivery.status)),
         kind: "reply",
-        status: sent?.delivery?.status ?? "blocked",
-        detail: sent?.delivery?.detail ?? (deliveredOk ? "Delivered reply to coding session." : "Could not deliver reply."),
-        delivery: sent?.delivery ?? null
+        status: result.status ?? result.delivery?.status ?? "done",
+        detail: result.detail ?? result.delivery?.detail ?? "Delivered reply to coding session.",
+        ...result
       };
     }
 
@@ -12635,10 +13012,16 @@ export class FleetSupervisor {
     // and inject native `coding:*` threads as first-class Fleet citizens.
     const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
     const transferredRefs = getTransferredPaseoRefs(codingStore);
+    this.lastTransferredRefs = transferredRefs;
     const rawPaseoList = Array.isArray(paseoThreads) ? paseoThreads : [];
     let suppressedPaseoCount = 0;
     const activePaseoThreads = rawPaseoList.filter((t) => {
-      if (isPaseoThreadTransferred(t, transferredRefs)) {
+      const hasLivePaseoAsk = Boolean(
+        t?.meta?.pendingCard?.items?.length
+        || t?.meta?.pendingPermission
+        || t?.meta?.blockedOnOwner
+      );
+      if (isPaseoThreadTransferred(t, transferredRefs) && !hasLivePaseoAsk) {
         suppressedPaseoCount += 1;
         return false;
       }
@@ -15094,11 +15477,25 @@ export class FleetSupervisor {
         if (!["ready_pr", "orphan_pr"].includes(aw?.followThroughState ?? aw?.category) || !aw?.prRef) continue;
         const lowerRef = String(aw.prRef).toLowerCase();
         if (coveredPrRefs.has(lowerRef)) continue;
-        const livePr = prs.get(aw.prRef) ?? this.lastPrs.get(aw.prRef) ?? null;
-        const prState = livePr?.state ?? aw.prState;
-        const isDraft = livePr?.isDraft ?? aw.prIsDraft ?? aw.isDraft ?? false;
-        const ciState = livePr?.ci?.state ?? aw.prCiState ?? aw.ciState;
-        if (prState !== "OPEN" || isDraft || ciState !== "SUCCESS") continue;
+        const livePr = prs.get(aw.prRef)
+          ?? [...prs.values()].find((p) => String(p?.ref ?? "").toLowerCase() === lowerRef)
+          ?? this.lastPrs.get(aw.prRef)
+          ?? [...this.lastPrs.values()].find((p) => String(p?.ref ?? "").toLowerCase() === lowerRef)
+          ?? null;
+        if (livePr && (livePr.state === "CLOSED" || livePr.state === "MERGED")) {
+          this.store.recordTerminalPr(aw.prRef, {
+            state: livePr.state,
+            mergedAt: livePr.mergedAt ?? null,
+            closedAt: livePr.closedAt ?? null,
+            headOid: livePr.headOid ?? null,
+            createdAt: livePr.createdAt ?? null,
+            via: "poll"
+          });
+          continue;
+        }
+        // Never synthesize a "CI is green" ready card purely from stale ActiveWork
+        // fields when live GitHub state is missing, non-OPEN, draft, or non-SUCCESS.
+        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.ci?.state !== "SUCCESS") continue;
         const parsedPr = parsePrRef(aw.prRef);
         if (!parsedPr) continue;
         asks.push({
@@ -15110,6 +15507,7 @@ export class FleetSupervisor {
             dedupeKey: `ready:${aw.prRef}`,
             threadKey: aw.owner?.threadKey ?? null,
             prRef: aw.prRef,
+            askedHead: livePr.headOid ?? aw.prHeadSha ?? null,
             project: aw.project ?? null,
             title: `PR #${parsedPr.number} ready for merge review: ${clampText(redactSecrets(livePr?.title || aw.goal || aw.prRef), 100)}`,
             body: clampText(
@@ -15422,7 +15820,7 @@ export class FleetSupervisor {
         }
       }
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
-      const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null), contextSnapshot });
+      const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
       asked.add(question.dedupeKey);
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;

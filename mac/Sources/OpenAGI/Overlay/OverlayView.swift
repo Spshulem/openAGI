@@ -291,45 +291,60 @@ struct OverlayView: View {
     let showExpandedApprovals = approvals.overlayExpanded || (state.tab == .tasks && approvals.items.count == 1)
 
     return VStack(alignment: .leading, spacing: 8) {
-      HStack {
-        // Not hit-testable, so a press on the title reaches the drag handle.
-        Text("OpenAGI").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-          .allowsHitTesting(false)
-        if fleet.available {
-          Picker("View", selection: Binding(get: { state.tab }, set: { state.selectTab($0) })) {
-            Text("Tasks").tag(OverlayTab.tasks)
-            Text(fleet.questions.isEmpty ? "Supervisor" : "Supervisor \(fleet.questions.count)")
-              .tag(OverlayTab.supervisor)
+      VStack(alignment: .leading, spacing: 6) {
+        // Subtle top drag-grip capsule so moving the floating card is obvious and effortless.
+        HStack {
+          Spacer()
+          Capsule()
+            .fill(Color.secondary.opacity(0.36))
+            .frame(width: 34, height: 4)
+            .allowsHitTesting(false)
+          Spacer()
+        }
+        .background {
+          OverlayDragHandle(onDragBegan: onDragBegan, onDragEnded: onDragEnded, toolTip: "Drag to move")
+        }
+
+        HStack {
+          // Not hit-testable, so a press on the title reaches the drag handle.
+          Text("OpenAGI").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            .allowsHitTesting(false)
+          if fleet.available {
+            Picker("View", selection: Binding(get: { state.tab }, set: { state.selectTab($0) })) {
+              Text("Tasks").tag(OverlayTab.tasks)
+              Text(fleet.questions.isEmpty ? "Supervisor" : "Supervisor \(fleet.questions.count)")
+                .tag(OverlayTab.supervisor)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(state.isLoading || state.isDetached)
+            .controlSize(.small)
+            .fixedSize()
           }
-          .pickerStyle(.segmented)
-          .labelsHidden()
-          .disabled(state.isLoading || state.isDetached)
-          .controlSize(.small)
-          .fixedSize()
+          Spacer()
+          Button {
+            SupervisorWindowController.shared.show()
+          } label: {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.plain)
+          .help("Open Supervisor Workspace window")
+          Button(action: {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { state.expanded = false }
+            onCollapse()
+          }) {
+            Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+          }
+          .buttonStyle(.plain)
+          .help("Collapse (Esc)")
         }
-        Spacer()
-        Button {
-          SupervisorWindowController.shared.show()
-        } label: {
-          Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
+        // Drag the panel by its header. As a background, the Picker and the
+        // buttons stay on top and keep their clicks.
+        .background {
+          OverlayDragHandle(onDragBegan: onDragBegan, onDragEnded: onDragEnded, toolTip: "Drag to move")
         }
-        .buttonStyle(.plain)
-        .help("Open Supervisor Workspace window")
-        Button(action: {
-          withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { state.expanded = false }
-          onCollapse()
-        }) {
-          Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
-        }
-        .buttonStyle(.plain)
-        .help("Collapse (Esc)")
-      }
-      // Drag the panel by its header. As a background, the Picker and the
-      // close button stay on top and keep their clicks.
-      .background {
-        OverlayDragHandle(onDragBegan: onDragBegan, onDragEnded: onDragEnded, toolTip: "Drag to move")
       }
       if app.status == .down {
         Text("OpenAGI is offline").font(.caption).foregroundStyle(.red)
@@ -563,8 +578,17 @@ struct OverlayView: View {
       .padding(.vertical, 6)
       .workspaceGlassCapsule(cornerRadius: 18, focused: fieldFocused)
     }
-    .padding(12)
+    .padding(.horizontal, 12)
+    .padding(.top, 7)
+    .padding(.bottom, 12)
     .frame(width: 320)
+    .background {
+      // Full-card drag surface behind the interactive VStack and above the
+      // glass/material layer so dragging any empty margin, header, or
+      // non-interactive area moves the floating panel smoothly while controls
+      // keep normal clicks, typing, scrolling, and text selection.
+      OverlayDragHandle(onDragBegan: onDragBegan, onDragEnded: onDragEnded)
+    }
     .background {
       let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
       if #available(macOS 26.0, *) {
@@ -573,7 +597,11 @@ struct OverlayView: View {
         shape.fill(.ultraThinMaterial)
       }
     }
-    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+    .overlay(
+      RoundedRectangle(cornerRadius: 18, style: .continuous)
+        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+        .allowsHitTesting(false)
+    )
     .onAppear {
       fieldFocused = true
       // In parallel: the Supervisor picker must not wait on the brief and

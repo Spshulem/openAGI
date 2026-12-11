@@ -410,7 +410,7 @@ test("Paseo extracts asyncQuestions cards, case-insensitive migration sources, g
     const decision = decideThread(classified, withConductorLabel, { mode: "auto", now: Date.now() });
     const cardQ = decision.cardQuestion ?? decision.question;
     assert.equal(cardQ.kind, "agent-card");
-    assert.deepEqual(cardQ.options, ["Staging only", "Staging, then production", "open thread"]);
+    assert.deepEqual(cardQ.options, ["Staging only", "Staging, then production", "Dismiss"]);
 
     // Scan prioritizes requiresAttention and newest updatedAt first while breaking ties cleanly
     const m = mock([

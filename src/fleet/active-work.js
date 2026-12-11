@@ -3917,6 +3917,12 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
         const { itemTitle: _t, itemProject: _p, itemPrRef: _pr, ...canonical } = args ?? {};
         return `fleet-act-aw:${shortHash(JSON.stringify([context?.sessionId ?? null, canonical]))}`;
       },
+      supersedeKey: (args) => {
+        const op = String(args?.op ?? "").trim().toLowerCase();
+        if (!op) return null;
+        const itemId = String(args?.id ?? args?.workItemId ?? "").trim();
+        return `fleet-act-aw:${itemId || "global"}:${op}`;
+      },
       summarize: (args) => {
         if (args.op === "scan_inventory") {
           return `Run bounded Active Work inventory pass (pageSize=${args.pageSize ?? 12})`;

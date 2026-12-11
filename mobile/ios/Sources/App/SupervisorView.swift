@@ -151,7 +151,7 @@ struct SupervisorView: View {
 
     private var cards: [SupervisorCard] {
         guard let state else { return [] }
-        return SupervisorFormat.resolvedCards(state)
+        return SupervisorFormat.allActionableCards(state)
     }
 
     private var decisionItems: [SupervisorDecisionItem] {
@@ -323,7 +323,7 @@ struct SupervisorView: View {
     }
 
     private var activeCards: [SupervisorCard] {
-        cards.filter { !optimisticallyDismissedCardIDs.contains($0.id) }
+        cards.filter { !optimisticallyDismissedCardIDs.contains($0.id) && !model.isCardTombstoned($0) }
     }
 
     /// FYIs and completions (needsYou false): listed apart in Needs You,
@@ -333,6 +333,7 @@ struct SupervisorView: View {
             !$0.id.isEmpty
                 && !SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou)
                 && !optimisticallyDismissedCardIDs.contains($0.id)
+                && !model.isCardTombstoned($0)
         }
     }
 
@@ -605,6 +606,13 @@ struct SupervisorView: View {
                         Task { await decide(question, answer: answer) }
                     } else if let card {
                         Task { await act(card, action: SupervisorCardAction(op: "answer", label: answer, value: answer)) }
+                    }
+                },
+                onCustomAnswer: { answer in
+                    if let card {
+                        Task { await act(card, action: SupervisorCardAction(op: "reply", label: answer, value: answer)) }
+                    } else if let question {
+                        Task { await replyToQuestion(question, text: answer) }
                     }
                 },
                 onDefer: {
@@ -2464,9 +2472,9 @@ struct SupervisorView: View {
         guard sequence >= applied else { return }
         applied = sequence
         let previousDeck = displayedCards.map(\.id)
-        state = fresh
-        model.latestFleetState = fresh
-        let liveIDs = Set(SupervisorFormat.resolvedCards(fresh).map(\.id))
+        let filtered = model.acceptFleetState(fresh)
+        state = filtered
+        let liveIDs = Set(SupervisorFormat.allActionableCards(filtered).map(\.id))
         optimisticallyDismissedCardIDs = optimisticallyDismissedCardIDs.filter { liveIDs.contains($0) || inFlightCardIDs.contains($0) }
         loadError = nil
         lastLoadFailed = false
@@ -2766,6 +2774,7 @@ struct SupervisorView: View {
         // answers go through fleetAnswerCardItems.
         guard !DecisionContract.walkthroughOps.contains(action.op.lowercased()) else { return false }
         inFlightCardIDs.insert(card.id)
+        let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
         withAnimation(.spring(duration: 0.22)) {
             optimisticallyDismissedCardIDs.insert(card.id)
         }
@@ -2798,6 +2807,7 @@ struct SupervisorView: View {
             let note = SupervisorFormat.cardActNote(result)
             questionNote = (noteTargetID, note)
             if note.isAlert {
+                model.rollbackCardActed(rollback)
                 withAnimation(.spring(duration: 0.22)) {
                     optimisticallyDismissedCardIDs.remove(card.id)
                 }
@@ -2822,16 +2832,20 @@ struct SupervisorView: View {
                 let ok: Bool
                 if action.op == "defer" || action.op == "dismiss" {
                     ok = await decide(q, answer: nil)
+                } else if action.op.lowercased() == "reply", let replyText = action.value {
+                    ok = await replyToQuestion(q, text: replyText)
                 } else {
                     ok = await decide(q, answer: action.value ?? SupervisorFormat.answerOptions(q).first)
                 }
                 if !ok {
+                    model.rollbackCardActed(rollback)
                     withAnimation(.spring(duration: 0.22)) {
                         optimisticallyDismissedCardIDs.remove(card.id)
                     }
                 }
                 return ok
             }
+            model.rollbackCardActed(rollback)
             withAnimation(.spring(duration: 0.22)) {
                 optimisticallyDismissedCardIDs.remove(card.id)
             }
@@ -2842,6 +2856,7 @@ struct SupervisorView: View {
             // state, apply it immediately so already-answered cards disappear
             // and genuinely changed cards update their revision without looping.
             if !refusal.isAlreadyHandled {
+                model.rollbackCardActed(rollback)
                 withAnimation(.spring(duration: 0.22)) {
                     optimisticallyDismissedCardIDs.remove(card.id)
                 }
@@ -2858,8 +2873,11 @@ struct SupervisorView: View {
             }
             return false
         } catch let error as DaemonError {
-            withAnimation(.spring(duration: 0.22)) {
-                optimisticallyDismissedCardIDs.remove(card.id)
+            if error != .conflict && error != .notFound {
+                model.rollbackCardActed(rollback)
+                withAnimation(.spring(duration: 0.22)) {
+                    optimisticallyDismissedCardIDs.remove(card.id)
+                }
             }
             let note = SupervisorFormat.failureNote(error)
             statusNote = note
@@ -2869,6 +2887,7 @@ struct SupervisorView: View {
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {
+            model.rollbackCardActed(rollback)
             withAnimation(.spring(duration: 0.22)) {
                 optimisticallyDismissedCardIDs.remove(card.id)
             }
@@ -2880,12 +2899,52 @@ struct SupervisorView: View {
         }
     }
 
+    @discardableResult
+    private func replyToQuestion(_ question: FleetQuestion, text: String) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, busyQuestionID == nil else { return false }
+        busyQuestionID = question.id
+        questionNote = nil
+        let rollback = model.markCardActedOptimistically(cardID: "question:\(question.id)", questionID: question.id)
+        defer { busyQuestionID = nil }
+        do {
+            let result = try await model.client.fleetReply(questionID: question.id, reply: trimmed)
+            let note = SupervisorFormat.deliveryNote(result.delivery, fallback: "Sent reply.")
+            if note.isAlert {
+                model.rollbackCardActed(rollback)
+            }
+            questionNote = (question.id, note)
+            statusNote = note
+            showToast(note.text, isError: note.isAlert)
+            if let fresh = result.state { accept(nextSequence(), fresh) } else { await refresh() }
+            return !note.isAlert
+        } catch let error as DaemonError {
+            if error != .conflict && error != .notFound {
+                model.rollbackCardActed(rollback)
+            }
+            let note = SupervisorFormat.failureNote(error)
+            questionNote = (question.id, note)
+            statusNote = note
+            showToast(note.text, isError: true)
+            if error == .conflict || error == .notFound { await refresh() }
+            return false
+        } catch {
+            model.rollbackCardActed(rollback)
+            let note = SupervisorFormat.Note(text: "Can't reach OpenAGI.", isAlert: true)
+            questionNote = (question.id, note)
+            statusNote = note
+            showToast(note.text, isError: true)
+            return false
+        }
+    }
+
     // answer == nil is a dismissal.
     @discardableResult
     private func decide(_ question: FleetQuestion, answer: String?) async -> Bool {
         guard busyQuestionID == nil else { return false }
         busyQuestionID = question.id
         questionNote = nil
+        let rollback = model.markCardActedOptimistically(cardID: "question:\(question.id)", questionID: question.id)
         defer { busyQuestionID = nil }
         do {
             let result: FleetMutationResult
@@ -2897,12 +2956,18 @@ struct SupervisorView: View {
             let note = answer == nil
                 ? SupervisorFormat.Note(text: "Saved for later.", isAlert: false)
                 : SupervisorFormat.deliveryNote(result.delivery, fallback: "Answered.")
+            if note.isAlert {
+                model.rollbackCardActed(rollback)
+            }
             questionNote = (question.id, note)
             statusNote = note
             showToast(note.text, isError: note.isAlert)
             if let fresh = result.state { accept(nextSequence(), fresh) } else { await refresh() }
             return !note.isAlert
         } catch let error as DaemonError {
+            if error != .conflict && error != .notFound {
+                model.rollbackCardActed(rollback)
+            }
             let note = SupervisorFormat.failureNote(error)
             questionNote = (question.id, note)
             statusNote = note
@@ -2910,6 +2975,7 @@ struct SupervisorView: View {
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {
+            model.rollbackCardActed(rollback)
             let note = SupervisorFormat.Note(text: "Can't reach OpenAGI.", isAlert: true)
             questionNote = (question.id, note)
             statusNote = note
@@ -3273,7 +3339,7 @@ private struct SupervisorCardDeckView: View {
                 request: request,
                 isBusy: isBusy,
                 onSend: { answer in
-                    let customAction = SupervisorCardAction(op: "answer", label: answer, value: answer)
+                    let customAction = SupervisorCardAction(op: "reply", label: answer, value: answer)
                     pendingAnswerRequest = nil
                     onAct(request.card, customAction)
                 },
@@ -5519,6 +5585,7 @@ private struct ThreadDetailSheet: View {
     var questionBusy = false
     var questionNote: SupervisorFormat.Note? = nil
     var onAnswer: (String) -> Void = { _ in }
+    var onCustomAnswer: ((String) -> Void)? = nil
     var onDefer: () -> Void = {}
     var onDismiss: () -> Void = {}
     var card: SupervisorCard? = nil
@@ -6084,7 +6151,11 @@ private struct ThreadDetailSheet: View {
                 isBusy: questionBusy,
                 onSend: { answer in
                     pendingAnswerRequest = nil
-                    onAnswer(answer)
+                    if let onCustomAnswer {
+                        onCustomAnswer(answer)
+                    } else {
+                        onCardPrimary(request.card, SupervisorCardAction(op: "reply", label: answer, value: answer))
+                    }
                 },
                 onCancel: {
                     pendingAnswerRequest = nil

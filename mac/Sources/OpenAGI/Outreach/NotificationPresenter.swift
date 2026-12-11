@@ -91,9 +91,12 @@ final class NotificationPresenter {
         OutreachConsumer.shared.openCodingReview(approvals: response.notification.request.content.categoryIdentifier == "coding-approval")
         return true
       }
-      // Body tap or the digest "Review" button: open the overlay list, on the
-      // tab that lists this item. A supervisor question's copy is hidden from
-      // Tasks while the Supervisor tab has it.
+      // Body tap or the digest "Review" button: open the overlay list when Quick
+      // Ask is enabled; otherwise route cleanly to the Supervisor Workspace.
+      guard OverlayController.isEnabled else {
+        SupervisorWindowController.shared.show()
+        return true
+      }
       let category = response.notification.request.content.categoryIdentifier
       let fleet = FleetConsumer.shared
       if let item = OutreachConsumer.shared.items.first(where: { $0.id == id }) {

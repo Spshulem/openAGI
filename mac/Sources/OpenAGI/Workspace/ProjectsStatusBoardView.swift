@@ -682,7 +682,9 @@ enum ProjectsBoardBuilder {
     portfolio: FleetPortfolioSnapshot?,
     hierarchyProjects: [FleetHierarchyProject],
     threads: [FleetThread],
-    questions: [FleetQuestion]
+    questions: [FleetQuestion],
+    liveQuestionsAuthoritative: Bool = false,
+    actedQuestionIDs: Set<String> = []
   ) -> ProjectsBoardSnapshot {
     // 1. Index hierarchy projects by normalized id, name, and repo leaf for cross-referencing.
     var hierarchyByKey: [String: FleetHierarchyProject] = [:]
@@ -723,7 +725,10 @@ enum ProjectsBoardBuilder {
     }
 
     // 3. Index actionable live questions by canonical project key.
-    let actionableQuestions = questions.filter { SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+    let actionableQuestions = questions.filter {
+      SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) && !actedQuestionIDs.contains($0.id)
+    }
+    let hasAuthoritativeLiveQuestions = liveQuestionsAuthoritative || !actionableQuestions.isEmpty
     var questionsByProjectKey: [String: [FleetQuestion]] = [:]
     var questionById: [String: FleetQuestion] = [:]
     for q in actionableQuestions {
@@ -834,11 +839,20 @@ enum ProjectsBoardBuilder {
         ?? []
       let openPRs = collectOpenPRs(explicit: proj.openPrs, portfolioThreads: proj.threads, liveThreads: liveThreads)
 
-      // Enrich question titles with decisionHeadline when live FleetQuestion exists.
-      let enrichedQuestions = proj.openQuestions.map { pq -> FleetPortfolioQuestion in
+      // Reconcile portfolio openQuestions & needsYou against live `fleet.questions`
+      // so answering or dismissing a card in Needs You updates Projects on the same frame.
+      let liveProjectQuestions = questionsByProjectKey[canonicalKey]
+        ?? questionsByProjectKey[idKey]
+        ?? questionsByProjectKey[nameKey]
+        ?? []
+      var seenQuestionIds = Set<String>()
+      var enrichedQuestions: [FleetPortfolioQuestion] = []
+      for pq in proj.openQuestions {
+        guard !actedQuestionIDs.contains(pq.id) else { continue }
         if let live = questionById[pq.id] {
+          guard seenQuestionIds.insert(pq.id).inserted else { continue }
           let resolvedTitle = cleaned(live.decisionHeadline) ?? pq.title
-          return FleetPortfolioQuestion(
+          enrichedQuestions.append(FleetPortfolioQuestion(
             id: pq.id,
             kind: pq.kind ?? live.kind,
             title: resolvedTitle,
@@ -849,10 +863,44 @@ enum ProjectsBoardBuilder {
             goal: pq.goal,
             recommendation: pq.recommendation,
             options: pq.options ?? (live.tappableOptions.isEmpty ? nil : live.tappableOptions)
-          )
+          ))
+        } else if !hasAuthoritativeLiveQuestions {
+          guard seenQuestionIds.insert(pq.id).inserted else { continue }
+          enrichedQuestions.append(pq)
         }
-        return pq
       }
+      for live in liveProjectQuestions {
+        guard seenQuestionIds.insert(live.id).inserted else { continue }
+        enrichedQuestions.append(FleetPortfolioQuestion(
+          id: live.id,
+          kind: live.kind,
+          title: cleaned(live.decisionHeadline) ?? live.title,
+          threadKey: live.threadKey,
+          prRef: live.prRef,
+          createdAt: live.askedTime,
+          body: cleaned(live.body),
+          goal: nil,
+          recommendation: nil,
+          options: live.tappableOptions.isEmpty ? nil : live.tappableOptions
+        ))
+      }
+
+      let removedFromPortfolio = max(0, proj.openQuestions.count - proj.openQuestions.filter { seenQuestionIds.contains($0.id) }.count)
+      let effectiveNeedsYou: Int = {
+        if hasAuthoritativeLiveQuestions {
+          return enrichedQuestions.count
+        }
+        return max(enrichedQuestions.count, max(0, proj.counts.needsYou - removedFromPortfolio))
+      }()
+      let clearedPortfolioQuestionsOnly = (proj.counts.needsYou > 0 || !proj.openQuestions.isEmpty) && effectiveNeedsYou == 0
+      let effectiveHubStage: String? = {
+        let raw = proj.stage ?? proj.status
+        if clearedPortfolioQuestionsOnly,
+           ProjectBoardStage.fromHubStage(raw) == .waitingOnYou {
+          return nil
+        }
+        return raw
+      }()
 
       let isPinned = proj.pinned ?? matchedH?.pinned ?? false
       let approvedDone = proj.approvedDone ?? matchedH?.approvedDone ?? false
@@ -890,11 +938,11 @@ enum ProjectsBoardBuilder {
 
       let agentWorkCount = max(proj.counts.agentWork ?? 0, proj.counts.prNotReady ?? 0)
       let stage = deriveStage(
-        hubStage: proj.stage ?? proj.status,
+        hubStage: effectiveHubStage,
         approvedDone: approvedDone,
         approvedDoneExplicit: proj.approvedDone ?? matchedH?.approvedDone,
         isPinned: isPinned,
-        needsYou: proj.counts.needsYou,
+        needsYou: effectiveNeedsYou,
         orphanedNeedsHuman: proj.counts.orphanedNeedsHuman,
         openQuestionsCount: enrichedQuestions.count,
         blockedCount: realBlockedCount,
@@ -950,7 +998,7 @@ enum ProjectsBoardBuilder {
         latestActivityAt: latestFromProj ?? latestFromThreads,
         runningCount: effectiveRunning,
         waitingCICount: waitingCICount,
-        needsYouCount: proj.counts.needsYou,
+        needsYouCount: effectiveNeedsYou,
         orphanedNeedsHumanCount: proj.counts.orphanedNeedsHuman,
         blockedCount: realBlockedCount,
         totalThreads: max(proj.counts.total, proj.threads.count),
@@ -1280,7 +1328,9 @@ struct ProjectsStatusBoardView: View {
       portfolio: fleet.portfolio,
       hierarchyProjects: fleet.hierarchyProjects,
       threads: fleet.threads,
-      questions: fleet.questions
+      questions: fleet.questions,
+      liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
+      actedQuestionIDs: fleet.activeActedQuestionIDs
     )
   }
 

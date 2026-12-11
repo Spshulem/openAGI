@@ -228,6 +228,11 @@ export class AgentHost {
     const requestId = boundedText(metadata.requestId, 200);
     if (requestId) metadata.requestId = requestId;
     else delete metadata.requestId;
+    const validatedReplyToMessageId = validMessageId(metadata.replyToMessageId);
+    const validatedThreadRootId = validMessageId(metadata.threadRootId);
+    delete metadata.replyToMessageId;
+    delete metadata.threadRootId;
+    delete metadata.replyToText;
     if (briefContext) metadata.briefContext = briefContext;
     else delete metadata.briefContext;
     // Owner authority comes only from the transport's principal in options;
@@ -282,8 +287,30 @@ export class AgentHost {
       }
     }
 
+    let parentMsg = null;
+    if (validatedReplyToMessageId && !ephemeral) {
+      const existingSession = this.store.getSession(sessionId);
+      const activeMessages = existingSession?.messages ?? [];
+      parentMsg = activeMessages.find((m) => m?.id === validatedReplyToMessageId) ?? null;
+      if (!parentMsg && Array.isArray(existingSession?.archivedMessages)) {
+        parentMsg = existingSession.archivedMessages.find((m) => m?.id === validatedReplyToMessageId) ?? null;
+      }
+      if (!parentMsg && typeof this.store.archivedMessages === "function") {
+        try {
+          parentMsg = (this.store.archivedMessages(sessionId) ?? []).find((m) => m?.id === validatedReplyToMessageId) ?? null;
+        } catch { parentMsg = null; }
+      }
+    }
+    const parentThreadRootId = validMessageId(parentMsg?.metadata?.threadRootId);
+    const resolvedThreadRootId = parentThreadRootId ?? validMessageId(parentMsg?.id) ?? validatedThreadRootId ?? validatedReplyToMessageId ?? null;
+    const resolvedReplyToText = parentMsg?.content
+      ? String(parentMsg.content).trim().replace(/\s+/g, " ").slice(0, 160) || null
+      : null;
+
     const isParallelLane = options.parallel === true && !ephemeral;
+    const preassignedUserMsgId = !ephemeral ? createId("msg") : null;
     const userMessageRecord = {
+      ...(preassignedUserMsgId ? { id: preassignedUserMsgId } : {}),
       role: "user",
       content: text,
       agentId,
@@ -293,15 +320,21 @@ export class AgentHost {
       // (skill suggestions, proactive excerpts) skip it too.
       metadata: {
         ...metadata,
+        ...(validatedReplyToMessageId ? { replyToMessageId: validatedReplyToMessageId } : {}),
+        ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
+        ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
         ...(isParallelLane ? { parallelLane: true } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(implicitCapture ? {} : { noCapture: true })
       }
     };
+    let persistedUserMsgId = preassignedUserMsgId;
     let parallelUserPersisted = !isParallelLane;
     const persistParallelUserOnce = () => {
       if (parallelUserPersisted || ephemeral) return;
-      this.store.appendMessage(sessionId, userMessageRecord);
+      const updated = this.store.appendMessage(sessionId, userMessageRecord);
+      const storedId = updated?.messages?.at(-1)?.id;
+      if (storedId) persistedUserMsgId = storedId;
       parallelUserPersisted = true;
     };
     const sessionBefore = ephemeral
@@ -316,6 +349,21 @@ export class AgentHost {
             };
           })()
         : this.store.appendMessage(sessionId, userMessageRecord);
+    if (!ephemeral && !isParallelLane) {
+      persistedUserMsgId = sessionBefore.messages.at(-1)?.id ?? persistedUserMsgId;
+    }
+    const assistantReplyThreading = (scrubSecrets = null) => {
+      if (!resolvedThreadRootId && !validatedReplyToMessageId) return {};
+      const replyId = persistedUserMsgId ?? validatedReplyToMessageId;
+      const snippet = resolvedReplyToText && Array.isArray(scrubSecrets) && scrubSecrets.length > 0
+        ? scrubSecretsFromText(resolvedReplyToText, scrubSecrets)
+        : resolvedReplyToText;
+      return {
+        ...(replyId ? { replyToMessageId: replyId } : {}),
+        ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
+        ...(snippet ? { replyToText: snippet } : {})
+      };
+    };
 
     // This is the first durable milestone. Streaming clients receive the real
     // session identity here, before embeddings, model calls or tools can take
@@ -369,6 +417,7 @@ export class AgentHost {
             model: "budget-guard",
             ...(requestId ? { requestId } : {}),
             ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {}),
+            ...assistantReplyThreading(preConfirmScrubSecrets),
             ownerTurn: { untrusted: false }
           }
         });
@@ -418,6 +467,7 @@ export class AgentHost {
               model: "budget-guard",
               ...(requestId ? { requestId } : {}),
               ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {}),
+              ...assistantReplyThreading(),
               ownerTurn: { untrusted: false },
               toolCalls: [{ name: "update_budget", arguments: directBudget, ok: true }]
             }
@@ -728,6 +778,14 @@ export class AgentHost {
     // The owner can ask this chat to think harder or lighter
     // (chat_reasoning_effort); it applies to this session's foreground turns.
     const sessionEffort = effectiveSessionReasoningEffort(sessionBefore, this.modelProvider, { task: turnTask });
+    const replyTurnContext = parentMsg
+      ? (() => {
+          const snippet = resolvedReplyToText && Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0
+            ? scrubSecretsFromText(resolvedReplyToText, turnState.scrubSecrets)
+            : (resolvedReplyToText ?? "");
+          return `[Owner is replying to earlier message ${parentMsg.id}: "${snippet}"]`;
+        })()
+      : "";
     const modelResult = await this.modelProvider.generate({
       input: modelInputText,
       attachments,
@@ -742,7 +800,7 @@ export class AgentHost {
       memoryHits: modelMemoryHits,
       messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {
@@ -761,6 +819,8 @@ export class AgentHost {
       context: {
         signal: options.signal,
         ...(requestId ? { requestId } : {}),
+        ...(persistedUserMsgId ? { originMessageId: persistedUserMsgId } : {}),
+        ...((resolvedThreadRootId ?? persistedUserMsgId) ? { threadRootId: resolvedThreadRootId ?? persistedUserMsgId } : {}),
         channel,
         ...(channel === "g2" ? { sourceNodeId: metadata.sourceNodeId } : {}),
         from,
@@ -898,6 +958,7 @@ export class AgentHost {
             ...(finalModelHistoryContent ? { modelHistoryContent: finalModelHistoryContent } : {}),
             ...(requestId ? { requestId } : {}),
             ...(isParallelLane ? { parallelLane: true, replyToText: finalUserText.slice(0, 160) } : {}),
+            ...assistantReplyThreading(turnScrubSecrets),
             // An owner turn that read nothing untrusted: the next owner turn
             // may count this reply as clean history.
             ...(turnState ? { ownerTurn: { untrusted: turnState.untrusted === true } } : {}),
@@ -1018,7 +1079,8 @@ export class AgentHost {
               status: "failed",
               code: publicFailure.code,
               ...(failure.openagiRequestId ? { requestId: failure.openagiRequestId } : {}),
-              ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {})
+              ...(isParallelLane ? { parallelLane: true, replyToText: text.slice(0, 160) } : {}),
+              ...assistantReplyThreading()
             }
           });
           failure.openagiFailurePersisted = true;
@@ -1928,6 +1990,14 @@ export function dedupeExactDoubledDictation(raw) {
 function boundedText(value, limit) {
   if (typeof value !== "string") return "";
   return value.trim().slice(0, limit);
+}
+
+const SAFE_MESSAGE_ID_RE = /^[\w-]{1,200}$/;
+
+function validMessageId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return SAFE_MESSAGE_ID_RE.test(trimmed) ? trimmed : null;
 }
 
 function toolCallWasAttempted(call) {
