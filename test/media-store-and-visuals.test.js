@@ -191,6 +191,8 @@ test("mobile-node allowlist permits Hub media GET and brief-schedule GET/PUT/POS
 
 test("GET /api/media/:id enforces auth, serves owner and enrolled mobile node, and returns 404 for missing/invalid IDs", async () => {
   const dir = makeTempDir();
+  const prevOpenAiKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = prevOpenAiKey || "sk-test-media-dashboard";
   const runtime = createDefaultRuntime({ dataDir: dir });
   const mediaStore = new MediaStore({ dataDir: dir });
   const saved = mediaStore.saveBuffer({ buffer: PNG_BUF, mimeType: "image/png", label: "Dashboard Shot" });
@@ -322,6 +324,8 @@ test("GET /api/media/:id enforces auth, serves owner and enrolled mobile node, a
     assert.match(mediaHtml, /After view/);
     assert.doesNotMatch(mediaHtml, /javascript:/);
   } finally {
+    if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAiKey;
     await hosted.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
