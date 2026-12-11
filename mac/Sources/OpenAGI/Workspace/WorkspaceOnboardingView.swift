@@ -63,6 +63,73 @@ enum OnboardingModelProvider: String, CaseIterable, Identifiable, Equatable {
     default: return nil
     }
   }
+
+  var cliLoginCommand: String? {
+    switch self {
+    case .claudeCli: return "claude auth login"
+    case .codexCli: return "codex login"
+    default: return nil
+    }
+  }
+}
+
+/// Decoded response from `POST /fleet/api/bootstrap`.
+struct DayOneBootstrapResult: Codable, Sendable, Equatable {
+  let ok: Bool
+  let discoveredRepos: Int
+  let addedProjects: Int
+  let pinnedCount: Int
+  let goalsSeeded: Int
+  let briefScheduleEnabled: Bool
+  let directRunnerEnabled: Bool
+
+  enum CodingKeys: String, CodingKey {
+    case ok, discoveredRepos, addedProjects, pinnedCount, goalsSeeded, briefScheduleEnabled, directRunnerEnabled
+  }
+
+  init(
+    ok: Bool = true,
+    discoveredRepos: Int = 0,
+    addedProjects: Int = 0,
+    pinnedCount: Int = 0,
+    goalsSeeded: Int = 0,
+    briefScheduleEnabled: Bool = false,
+    directRunnerEnabled: Bool = false
+  ) {
+    self.ok = ok
+    self.discoveredRepos = discoveredRepos
+    self.addedProjects = addedProjects
+    self.pinnedCount = pinnedCount
+    self.goalsSeeded = goalsSeeded
+    self.briefScheduleEnabled = briefScheduleEnabled
+    self.directRunnerEnabled = directRunnerEnabled
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+    discoveredRepos = (try? c.decodeIfPresent(Int.self, forKey: .discoveredRepos)) ?? 0
+    addedProjects = (try? c.decodeIfPresent(Int.self, forKey: .addedProjects)) ?? 0
+    pinnedCount = (try? c.decodeIfPresent(Int.self, forKey: .pinnedCount)) ?? 0
+    goalsSeeded = (try? c.decodeIfPresent(Int.self, forKey: .goalsSeeded)) ?? 0
+    briefScheduleEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .briefScheduleEnabled)) ?? false
+    directRunnerEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .directRunnerEnabled)) ?? false
+  }
+
+  var summaryLine: String {
+    let repoWord = discoveredRepos == 1 ? "repo" : "repos"
+    let projectWord = pinnedCount == 1 ? "project" : "projects"
+    let goalWord = goalsSeeded == 1 ? "goal" : "goals"
+    var parts = [
+      "Mapped \(discoveredRepos) \(repoWord)",
+      "Pinned \(pinnedCount) \(projectWord)",
+      "Seeded \(goalsSeeded) \(goalWord)"
+    ]
+    if briefScheduleEnabled {
+      parts.append("3×/day Briefs scheduled")
+    }
+    return parts.joined(separator: " · ")
+  }
 }
 
 /// Decoded response from `GET /setup/status`.
@@ -136,22 +203,26 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
       switch self {
       case .lookAndFeel: return "Mode & Look"
       case .harnessesAndModel: return "Harnesses & Model"
-      case .importSessions: return "Import Sessions"
+      case .importSessions: return "Import & Map"
       case .companionAndPermissions: return "Companion"
       }
     }
   }
 
-  static let completedDefaultsKey = "openagi.mac.onboardingCompleted"
+  nonisolated static let completedDefaultsKey = "openagi.mac.onboardingCompleted"
 
   @Published var step: Step = .lookAndFeel
   @Published var selectedMode: OnboardingUseMode = .fleetSupervisor
+  @Published var ownerNameDraft: String
   @Published var selectedProvider: OnboardingModelProvider = .claudeCli
   @Published var apiKeyDraft: String = ""
   @Published var localBaseURLDraft: String = "http://127.0.0.1:11434/v1"
   @Published var localModelDraft: String = "llama3.2"
   @Published var wordOfModelEnabled: Bool = true
   @Published var setupStatus: SetupStatusSnapshot? = nil
+  @Published var isCheckingProviderStatus = false
+  @Published var isStartingChatGPTAuth = false
+  @Published var copiedCLICommand: String? = nil
   @Published var isTestingModel = false
   @Published var isSavingModel = false
   @Published var modelFeedback: (text: String, isError: Bool)? = nil
@@ -161,6 +232,9 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   @Published var includeArchived: Bool = true
   @Published var didAutoPreviewImport = false
   @Published var importCompletedBanner: String? = nil
+  @Published var isRunningBootstrap = false
+  @Published var bootstrapResult: DayOneBootstrapResult? = nil
+  @Published var bootstrapError: String? = nil
   @Published var showPairRemoteInstructions = false
 
   @Published var microphoneGranted: Bool = false
@@ -168,19 +242,26 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   private let session: URLSession
   private let baseURL: URL
   private let tokenProvider: @MainActor () -> String?
+  private let openURL: @MainActor (URL) -> Void
 
   init(
     session: URLSession = .shared,
     baseURL: URL? = nil,
-    tokenProvider: (@MainActor () -> String?)? = nil
+    tokenProvider: (@MainActor () -> String?)? = nil,
+    defaultOwnerName: String = NSFullUserName(),
+    openURL: (@MainActor (URL) -> Void)? = nil
   ) {
     self.session = session
     self.baseURL = baseURL ?? AppState.shared.baseURL
     self.tokenProvider = tokenProvider ?? { AppState.shared.authToken() }
+    self.ownerNameDraft = defaultOwnerName.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.openURL = openURL ?? { NSWorkspace.shared.open($0) }
     refreshMicrophoneStatus()
   }
 
   func refreshSetupStatus(supervisor: SharedSupervisorClient) async {
+    isCheckingProviderStatus = true
+    defer { isCheckingProviderStatus = false }
     await supervisor.refreshModelSettings()
     if let active = supervisor.activeProvider,
        let mapped = OnboardingModelProvider(rawValue: active) {
@@ -210,6 +291,14 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
       "OPENAGI_PROVIDER": selectedProvider.rawValue,
       "OPENAGI_WORD_OF_MODEL": wordOfModelEnabled ? "1" : "0"
     ]
+    if selectedMode == .fleetSupervisor {
+      body["OPENAGI_FLEET_SUPERVISOR"] = "1"
+      body["OPENAGI_FLEET_PASEO"] = "1"
+    }
+    let trimmedOwner = ownerNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedOwner.isEmpty {
+      body["OPENAGI_OWNER_NAME"] = trimmedOwner
+    }
     let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     if let keyField = selectedProvider.apiKeyFieldName, !trimmedKey.isEmpty {
       body[keyField] = trimmedKey
@@ -221,6 +310,77 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
       if !model.isEmpty { body["OPENAGI_LOCAL_MODEL"] = model }
     }
     return body
+  }
+
+  func copyCLILoginCommand(_ command: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(command, forType: .string)
+    copiedCLICommand = command
+  }
+
+  func startChatGPTSignIn(supervisor: SharedSupervisorClient) async {
+    guard !isStartingChatGPTAuth else { return }
+    isStartingChatGPTAuth = true
+    modelFeedback = nil
+    defer { isStartingChatGPTAuth = false }
+
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/auth/chatgpt/start"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 15
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    applyAuth(&req)
+    req.httpBody = Data("{}".utf8)
+
+    do {
+      let (data, resp) = try await session.data(for: req)
+      let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      if (200..<300).contains(code),
+         let rawURL = obj?["authorizeUrl"] as? String,
+         let url = URL(string: rawURL) {
+        openURL(url)
+        modelFeedback = ("Browser opened — finish signing in with ChatGPT, then click Re-check.", false)
+      } else {
+        let msg = (obj?["message"] as? String) ?? (obj?["error"] as? String) ?? AppState.extractErrorMessage(data)
+        modelFeedback = (msg.isEmpty ? "Couldn't start ChatGPT sign-in (HTTP \(code))." : msg, true)
+      }
+    } catch {
+      modelFeedback = ("Couldn't reach local OpenAGI daemon: \(error.localizedDescription)", true)
+    }
+  }
+
+  @discardableResult
+  func runDayOneBootstrap() async -> DayOneBootstrapResult? {
+    guard !isRunningBootstrap else { return bootstrapResult }
+    isRunningBootstrap = true
+    bootstrapError = nil
+    defer { isRunningBootstrap = false }
+
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/fleet/api/bootstrap"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 45
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    applyAuth(&req)
+    req.httpBody = Data("{}".utf8)
+
+    do {
+      let (data, resp) = try await session.data(for: req)
+      let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+      guard (200..<300).contains(code) else {
+        let msg = AppState.extractErrorMessage(data)
+        bootstrapError = msg.isEmpty ? "Bootstrap failed (HTTP \(code))." : msg
+        return nil
+      }
+      let decoded = try JSONDecoder().decode(DayOneBootstrapResult.self, from: data)
+      bootstrapResult = decoded
+      if !decoded.ok {
+        bootstrapError = "Bootstrap completed with warnings."
+      }
+      return decoded
+    } catch {
+      bootstrapError = "Couldn't run Day-1 bootstrap: \(error.localizedDescription)"
+      return nil
+    }
   }
 
   func testSelectedModel() async {
@@ -497,6 +657,16 @@ struct WorkspaceOnboardingView: View {
             .font(.system(size: 11.5))
             .foregroundStyle(appearance.muted)
         }
+      }
+
+      HStack(spacing: 10) {
+        Text("Your Name")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+          .frame(width: 72, alignment: .leading)
+        TextField("Optional — used in Chief-of-Staff briefs", text: $vm.ownerNameDraft)
+          .textFieldStyle(.roundedBorder)
+          .font(.system(size: 12))
       }
 
       VStack(alignment: .leading, spacing: 8) {
@@ -855,6 +1025,12 @@ struct WorkspaceOnboardingView: View {
               .font(.system(size: 12))
               .frame(width: 170)
           }
+        } else if let cliCommand = vm.selectedProvider.cliLoginCommand,
+                  (vm.selectedProvider == .claudeCli && !supervisor.claudeCliAvailable)
+                    || (vm.selectedProvider == .codexCli && !supervisor.codexCliAvailable) {
+          cliLoginGuidanceCard(provider: vm.selectedProvider, command: cliCommand)
+        } else if vm.selectedProvider == .chatgpt {
+          chatGPTSignInGuidanceCard
         }
 
         HStack(alignment: .center, spacing: 10) {
@@ -934,6 +1110,110 @@ struct WorkspaceOnboardingView: View {
     }
   }
 
+  private func cliLoginGuidanceCard(provider: OnboardingModelProvider, command: String) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 7) {
+        Image(systemName: "terminal")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.accent)
+        Text("No API key needed — sign in with your \(provider.title) subscription")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+      }
+      Text("Run '\(command)' in Terminal, then click Re-check.")
+        .font(.system(size: 11.5))
+        .foregroundStyle(appearance.inkSecondary)
+      HStack(spacing: 8) {
+        Text(command)
+          .font(.system(size: 11.5, design: .monospaced))
+          .foregroundStyle(appearance.ink)
+          .textSelection(.enabled)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 5)
+          .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+
+        Button {
+          vm.copyCLILoginCommand(command)
+        } label: {
+          Label(vm.copiedCLICommand == command ? "Copied" : "Copy command", systemImage: vm.copiedCLICommand == command ? "checkmark" : "doc.on.doc")
+            .font(.system(size: 11.5, weight: .medium))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
+        Button {
+          Task { await vm.refreshSetupStatus(supervisor: supervisor) }
+        } label: {
+          if vm.isCheckingProviderStatus {
+            ProgressView().controlSize(.mini)
+          } else {
+            Label("Re-check", systemImage: "arrow.clockwise")
+              .font(.system(size: 11.5, weight: .medium))
+          }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(vm.isCheckingProviderStatus)
+      }
+    }
+    .padding(11)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.accentBorder, lineWidth: 0.75))
+  }
+
+  private var chatGPTSignInGuidanceCard: some View {
+    HStack(spacing: 10) {
+      Image(systemName: supervisor.chatgptSignedIn ? "checkmark.circle.fill" : "person.crop.circle.badge.checkmark")
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(appearance.accent)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(supervisor.chatgptSignedIn ? "Signed in with ChatGPT" : "Use your ChatGPT subscription ($0 API key)")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+        Text(supervisor.chatgptSignedIn
+             ? "Ready to use — click Save Provider or Continue."
+             : "Authorize in your browser, then click Re-check to activate ChatGPT.")
+          .font(.system(size: 11))
+          .foregroundStyle(appearance.muted)
+      }
+      Spacer(minLength: 6)
+      if !supervisor.chatgptSignedIn {
+        WorkspaceActionButton(prominent: true, small: true) {
+          Task { await vm.startChatGPTSignIn(supervisor: supervisor) }
+        } label: {
+          if vm.isStartingChatGPTAuth {
+            HStack(spacing: 4) {
+              ProgressView().controlSize(.mini)
+              Text("Opening…")
+            }
+          } else {
+            Label("Sign in with ChatGPT", systemImage: "arrow.up.right.square")
+          }
+        }
+        .disabled(vm.isStartingChatGPTAuth)
+      }
+      Button {
+        Task { await vm.refreshSetupStatus(supervisor: supervisor) }
+      } label: {
+        if vm.isCheckingProviderStatus {
+          ProgressView().controlSize(.mini)
+        } else {
+          Label("Re-check", systemImage: "arrow.clockwise")
+            .font(.system(size: 11.5, weight: .medium))
+        }
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .disabled(vm.isCheckingProviderStatus)
+    }
+    .padding(11)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.accentBorder, lineWidth: 0.75))
+  }
+
   private func providerAvailabilityBadge(_ provider: OnboardingModelProvider) -> String? {
     switch provider {
     case .claudeCli: return supervisor.claudeCliAvailable ? "Ready" : nil
@@ -954,10 +1234,10 @@ struct WorkspaceOnboardingView: View {
     VStack(alignment: .leading, spacing: 16) {
       HStack(alignment: .top) {
         VStack(alignment: .leading, spacing: 4) {
-          Text("1-Click Import All Sessions")
+          Text("Import & Map Everything — 1-Click")
             .font(.system(size: 18, weight: .bold))
             .foregroundStyle(appearance.ink)
-          Text("Pull existing workspaces and transcripts across all 6 coding harnesses into OpenAGI's unified search index.")
+          Text("Import sessions across all 6 harnesses, scan local git repos, pin active projects, seed starter goals, and schedule 3×/day Chief-of-Staff briefs in one step.")
             .font(.system(size: 12.5))
             .foregroundStyle(appearance.inkSecondary)
         }
@@ -1031,7 +1311,26 @@ struct WorkspaceOnboardingView: View {
       }
 
       VStack(alignment: .leading, spacing: 8) {
-        if codingClient.isImporting && codingClient.importPreview == nil {
+        if let bootstrap = vm.bootstrapResult {
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
+              Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(appearance.accent)
+              Text(bootstrap.summaryLine)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+            }
+            if let banner = vm.importCompletedBanner {
+              Text(banner)
+                .font(.system(size: 11.5))
+                .foregroundStyle(appearance.inkSecondary)
+            }
+          }
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.accentBorder, lineWidth: 0.6))
+        } else if codingClient.isImporting && codingClient.importPreview == nil {
           HStack(spacing: 8) {
             ProgressView().controlSize(.small)
             Text("Scanning workspaces and sessions across selected harnesses…")
@@ -1057,9 +1356,15 @@ struct WorkspaceOnboardingView: View {
               .foregroundStyle(appearance.ink)
           }
         } else {
-          Text("Click Refresh Preview or Import Everything to scan your local harnesses.")
+          Text("Click Import & Map Everything to import harness sessions, discover local git repos, seed starter goals, and enable 3×/day briefs.")
             .font(.system(size: 12))
             .foregroundStyle(appearance.muted)
+        }
+
+        if let err = vm.bootstrapError, !err.isEmpty {
+          Text(err)
+            .font(.system(size: 11.5))
+            .foregroundStyle(appearance.alert)
         }
 
         if let err = codingClient.errorMessage, !err.isEmpty {
@@ -1068,39 +1373,43 @@ struct WorkspaceOnboardingView: View {
             .foregroundStyle(appearance.alert)
         }
 
+        let isBusyImportingOrBootstrapping = codingClient.isImporting || vm.isRunningBootstrap
         HStack(spacing: 10) {
           WorkspaceActionButton(prominent: true, small: false) {
             vm.importCompletedBanner = nil
+            vm.bootstrapError = nil
             Task {
-              let ok = await codingClient.runImport(
-                sources: Array(vm.selectedImportSources).sorted(),
-                includeArchived: vm.includeArchived
-              )
-              if ok {
-                let count = (codingClient.lastImportJob?.counts?.newChats ?? 0) + (codingClient.lastImportJob?.counts?.updatedChats ?? 0)
-                vm.importCompletedBanner = count > 0
-                  ? "Imported \(count) session\(count == 1 ? "" : "s") into OpenAGI (read-only · secrets stripped)."
-                  : "All selected harness sessions are up to date."
-                _ = await codingClient.loadMigrationAudit()
+              if !vm.selectedImportSources.isEmpty {
+                let ok = await codingClient.runImport(
+                  sources: Array(vm.selectedImportSources).sorted(),
+                  includeArchived: vm.includeArchived
+                )
+                if ok {
+                  let count = (codingClient.lastImportJob?.counts?.newChats ?? 0) + (codingClient.lastImportJob?.counts?.updatedChats ?? 0)
+                  vm.importCompletedBanner = count > 0
+                    ? "Imported \(count) session\(count == 1 ? "" : "s") into OpenAGI (read-only · secrets stripped)."
+                    : "All selected harness sessions are up to date."
+                }
               }
+              _ = await vm.runDayOneBootstrap()
+              async let fleetSync: Void = FleetConsumer.shared.refresh()
+              async let portfolioSync: Void = FleetConsumer.shared.fetchPortfolio()
+              _ = await (fleetSync, portfolioSync)
             }
           } label: {
-            if codingClient.isImporting {
+            if isBusyImportingOrBootstrapping {
               HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text("Importing…")
+                Text(vm.isRunningBootstrap ? "Mapping repos & goals…" : "Importing sessions…")
               }
             } else {
-              Label("Import Everything (1-Click)", systemImage: "square.and.arrow.down.fill")
+              Label(
+                vm.bootstrapResult != nil ? "Re-run Import & Map" : "Import & Map Everything (1-Click)",
+                systemImage: vm.bootstrapResult != nil ? "arrow.clockwise" : "sparkles"
+              )
             }
           }
-          .disabled(codingClient.isImporting || vm.selectedImportSources.isEmpty)
-
-          WorkspaceActionButton(prominent: false, small: false) {
-            showCutoverWizardSheet = true
-          } label: {
-            Label("Open Import & Cutover Wizard", systemImage: "bolt.shield")
-          }
+          .disabled(isBusyImportingOrBootstrapping)
 
           Button {
             Task { _ = await codingClient.loadMigrationAudit() }
@@ -1111,11 +1420,20 @@ struct WorkspaceOnboardingView: View {
                 Text("Auditing…")
               }
             } else {
-              Label("Verify Migration Audit", systemImage: "checkmark.shield")
+              Label("Verify Audit", systemImage: "checkmark.shield")
             }
           }
           .buttonStyle(.bordered)
-          .disabled(codingClient.isAuditingMigration)
+          .disabled(codingClient.isAuditingMigration || isBusyImportingOrBootstrapping)
+
+          Spacer(minLength: 0)
+
+          Button("Manual Cutover…") {
+            showCutoverWizardSheet = true
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(appearance.muted)
         }
 
         if let audit = codingClient.migrationAudit {
@@ -1476,6 +1794,15 @@ struct WorkspaceOnboardingView: View {
         }
       } else {
         WorkspaceActionButton(prominent: true, small: false) {
+          if vm.step == .harnessesAndModel,
+             !vm.modelSaved,
+             (!vm.selectedProvider.requiresAPIKey || !vm.apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            let viewModel = vm
+            let sup = supervisor
+            Task { @MainActor in
+              _ = await viewModel.saveSelectedModel(supervisor: sup)
+            }
+          }
           if let next = WorkspaceOnboardingViewModel.Step(rawValue: vm.step.rawValue + 1) {
             withAnimation(.easeInOut(duration: 0.15)) { vm.step = next }
           }

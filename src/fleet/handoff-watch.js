@@ -24,8 +24,10 @@ export const HANDOFF_WATCHES_FILE = "handoff-watches.json";
 export const MAX_WATCHES = 120;
 export const WATCH_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const STALL_NUDGE_MS = 25 * 60_000;
+export const STALL_NUDGE_AFTER_MS = STALL_NUDGE_MS;
 export const STALL_REPORT_MS = 45 * 60_000;
 export const STALL_REPORT_MIN_AFTER_NUDGE_MS = 20 * 60_000;
+export const MAX_STALL_NUDGES = 1;
 export const CHARTER_HEADER_MAX_CHARS = 650;
 
 const NEGATED_PREFIX_RE = /\b(?:no|not|none|zero|never|without|didn['’]?t|did\s+not|haven['’]?t|have\s+not|hasn['’]?t|has\s+not|won['’]?t|will\s+not|cannot|can['’]?t|couldn['’]?t|could\s+not|nothing)\s+(?:new\s+|any\s+)?(?:[a-z0-9_-]+\s+){0,3}$/i;
@@ -229,6 +231,16 @@ export function formatCharterHeaderForWorker(project) {
   return out;
 }
 
+function normalizeOwnerLabel(ownerName) {
+  const clean = normalizeWhitespace(ownerName);
+  return clean ? clampText(clean, 60) : "the owner";
+}
+
+function ownerPossessiveLabel(ownerLabel) {
+  if (/s$/i.test(ownerLabel)) return `${ownerLabel}'`;
+  return `${ownerLabel}'s`;
+}
+
 /**
  * Builds a charter-grounded [OpenAGI supervisor] follow-up directive to push
  * either a continuous iteration or engineering workaround exhaustion.
@@ -239,9 +251,12 @@ export function buildStrategicIterationPrompt({
   ownerGoal = "",
   threadTitle = "",
   reason = "",
-  kind = "continuous_iteration"
+  kind = "continuous_iteration",
+  ownerName = "the owner"
 } = {}) {
   const label = clampText(normalizeWhitespace(projectName || threadTitle || "this project"), 80);
+  const ownerLabel = normalizeOwnerLabel(ownerName);
+  const ownerPossessive = ownerPossessiveLabel(ownerLabel);
   const objective = formatCharterField(charter?.objective || charter?.goal || ownerGoal);
   const strategy = formatCharterField(charter?.strategy);
   const metrics = formatCharterField(charter?.metrics || charter?.kpis);
@@ -253,7 +268,7 @@ export function buildStrategicIterationPrompt({
   if (strategy) charterBits.push(`Strategy: ${clampText(strategy, 140)}`);
   if (metrics) charterBits.push(`Metrics: ${clampText(metrics, 120)}`);
   if (safeAutonomy) charterBits.push(`Safe autonomy: ${clampText(safeAutonomy, 140)}`);
-  if (approvalGates) charterBits.push(`Approval gates (never cross without Spencer): ${clampText(approvalGates, 140)}`);
+  if (approvalGates) charterBits.push(`Approval gates (never cross without ${ownerLabel}): ${clampText(approvalGates, 140)}`);
   const charterContext = charterBits.length ? `\n${charterBits.join("\n")}` : "";
 
   if (kind === "exhaust_workarounds") {
@@ -261,15 +276,15 @@ export function buildStrategicIterationPrompt({
       `${SUPERVISOR_PREFIX} Blocker push for ${label}: This blocker is NOT an owner-only Red Line${reason ? ` (${clampText(reason, 140)})` : ""}.`,
       charterContext ? charterContext.trim() : null,
       `Do NOT stop on a non-owner engineering, build, test, tooling, or environment snag. Diagnose the root cause and exhaust every safe engineering workaround (alternate build/signing/test path, retry, fix failing check/logs, or isolate the broken step) before stopping.`,
-      `Only escalate to Spencer if you hit a hard owner gate (2FA/login/captcha, prod merge/deploy approval, spend/billing, external portal auth, credentials, or customer data mutation), and if so return a concrete 5-part decision brief: (1) What is blocked, (2) Workarounds already tried, (3) Exact minimal owner action needed, (4) Recommended option, (5) Impact/urgency.`
+      `Only escalate to ${ownerLabel} if you hit a hard owner gate (2FA/login/captcha, prod merge/deploy approval, spend/billing, external portal auth, credentials, or customer data mutation), and if so return a concrete 5-part decision brief: (1) What is blocked, (2) Workarounds already tried, (3) Exact minimal owner action needed, (4) Recommended option, (5) Impact/urgency.`
     ].filter(Boolean).join("\n");
   }
 
   return [
     `${SUPERVISOR_PREFIX} Continuous-iteration push for ${label}: Reporting flat or unchanged metrics is NOT completion${reason ? ` (${clampText(reason, 140)})` : ""}.`,
     charterContext ? charterContext.trim() : null,
-    `Execute the next highest-leverage safe iteration now (a concrete draft, PR, ad variant, or experiment) within safe autonomy without crossing any approval gates (never publish externally, spend/increase budget, or merge to prod without Spencer's explicit sign-off).`,
-    `Return a concrete scorecard when done: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for Spencer.`
+    `Execute the next highest-leverage safe iteration now (a concrete draft, PR, ad variant, or experiment) within safe autonomy without crossing any approval gates (never publish externally, spend/increase budget, or merge to prod without ${ownerPossessive} explicit sign-off).`,
+    `Return a concrete scorecard when done: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for ${ownerLabel}.`
   ].filter(Boolean).join("\n");
 }
 
@@ -478,14 +493,14 @@ export class HandoffWatchStore {
  *   - { action: "push_iteration", kind, prompt, reason }
  *   - { action: "report_outcome", message, summary }
  */
-export function evaluateHandoffWatch({ watch, thread = null, project = null, now = Date.now() } = {}) {
+export function evaluateHandoffWatch({ watch, thread = null, project = null, ownerName = "the owner", now = Date.now() } = {}) {
   if (!watch || (watch.status !== "awaiting_reply" && watch.status !== "iterating")) {
     return { action: "wait" };
   }
 
   const nowMs = typeof now === "number" && Number.isFinite(now) ? now : (Date.parse(now) || Date.now());
   if (thread?.archived === true) {
-    return { action: "wait" };
+    return { action: "close_archived", reason: "watched thread archived" };
   }
 
   const label = clampText(
@@ -549,10 +564,6 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
   }
 
   const agentStatus = String(thread?.agentStatus ?? "").toLowerCase();
-  if (agentStatus === "running") {
-    return { action: "wait" };
-  }
-
   const refSentMs = Date.parse(watch.lastPushAt || watch.sentAt || watch.createdAt || "") || nowMs;
   const elapsedSinceSendMs = Math.max(0, nowMs - refSentMs);
   const lastNudgeMs = Date.parse(watch.lastNudgeAt || "") || 0;
@@ -560,8 +571,20 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
 
   const replyText = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "").trim();
   const currentAgentAtMs = Date.parse(thread?.lastAgentAt ?? "") || 0;
+  const lastActivityAtMs = Date.parse(thread?.lastActivityAt ?? "") || 0;
   const baselineAgentAtMs = Date.parse(watch.baselineLastAgentAt ?? "") || 0;
   const replyHash = replyText ? shortHash(replyText) : null;
+
+  if (agentStatus === "running") {
+    const latestProgressMs = Math.max(
+      currentAgentAtMs > refSentMs ? currentAgentAtMs : 0,
+      lastActivityAtMs > refSentMs ? lastActivityAtMs : 0
+    );
+    const silentRunningMs = latestProgressMs > 0 ? Math.max(0, nowMs - latestProgressMs) : elapsedSinceSendMs;
+    if (silentRunningMs < STALL_REPORT_MS) {
+      return { action: "wait" };
+    }
+  }
 
   const hasNewReply = Boolean(replyText) && (
     (currentAgentAtMs > 0 && baselineAgentAtMs > 0 && currentAgentAtMs > baselineAgentAtMs)
@@ -572,22 +595,30 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
   const goalSnippet = clampText(redactSecrets(watch.ownerGoal || thread?.title || "the assigned directive"), 160);
 
   if (!hasNewReply) {
-    if (stallNudges === 0 && elapsedSinceSendMs >= STALL_NUDGE_MS) {
+    const maxStallNudges = Math.max(1, Number.isFinite(Number(watch.maxStallNudges)) ? Number(watch.maxStallNudges) : MAX_STALL_NUDGES);
+    if (
+      stallNudges < maxStallNudges
+      && elapsedSinceSendMs >= STALL_NUDGE_MS
+      && (lastNudgeMs === 0 || (nowMs - lastNudgeMs) >= STALL_NUDGE_MS)
+    ) {
       const prompt = `${SUPERVISOR_PREFIX} Status check on ${label}: No reply received for "${goalSnippet}" after ${Math.round(elapsedSinceSendMs / 60_000)}m. Please report concrete progress, shipped artifacts, or any exact blocker immediately.`;
       return { action: "stall_nudge", prompt };
     }
     const elapsedAfterNudgeMs = lastNudgeMs > 0 ? Math.max(0, nowMs - lastNudgeMs) : elapsedSinceSendMs;
     if (
-      stallNudges > 0
+      stallNudges >= maxStallNudges
       && elapsedSinceSendMs >= STALL_REPORT_MS
       && (lastNudgeMs === 0 || elapsedAfterNudgeMs >= STALL_REPORT_MIN_AFTER_NUDGE_MS)
     ) {
       const minutesSilent = Math.round(elapsedSinceSendMs / 60_000);
+      const nudgeStatusNote = watch.lastNudgeStatus && !["sent", "queued", "delivered"].includes(String(watch.lastNudgeStatus).toLowerCase())
+        ? ` (nudge delivery ${watch.lastNudgeStatus})`
+        : "";
       const message = [
         `**Handoff stalled — ${label} has not replied (${minutesSilent}m)**`,
         `- **Session:** \`${watch.threadKey}\``,
         `- **Directive:** ${goalSnippet}`,
-        `- **Status:** Nudged once with no response${agentStatus ? ` (current state: \`${agentStatus}\`)` : ""}. Needs a retry, reassignment, or manual check.`
+        `- **Status:** Nudged ${stallNudges === 1 ? "once" : `${stallNudges} times`} with no response${nudgeStatusNote}${agentStatus ? ` (current state: \`${agentStatus}\`)` : ""}. Needs a retry, reassignment, or manual check.`
       ].join("\n");
       return { action: "report_stalled", message };
     }
@@ -612,7 +643,8 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
           ownerGoal: watch.ownerGoal,
           threadTitle: thread?.title || watch.threadKey,
           reason: passive.reason,
-          kind: "continuous_iteration"
+          kind: "continuous_iteration",
+          ownerName
         });
         return {
           action: "push_iteration",
@@ -633,7 +665,8 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
           ownerGoal: watch.ownerGoal,
           threadTitle: thread?.title || watch.threadKey,
           reason: blocker.reason,
-          kind: "exhaust_workarounds"
+          kind: "exhaust_workarounds",
+          ownerName
         });
         return {
           action: "push_iteration",

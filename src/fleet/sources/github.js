@@ -243,11 +243,25 @@ function checkState(node) {
   return node.conclusion ?? null;
 }
 
+function lookupRepoConfigEntry(map, repo) {
+  if (!map || typeof map !== "object" || typeof repo !== "string") return undefined;
+  if (Object.prototype.hasOwnProperty.call(map, repo)) return map[repo];
+  const lower = repo.trim().toLowerCase();
+  for (const [key, value] of Object.entries(map)) {
+    if (String(key).trim().toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
 export function requiredChecksFor(repo, config) {
-  const list = config?.requiredChecks?.[repo]
-    ?? config?.repoProfiles?.[repo]?.requiredChecks
-    ?? DEFAULT_REQUIRED_CHECKS[repo]
-    ?? [];
+  const cleanRepo = String(repo ?? "").trim();
+  const repoLower = cleanRepo.toLowerCase();
+  const configured = lookupRepoConfigEntry(config?.requiredChecks, cleanRepo)
+    ?? lookupRepoConfigEntry(config?.repoProfiles, cleanRepo)?.requiredChecks;
+  const fallback = config?.disableDefaultRepoProfiles === true
+    ? []
+    : (DEFAULT_REQUIRED_CHECKS[cleanRepo] ?? DEFAULT_REQUIRED_CHECKS[repoLower] ?? []);
+  const list = configured ?? fallback;
   return list.map((check) => typeof check === "string" ? { name: check, label: check } : { name: check?.name, label: check?.label || check?.name, how: check?.how })
     .filter((check) => check.name);
 }
@@ -301,9 +315,14 @@ function qaFor(number, headOid, comments, files, prefixes, filesTruncated = fals
 }
 
 function uiPrefixesFor(repo, config) {
-  return config?.uiPathPrefixes?.[repo]
-    ?? config?.repoProfiles?.[repo]?.uiPathPrefixes
-    ?? DEFAULT_UI_PATH_PREFIXES[repo]
+  const cleanRepo = String(repo ?? "").trim();
+  const repoLower = cleanRepo.toLowerCase();
+  const configured = lookupRepoConfigEntry(config?.uiPathPrefixes, cleanRepo)
+    ?? lookupRepoConfigEntry(config?.repoProfiles, cleanRepo)?.uiPathPrefixes;
+  if (configured !== undefined) return configured;
+  if (config?.disableDefaultRepoProfiles === true) return null;
+  return DEFAULT_UI_PATH_PREFIXES[cleanRepo]
+    ?? DEFAULT_UI_PATH_PREFIXES[repoLower]
     ?? null;
 }
 

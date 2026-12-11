@@ -9,6 +9,14 @@ export const DEFAULT_PROJECT_ALIASES = Object.freeze({
   aiseo: "AI-SEO"
 });
 
+// Repo-scoped owners for personal legacy aliases so other customers' repos
+// (e.g. `acme/ai-seo` or `other-org/bbapp`) are never silently renamed.
+const LEGACY_ALIAS_REPO_OWNERS = Object.freeze({
+  bbapp: new Set(["buildbetter-app"]),
+  buildbetter: new Set(["buildbetter-app"]),
+  aiseo: new Set(["spshulem", "buildbetter-app"])
+});
+
 const OPAQUE_ID_RE = /^(?:paseo chat|(?:wks|agent|sess|session|thr|thread|wt|worktree)[-_][0-9a-f]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
 
 export const JUNK_PROJECT_TOKENS = new Set([
@@ -53,23 +61,34 @@ export function isJunkProjectName(raw) {
   return false;
 }
 
-export function normalizeProjectAlias(name, projectAliases = null) {
+export function normalizeProjectAlias(name, projectAliases = null, { repo = null, includeLegacyAliases = true } = {}) {
   const clean = String(name ?? "").trim().replace(/^#/, "");
   if (!clean) return "";
   const key = clean.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!key) return clean;
   if (projectAliases && typeof projectAliases === "object") {
     for (const [alias, canonical] of Object.entries(projectAliases)) {
-      if (!alias || !canonical) continue;
+      if (!alias) continue;
       const normAlias = String(alias).toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (key === normAlias && (canonical === null || canonical === "")) return clean;
+      if (!canonical) continue;
       const normCanon = String(canonical).toLowerCase().replace(/[^a-z0-9]/g, "");
       if (key === normAlias || key === normCanon) return String(canonical).trim();
     }
   }
+  const repoOwner = typeof repo === "string" && repo.includes("/")
+    ? repo.trim().split("/")[0].toLowerCase()
+    : null;
   for (const [alias, canonical] of Object.entries(DEFAULT_PROJECT_ALIASES)) {
     const normAlias = String(alias).toLowerCase().replace(/[^a-z0-9]/g, "");
     const normCanon = String(canonical).toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (key === normAlias || key === normCanon) return String(canonical).trim();
+    if (key !== normAlias && key !== normCanon) continue;
+    const allowedOwners = LEGACY_ALIAS_REPO_OWNERS[normAlias] ?? null;
+    if (allowedOwners) {
+      if (!includeLegacyAliases) continue;
+      if (repoOwner && !allowedOwners.has(repoOwner)) continue;
+    }
+    return String(canonical).trim();
   }
   return clean;
 }
@@ -115,7 +134,7 @@ export function canonicalizeProjectName({
       ? extractProjectFromCwd(clean)
       : (clean.includes("/") && /^[^\s/]+\/[^\s/]+$/.test(clean) ? clean.split("/").at(-1) : clean);
     if (!candidate || isJunkProjectName(candidate)) continue;
-    return normalizeProjectAlias(candidate, aliases);
+    return normalizeProjectAlias(candidate, aliases, { repo });
   }
   return fallback;
 }

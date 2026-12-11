@@ -262,7 +262,7 @@ test("Conductor importer deduplicates cleanly against Paseo, Codex, and Claude C
   t.after(() => store.close());
 
   const roots = { paseoHome, codexHome, claudeHome, conductorDir };
-  assert.deepEqual([...SUPPORTED_SOURCES], ["paseo", "codex", "claude", "conductor", "antigravity", "opencode"]);
+  assert.deepEqual([...SUPPORTED_SOURCES], ["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"]);
 
   // Preview with omitted sources defaults to all 4 and collapses all 3 pairs (3 new chats, 3 deduped aliases)!
   const preview = await previewImport({ store, hostNodeId: "local", roots });
@@ -323,17 +323,17 @@ test("coding HTTP routes /import/preview and /import/run default to all 4 source
     })
   });
 
-  // Omitting `sources` defaults to all 6 supported sources!
+  // Omitting `sources` defaults to all 7 supported sources!
   const prevRes = await route("POST", "/coding/api/import/preview", new URL("http://localhost/coding/api/import/preview"), async () => ({}));
   assert.equal(prevRes.status, 200);
-  assert.deepEqual(Object.keys(prevRes.body.preview.sources).sort(), ["antigravity", "claude", "codex", "conductor", "opencode", "paseo"]);
+  assert.deepEqual(Object.keys(prevRes.body.preview.sources).sort(), ["antigravity", "claude", "codex", "conductor", "cursor", "opencode", "paseo"]);
   assert.equal(prevRes.body.preview.sources.conductor.available, true);
   assert.equal(prevRes.body.preview.counts.newChats, 1);
 
   const runRes = await route("POST", "/coding/api/import/run", new URL("http://localhost/coding/api/import/run"), async () => ({}));
   assert.equal(runRes.status, 200);
   assert.equal(runRes.body.job.status, "completed");
-  assert.deepEqual(runRes.body.job.sources, ["paseo", "codex", "claude", "conductor", "antigravity", "opencode"]);
+  assert.deepEqual(runRes.body.job.sources, ["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"]);
   assert.equal(runRes.body.job.counts.newChats, 1);
 
   // Imported Conductor chat is fail-closed history_only on /reply.

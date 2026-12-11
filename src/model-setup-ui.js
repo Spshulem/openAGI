@@ -1,10 +1,55 @@
 import { designTokens } from "./app-shell.js";
 import { DEFAULT_OPENAI_MODEL } from "./model-router.js";
 import { parseAutoSlicesEnv } from "./fleet/preferences.js";
+import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
+import { status as chatgptStatus } from "./chatgpt-auth.js";
+import { resolveDataDir } from "./data-dir.js";
 
 const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 
-export function renderModelSetup({ proposedToken, existingEnv = {}, existingFleet = null }) {
+function detectSubscriptionProviders({ existingEnv = {}, dataDir = null, detectedProviders = null } = {}) {
+  const inTest = Boolean(process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === "test");
+  const isLiveProcessEnv = existingEnv === process.env;
+  const env = isLiveProcessEnv ? process.env : { ...existingEnv };
+  const homeDir = typeof existingEnv?.HOME === "string" && existingEnv.HOME.trim()
+    ? existingEnv.HOME.trim()
+    : undefined;
+
+  const claudeReady = typeof detectedProviders?.claudeCli === "boolean"
+    ? detectedProviders.claudeCli
+    : (() => {
+        try {
+          const hasCliEnv = isLiveProcessEnv || Boolean(existingEnv?.PATH || existingEnv?.HOME || existingEnv?.CLAUDE_CONFIG_DIR);
+          if (inTest && !hasCliEnv) return false;
+          return Boolean(claudeCliStatus({ env, ...(homeDir ? { homeDir } : {}) }).available);
+        } catch { return false; }
+      })();
+
+  const codexReady = typeof detectedProviders?.codexCli === "boolean"
+    ? detectedProviders.codexCli
+    : (() => {
+        try {
+          const hasCliEnv = isLiveProcessEnv || Boolean(existingEnv?.PATH || existingEnv?.HOME || existingEnv?.CODEX_HOME || existingEnv?.CCODEX_HOME);
+          if (inTest && !hasCliEnv) return false;
+          return Boolean(codexCliStatus({ env, ...(homeDir ? { homeDir } : {}) }).available);
+        } catch { return false; }
+      })();
+
+  const chatgptReady = typeof detectedProviders?.chatgpt === "boolean"
+    ? detectedProviders.chatgpt
+    : (() => {
+        try {
+          const dir = dataDir ?? existingEnv?.OPENAGI_DATA_DIR ?? (inTest && !isLiveProcessEnv ? null : resolveDataDir());
+          if (!dir) return false;
+          const st = chatgptStatus({ dataDir: dir });
+          return Boolean(st?.signedIn && st?.planEnabled);
+        } catch { return false; }
+      })();
+
+  return { claudeReady, codexReady, chatgptReady };
+}
+
+export function renderModelSetup({ proposedToken, existingEnv = {}, existingFleet = null, dataDir = null, detectedProviders = null }) {
   const value = (key, fallback = "") => escape(existingEnv[key] ?? fallback);
   const saved = key => existingEnv[key] ? '<span class="saved">Saved key · leave blank to keep</span>' : '';
   const hasExistingInstall = Boolean((existingEnv.OPENAGI_AUTH_TOKEN ?? '').trim() || existingFleet);
@@ -45,9 +90,23 @@ export function renderModelSetup({ proposedToken, existingEnv = {}, existingFlee
   // claude-cli / codex-cli: a subscription signed in through the local CLI
   // (`claude auth login`, `codex login`), e.g. by `openagi provider use`. Keep
   // it selected so saving the dashboard login never asks for another model.
+  // When no API key or explicit provider is configured yet, auto-detect ready
+  // local CLI / ChatGPT subscriptions ($0 API key) and pre-select the first ready one.
+  const { claudeReady, codexReady, chatgptReady } = detectSubscriptionProviders({ existingEnv, dataDir, detectedProviders });
   const selected = ['anthropic','openai','local','on-device','chatgpt','claude-cli','codex-cli'].includes(existingEnv.OPENAGI_PROVIDER)
-    ? existingEnv.OPENAGI_PROVIDER : existingEnv.ANTHROPIC_API_KEY ? 'anthropic' : existingEnv.OPENAI_API_KEY ? 'openai' : 'anthropic';
-  const choice = (id, name, description, badge) => `<label class="model-choice"><input type="radio" name="OPENAGI_PROVIDER" value="${id}" ${id === selected ? 'checked' : ''}><span><strong>${name}</strong><small>${description}</small></span><span class="choice-badge">${badge}</span></label>`;
+    ? existingEnv.OPENAGI_PROVIDER
+    : existingEnv.ANTHROPIC_API_KEY
+      ? 'anthropic'
+      : existingEnv.OPENAI_API_KEY
+        ? 'openai'
+        : claudeReady
+          ? 'claude-cli'
+          : codexReady
+            ? 'codex-cli'
+            : chatgptReady
+              ? 'chatgpt'
+              : 'anthropic';
+  const choice = (id, name, description, badge, ready = false) => `<label class="model-choice"><input type="radio" name="OPENAGI_PROVIDER" value="${id}" ${id === selected ? 'checked' : ''}><span><strong>${name}</strong><small>${description}</small></span><span class="choice-badge${ready ? ' ready' : ''}">${badge}</span></label>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect your model · OpenAGI</title><style>
 ${designTokens}
 body { margin:0; background:var(--panel); color:var(--text); font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
@@ -74,6 +133,7 @@ a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:under
 .model-choice strong { display:block; font-size:13px; font-weight:600; }
 .model-choice small { display:block; color:var(--muted); font-size:12px; margin-top:3px; }
 .choice-badge { font-size:10px; color:var(--muted); margin-left:auto; white-space:nowrap; }
+.choice-badge.ready { color:var(--accent); font-weight:600; }
 .field { display:block; font-size:12px; font-weight:600; margin:20px 0 7px; }
 input[type=password],input[type=text],input[type=url],input[type=number],select { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:11px 12px; color:var(--text); font-size:13px; }
 .saved { color:var(--muted); display:block; font-size:11px; font-weight:400; margin:4px 0; }
@@ -99,7 +159,7 @@ button:disabled { opacity:.55; cursor:wait; } .actions .back { border:0; padding
 <ol class="setup-steps" aria-label="Setup progress"><li aria-current="step"><span>1</span>Choose</li><li><span>2</span>Connect</li><li><span>3</span>Start</li></ol><p class="hint">Keys stay on your agent’s host. Requests go to the model you choose.</p></aside>
 <div><form class="setup-card" id="form" data-selected="${selected}" data-has-auth="${Boolean(existingEnv.OPENAGI_AUTH_TOKEN)}"><input type="hidden" name="OPENAGI_AUTH_TOKEN" id="tokenInput" value="${escape(proposedToken)}">
 <section data-step="0"><h2>Choose your model</h2><p class="subtext">Use a cloud provider or keep inference on your device.</p><div class="model-options">
-${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account','Sign in')}${choice('claude-cli','Claude Code','Your Claude subscription, signed in with the claude CLI','Subscription')}${choice('codex-cli','Codex','Your ChatGPT/Codex subscription, signed in with the codex CLI','Subscription')}
+${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account',chatgptReady ? 'Ready ($0 API key)' : 'Sign in',chatgptReady)}${choice('claude-cli','Claude Code','Your Claude subscription, signed in with the claude CLI',claudeReady ? 'Ready ($0 API key)' : 'Subscription',claudeReady)}${choice('codex-cli','Codex','Your ChatGPT/Codex subscription, signed in with the codex CLI',codexReady ? 'Ready ($0 API key)' : 'Subscription',codexReady)}
 </div><div class="actions"><span class="hint">You can change this later.</span><button class="primary" type="button" id="chooseNext">Continue →</button></div></section>
 <section data-step="1" hidden><h2 id="connectTitle">Connect your model</h2><p class="subtext" id="connectDescription">We’ll check the connection before you start chatting.</p>
 <fieldset data-provider="anthropic" disabled hidden><label class="field" for="anthropicKey">Anthropic API key ${saved('ANTHROPIC_API_KEY')}</label><input id="anthropicKey" data-saved-key="${Boolean(existingEnv.ANTHROPIC_API_KEY)}" aria-describedby="output" name="ANTHROPIC_API_KEY" type="password" autocomplete="off" placeholder="sk-ant-…"><p class="hint">Get a key at <a href="https://console.anthropic.com/" target="_blank" rel="noopener noreferrer">console.anthropic.com ↗</a>. API usage is billed separately from a Claude subscription.</p><details><summary>Model options</summary><label class="field" for="anthropicModel">Model</label><input id="anthropicModel" name="ANTHROPIC_MODEL" type="text" value="${value('ANTHROPIC_MODEL','claude-sonnet-5-5')}"></details></fieldset>

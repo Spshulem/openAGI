@@ -1390,7 +1390,10 @@ export function resolveSmartModelForTask({
   preferences = null,
   availableModels = null,
   wordOfModelSnapshot = null,
-  dataDir = null
+  dataDir = null,
+  store = null,
+  onWordOfModelRank = null,
+  threadKey = null
 } = {}) {
   const cleanExplicit = typeof explicitModel === "string" && explicitModel.trim()
     ? clampText(explicitModel.trim(), 120)
@@ -1435,6 +1438,47 @@ export function resolveSmartModelForTask({
 
   const taskType = inferTaskType(prompt, title);
   const harness = wordOfModelHarnessForProvider(prov);
+  const emitWomTelemetry = (ranking, pool, chosenModel, tier) => {
+    const chosen = chosenModel ?? baseline;
+    const reordered = chosen.toLowerCase() !== baseline.toLowerCase();
+    if (!ranking?.usedEvidence && !reordered) return;
+    const topEntry = ranking?.ranked?.[0] ?? null;
+    const payload = {
+      provider: prov,
+      taskType,
+      harness,
+      tier,
+      baseline,
+      chosen,
+      reordered,
+      usedEvidence: Boolean(ranking?.usedEvidence),
+      candidateCount: pool.length,
+      topScore: Number.isFinite(topEntry?.score) ? topEntry.score : null,
+      candidates: pool.slice(0, 6)
+    };
+    try {
+      if (typeof onWordOfModelRank === "function") {
+        onWordOfModelRank(payload);
+      }
+    } catch { /* telemetry callback never affects model selection */ }
+    try {
+      if (typeof store?.recordAction === "function") {
+        store.recordAction({
+          kind: "routing",
+          playbook: "wom-rank",
+          threadKey: threadKey ?? null,
+          route: prov,
+          status: "ok",
+          reason: clampText(
+            `WoM ranked ${prov} (${taskType}, ${pool.length} candidates): ${baseline} -> ${chosen}${reordered ? " [reordered]" : " [confirmed]"}`,
+            240
+          ),
+          detail: JSON.stringify(payload)
+        });
+      }
+    } catch { /* telemetry recording never breaks routing */ }
+  };
+
   const fullRanking = rankCandidatesWithWordOfModel({
     candidates,
     provider: prov,
@@ -1444,14 +1488,18 @@ export function resolveSmartModelForTask({
   });
 
   if (isComplexTier) {
-    return fullRanking.best ?? baseline;
+    const chosen = fullRanking.best ?? baseline;
+    emitWomTelemetry(fullRanking, candidates, chosen, "complex");
+    return chosen;
   }
 
   // Routine-tier guardrail: do not randomly jump to expensive flagship models
   // unless the routine baseline has a verified severe regression (e.g. false_done_claim >= 0.3).
   const baselineEval = fullRanking.ranked.find((r) => r.candidate.toLowerCase() === baseline.toLowerCase());
   if (baselineEval?.severeRegression === true) {
-    return fullRanking.best ?? baseline;
+    const chosen = fullRanking.best ?? baseline;
+    emitWomTelemetry(fullRanking, candidates, chosen, "regression-override");
+    return chosen;
   }
 
   const sameTierCandidates = candidates.filter(
@@ -1468,7 +1516,9 @@ export function resolveSmartModelForTask({
     harness,
     snapshot
   });
-  return sameTierRanking.best ?? baseline;
+  const chosen = sameTierRanking.best ?? baseline;
+  emitWomTelemetry(sameTierRanking, sameTierCandidates, chosen, "routine");
+  return chosen;
 }
 
 const NEGATED_RULE_CLAUSE_RE = /\b(?:never|don['’]?t|do\s+not|not|no|avoid|stop|forbid|prohibit|disable|ban|without|instead\s+of|rather\s+than)\b/i;
@@ -1556,7 +1606,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   preferences = null,
   ownerRules = [],
   dataDir = null,
-  wordOfModelSnapshot = null
+  wordOfModelSnapshot = null,
+  store = null
 } = {}) {
   const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, title, preferences, ownerRules });
   const explicitEffortNorm = normalizeEffortId(effort);
@@ -1682,7 +1733,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           preferences: paseoRoutingPrefs,
           availableModels: availableModelIds.length > 1 ? availableModelIds : null,
           wordOfModelSnapshot,
-          dataDir
+          dataDir,
+          store
         })
       : null;
     const pickedModel = selectBestPaseoModel(picked, {
@@ -2511,7 +2563,8 @@ function resolveNativeAgentSettings({
   ownerRules = [],
   availableModels = null,
   wordOfModelSnapshot = null,
-  dataDir = null
+  dataDir = null,
+  store = null
 } = {}) {
   const rawProvStr = typeof provider === "string" ? provider.trim() : "";
   let rawProvPart = rawProvStr;
@@ -2541,7 +2594,8 @@ function resolveNativeAgentSettings({
     preferences,
     availableModels,
     wordOfModelSnapshot,
-    dataDir
+    dataDir,
+    store
   });
 
   const validEfforts = new Set(["minimal", ...PASEO_EFFORT_LEVELS]);
@@ -3064,7 +3118,8 @@ export async function startNativeCodingSession(supervisor, {
       preferences: ownerPreferences,
       ownerRules,
       wordOfModelSnapshot,
-      dataDir: wordOfModelDataDir
+      dataDir: wordOfModelDataDir,
+      store: supervisor?.store ?? null
     });
 
     const rawProvInput = typeof provider === "string" ? provider.trim() : "";
@@ -3111,7 +3166,8 @@ export async function startNativeCodingSession(supervisor, {
               preferences: ownerPreferences,
               availableModels: liveProviderModels,
               wordOfModelSnapshot: activeSnapshot,
-              dataDir: wordOfModelDataDir
+              dataDir: wordOfModelDataDir,
+              store: supervisor?.store ?? null
             });
             if (womModel) {
               agentSettings = {
@@ -3777,7 +3833,8 @@ async function startPaseoSessionDirect(supervisor, {
           preferences: ownerPreferences,
           ownerRules,
           dataDir: supervisor?.dataDir ?? null,
-          wordOfModelSnapshot: supervisor?.deps?.wordOfModelSnapshot ?? null
+          wordOfModelSnapshot: supervisor?.deps?.wordOfModelSnapshot ?? null,
+          store: supervisor?.store ?? null
         });
         signal.throwIfAborted();
         createAttempted = true;

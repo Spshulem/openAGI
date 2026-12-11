@@ -1240,6 +1240,15 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetPortfolio.self, from: data)
     }
 
+    public func runDayOneBootstrap() async throws -> DayOneBootstrapResult {
+        var request = try authorizedRequest(path: "/fleet/api/bootstrap", method: "POST")
+        request.httpBody = Data("{}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 60
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(DayOneBootstrapResult.self, from: data)
+    }
+
     public func fetchBriefSchedule() async throws -> BriefScheduleConfig {
         var request = try authorizedRequest(path: "/fleet/api/brief-schedule", method: "GET")
         request.timeoutInterval = 20

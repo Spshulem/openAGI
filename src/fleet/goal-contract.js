@@ -2939,7 +2939,8 @@ export function deriveGoalContract(
   };
 }
 
-function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false, skipTestsScope = false } = {}) {
+function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false, skipTestsScope = false, ownerName = null } = {}) {
+  const owner = String(ownerName ?? contract?.ownerName ?? "").trim() || "the owner";
   const stagingOnly = Boolean(contract?.stagingOnlyNarrowed && !contract?.prodDeployAuthorized);
   const rawGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
   const safeGoal = stagingOnly && /\bprod(?:uction)?\b/i.test(rawGoal)
@@ -2966,8 +2967,8 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
     train_and_eval: "The previous sub-step finished, but the overall training/benchmark goal is still incomplete.",
     verify_benchmarks: "Verify all remaining in-scope benchmarks and gates end to end.",
     audit_baseline: "Complete the baseline audit and immediately execute the next safe iteration (draft, PR, ad variant, or experiment) without crossing approval gates.",
-    execute_iteration: "Reporting flat or unchanged metrics is not completion for a continuous-iteration goal. Execute the next highest-leverage safe iteration (draft, PR, ad variant, or experiment) without crossing approval gates, and return a concrete scorecard: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for Spencer.",
-    report_scorecard: "Return a concrete iteration scorecard: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for Spencer.",
+    execute_iteration: `Reporting flat or unchanged metrics is not completion for a continuous-iteration goal. Execute the next highest-leverage safe iteration (draft, PR, ad variant, or experiment) without crossing approval gates, and return a concrete scorecard: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for ${owner}.`,
+    report_scorecard: `Return a concrete iteration scorecard: (1) Tested, (2) Shipped, (3) Metric delta (up/down), (4) Next iteration or exact decision for ${owner}.`,
     prepare_assets_and_screenshots: localOnlyScope
       ? "Required screenshots, demo recordings, or listing assets for this goal are still incomplete. Capture and verify the missing assets locally before stopping (do NOT upload, push, open a PR, or submit)."
       : "Required screenshots, demo recordings, or listing assets for this submission are still incomplete. Capture, verify, and upload the missing assets before stopping.",
