@@ -272,6 +272,19 @@ struct WatchTalkView: View {
                     .accessibilityIdentifier("watch-hold-to-talk")
                 Text(holding ? "Release to stop" : "Hold to talk").font(.caption2)
                 if denied { Text("Allow the microphone for OpenAGI in Settings.").font(.caption2).foregroundStyle(.red) }
+                if let reply = store.lastReply {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Supervisor", systemImage: "binoculars.fill").font(.caption2).foregroundStyle(.secondary)
+                        Text(reply.text).font(.footnote).accessibilityIdentifier("watch-reply-text")
+                        HStack {
+                            Button { store.speak(reply.text) } label: { Image(systemName: "speaker.wave.2.fill") }
+                                .accessibilityLabel("Read the answer aloud")
+                            Button { store.stopSpeaking() } label: { Image(systemName: "stop.fill") }
+                                .accessibilityLabel("Stop reading")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let id = store.lastRecording {
                     switch store.transcripts[id] {
                     case .waiting?: ProgressView("Turning it into text on your iPhone…").font(.caption2)
@@ -285,6 +298,9 @@ struct WatchTalkView: View {
                     default: EmptyView()
                     }
                 }
+                Toggle("Speak answers", isOn: Binding(get: { store.speakReplies }, set: { store.speakReplies = $0 }))
+                    .font(.caption2)
+                    .accessibilityIdentifier("watch-speak-replies")
                 TextField("Or type / dictate", text: $typed)
                     .onSubmit {
                         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
