@@ -161,16 +161,17 @@ test("legacy skill-materialize files missing the newline after --- recover clean
       "supervisor-briefing",
       "supervisor-follow-through",
       "supervisor-merge-review",
+      "supervisor-onboarding",
       "supervisor-strategic-management"
     ]
   );
 
   // Boot seed report explicitly records the 3 pre-existing legacy skills as kept/already_loaded (never clobbered)
-  // and seeds any newly added default skill (supervisor-strategic-management) cleanly.
+  // and seeds any newly added default skills (supervisor-strategic-management, supervisor-onboarding) cleanly.
   assert.equal(runtime.supervisorSkillSeedReport.length, DEFAULT_SUPERVISOR_SKILLS.length);
   for (const entry of runtime.supervisorSkillSeedReport) {
     assert.equal(entry.loaded, true);
-    if (entry.name === "supervisor-strategic-management") {
+    if (entry.name === "supervisor-strategic-management" || entry.name === "supervisor-onboarding") {
       assert.equal(entry.status, "created");
       assert.equal(entry.reason, "missing");
     } else {

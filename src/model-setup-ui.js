@@ -15,25 +15,65 @@ function detectSubscriptionProviders({ existingEnv = {}, dataDir = null, detecte
     ? existingEnv.HOME.trim()
     : undefined;
 
-  const claudeReady = typeof detectedProviders?.claudeCli === "boolean"
-    ? detectedProviders.claudeCli
+  const claudeStatus = typeof detectedProviders?.claudeCli === "boolean"
+    ? {
+        available: detectedProviders.claudeCli,
+        installed: typeof detectedProviders?.claudeInstalled === "boolean"
+          ? detectedProviders.claudeInstalled
+          : detectedProviders.claudeCli
+      }
     : (() => {
         try {
           const hasCliEnv = isLiveProcessEnv || Boolean(existingEnv?.PATH || existingEnv?.HOME || existingEnv?.CLAUDE_CONFIG_DIR);
-          if (inTest && !hasCliEnv) return false;
-          return Boolean(claudeCliStatus({ env, ...(homeDir ? { homeDir } : {}) }).available);
-        } catch { return false; }
+          if (inTest && !hasCliEnv) {
+            return {
+              available: false,
+              installed: typeof detectedProviders?.claudeInstalled === "boolean" ? detectedProviders.claudeInstalled : false
+            };
+          }
+          const st = claudeCliStatus({ env, ...(homeDir ? { homeDir } : {}) });
+          return {
+            available: Boolean(st?.available),
+            installed: typeof detectedProviders?.claudeInstalled === "boolean"
+              ? detectedProviders.claudeInstalled
+              : Boolean(st?.installed)
+          };
+        } catch {
+          return { available: false, installed: false };
+        }
       })();
+  const claudeReady = Boolean(claudeStatus.available);
+  const claudeInstalled = Boolean(claudeStatus.installed || claudeReady);
 
-  const codexReady = typeof detectedProviders?.codexCli === "boolean"
-    ? detectedProviders.codexCli
+  const codexStatus = typeof detectedProviders?.codexCli === "boolean"
+    ? {
+        available: detectedProviders.codexCli,
+        installed: typeof detectedProviders?.codexInstalled === "boolean"
+          ? detectedProviders.codexInstalled
+          : detectedProviders.codexCli
+      }
     : (() => {
         try {
           const hasCliEnv = isLiveProcessEnv || Boolean(existingEnv?.PATH || existingEnv?.HOME || existingEnv?.CODEX_HOME || existingEnv?.CCODEX_HOME);
-          if (inTest && !hasCliEnv) return false;
-          return Boolean(codexCliStatus({ env, ...(homeDir ? { homeDir } : {}) }).available);
-        } catch { return false; }
+          if (inTest && !hasCliEnv) {
+            return {
+              available: false,
+              installed: typeof detectedProviders?.codexInstalled === "boolean" ? detectedProviders.codexInstalled : false
+            };
+          }
+          const st = codexCliStatus({ env, ...(homeDir ? { homeDir } : {}) });
+          return {
+            available: Boolean(st?.available),
+            installed: typeof detectedProviders?.codexInstalled === "boolean"
+              ? detectedProviders.codexInstalled
+              : Boolean(st?.installed)
+          };
+        } catch {
+          return { available: false, installed: false };
+        }
       })();
+  const codexReady = Boolean(codexStatus.available);
+  const codexInstalled = Boolean(codexStatus.installed || codexReady);
 
   const chatgptReady = typeof detectedProviders?.chatgpt === "boolean"
     ? detectedProviders.chatgpt
@@ -46,7 +86,7 @@ function detectSubscriptionProviders({ existingEnv = {}, dataDir = null, detecte
         } catch { return false; }
       })();
 
-  return { claudeReady, codexReady, chatgptReady };
+  return { claudeReady, claudeInstalled, codexReady, codexInstalled, chatgptReady };
 }
 
 export function renderModelSetup({ proposedToken, existingEnv = {}, existingFleet = null, dataDir = null, detectedProviders = null }) {
@@ -92,7 +132,45 @@ export function renderModelSetup({ proposedToken, existingEnv = {}, existingFlee
   // it selected so saving the dashboard login never asks for another model.
   // When no API key or explicit provider is configured yet, auto-detect ready
   // local CLI / ChatGPT subscriptions ($0 API key) and pre-select the first ready one.
-  const { claudeReady, codexReady, chatgptReady } = detectSubscriptionProviders({ existingEnv, dataDir, detectedProviders });
+  const { claudeReady, claudeInstalled, codexReady, codexInstalled, chatgptReady } = detectSubscriptionProviders({ existingEnv, dataDir, detectedProviders });
+  const claudeBadge = claudeReady ? 'Ready ($0 API key)' : claudeInstalled ? 'Installed · sign in' : 'Subscription ($0 API)';
+  const codexBadge = codexReady ? 'Ready ($0 API key)' : codexInstalled ? 'Installed · sign in' : 'Subscription ($0 API)';
+  const claudeConnectNote = claudeReady
+    ? '<strong>Claude Code is detected and ready ($0 API key).</strong> Choose <strong>Connect &amp; verify</strong> below to run one quick test prompt and save your dashboard login. Need to switch accounts? Run <code>claude auth login</code> in a terminal.'
+    : claudeInstalled
+      ? '<strong>Claude Code CLI is installed</strong> — one quick sign-in left ($0 API key). In a terminal, as the same user OpenAGI runs as, run <code>claude auth login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.'
+      : '<strong>Use your Claude subscription with zero API key.</strong> Install Claude Code and run <code>claude auth login</code> in your terminal, then choose <strong>Connect &amp; verify</strong>. Prefer another option? <button type="button" class="inline-switch" data-switch-provider="chatgpt">Switch to ChatGPT plan</button> or <button type="button" class="inline-switch" data-switch-provider="anthropic">use Anthropic instead</button> in one click.';
+  const codexConnectNote = codexReady
+    ? '<strong>Codex CLI is detected and ready ($0 API key).</strong> Choose <strong>Connect &amp; verify</strong> below to run one quick test prompt and save your dashboard login. Need to switch accounts? Run <code>codex login</code> in a terminal.'
+    : codexInstalled
+      ? '<strong>Codex CLI is installed</strong> — one quick sign-in left ($0 API key). In a terminal, as the same user OpenAGI runs as, run <code>codex login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.'
+      : '<strong>Use your ChatGPT / Codex subscription with zero API key.</strong> Install Codex in your user folder (no <code>sudo</code> needed) and sign in: <code>mkdir -p ~/.local &amp;&amp; npm install --prefix ~/.local -g @openai/codex &amp;&amp; ~/.local/bin/codex login</code> (or run <code>codex login</code> if already installed), then choose <strong>Connect &amp; verify</strong>. Prefer another option? <button type="button" class="inline-switch" data-switch-provider="chatgpt">Switch to ChatGPT plan</button> or <button type="button" class="inline-switch" data-switch-provider="openai">use OpenAI instead</button> in one click.';
+  const quickStarts = [
+    {
+      id: "audit-projects",
+      title: "Audit & map my projects",
+      subtitle: "Scan local repos & 7 coding harnesses via Day-1 bootstrap",
+      prompt: "Audit and map all my projects. Scan my local git repos and connected coding harnesses (Paseo, Codex, Claude Code, Cursor, Conductor, Antigravity, OpenCode), run Day-1 bootstrap, propose pinned projects with starter goals, and summarize active, blocked, and merge-ready work."
+    },
+    {
+      id: "learn-how-i-work",
+      title: "Learn how I work",
+      subtitle: "Save your top goals, cadence & Hard Red Lines in 3 questions",
+      prompt: "Learn how I work. Ask me 3 crisp questions one at a time about my top active projects and goals, my preferred check-in cadence and safe autonomy, and my Hard Red Lines, then save them into memory and project charters."
+    },
+    {
+      id: "workspace-briefs",
+      title: "Set up workspace & daily briefs",
+      subtitle: "Configure pinned projects, 3×/day Chief-of-Staff briefs & quiet hours",
+      prompt: "Help me set up my workspace and daily briefs. Ask one question at a time to configure my pinned projects, Morning/Midday/Evening Chief-of-Staff brief schedule, quiet hours, and safe autonomy defaults."
+    },
+    {
+      id: "import-chats",
+      title: "Import existing agent chats",
+      subtitle: "Read-only preview & import across Claude, Codex, Cursor, Paseo & more",
+      prompt: "Preview and import my existing coding agent chats read-only across all connected harnesses (Paseo, Codex, Claude Code, Cursor, Conductor, Antigravity, OpenCode) with secret stripping and deduplication, then give me a clear digest."
+    }
+  ];
   const selected = ['anthropic','openai','local','on-device','chatgpt','claude-cli','codex-cli'].includes(existingEnv.OPENAGI_PROVIDER)
     ? existingEnv.OPENAGI_PROVIDER
     : existingEnv.ANTHROPIC_API_KEY
@@ -151,28 +229,36 @@ button:disabled { opacity:.55; cursor:wait; } .actions .back { border:0; padding
 #output.error { color:var(--err); } .ready-mark { color:var(--accent); display:grid; place-items:center; width:44px; height:44px; border-radius:50%; background:var(--accent-soft); font-size:22px; margin-bottom:20px; }
 .ready-list { display:grid; gap:16px; margin:28px 0; color:var(--muted); font-size:13px; }
 .ready-list strong { color:var(--text); display:block; font-weight:550; margin-bottom:3px; }
+.inline-switch { border:0; background:transparent; color:var(--accent); padding:0; font:inherit; font-weight:600; text-decoration:underline; cursor:pointer; }
+.quick-starts { margin:24px 0; }
+.quick-starts h3 { font-size:12px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin:0 0 10px; }
+.quick-start-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.quick-start-btn { text-align:left; padding:12px 14px; border:1px solid var(--line); border-radius:9px; background:var(--panel); color:var(--text); cursor:pointer; display:block; width:100%; }
+.quick-start-btn:hover { border-color:var(--accent); background:var(--accent-soft); }
+.quick-start-btn strong { display:block; font-size:13px; font-weight:600; margin-bottom:3px; }
+.quick-start-btn small { display:block; font-size:11px; color:var(--muted); font-weight:400; line-height:1.45; }
 .token-actions { display:flex; gap:8px; align-items:center; margin-top:8px; } .token-actions button { flex-shrink:0; }
-@media(max-width:760px) { .setup-top { padding:20px; } .setup-layout { margin:12px auto 32px; grid-template-columns:1fr; gap:16px; padding:0 20px; max-width:600px; } .setup-context { padding:0; } .setup-context h1 { font-size:28px; margin-bottom:12px; } .setup-context>p:not(.eyebrow) { display:none; } .setup-steps { display:flex; margin:22px 0 12px; gap:20px; } .setup-steps li { gap:7px; font-size:12px; } .setup-steps span { height:22px; width:22px; } .setup-card { padding:24px; } .choice-badge { display:none; } }
+@media(max-width:760px) { .setup-top { padding:20px; } .setup-layout { margin:12px auto 32px; grid-template-columns:1fr; gap:16px; padding:0 20px; max-width:600px; } .setup-context { padding:0; } .setup-context h1 { font-size:28px; margin-bottom:12px; } .setup-context>p:not(.eyebrow) { display:none; } .setup-steps { display:flex; margin:22px 0 12px; gap:20px; } .setup-steps li { gap:7px; font-size:12px; } .setup-steps span { height:22px; width:22px; } .setup-card { padding:24px; } .choice-badge { display:none; } .quick-start-grid { grid-template-columns:1fr; } }
 </style></head><body>
 <header class="setup-top"><a href="https://github.com/Spshulem/openAGI/blob/main/docs/INSTALL.md" target="_blank" rel="noopener noreferrer">Setup guide ↗</a></header>
 <main class="setup-layout"><aside class="setup-context"><p class="eyebrow">A little setup. A lot of possibility.</p><h1>Your agent.<br>Your choice of model.</h1><p>Start with a model that works for you. Then we’ll help you put it to work, one conversation at a time.</p>
 <ol class="setup-steps" aria-label="Setup progress"><li aria-current="step"><span>1</span>Choose</li><li><span>2</span>Connect</li><li><span>3</span>Start</li></ol><p class="hint">Keys stay on your agent’s host. Requests go to the model you choose.</p></aside>
 <div><form class="setup-card" id="form" data-selected="${selected}" data-has-auth="${Boolean(existingEnv.OPENAGI_AUTH_TOKEN)}"><input type="hidden" name="OPENAGI_AUTH_TOKEN" id="tokenInput" value="${escape(proposedToken)}">
 <section data-step="0"><h2>Choose your model</h2><p class="subtext">Use a cloud provider or keep inference on your device.</p><div class="model-options">
-${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account',chatgptReady ? 'Ready ($0 API key)' : 'Sign in',chatgptReady)}${choice('claude-cli','Claude Code','Your Claude subscription, signed in with the claude CLI',claudeReady ? 'Ready ($0 API key)' : 'Subscription',claudeReady)}${choice('codex-cli','Codex','Your ChatGPT/Codex subscription, signed in with the codex CLI',codexReady ? 'Ready ($0 API key)' : 'Subscription',codexReady)}
+${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account',chatgptReady ? 'Ready ($0 API key)' : 'Sign in',chatgptReady)}${choice('claude-cli','Claude Code','Your Claude subscription, signed in with the claude CLI',claudeBadge,claudeReady)}${choice('codex-cli','Codex','Your ChatGPT/Codex subscription, signed in with the codex CLI',codexBadge,codexReady)}
 </div><div class="actions"><span class="hint">You can change this later.</span><button class="primary" type="button" id="chooseNext">Continue →</button></div></section>
 <section data-step="1" hidden><h2 id="connectTitle">Connect your model</h2><p class="subtext" id="connectDescription">We’ll check the connection before you start chatting.</p>
 <fieldset data-provider="anthropic" disabled hidden><label class="field" for="anthropicKey">Anthropic API key ${saved('ANTHROPIC_API_KEY')}</label><input id="anthropicKey" data-saved-key="${Boolean(existingEnv.ANTHROPIC_API_KEY)}" aria-describedby="output" name="ANTHROPIC_API_KEY" type="password" autocomplete="off" placeholder="sk-ant-…"><p class="hint">Get a key at <a href="https://console.anthropic.com/" target="_blank" rel="noopener noreferrer">console.anthropic.com ↗</a>. API usage is billed separately from a Claude subscription.</p><details><summary>Model options</summary><label class="field" for="anthropicModel">Model</label><input id="anthropicModel" name="ANTHROPIC_MODEL" type="text" value="${value('ANTHROPIC_MODEL','claude-sonnet-5-5')}"></details></fieldset>
 <fieldset data-provider="openai" disabled hidden><label class="field" for="openaiKey">OpenAI API key ${saved('OPENAI_API_KEY')}</label><input id="openaiKey" data-saved-key="${Boolean(existingEnv.OPENAI_API_KEY)}" aria-describedby="output" name="OPENAI_API_KEY" type="password" autocomplete="off" placeholder="sk-…"><p class="hint">Get a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com ↗</a>. API usage is billed separately from ChatGPT. To use an eligible ChatGPT subscription, choose ChatGPT plan instead.</p><details><summary>Model options</summary><label class="field" for="openaiModel">Model</label><input id="openaiModel" name="OPENAI_MODEL" type="text" value="${value('OPENAI_MODEL',DEFAULT_OPENAI_MODEL)}"><label class="field" for="openaiBaseUrl">Responses-compatible base URL</label><input id="openaiBaseUrl" name="OPENAI_BASE_URL" type="url" value="${value('OPENAI_BASE_URL','https://api.openai.com/v1')}"><p class="hint">Use the endpoint and model supplied by your provider. An OpenRouter key cannot use the default OpenAI endpoint.</p></details></fieldset>
 <fieldset data-provider="local" disabled hidden><label class="field" for="localUrl">Model server URL</label><input id="localUrl" name="OPENAGI_LOCAL_BASE_URL" type="url" value="${value('OPENAGI_LOCAL_BASE_URL','http://localhost:11434/v1')}" required><label class="field" for="localModel">Installed model name</label><input id="localModel" name="OPENAGI_LOCAL_MODEL" type="text" value="${value('OPENAGI_LOCAL_MODEL')}" placeholder="e.g. llama3.2" required><div class="note"><strong>Using Ollama?</strong><br>Start <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer">Ollama</a>, run <code>ollama pull llama3.2</code>, then enter <code>llama3.2</code> above. For LM Studio, start its local server and use its URL ending in <code>/v1</code>.<br>Choose a model with tool support to let your agent take actions. Screen tools also require a model with vision support.</div><details><summary>Server authentication (optional)</summary><label class="field" for="localKey">Server API key ${saved('OPENAGI_LOCAL_API_KEY')}</label><input id="localKey" name="OPENAGI_LOCAL_API_KEY" type="password" autocomplete="off" placeholder="Only if your server requires one"></details></fieldset>
 <fieldset data-provider="on-device" disabled hidden><div class="note"><strong>Apple Intelligence</strong><p id="appleAvailability">Checking the native model connection…</p>Requires the OpenAGI Mac or iPhone app, macOS 26 or iOS 26, a compatible device, and Apple Intelligence enabled with its model downloaded. Small on-device models have a shorter context and a smaller tool set.</div><p class="hint">No API key or cloud model account is required.</p></fieldset>
-<fieldset data-provider="claude-cli" disabled hidden><div class="note">Uses your Claude Code sign-in on this computer. No API key. In a terminal, as the same user OpenAGI runs as, run <code>claude auth login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.</div><p class="hint">Already set up with <code>openagi provider use claude-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
-<fieldset data-provider="codex-cli" disabled hidden><div class="note">Uses your Codex sign-in on this computer. No API key. In a terminal, as the same user OpenAGI runs as, run <code>codex login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.</div><p class="hint">Already set up with <code>openagi provider use codex-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
+<fieldset data-provider="claude-cli" disabled hidden><div class="note">${claudeConnectNote}</div><p class="hint">Already set up with <code>openagi provider use claude-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
+<fieldset data-provider="codex-cli" disabled hidden><div class="note">${codexConnectNote}</div><p class="hint">Already set up with <code>openagi provider use codex-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
 <fieldset data-provider="chatgpt" disabled hidden><div class="note">Sign in to connect your eligible ChatGPT plan. No API key required. Your plan’s usage limits apply.</div><button type="button" id="chatgptSignIn">Continue with ChatGPT</button><p class="hint" id="signInStatus">Return here after signing in, then check the connection.</p></fieldset>
 ${!existingEnv.OPENAGI_AUTH_TOKEN ? `<details id="bootstrapAccess" hidden open><summary>Save your dashboard login</summary><p class="hint">Native models and ChatGPT sign-in need a dashboard login before model verification. Copy this token now so you can return even if the connection fails. Keep it private.</p><div class="token-actions"><input type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button type="button" data-copy-token>Copy</button></div></details>` : ''}
 <div class="note"><strong>Supervisor autonomy &amp; shared Hub Voice</strong><br>Choose how much routine work runs automatically and whether Voice is shared across all paired Macs, phones, and Even G2 glasses. <strong>Hard Red Lines</strong> (PR merges, deploys, external sends, spend, destructive deletes, credentials) always ask first.<label class="field" for="setupPreset" style="margin-top:12px;">Default profile</label><select id="setupPreset"><option value="recommended" ${!isConservative ? 'selected' : ''}>Recommended — Autonomous routine fixes, quiet-until-ready &amp; shared Hub Voice</option><option value="conservative" ${isConservative ? 'selected' : ''}>Conservative — Ask before every follow-up &amp; Hub Voice off</option></select><details style="margin-top:12px;"><summary>Customize autonomy &amp; voice options</summary><label class="field" for="setupFleetMode">Background scans</label><select id="setupFleetMode" name="OPENAGI_FLEET_MODE"><option value="auto" ${initialFleetMode === 'auto' ? 'selected' : ''}>Auto (Recommended)</option><option value="propose" ${initialFleetMode === 'propose' ? 'selected' : ''}>Propose</option><option value="observe" ${initialFleetMode === 'observe' ? 'selected' : ''}>Observe (read-only)</option></select><label class="field" for="setupAutoApprove">Direct chat actions</label><select id="setupAutoApprove" name="OPENAGI_SUPERVISOR_AUTO_APPROVE"><option value="true" ${initialAutoApprove === 'true' ? 'selected' : ''}>Auto (Recommended — no 'yes NN')</option><option value="false" ${initialAutoApprove === 'false' ? 'selected' : ''}>Ask ('yes NN' confirmation)</option></select><label class="field" for="setupAutoSlices">Routine auto-fixes (CI/tests, PR review, lockfile rebases)</label><select id="setupAutoSlices" name="OPENAGI_SUPERVISOR_AUTO_SLICES"><option value="all" ${initialAutoSlices === 'all' ? 'selected' : ''}>Auto for all 3 routine slices (Recommended)</option>${!['all', 'none'].includes(initialAutoSlices) ? `<option value="${escape(initialAutoSlices)}" selected>Custom (${escape(initialAutoSlices)})</option>` : ''}<option value="none" ${initialAutoSlices === 'none' ? 'selected' : ''}>Ask before routine fixes</option></select><label class="field" for="setupNudges">Default nudges for new goals</label><select id="setupNudges" name="OPENAGI_SUPERVISOR_NUDGES"><option value="resume_owner" ${initialNudges === 'resume_owner' ? 'selected' : ''}>Auto-resume new goals (Recommended)</option><option value="propose_only" ${initialNudges === 'propose_only' ? 'selected' : ''}>Propose only for new goals</option><option value="none" ${initialNudges === 'none' ? 'selected' : ''}>Off for new goals (existing goals keep their setting)</option></select><label class="field" for="setupCadence">Check-in cadence</label><select id="setupCadence" name="OPENAGI_SUPERVISOR_CADENCE"><option value="quiet_until_ready" ${initialCadence === 'quiet_until_ready' ? 'selected' : ''}>Quiet until ready (Recommended)</option><option value="balanced" ${initialCadence === 'balanced' ? 'selected' : ''}>Balanced</option><option value="detailed" ${initialCadence === 'detailed' ? 'selected' : ''}>Detailed</option><option value="off" ${initialCadence === 'off' ? 'selected' : ''}>Off</option></select><label class="field" for="setupHubVoice">Shared Hub Voice (Mac, iPhone, Android &amp; Even G2)</label><select id="setupHubVoice" name="OPENAGI_VOICE"><option value="1" ${initialVoice === '1' ? 'selected' : ''}>On (Recommended — shared across paired devices)</option><option value="0" ${initialVoice === '0' ? 'selected' : ''}>Off</option></select></details></div>
 <div class="actions"><button class="back" type="button" id="connectBack">← Back</button><button class="primary" type="submit" id="saveBtn">Connect & verify →</button></div><p class="hint">Verification sends one short test message to your selected model.</p></section>
-<section data-step="2" hidden><div class="ready-mark" aria-hidden="true">✓</div><h2>Your agent is ready.</h2><p class="subtext" id="verifiedModel"></p><div class="ready-list"><div><strong>Start with one useful result</strong>Tell your agent what you’re working on. It will guide you from there.</div><div><strong>Make it yours over time</strong>Add memory, tools, coding agents, or other devices when you need them.</div></div><details open><summary>Save your dashboard access</summary><p class="hint">We auto-generated a strong one for this dashboard. Save this token to sign in from another browser. Keep it private; don’t paste it into chat. You can find it again in Model &amp; settings while signed in.</p><div class="token-actions"><input id="tokenView" type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button id="copyToken" data-copy-token type="button">Copy</button></div></details><div class="actions"><button class="back" type="button" id="readyBack">← Change model</button><a class="primary-link" href="/?tab=chat&onboarding=1">Meet your agent →</a></div></section>
+<section data-step="2" hidden><div class="ready-mark" aria-hidden="true">✓</div><h2>Your agent is ready.</h2><p class="subtext" id="verifiedModel"></p><div class="ready-list"><div><strong>Start with one useful result</strong>Tell your agent what you’re working on. It will guide you from there.</div><div><strong>Make it yours over time</strong>Add memory, tools, coding agents, or other devices when you need them.</div></div><div class="quick-starts"><h3>Zero-to-one quick starts</h3><div class="quick-start-grid">${quickStarts.map(q => `<button type="button" class="quick-start-btn" data-quickstart="${escape(q.id)}" data-prompt="${escape(q.prompt)}"><strong>${escape(q.title)}</strong><small>${escape(q.subtitle)}</small></button>`).join('')}</div></div><details open><summary>Save your dashboard access</summary><p class="hint">We auto-generated a strong one for this dashboard. Save this token to sign in from another browser. Keep it private; don’t paste it into chat. You can find it again in Model &amp; settings while signed in.</p><div class="token-actions"><input id="tokenView" type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button id="copyToken" data-copy-token type="button">Copy</button></div></details><div class="actions"><button class="back" type="button" id="readyBack">← Change model</button><a class="primary-link" href="/?tab=chat&onboarding=1">Meet your agent →</a></div></section>
 <div id="output" role="status" aria-live="polite" hidden></div></form><p class="footnote">Screen access and connected accounts are optional.</p>${existingEnv.OPENAGI_AUTH_TOKEN ? '<p class="footnote"><a href="/">Back to workspace</a> · <a href="/setup?advanced=1">Advanced settings</a></p>' : ''}</div></main>
 <script>(${setupClient.toString()})();</script></body></html>`;
 }
@@ -299,4 +385,18 @@ function setupClient() {
     try { await navigator.clipboard.writeText(document.getElementById('tokenInput').value); copy.textContent = 'Copied'; }
     catch { const input = copy.parentElement.querySelector('input'); input.type = 'text'; input.select(); }
   }; });
+  form.querySelectorAll('[data-switch-provider]').forEach(btn => {
+    btn.onclick = () => {
+      const target = btn.dataset.switchProvider;
+      const radio = form.querySelector('input[name="OPENAGI_PROVIDER"][value="' + target + '"]');
+      if (radio) { radio.checked = true; void configure(); }
+    };
+  });
+  form.querySelectorAll('[data-quickstart]').forEach(btn => {
+    btn.onclick = () => {
+      const prompt = btn.dataset.prompt || '';
+      try { if (prompt) sessionStorage.setItem('openagi.setupDraft', prompt); } catch {}
+      window.location.href = '/?tab=chat&onboarding=1';
+    };
+  });
 }

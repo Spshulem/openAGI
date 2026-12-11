@@ -507,8 +507,9 @@ test("supervisorOwnerGuidance injects [Project Strategic Charters] from fleetSup
 
 test("DEFAULT_SUPERVISOR_SKILLS includes supervisor-strategic-management and seeds cleanly", (t) => {
   const names = DEFAULT_SUPERVISOR_SKILLS.map((s) => s.name);
-  assert.equal(DEFAULT_SUPERVISOR_SKILLS.length, 4);
+  assert.equal(DEFAULT_SUPERVISOR_SKILLS.length, 5);
   assert.ok(names.includes("supervisor-strategic-management"));
+  assert.ok(names.includes("supervisor-onboarding"));
 
   const strategic = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-strategic-management");
   assert.match(strategic.instructions, /Project Charter/);
@@ -521,6 +522,7 @@ test("DEFAULT_SUPERVISOR_SKILLS includes supervisor-strategic-management and see
   const dir = tmpDir(t);
   const skills = new SkillRegistry({ dirs: [path.join(dir, "skills")] });
   const report = seedSupervisorSkills(dir, { skillsRegistry: skills });
-  assert.equal(report.length, 4);
+  assert.equal(report.length, 5);
   assert.equal(skills.has("supervisor-strategic-management"), true);
+  assert.equal(skills.has("supervisor-onboarding"), true);
 });

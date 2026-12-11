@@ -300,6 +300,8 @@ struct StepByStepWelcomeView: View {
                         }
                     }
 
+                    ZeroToOneStarterSummaryCard()
+
                     // How Connecting Works
                     VStack(alignment: .leading, spacing: 10) {
                         Text("HOW CONNECTING WORKS")
@@ -655,6 +657,7 @@ struct PhoneSetupView: View {
 
     @ViewBuilder private var notificationsStep: some View {
         header("Stay in the loop", "Allow local notifications for a morning plan and evening recap. iOS controls when background refresh can run; open the app to keep them current.")
+        ZeroToOneStarterSummaryCard()
         PrimaryButton(title: "Turn on notifications", isLoading: isWorking) { requestNotifications() }
             .disabled(isWorking)
         SecondaryTextButton(title: "Not now") { finish() }
@@ -793,6 +796,83 @@ struct PhoneSetupView: View {
         Text(text)
             .font(Theme.Typography.body)
             .foregroundStyle(color)
+    }
+}
+
+// Lightweight zero-to-one starter summary shown during iOS onboarding so users
+// know the Day-1 playbooks OpenAGI can run right after setup completes.
+private struct ZeroToOneStarterSummaryItem: Identifiable, Sendable {
+    let id: String
+    let icon: String
+    let title: String
+    let detail: String
+
+    static let all: [ZeroToOneStarterSummaryItem] = [
+        ZeroToOneStarterSummaryItem(
+            id: "audit-projects",
+            icon: "folder.badge.gearshape",
+            title: "Audit & map all your projects",
+            detail: "Scan local repos & harnesses, auto-pin active projects, and seed starter goals."
+        ),
+        ZeroToOneStarterSummaryItem(
+            id: "learn-style",
+            icon: "person.crop.circle.badge.questionmark",
+            title: "Learn how you work",
+            detail: "3 quick questions to save priorities, check-in cadence, and Hard Red Lines."
+        ),
+        ZeroToOneStarterSummaryItem(
+            id: "workspace-briefs",
+            icon: "calendar.badge.clock",
+            title: "Set up workspace & daily briefs",
+            detail: "Configure pinned projects, 3×/day Chief-of-Staff briefs, and quiet hours."
+        ),
+        ZeroToOneStarterSummaryItem(
+            id: "import-chats",
+            icon: "tray.and.arrow.down.fill",
+            title: "Import & monitor agent chats",
+            detail: "Read-only import across Claude Code, Codex, Cursor, Conductor, Antigravity & Paseo."
+        )
+    ]
+}
+
+private struct ZeroToOneStarterSummaryCard: View {
+    @Environment(\.themeAccentPalette) private var accentPalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("WHAT OPENAGI CAN SET UP FOR YOU FIRST")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Theme.muted)
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(ZeroToOneStarterSummaryItem.all) { item in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: Theme.iconSize, weight: .semibold))
+                            .foregroundStyle(accentPalette.color)
+                            .frame(width: 24, height: 24)
+                            .background(accentPalette.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            Text(item.detail)
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+        }
+        .accessibilityIdentifier("onboarding-zero-to-one-summary")
     }
 }
 
