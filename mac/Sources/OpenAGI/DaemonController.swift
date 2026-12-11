@@ -111,6 +111,11 @@ final class DaemonController {
     proc.currentDirectoryURL = dataDir
 
     var env = ProcessInfo.processInfo.environment
+    env["PATH"] = Self.enrichedDaemonPATH(
+      basePATH: env["PATH"],
+      homeDir: NSHomeDirectory(),
+      nodeBinaryDir: nodeBinary.deletingLastPathComponent().path
+    )
     env["OPENAGI_DATA_DIR"] = dataDir.path
     env["OPENAGI_MANAGED_DAEMON_LOG"] = "1"
     env["HOST"] = "127.0.0.1"
@@ -399,5 +404,77 @@ final class DaemonController {
 
   private static func canonicalPath(_ url: URL) -> String {
     url.standardizedFileURL.resolvingSymlinksInPath().path
+  }
+
+  /// Builds the PATH passed to the bundled Node daemon so locally installed
+  /// zero-API-key CLIs (`claude`, `codex`, `bun`, `npm`, NVM/Volta/fnm/Homebrew)
+  /// and `#!/usr/bin/env node` shims always resolve when OpenAGI.app is launched
+  /// from Finder or Dock (where launchd provides only `/usr/bin:/bin:/usr/sbin:/sbin`).
+  nonisolated static func enrichedDaemonPATH(
+    basePATH: String?,
+    homeDir: String,
+    nodeBinaryDir: String,
+    fileManager: FileManager = .default
+  ) -> String {
+    var entries: [String] = []
+    var seen = Set<String>()
+
+    func append(_ raw: String) {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+      entries.append(trimmed)
+    }
+
+    let cleanHome = homeDir
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+
+    append(nodeBinaryDir)
+
+    if !cleanHome.isEmpty {
+      let userRelativeBins = [
+        ".local/bin",
+        ".claude/local",
+        ".ccodex/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".npm-global/bin",
+        "Library/pnpm",
+        ".fnm/aliases/default/bin"
+      ]
+      for rel in userRelativeBins {
+        append("\(cleanHome)/\(rel)")
+      }
+
+      let nvmVersionsRoot = "\(cleanHome)/.nvm/versions/node"
+      if let versions = try? fileManager.contentsOfDirectory(atPath: nvmVersionsRoot) {
+        let sortedVersions = versions.sorted { lhs, rhs in
+          lhs.compare(rhs, options: .numeric) == .orderedDescending
+        }
+        for ver in sortedVersions {
+          let binDir = "\(nvmVersionsRoot)/\(ver)/bin"
+          var isDir: ObjCBool = false
+          if fileManager.fileExists(atPath: binDir, isDirectory: &isDir), isDir.boolValue {
+            append(binDir)
+          }
+        }
+      }
+    }
+
+    for homebrewOrLocal in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+      append(homebrewOrLocal)
+    }
+
+    if let basePATH, !basePATH.isEmpty {
+      for part in basePATH.split(separator: ":") {
+        append(String(part))
+      }
+    }
+
+    for systemDir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+      append(systemDir)
+    }
+
+    return entries.joined(separator: ":")
   }
 }

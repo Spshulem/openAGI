@@ -178,7 +178,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // Swap the live model after a settings change; the next turn uses it.
   const rebuildModelProvider = async () => {
     const { createModelProvider } = await import("./model-provider.js");
-    if (runtime.agentHost) runtime.agentHost.modelProvider = createModelProvider({ budgetGuard: runtime.budget });
+    if (runtime.agentHost) runtime.agentHost.modelProvider = createModelProvider({ dataDir, budgetGuard: runtime.budget });
   };
   // Sign-out (or a refused token refresh) must drop the ChatGPT provider,
   // or every turn keeps failing with "sign-in needed".
@@ -1713,7 +1713,21 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env, existingFleet, dataDir }), extraCookies);
       }
       if (method === "GET" && pathname === "/setup/status") {
-        return sendJson(res, 200, { onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"), availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected" });
+        const chatgpt = (() => {
+          try {
+            const st = chatgptStatus({ dataDir });
+            return { signedIn: Boolean(st?.signedIn), email: st?.email ?? null };
+          } catch {
+            return { signedIn: false, email: null };
+          }
+        })();
+        return sendJson(res, 200, {
+          onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"),
+          availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected",
+          claudeCli: claudeCliStatus(),
+          codexCli: codexCliStatus(),
+          chatgpt
+        });
       }
       if (method === "POST" && pathname === "/setup/save") {
         const body = await readJson(req);
@@ -1834,7 +1848,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
           const { createModelProvider } = await import("./model-provider.js");
           if (runtime.agentHost && Object.keys(body).some(key => /^(OPENAGI_PROVIDER|OPENAGI_FALLBACK_PROVIDERS|OPENAGI_PROXY_UNMETERED|OPENAGI_DAILY_USD_LIMIT|ANTHROPIC_|OPENAI_|CLAUDE_CLI_|CODEX_CLI_|OPENAGI_LOCAL_)/.test(key))) {
-            runtime.agentHost.modelProvider = createModelProvider({ budgetGuard: runtime.budget });
+            runtime.agentHost.modelProvider = createModelProvider({ dataDir, budgetGuard: runtime.budget });
           }
         } catch { /* swallow */ }
         return sendJson(res, 200, result);
@@ -4091,7 +4105,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         try {
           const { createModelProvider } = await import("./model-provider.js");
           if (runtime.agentHost) {
-            runtime.agentHost.modelProvider = createModelProvider({ budgetGuard: runtime.budget });
+            runtime.agentHost.modelProvider = createModelProvider({ dataDir, budgetGuard: runtime.budget });
           }
         } catch { /* swallow */ }
         // Also persist to .env so it survives restart.

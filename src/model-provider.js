@@ -53,7 +53,7 @@ export class DeterministicModelProvider {
         lines.push(`I'd save this to memory but the remember tool isn't available right now.`);
       }
     } else if (/\bremind me\b|\bevery (day|monday|week)\b|\bschedule\b|\bdaily\b/.test(lower)) {
-      lines.push(`I detected a scheduling request, but without an OPENAI_API_KEY I can't parse the time precisely. Try POST /cron with a {prompt, delaySeconds | intervalSeconds | dailyAt} body, or set OPENAI_API_KEY to let the agent schedule it for you.`);
+      lines.push(`I detected a scheduling request, but no AI model is connected yet so I can't parse the time precisely. Try POST /cron with a {prompt, delaySeconds | intervalSeconds | dailyAt} body, or connect Claude Code / Codex CLI, ChatGPT, or an API key in Onboarding or Model Settings.`);
     } else if (/\bwhat (was|did) (i|you)\b|\blast message\b|\bprevious\b/.test(lower)) {
       const previous = messages.filter((m) => m.role === "user").slice(-2, -1)[0];
       lines.push(previous ? `Your previous message was: "${previous.content}"` : `I don't see a previous message in this session.`);
@@ -66,8 +66,8 @@ export class DeterministicModelProvider {
       lines.push(`\nRelated from memory:\n${top}`);
     }
 
-    if (!process.env.OPENAI_API_KEY) {
-      lines.push(`\n(Running without OPENAI_API_KEY — set it in .openagi/.env to enable real reasoning and tool use.)`);
+    if (!process.env.OPENAI_API_KEY && !process.env.ANTHROPIC_API_KEY) {
+      lines.push(`\n(No AI model is connected yet — connect your local Claude Code or Codex CLI ($0 API key), sign in with ChatGPT, or add an API key in Onboarding or Model Settings.)`);
     }
 
     const finalText = lines.join("\n");
@@ -1251,7 +1251,19 @@ export function createModelProvider(options = {}) {
     const codexCli = getProvider("codex-cli");
     if (codexCli.isConfigured()) return cloud(codexCli, "codex-cli");
   }
-  return new DeterministicModelProvider();
+  const det = new DeterministicModelProvider();
+  det._autoFallback = true;
+  det._autoFallbackOptions = {
+    dataDir,
+    budgetGuard,
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(options.claudeCli ? { claudeCli: options.claudeCli } : {}),
+    ...(options.codexCli ? { codexCli: options.codexCli } : {}),
+    ...(options.mobile !== undefined ? { mobile: options.mobile } : {}),
+    ...(options.failover !== undefined ? { failover: options.failover } : {})
+  };
+  return det;
 }
 
 // STATIC default system prompt. Must be byte-identical across turns for the

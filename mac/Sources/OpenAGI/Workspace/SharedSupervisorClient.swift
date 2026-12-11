@@ -1420,6 +1420,8 @@ private struct ModelSettingsResponse: Decodable {
   }
   struct CliProvider: Decodable {
     let available: Bool
+    let installed: Bool?
+    let signedIn: Bool?
     let model: String?
   }
   struct ChatGPTProvider: Decodable {
@@ -1728,8 +1730,10 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var activeProvider: String? = nil
   @Published private(set) var modelPreference: String = "auto"
   @Published private(set) var claudeCliAvailable = false
+  @Published private(set) var claudeCliInstalled = false
   @Published private(set) var claudeCliModel: String? = nil
   @Published private(set) var codexCliAvailable = false
+  @Published private(set) var codexCliInstalled = false
   @Published private(set) var codexCliModel: String? = nil
   @Published private(set) var chatgptSignedIn = false
   @Published private(set) var anthropicConfigured = false
@@ -2464,8 +2468,10 @@ final class SharedSupervisorClient: ObservableObject {
     activeProvider = decoded.active?.provider
     activeModelId = decoded.active?.model
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
+    claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
     claudeCliModel = decoded.providers?.claudeCli?.model
     codexCliAvailable = decoded.providers?.codexCli?.available ?? false
+    codexCliInstalled = decoded.providers?.codexCli?.installed ?? codexCliAvailable
     codexCliModel = decoded.providers?.codexCli?.model
     chatgptSignedIn = decoded.providers?.chatgpt?.signedIn ?? false
     anthropicConfigured = decoded.providers?.anthropic?.configured ?? false

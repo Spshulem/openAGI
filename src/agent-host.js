@@ -1,6 +1,6 @@
 import { normalizeMessageImages } from "./message-attachments.js";
 import { InMemoryAgentStore } from "./agent-store.js";
-import { createModelProvider } from "./model-provider.js";
+import { createModelProvider, DeterministicModelProvider } from "./model-provider.js";
 import { createId, nowIso } from "./utils.js";
 import { detectTaskInChat } from "./task-store.js";
 import { isOwnerInterrupt, ownerInterruptReason, STOPPED_TEXT } from "./message-turns.js";
@@ -775,6 +775,29 @@ export class AgentHost {
       : supervisorCoordinatorHops);
     const computerUseToolHops = computerUseHopsNow();
     const turnTask = agentTurnTask(input);
+    // If auto-selection fell back to DeterministicModelProvider at boot, lazily
+    // re-check right before a foreground turn so a user who just completed
+    // `codex login`, `claude auth login`, or ChatGPT sign-in gets hot-upgraded
+    // without needing a daemon restart. Never touch an explicitly injected
+    // DeterministicModelProvider.
+    if (
+      this.modelProvider?._autoFallback === true
+      && (this.modelProvider._autoFallbackOptions?.env?.OPENAGI_PROVIDER ?? process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase() === "auto"
+    ) {
+      try {
+        const autoOpts = this.modelProvider._autoFallbackOptions ?? {};
+        const upgraded = createModelProvider({
+          ...autoOpts,
+          dataDir: autoOpts.dataDir ?? this.dataDir ?? this.runtime?.dataDir,
+          budgetGuard: autoOpts.budgetGuard ?? this.runtime?.budget ?? null
+        });
+        if (upgraded && !(upgraded instanceof DeterministicModelProvider)) {
+          this.modelProvider = upgraded;
+        }
+      } catch {
+        // Best-effort lazy upgrade: never fail the turn if re-detection throws.
+      }
+    }
     // The owner can ask this chat to think harder or lighter
     // (chat_reasoning_effort); it applies to this session's foreground turns.
     const sessionEffort = effectiveSessionReasoningEffort(sessionBefore, this.modelProvider, { task: turnTask });

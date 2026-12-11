@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Model provider options supported natively in the Mac onboarding sheet
 /// (maps 1:1 to `POST /setup/test` & `POST /setup/save`).
-enum OnboardingModelProvider: String, CaseIterable, Identifiable, Equatable {
+enum OnboardingModelProvider: String, CaseIterable, Identifiable, Equatable, Sendable {
   case claudeCli = "claude-cli"
   case codexCli = "codex-cli"
   case chatgpt = "chatgpt"
@@ -312,10 +312,80 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
     return body
   }
 
+  nonisolated static func terminalCommandScript(
+    for provider: OnboardingModelProvider,
+    installed: Bool
+  ) -> String? {
+    switch provider {
+    case .claudeCli:
+      return installed
+        ? "claude auth login"
+        : "npm install --prefix ~/.local -g @anthropic-ai/claude-code && ~/.local/bin/claude auth login"
+    case .codexCli:
+      return installed
+        ? "codex login"
+        : "npm install --prefix ~/.local -g @openai/codex && ~/.local/bin/codex login"
+    default:
+      return nil
+    }
+  }
+
   func copyCLILoginCommand(_ command: String) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(command, forType: .string)
     copiedCLICommand = command
+  }
+
+  func launchCLISignInInTerminal(
+    for provider: OnboardingModelProvider,
+    installed: Bool,
+    supervisor: SharedSupervisorClient
+  ) {
+    _ = supervisor
+    guard let command = Self.terminalCommandScript(for: provider, installed: installed) else {
+      return
+    }
+    let bundledNodeDir = Bundle.main.resourceURL?.appendingPathComponent("node/bin").path
+    let bundledPathSuffix: String
+    if let bundledNodeDir, FileManager.default.fileExists(atPath: bundledNodeDir) {
+      let escaped = bundledNodeDir.replacingOccurrences(of: "\"", with: "\\\"")
+      bundledPathSuffix = ":\(escaped)"
+    } else {
+      bundledPathSuffix = ""
+    }
+    let scriptBody = """
+    #!/bin/bash
+    export PATH="$HOME/.local/bin:$HOME/.claude/local:$HOME/.ccodex/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.npm-global/bin:$HOME/Library/pnpm:$HOME/.fnm/aliases/default/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin\(bundledPathSuffix):$PATH"
+    echo ""
+    echo "OpenAGI — Connecting \(provider.title) (\\$0 API key)"
+    echo "Running: \(command)"
+    echo ""
+    \(command)
+    STATUS=$?
+    echo ""
+    if [ "$STATUS" -eq 0 ]; then
+      echo "Done! Return to OpenAGI and click Re-check."
+    else
+      echo "Command exited with status $STATUS. Once finished, return to OpenAGI and click Re-check."
+    fi
+    echo ""
+    read -r -p "Press Return to close this Terminal window…"
+    """
+    let scriptURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent("openagi-\(provider.rawValue)-signin.command")
+    do {
+      try scriptBody.write(to: scriptURL, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+      openURL(scriptURL)
+      modelFeedback = (
+        installed
+          ? "Terminal opened for \(provider.title) sign-in — return to OpenAGI and click Re-check."
+          : "Terminal opened to install & sign in to \(provider.title) — return to OpenAGI and click Re-check.",
+        false
+      )
+    } catch {
+      modelFeedback = ("Couldn't launch Terminal script: \(error.localizedDescription)", true)
+    }
   }
 
   func startChatGPTSignIn(supervisor: SharedSupervisorClient) async {
@@ -1028,7 +1098,14 @@ struct WorkspaceOnboardingView: View {
         } else if let cliCommand = vm.selectedProvider.cliLoginCommand,
                   (vm.selectedProvider == .claudeCli && !supervisor.claudeCliAvailable)
                     || (vm.selectedProvider == .codexCli && !supervisor.codexCliAvailable) {
-          cliLoginGuidanceCard(provider: vm.selectedProvider, command: cliCommand)
+          let isInstalled = vm.selectedProvider == .claudeCli
+            ? supervisor.claudeCliInstalled
+            : supervisor.codexCliInstalled
+          let resolvedCommand = WorkspaceOnboardingViewModel.terminalCommandScript(
+            for: vm.selectedProvider,
+            installed: isInstalled
+          ) ?? cliCommand
+          cliLoginGuidanceCard(provider: vm.selectedProvider, command: resolvedCommand, installed: isInstalled)
         } else if vm.selectedProvider == .chatgpt {
           chatGPTSignInGuidanceCard
         }
@@ -1110,28 +1187,43 @@ struct WorkspaceOnboardingView: View {
     }
   }
 
-  private func cliLoginGuidanceCard(provider: OnboardingModelProvider, command: String) -> some View {
+  private func cliLoginGuidanceCard(provider: OnboardingModelProvider, command: String, installed: Bool) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 7) {
         Image(systemName: "terminal")
           .font(.system(size: 12, weight: .semibold))
           .foregroundStyle(appearance.accent)
-        Text("No API key needed — sign in with your \(provider.title) subscription")
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(appearance.ink)
+        Text(
+          installed
+            ? "No API key needed — sign in with your \(provider.title) subscription"
+            : "No API key needed — install & sign in with \(provider.title)"
+        )
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(appearance.ink)
       }
-      Text("Run '\(command)' in Terminal, then click Re-check.")
-        .font(.system(size: 11.5))
-        .foregroundStyle(appearance.inkSecondary)
+      Text(
+        installed
+          ? "Click Sign in in Terminal (or run '\(command)'), then click Re-check."
+          : "Click Install & Sign in to install and authorize \(provider.title) in Terminal, then click Re-check."
+      )
+      .font(.system(size: 11.5))
+      .foregroundStyle(appearance.inkSecondary)
+      Text(command)
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(appearance.ink)
+        .textSelection(.enabled)
+        .lineLimit(2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
       HStack(spacing: 8) {
-        Text(command)
-          .font(.system(size: 11.5, design: .monospaced))
-          .foregroundStyle(appearance.ink)
-          .textSelection(.enabled)
-          .padding(.horizontal, 9)
-          .padding(.vertical, 5)
-          .background(appearance.canvas, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-          .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+        WorkspaceActionButton(prominent: true, small: true) {
+          vm.launchCLISignInInTerminal(for: provider, installed: installed, supervisor: supervisor)
+        } label: {
+          Label(installed ? "Sign in in Terminal" : "Install & Sign in", systemImage: "terminal")
+        }
 
         Button {
           vm.copyCLILoginCommand(command)
@@ -1216,8 +1308,14 @@ struct WorkspaceOnboardingView: View {
 
   private func providerAvailabilityBadge(_ provider: OnboardingModelProvider) -> String? {
     switch provider {
-    case .claudeCli: return supervisor.claudeCliAvailable ? "Ready" : nil
-    case .codexCli: return supervisor.codexCliAvailable ? "Ready" : nil
+    case .claudeCli:
+      if supervisor.claudeCliAvailable { return "Ready" }
+      if supervisor.claudeCliInstalled { return "Sign in" }
+      return nil
+    case .codexCli:
+      if supervisor.codexCliAvailable { return "Ready" }
+      if supervisor.codexCliInstalled { return "Sign in" }
+      return nil
     case .chatgpt: return supervisor.chatgptSignedIn ? "Signed in" : nil
     case .anthropic: return supervisor.anthropicConfigured ? "Saved" : nil
     case .onDevice:
@@ -1819,8 +1917,22 @@ struct WorkspaceOnboardingView: View {
   private func finishOnboarding() {
     if !vm.modelSaved {
       let viewModel = vm
-      Task { @MainActor in
-        await viewModel.persistWordOfModelPreference()
+      let sup = supervisor
+      if sup.claudeCliAvailable || sup.codexCliAvailable || sup.chatgptSignedIn {
+        if sup.claudeCliAvailable {
+          viewModel.selectedProvider = .claudeCli
+        } else if sup.codexCliAvailable {
+          viewModel.selectedProvider = .codexCli
+        } else if sup.chatgptSignedIn {
+          viewModel.selectedProvider = .chatgpt
+        }
+        Task { @MainActor in
+          _ = await viewModel.saveSelectedModel(supervisor: sup)
+        }
+      } else {
+        Task { @MainActor in
+          await viewModel.persistWordOfModelPreference()
+        }
       }
     }
     UserDefaults.standard.set(true, forKey: WorkspaceOnboardingViewModel.completedDefaultsKey)

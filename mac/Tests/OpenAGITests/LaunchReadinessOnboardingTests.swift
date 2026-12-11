@@ -216,4 +216,132 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     XCTAssertEqual(resolved.map(\.id), ["gpt-6.2-sol", "claude-sonnet-5-6", "gpt-6.3-pro"])
     XCTAssertFalse(resolved.contains(where: { $0.id == "hidden-disabled" }))
   }
+
+  // MARK: - 7. Enriched daemon PATH prioritizes bundled Node, NVM (descending), Homebrew & deduplicates
+
+  nonisolated func testEnrichedDaemonPATHOrderingNvmSortingHomebrewAndDeduplication() throws {
+    let fm = FileManager.default
+    let tempHome = fm.temporaryDirectory.appendingPathComponent("openagi-path-test-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempHome) }
+
+    let nvmRoot = tempHome.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+    let v18Bin = nvmRoot.appendingPathComponent("v18.20.4/bin", isDirectory: true)
+    let v22MinorBin = nvmRoot.appendingPathComponent("v22.9.0/bin", isDirectory: true)
+    let v22NewerBin = nvmRoot.appendingPathComponent("v22.10.0/bin", isDirectory: true)
+    let emptyVersionDir = nvmRoot.appendingPathComponent("v20.0.0", isDirectory: true)
+
+    try fm.createDirectory(at: v18Bin, withIntermediateDirectories: true)
+    try fm.createDirectory(at: v22MinorBin, withIntermediateDirectories: true)
+    try fm.createDirectory(at: v22NewerBin, withIntermediateDirectories: true)
+    try fm.createDirectory(at: emptyVersionDir, withIntermediateDirectories: true)
+
+    let nodeBinaryDir = "/Applications/OpenAGI.app/Contents/Resources/node/bin"
+    let basePATH = "/opt/homebrew/bin:/custom/tools:/usr/bin:/custom/tools"
+
+    let enriched = DaemonController.enrichedDaemonPATH(
+      basePATH: basePATH,
+      homeDir: tempHome.path,
+      nodeBinaryDir: nodeBinaryDir,
+      fileManager: fm
+    )
+    let parts = enriched.split(separator: ":").map(String.init)
+
+    // Bundled node binary directory must be first so #!/usr/bin/env node always resolves.
+    XCTAssertEqual(parts.first, nodeBinaryDir)
+
+    // User CLI bin directories must appear before NVM, Homebrew, and system paths.
+    let localBinIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.local/bin"))
+    let claudeLocalIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.claude/local"))
+    let ccodexBinIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.ccodex/bin"))
+    let bunBinIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.bun/bin"))
+    let voltaBinIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.volta/bin"))
+    let npmGlobalIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.npm-global/bin"))
+    let pnpmIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/Library/pnpm"))
+    let fnmIdx = try XCTUnwrap(parts.firstIndex(of: "\(tempHome.path)/.fnm/aliases/default/bin"))
+    XCTAssertTrue(localBinIdx < claudeLocalIdx)
+    XCTAssertTrue(claudeLocalIdx < ccodexBinIdx)
+    XCTAssertTrue(ccodexBinIdx < bunBinIdx)
+    XCTAssertTrue(bunBinIdx < voltaBinIdx)
+    XCTAssertTrue(voltaBinIdx < npmGlobalIdx)
+    XCTAssertTrue(npmGlobalIdx < pnpmIdx)
+    XCTAssertTrue(pnpmIdx < fnmIdx)
+
+    // Existing NVM bin directories must be sorted descending (newest version first),
+    // and NVM versions without a bin directory must be omitted.
+    let v22NewerIdx = try XCTUnwrap(parts.firstIndex(of: v22NewerBin.path))
+    let v22MinorIdx = try XCTUnwrap(parts.firstIndex(of: v22MinorBin.path))
+    let v18Idx = try XCTUnwrap(parts.firstIndex(of: v18Bin.path))
+    XCTAssertTrue(fnmIdx < v22NewerIdx)
+    XCTAssertTrue(v22NewerIdx < v22MinorIdx)
+    XCTAssertTrue(v22MinorIdx < v18Idx)
+    XCTAssertFalse(parts.contains("\(emptyVersionDir.path)/bin"))
+
+    // Homebrew and /usr/local/bin must follow NVM, before basePATH custom entries and system fallbacks.
+    let brewBinIdx = try XCTUnwrap(parts.firstIndex(of: "/opt/homebrew/bin"))
+    let brewSbinIdx = try XCTUnwrap(parts.firstIndex(of: "/opt/homebrew/sbin"))
+    let usrLocalIdx = try XCTUnwrap(parts.firstIndex(of: "/usr/local/bin"))
+    let customIdx = try XCTUnwrap(parts.firstIndex(of: "/custom/tools"))
+    let usrBinIdx = try XCTUnwrap(parts.firstIndex(of: "/usr/bin"))
+    let sbinIdx = try XCTUnwrap(parts.firstIndex(of: "/sbin"))
+    XCTAssertTrue(v18Idx < brewBinIdx)
+    XCTAssertTrue(brewBinIdx < brewSbinIdx)
+    XCTAssertTrue(brewSbinIdx < usrLocalIdx)
+    XCTAssertTrue(usrLocalIdx < customIdx)
+    XCTAssertTrue(customIdx < usrBinIdx)
+    XCTAssertTrue(usrBinIdx < sbinIdx)
+
+    // All entries must be deduplicated (no duplicate /opt/homebrew/bin, /custom/tools, or /usr/bin).
+    XCTAssertEqual(parts.count, Set(parts).count)
+  }
+
+  // MARK: - 8. Zero-key CLI terminal command scripts (installed vs install+login)
+
+  nonisolated func testTerminalCommandScriptForCLIProviders() {
+    XCTAssertEqual(
+      WorkspaceOnboardingViewModel.terminalCommandScript(for: .claudeCli, installed: true),
+      "claude auth login"
+    )
+    XCTAssertEqual(
+      WorkspaceOnboardingViewModel.terminalCommandScript(for: .claudeCli, installed: false),
+      "npm install --prefix ~/.local -g @anthropic-ai/claude-code && ~/.local/bin/claude auth login"
+    )
+    XCTAssertEqual(
+      WorkspaceOnboardingViewModel.terminalCommandScript(for: .codexCli, installed: true),
+      "codex login"
+    )
+    XCTAssertEqual(
+      WorkspaceOnboardingViewModel.terminalCommandScript(for: .codexCli, installed: false),
+      "npm install --prefix ~/.local -g @openai/codex && ~/.local/bin/codex login"
+    )
+    XCTAssertNil(WorkspaceOnboardingViewModel.terminalCommandScript(for: .chatgpt, installed: true))
+    XCTAssertNil(WorkspaceOnboardingViewModel.terminalCommandScript(for: .anthropic, installed: false))
+    XCTAssertNil(WorkspaceOnboardingViewModel.terminalCommandScript(for: .openai, installed: false))
+    XCTAssertNil(WorkspaceOnboardingViewModel.terminalCommandScript(for: .local, installed: true))
+    XCTAssertNil(WorkspaceOnboardingViewModel.terminalCommandScript(for: .onDevice, installed: true))
+  }
+
+  func testLaunchCLISignInInTerminalWritesExecutableCommandScriptAndOpensURL() throws {
+    var openedURLs: [URL] = []
+    let vm = WorkspaceOnboardingViewModel(
+      baseURL: URL(string: "http://127.0.0.1:43210")!,
+      tokenProvider: { nil },
+      openURL: { url in openedURLs.append(url) }
+    )
+
+    vm.launchCLISignInInTerminal(for: .codexCli, installed: false, supervisor: .shared)
+
+    let scriptURL = try XCTUnwrap(openedURLs.first)
+    XCTAssertEqual(scriptURL.pathExtension, "command")
+    let contents = try String(contentsOf: scriptURL, encoding: .utf8)
+    XCTAssertTrue(contents.contains("#!/bin/bash"))
+    XCTAssertTrue(contents.contains("$HOME/.local/bin"))
+    XCTAssertTrue(contents.contains("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin"))
+    XCTAssertTrue(contents.contains("npm install --prefix ~/.local -g @openai/codex && ~/.local/bin/codex login"))
+    XCTAssertTrue(contents.contains("(\\$0 API key)"))
+    XCTAssertTrue(contents.contains("Return to OpenAGI and click Re-check"))
+    let attrs = try FileManager.default.attributesOfItem(atPath: scriptURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value ?? 0
+    XCTAssertEqual(perms & 0o100, 0o100)
+    try? FileManager.default.removeItem(at: scriptURL)
+  }
 }
