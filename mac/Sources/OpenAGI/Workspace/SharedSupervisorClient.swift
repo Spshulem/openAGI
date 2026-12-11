@@ -920,12 +920,23 @@ struct SupervisorThreadIndex: Sendable {
       }
       var visited: Set<String> = [msg.id]
       while let parent = lookup[cursor], visited.insert(cursor).inserted {
+        if let cachedParentRoot = resolvedRoots[cursor], cachedParentRoot != cursor {
+          cursor = cachedParentRoot
+          continue
+        }
         if let grandRoot = clean(parent.threadRootId), grandRoot != cursor {
           cursor = grandRoot
           continue
         }
         if let grandParent = clean(parent.replyToMessageId), grandParent != cursor {
           cursor = grandParent
+          continue
+        }
+        if parent.role != "user",
+           let parentReqId = clean(parent.requestId),
+           let mappedRoot = rootByRequestId[parentReqId],
+           mappedRoot != cursor {
+          cursor = mappedRoot
           continue
         }
         break
