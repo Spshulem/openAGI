@@ -1007,8 +1007,28 @@ export class FailoverModelProvider {
 
   async generate(args = {}) {
     let lastError = null;
+    let lastCandidate = null;
+    let budgetError = null;
     let sawStreamedDelta = false;
     let budgetOnly = false;
+
+    const throwPreservingBudget = (fallbackError, failedCandidate = null) => {
+      if (!budgetError || fallbackError === budgetError) throw fallbackError;
+      if (
+        fallbackError?.name === "AbortError"
+        || ["OWNER_INTERRUPTED", "SENDER_UNPAIRED", "QUEUE_REMOVED"].includes(fallbackError?.code)
+      ) {
+        throw fallbackError;
+      }
+      const baseMsg = String(budgetError?.message || "Daily budget reached").trim().replace(/\.$/, "");
+      const fallbackTag = failedCandidate ? providerTag(failedCandidate) : "fallback";
+      const fallbackMsg = String(fallbackError?.message || fallbackError || "fallback failed").trim();
+      const preserved = new Error(`${baseMsg}; fallback provider (${fallbackTag}) also failed: ${fallbackMsg}`);
+      preserved.code = "BUDGET_EXCEEDED";
+      preserved.cause = budgetError;
+      preserved.fallbackError = fallbackError;
+      throw preserved;
+    };
 
     for (let index = 0; index < this.providers.length; index += 1) {
       const candidate = this.providers[index];
@@ -1057,13 +1077,15 @@ export class FailoverModelProvider {
         return result;
       } catch (error) {
         lastError = error;
+        lastCandidate = candidate;
         if (invokedTool || args.context?.signal?.aborted) throw error;
         const remaining = this.providers.slice(index + 1).filter((p) => p && p.isConfigured?.() !== false);
-        if (remaining.length === 0) throw error;
+        if (remaining.length === 0) throwPreservingBudget(error, candidate);
 
         if (isBudgetFailure(error)) {
+          if (!budgetError) budgetError = error;
           const nextZeroCost = remaining.find((p) => isZeroApiCostProvider(p));
-          if (!nextZeroCost) throw error;
+          if (!nextZeroCost) throwPreservingBudget(error, candidate);
           budgetOnly = true;
           notifyProgress(args.onProgress, {
             stage: "model-failover",
@@ -1075,9 +1097,12 @@ export class FailoverModelProvider {
           continue;
         }
 
-        if (!shouldFailoverOnError(error)) throw error;
+        const isCallerStopOrLimit = error?.name === "AbortError"
+          || ["OWNER_INTERRUPTED", "SENDER_UNPAIRED", "QUEUE_REMOVED", "INPUT_CONTEXT_TOO_LARGE", "IMAGE_INPUT_UNSUPPORTED"].includes(error?.code);
+        if (isCallerStopOrLimit) throw error;
+        if (!budgetOnly && !shouldFailoverOnError(error)) throw error;
         const nextProvider = budgetOnly ? remaining.find((p) => isZeroApiCostProvider(p)) : remaining[0];
-        if (!nextProvider) throw error;
+        if (!nextProvider) throwPreservingBudget(error, candidate);
         notifyProgress(args.onProgress, {
           stage: "model-failover",
           fromProvider: providerTag(candidate),
@@ -1088,6 +1113,7 @@ export class FailoverModelProvider {
       }
     }
 
+    if (budgetError) throwPreservingBudget(lastError ?? budgetError, lastCandidate);
     throw lastError ?? new Error("No configured model provider available.");
   }
 }

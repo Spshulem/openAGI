@@ -26,6 +26,8 @@ const MAX_LOCAL_FILES_DEFAULT = 600;
 const LOCAL_SCAN_COOLDOWN_MS = 60_000;
 const REMOTE_EMBED_BACKOFF_MS = 2 * 60_000;
 const SEARCH_EMBED_TIMEOUT_MS = 2_000;
+const QUERY_EMBED_CACHE_MAX_ENTRIES = 512;
+const QUERY_EMBED_CACHE_TTL_MS = 30 * 60_000;
 const INDEX_WRITE_BATCH_SIZE = 16;
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -657,6 +659,10 @@ export class FleetSessionIndex {
     this.memoryEmbeddings = new Map();
     this.lastLocalScanAt = 0;
     this.remoteEmbedBackoffUntil = 0;
+    this.queryEmbedCacheMaxEntries = Math.max(1, Number(options.queryEmbedCacheMaxEntries) || QUERY_EMBED_CACHE_MAX_ENTRIES);
+    this.queryEmbedCacheTtlMs = Math.max(1_000, Number(options.queryEmbedCacheTtlMs) || QUERY_EMBED_CACHE_TTL_MS);
+    this._queryEmbedCache = new Map();
+    this.queryEmbedCacheStats = { hits: 0, misses: 0 };
     this.closed = false;
     ensureDir(this.dir);
     this._initSync();
@@ -753,9 +759,36 @@ export class FleetSessionIndex {
 
   close() {
     this.closed = true;
+    this._queryEmbedCache.clear();
     if (this.db) {
       try { this.db.close(); } catch { /* ignore */ }
       this.db = null;
+    }
+  }
+
+  _getCachedQueryEmbedding(embedderId, cleanQuery) {
+    const key = `${embedderId}::${cleanQuery.toLowerCase()}`;
+    const entry = this._queryEmbedCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.at > this.queryEmbedCacheTtlMs) {
+      this._queryEmbedCache.delete(key);
+      return null;
+    }
+    this._queryEmbedCache.delete(key);
+    this._queryEmbedCache.set(key, entry);
+    this.queryEmbedCacheStats.hits += 1;
+    return entry.vector;
+  }
+
+  _setCachedQueryEmbedding(embedderId, cleanQuery, vector) {
+    if (!Array.isArray(vector) || vector.length === 0) return;
+    const key = `${embedderId}::${cleanQuery.toLowerCase()}`;
+    if (this._queryEmbedCache.has(key)) this._queryEmbedCache.delete(key);
+    this._queryEmbedCache.set(key, { vector, at: Date.now() });
+    while (this._queryEmbedCache.size > this.queryEmbedCacheMaxEntries) {
+      const oldestKey = this._queryEmbedCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._queryEmbedCache.delete(oldestKey);
     }
   }
 
@@ -1593,12 +1626,21 @@ export class FleetSessionIndex {
 
     let queryVecPreferred = null;
     const isRemoteQueryEmbed = activeEmbedder !== this.hashFallback && activeEmbedder?.name !== "hash";
-    if (byEmbedder.has(preferredName) && (!isRemoteQueryEmbed || Date.now() >= this.remoteEmbedBackoffUntil)) {
-      try {
-        queryVecPreferred = await raceWithTimeout(activeEmbedder.embed(cleanQuery), isRemoteQueryEmbed ? embedTimeoutMs : null);
-      } catch {
-        if (isRemoteQueryEmbed) this.remoteEmbedBackoffUntil = Date.now() + REMOTE_EMBED_BACKOFF_MS;
-        queryVecPreferred = null;
+    if (byEmbedder.has(preferredName)) {
+      const cached = this._getCachedQueryEmbedding(preferredName, cleanQuery);
+      if (cached) {
+        queryVecPreferred = cached;
+      } else if (!isRemoteQueryEmbed || Date.now() >= this.remoteEmbedBackoffUntil) {
+        this.queryEmbedCacheStats.misses += 1;
+        try {
+          queryVecPreferred = await raceWithTimeout(activeEmbedder.embed(cleanQuery), isRemoteQueryEmbed ? embedTimeoutMs : null);
+          if (Array.isArray(queryVecPreferred) && queryVecPreferred.length > 0) {
+            this._setCachedQueryEmbedding(preferredName, cleanQuery, queryVecPreferred);
+          }
+        } catch {
+          if (isRemoteQueryEmbed) this.remoteEmbedBackoffUntil = Date.now() + REMOTE_EMBED_BACKOFF_MS;
+          queryVecPreferred = null;
+        }
       }
     }
     let queryVecHash = null;

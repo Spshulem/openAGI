@@ -681,6 +681,63 @@ function concreteBlockerStageReason(item, count = 1) {
   return clampText(redactSecrets(`${lead}${suffix}`), 140);
 }
 
+const APPROVAL_WAITING_WORK_RE = /\b(?:await(?:ing)?\s+(?:owner\s+)?(?:approval|confirmation|decision|(?:dispatch|handoff)\s+(?:approval|confirmation))|after\s+handoff\s+(?:approval|confirmation)|waiting\s+(?:(?:on|for)\s+)?(?:owner|user|spencer|approval)|(?:needs?|pending)\s+(?:owner\s+)?(?:approval|confirmation|decision|(?:dispatch|handoff)\s+(?:approval|confirmation)))\b/i;
+const APPROVAL_WAITING_STATE_EXACT_RE = /^(?:needs?\s+(?:owner|human)|waiting\s+(?:on\s+)?(?:owner|human|you))$/;
+
+export function isActiveWorkWaitingOnApproval(item) {
+  if (!item || typeof item !== "object") return false;
+  const nextAction = String(item.nextAction ?? "").trim();
+  const stateText = String(item.state ?? "").trim().replace(/[_-]+/g, " ");
+  if (nextAction && APPROVAL_WAITING_WORK_RE.test(nextAction)) return true;
+  if (stateText && (APPROVAL_WAITING_WORK_RE.test(stateText) || APPROVAL_WAITING_STATE_EXACT_RE.test(stateText.toLowerCase()))) {
+    return true;
+  }
+  return false;
+}
+
+function approvalWaitingStageReason(items) {
+  const count = items.length;
+  const top = items[0] ?? null;
+  if (!top) {
+    return `${count} active work item${count === 1 ? "" : "s"} awaiting owner approval`;
+  }
+  const suffix = count > 1 ? ` (+${count - 1} more)` : "";
+  const goal = String(top.goal ?? "").trim();
+  const nextAction = String(top.nextAction ?? "").trim();
+  const stateText = String(top.state ?? "").trim().replace(/[_-]+/g, " ");
+  if (goal && nextAction) {
+    return clampText(redactSecrets(`${goal}: ${nextAction}${suffix}`), 140);
+  }
+  if (goal && stateText && (APPROVAL_WAITING_WORK_RE.test(stateText) || APPROVAL_WAITING_STATE_EXACT_RE.test(stateText.toLowerCase()))) {
+    return clampText(redactSecrets(`${goal}: ${stateText}${suffix}`), 140);
+  }
+  if (goal) {
+    return clampText(redactSecrets(`${goal}: awaiting owner approval${suffix}`), 140);
+  }
+  if (nextAction) {
+    return clampText(redactSecrets(`${nextAction}${suffix}`), 140);
+  }
+  return clampText(redactSecrets(`${count} active work item${count === 1 ? "" : "s"} awaiting owner approval`), 140);
+}
+
+function mergeUniqueMatchers(existing = [], incoming = []) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [existing, incoming]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (raw === null || raw === undefined) continue;
+      const clean = String(raw).trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 function deriveProjectStage(bucket) {
   const c = bucket.counts;
   const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
@@ -690,11 +747,20 @@ function deriveProjectStage(bucket) {
     ? ownerBlockedItems.length
     : (c.blocked ?? 0);
   const autoRecoveringItems = blockedItems.filter((item) => item?.remediationStatus && item.remediationStatus !== "needs_owner");
-  const autoRecoveringCount = Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
-  const runningCount = c.running ?? 0;
-  const waitingCiCount = c.waitingCi ?? 0;
-  const agentWorkCount = c.agentWork ?? 0;
+  const autoRecoveringCount = blockedItems.length > 0
+    ? autoRecoveringItems.length
+    : Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
+  const runningCount = Math.max(0, Number(c.running ?? 0) || 0);
+  const waitingCiCount = Math.max(0, Number(c.waitingCi ?? 0) || 0);
+  const agentWorkCount = Math.max(0, Number(c.agentWork ?? 0) || 0);
   const approvedDone = bucket.approvedDone === true;
+
+  const approvalWaitingItems = (Array.isArray(bucket.activeWork) ? bucket.activeWork : [])
+    .filter((item) => isActiveWorkWaitingOnApproval(item));
+  const approvalWaitingCount = approvalWaitingItems.length;
+  if (c && typeof c === "object") {
+    c.approvalWaitingWork = approvalWaitingCount;
+  }
 
   if (needsCount > 0) {
     const topDecision = bucket.openQuestions?.[0]?.title || bucket.orphanedDecisions?.[0]?.title || null;
@@ -711,6 +777,12 @@ function deriveProjectStage(bucket) {
     return {
       stage: "waiting_on_you",
       stageReason: concreteBlockerStageReason(topOwnerBlocker, ownerBlockedCount)
+    };
+  }
+  if (approvalWaitingCount > 0) {
+    return {
+      stage: "waiting_on_you",
+      stageReason: approvalWaitingStageReason(approvalWaitingItems)
     };
   }
   if (runningCount > 0 || waitingCiCount > 0 || agentWorkCount > 0 || autoRecoveringCount > 0) {
@@ -756,7 +828,7 @@ function deriveProjectStage(bucket) {
 
 function deriveProjectStatus(bucket) {
   const c = bucket.counts;
-  if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0) return "needs-you";
+  if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0 || (c.approvalWaitingWork ?? 0) > 0) return "needs-you";
   const hasFailingPr = Array.isArray(bucket.openPrs)
     && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
   if ((c.blocked ?? 0) > 0 || hasFailingPr) return "blocked";
@@ -1006,6 +1078,9 @@ export function buildCanonicalPortfolio({
         approvedDone: false,
         priority: null,
         repo: null,
+        matchers: [],
+        goal: null,
+        hasExplicitGoal: false,
         charter: null,
         status: "quiet",
         stage: "idle",
@@ -1023,6 +1098,7 @@ export function buildCanonicalPortfolio({
           stalled: 0,
           agentWork: 0,
           prNotReady: 0,
+          approvalWaitingWork: 0,
           done: 0,
           total: 0,
           activeWork: 0
@@ -1089,15 +1165,23 @@ export function buildCanonicalPortfolio({
     if (proj.pinned === true) bucket.pinned = true;
     if (proj.approvedDone === true) bucket.approvedDone = true;
     bucket.priority = higherPriority(bucket.priority, proj.priority ?? "normal");
+    if (Array.isArray(proj.matchers) && proj.matchers.length > 0) {
+      bucket.matchers = mergeUniqueMatchers(bucket.matchers, proj.matchers);
+    }
     if (proj.charter && typeof proj.charter === "object") {
       bucket.charter = structuredClone(proj.charter);
     }
     const cfgRepo = repoFromConfiguredProject(proj);
     if (cfgRepo && !bucket.repo) bucket.repo = cfgRepo;
+    const prevMeta = configuredMetaByBucket.get(bucket.id);
+    const projGoal = typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null;
+    const charterObjective = typeof proj.charter?.objective === "string" && proj.charter.objective.trim()
+      ? proj.charter.objective.trim()
+      : null;
     configuredMetaByBucket.set(bucket.id, {
       configured: true,
-      goal: (typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null)
-        ?? (typeof proj.charter?.objective === "string" && proj.charter.objective.trim() ? proj.charter.objective.trim() : null)
+      explicitGoal: projGoal ?? prevMeta?.explicitGoal ?? null,
+      goal: projGoal ?? charterObjective ?? prevMeta?.goal ?? null
     });
   }
 
@@ -1495,14 +1579,19 @@ export function buildCanonicalPortfolio({
       bucket.repo = item.repo.trim();
     }
     bucket.counts.activeWork += 1;
-    bucket.activeWork.push({
+    const awEntry = {
       id: item.id,
       goal: clampText(item.goal ?? "", 180),
+      state: typeof item.state === "string" && item.state.trim() ? item.state.trim() : null,
       nextAction: clampText(item.nextAction ?? "", 160) || null,
       permittedNudges: item.permittedNudges ?? "propose_only",
       ownerThreadKey: item.owner?.threadKey ?? null,
       prRef: item.prRef ?? null
-    });
+    };
+    if (isActiveWorkWaitingOnApproval(awEntry)) {
+      bucket.counts.approvalWaitingWork += 1;
+    }
+    bucket.activeWork.push(awEntry);
   }
 
   // Collect recently merged PRs (last 24h) from store.terminalPrs() in addition to snapshot threads
@@ -1586,11 +1675,34 @@ export function buildCanonicalPortfolio({
       ],
       limit: 6
     });
+    const cfgMeta = configuredMetaByBucket.get(bucket.id) ?? null;
+    const explicitGoal = cfgMeta?.explicitGoal ?? null;
+    const charterObjective = typeof bucket.charter?.objective === "string" && bucket.charter.objective.trim()
+      ? bucket.charter.objective.trim()
+      : null;
+    const topActiveWorkGoal = (bucket.activeWork ?? [])
+      .map((aw) => String(aw?.goal ?? "").trim())
+      .find(Boolean) ?? null;
+    const topThreadTitle = (() => {
+      const titled = (bucket.threads ?? []).filter((t) => {
+        const title = typeof t?.title === "string" ? t.title.trim() : "";
+        return Boolean(title && title !== String(t?.key ?? "").trim());
+      });
+      if (!titled.length) return null;
+      const unmuted = titled.filter((t) => !t.muted);
+      const pool = unmuted.length ? unmuted : titled;
+      const sorted = [...pool].sort((a, b) => (toMs(b?.lastActivityAt) ?? 0) - (toMs(a?.lastActivityAt) ?? 0));
+      return sorted[0]?.title?.trim() || null;
+    })();
+    const rawProjectGoal = explicitGoal || charterObjective || topActiveWorkGoal || topThreadTitle || null;
+    bucket.goal = rawProjectGoal ? clampText(redactSecrets(rawProjectGoal), 180) : null;
+    bucket.hasExplicitGoal = Boolean(explicitGoal || charterObjective);
+
     const { stage, stageReason } = deriveProjectStage(bucket);
     bucket.stage = stage;
     bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
-    bucket.headline = deriveProjectHeadline(bucket, configuredMetaByBucket.get(bucket.id)?.goal ?? null);
+    bucket.headline = deriveProjectHeadline(bucket, cfgMeta?.goal ?? null);
   }
 
   const matchingProjects = [...buckets.values()].filter((p) => {
@@ -1601,8 +1713,8 @@ export function buildCanonicalPortfolio({
 
   matchingProjects.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    const urgA = a.counts.needsYou + a.counts.orphanedNeedsHuman;
-    const urgB = b.counts.needsYou + b.counts.orphanedNeedsHuman;
+    const urgA = a.counts.needsYou + a.counts.orphanedNeedsHuman + (a.counts.approvalWaitingWork ?? 0);
+    const urgB = b.counts.needsYou + b.counts.orphanedNeedsHuman + (b.counts.approvalWaitingWork ?? 0);
     if (urgB !== urgA) return urgB - urgA;
     if (b.counts.running !== a.counts.running) return b.counts.running - a.counts.running;
     if (b.counts.activeWork !== a.counts.activeWork) return b.counts.activeWork - a.counts.activeWork;
@@ -1640,6 +1752,7 @@ export function buildCanonicalPortfolio({
     stalled: matchingProjects.reduce((sum, p) => sum + p.counts.stalled, 0),
     agentWork: matchingProjects.reduce((sum, p) => sum + (p.counts.agentWork ?? 0), 0),
     prNotReady: matchingProjects.reduce((sum, p) => sum + (p.counts.prNotReady ?? 0), 0),
+    approvalWaitingWork: matchingProjects.reduce((sum, p) => sum + (p.counts.approvalWaitingWork ?? 0), 0),
     waitingOnYou: matchingProjects.filter((p) => p.stage === "waiting_on_you").length,
     movingForward: matchingProjects.filter((p) => p.stage === "moving_forward").length,
     idle: matchingProjects.filter((p) => p.stage === "idle").length,
@@ -1664,12 +1777,36 @@ export function buildCanonicalPortfolio({
     (sum, p) => sum + (p.blockedItems ?? []).filter((b) => !b?.remediationStatus || b.remediationStatus === "needs_owner").length,
     0
   );
+  const elevatedApprovalWorkCount = matchingProjects.reduce((sum, p) => {
+    const hasOtherWait = (p.counts.needsYou ?? 0) > 0
+      || (p.counts.orphanedNeedsHuman ?? 0) > 0
+      || (p.blockedItems ?? []).some((b) => !b?.remediationStatus || b.remediationStatus === "needs_owner");
+    return sum + (hasOtherWait ? 0 : (p.counts.approvalWaitingWork ?? 0));
+  }, 0);
+  const missingGoalAudit = matchingProjects.filter((p) => {
+    if (p.hasExplicitGoal) return false;
+    if (p.pinned === true) return true;
+    const isActive = p.stage === "waiting_on_you"
+      || p.stage === "moving_forward"
+      || (p.counts?.activeWork ?? 0) > 0
+      || (p.counts?.running ?? 0) > 0
+      || (p.counts?.waitingCi ?? 0) > 0
+      || (p.counts?.needsYou ?? 0) > 0
+      || (p.counts?.orphanedNeedsHuman ?? 0) > 0
+      || (p.counts?.blocked ?? 0) > 0;
+    return isActive && !p.goal;
+  });
+  const missingGoalProjects = missingGoalAudit
+    .slice(0, 30)
+    .map((p) => p.name);
   const summary = {
     pinnedProjects: pinnedProjectNames.length,
     totalProjects: matchingProjects.length,
-    needsHumanDecisionCount: totals.needsYou + totals.orphanedNeedsHuman + ownerBlockedCount,
+    needsHumanDecisionCount: totals.needsYou + totals.orphanedNeedsHuman + ownerBlockedCount + elevatedApprovalWorkCount,
     autoUnblockingCount,
-    shippedLast24hCount: scopedShippedLast24h.length
+    shippedLast24hCount: scopedShippedLast24h.length,
+    missingGoalCount: missingGoalAudit.length,
+    missingGoalProjects
   };
   const briefPrompt = buildChiefOfStaffBriefPrompt({
     cadence: "live",

@@ -2785,6 +2785,8 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
   let headline: String?
   let monitoringHeadline: String?
   let goal: String?
+  let hasExplicitGoal: Bool?
+  let matchers: [String]?
   let deadlineAt: String?
   let openPrs: [FleetPortfolioPR]?
   let blockedItems: [FleetPortfolioBlockedItem]?
@@ -2794,7 +2796,7 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
   enum CodingKeys: String, CodingKey {
     case id, name, counts, latestActivityAt, openQuestions, activeWork, threads
     case pinned, priority, repo, status, stage, stageReason, approvedDone
-    case headline, monitoringHeadline, goal, deadlineAt, openPrs
+    case headline, monitoringHeadline, goal, hasExplicitGoal, matchers, deadlineAt, openPrs
     case blockedItems, waitingCiItems, charter
   }
 
@@ -2820,6 +2822,8 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
     headline: String? = nil,
     monitoringHeadline: String? = nil,
     goal: String? = nil,
+    hasExplicitGoal: Bool? = nil,
+    matchers: [String]? = nil,
     deadlineAt: String? = nil,
     openPrs: [FleetPortfolioPR]? = nil,
     blockedItems: [FleetPortfolioBlockedItem]? = nil,
@@ -2843,6 +2847,8 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
     self.headline = headline
     self.monitoringHeadline = monitoringHeadline
     self.goal = goal
+    self.hasExplicitGoal = hasExplicitGoal
+    self.matchers = matchers
     self.deadlineAt = deadlineAt
     self.openPrs = openPrs
     self.blockedItems = blockedItems
@@ -2877,6 +2883,15 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
     headline = directHeadline ?? altSummary
     monitoringHeadline = try? c.decodeIfPresent(String.self, forKey: .monitoringHeadline)
     goal = try? c.decodeIfPresent(String.self, forKey: .goal)
+    hasExplicitGoal = try? c.decodeIfPresent(Bool.self, forKey: .hasExplicitGoal)
+    if c.contains(.matchers), (try? c.decodeNil(forKey: .matchers)) != true {
+      let decodedMatchers = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .matchers)) ?? [])
+        .compactMap { $0.value?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      matchers = decodedMatchers
+    } else {
+      matchers = nil
+    }
     deadlineAt = try? c.decodeIfPresent(String.self, forKey: .deadlineAt)
     if c.contains(.openPrs) {
       openPrs = ((try? c.decodeIfPresent([Lossy<FleetPortfolioPR>].self, forKey: .openPrs)) ?? []).compactMap(\.value)
@@ -2905,20 +2920,27 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
 struct FleetPortfolioSummary: Codable, Equatable, Sendable {
   let shippedLast24hCount: Int?
   let autoUnblockingCount: Int?
+  let missingGoalCount: Int?
 
   enum CodingKeys: String, CodingKey {
-    case shippedLast24hCount, autoUnblockingCount
+    case shippedLast24hCount, autoUnblockingCount, missingGoalCount
   }
 
-  init(shippedLast24hCount: Int? = nil, autoUnblockingCount: Int? = nil) {
+  init(
+    shippedLast24hCount: Int? = nil,
+    autoUnblockingCount: Int? = nil,
+    missingGoalCount: Int? = nil
+  ) {
     self.shippedLast24hCount = shippedLast24hCount
     self.autoUnblockingCount = autoUnblockingCount
+    self.missingGoalCount = missingGoalCount
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     shippedLast24hCount = try? c.decodeIfPresent(Int.self, forKey: .shippedLast24hCount)
     autoUnblockingCount = try? c.decodeIfPresent(Int.self, forKey: .autoUnblockingCount)
+    missingGoalCount = try? c.decodeIfPresent(Int.self, forKey: .missingGoalCount)
   }
 }
 

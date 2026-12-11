@@ -684,11 +684,25 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var media: [SyncedVisualMedia]? = nil
   /// Optional turn completion status from main (e.g., "failed").
   var status: String? = nil
+  /// Optional structured error code from main (e.g., "budget", "input-limit", "provider-rate-limit").
+  var errorCode: String? = nil
+
+  var isBudgetError: Bool {
+    guard role != "user" else { return false }
+    if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       code == "budget" {
+      return true
+    }
+    return text.localizedCaseInsensitiveContains("daily budget")
+  }
 
   var isFailedTurn: Bool {
     guard role != "user" else { return false }
     if let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
        normalizedStatus == "failed" {
+      return true
+    }
+    if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
       return true
     }
     let normalized = text
@@ -741,7 +755,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, media, status
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, media, status, errorCode
   }
 
   init(
@@ -759,7 +773,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     tools: [SyncedSupervisorToolCall]? = nil,
     dispatchedAgents: [SyncedDispatchedAgent]? = nil,
     media: [SyncedVisualMedia]? = nil,
-    status: String? = nil
+    status: String? = nil,
+    errorCode: String? = nil
   ) {
     self.id = id
     self.role = role
@@ -776,6 +791,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     self.dispatchedAgents = dispatchedAgents
     self.media = media
     self.status = status
+    self.errorCode = errorCode
   }
 
   init(from decoder: Decoder) throws {
@@ -805,6 +821,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
       media = nil
     }
     status = try? c.decodeIfPresent(String.self, forKey: .status)
+    errorCode = try? c.decodeIfPresent(String.self, forKey: .errorCode)
   }
 }
 
@@ -1516,6 +1533,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var isUpdatingReasoningEffort = false
   @Published private(set) var budgetStatus: MacBudgetStatus? = nil
   @Published private(set) var isUpdatingBudget = false
+  private var lastBudgetRefreshAt: Date? = nil
   @Published private(set) var lastError: String? = nil
 
   var activeModelLabel: String {
@@ -2141,6 +2159,13 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
+  func fetchBudgetStatus(force: Bool = false) async {
+    if !force, let last = lastBudgetRefreshAt, Date().timeIntervalSince(last) < 5 {
+      return
+    }
+    await refreshBudget()
+  }
+
   func refreshBudget() async {
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
@@ -2151,6 +2176,7 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      lastBudgetRefreshAt = Date()
     } catch {
       // Non-fatal on older mains or while restarting.
     }
@@ -2177,6 +2203,7 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      lastBudgetRefreshAt = Date()
       if let err = lastError, err.localizedCaseInsensitiveContains("daily budget") {
         lastError = nil
       }
@@ -2630,6 +2657,11 @@ final class SharedSupervisorClient: ObservableObject {
       if messages != merged {
         messages = merged
       }
+      if let lastMsg = merged.last, lastMsg.isFailedTurn || lastMsg.isBudgetError {
+        Task { [weak self] in
+          await self?.fetchBudgetStatus()
+        }
+      }
       if !hasLoadedOlderPages {
         olderCursor = decoded.nextBefore
         let nextHasMore = decoded.nextBefore != nil || (decoded.messages.count >= effectiveLimit && effectiveLimit < 100)
@@ -3041,6 +3073,9 @@ final class SharedSupervisorClient: ObservableObject {
       lastError = outstandingRequestIds.contains(requestId)
         ? "Lost the connection to this reply. Main is still working on it; it will appear here when it finishes."
         : error.localizedDescription
+      Task { [weak self] in
+        await self?.fetchBudgetStatus()
+      }
       return false
     }
   }

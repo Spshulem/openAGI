@@ -10,6 +10,7 @@ import { isOwnerText } from "./sources/claude.js";
 import { readWorkbenchTranscript } from "./sources/workbench.js";
 import { findAntigravityTranscriptPathSync } from "../coding/importers/antigravity.js";
 import { unwrapAntigravityPluginSessionId } from "../coding/importers/paseo.js";
+import { readJsonFile, safeFilename } from "../file-utils.js";
 
 const READ_BYTES = 1024 * 1024;
 const MAX_MESSAGES = 80;
@@ -573,6 +574,58 @@ function readCodingStoreConversation(thread, codingStore) {
   return messages;
 }
 
+const PENDING_CODING_QUEUE_STATUSES = new Set(["waiting_for_host", "queued", "editing"]);
+
+function readCodingQueuedTurns(codingStore, chatId, options = {}) {
+  if (!chatId) return [];
+  let rawItems = [];
+  try {
+    if (typeof options?.codingQueue?.list === "function") {
+      rawItems = options.codingQueue.list(chatId);
+    } else {
+      const codingRoot = typeof codingStore?.dir === "string" && codingStore.dir.trim()
+        ? codingStore.dir.trim()
+        : null;
+      if (!codingRoot) return [];
+      const queuePath = path.join(codingRoot, "queues", `${safeFilename(chatId)}.json`);
+      const saved = readJsonFile(queuePath, null);
+      if (Array.isArray(saved?.items)) rawItems = saved.items;
+    }
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
+  const queued = [];
+  for (const item of rawItems) {
+    if (!item || !PENDING_CODING_QUEUE_STATUSES.has(item.status)) continue;
+    const text = typeof item.text === "string" ? redactSecrets(item.text).trim().slice(0, MAX_TEXT) : "";
+    const error = typeof item.error === "string" && item.error.trim()
+      ? redactSecrets(item.error).trim().slice(0, 500)
+      : null;
+    queued.push({
+      requestId: typeof item.requestId === "string" ? item.requestId : null,
+      status: item.status,
+      text,
+      error,
+      createdAt: toIso(item.createdAt),
+      updatedAt: toIso(item.updatedAt ?? item.createdAt)
+    });
+  }
+  return queued;
+}
+
+function codingQueueUnavailableReason(queuedTurns) {
+  if (!Array.isArray(queuedTurns) || queuedTurns.length === 0) return null;
+  const primary = queuedTurns.find((t) => t.status === "waiting_for_host" && t.error)
+    ?? queuedTurns.find((t) => t.error);
+  const detail = primary?.error
+    ? primary.error
+    : queuedTurns.some((t) => t.status === "waiting_for_host")
+      ? "Host is currently offline; turn held safely in hub queue."
+      : "Turn held safely in hub queue awaiting dispatch.";
+  return `${queuedTurns.length} turn(s) queued — ${detail}`;
+}
+
 export async function readThreadConversation(thread, config, options = {}) {
   const pageOpts = {
     ...(options?.limit !== undefined ? { limit: options.limit } : {}),
@@ -640,6 +693,10 @@ export async function readThreadConversation(thread, config, options = {}) {
       const hasOlder = Boolean(hasMoreEvents || slicedExtra);
       const chatMeta = typeof codingStore.getChat === "function" ? codingStore.getChat(chatId) : null;
       const totalCount = Math.max(Number(chatMeta?.eventCount ?? 0) || 0, selected.length);
+      const queuedTurns = readCodingQueuedTurns(codingStore, chatId, options);
+      const unavailableReason = selected.length === 0 && queuedTurns.length > 0
+        ? codingQueueUnavailableReason(queuedTurns)
+        : null;
 
       return {
         messages: selected,
@@ -647,13 +704,20 @@ export async function readThreadConversation(thread, config, options = {}) {
         hasOlder,
         oldestMessageId: selected[0]?.id ?? null,
         totalCount,
-        unavailableReason: null
+        unavailableReason,
+        ...(queuedTurns.length > 0 ? { queuedTurns } : {})
       };
     }
+    const fallbackQueuedTurns = readCodingQueuedTurns(codingStore, chatId, options);
     if (thread.lastUserText || thread.lastAgentFull || thread.lastAgentText) {
-      return lastExchange(thread, null, pageOpts);
+      const result = lastExchange(thread, null, pageOpts);
+      return fallbackQueuedTurns.length > 0 ? { ...result, queuedTurns: fallbackQueuedTurns } : result;
     }
-    return boundConversation([], false, null, pageOpts);
+    const unavailableReason = fallbackQueuedTurns.length > 0
+      ? codingQueueUnavailableReason(fallbackQueuedTurns)
+      : null;
+    const empty = boundConversation([], false, unavailableReason, pageOpts);
+    return fallbackQueuedTurns.length > 0 ? { ...empty, queuedTurns: fallbackQueuedTurns } : empty;
   }
   if (thread.kind === "workbench") {
     const conv = thread.meta?.conversation ?? [];

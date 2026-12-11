@@ -300,7 +300,10 @@ function projectMessage(m) {
     ...(m.metadata?.parallelLane === true ? { parallelLane: true } : {}),
     ...(!user && typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
       ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
-    ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
+    ...(!user && m.metadata?.status === "failed" ? {
+      status: "failed",
+      ...(typeof m.metadata?.code === "string" && m.metadata.code.trim() ? { errorCode: m.metadata.code.trim() } : {})
+    } : {}),
     ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {}),
     ...(!user ? projectDispatchedAgents(m.metadata?.dispatchedAgents ?? m.dispatchedAgents) : {})
   };

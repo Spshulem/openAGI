@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Spencer's 4-stage honest project lifecycle model:
 /// - `waitingOnYou`: genuine open decisions or real escalated owner blockers
-/// - `movingForward`: agents actively executing, CI checks running, Supervisor auto-recovering, or open PRs advancing
+/// - `movingForward`: agents actively executing, CI checks running, Supervisor auto-recovering, or active agent work
 /// - `idle` ("Quiet"): no active agents, no open questions, no owner blockers, not yet marked 100% done
 /// - `done`: when `approvedDone == true` (or Hub explicitly marks done with no open items)
 enum ProjectBoardStage: String, CaseIterable, Equatable, Hashable, Sendable {
@@ -141,6 +141,9 @@ struct ProjectBoardItem: Identifiable, Equatable, Sendable {
     let stage: ProjectBoardStage
     let stageReason: String
     let headline: String?
+    let goal: String?
+    let hasExplicitGoal: Bool
+    let matchers: [String]
     let activeGoal: String?
     let nextAction: String?
     let runningCount: Int
@@ -267,6 +270,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
     let briefPrompt: String?
     let shippedLast24hCount: Int?
     let autoUnblockingCount: Int?
+    let missingGoalCount: Int?
 
     init(
         projects: [ProjectBoardItem],
@@ -281,7 +285,8 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         runningAgentsCount: Int,
         briefPrompt: String? = nil,
         shippedLast24hCount: Int? = nil,
-        autoUnblockingCount: Int? = nil
+        autoUnblockingCount: Int? = nil,
+        missingGoalCount: Int? = nil
     ) {
         self.projects = projects
         self.pinnedCount = pinnedCount
@@ -296,6 +301,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         self.briefPrompt = briefPrompt
         self.shippedLast24hCount = shippedLast24hCount
         self.autoUnblockingCount = autoUnblockingCount
+        self.missingGoalCount = missingGoalCount
     }
 
     func count(for filter: ProjectBoardFilter) -> Int {
@@ -327,9 +333,12 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             guard matchesFilter else { return false }
             guard !trimmed.isEmpty else { return true }
             if item.name.lowercased().contains(trimmed) { return true }
+            if item.id.lowercased().contains(trimmed) { return true }
             if item.stageReason.lowercased().contains(trimmed) { return true }
             if let repo = item.repo?.lowercased(), repo.contains(trimmed) { return true }
             if let headline = item.headline?.lowercased(), headline.contains(trimmed) { return true }
+            if let goal = item.goal?.lowercased(), goal.contains(trimmed) { return true }
+            if item.matchers.contains(where: { $0.lowercased().contains(trimmed) }) { return true }
             if let goal = item.activeGoal?.lowercased(), goal.contains(trimmed) { return true }
             if let next = item.nextAction?.lowercased(), next.contains(trimmed) { return true }
             if let charter = item.charter {
@@ -356,10 +365,19 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 ci.title.lowercased().contains(trimmed)
                     || (ci.prRef?.lowercased().contains(trimmed) ?? false)
             }) { return true }
+            if item.activeWork.contains(where: { aw in
+                aw.goal.lowercased().contains(trimmed)
+                    || (aw.nextAction?.lowercased().contains(trimmed) ?? false)
+                    || (aw.prRef?.lowercased().contains(trimmed) ?? false)
+            }) { return true }
             if item.openPrs.contains(where: {
                 $0.label.lowercased().contains(trimmed)
                     || ($0.ref?.lowercased().contains(trimmed) ?? false)
                     || ($0.title?.lowercased().contains(trimmed) ?? false)
+            }) { return true }
+            if item.threads.contains(where: { t in
+                (t.title?.lowercased().contains(trimmed) ?? false)
+                    || (t.prRef?.lowercased().contains(trimmed) ?? false)
             }) { return true }
             return false
         }
@@ -367,8 +385,8 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
 
     /// Derives Spencer's honest 4-stage lifecycle for a project:
     /// - `.waitingOnYou`: ONLY when there is a real open Needs You question or non-auto-retrying owner blocker.
-    /// - `.movingForward`: agents running, waiting on CI, Supervisor auto-recovering, or active PR/goal work.
-    /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done.
+    /// - `.movingForward`: ONLY when agents are running, CI checks are running, Supervisor is auto-recovering, or active agent work is in flight (or explicit Hub `.movingForward`).
+    /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done (even if stale open PRs or tracked backlog work exist).
     /// - `.done`: when `approvedDone == true` (or Hub explicitly marks done with no open items and `approvedDoneExplicit != false`).
     static func deriveStage(
         hubStage: String?,
@@ -396,9 +414,6 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         }
         if approvedDone {
             return .done
-        }
-        if hasOpenPRs || activeWorkCount > 0 {
-            return .movingForward
         }
         if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
             switch explicit {
@@ -459,6 +474,7 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             guard let text = cleanedExplicit else { return false }
             if isLegacyQuietDirectionReason(text) { return false }
             if isGenericHubCountReason(text) { return false }
+            if stage == .movingForward && text.lowercased().hasPrefix("quiet") { return false }
             return true
         }()
 
@@ -466,7 +482,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             if isSpecificExplicit, let text = cleanedExplicit {
                 return text
             }
-            return "Quiet — no active agents or open questions"
+            if !openPrs.isEmpty {
+                return "Idle — \(openPrs.count) open PR\(openPrs.count == 1 ? "" : "s"), no active agent"
+            }
+            return "Quiet — no active work or pending decisions"
         }
         if isSpecificExplicit, let text = cleanedExplicit {
             return text
@@ -504,7 +523,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         if let h = nonEmpty(headline), !h.lowercased().hasPrefix("quiet"), !isGenericHubCountReason(h) {
             return h
         }
-        if let fallbackExplicit = cleanedExplicit, !isLegacyQuietDirectionReason(fallbackExplicit) {
+        if let fallbackExplicit = cleanedExplicit,
+           !isLegacyQuietDirectionReason(fallbackExplicit),
+           !(stage == .movingForward && fallbackExplicit.lowercased().hasPrefix("quiet")) {
             return fallbackExplicit
         }
         if blockedCount > 0 {
@@ -516,7 +537,10 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         if waitingCiCount > 0 {
             return "\(waitingCiCount) check\(waitingCiCount == 1 ? "" : "s") waiting on CI"
         }
-        return "Quiet — no active agents or open questions"
+        if stage == .movingForward {
+            return "Moving forward"
+        }
+        return "Quiet — no active work or pending decisions"
     }
 
     static func build(
@@ -538,6 +562,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             var explicitHeadline: String?
             var monitoringHeadline: String?
             var goal: String?
+            var hasExplicitGoal: Bool? = nil
+            var matchers: [String] = []
+            var seenMatchers: Set<String> = []
             var activeGoal: String?
             var nextAction: String?
             var runningCount: Int = 0
@@ -718,6 +745,14 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 if draft.explicitStatus == nil, let s = nonEmpty(proj.status) { draft.explicitStatus = s }
                 if draft.explicitHeadline == nil, let h = nonEmpty(proj.headline) { draft.explicitHeadline = h }
                 if draft.goal == nil, let g = nonEmpty(proj.goal) { draft.goal = g }
+                if let explicitGoal = proj.hasExplicitGoal {
+                    draft.hasExplicitGoal = explicitGoal
+                }
+                for m in proj.matchers ?? [] {
+                    if let cleanM = nonEmpty(m), draft.seenMatchers.insert(cleanM.lowercased()).inserted {
+                        draft.matchers.append(cleanM)
+                    }
+                }
                 if let ch = proj.charter, (draft.charter == nil || ch.hasContent) {
                     draft.charter = ch
                 }
@@ -1132,6 +1167,8 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             )
 
             let openPrCount = max(draft.prs.count, draft.reportedOpenPrCount)
+            let resolvedGoal = draft.goal ?? nonEmpty(draft.charter?.objective)
+            let resolvedHasExplicitGoal = draft.hasExplicitGoal ?? (resolvedGoal != nil)
 
             return ProjectBoardItem(
                 id: draft.key,
@@ -1143,6 +1180,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 stage: stage,
                 stageReason: stageReason,
                 headline: headline,
+                goal: resolvedGoal,
+                hasExplicitGoal: resolvedHasExplicitGoal,
+                matchers: draft.matchers,
                 activeGoal: draft.activeGoal ?? draft.goal,
                 nextAction: draft.nextAction,
                 runningCount: draft.runningCount,
@@ -1194,7 +1234,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             runningAgentsCount: runningAgentsTotal,
             briefPrompt: portfolio?.briefPrompt,
             shippedLast24hCount: portfolio?.summary?.shippedLast24hCount ?? portfolio?.totals.shippedLast24hCount,
-            autoUnblockingCount: portfolio?.summary?.autoUnblockingCount ?? portfolio?.totals.autoUnblockingCount
+            autoUnblockingCount: portfolio?.summary?.autoUnblockingCount ?? portfolio?.totals.autoUnblockingCount,
+            missingGoalCount: portfolio?.summary?.missingGoalCount
+                ?? items.filter { !$0.hasExplicitGoal && ($0.isPinned || $0.stage != .done) }.count
         )
     }
 
@@ -1242,6 +1284,15 @@ struct ProjectsStatusBoardView: View {
         }
         let extraSuffix = extraMetrics.isEmpty ? "" : "; \(extraMetrics.joined(separator: ", "))"
         return "Give me a human Chief-of-Staff portfolio brief across the entire fleet (\(snapshot.waitingOnYouCount) waiting on me, \(snapshot.movingForwardCount) moving forward, \(snapshot.idleCount) quiet, \(snapshot.doneCount) done; \(snapshot.runningAgentsCount) running, \(snapshot.waitingCiCount) waiting CI, \(snapshot.needsYouCount) decisions, \(snapshot.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Include full decision context with recommended options, inline before/after visuals and screenshots where available, clickable website and PR links, concrete blockers, 24h shipped wins, and the highest-leverage next actions."
+    }
+
+    nonisolated static func buildAuditGoalsPrompt(for snapshot: ProjectStatusBoardSnapshot) -> String {
+        let missing = snapshot.projects.filter { !$0.hasExplicitGoal && ($0.isPinned || $0.stage != .done) }
+        if missing.isEmpty {
+            return "Audit project goals across all pinned and active projects, verify each has a crisp, up-to-date goal and success criteria, and propose any updates to save."
+        }
+        let names = missing.map { "#\($0.name)" }.joined(separator: ", ")
+        return "Audit all pinned and active projects missing explicit goals (\(missing.count): \(names)). For each one, inspect recent context/PRs/threads, propose a crisp 1-sentence goal (and charter mode/metrics if helpful), and save the approved goals."
     }
 
     private var snapshot: ProjectStatusBoardSnapshot {
@@ -1355,7 +1406,7 @@ struct ProjectsStatusBoardView: View {
     // MARK: - Chief-of-Staff Brief & 3x/Day Schedule Header
 
     private func briefActionsHeader(_ current: ProjectStatusBoardSnapshot) -> some View {
-        HStack(spacing: 8) {
+        VStack(spacing: 6) {
             Button {
                 let prompt = Self.buildSupervisorBriefPrompt(for: current)
                 let supervisorConv = model.conversations.selected(.supervisor)
@@ -1384,28 +1435,70 @@ struct ProjectsStatusBoardView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("projects-ask-brief-button")
 
-            Button {
-                showBriefScheduleSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "clock.badge.checkmark")
-                        .font(.caption.weight(.semibold))
-                    Text("3×/day Briefs")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+            HStack(spacing: 8) {
+                Button {
+                    let prompt = Self.buildAuditGoalsPrompt(for: current)
+                    let supervisorConv = model.conversations.selected(.supervisor)
+                    Task {
+                        await supervisorConv.send(prompt)
+                    }
+                    model.workspaceChannel = .general
+                    model.requestedChatThread = .supervisor
+                    if !embedded {
+                        model.selectedTab = .chat
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "target")
+                            .font(.caption.weight(.semibold))
+                        Text("Audit Goals")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        if let missing = current.missingGoalCount, missing > 0 {
+                            Text("\(missing)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(Theme.caution)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Theme.caution.opacity(0.16), in: Capsule())
+                        }
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
                 }
-                .foregroundStyle(Theme.ink)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-                )
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("projects-audit-goals-button")
+
+                Button {
+                    showBriefScheduleSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock.badge.checkmark")
+                            .font(.caption.weight(.semibold))
+                        Text("3×/day Briefs")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("projects-brief-schedule-button")
             }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .accessibilityIdentifier("projects-brief-schedule-button")
         }
     }
 
@@ -2190,10 +2283,61 @@ struct ProjectDetailSheet: View {
 
     @ViewBuilder
     private var strategicCharterSection: some View {
+        let cleanedGoal = ProjectStatusBoardSnapshot.nonEmpty(item.goal)
         if let charter = item.charter, charter.hasContent {
             strategicCharterCard(charter)
+        } else if let cleanedGoal {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scope")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                        Text("Goal")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                    }
+                    if !item.hasExplicitGoal {
+                        Text("No explicit goal")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.caution)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Theme.caution.opacity(0.14), in: Capsule())
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        sendToSupervisor(charterUpdatePrompt)
+                    } label: {
+                        Text("Update Goal")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(accentPalette.color.opacity(0.12), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(accentPalette.color.opacity(0.32), lineWidth: Theme.hairlineWidth)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                Text(cleanedGoal)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+            )
+            .accessibilityIdentifier("project-detail-goal-card")
         } else {
-            HStack {
+            HStack(spacing: 8) {
                 Button {
                     sendToSupervisor(charterUpdatePrompt)
                 } label: {
@@ -2215,6 +2359,18 @@ struct ProjectDetailSheet: View {
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityIdentifier("project-detail-set-charter-button")
+                if !item.hasExplicitGoal {
+                    Text("No explicit goal set")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                        )
+                }
                 Spacer(minLength: 0)
             }
         }
@@ -2301,6 +2457,18 @@ struct ProjectDetailSheet: View {
                         .foregroundStyle(Theme.muted)
                         .tracking(0.35)
                     Text(objective)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if let fallbackGoal = ProjectStatusBoardSnapshot.nonEmpty(item.goal) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GOAL")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Theme.muted)
+                        .tracking(0.35)
+                    Text(fallbackGoal)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(3)

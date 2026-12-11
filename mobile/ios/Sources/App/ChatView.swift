@@ -1939,6 +1939,10 @@ struct ChatScrollGeometry: Equatable {
 enum BudgetLimitPrompt {
     static func isBudgetExceeded(_ message: ChatMessage) -> Bool {
         guard message.role == .assistant, !message.isStreaming else { return false }
+        if let code = message.errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code == "budget" {
+            return true
+        }
         let lower = message.text.lowercased()
         return lower.contains("daily budget exceeded") || lower.contains("daily budget reached")
     }

@@ -306,16 +306,27 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let requestId: String?
     // "failed" on the record main stores when a turn could not finish.
     public let status: String?
+    // Optional structured error code (e.g. "budget", "input-limit", "provider-rate-limit").
+    public let errorCode: String?
     public let tools: [ConversationTool]?
     // Coding agents dispatched or nudged during this Supervisor reply.
     public let dispatchedAgents: [DispatchedAgentRef]?
     // Inline visual media attached to this assistant reply.
     public let media: [InlineVisualItem]?
 
+    public var isBudgetError: Bool {
+        guard role == .assistant else { return false }
+        if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code == "budget" {
+            return true
+        }
+        return text.localizedCaseInsensitiveContains("daily budget")
+    }
+
     public init(id: String, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
                 attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
-                tools: [ConversationTool]? = nil, dispatchedAgents: [DispatchedAgentRef]? = nil,
-                media: [InlineVisualItem]? = nil) {
+                errorCode: String? = nil, tools: [ConversationTool]? = nil,
+                dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -325,13 +336,14 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.attachments = attachments
         self.requestId = requestId
         self.status = status
+        self.errorCode = errorCode
         self.tools = tools
         self.dispatchedAgents = dispatchedAgents
         self.media = media
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, tools, dispatchedAgents, media
+        case id, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
     }
 
     public init(from decoder: Decoder) throws {
@@ -345,6 +357,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         attachments = try? c.decodeIfPresent([ChatAttachment].self, forKey: .attachments)
         requestId = try? c.decodeIfPresent(String.self, forKey: .requestId)
         status = try? c.decodeIfPresent(String.self, forKey: .status)
+        errorCode = try? c.decodeIfPresent(String.self, forKey: .errorCode)
         tools = try? c.decodeIfPresent([ConversationTool].self, forKey: .tools)
         if let rawAgents = (try? c.decodeIfPresent([Lenient<DispatchedAgentRef>].self, forKey: .dispatchedAgents)) ?? nil {
             let valid = rawAgents.compactMap(\.value)

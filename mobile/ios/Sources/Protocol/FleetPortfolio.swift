@@ -861,6 +861,8 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
     public var approvedDone: Bool?
     public var headline: String?
     public var goal: String?
+    public var hasExplicitGoal: Bool?
+    public var matchers: [String]?
     public var deadlineAt: String?
     public var counts: FleetPortfolioCounts
     public var latestActivityAt: String?
@@ -884,6 +886,8 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
         approvedDone: Bool? = nil,
         headline: String? = nil,
         goal: String? = nil,
+        hasExplicitGoal: Bool? = nil,
+        matchers: [String]? = nil,
         deadlineAt: String? = nil,
         counts: FleetPortfolioCounts = FleetPortfolioCounts(),
         latestActivityAt: String? = nil,
@@ -906,6 +910,8 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
         self.approvedDone = approvedDone
         self.headline = headline
         self.goal = goal
+        self.hasExplicitGoal = hasExplicitGoal
+        self.matchers = matchers
         self.deadlineAt = deadlineAt
         self.counts = counts
         self.latestActivityAt = latestActivityAt
@@ -920,7 +926,7 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
 
     private enum CodingKeys: String, CodingKey {
         case id, name, pinned, priority, repo, status, stage, stageReason, approvedDone
-        case headline, goal, deadlineAt, counts, latestActivityAt, openQuestions
+        case headline, goal, hasExplicitGoal, matchers, deadlineAt, counts, latestActivityAt, openQuestions
         case activeWork, threads, openPrs, blockedItems, waitingCiItems, charter
     }
 
@@ -946,6 +952,13 @@ public struct FleetPortfolioProject: Codable, Sendable, Equatable, Identifiable 
         let aliasSummary = alias?.lenient(String.self, .summary)
         headline = directHeadline ?? aliasSummary
         goal = c.lenient(String.self, .goal)
+        hasExplicitGoal = c.lenient(Bool.self, .hasExplicitGoal)
+        if c.contains(.matchers), (try? c.decodeNil(forKey: .matchers)) != true {
+            matchers = c.lenientList(String.self, .matchers)
+                .compactMap { FleetPortfolioLinkHelper.clean($0) }
+        } else {
+            matchers = nil
+        }
         deadlineAt = c.lenient(String.self, .deadlineAt)
         counts = c.lenient(FleetPortfolioCounts.self, .counts) ?? FleetPortfolioCounts()
         latestActivityAt = c.lenient(String.self, .latestActivityAt)
@@ -1063,20 +1076,27 @@ public struct FleetPortfolioTotals: Codable, Sendable, Equatable {
 public struct FleetPortfolioSummary: Codable, Sendable, Equatable {
     public var shippedLast24hCount: Int?
     public var autoUnblockingCount: Int?
+    public var missingGoalCount: Int?
 
-    public init(shippedLast24hCount: Int? = nil, autoUnblockingCount: Int? = nil) {
+    public init(
+        shippedLast24hCount: Int? = nil,
+        autoUnblockingCount: Int? = nil,
+        missingGoalCount: Int? = nil
+    ) {
         self.shippedLast24hCount = shippedLast24hCount
         self.autoUnblockingCount = autoUnblockingCount
+        self.missingGoalCount = missingGoalCount
     }
 
     private enum CodingKeys: String, CodingKey {
-        case shippedLast24hCount, autoUnblockingCount
+        case shippedLast24hCount, autoUnblockingCount, missingGoalCount
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         shippedLast24hCount = c.lenient(Int.self, .shippedLast24hCount)
         autoUnblockingCount = c.lenient(Int.self, .autoUnblockingCount)
+        missingGoalCount = c.lenient(Int.self, .missingGoalCount)
     }
 }
 

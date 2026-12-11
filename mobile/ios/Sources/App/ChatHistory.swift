@@ -21,6 +21,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var text: String
     var isStreaming: Bool
     var isFailed: Bool
+    var errorCode: String? = nil
     var retrySafe: Bool = true
     var timestamp: Date
     // The daemon's id once this line is known to be stored in the shared
@@ -70,14 +71,15 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var awaitsReceipt: Bool { deliveryUnknown || (isFailed && (autoRetry || receiptCheck)) }
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false, isFailed: Bool = false,
-         timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil,
-         attachments: [ChatAttachment] = [], dispatchedAgents: [DispatchedAgentRef]? = nil,
+         errorCode: String? = nil, timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil,
+         sourceName: String? = nil, attachments: [ChatAttachment] = [], dispatchedAgents: [DispatchedAgentRef]? = nil,
          media: [InlineVisualItem]? = nil) {
         self.id = id
         self.role = role
         self.text = text
         self.isStreaming = isStreaming
         self.isFailed = isFailed
+        self.errorCode = errorCode
         self.timestamp = timestamp
         self.serverID = serverID
         self.sourceNodeId = sourceNodeId
@@ -124,6 +126,7 @@ enum ChatHistoryCodec {
             text: stopped ? stoppedText : message.text,
             failed: message.isFailed || message.isStreaming,
             retrySafe: !message.isStreaming && message.retrySafe && message.attachments.isEmpty,
+            errorCode: message.errorCode,
             sourceNodeId: message.sourceNodeId,
             sourceName: message.sourceName,
             attachments: message.attachments.isEmpty ? nil : message.attachments.map(\.previewOnly),
@@ -147,6 +150,7 @@ enum ChatHistoryCodec {
             role: entry.role == "user" ? .user : .assistant,
             text: entry.text,
             isFailed: entry.failed,
+            errorCode: entry.errorCode,
             timestamp: entry.at,
             serverID: entry.serverID,
             sourceNodeId: entry.sourceNodeId,
@@ -227,6 +231,7 @@ enum ChatHistoryMerge {
                     && abs(item.at.timeIntervalSince($0.timestamp)) <= clockSlack
             }) {
                 result[index] = ChatMessage(id: result[index].id, role: role(item.role), text: item.text,
+                                            errorCode: item.errorCode,
                                             timestamp: item.at, serverID: item.id,
                                             sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
                                             attachments: item.attachments ?? [],
@@ -241,7 +246,9 @@ enum ChatHistoryMerge {
             // keeping every existing message (including pending replies).
             let boundary = result.firstIndex(where: { $0.serverID == cursor }) ?? result.endIndex
             let index = result[..<boundary].firstIndex(where: { $0.timestamp > item.at }) ?? boundary
-            var older = ChatMessage(role: role(item.role), text: item.text, timestamp: item.at,
+            var older = ChatMessage(role: role(item.role), text: item.text,
+                                    errorCode: item.errorCode,
+                                    timestamp: item.at,
                                     serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
                                     attachments: item.attachments ?? [],
                                     dispatchedAgents: item.dispatchedAgents,
@@ -308,6 +315,7 @@ enum ChatHistoryMerge {
                 id: uuidForServerID[item.id] ?? UUID(),
                 role: role(item.role),
                 text: item.text,
+                errorCode: item.errorCode,
                 timestamp: item.at,
                 serverID: item.id,
                 sourceNodeId: item.sourceNodeId,
