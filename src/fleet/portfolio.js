@@ -8,6 +8,120 @@
 
 import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { needsOwnerDecision } from "./cards.js";
+import { buildDecisionView } from "./decision-view.js";
+import { buildChiefOfStaffBriefPrompt } from "./brief.js";
+
+const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
+const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i;
+
+function classifyPortfolioMediaKind(label, url) {
+  const hay = `${label ?? ""} ${url ?? ""}`;
+  if (/\bbefore\b|before[-_]|[-_]before\./i.test(hay)) return "before";
+  if (/\bafter\b|after[-_]|[-_]after\./i.test(hay)) return "after";
+  if (/\bdiff\b/i.test(hay)) return "diff";
+  return "screenshot";
+}
+
+function isMediaUrl(url) {
+  if (typeof url !== "string") return false;
+  const clean = url.trim();
+  if (/^\/api\/media\/[A-Za-z0-9._-]+/i.test(clean)) return true;
+  return /^https?:\/\//i.test(clean) && IMAGE_URL_EXT_RE.test(clean);
+}
+
+function collectMediaItems({ existing = [], texts = [], limit = 6 } = {}) {
+  const out = [];
+  const seen = new Set();
+  const push = (rawUrl, rawLabel = null, explicitKind = null, pairGroupId = null, explicitId = null) => {
+    if (out.length >= limit) return;
+    const url = String(rawUrl ?? "").trim().replace(/[.,;:!?)]+$/, "");
+    if (!url || !isMediaUrl(url) || seen.has(url)) return;
+    seen.add(url);
+    const labelClean = rawLabel ? clampText(redactSecrets(String(rawLabel).trim()), 60) : null;
+    const kind = explicitKind || classifyPortfolioMediaKind(labelClean, url);
+    const defaultLabel = kind === "before" ? "Before" : kind === "after" ? "After" : kind === "diff" ? "Diff" : "Screenshot";
+    out.push({
+      id: explicitId || `media_${out.length + 1}`,
+      kind,
+      label: labelClean || defaultLabel,
+      url,
+      pairGroupId: pairGroupId ?? null
+    });
+  };
+
+  for (const item of Array.isArray(existing) ? existing : []) {
+    if (!item) continue;
+    if (typeof item === "string") {
+      push(item, null);
+    } else if (typeof item === "object") {
+      push(item.url ?? item.path, item.label ?? item.alt ?? item.caption ?? null, item.kind ?? null, item.pairGroupId ?? null, item.id ?? null);
+    }
+  }
+  for (const raw of texts) {
+    if (typeof raw !== "string" || !raw) continue;
+    for (const m of raw.matchAll(/!\[([^\]]{0,80})\]\(((?:https?:\/\/|\/api\/media\/)[^\s)>"']+)\)/g)) {
+      push(m[2], m[1] || null);
+    }
+    for (const m of raw.matchAll(/\/api\/media\/[A-Za-z0-9._-]+/g)) {
+      push(m[0], null);
+    }
+    for (const m of raw.matchAll(/https?:\/\/[^\s)>"'`]+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s)>"'`]*)?/gi)) {
+      push(m[0], null);
+    }
+  }
+
+  const unpairedBefores = out.filter((m) => m.kind === "before" && !m.pairGroupId);
+  const unpairedAfters = out.filter((m) => m.kind === "after" && !m.pairGroupId);
+  const pairCount = Math.min(unpairedBefores.length, unpairedAfters.length);
+  for (let i = 0; i < pairCount; i += 1) {
+    const groupId = `before-after-${i + 1}`;
+    unpairedBefores[i].pairGroupId = groupId;
+    unpairedAfters[i].pairGroupId = groupId;
+  }
+  return out;
+}
+
+function collectEvidenceItems({ existing = [], texts = [], prRef = null, prUrl = null, extraUrls = [], limit = 6 } = {}) {
+  const out = [];
+  const seen = new Set();
+  const push = (rawUrl, rawLabel = null) => {
+    if (out.length >= limit || typeof rawUrl !== "string") return;
+    const url = rawUrl.trim().replace(/[.,;:!?)]+$/, "");
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) return;
+    seen.add(url);
+    const label = rawLabel ? clampText(redactSecrets(String(rawLabel).trim()), 80) : null;
+    const fallbackLabel = /vercel\.app/i.test(url)
+      ? "Vercel preview"
+      : (/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(url) ? "Pull request" : "Link");
+    out.push({ label: label || fallbackLabel, url });
+  };
+
+  for (const item of Array.isArray(existing) ? existing : []) {
+    if (!item) continue;
+    if (typeof item === "string") push(item, null);
+    else if (typeof item === "object") push(item.url, item.label ?? item.title ?? null);
+  }
+  if (prUrl || prRef) {
+    const resolvedPrUrl = (typeof prUrl === "string" && prUrl.trim()) ? prUrl.trim() : prUrlForRef(prRef);
+    const prNum = parsePrRef(prRef)?.number ?? null;
+    if (resolvedPrUrl) push(resolvedPrUrl, prNum ? `PR #${prNum}` : "Pull request");
+  }
+  for (const extra of Array.isArray(extraUrls) ? extraUrls : []) {
+    if (!extra) continue;
+    if (typeof extra === "string") push(extra, null);
+    else if (typeof extra === "object") push(extra.url, extra.label ?? null);
+  }
+  for (const raw of texts) {
+    if (typeof raw !== "string" || !raw) continue;
+    for (const m of raw.matchAll(/(?<!!)\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)>"']+)\)/g)) {
+      push(m[2], m[1]);
+    }
+    for (const m of raw.matchAll(/https:\/\/[a-z0-9.-]+\.(?:vercel\.app|buildbetter\.app|buildbetter\.internal|netlify\.app|pages\.dev)(?:\/[^\s)>"'`]*)?/gi)) {
+      push(m[0], /vercel\.app/i.test(m[0]) ? "Vercel preview" : "Live preview");
+    }
+  }
+  return out;
+}
 
 function toMs(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -567,6 +681,63 @@ function concreteBlockerStageReason(item, count = 1) {
   return clampText(redactSecrets(`${lead}${suffix}`), 140);
 }
 
+const APPROVAL_WAITING_WORK_RE = /\b(?:await(?:ing)?\s+(?:owner\s+)?(?:approval|confirmation|decision|(?:dispatch|handoff)\s+(?:approval|confirmation))|after\s+handoff\s+(?:approval|confirmation)|waiting\s+(?:(?:on|for)\s+)?(?:owner|user|spencer|approval)|(?:needs?|pending)\s+(?:owner\s+)?(?:approval|confirmation|decision|(?:dispatch|handoff)\s+(?:approval|confirmation)))\b/i;
+const APPROVAL_WAITING_STATE_EXACT_RE = /^(?:needs?\s+(?:owner|human)|waiting\s+(?:on\s+)?(?:owner|human|you))$/;
+
+export function isActiveWorkWaitingOnApproval(item) {
+  if (!item || typeof item !== "object") return false;
+  const nextAction = String(item.nextAction ?? "").trim();
+  const stateText = String(item.state ?? "").trim().replace(/[_-]+/g, " ");
+  if (nextAction && APPROVAL_WAITING_WORK_RE.test(nextAction)) return true;
+  if (stateText && (APPROVAL_WAITING_WORK_RE.test(stateText) || APPROVAL_WAITING_STATE_EXACT_RE.test(stateText.toLowerCase()))) {
+    return true;
+  }
+  return false;
+}
+
+function approvalWaitingStageReason(items) {
+  const count = items.length;
+  const top = items[0] ?? null;
+  if (!top) {
+    return `${count} active work item${count === 1 ? "" : "s"} awaiting owner approval`;
+  }
+  const suffix = count > 1 ? ` (+${count - 1} more)` : "";
+  const goal = String(top.goal ?? "").trim();
+  const nextAction = String(top.nextAction ?? "").trim();
+  const stateText = String(top.state ?? "").trim().replace(/[_-]+/g, " ");
+  if (goal && nextAction) {
+    return clampText(redactSecrets(`${goal}: ${nextAction}${suffix}`), 140);
+  }
+  if (goal && stateText && (APPROVAL_WAITING_WORK_RE.test(stateText) || APPROVAL_WAITING_STATE_EXACT_RE.test(stateText.toLowerCase()))) {
+    return clampText(redactSecrets(`${goal}: ${stateText}${suffix}`), 140);
+  }
+  if (goal) {
+    return clampText(redactSecrets(`${goal}: awaiting owner approval${suffix}`), 140);
+  }
+  if (nextAction) {
+    return clampText(redactSecrets(`${nextAction}${suffix}`), 140);
+  }
+  return clampText(redactSecrets(`${count} active work item${count === 1 ? "" : "s"} awaiting owner approval`), 140);
+}
+
+function mergeUniqueMatchers(existing = [], incoming = []) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [existing, incoming]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (raw === null || raw === undefined) continue;
+      const clean = String(raw).trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 function deriveProjectStage(bucket) {
   const c = bucket.counts;
   const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
@@ -576,11 +747,20 @@ function deriveProjectStage(bucket) {
     ? ownerBlockedItems.length
     : (c.blocked ?? 0);
   const autoRecoveringItems = blockedItems.filter((item) => item?.remediationStatus && item.remediationStatus !== "needs_owner");
-  const autoRecoveringCount = Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
-  const runningCount = c.running ?? 0;
-  const waitingCiCount = c.waitingCi ?? 0;
-  const agentWorkCount = c.agentWork ?? 0;
+  const autoRecoveringCount = blockedItems.length > 0
+    ? autoRecoveringItems.length
+    : Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
+  const runningCount = Math.max(0, Number(c.running ?? 0) || 0);
+  const waitingCiCount = Math.max(0, Number(c.waitingCi ?? 0) || 0);
+  const agentWorkCount = Math.max(0, Number(c.agentWork ?? 0) || 0);
   const approvedDone = bucket.approvedDone === true;
+
+  const approvalWaitingItems = (Array.isArray(bucket.activeWork) ? bucket.activeWork : [])
+    .filter((item) => isActiveWorkWaitingOnApproval(item));
+  const approvalWaitingCount = approvalWaitingItems.length;
+  if (c && typeof c === "object") {
+    c.approvalWaitingWork = approvalWaitingCount;
+  }
 
   if (needsCount > 0) {
     const topDecision = bucket.openQuestions?.[0]?.title || bucket.orphanedDecisions?.[0]?.title || null;
@@ -597,6 +777,12 @@ function deriveProjectStage(bucket) {
     return {
       stage: "waiting_on_you",
       stageReason: concreteBlockerStageReason(topOwnerBlocker, ownerBlockedCount)
+    };
+  }
+  if (approvalWaitingCount > 0) {
+    return {
+      stage: "waiting_on_you",
+      stageReason: approvalWaitingStageReason(approvalWaitingItems)
     };
   }
   if (runningCount > 0 || waitingCiCount > 0 || agentWorkCount > 0 || autoRecoveringCount > 0) {
@@ -642,7 +828,7 @@ function deriveProjectStage(bucket) {
 
 function deriveProjectStatus(bucket) {
   const c = bucket.counts;
-  if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0) return "needs-you";
+  if ((c.needsYou ?? 0) > 0 || (c.orphanedNeedsHuman ?? 0) > 0 || (c.approvalWaitingWork ?? 0) > 0) return "needs-you";
   const hasFailingPr = Array.isArray(bucket.openPrs)
     && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
   if ((c.blocked ?? 0) > 0 || hasFailingPr) return "blocked";
@@ -838,10 +1024,12 @@ export function buildCanonicalPortfolio({
   activeWorkItems = [],
   organization = null,
   muted = {},
+  terminalPrs = null,
   now = Date.now(),
   projectFilter = null,
   limit = 60
 } = {}) {
+  const nowMs = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
   const threads = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
   const questions = Array.isArray(openQuestions) ? openQuestions : [];
   const historyQuestions = Array.isArray(allQuestions) ? allQuestions : questions;
@@ -875,6 +1063,8 @@ export function buildCanonicalPortfolio({
   const buckets = new Map();
   const seenQuestionIdsByBucket = new Map();
   const openPrsByBucket = new Map();
+  const threadEvidenceByBucket = new Map();
+  const threadMediaByBucket = new Map();
   const configuredMetaByBucket = new Map();
   const ensureBucket = (rawName) => {
     const resolvedName = resolveProjectAlias(rawName, projectAliases);
@@ -888,6 +1078,9 @@ export function buildCanonicalPortfolio({
         approvedDone: false,
         priority: null,
         repo: null,
+        matchers: [],
+        goal: null,
+        hasExplicitGoal: false,
         charter: null,
         status: "quiet",
         stage: "idle",
@@ -905,6 +1098,7 @@ export function buildCanonicalPortfolio({
           stalled: 0,
           agentWork: 0,
           prNotReady: 0,
+          approvalWaitingWork: 0,
           done: 0,
           total: 0,
           activeWork: 0
@@ -913,11 +1107,16 @@ export function buildCanonicalPortfolio({
         openQuestions: [],
         orphanedDecisions: [],
         activeWork: [],
-        threads: []
+        threads: [],
+        shippedLast24h: [],
+        evidenceUrls: [],
+        recentMedia: []
       };
       buckets.set(id, bucket);
       seenQuestionIdsByBucket.set(id, new Set());
       openPrsByBucket.set(id, new Map());
+      threadEvidenceByBucket.set(id, []);
+      threadMediaByBucket.set(id, []);
     } else {
       bucket.name = preferredDisplayName(bucket.name, resolvedName);
     }
@@ -966,15 +1165,23 @@ export function buildCanonicalPortfolio({
     if (proj.pinned === true) bucket.pinned = true;
     if (proj.approvedDone === true) bucket.approvedDone = true;
     bucket.priority = higherPriority(bucket.priority, proj.priority ?? "normal");
+    if (Array.isArray(proj.matchers) && proj.matchers.length > 0) {
+      bucket.matchers = mergeUniqueMatchers(bucket.matchers, proj.matchers);
+    }
     if (proj.charter && typeof proj.charter === "object") {
       bucket.charter = structuredClone(proj.charter);
     }
     const cfgRepo = repoFromConfiguredProject(proj);
     if (cfgRepo && !bucket.repo) bucket.repo = cfgRepo;
+    const prevMeta = configuredMetaByBucket.get(bucket.id);
+    const projGoal = typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null;
+    const charterObjective = typeof proj.charter?.objective === "string" && proj.charter.objective.trim()
+      ? proj.charter.objective.trim()
+      : null;
     configuredMetaByBucket.set(bucket.id, {
       configured: true,
-      goal: (typeof proj.goal === "string" && proj.goal.trim() ? proj.goal.trim() : null)
-        ?? (typeof proj.charter?.objective === "string" && proj.charter.objective.trim() ? proj.charter.objective.trim() : null)
+      explicitGoal: projGoal ?? prevMeta?.explicitGoal ?? null,
+      goal: projGoal ?? charterObjective ?? prevMeta?.goal ?? null
     });
   }
 
@@ -1010,20 +1217,113 @@ export function buildCanonicalPortfolio({
     const opts = Array.isArray(q.options)
       ? q.options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
       : [];
+    const resolvedPrRef = q.prRef ?? prRef ?? null;
+    const resolvedGoal = resolveGoalContext(bucket, { thread, prRef: resolvedPrRef, threadKey: q.threadKey ?? thread?.key ?? null });
+    const agentTexts = [
+      q.askContext,
+      q.body,
+      q.reviewBrief?.whatChanged,
+      q.reviewBrief?.context,
+      thread?.lastAgentFull,
+      thread?.lastAgentText,
+      thread?.lastAgentTail
+    ].filter((t) => typeof t === "string" && t.trim()).map((t) => redactSecrets(t));
+
+    const prContext = thread?.pr
+      ? {
+          ref: thread.pr.ref ?? resolvedPrRef,
+          title: thread.pr.title ?? null,
+          ciState: thread.pr.ci?.state ?? (typeof thread.pr.ci === "string" ? thread.pr.ci : null) ?? thread.pr.ciState ?? null,
+          mergeState: thread.pr.mergeState ?? null,
+          isDraft: thread.pr.isDraft === true
+        }
+      : null;
+
+    const decisionView = q.decisionView && typeof q.decisionView === "object"
+      ? structuredClone(q.decisionView)
+      : buildDecisionView({
+          ctx: {
+            itemName: q.title ?? thread?.title ?? null,
+            goal: resolvedGoal,
+            status: rawBody,
+            changed: q.reviewBrief?.whatChanged ?? null,
+            verified: q.reviewBrief?.context ?? null,
+            decision: q.reviewBrief?.decision ?? q.body ?? null,
+            sources: Array.isArray(q.evidence) ? q.evidence : []
+          },
+          options: opts,
+          recommendation: rawRec,
+          prContext,
+          prRef: resolvedPrRef,
+          agentTexts,
+          itemName: q.title ?? thread?.title ?? null
+        });
+
+    const evidence = collectEvidenceItems({
+      existing: [...(Array.isArray(decisionView?.evidence) ? decisionView.evidence : []), ...(Array.isArray(q.evidence) ? q.evidence : [])],
+      texts: agentTexts,
+      prRef: resolvedPrRef,
+      prUrl: thread?.pr?.url ?? null,
+      extraUrls: [thread?.previewUrl, thread?.liveUrl, q.previewUrl, q.liveUrl]
+    });
+    const media = collectMediaItems({
+      existing: [...(Array.isArray(q.media) ? q.media : []), ...(Array.isArray(decisionView?.media) ? decisionView.media : []), ...(Array.isArray(thread?.media) ? thread.media : [])],
+      texts: agentTexts
+    });
+    if (decisionView && typeof decisionView === "object") {
+      if (evidence.length > 0 && (!Array.isArray(decisionView.evidence) || decisionView.evidence.length < evidence.length)) {
+        decisionView.evidence = evidence;
+      }
+      if (media.length > 0) {
+        decisionView.media = media;
+      }
+    }
+
     return {
       id: q.id,
       kind: q.kind ?? null,
       title: clampText(redactSecrets(q.title ?? ""), 140),
       body: rawBody ? clampText(redactSecrets(String(rawBody)), 320) : null,
-      goal: resolveGoalContext(bucket, { thread, prRef: prRef ?? q.prRef ?? null, threadKey: q.threadKey ?? thread?.key ?? null }),
+      goal: resolvedGoal,
       recommendation: rawRec ? clampText(redactSecrets(String(rawRec)), 200) : null,
       options: opts,
       threadKey: q.threadKey ?? thread?.key ?? null,
-      prRef: q.prRef ?? prRef ?? null,
-      createdAt: q.createdAt ?? null
+      prRef: resolvedPrRef,
+      createdAt: q.createdAt ?? null,
+      decisionView,
+      evidence,
+      media
     };
   };
   const snapshotMode = snapshot?.mode ?? null;
+
+  const isWithinLast24h = (isoOrMs) => {
+    const ms = toMs(isoOrMs);
+    return ms !== null && ms <= nowMs + 5 * 60_000 && (nowMs - ms) <= SHIPPED_WINDOW_MS;
+  };
+  const shippedByRef = new Map();
+  const threadPrMetaByRef = new Map();
+  const recordShippedPr = ({ projectId, projectName, prRef, title = null, url = null, mergedAt }) => {
+    if (!prRef || !mergedAt || !isWithinLast24h(mergedAt)) return;
+    const key = String(prRef).trim().toLowerCase();
+    const resolvedUrl = (typeof url === "string" && url.trim()) ? url.trim() : prUrlForRef(prRef);
+    const cleanTitle = title ? clampText(redactSecrets(String(title).trim()), 160) : null;
+    const prev = shippedByRef.get(key);
+    if (!prev) {
+      shippedByRef.set(key, {
+        projectId,
+        projectName,
+        prRef: String(prRef).trim(),
+        title: cleanTitle,
+        url: resolvedUrl,
+        mergedAt
+      });
+    } else {
+      if (!prev.title && cleanTitle) prev.title = cleanTitle;
+      if (!prev.url && resolvedUrl) prev.url = resolvedUrl;
+      if ((toMs(mergedAt) ?? 0) > (toMs(prev.mergedAt) ?? 0)) prev.mergedAt = mergedAt;
+    }
+  };
 
   const orphanedDecisions = [];
   const attachedOpenQIds = new Set();
@@ -1043,6 +1343,44 @@ export function buildCanonicalPortfolio({
         const prRepo = parsePrRef(t.pr.ref)?.repo;
         if (prRepo) bucket.repo = prRepo;
       }
+      const prRefStr = typeof t.pr.ref === "string" && t.pr.ref.trim() ? t.pr.ref.trim() : null;
+      if (prRefStr) {
+        threadPrMetaByRef.set(prRefStr.toLowerCase(), {
+          projectId: bucket.id,
+          projectName: bucket.name,
+          title: t.pr.title ?? t.title ?? null,
+          url: t.pr.url ?? prUrlForRef(prRefStr)
+        });
+        if (String(t.pr.state ?? "").toUpperCase() === "MERGED" && t.pr.mergedAt) {
+          recordShippedPr({
+            projectId: bucket.id,
+            projectName: bucket.name,
+            prRef: prRefStr,
+            title: t.pr.title ?? t.title ?? null,
+            url: t.pr.url ?? prUrlForRef(prRefStr),
+            mergedAt: t.pr.mergedAt
+          });
+        }
+      }
+    }
+    const threadTexts = [t.lastAgentFull, t.lastAgentText, t.lastAgentTail].filter((s) => typeof s === "string" && s.trim()).map((s) => redactSecrets(s));
+    const bucketEvidenceList = threadEvidenceByBucket.get(bucket.id);
+    if (bucketEvidenceList) {
+      const threadEv = collectEvidenceItems({
+        texts: threadTexts,
+        prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
+        prUrl: t.pr?.url ?? null,
+        extraUrls: [t.previewUrl, t.liveUrl]
+      });
+      bucketEvidenceList.push(...threadEv);
+    }
+    const bucketMediaList = threadMediaByBucket.get(bucket.id);
+    if (bucketMediaList) {
+      const threadMed = collectMediaItems({
+        existing: Array.isArray(t.media) ? t.media : [],
+        texts: threadTexts
+      });
+      bucketMediaList.push(...threadMed);
     }
     bucket.counts.total += 1;
     const actAt = t.lastActivityAt ?? t.lastAgentAt ?? null;
@@ -1083,6 +1421,48 @@ export function buildCanonicalPortfolio({
         && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, now, followupReminderHours })
       ) {
         bucket.counts.orphanedNeedsHuman += 1;
+        const orphanGoal = resolveGoalContext(bucket, { thread: t, prRef: threadPrRef });
+        const orphanTexts = [t.lastAgentFull, t.lastAgentText, t.lastAgentTail]
+          .filter((s) => typeof s === "string" && s.trim())
+          .map((s) => redactSecrets(s));
+        const orphanPrContext = t.pr
+          ? {
+              ref: t.pr.ref ?? threadPrRef,
+              title: t.pr.title ?? null,
+              ciState: t.pr.ci?.state ?? (typeof t.pr.ci === "string" ? t.pr.ci : null) ?? t.pr.ciState ?? null,
+              mergeState: t.pr.mergeState ?? null,
+              isDraft: t.pr.isDraft === true
+            }
+          : null;
+        const orphanDecisionView = buildDecisionView({
+          ctx: {
+            itemName: t.title ?? t.key,
+            goal: orphanGoal,
+            status: t.lastAgentText ?? t.lastAgentTail ?? t.reason ?? null,
+            decision: t.reason ?? "Needs owner decision"
+          },
+          options: t.state === "ready-needs-human" ? ["Merge", "Hold"] : [],
+          recommendation: null,
+          prContext: orphanPrContext,
+          prRef: threadPrRef,
+          agentTexts: orphanTexts,
+          itemName: t.title ?? t.key
+        });
+        const orphanEvidence = collectEvidenceItems({
+          existing: Array.isArray(orphanDecisionView?.evidence) ? orphanDecisionView.evidence : [],
+          texts: orphanTexts,
+          prRef: threadPrRef,
+          prUrl: threadPrUrl,
+          extraUrls: [t.previewUrl, t.liveUrl]
+        });
+        const orphanMedia = collectMediaItems({
+          existing: [...(Array.isArray(t.media) ? t.media : []), ...(Array.isArray(orphanDecisionView?.media) ? orphanDecisionView.media : [])],
+          texts: orphanTexts
+        });
+        if (orphanDecisionView) {
+          if (orphanEvidence.length > 0) orphanDecisionView.evidence = orphanEvidence;
+          if (orphanMedia.length > 0) orphanDecisionView.media = orphanMedia;
+        }
         const orphan = {
           threadKey: t.key,
           project: bucket.name,
@@ -1090,12 +1470,15 @@ export function buildCanonicalPortfolio({
           title: clampText(t.title ?? t.key, 140),
           state: t.state,
           reason: clampText(t.reason ?? "needs owner decision", 160),
-          goal: resolveGoalContext(bucket, { thread: t, prRef: threadPrRef }),
+          goal: orphanGoal,
           prRef: threadPrRef,
           lastAgentAt: t.lastAgentAt ?? null,
           lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
           lastUserAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
-          lastAgentText: clampText(redactSecrets(t.lastAgentText ?? t.lastAgentTail ?? ""), 280) || null
+          lastAgentText: clampText(redactSecrets(t.lastAgentText ?? t.lastAgentTail ?? ""), 280) || null,
+          decisionView: orphanDecisionView,
+          evidence: orphanEvidence,
+          media: orphanMedia
         };
         bucket.orphanedDecisions.push(orphan);
         orphanedDecisions.push(orphan);
@@ -1196,14 +1579,75 @@ export function buildCanonicalPortfolio({
       bucket.repo = item.repo.trim();
     }
     bucket.counts.activeWork += 1;
-    bucket.activeWork.push({
+    const awEntry = {
       id: item.id,
       goal: clampText(item.goal ?? "", 180),
+      state: typeof item.state === "string" && item.state.trim() ? item.state.trim() : null,
       nextAction: clampText(item.nextAction ?? "", 160) || null,
       permittedNudges: item.permittedNudges ?? "propose_only",
       ownerThreadKey: item.owner?.threadKey ?? null,
       prRef: item.prRef ?? null
+    };
+    if (isActiveWorkWaitingOnApproval(awEntry)) {
+      bucket.counts.approvalWaitingWork += 1;
+    }
+    bucket.activeWork.push(awEntry);
+  }
+
+  // Collect recently merged PRs (last 24h) from store.terminalPrs() in addition to snapshot threads
+  const terminalPrEntries = [];
+  if (Array.isArray(terminalPrs)) {
+    for (const item of terminalPrs) {
+      if (item && typeof item === "object") terminalPrEntries.push([item.ref ?? item.prRef ?? null, item]);
+    }
+  } else if (terminalPrs && typeof terminalPrs === "object") {
+    for (const [refKey, entry] of Object.entries(terminalPrs)) {
+      if (entry && typeof entry === "object") terminalPrEntries.push([entry.ref ?? refKey, entry]);
+    }
+  }
+  for (const [rawRef, entry] of terminalPrEntries) {
+    if (!rawRef || String(entry?.state ?? "").toUpperCase() !== "MERGED") continue;
+    const mergedAt = entry.mergedAt ?? null;
+    if (!mergedAt || !isWithinLast24h(mergedAt)) continue;
+    const prRefStr = String(rawRef).trim();
+    const meta = threadPrMetaByRef.get(prRefStr.toLowerCase()) ?? null;
+    let projectId = meta?.projectId ?? null;
+    let projectName = meta?.projectName ?? null;
+    if (!projectId) {
+      const parsed = parsePrRef(prRefStr);
+      const repoLeaf = parsed?.repo?.includes("/") ? parsed.repo.split("/").pop().trim() : "General";
+      const routed = resolvePinnedProjectForThread(
+        {
+          title: entry.title ?? prRefStr,
+          repo: parsed?.repo ?? null,
+          pr: { ref: prRefStr, title: entry.title ?? null }
+        },
+        customProjects,
+        repoLeaf,
+        threadAssignments
+      );
+      const aliased = resolveProjectAlias(routed, projectAliases);
+      projectId = normalizeProjectKey(aliased);
+      const existingBucket = buckets.get(projectId);
+      projectName = existingBucket ? existingBucket.name : aliased;
+    }
+    recordShippedPr({
+      projectId,
+      projectName,
+      prRef: prRefStr,
+      title: entry.title ?? meta?.title ?? null,
+      url: entry.url ?? meta?.url ?? prUrlForRef(prRefStr),
+      mergedAt
     });
+  }
+
+  const allShippedLast24h = [...shippedByRef.values()]
+    .sort((a, b) => (toMs(b.mergedAt) ?? 0) - (toMs(a.mergedAt) ?? 0));
+  for (const shipped of allShippedLast24h) {
+    const bucket = buckets.get(shipped.projectId);
+    if (bucket && bucket.shippedLast24h.length < 30) {
+      bucket.shippedLast24h.push(shipped);
+    }
   }
 
   const byNewestActivity = (a, b) => (toMs(b?.lastActivityAt) ?? 0) - (toMs(a?.lastActivityAt) ?? 0);
@@ -1214,11 +1658,51 @@ export function buildCanonicalPortfolio({
     if (bucket.blockedItems.length > 12) bucket.blockedItems = bucket.blockedItems.slice(0, 12);
     bucket.waitingCiItems.sort(byNewestActivity);
     if (bucket.waitingCiItems.length > 12) bucket.waitingCiItems = bucket.waitingCiItems.slice(0, 12);
+    bucket.evidenceUrls = collectEvidenceItems({
+      existing: [
+        ...bucket.openQuestions.flatMap((q) => Array.isArray(q.evidence) ? q.evidence : []),
+        ...bucket.orphanedDecisions.flatMap((o) => Array.isArray(o.evidence) ? o.evidence : []),
+        ...bucket.openPrs.map((p) => ({ label: `PR #${p.number}`, url: p.url })),
+        ...(threadEvidenceByBucket.get(bucket.id) ?? [])
+      ],
+      limit: 6
+    });
+    bucket.recentMedia = collectMediaItems({
+      existing: [
+        ...bucket.openQuestions.flatMap((q) => Array.isArray(q.media) ? q.media : []),
+        ...bucket.orphanedDecisions.flatMap((o) => Array.isArray(o.media) ? o.media : []),
+        ...(threadMediaByBucket.get(bucket.id) ?? [])
+      ],
+      limit: 6
+    });
+    const cfgMeta = configuredMetaByBucket.get(bucket.id) ?? null;
+    const explicitGoal = cfgMeta?.explicitGoal ?? null;
+    const charterObjective = typeof bucket.charter?.objective === "string" && bucket.charter.objective.trim()
+      ? bucket.charter.objective.trim()
+      : null;
+    const topActiveWorkGoal = (bucket.activeWork ?? [])
+      .map((aw) => String(aw?.goal ?? "").trim())
+      .find(Boolean) ?? null;
+    const topThreadTitle = (() => {
+      const titled = (bucket.threads ?? []).filter((t) => {
+        const title = typeof t?.title === "string" ? t.title.trim() : "";
+        return Boolean(title && title !== String(t?.key ?? "").trim());
+      });
+      if (!titled.length) return null;
+      const unmuted = titled.filter((t) => !t.muted);
+      const pool = unmuted.length ? unmuted : titled;
+      const sorted = [...pool].sort((a, b) => (toMs(b?.lastActivityAt) ?? 0) - (toMs(a?.lastActivityAt) ?? 0));
+      return sorted[0]?.title?.trim() || null;
+    })();
+    const rawProjectGoal = explicitGoal || charterObjective || topActiveWorkGoal || topThreadTitle || null;
+    bucket.goal = rawProjectGoal ? clampText(redactSecrets(rawProjectGoal), 180) : null;
+    bucket.hasExplicitGoal = Boolean(explicitGoal || charterObjective);
+
     const { stage, stageReason } = deriveProjectStage(bucket);
     bucket.stage = stage;
     bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
-    bucket.headline = deriveProjectHeadline(bucket, configuredMetaByBucket.get(bucket.id)?.goal ?? null);
+    bucket.headline = deriveProjectHeadline(bucket, cfgMeta?.goal ?? null);
   }
 
   const matchingProjects = [...buckets.values()].filter((p) => {
@@ -1229,8 +1713,8 @@ export function buildCanonicalPortfolio({
 
   matchingProjects.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    const urgA = a.counts.needsYou + a.counts.orphanedNeedsHuman;
-    const urgB = b.counts.needsYou + b.counts.orphanedNeedsHuman;
+    const urgA = a.counts.needsYou + a.counts.orphanedNeedsHuman + (a.counts.approvalWaitingWork ?? 0);
+    const urgB = b.counts.needsYou + b.counts.orphanedNeedsHuman + (b.counts.approvalWaitingWork ?? 0);
     if (urgB !== urgA) return urgB - urgA;
     if (b.counts.running !== a.counts.running) return b.counts.running - a.counts.running;
     if (b.counts.activeWork !== a.counts.activeWork) return b.counts.activeWork - a.counts.activeWork;
@@ -1268,6 +1752,7 @@ export function buildCanonicalPortfolio({
     stalled: matchingProjects.reduce((sum, p) => sum + p.counts.stalled, 0),
     agentWork: matchingProjects.reduce((sum, p) => sum + (p.counts.agentWork ?? 0), 0),
     prNotReady: matchingProjects.reduce((sum, p) => sum + (p.counts.prNotReady ?? 0), 0),
+    approvalWaitingWork: matchingProjects.reduce((sum, p) => sum + (p.counts.approvalWaitingWork ?? 0), 0),
     waitingOnYou: matchingProjects.filter((p) => p.stage === "waiting_on_you").length,
     movingForward: matchingProjects.filter((p) => p.stage === "moving_forward").length,
     idle: matchingProjects.filter((p) => p.stage === "idle").length,
@@ -1277,10 +1762,66 @@ export function buildCanonicalPortfolio({
     activeWorkUnowned: scopedActiveWorkUnowned
   };
 
+  const scopedShippedLast24h = (filterKey
+    ? allShippedLast24h.filter((s) => s.projectId === filterKey)
+    : allShippedLast24h).slice(0, 30);
+
+  const pinnedProjectNames = matchingProjects
+    .filter((p) => p.pinned === true)
+    .map((p) => p.name);
+  const autoUnblockingCount = matchingProjects.reduce(
+    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus && b.remediationStatus !== "needs_owner").length,
+    0
+  );
+  const ownerBlockedCount = matchingProjects.reduce(
+    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => !b?.remediationStatus || b.remediationStatus === "needs_owner").length,
+    0
+  );
+  const elevatedApprovalWorkCount = matchingProjects.reduce((sum, p) => {
+    const hasOtherWait = (p.counts.needsYou ?? 0) > 0
+      || (p.counts.orphanedNeedsHuman ?? 0) > 0
+      || (p.blockedItems ?? []).some((b) => !b?.remediationStatus || b.remediationStatus === "needs_owner");
+    return sum + (hasOtherWait ? 0 : (p.counts.approvalWaitingWork ?? 0));
+  }, 0);
+  const missingGoalAudit = matchingProjects.filter((p) => {
+    if (p.hasExplicitGoal) return false;
+    if (p.pinned === true) return true;
+    const isActive = p.stage === "waiting_on_you"
+      || p.stage === "moving_forward"
+      || (p.counts?.activeWork ?? 0) > 0
+      || (p.counts?.running ?? 0) > 0
+      || (p.counts?.waitingCi ?? 0) > 0
+      || (p.counts?.needsYou ?? 0) > 0
+      || (p.counts?.orphanedNeedsHuman ?? 0) > 0
+      || (p.counts?.blocked ?? 0) > 0;
+    return isActive && !p.goal;
+  });
+  const missingGoalProjects = missingGoalAudit
+    .slice(0, 30)
+    .map((p) => p.name);
+  const summary = {
+    pinnedProjects: pinnedProjectNames.length,
+    totalProjects: matchingProjects.length,
+    needsHumanDecisionCount: totals.needsYou + totals.orphanedNeedsHuman + ownerBlockedCount + elevatedApprovalWorkCount,
+    autoUnblockingCount,
+    shippedLast24hCount: scopedShippedLast24h.length,
+    missingGoalCount: missingGoalAudit.length,
+    missingGoalProjects
+  };
+  const briefPrompt = buildChiefOfStaffBriefPrompt({
+    cadence: "live",
+    summary,
+    pinnedProjects: pinnedProjectNames,
+    totalProjects: matchingProjects.length
+  });
+
   return {
-    at: new Date(typeof now === "number" ? now : Date.now()).toISOString(),
+    at: new Date(nowMs).toISOString(),
     snapshotAt: snapshot?.at ?? null,
     totals,
+    summary,
+    shippedLast24h: scopedShippedLast24h,
+    briefPrompt,
     orphanedDecisions: scopedOrphaned.slice(0, 40),
     projects
   };

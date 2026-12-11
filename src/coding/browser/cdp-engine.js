@@ -12,6 +12,7 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import { DIR_MODE, FILE_MODE, ensureDir, readJsonFile, writeJsonAtomic } from "../../file-utils.js";
@@ -89,6 +90,62 @@ export function findLocalChromiumBinary(env = process.env) {
         ];
   for (const candidate of platformCandidates) {
     if (fs.existsSync(candidate)) return candidate;
+  }
+  const playwrightBinary = findPlaywrightChromiumBinary(env);
+  if (playwrightBinary) return playwrightBinary;
+  return null;
+}
+
+function findPlaywrightChromiumBinary(env = process.env) {
+  const roots = [];
+  if (typeof env.PLAYWRIGHT_BROWSERS_PATH === "string" && env.PLAYWRIGHT_BROWSERS_PATH.trim() && env.PLAYWRIGHT_BROWSERS_PATH.trim() !== "0") {
+    roots.push(env.PLAYWRIGHT_BROWSERS_PATH.trim());
+  }
+  const home = env.HOME || os.homedir();
+  if (home) {
+    roots.push(path.join(home, ".cache", "ms-playwright"));
+    if (process.platform === "darwin") {
+      roots.push(path.join(home, "Library", "Caches", "ms-playwright"));
+    }
+  }
+  const extractRev = (name) => {
+    const m = /-(\d+)$/.exec(name);
+    return m ? Number(m[1]) : 0;
+  };
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    const fullChromium = dirs.filter((d) => /^chromium-\d+/.test(d)).sort((a, b) => extractRev(b) - extractRev(a));
+    for (const dir of fullChromium) {
+      const subCandidates = [
+        path.join(root, dir, "chrome-linux64", "chrome"),
+        path.join(root, dir, "chrome-linux", "chrome"),
+        path.join(root, dir, "chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+        path.join(root, dir, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+        path.join(root, dir, "chrome-win", "chrome.exe")
+      ];
+      for (const candidate of subCandidates) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    const headlessShells = dirs.filter((d) => /^chromium_headless_shell-\d+/.test(d)).sort((a, b) => extractRev(b) - extractRev(a));
+    for (const dir of headlessShells) {
+      const subCandidates = [
+        path.join(root, dir, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+        path.join(root, dir, "chrome-linux", "headless_shell"),
+        path.join(root, dir, "chrome-headless-shell-mac-arm64", "chrome-headless-shell"),
+        path.join(root, dir, "chrome-headless-shell-mac-x64", "chrome-headless-shell"),
+        path.join(root, dir, "chrome-headless-shell-win64", "chrome-headless-shell.exe")
+      ];
+      for (const candidate of subCandidates) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
   }
   return null;
 }

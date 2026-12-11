@@ -109,7 +109,7 @@ struct FleetQuestionAnswer: View {
           isBusy: busy,
           onSubmit: { answer in
             inlineAnswerDraft = nil
-            Task { await fleet.answer(question, option: answer) }
+            Task { await fleet.submitCustomAnswer(question, text: answer) }
           },
           onCancel: {
             inlineAnswerDraft = nil
@@ -188,7 +188,7 @@ struct FleetOptionButtons: View {
           isBusy: fleet.inFlight.contains(question.id) || fleet.stillSending.contains(question.id),
           onSubmit: { answer in
             localInlineDraft = nil
-            Task { await fleet.answer(question, option: answer) }
+            Task { await fleet.submitCustomAnswer(question, text: answer) }
           },
           onCancel: {
             localInlineDraft = nil

@@ -354,6 +354,144 @@ struct SyncedAttachmentPreview: Decodable, Equatable, Sendable {
   let thumbnail: String?
 }
 
+struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
+  let id: String
+  let url: String
+  let label: String?
+  let kind: String?
+  let pairGroupId: String?
+  let mimeType: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, url, label, kind, pairGroupId, mimeType
+  }
+
+  init(
+    id: String = "",
+    url: String,
+    label: String? = nil,
+    kind: String? = nil,
+    pairGroupId: String? = nil,
+    mimeType: String? = nil
+  ) {
+    let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.id = trimmedID.isEmpty ? trimmedURL : trimmedID
+    self.url = trimmedURL
+    self.label = label
+    self.kind = kind
+    self.pairGroupId = pairGroupId
+    self.mimeType = mimeType
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawURL = (try? c.decode(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawURL.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "SyncedVisualMedia missing url")
+    }
+    let rawID = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.id = rawID.isEmpty ? rawURL : rawID
+    self.url = rawURL
+    self.label = try? c.decodeIfPresent(String.self, forKey: .label)
+    self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    self.pairGroupId = try? c.decodeIfPresent(String.self, forKey: .pairGroupId)
+    self.mimeType = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+  }
+
+  var asInlineVisual: InlineVisualItem {
+    InlineVisualItem(
+      id: id,
+      url: url,
+      label: label,
+      kind: kind,
+      pairGroupId: pairGroupId,
+      mimeType: mimeType
+    )
+  }
+}
+
+struct BriefScheduleSlot: Codable, Hashable, Identifiable, Sendable {
+  let id: String
+  var label: String
+  var dailyAt: String
+  var enabled: Bool
+  let lastRunAt: String?
+  let lastRunStatus: String?
+  let nextRunAt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, label, dailyAt, enabled, lastRunAt, lastRunStatus, nextRunAt
+  }
+
+  init(
+    id: String,
+    label: String,
+    dailyAt: String,
+    enabled: Bool,
+    lastRunAt: String? = nil,
+    lastRunStatus: String? = nil,
+    nextRunAt: String? = nil
+  ) {
+    self.id = id
+    self.label = label
+    self.dailyAt = dailyAt
+    self.enabled = enabled
+    self.lastRunAt = lastRunAt
+    self.lastRunStatus = lastRunStatus
+    self.nextRunAt = nextRunAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? id.capitalized
+    dailyAt = (try? c.decodeIfPresent(String.self, forKey: .dailyAt)) ?? "09:00"
+    enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+    lastRunAt = try? c.decodeIfPresent(String.self, forKey: .lastRunAt)
+    lastRunStatus = try? c.decodeIfPresent(String.self, forKey: .lastRunStatus)
+    nextRunAt = try? c.decodeIfPresent(String.self, forKey: .nextRunAt)
+  }
+}
+
+struct BriefScheduleConfig: Codable, Equatable, Sendable {
+  let ok: Bool?
+  var enabled: Bool
+  var timezone: String
+  var slots: [BriefScheduleSlot]
+
+  enum CodingKeys: String, CodingKey {
+    case ok, enabled, timezone, slots
+  }
+
+  init(
+    ok: Bool? = true,
+    enabled: Bool = true,
+    timezone: String = TimeZone.current.identifier,
+    slots: [BriefScheduleSlot] = []
+  ) {
+    self.ok = ok
+    self.enabled = enabled
+    self.timezone = timezone
+    self.slots = slots
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
+    enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+    timezone = (try? c.decodeIfPresent(String.self, forKey: .timezone)) ?? TimeZone.current.identifier
+    slots = (try? c.decodeIfPresent([BriefScheduleSlot].self, forKey: .slots)) ?? []
+  }
+}
+
+struct BriefScheduleRunResponse: Codable, Equatable, Sendable {
+  let ok: Bool
+  let queued: Bool?
+  let jobId: String?
+  let slotId: String?
+}
+
 struct SyncedSupervisorToolCall: Identifiable, Decodable, Equatable, Sendable {
   let name: String
   let ok: Bool
@@ -538,17 +676,37 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var parallelLane: Bool? = nil
   /// Quoted prompt preview for replies merged back from a parallel lane.
   var replyToText: String? = nil
+  /// Target message ID this message replies to (iMessage-style reply threading).
+  var replyToMessageId: String? = nil
+  /// Root message ID grouping a focused reply thread.
+  var threadRootId: String? = nil
   /// Tools executed during this assistant reply (names & outcomes only).
   var tools: [SyncedSupervisorToolCall]? = nil
   /// Agents dispatched or referenced by this assistant reply.
   var dispatchedAgents: [SyncedDispatchedAgent]? = nil
+  /// Inline visual media attached to this assistant reply (Hub `/api/media/...` or external URLs).
+  var media: [SyncedVisualMedia]? = nil
   /// Optional turn completion status from main (e.g., "failed").
   var status: String? = nil
+  /// Optional structured error code from main (e.g., "budget", "input-limit", "provider-rate-limit").
+  var errorCode: String? = nil
+
+  var isBudgetError: Bool {
+    guard role != "user" else { return false }
+    if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       code == "budget" {
+      return true
+    }
+    return text.localizedCaseInsensitiveContains("daily budget")
+  }
 
   var isFailedTurn: Bool {
     guard role != "user" else { return false }
     if let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
        normalizedStatus == "failed" {
+      return true
+    }
+    if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
       return true
     }
     let normalized = text
@@ -601,7 +759,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, status
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, replyToMessageId, threadRootId, tools, dispatchedAgents, media, status, errorCode
   }
 
   init(
@@ -616,9 +774,13 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     requestId: String? = nil,
     parallelLane: Bool? = nil,
     replyToText: String? = nil,
+    replyToMessageId: String? = nil,
+    threadRootId: String? = nil,
     tools: [SyncedSupervisorToolCall]? = nil,
     dispatchedAgents: [SyncedDispatchedAgent]? = nil,
-    status: String? = nil
+    media: [SyncedVisualMedia]? = nil,
+    status: String? = nil,
+    errorCode: String? = nil
   ) {
     self.id = id
     self.role = role
@@ -631,9 +793,13 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     self.requestId = requestId
     self.parallelLane = parallelLane
     self.replyToText = replyToText
+    self.replyToMessageId = replyToMessageId
+    self.threadRootId = threadRootId
     self.tools = tools
     self.dispatchedAgents = dispatchedAgents
+    self.media = media
     self.status = status
+    self.errorCode = errorCode
   }
 
   init(from decoder: Decoder) throws {
@@ -649,6 +815,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     requestId = try? c.decodeIfPresent(String.self, forKey: .requestId)
     parallelLane = try? c.decodeIfPresent(Bool.self, forKey: .parallelLane)
     replyToText = try? c.decodeIfPresent(String.self, forKey: .replyToText)
+    replyToMessageId = try? c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+    threadRootId = try? c.decodeIfPresent(String.self, forKey: .threadRootId)
     tools = try? c.decodeIfPresent([SyncedSupervisorToolCall].self, forKey: .tools)
     if let raw = try? c.decodeIfPresent([LossySyncedItem<SyncedDispatchedAgent>].self, forKey: .dispatchedAgents) {
       let parsed = raw.compactMap(\.value)
@@ -656,7 +824,14 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     } else {
       dispatchedAgents = nil
     }
+    if let rawMedia = try? c.decodeIfPresent([LossySyncedItem<SyncedVisualMedia>].self, forKey: .media) {
+      let parsedMedia = rawMedia.compactMap(\.value)
+      media = parsedMedia.isEmpty ? nil : parsedMedia
+    } else {
+      media = nil
+    }
     status = try? c.decodeIfPresent(String.self, forKey: .status)
+    errorCode = try? c.decodeIfPresent(String.self, forKey: .errorCode)
   }
 }
 
@@ -700,12 +875,195 @@ struct ResolvedDispatchedAgent: Identifiable, Equatable, Sendable {
   }
 }
 
+/// Pure reply-thread grouping index over `SyncedSupervisorMessage` history.
+/// Supports direct replies, chained replies-to-replies (resolved to a single root),
+/// and assistant responses correlated by `requestId`.
+struct SupervisorThreadIndex: Sendable {
+  let messages: [SyncedSupervisorMessage]
+  private let byId: [String: SyncedSupervisorMessage]
+  private let rootByMessageId: [String: String]
+  private let groupedByRoot: [String: [SyncedSupervisorMessage]]
+
+  init(messages: [SyncedSupervisorMessage]) {
+    self.messages = messages
+    var lookup: [String: SyncedSupervisorMessage] = [:]
+    lookup.reserveCapacity(messages.count)
+    for msg in messages {
+      lookup[msg.id] = msg
+    }
+    self.byId = lookup
+
+    func clean(_ value: String?) -> String? {
+      guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+      }
+      return trimmed
+    }
+
+    var resolvedRoots: [String: String] = [:]
+    resolvedRoots.reserveCapacity(messages.count)
+    var rootByRequestId: [String: String] = [:]
+
+    func resolveRoot(for msg: SyncedSupervisorMessage) -> String {
+      if let cached = resolvedRoots[msg.id] { return cached }
+      var currentId = clean(msg.threadRootId) ?? clean(msg.replyToMessageId)
+      if currentId == nil,
+         msg.role != "user",
+         let reqId = clean(msg.requestId),
+         let mapped = rootByRequestId[reqId] {
+        resolvedRoots[msg.id] = mapped
+        return mapped
+      }
+      guard var cursor = currentId else {
+        resolvedRoots[msg.id] = msg.id
+        return msg.id
+      }
+      var visited: Set<String> = [msg.id]
+      while let parent = lookup[cursor], visited.insert(cursor).inserted {
+        if let cachedParentRoot = resolvedRoots[cursor], cachedParentRoot != cursor {
+          cursor = cachedParentRoot
+          continue
+        }
+        if let grandRoot = clean(parent.threadRootId), grandRoot != cursor {
+          cursor = grandRoot
+          continue
+        }
+        if let grandParent = clean(parent.replyToMessageId), grandParent != cursor {
+          cursor = grandParent
+          continue
+        }
+        if parent.role != "user",
+           let parentReqId = clean(parent.requestId),
+           let mappedRoot = rootByRequestId[parentReqId],
+           mappedRoot != cursor {
+          cursor = mappedRoot
+          continue
+        }
+        break
+      }
+      resolvedRoots[msg.id] = cursor
+      return cursor
+    }
+
+    // First pass: resolve user messages (recording requestId -> rootId for threaded user turns).
+    for msg in messages where msg.role == "user" {
+      let root = resolveRoot(for: msg)
+      if root != msg.id, let reqId = clean(msg.requestId) {
+        rootByRequestId[reqId] = root
+      }
+    }
+    // Second pass: resolve all messages (including assistant responses matching a threaded requestId).
+    var groups: [String: [SyncedSupervisorMessage]] = [:]
+    for msg in messages {
+      let root = resolveRoot(for: msg)
+      if root != msg.id {
+        if groups[root] == nil, let rootMsg = lookup[root] {
+          groups[root] = [rootMsg]
+        }
+        groups[root, default: []].append(msg)
+      }
+    }
+    // Ensure root message is always first when present and deduplicated.
+    for (rootId, list) in groups {
+      var seen = Set<String>()
+      var ordered: [SyncedSupervisorMessage] = []
+      if let rootMsg = lookup[rootId], seen.insert(rootMsg.id).inserted {
+        ordered.append(rootMsg)
+      }
+      for item in list where seen.insert(item.id).inserted {
+        ordered.append(item)
+      }
+      groups[rootId] = ordered
+    }
+
+    self.rootByMessageId = resolvedRoots
+    self.groupedByRoot = groups
+  }
+
+  /// Canonical root ID for any message when replying to `messageId`.
+  func resolvedThreadRootId(replyingTo messageId: String) -> String {
+    if let root = rootByMessageId[messageId] {
+      return root
+    }
+    if let msg = byId[messageId] {
+      if let explicit = msg.threadRootId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        return explicit
+      }
+      if let parent = msg.replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !parent.isEmpty {
+        return parent
+      }
+    }
+    return messageId
+  }
+
+  /// All messages belonging to `rootId` (root message first, followed by replies in chronological order).
+  func threadMessages(for rootId: String) -> [SyncedSupervisorMessage] {
+    if let list = groupedByRoot[rootId] {
+      return list
+    }
+    if let root = byId[rootId] {
+      return [root]
+    }
+    return []
+  }
+
+  /// Number of replies attached to `msgId` when it serves as a thread root.
+  func replyCount(for msgId: String) -> Int {
+    guard let list = groupedByRoot[msgId] else { return 0 }
+    return list.filter { $0.id != msgId }.count
+  }
+
+  /// Returns the thread root ID for a reply message (nil if this message is not a reply).
+  func parentThreadRootId(for msg: SyncedSupervisorMessage) -> String? {
+    if let root = rootByMessageId[msg.id], root != msg.id {
+      return root
+    }
+    if let quoted = msg.replyToText?.trimmingCharacters(in: .whitespacesAndNewlines), !quoted.isEmpty {
+      if let matched = messages.first(where: { $0.id != msg.id && $0.text.localizedCaseInsensitiveContains(quoted) }) {
+        return resolvedThreadRootId(replyingTo: matched.id)
+      }
+      return msg.id
+    }
+    return nil
+  }
+
+  /// Compact quoted preview for a reply badge (`↳ "..."`).
+  func quotedPreview(for msg: SyncedSupervisorMessage) -> String? {
+    if let explicit = msg.replyToText?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+      return Self.compactSnippet(explicit)
+    }
+    if let targetId = msg.replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !targetId.isEmpty,
+       let target = byId[targetId] {
+      return Self.compactSnippet(target.text)
+    }
+    if let rootId = msg.threadRootId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !rootId.isEmpty,
+       rootId != msg.id,
+       let root = byId[rootId] {
+      return Self.compactSnippet(root.text)
+    }
+    return nil
+  }
+
+  static func compactSnippet(_ text: String, maxLength: Int = 68) -> String {
+    let single = text
+      .replacingOccurrences(of: "\n", with: " ")
+      .split(whereSeparator: { $0.isWhitespace })
+      .joined(separator: " ")
+    if single.count > maxLength {
+      return String(single.prefix(maxLength - 1)) + "…"
+    }
+    return single.isEmpty ? "Message" : single
+  }
+}
+
 /// Resolves dispatched agents on a Supervisor message (using explicit `dispatchedAgents`,
 /// plus fallback extraction from `tools` / text for older hub messages) and joins live
 /// status against `fleet.threads`.
 enum SupervisorDispatchedAgentResolver {
   private static let threadKeyRegex: NSRegularExpression? = try? NSRegularExpression(
-    pattern: #"\b((?:paseo|codex|claude|conductor|antigravity|opencode):[A-Za-z0-9._:/-]+)"#,
+    pattern: #"\b((?:coding|paseo|codex|claude|conductor|antigravity|opencode):[A-Za-z0-9._:/-]+)"#,
     options: [.caseInsensitive]
   )
 
@@ -1232,6 +1590,8 @@ struct QueuedSupervisorMessage: Identifiable, Equatable {
 struct SupervisorQueuedPayload: Equatable {
   var focusedCardId: String?
   var attachments: [WorkspaceImageAttachment]
+  var replyToMessageId: String? = nil
+  var threadRootId: String? = nil
 }
 
 typealias QueuedSupervisorTurn = QueuedTurn<SupervisorQueuedPayload>
@@ -1368,6 +1728,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var isUpdatingReasoningEffort = false
   @Published private(set) var budgetStatus: MacBudgetStatus? = nil
   @Published private(set) var isUpdatingBudget = false
+  private var lastBudgetRefreshAt: Date? = nil
   @Published private(set) var lastError: String? = nil
 
   var activeModelLabel: String {
@@ -1883,7 +2244,9 @@ final class SharedSupervisorClient: ObservableObject {
     // when it has ended (settleOutstanding), not behind it on main.
     while !hubQueueAvailable, outstandingRequestIds.isEmpty, let next = queue.takeNext() {
       _ = await sendKeepingPending(next.text, focusedCardId: next.payload.focusedCardId,
-                                   attachments: next.payload.attachments, requestId: next.requestID)
+                                   attachments: next.payload.attachments, requestId: next.requestID,
+                                   replyToMessageId: next.payload.replyToMessageId,
+                                   threadRootId: next.payload.threadRootId)
     }
   }
 
@@ -1893,6 +2256,14 @@ final class SharedSupervisorClient: ObservableObject {
   private let baseURLOverride: URL?
   private let tokenOverride: String?
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
+
+  /// Active Hub base URL + bearer token for loading authenticated `/api/media/...` visuals.
+  var mediaAuthContext: HubMediaAuthContext {
+    HubMediaAuthContext(
+      baseURL: baseURL,
+      bearerToken: tokenOverride ?? AppState.shared.authToken()
+    )
+  }
 
   private init() {
     session = .shared
@@ -1951,7 +2322,10 @@ final class SharedSupervisorClient: ObservableObject {
     attachments: [WorkspaceImageAttachment] = [],
     includeThread: Bool = true,
     includeFocusedCard: Bool = true,
-    parallel: Bool? = nil
+    parallel: Bool? = nil,
+    replyToMessageId: String? = nil,
+    threadRootId: String? = nil,
+    includeReplyMeta: Bool = true
   ) -> [String: Any] {
     var payload: [String: Any] = [
       "text": text,
@@ -1962,6 +2336,14 @@ final class SharedSupervisorClient: ObservableObject {
     }
     if let parallel {
       payload["parallel"] = parallel
+    }
+    if includeReplyMeta {
+      if let cleanReplyId = replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanReplyId.isEmpty {
+        payload["replyToMessageId"] = cleanReplyId
+      }
+      if let cleanRootId = threadRootId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanRootId.isEmpty {
+        payload["threadRootId"] = cleanRootId
+      }
     }
     if includeFocusedCard,
        let rawCard = focusedCardId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1985,6 +2367,13 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
+  func fetchBudgetStatus(force: Bool = false) async {
+    if !force, let last = lastBudgetRefreshAt, Date().timeIntervalSince(last) < 5 {
+      return
+    }
+    await refreshBudget()
+  }
+
   func refreshBudget() async {
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
@@ -1995,6 +2384,7 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      lastBudgetRefreshAt = Date()
     } catch {
       // Non-fatal on older mains or while restarting.
     }
@@ -2021,6 +2411,7 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      lastBudgetRefreshAt = Date()
       if let err = lastError, err.localizedCaseInsensitiveContains("daily budget") {
         lastError = nil
       }
@@ -2474,6 +2865,11 @@ final class SharedSupervisorClient: ObservableObject {
       if messages != merged {
         messages = merged
       }
+      if let lastMsg = merged.last, lastMsg.isFailedTurn || lastMsg.isBudgetError {
+        Task { [weak self] in
+          await self?.fetchBudgetStatus()
+        }
+      }
       if !hasLoadedOlderPages {
         olderCursor = decoded.nextBefore
         let nextHasMore = decoded.nextBefore != nil || (decoded.messages.count >= effectiveLimit && effectiveLimit < 100)
@@ -2615,17 +3011,33 @@ final class SharedSupervisorClient: ObservableObject {
   /// immediately -- and `override` is the composer's one-message choice the
   /// other way ("Send anyway" / "Queue instead").
   func sendMessage(_ text: String, focusedCardId: String? = nil, attachments: [WorkspaceImageAttachment] = [],
-                   override: BusySendBehavior? = nil, parallel: Bool? = nil) async -> Bool {
+                   override: BusySendBehavior? = nil, parallel: Bool? = nil,
+                   replyToMessageId: String? = nil, threadRootId: String? = nil) async -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
     if override == nil && isBusy && parallel == true {
-      return await executeParallelMessage(text, focusedCardId: focusedCardId, attachments: attachments, requestId: Self.newRequestId())
+      return await executeParallelMessage(
+        text,
+        focusedCardId: focusedCardId,
+        attachments: attachments,
+        requestId: Self.newRequestId(),
+        replyToMessageId: replyToMessageId,
+        threadRootId: threadRootId
+      )
     }
     let decision = SendDecision.resolve(busy: isBusy, preference: busySendBehavior, override: override)
     if decision == .sendNext {
-      let id = queue.enqueue(text: text, payload: SupervisorQueuedPayload(focusedCardId: focusedCardId, attachments: attachments),
-                             requestID: Self.newRequestId(),
-                             origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil)
+      let id = queue.enqueue(
+        text: text,
+        payload: SupervisorQueuedPayload(
+          focusedCardId: focusedCardId,
+          attachments: attachments,
+          replyToMessageId: replyToMessageId,
+          threadRootId: threadRootId
+        ),
+        requestID: Self.newRequestId(),
+        origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil
+      )
       if hubQueueAvailable {
         queue.beginHubSendNow(id)
         uploadPending()
@@ -2639,9 +3051,17 @@ final class SharedSupervisorClient: ObservableObject {
     // Busy, or messages still wait (one is being edited): this one goes
     // after them, never ahead.
     if decision == .queue {
-      queue.enqueue(text: text, payload: SupervisorQueuedPayload(focusedCardId: focusedCardId, attachments: attachments),
-                    requestID: Self.newRequestId(),
-                    origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil)
+      queue.enqueue(
+        text: text,
+        payload: SupervisorQueuedPayload(
+          focusedCardId: focusedCardId,
+          attachments: attachments,
+          replyToMessageId: replyToMessageId,
+          threadRootId: threadRootId
+        ),
+        requestID: Self.newRequestId(),
+        origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil
+      )
       if hubQueueAvailable { uploadPending() } else { drainIfIdle() }
       return true
     }
@@ -2651,19 +3071,28 @@ final class SharedSupervisorClient: ObservableObject {
       streamingReplyText = nil
       progressStage = nil
     }
-    let ok = await sendKeepingPending(text, focusedCardId: focusedCardId, attachments: attachments, requestId: Self.newRequestId())
+    let ok = await sendKeepingPending(
+      text,
+      focusedCardId: focusedCardId,
+      attachments: attachments,
+      requestId: Self.newRequestId(),
+      replyToMessageId: replyToMessageId,
+      threadRootId: threadRootId
+    )
     await drainQueue()
     return ok
   }
 
   /// Sends a message alongside an active Supervisor turn with `parallel: true`
   /// in the `POST /message` payload, falling back cleanly if an older hub
-  /// rejects the `parallel` field with HTTP 400 unsupported fields.
+  /// rejects `parallel`, `replyToMessageId`, or `threadRootId` with HTTP 400 unsupported fields.
   private func executeParallelMessage(
     _ text: String,
     focusedCardId: String?,
     attachments: [WorkspaceImageAttachment],
-    requestId: String
+    requestId: String,
+    replyToMessageId: String? = nil,
+    threadRootId: String? = nil
   ) async -> Bool {
     let displayText = Self.wireText(text)
     let localId = "local_parallel_\(UUID().uuidString)"
@@ -2677,15 +3106,21 @@ final class SharedSupervisorClient: ObservableObject {
       attachments: nil,
       localThumbnailData: attachments.map(\.previewData),
       requestId: requestId,
-      parallelLane: true
+      parallelLane: true,
+      replyToMessageId: replyToMessageId,
+      threadRootId: threadRootId
     )
     messages.append(optimistic)
 
-    let attempts: [(includeParallel: Bool, includeRequestId: Bool)] = [
-      (true, true),
-      (false, true),
-      (false, false)
+    let hasReplyMeta = (replyToMessageId?.isEmpty == false) || (threadRootId?.isEmpty == false)
+    var attempts: [(includeParallel: Bool, includeRequestId: Bool, includeReplyMeta: Bool)] = [
+      (true, true, true)
     ]
+    if hasReplyMeta {
+      attempts.append((true, true, false))
+    }
+    attempts.append((false, true, false))
+    attempts.append((false, false, false))
 
     for (index, attempt) in attempts.enumerated() {
       var payload = Self.buildMessagePayload(
@@ -2694,7 +3129,10 @@ final class SharedSupervisorClient: ObservableObject {
         attachments: attachments,
         includeThread: true,
         includeFocusedCard: true,
-        parallel: attempt.includeParallel ? true : nil
+        parallel: attempt.includeParallel ? true : nil,
+        replyToMessageId: replyToMessageId,
+        threadRootId: threadRootId,
+        includeReplyMeta: attempt.includeReplyMeta
       )
       if attempt.includeRequestId {
         payload["requestId"] = requestId
@@ -2764,7 +3202,7 @@ final class SharedSupervisorClient: ObservableObject {
   /// executeSingleMessage, with the message kept in the pending file until
   /// its request has ended (main took it, refused it, or it is outstanding).
   private func sendKeepingPending(_ text: String, focusedCardId: String?, attachments: [WorkspaceImageAttachment],
-                                  requestId: String) async -> Bool {
+                                  requestId: String, replyToMessageId: String? = nil, threadRootId: String? = nil) async -> Bool {
     sendingPending = SupervisorPendingQueueStore.message(
       requestId: requestId, text: Self.wireText(text), focusedCardId: Self.wireCardId(focusedCardId), attachments: attachments,
       pendingUpload: hubQueueAvailable, uploadAttempted: true)
@@ -2773,11 +3211,18 @@ final class SharedSupervisorClient: ObservableObject {
       if sendingPending?.requestId == requestId { sendingPending = nil }
       savePendingIfChanged()
     }
-    return await executeSingleMessage(text, focusedCardId: focusedCardId, attachments: attachments, requestId: requestId)
+    return await executeSingleMessage(
+      text,
+      focusedCardId: focusedCardId,
+      attachments: attachments,
+      requestId: requestId,
+      replyToMessageId: replyToMessageId,
+      threadRootId: threadRootId
+    )
   }
 
   private func executeSingleMessage(_ text: String, focusedCardId: String? = nil, attachments: [WorkspaceImageAttachment] = [],
-                                    requestId: String) async -> Bool {
+                                    requestId: String, replyToMessageId: String? = nil, threadRootId: String? = nil) async -> Bool {
     let previousAssistantIds = Set(messages.filter { $0.role == "assistant" }.map(\.id))
     replyBaselineIds = previousAssistantIds
     lastError = nil
@@ -2797,22 +3242,31 @@ final class SharedSupervisorClient: ObservableObject {
       sourceNodeId: nil,
       attachments: nil,
       localThumbnailData: attachments.map(\.previewData),
-      requestId: requestId
+      requestId: requestId,
+      replyToMessageId: replyToMessageId,
+      threadRootId: threadRootId
     )
     messages.append(optimistic)
 
     let hasValidCardId = focusedCardId?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil
+    let hasReplyMeta = (replyToMessageId?.isEmpty == false) || (threadRootId?.isEmpty == false)
 
     // Every rejection below is a 400 during validation, before the turn
     // runs, so trying again with fewer fields cannot send twice. The turn id
     // goes first: a main older than turn ids still gets the shared thread.
-    var attempts: [(includeThread: Bool, includeFocusedCard: Bool, includeRequestId: Bool)] = [(true, true, true), (true, true, false)]
-    if hasValidCardId {
-      attempts.append((true, false, false))
+    var attempts: [(includeThread: Bool, includeFocusedCard: Bool, includeRequestId: Bool, includeReplyMeta: Bool)] = [
+      (true, true, true, true)
+    ]
+    if hasReplyMeta {
+      attempts.append((true, true, true, false))
     }
-    attempts.append((false, false, false))
+    attempts.append((true, true, false, false))
+    if hasValidCardId {
+      attempts.append((true, false, false, false))
+    }
+    attempts.append((false, false, false, false))
 
     do {
       var replyText: String? = nil
@@ -2823,7 +3277,10 @@ final class SharedSupervisorClient: ObservableObject {
             focusedCardId: focusedCardId,
             attachments: attachments,
             includeThread: attempt.includeThread,
-            includeFocusedCard: attempt.includeFocusedCard
+            includeFocusedCard: attempt.includeFocusedCard,
+            replyToMessageId: replyToMessageId,
+            threadRootId: threadRootId,
+            includeReplyMeta: attempt.includeReplyMeta
           )
           if attempt.includeRequestId {
             payload["requestId"] = requestId
@@ -2855,7 +3312,10 @@ final class SharedSupervisorClient: ObservableObject {
           at: ISO8601DateFormatter().string(from: Date()),
           sourceName: nil,
           sourceNodeId: nil,
-          attachments: nil
+          attachments: nil,
+          requestId: requestId,
+          replyToMessageId: replyToMessageId,
+          threadRootId: threadRootId
         ))
       }
       await refreshMessages()
@@ -2885,6 +3345,9 @@ final class SharedSupervisorClient: ObservableObject {
       lastError = outstandingRequestIds.contains(requestId)
         ? "Lost the connection to this reply. Main is still working on it; it will appear here when it finishes."
         : error.localizedDescription
+      Task { [weak self] in
+        await self?.fetchBudgetStatus()
+      }
       return false
     }
   }
@@ -3204,6 +3667,60 @@ final class SharedSupervisorClient: ObservableObject {
     authed(&req)
     _ = try? await session.data(for: req)
     await refreshTasks()
+  }
+
+  // MARK: - 3x/Day Chief-of-Staff Brief Schedule
+
+  func fetchBriefSchedule() async throws -> BriefScheduleConfig {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/brief-schedule"))
+    req.httpMethod = "GET"
+    req.timeoutInterval = 15
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(BriefScheduleConfig.self, from: data)
+  }
+
+  func updateBriefSchedule(_ config: BriefScheduleConfig) async throws -> BriefScheduleConfig {
+    let slotPayloads: [[String: Any]] = config.slots.map { slot in
+      [
+        "id": slot.id,
+        "dailyAt": slot.dailyAt,
+        "enabled": slot.enabled
+      ]
+    }
+    let body: [String: Any] = [
+      "enabled": config.enabled,
+      "timezone": config.timezone,
+      "slots": slotPayloads
+    ]
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/brief-schedule"))
+    req.httpMethod = "PUT"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    req.timeoutInterval = 20
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(BriefScheduleConfig.self, from: data)
+  }
+
+  func runBriefNow(slotId: String) async throws -> BriefScheduleRunResponse {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/brief-schedule/run"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try JSONSerialization.data(withJSONObject: ["slotId": slotId])
+    req.timeoutInterval = 20
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(BriefScheduleRunResponse.self, from: data)
   }
 
   private func authed(_ req: inout URLRequest) {

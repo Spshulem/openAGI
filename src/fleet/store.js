@@ -21,6 +21,36 @@ import { extractCharterInput, normalizeProjectCharter } from "./project-charters
 // again or not; then it expires, and the same ask stays quiet as long again.
 const QUESTION_TTL_MS = 24 * 60 * 60 * 1000;
 const COMPLETED_NOTICE_TTL_MS = 2 * 60 * 60 * 1000;
+// A ready/mergeAsk PR card closed for a specific (prRef, askedHead) stays
+// suppressed for 30 days unless a strictly newer head commit lands.
+export const READY_PR_HEAD_HOLD_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function normalizePrRefKey(prRef) {
+  return String(prRef ?? "").trim().toLowerCase();
+}
+
+function isReadyOrMergeAsk(questionOrFields, key = null) {
+  if (!questionOrFields && !key) return false;
+  if (questionOrFields?.kind === "ready") return true;
+  const dKey = String(key ?? questionOrFields?.dedupeKey ?? "").trim().toLowerCase();
+  return dKey.startsWith("ready:");
+}
+
+function prRefForReadyAsk(questionOrFields, key = null) {
+  const direct = normalizePrRefKey(questionOrFields?.prRef);
+  if (direct) return direct;
+  const dKey = String(key ?? questionOrFields?.dedupeKey ?? "").trim();
+  const m = /^ready:([^:\s]+#\d+)$/i.exec(dKey);
+  return m ? normalizePrRefKey(m[1]) : "";
+}
+
+function readyKeysEqual(a, b) {
+  const sa = String(a ?? "").trim();
+  const sb = String(b ?? "").trim();
+  if (sa === sb) return true;
+  if (/^ready:/i.test(sa) && /^ready:/i.test(sb)) return sa.toLowerCase() === sb.toLowerCase();
+  return false;
+}
 
 function questionTtlMs(question) {
   if (question?.kind === "completed" && question?.pinned !== true) {
@@ -610,12 +640,12 @@ function markKey(mark) {
   return JSON.stringify(Object.keys(mark).sort().map((key) => [key, mark[key]]));
 }
 
-function normalizeOptions(options) {
+function normalizeOptions(options, max = OPTIONS_MAX) {
   const out = [];
   for (const option of Array.isArray(options) ? options : []) {
     const text = clampText(option, OPTION_MAX_CHARS);
     if (text && !out.includes(text)) out.push(text);
-    if (out.length >= OPTIONS_MAX) break;
+    if (out.length >= max) break;
   }
   return out;
 }
@@ -855,7 +885,7 @@ export class FleetStore {
       // Grouped delivery-failure summaries stay compact (220 chars max) so
       // long per-member error lists never bloat the stored summary prose.
       body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : (kind === "deliver" ? Math.min(this.limits.bodyMax, 220) : this.limits.bodyMax)),
-      options: normalizeOptions(options),
+      options: normalizeOptions(options, kind === "agent-card" ? 5 : OPTIONS_MAX),
       playbook: playbook ?? null,
       kind: kind ?? null,
       // Grouped questions ("5 threads capped") cover several threads.
@@ -865,8 +895,8 @@ export class FleetStore {
     };
     const head = typeof askedHead === "string" && askedHead ? askedHead : null;
     const key = String(dedupeKey ?? "").trim() || `${fields.threadKey ?? "fleet"}:${fields.title}`;
-    if (!this.state.questions.some((q) => q.status === "open" && q.dedupeKey === key)) this._adoptLegacyAsk(key, fields, origin);
-    const existing = this.state.questions.find((q) => q.status === "open" && q.dedupeKey === key);
+    if (!this.state.questions.some((q) => q.status === "open" && readyKeysEqual(q.dedupeKey, key))) this._adoptLegacyAsk(key, fields, origin);
+    const existing = this.state.questions.find((q) => q.status === "open" && readyKeysEqual(q.dedupeKey, key));
     if (existing) {
       // Not saved on its own: the next write (at least the tick's snapshot)
       // carries it.
@@ -907,7 +937,10 @@ export class FleetStore {
     if (terminal) {
       return { id: null, dedupeKey: key, ...fields, status: "resolved", resolveReason: `${fields.prRef} merged`, suppressed: true, terminal: { ...terminal } };
     }
-    const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields, origin) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin) : null);
+    const closed = fields.kind === "deliver"
+      ? null
+      : this._ownerClosed(key, now, fields, origin, head)
+        ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin, head) : null);
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
       return { ...closed, suppressed: true };
@@ -1742,16 +1775,45 @@ export class FleetStore {
   }
 
   // An owner close, or a review close of the same ask, still holding it back.
-  _ownerClosed(key, now, fields = {}, origin = null) {
+  _ownerClosed(key, now, fields = {}, origin = null, incomingHead = null) {
     const incomingAskedAt = toMs(origin?.agentAskedAt, null);
+    const incomingIsReady = isReadyOrMergeAsk(fields, key);
+    const incomingPrRef = incomingIsReady ? prRefForReadyAsk(fields, key) : "";
+    const normIncomingHead = typeof incomingHead === "string" && incomingHead.trim() ? incomingHead.trim() : null;
     let latest = null;
     for (const question of this.state.questions) {
-      if (question.dedupeKey !== key) continue;
       // A close covers the threads it named: a group that now names others
       // (widened, or members shifted in) is a new question.
       if (!(OWNER_CLOSED.has(question.status) || isReviewClosed(question)) || widens(question, fields)) continue;
       const closedAt = toMs(question.answeredAt, null);
-      if (closedAt === null || holdEnded(question, now)) continue;
+      if (closedAt === null) continue;
+
+      if (incomingIsReady && isReadyOrMergeAsk(question)) {
+        const closedPrRef = prRefForReadyAsk(question);
+        const samePrRef = Boolean(incomingPrRef && closedPrRef && incomingPrRef === closedPrRef);
+        const sameKey = readyKeysEqual(question.dedupeKey, key);
+        if (!sameKey && !samePrRef) continue;
+        if (samePrRef) {
+          const closedHead = typeof question.askedHead === "string" && question.askedHead.trim() ? question.askedHead.trim() : null;
+          if (closedHead) {
+            // Only re-open a closed ready PR card for a known head SHA if a strictly newer head commit landed.
+            if (normIncomingHead && normIncomingHead !== closedHead) continue;
+            if (now - closedAt >= READY_PR_HEAD_HOLD_MS) continue;
+            if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
+            continue;
+          }
+          if (holdEnded(question, now)) continue;
+          if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
+          continue;
+        }
+        if (holdEnded(question, now)) continue;
+        if (isReviewClosed(question) && incomingAskedAt !== null && incomingAskedAt > closedAt) continue;
+        if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
+        continue;
+      }
+
+      if (question.dedupeKey !== key) continue;
+      if (holdEnded(question, now)) continue;
       // A review-close of an older ask must never silence a newer agent message
       // posted strictly after the review closed the previous question.
       if (isReviewClosed(question) && incomingAskedAt !== null && incomingAskedAt > closedAt) continue;
@@ -2400,6 +2462,9 @@ export class FleetStore {
       sentAt: typeof input.sentAt === "string" && Number.isFinite(Date.parse(input.sentAt)) ? input.sentAt : nowIso,
       baselineAgentAt: typeof input.baselineAgentAt === "string" ? input.baselineAgentAt : null,
       baselineActivityAt: typeof input.baselineActivityAt === "string" ? input.baselineActivityAt : null,
+      ...(typeof input.originMessageId === "string" && input.originMessageId.trim() ? { originMessageId: input.originMessageId.trim().slice(0, 200) } : {}),
+      ...(typeof input.threadRootId === "string" && input.threadRootId.trim() ? { threadRootId: input.threadRootId.trim().slice(0, 200) } : {}),
+      ...(typeof input.originTextSnippet === "string" && input.originTextSnippet.trim() ? { originTextSnippet: clampText(redactSecrets(input.originTextSnippet.trim()), 160) } : {}),
       createdAt: nowIso
     };
     this.state.followThroughWatches = [...this.state.followThroughWatches, watch].slice(-60);

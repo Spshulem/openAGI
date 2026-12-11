@@ -122,6 +122,7 @@ import {
 } from "./integrations/g2-channel.js";
 import { DELEGATED_ENROLLMENT_CODE_TTL_MS, NodeEnrollmentCodes } from "./node-enrollment.js";
 import { MOBILE_PLATFORM, MOBILE_CAPABILITIES, boundedMobileNodeName, isMobileRouteAllowed } from "./mobile-node.js";
+import { MEDIA_ID_RE } from "./media-store.js";
 import {
   NodeReconnectManager,
   isNodeReconnectRequestRoute,
@@ -209,6 +210,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
   const workbenchClient = options.workbenchClient ?? runtime.workbench ?? new WorkbenchClient({ dataDir });
   const workbenchRoute = createWorkbenchRoute({ runtime, client: workbenchClient });
+  const mediaStore = options.mediaStore ?? runtime?.mediaStore ?? null;
   const getSupervisorChatMessages = () => (runtime.agentHost?.store ?? channels?.agentHost?.store)?.getSession?.("devices:supervisor:main")?.messages ?? [];
   const fleetRoute = createFleetRoute({
     supervisor: runtime.fleetSupervisor,
@@ -3339,7 +3341,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         } catch (error) { return sendJson(res, 400, { error: "invalid_images", message: error.message }); }
         if (requestNodeId) {
-          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId"]);
+          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId", "replyToMessageId", "threadRootId"]);
           if (!body || typeof body !== "object" || Array.isArray(body)
               || Object.keys(body).some((key) => !allowed.has(key))) {
             return sendJson(res, 400, { error: "node message contains unsupported fields" });
@@ -3349,6 +3351,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
           if (body.focusedThreadKey !== undefined && !isThreadKey(body.focusedThreadKey)) {
             return sendJson(res, 400, { error: "focusedThreadKey must be a coding thread key" });
+          }
+          if (body.replyToMessageId !== undefined && (typeof body.replyToMessageId !== "string" || !/^[\w-]{1,200}$/.test(body.replyToMessageId))) {
+            return sendJson(res, 400, { error: "replyToMessageId must be a valid message id" });
+          }
+          if (body.threadRootId !== undefined && (typeof body.threadRootId !== "string" || !/^[\w-]{1,200}$/.test(body.threadRootId))) {
+            return sendJson(res, 400, { error: "threadRootId must be a valid message id" });
           }
           // The client's own name for this turn: sending it again (after a
           // dropped stream) attaches to or replays the turn, never reruns it.
@@ -3409,9 +3417,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               ? body.focusedCardId
               : undefined;
             const safeFocusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
+            const safeReplyToMessageId = typeof body.replyToMessageId === "string" && /^[\w-]{1,200}$/.test(body.replyToMessageId)
+              ? body.replyToMessageId
+              : undefined;
+            const safeThreadRootId = typeof body.threadRootId === "string" && /^[\w-]{1,200}$/.test(body.threadRootId)
+              ? body.threadRootId
+              : undefined;
             const ownerBody = { ...body };
             delete ownerBody.requestId;
             delete ownerBody.focusedThreadKey;
+            delete ownerBody.replyToMessageId;
+            delete ownerBody.threadRootId;
             body = {
               ...ownerBody,
               sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
@@ -3419,6 +3435,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 ...body.metadata, thread: body.thread,
                 ...(safeFocusedCardId ? { focusedCardId: safeFocusedCardId } : {}),
                 ...(safeFocusedThreadKey ? { focusedThreadKey: safeFocusedThreadKey } : {}),
+                ...(safeReplyToMessageId ? { replyToMessageId: safeReplyToMessageId } : {}),
+                ...(safeThreadRootId ? { threadRootId: safeThreadRootId } : {}),
                 ...(ownerTurnId ? { requestId: ownerTurnId } : {})
               }
             };
@@ -4426,6 +4444,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           authEnabled: Boolean(authToken)
         });
       };
+      if (method === "GET" && pathname.startsWith("/api/media/")) {
+        const mediaId = pathname.slice("/api/media/".length);
+        if (!MEDIA_ID_RE.test(mediaId)) {
+          return sendJson(res, 404, { error: "media_not_found" });
+        }
+        const activeMediaStore = mediaStore ?? runtime?.mediaStore ?? null;
+        const item = activeMediaStore?.get?.(mediaId) ?? null;
+        if (!item?.buffer || !item?.meta) {
+          return sendJson(res, 404, { error: "media_not_found" });
+        }
+        res.writeHead(200, {
+          "content-type": item.meta.mimeType,
+          "cache-control": "private, max-age=86400",
+          "x-content-type-options": "nosniff",
+          etag: `"${mediaId}"`,
+          "content-length": String(item.buffer.length)
+        });
+        res.end(item.buffer);
+        return;
+      }
       if (pathname.startsWith("/coding/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const codingActor = resolveRequestActor();
@@ -5966,6 +6004,12 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
     ? body.focusedCardId
     : undefined;
   const focusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
+  const replyToMessageId = typeof body.replyToMessageId === "string" && /^[\w-]{1,200}$/.test(body.replyToMessageId)
+    ? body.replyToMessageId
+    : undefined;
+  const threadRootId = typeof body.threadRootId === "string" && /^[\w-]{1,200}$/.test(body.threadRootId)
+    ? body.threadRootId
+    : undefined;
   return {
     text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
@@ -5977,6 +6021,8 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
       sourceNodeId: requestNodeId, sourceName, thread: body.thread,
       ...(focusedCardId ? { focusedCardId } : {}),
       ...(focusedThreadKey ? { focusedThreadKey } : {}),
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(threadRootId ? { threadRootId } : {}),
       ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {})
     }
   };
@@ -6757,6 +6803,12 @@ function renderApp() {
     .msg .body table.md-table .md-align-center { text-align: center; }
     .msg .body table.md-table .md-align-right { text-align: right; }
     .msg .body hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+    .msg .md-media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
+    .msg .md-media-figure { margin: 8px 0; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); display: inline-block; max-width: 100%; }
+    .msg .md-media-grid .md-media-figure { margin: 0; display: block; }
+    .msg .md-media-link { display: block; text-decoration: none; }
+    .msg .md-media-img { display: block; max-width: 100%; max-height: 420px; width: auto; height: auto; border-radius: 6px; object-fit: contain; }
+    .msg .md-media-caption { margin-top: 5px; font-size: 12px; color: var(--muted); word-break: break-word; }
     .composer { border-top: 1px solid var(--line); padding: 12px 16px; background: var(--panel); display: flex; gap: 8px; align-items: flex-end; }
     .composer textarea {
       flex: 1; min-height: 38px; max-height: 200px; resize: none;
@@ -7358,6 +7410,23 @@ function safeLinkHref(rawUrl) {
     .replace(/&gt;/g, ">")
     .replace(/&amp;/g, "&");
   if (["/fleet", "/setup", "/?tab=coding-agents", "/?tab=memory", "/?tab=get-started", "/?tab=computer-use", "/?tab=nodes"].includes(decoded)) return escapeHtml(decoded);
+  if (/^\\/api\\/media\\/med_[a-f0-9]{16,32}$/.test(decoded)) return escapeHtml(decoded);
+  let parsed;
+  try { parsed = new URL(decoded); } catch (e) { return null; }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  return escapeHtml(parsed.href);
+}
+
+function safeMediaSrc(rawUrl) {
+  const decoded = String(rawUrl ?? "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .trim();
+  if (!decoded) return null;
+  if (/^\\/api\\/media\\/med_[a-f0-9]{16,32}$/.test(decoded)) return escapeHtml(decoded);
   let parsed;
   try { parsed = new URL(decoded); } catch (e) { return null; }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
@@ -7373,19 +7442,34 @@ function renderInlineMarkdown(input) {
     return token;
   });
 
+  // Images ![alt](url). Tokenized before emphasis/link rules so underscores in
+  // media IDs or URLs are never rewritten as italics or nested links.
+  const mediaSpans = [];
+  s = s.replace(/!\\[([^\\]]*)\\]\\(([^\\s)]+)\\)/g, (whole, alt, rawUrl) => {
+    const src = safeMediaSrc(rawUrl);
+    if (!src) return whole;
+    const token = INLINE_TOKEN_OPEN + "M" + mediaSpans.length + INLINE_TOKEN_CLOSE;
+    const caption = alt ? '<figcaption class="md-media-caption">' + alt + '</figcaption>' : "";
+    mediaSpans.push('<figure class="md-media-figure"><a class="md-media-link" href="' + src + '" target="_blank" rel="noopener noreferrer"><img class="md-media-img" src="' + src + '" alt="' + alt + '" loading="lazy"></a>' + caption + '</figure>');
+    return token;
+  });
+
   s = s.replace(/\\*\\*([^*\\n]+)\\*\\*/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~\\n]+)~~/g, "<s>$1</s>");
   s = s.replace(/(?<!\\w)\\*([^*\\n]+?)\\*(?!\\w)/g, "<em>$1</em>");
   s = s.replace(/(?<!\\w)_([^_\\n]+?)_(?!\\w)/g, "<em>$1</em>");
 
   // Links [text](url). The URL is parsed, not pattern-matched: only http(s)
-  // becomes an anchor; unsafe or malformed targets remain literal text.
+  // or safe hub media routes become an anchor; unsafe or malformed targets remain literal text.
   s = s.replace(/\\[([^\\]]+)\\]\\(([^\\s)]+)\\)/g, (whole, text, rawUrl) => {
     const href = safeLinkHref(rawUrl);
     if (!href) return whole;
     return '<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + text + '</a>';
   });
 
+  for (let i = 0; i < mediaSpans.length; i += 1) {
+    s = s.replace(INLINE_TOKEN_OPEN + "M" + i + INLINE_TOKEN_CLOSE, mediaSpans[i]);
+  }
   for (let i = 0; i < codeSpans.length; i += 1) {
     s = s.replace(INLINE_TOKEN_OPEN + i + INLINE_TOKEN_CLOSE, codeSpans[i]);
   }
@@ -8594,6 +8678,37 @@ function screenContextChip(metadata) {
     escapeHtml(where + size) + "</div>";
 }
 
+function renderMessageMedia(msg) {
+  if (!msg || msg.role !== "assistant") return "";
+  const items = Array.isArray(msg.media)
+    ? msg.media
+    : Array.isArray(msg.metadata?.media)
+      ? msg.metadata.media
+      : [];
+  if (!items.length) return "";
+  const inlineUrls = new Set();
+  const content = String(msg.content ?? "");
+  const mdImgRe = /!\\[[^\\]]*\\]\\(([^\\s)]+)\\)/g;
+  let m;
+  while ((m = mdImgRe.exec(content)) !== null) {
+    const normalized = safeMediaSrc(m[1]);
+    if (normalized) inlineUrls.add(normalized);
+  }
+  const figures = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const src = safeMediaSrc(item.url);
+    if (!src || inlineUrls.has(src)) continue;
+    inlineUrls.add(src);
+    const labelText = typeof item.label === "string" && item.label.trim()
+      ? escapeHtml(item.label.trim())
+      : (typeof item.kind === "string" && item.kind.trim() ? escapeHtml(item.kind.trim()) : "");
+    const caption = labelText ? '<figcaption class="md-media-caption">' + labelText + '</figcaption>' : "";
+    figures.push('<figure class="md-media-figure"><a class="md-media-link" href="' + src + '" target="_blank" rel="noopener noreferrer"><img class="md-media-img" src="' + src + '" alt="' + labelText + '" loading="lazy"></a>' + caption + '</figure>');
+  }
+  return figures.length ? '<div class="md-media-grid">' + figures.join("") + '</div>' : "";
+}
+
 function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
   const thread = $("thread");
   if (!thread) return;
@@ -8605,12 +8720,13 @@ function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
     : msg.role === "assistant" && msg.metadata?.model ? \`\${msg.metadata.model} · \${msg.metadata.provider ?? ""}\` : msg.role === "user" && /^browser(?:-|$)/.test(msg.from ?? "") ? "You" : msg.from ?? "";
   // Assistant replies render markdown; user messages stay literal.
   const body = msg.role === "assistant" && !runtimeApproval ? renderMarkdown(msg.content ?? "") : escapeHtml(msg.content ?? "");
+  const mediaHtml = !runtimeApproval ? renderMessageMedia(msg) : "";
   const context = msg.role === "user" ? screenContextChip(msg.metadata) : "";
   const pendingNote = pending
     ? '<div class="meta" style="margin-top:5px;">◌ Agent is still working — this request is saved.</div>'
     : "";
   const approvals = renderChatApprovals(msg);
-  div.innerHTML = \`<div class="meta">\${escapeHtml(meta)}</div>\${context}<div class="body">\${body}</div>\${approvals}\${pendingNote}\`;
+  div.innerHTML = \`<div class="meta">\${escapeHtml(meta)}</div>\${context}<div class="body">\${body}</div>\${mediaHtml}\${approvals}\${pendingNote}\`;
   if (approvals) wireChatApprovals(div);
   thread.appendChild(div);
   if (autoscroll) thread.scrollTop = thread.scrollHeight;

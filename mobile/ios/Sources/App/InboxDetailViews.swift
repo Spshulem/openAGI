@@ -210,6 +210,7 @@ struct ApprovalDetailView: View {
         guard canDecide, !isWorking, !isChecking else { return }
         isWorking = true
         defer { isWorking = false }
+        let rollback = model.markApprovalActedOptimistically(id: action.id)
         do {
             let outcome = try await model.client.approvePendingAction(id: action.id)
             // The server consumes an approval even when its tool fails. Keep
@@ -225,22 +226,23 @@ struct ApprovalDetailView: View {
             }
             await onDecided()
             if outcome.ok { dismiss() }
-        } catch { await handleDecisionError(error) }
+        } catch { await handleDecisionError(error, rollback: rollback) }
     }
 
     private func deny() async {
         guard canDecide, !isWorking, !isChecking else { return }
         isWorking = true
         defer { isWorking = false }
+        let rollback = model.markApprovalActedOptimistically(id: action.id)
         do {
             _ = try await model.client.denyPendingAction(id: action.id, reason: denyNote.isEmpty ? nil : denyNote)
             decisionConsumed = true
             await onDecided()
             dismiss()
-        } catch { await handleDecisionError(error) }
+        } catch { await handleDecisionError(error, rollback: rollback) }
     }
 
-    private func handleDecisionError(_ error: Error) async {
+    private func handleDecisionError(_ error: Error, rollback: AppModel.OptimisticApprovalRollback) async {
         resultIsError = true
         if let daemon = error as? DaemonError {
             resultMessage = ApprovalError.message(for: daemon)
@@ -250,6 +252,7 @@ struct ApprovalDetailView: View {
                 return
             }
         }
+        model.rollbackApprovalActed(rollback)
         needsStatusCheck = true
         if let daemon = error as? DaemonError, daemon == .unauthorized {
             resultMessage = ApprovalError.message(for: daemon)

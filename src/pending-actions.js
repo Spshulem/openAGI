@@ -87,17 +87,26 @@ export class PendingActionStore {
   // mode: "queue" waits for an approval surface; "chat" waits for the owner
   // to say "yes NN" in an OpenAGI chat; "owner" is a record of a call the
   // owner's own instruction ran. Every card gets a short spoken code.
-  enqueue({ toolName, args, context, summary, reason, dedupeKey, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, approvalSource = null, _reuse = true }) {
+  enqueue({ toolName, args, context, summary, reason, dedupeKey, supersedeKey = null, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, approvalSource = null, _reuse = true }) {
     const cardMode = ["queue", "chat", "owner"].includes(mode) ? mode : "queue";
     const defaultChatTtlMs = 2 * 60 * 60 * 1000;
+    const defaultFleetQueueTtlMs = 2 * 60 * 60 * 1000;
     const defaultQueueTtlMs = 7 * 24 * 60 * 60 * 1000;
     const maxTtlMs = cardMode === "queue" ? defaultQueueTtlMs : 24 * 60 * 60 * 1000;
+    const isFleetTool = typeof toolName === "string" && toolName.startsWith("fleet_");
     const effectiveTtlMs = (ttlMs === null || ttlMs === undefined)
-      ? (cardMode === "chat" ? defaultChatTtlMs : cardMode === "queue" ? defaultQueueTtlMs : null)
+      ? (cardMode === "chat"
+        ? defaultChatTtlMs
+        : cardMode === "queue"
+          ? (isFleetTool ? defaultFleetQueueTtlMs : defaultQueueTtlMs)
+          : null)
       : ttlMs;
     const boundedDedupeKey = typeof dedupeKey === "string" && dedupeKey
       ? dedupeKey.slice(0, 500)
       : cardMode === "chat" ? argsDigest(toolName, args, context?.sessionId) : null;
+    const boundedSupersedeKey = typeof supersedeKey === "string" && supersedeKey.trim()
+      ? supersedeKey.trim().slice(0, 500)
+      : null;
     if (boundedDedupeKey && _reuse) {
       const existing = this.list({ status: "pending" }).find((candidate) =>
         candidate.toolName === toolName && candidate.dedupeKey === boundedDedupeKey
@@ -125,6 +134,13 @@ export class PendingActionStore {
         return existing;
       }
     }
+    if (boundedSupersedeKey && cardMode !== "owner") {
+      for (const candidate of this.list({ status: "pending" })) {
+        if (candidate.toolName === toolName && candidate.supersedeKey === boundedSupersedeKey) {
+          this.expire(candidate.id, "superseded: replaced by a newer pending approval");
+        }
+      }
+    }
     const createdMs = this.now();
     const createdAt = new Date(createdMs).toISOString();
     const boundedTtlMs = Number.isFinite(Number(effectiveTtlMs)) && Number(effectiveTtlMs) > 0
@@ -140,6 +156,7 @@ export class PendingActionStore {
       ...(typeof autoApproveCategory === "string" && autoApproveCategory ? { autoApproveCategory: autoApproveCategory.slice(0, 60) } : {}),
       ...(cardMode === "owner" && ["automatic", "owner"].includes(approvalSource) ? { approvalSource } : {}),
       dedupeKey: boundedDedupeKey,
+      ...(boundedSupersedeKey ? { supersedeKey: boundedSupersedeKey } : {}),
       mode: cardMode,
       confirmCode: confirmCode === false ? null : this._newCode(typeof confirmCode === "string" ? confirmCode : null),
       status: "pending",

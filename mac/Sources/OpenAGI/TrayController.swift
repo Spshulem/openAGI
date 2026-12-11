@@ -33,6 +33,7 @@ struct TrayMenu: View {
   @ObservedObject var state: AppState
   @ObservedObject private var onCall = SupervisorOnCall.shared
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendBehavior = BusySendBehavior.default.rawValue
+  @AppStorage(OverlayController.enabledKey) private var quickAskEnabled = true
   // Observe CaptureSettings.shared so the Capture submenu re-renders when
   // `enabled` or `pausedUntil` flips — otherwise after Disable the label
   // stays "Disable capture" until the menu is reopened.
@@ -104,10 +105,14 @@ struct TrayMenu: View {
       fleetIDs: fleet.available ? fleet.questions.map(\.id) : [])
     if count > 0 {
       Button("● \(count) need\(count == 1 ? "s" : "") you…") {
-        // Supervisor when every item is a question that tab lists instead.
-        OverlayState.shared.selectTab(!approvals.items.isEmpty || !brief.items.isEmpty ? .tasks : fleet.tab(showing: outreach.items))
-        OverlayController.shared.show()
-        OverlayState.shared.expanded = true
+        if OverlayController.isEnabled {
+          // Supervisor when every item is a question that tab lists instead.
+          OverlayState.shared.selectTab(!approvals.items.isEmpty || !brief.items.isEmpty ? .tasks : fleet.tab(showing: outreach.items))
+          OverlayController.shared.show()
+          OverlayState.shared.expanded = true
+        } else {
+          SupervisorWindowController.shared.show()
+        }
       }
       Divider()
     }
@@ -339,8 +344,11 @@ struct TrayMenu: View {
       }
       Button("Quick Ask  ⌥Space") { OverlayController.shared.toggle() }
       Toggle("Enable Quick Ask", isOn: Binding(
-        get: { OverlayController.isEnabled },
-        set: { OverlayController.setEnabled($0) }
+        get: { quickAskEnabled },
+        set: { newValue in
+          quickAskEnabled = newValue
+          OverlayController.setEnabled(newValue)
+        }
       ))
       Toggle("Show in Dock", isOn: Binding(
         get: { state.showsInDock },

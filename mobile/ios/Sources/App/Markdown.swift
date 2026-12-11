@@ -35,6 +35,8 @@ public enum MarkdownBlock: Equatable, Sendable {
     case thematicBreak
     case table(headers: [String], rows: [[String]])
     case codeBlock(language: String?, code: String)
+    case image(InlineVisualItem)
+    case mediaGallery([InlineVisualItem])
 }
 
 public enum MarkdownParser {
@@ -48,6 +50,19 @@ public enum MarkdownParser {
         var bulletItems: [MarkdownListItem] = []
         var orderedItems: [String] = []
         var listIsOrdered = false
+        var pendingImages: [InlineVisualItem] = []
+        var pendingListImages: [InlineVisualItem] = []
+
+        func flushImages() {
+            guard !pendingImages.isEmpty else { return }
+            let paired = InlineVisualItem.pairConsecutive(pendingImages)
+            if paired.count == 1 {
+                blocks.append(.image(paired[0]))
+            } else {
+                blocks.append(.mediaGallery(paired))
+            }
+            pendingImages.removeAll()
+        }
 
         func flushParagraph() {
             guard !paragraphLines.isEmpty else { return }
@@ -57,17 +72,24 @@ public enum MarkdownParser {
         }
         func flushList() {
             if listIsOrdered {
-                guard !orderedItems.isEmpty else { return }
-                blocks.append(.numberedList(orderedItems))
-                orderedItems.removeAll()
-            } else {
-                guard !bulletItems.isEmpty else { return }
-                if bulletItems.contains(where: { $0.depth > 0 }) {
-                    blocks.append(.nestedBulletList(bulletItems))
-                } else {
-                    blocks.append(.bulletList(bulletItems.map(\.text)))
+                if !orderedItems.isEmpty {
+                    blocks.append(.numberedList(orderedItems))
+                    orderedItems.removeAll()
                 }
-                bulletItems.removeAll()
+            } else {
+                if !bulletItems.isEmpty {
+                    if bulletItems.contains(where: { $0.depth > 0 }) {
+                        blocks.append(.nestedBulletList(bulletItems))
+                    } else {
+                        blocks.append(.bulletList(bulletItems.map(\.text)))
+                    }
+                    bulletItems.removeAll()
+                }
+            }
+            if !pendingListImages.isEmpty {
+                pendingImages.append(contentsOf: pendingListImages)
+                pendingListImages.removeAll()
+                flushImages()
             }
         }
 
@@ -79,6 +101,7 @@ public enum MarkdownParser {
             if line.hasPrefix("```") {
                 flushParagraph()
                 flushList()
+                flushImages()
                 let language = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                 var codeLines: [String] = []
                 index += 1
@@ -94,6 +117,7 @@ public enum MarkdownParser {
             if let parsedTable = parseTable(from: lines, startIndex: index) {
                 flushParagraph()
                 flushList()
+                flushImages()
                 blocks.append(.table(headers: parsedTable.headers, rows: parsedTable.rows))
                 index = parsedTable.nextIndex
                 continue
@@ -102,6 +126,7 @@ public enum MarkdownParser {
             if let heading = headingText(line) {
                 flushParagraph()
                 flushList()
+                flushImages()
                 blocks.append(.heading(level: heading.level, text: heading.text))
                 index += 1
                 continue
@@ -110,6 +135,7 @@ public enum MarkdownParser {
             if isThematicBreak(line) {
                 flushParagraph()
                 flushList()
+                flushImages()
                 blocks.append(.thematicBreak)
                 index += 1
                 continue
@@ -118,6 +144,7 @@ public enum MarkdownParser {
             if line.hasPrefix(">") {
                 flushParagraph()
                 flushList()
+                flushImages()
                 var quoteLines: [String] = []
                 while index < lines.count {
                     let trimmedQuote = lines[index].trimmingCharacters(in: .whitespaces)
@@ -134,20 +161,46 @@ public enum MarkdownParser {
                 continue
             }
 
+            if let standaloneImages = parseStandaloneImageLine(line) {
+                flushParagraph()
+                flushList()
+                pendingImages.append(contentsOf: standaloneImages)
+                index += 1
+                continue
+            }
+
             if let item = bulletItem(rawLine) {
                 flushParagraph()
+                flushImages()
                 if listIsOrdered { flushList() }
                 listIsOrdered = false
-                bulletItems.append(item)
+                let extracted = extractInlineImages(from: item.text)
+                if !extracted.images.isEmpty {
+                    if !extracted.cleanedText.isEmpty {
+                        bulletItems.append(MarkdownListItem(depth: item.depth, text: extracted.cleanedText))
+                    }
+                    pendingListImages.append(contentsOf: extracted.images)
+                } else {
+                    bulletItems.append(item)
+                }
                 index += 1
                 continue
             }
 
             if let item = numberedItemText(line) {
                 flushParagraph()
+                flushImages()
                 if !listIsOrdered { flushList() }
                 listIsOrdered = true
-                orderedItems.append(item)
+                let extracted = extractInlineImages(from: item)
+                if !extracted.images.isEmpty {
+                    if !extracted.cleanedText.isEmpty {
+                        orderedItems.append(extracted.cleanedText)
+                    }
+                    pendingListImages.append(contentsOf: extracted.images)
+                } else {
+                    orderedItems.append(item)
+                }
                 index += 1
                 continue
             }
@@ -155,17 +208,118 @@ public enum MarkdownParser {
             if line.isEmpty {
                 flushParagraph()
                 flushList()
+                if !pendingImages.isEmpty && !nextNonEmptyLineIsImage(lines, after: index) {
+                    flushImages()
+                }
                 index += 1
                 continue
             }
 
             flushList()
-            paragraphLines.append(line)
+            flushImages()
+            let extracted = extractInlineImages(from: line)
+            if !extracted.images.isEmpty {
+                if !extracted.cleanedText.isEmpty {
+                    paragraphLines.append(extracted.cleanedText)
+                }
+                flushParagraph()
+                pendingImages.append(contentsOf: extracted.images)
+            } else {
+                paragraphLines.append(line)
+            }
             index += 1
         }
         flushParagraph()
         flushList()
+        flushImages()
         return blocks
+    }
+
+    private static func isValidImageURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("/api/media/") { return true }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            return false
+        }
+        return true
+    }
+
+    private static func parseStandaloneImageLine(_ line: String) -> [InlineVisualItem]? {
+        guard line.contains("!["), line.contains("](") else { return nil }
+        let extracted = extractInlineImages(from: line)
+        guard !extracted.images.isEmpty, extracted.cleanedText.isEmpty else { return nil }
+        return extracted.images
+    }
+
+    private static func nextNonEmptyLineIsImage(_ lines: [String], after index: Int) -> Bool {
+        var lookahead = index + 1
+        while lookahead < lines.count {
+            let trimmed = lines[lookahead].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                lookahead += 1
+                continue
+            }
+            return parseStandaloneImageLine(trimmed) != nil
+        }
+        return false
+    }
+
+    private static func extractInlineImages(from text: String) -> (cleanedText: String, images: [InlineVisualItem]) {
+        guard text.contains("!["), text.contains("]("),
+              let regex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#) else {
+            return (text, [])
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return (text, []) }
+
+        var images: [InlineVisualItem] = []
+        var rangesToRemove: [NSRange] = []
+        for match in matches {
+            let altRange = match.range(at: 1)
+            let urlRange = match.range(at: 2)
+            guard urlRange.location != NSNotFound else { continue }
+            let rawURL = ns.substring(with: urlRange).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidImageURL(rawURL) else { continue }
+            let rawAlt = altRange.location != NSNotFound
+                ? ns.substring(with: altRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let label: String? = rawAlt.isEmpty ? nil : rawAlt
+            images.append(InlineVisualItem(url: rawURL, label: label))
+            rangesToRemove.append(match.range(at: 0))
+        }
+        guard !images.isEmpty else { return (text, []) }
+
+        let mutable = NSMutableString(string: text)
+        for range in rangesToRemove.reversed() {
+            mutable.replaceCharacters(in: range, with: " ")
+        }
+        let cleaned = (mutable as String)
+            .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, images)
+    }
+
+    public static func extractImageURLs(from text: String) -> Set<String> {
+        guard text.contains("!["), text.contains("](") else { return [] }
+        var urls: Set<String> = []
+        for block in parse(text) {
+            switch block {
+            case let .image(item):
+                urls.insert(item.normalizedURLKey)
+            case let .mediaGallery(items):
+                for item in items {
+                    urls.insert(item.normalizedURLKey)
+                }
+            default:
+                break
+            }
+        }
+        return urls
     }
 
     private static func isThematicBreak(_ line: String) -> Bool {
@@ -521,6 +675,10 @@ struct MarkdownContent: View {
             )
         case .codeBlock(_, let code):
             CodeBlockView(code: code)
+        case .image(let item):
+            InlineVisualGalleryView(items: [item])
+        case .mediaGallery(let items):
+            InlineVisualGalleryView(items: items)
         }
     }
 

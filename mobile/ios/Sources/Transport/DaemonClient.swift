@@ -1240,6 +1240,43 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetPortfolio.self, from: data)
     }
 
+    public func fetchBriefSchedule() async throws -> BriefScheduleConfig {
+        var request = try authorizedRequest(path: "/fleet/api/brief-schedule", method: "GET")
+        request.timeoutInterval = 20
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(BriefScheduleConfig.self, from: data)
+    }
+
+    public func updateBriefSchedule(_ config: BriefScheduleConfig) async throws -> BriefScheduleConfig {
+        let slotPayloads: [[String: Any]] = config.slots.map { slot in
+            [
+                "id": slot.id,
+                "dailyAt": slot.dailyAt,
+                "enabled": slot.enabled
+            ]
+        }
+        let body: [String: Any] = [
+            "enabled": config.enabled,
+            "timezone": config.timezone,
+            "slots": slotPayloads
+        ]
+        var request = try authorizedRequest(path: "/fleet/api/brief-schedule", method: "PUT")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(BriefScheduleConfig.self, from: data)
+    }
+
+    public func runBriefNow(slotId: String) async throws -> BriefScheduleRunResponse {
+        var request = try authorizedRequest(path: "/fleet/api/brief-schedule/run", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["slotId": slotId])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(BriefScheduleRunResponse.self, from: data)
+    }
+
     public func fleetRequests(limit: Int = 250, status: String? = nil) async throws -> FleetOwnerRequestsSnapshot {
         var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 300)))]
         if let status, !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

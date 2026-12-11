@@ -506,8 +506,8 @@ test("Mac Quick Ask owns a durable inline approval surface", () => {
   assert.match(approvals, /path: "\/pending-actions\?status=pending"/);
   assert.match(approvals, /path: "\/pending-actions\/\\\(id\)\/\\\(decision\)"/);
   assert.match(approvals, /refreshGeneration &\+= 1[\s\S]{0,180}let generation = refreshGeneration/);
-  assert.match(approvals, /guard generation == refreshGeneration else \{ return \}[\s\S]{0,100}items = decoded\.actions/);
-  assert.match(approvals, /terminalDecisionError\(statusCode: http\.statusCode, data: data\)[\s\S]{0,500}items\.removeAll/);
+  assert.match(approvals, /guard generation == refreshGeneration else \{ return \}[\s\S]{0,450}items = Self\.filterUnacted\(/);
+  assert.match(approvals, /items\.removeAll \{ \$0\.id == id \}[\s\S]{0,1600}terminalDecisionError\(statusCode: http\.statusCode, data: data\)/);
   assert.match(approvals, /sourceSessionId = try c\.decodeIfPresent\(Context\.self, forKey: \.context\)\?\.sessionId/);
   assert.match(approvals, /lastChatSessionId = terminal\.chatSessionId \?\? lastChatSessionId/);
   assert.match(approvals, /let isComputerUseApproval = Self\.isComputerUseApproval/);
@@ -525,7 +525,12 @@ test("Mac Quick Ask owns a durable inline approval surface", () => {
   assert.match(overlay, /ForEach\(approvals\.items\)[\s\S]{0,500}\.frame\(maxHeight: 230\)/);
   assert.match(overlay, /Open all approvals in main app/);
   assert.match(overlay, /(await|async let \w+: Void =) approvals\.refresh\(\)/);
-  assert.match(appState, /if event == "pending-action"[\s\S]{0,700}PendingApprovalConsumer\.shared\.refresh\(\)[\s\S]{0,300}OverlayState\.shared\.expanded = true/);
+  assert.match(appState, /if event == "pending-action"[\s\S]{0,700}PendingApprovalConsumer\.shared\.refresh\(\)/);
+  assert.doesNotMatch(
+    appState.match(/if event == "pending-action"[\s\S]{0,700}/)?.[0] ?? "",
+    /OverlayController\.shared\.show\(\)|OverlayState\.shared\.expanded = true/,
+    "pending-action SSE must not force-open Quick Ask uninvited"
+  );
   assert.match(appState, /if event == "pending-action-resolved"[\s\S]{0,160}PendingApprovalConsumer\.shared\.refresh\(\)/);
 });
 

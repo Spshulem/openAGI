@@ -149,7 +149,7 @@ struct FleetDetailScreen: View {
         isBusy: busy,
         onSubmit: { answer in
           inlineAnswerDraft = nil
-          Task { await fleet.answer(question, option: answer) }
+          Task { await fleet.submitCustomAnswer(question, text: answer) }
         },
         onCancel: {
           inlineAnswerDraft = nil

@@ -94,6 +94,92 @@ enum WorkspaceChannel: Hashable {
       return false
     }
   }
+
+  /// Crisp destination label shown on the top breadcrumb Back button (e.g. `← Projects`, `← Supervisor`, `← Back`).
+  var backDestinationLabel: String {
+    switch self {
+    case .general: return "Supervisor"
+    case .needsYou: return "Needs You"
+    case .projects: return "Projects"
+    case .tasks: return "Tasks"
+    case .sessions: return "Sessions"
+    case .codingWorkspace: return "Coding"
+    case .activity: return "Activity"
+    case .hosts: return "Hosts"
+    case .schedules: return "Schedules"
+    case let .project(name): return "#\(name)"
+    case let .subchannel(project, _): return "#\(project)"
+    case .agentChat: return "Back"
+    }
+  }
+}
+
+/// Pure MRU persistence & fallback resolution for the collapsible `Recents` sidebar section.
+enum SidebarRecentSessionsHelper {
+  static func parseKeys(_ raw: String, limit: Int = 8) -> [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for part in raw.split(separator: "|") {
+      let key = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !key.isEmpty, seen.insert(key).inserted else { continue }
+      out.append(key)
+      if out.count >= limit { break }
+    }
+    return out
+  }
+
+  static func serializeKeys(_ keys: [String], limit: Int = 8) -> String {
+    var seen = Set<String>()
+    var deduped: [String] = []
+    for raw in keys {
+      let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !key.isEmpty, seen.insert(key).inserted else { continue }
+      deduped.append(key)
+      if deduped.count >= limit { break }
+    }
+    return deduped.joined(separator: "|")
+  }
+
+  static func recordVisit(_ threadKey: String, into raw: String, limit: Int = 8) -> String {
+    let clean = threadKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty else { return raw }
+    let existing = parseKeys(raw, limit: limit).filter { $0 != clean }
+    return serializeKeys([clean] + existing, limit: limit)
+  }
+
+  static func resolveRecents(
+    mruKeys: [String],
+    briefs: [SupervisorSessionBrief],
+    limit: Int = 6
+  ) -> [SupervisorSessionBrief] {
+    guard limit > 0, !briefs.isEmpty else { return [] }
+    let byId = Dictionary(briefs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var seen = Set<String>()
+    var out: [SupervisorSessionBrief] = []
+
+    for key in mruKeys {
+      guard out.count < limit, let brief = byId[key], seen.insert(brief.id).inserted else { continue }
+      out.append(brief)
+    }
+
+    if out.count < limit {
+      let fallback = briefs
+        .filter { !seen.contains($0.id) }
+        .sorted { lhs, rhs in
+          let lISO = lhs.lastActivityISO ?? ""
+          let rISO = rhs.lastActivityISO ?? ""
+          if lISO != rISO { return lISO > rISO }
+          return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+      for brief in fallback {
+        guard out.count < limit else { break }
+        if seen.insert(brief.id).inserted {
+          out.append(brief)
+        }
+      }
+    }
+    return out
+  }
 }
 
 enum WorkspaceComposerMode: String, CaseIterable, Identifiable {
@@ -236,6 +322,9 @@ struct SupervisorWorkspaceView: View {
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
   @AppStorage(SharedSupervisorClient.parallelDefaultKey) private var parallelDefault = true
   @AppStorage("workspace.pinnedAgentKeys") private var pinnedAgentKeysRaw = ""
+  @AppStorage("workspace.sidebarPinnedCollapsed") private var sidebarPinnedCollapsed = false
+  @AppStorage("workspace.sidebarRecentsCollapsed") private var sidebarRecentsCollapsed = false
+  @AppStorage("workspace.recentSessionKeys") private var recentSessionKeysRaw = ""
   @AppStorage("workspace.sidebarGroupMode") private var sidebarGroupModeRaw = "status"
   @AppStorage("workspace.showEmptyProjects") private var showEmptyProjects = false
   @ObservedObject private var fleet = FleetConsumer.shared
@@ -275,11 +364,16 @@ struct SupervisorWorkspaceView: View {
   @State private var threadReplyImages: [String: [WorkspaceImageAttachment]] = [:]
   @State private var threadReplyQueues: [String: [QueuedSupervisorMessage]] = [:]
   @State private var threadReplyBusy: Set<String> = []
+  @State private var threadReplyTasks: [String: Task<Void, Never>] = [:]
+  @State private var threadReplyTaskTokens: [String: UUID] = [:]
   @State private var threadReplyFeedback: [String: FleetNote] = [:]
   @State private var optimisticAgentMessages: [String: [OptimisticAgentMessage]] = [:]
   @State private var lastAgentSendAt: [String: Date] = [:]
   @State private var threadAttachPopoverSlot: String? = nil
   @FocusState private var focusedThreadSlot: String?
+  @State private var focusedThreadRootID: String? = nil
+  @State private var threadOverlayComposerText: String = ""
+  @FocusState private var threadOverlayComposerFocused: Bool
 
   @State private var showNewSessionCreator = false
   @State private var newSessionWorkspace = ""
@@ -306,6 +400,8 @@ struct SupervisorWorkspaceView: View {
   @State private var rightRailInspectedProjectId: String? = nil
   @State private var selectedBoardProjectId: String? = nil
   @State private var previousChannelWasProjects: Bool = false
+  @State private var channelHistory: [WorkspaceChannel] = []
+  @State private var isNavigatingBack: Bool = false
   @State private var selectedTaskStateFilter: SupervisorBoardTaskState = .all
   @State private var activeLabelFilters: Set<String> = []
   @State private var composerMode: WorkspaceComposerMode = .chat
@@ -975,6 +1071,7 @@ struct SupervisorWorkspaceView: View {
       }
     }
     .background(appearance.canvas)
+    .environment(\.hubMediaAuth, supervisor.mediaAuthContext)
     .ignoresSafeArea(.container, edges: .top)
     .task {
       syncPinnedDetailKeys()
@@ -1019,7 +1116,9 @@ struct SupervisorWorkspaceView: View {
         portfolio: fleet.portfolio,
         hierarchyProjects: fleet.hierarchyProjects,
         threads: fleet.threads,
-        questions: fleet.questions
+        questions: fleet.questions,
+        liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
+        actedQuestionIDs: fleet.activeActedQuestionIDs
       ).summary
     }
     .onChange(of: waitingTotal) { _, count in
@@ -1031,6 +1130,19 @@ struct SupervisorWorkspaceView: View {
     .onChange(of: activeChannel) { oldChannel, nextChannel in
       dictation.stop()
       syncPinnedDetailKeys()
+      if isNavigatingBack {
+        isNavigatingBack = false
+      } else if oldChannel != nextChannel {
+        if channelHistory.last != oldChannel {
+          channelHistory.append(oldChannel)
+          if channelHistory.count > 20 {
+            channelHistory.removeFirst(channelHistory.count - 20)
+          }
+        }
+      }
+      if case let .agentChat(key) = nextChannel {
+        recentSessionKeysRaw = SidebarRecentSessionsHelper.recordVisit(key, into: recentSessionKeysRaw, limit: 8)
+      }
       if oldChannel == .projects {
         switch nextChannel {
         case .project, .subchannel, .agentChat:
@@ -1045,6 +1157,11 @@ struct SupervisorWorkspaceView: View {
         case .project, .subchannel, .agentChat:
           break
         }
+      }
+    }
+    .onChange(of: supervisor.messages.last?.id) { _, _ in
+      if let last = supervisor.messages.last, last.isFailedTurn || last.isBudgetError {
+        Task { await supervisor.fetchBudgetStatus() }
       }
     }
     .onChange(of: nav.requestedQuestionID, initial: true) { _, id in
@@ -1146,15 +1263,25 @@ struct SupervisorWorkspaceView: View {
     case .hosts: return "nav:hosts"
     case .schedules: return "nav:schedules"
     case let .project(name):
-      if pinnedSidebarProjects.contains(where: { projectName(for: $0).caseInsensitiveCompare(name) == .orderedSame }) {
+      if !sidebarPinnedCollapsed,
+         pinnedSidebarProjects.contains(where: { projectName(for: $0).caseInsensitiveCompare(name) == .orderedSame }) {
         return "pinned-project:\(name.lowercased())"
       }
       return "project:\(name.lowercased())"
     case let .subchannel(project, subchannel):
       return "subchannel:\(project.lowercased()):\(subchannel.lowercased())"
     case let .agentChat(threadKey):
-      if pinnedAndActiveSidebarSessions.contains(where: { $0.id == threadKey }) {
+      if !sidebarPinnedCollapsed,
+         pinnedAndActiveSidebarSessions.contains(where: { $0.id == threadKey }) {
         return "pinned-session:\(threadKey)"
+      }
+      if !sidebarRecentsCollapsed,
+         SidebarRecentSessionsHelper.resolveRecents(
+           mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
+           briefs: sessionBriefs,
+           limit: 6
+         ).contains(where: { $0.id == threadKey }) {
+        return "recent-session:\(threadKey)"
       }
       return "session:\(threadKey)"
     }
@@ -1230,6 +1357,11 @@ struct SupervisorWorkspaceView: View {
         pinnedKeys: pinnedAgentKeys,
         openQuestionThreadKeys: cachedOpenKeys,
         limit: 8
+      )
+      let cachedRecentSessions = SidebarRecentSessionsHelper.resolveRecents(
+        mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
+        briefs: cachedBriefs,
+        limit: 6
       )
 
       ScrollView(.vertical, showsIndicators: false) {
@@ -1364,43 +1496,111 @@ struct SupervisorWorkspaceView: View {
               .padding(.bottom, 6)
 
             let pinnedTotal = cachedPinnedProjects.count + cachedPinnedSessions.count
-            HStack {
-              Text("Pinned")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(appearance.muted)
-              Spacer()
-              Text("\(pinnedTotal)")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(appearance.muted)
+            Button {
+              withAnimation(.easeOut(duration: 0.14)) {
+                sidebarPinnedCollapsed.toggle()
+              }
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: sidebarPinnedCollapsed ? "chevron.right" : "chevron.down")
+                  .font(.system(size: 8.5, weight: .semibold))
+                  .foregroundStyle(appearance.muted)
+                  .frame(width: 10, alignment: .center)
+                Text("Pinned")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(appearance.muted)
+                Spacer()
+                Text("\(pinnedTotal)")
+                  .font(.system(size: 11).monospacedDigit())
+                  .foregroundStyle(appearance.muted)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .contentShape(Rectangle())
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 5)
+            .buttonStyle(.plain)
+            .padding(.bottom, sidebarPinnedCollapsed ? 2 : 5)
+            .help(sidebarPinnedCollapsed ? "Expand Pinned section" : "Collapse Pinned section")
 
-            LazyVStack(alignment: .leading, spacing: 3) {
-              ForEach(cachedPinnedProjects) { summary in
-                let projName = projectName(for: summary)
-                let isSelected = activeSidebarRowID == "pinned-project:\(projName.lowercased())"
-                WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
-                  nav.selectedChannel = .project(projName)
-                } content: {
-                  sidebarPinnedProjectRow(summary, projectName: projName, isActive: isSelected)
+            if !sidebarPinnedCollapsed {
+              LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(cachedPinnedProjects) { summary in
+                  let projName = projectName(for: summary)
+                  let isSelected = activeSidebarRowID == "pinned-project:\(projName.lowercased())"
+                  WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
+                    nav.selectedChannel = .project(projName)
+                  } content: {
+                    sidebarPinnedProjectRow(summary, projectName: projName, isActive: isSelected)
+                  }
+                  .contextMenu {
+                    Button("Unpin Project", systemImage: "pin.slash") {
+                      Task { _ = await fleet.upsertProject(name: projName, pinned: false) }
+                    }
+                  }
                 }
-                .contextMenu {
-                  Button("Unpin Project", systemImage: "pin.slash") {
-                    Task { _ = await fleet.upsertProject(name: projName, pinned: false) }
+
+                ForEach(cachedPinnedSessions) { session in
+                  let isSelected = activeSidebarRowID == "pinned-session:\(session.id)"
+                  WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
+                    nav.selectedChannel = .agentChat(session.id)
+                  } content: {
+                    sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
+                  }
+                  .contextMenu {
+                    agentRowContextMenu(session)
                   }
                 }
               }
+            }
+          }
 
-              ForEach(cachedPinnedSessions) { session in
-                let isSelected = activeSidebarRowID == "pinned-session:\(session.id)"
-                WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
-                  nav.selectedChannel = .agentChat(session.id)
-                } content: {
-                  sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
-                }
-                .contextMenu {
-                  agentRowContextMenu(session)
+          // Collapsible Recents Section (up to 6 recently opened or active coding sessions)
+          if !cachedRecentSessions.isEmpty {
+            Rectangle()
+              .fill(appearance.edge)
+              .frame(height: 0.5)
+              .padding(.horizontal, 6)
+              .padding(.top, 10)
+              .padding(.bottom, 6)
+
+            Button {
+              withAnimation(.easeOut(duration: 0.14)) {
+                sidebarRecentsCollapsed.toggle()
+              }
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: sidebarRecentsCollapsed ? "chevron.right" : "chevron.down")
+                  .font(.system(size: 8.5, weight: .semibold))
+                  .foregroundStyle(appearance.muted)
+                  .frame(width: 10, alignment: .center)
+                Text("Recents")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(appearance.muted)
+                Spacer()
+                Text("\(cachedRecentSessions.count)")
+                  .font(.system(size: 11).monospacedDigit())
+                  .foregroundStyle(appearance.muted)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, sidebarRecentsCollapsed ? 2 : 5)
+            .help(sidebarRecentsCollapsed ? "Expand Recents section" : "Collapse Recents section")
+
+            if !sidebarRecentsCollapsed {
+              LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(cachedRecentSessions) { session in
+                  let isSelected = activeSidebarRowID == "recent-session:\(session.id)"
+                  WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
+                    nav.selectedChannel = .agentChat(session.id)
+                  } content: {
+                    sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
+                  }
+                  .contextMenu {
+                    agentRowContextMenu(session)
+                  }
                 }
               }
             }
@@ -2638,6 +2838,12 @@ struct SupervisorWorkspaceView: View {
               guard let messageId, activeChannel == .general else { return }
               performSupervisorMessageJump(messageId, proxy: proxy)
             }
+            .overlay {
+              if activeChannel == .general, let rootId = focusedThreadRootID {
+                focusedThreadOverlay(rootId: rootId)
+                  .transition(.opacity.combined(with: .scale(scale: 0.97)))
+              }
+            }
           }
         }
       }
@@ -2680,8 +2886,12 @@ struct SupervisorWorkspaceView: View {
           let parallelCount = supervisor.hubParallelRunning.count
           Text(
             parallelCount > 0
-              ? "\(activeWatchCount) active · \(parallelCount) parallel"
-              : (waitingTotal > 0 ? "\(activeWatchCount) active · \(waitingTotal) waiting" : "\(activeWatchCount) active")
+              ? (waitingTotal > 0
+                ? "Fleet: \(activeWatchCount) running · \(waitingTotal) need you · \(parallelCount) parallel"
+                : "Fleet: \(activeWatchCount) running · \(parallelCount) parallel")
+              : (waitingTotal > 0
+                ? "Fleet: \(activeWatchCount) running · \(waitingTotal) need you"
+                : "Fleet: \(activeWatchCount) running")
           )
           .font(.system(size: 11.5, weight: .medium))
           .lineLimit(1)
@@ -2767,7 +2977,9 @@ struct SupervisorWorkspaceView: View {
               portfolio: fleet.portfolio,
               hierarchyProjects: fleet.hierarchyProjects,
               threads: fleet.threads,
-              questions: fleet.questions
+              questions: fleet.questions,
+              liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
+              actedQuestionIDs: fleet.activeActedQuestionIDs
             ).items.first?.id
             selectedBoardProjectId = selectedBoardProjectId ?? firstProj
             isInspectorOpen = true
@@ -2799,8 +3011,8 @@ struct SupervisorWorkspaceView: View {
       let sessionTitle = agentDisplayName(for: threadKey)
       let branchOrHost = detail?.branch ?? displayHostLabel(thread?.host ?? brief?.host)
       HStack(spacing: 6) {
-        if previousChannelWasProjects {
-          backToProjectsBreadcrumbButton
+        if !channelHistory.isEmpty || previousChannelWasProjects {
+          backBreadcrumbButton
         }
         if let projectLabel {
           Button {
@@ -2848,8 +3060,8 @@ struct SupervisorWorkspaceView: View {
     case let .project(name):
       let count = SupervisorChannelGrouping.filterSessions(sessionBriefs, project: name).count
       HStack(spacing: 6) {
-        if previousChannelWasProjects {
-          backToProjectsBreadcrumbButton
+        if !channelHistory.isEmpty || previousChannelWasProjects {
+          backBreadcrumbButton
         }
         Text("#")
           .font(.system(size: 12.5, design: .monospaced))
@@ -2866,8 +3078,8 @@ struct SupervisorWorkspaceView: View {
     case let .subchannel(project, sub):
       let leaf = sub.split(separator: "/").dropFirst().joined(separator: "/")
       HStack(spacing: 6) {
-        if previousChannelWasProjects {
-          backToProjectsBreadcrumbButton
+        if !channelHistory.isEmpty || previousChannelWasProjects {
+          backBreadcrumbButton
         }
         Button {
           nav.selectedChannel = .project(project)
@@ -2904,16 +3116,18 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
-  private var backToProjectsBreadcrumbButton: some View {
-    Button {
-      previousChannelWasProjects = false
-      nav.selectedChannel = .projects
+  private var backBreadcrumbButton: some View {
+    let targetChannel: WorkspaceChannel? = channelHistory.last ?? (previousChannelWasProjects ? .projects : nil)
+    let labelText = targetChannel?.backDestinationLabel ?? "Back"
+    return Button {
+      navigateBack()
     } label: {
       HStack(spacing: 4) {
         Image(systemName: "chevron.left")
           .font(.system(size: 9.5, weight: .semibold))
-        Text("Projects")
+        Text(labelText)
           .font(.system(size: 11.5, weight: .medium))
+          .lineLimit(1)
       }
       .foregroundStyle(appearance.inkSecondary)
       .padding(.horizontal, 8)
@@ -2924,7 +3138,20 @@ struct SupervisorWorkspaceView: View {
     }
     .buttonStyle(.plain)
     .fixedSize(horizontal: true, vertical: false)
-    .help("Back to Projects Status Board")
+    .help("Back to \(labelText)")
+  }
+
+  private func navigateBack() {
+    if let prev = channelHistory.popLast() {
+      isNavigatingBack = true
+      if prev == .projects {
+        previousChannelWasProjects = false
+      }
+      nav.selectedChannel = prev
+    } else if previousChannelWasProjects {
+      previousChannelWasProjects = false
+      nav.selectedChannel = .projects
+    }
   }
 
   private func sendSupervisorMessageAboutProject(projectName: String, text: String) {
@@ -2956,7 +3183,9 @@ struct SupervisorWorkspaceView: View {
       portfolio: fleet.portfolio,
       hierarchyProjects: fleet.hierarchyProjects,
       threads: fleet.threads,
-      questions: fleet.questions
+      questions: fleet.questions,
+      liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
+      actedQuestionIDs: fleet.activeActedQuestionIDs
     ).items.first { $0.id == projId }
   }
 
@@ -3407,52 +3636,6 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private var generalStage: some View {
-    let latestHitBudget = (supervisor.messages.last?.role == "assistant"
-      && ((supervisor.messages.last?.text.localizedCaseInsensitiveContains("daily budget exceeded") ?? false)
-          || (supervisor.messages.last?.text.localizedCaseInsensitiveContains("daily budget reached") ?? false)))
-      || (supervisor.lastError?.localizedCaseInsensitiveContains("daily budget") ?? false)
-    if supervisor.budgetStatus?.isExceeded == true || latestHitBudget {
-      HStack(spacing: WorkspaceTheme.Spacing.x3) {
-        Image(systemName: "dollarsign.circle.fill")
-          .foregroundStyle(WorkspaceTheme.alert)
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Daily budget limit reached")
-            .font(WorkspaceTheme.Typography.secondary.weight(.semibold))
-            .foregroundStyle(WorkspaceTheme.ink)
-          if let b = supervisor.budgetStatus {
-            Text(String(format: "Spent $%.2f of $%.2f today. Add room for today or raise your daily limit.", b.spentUsd, b.effectiveLimit))
-              .font(WorkspaceTheme.Typography.caption)
-              .foregroundStyle(WorkspaceTheme.muted)
-          } else {
-            Text("Add budget for today or raise your daily limit to continue.")
-              .font(WorkspaceTheme.Typography.caption)
-              .foregroundStyle(WorkspaceTheme.muted)
-          }
-        }
-        Spacer()
-        WorkspaceActionButton(prominent: true, small: true) {
-          Task { _ = await supervisor.updateBudget(addUsdToday: 10) }
-        } label: {
-          Text("+$10 Today")
-        }
-        .disabled(supervisor.isUpdatingBudget)
-        WorkspaceActionButton(prominent: false, small: true) {
-          Task { _ = await supervisor.updateBudget(addUsdToday: 25) }
-        } label: {
-          Text("+$25 Today")
-        }
-        .disabled(supervisor.isUpdatingBudget)
-        WorkspaceActionButton(prominent: false, small: true) {
-          Task { _ = await supervisor.updateBudget(dailyUsdLimit: 50) }
-        } label: {
-          Text("Set $50/day")
-        }
-        .disabled(supervisor.isUpdatingBudget)
-      }
-      .padding(WorkspaceTheme.Spacing.x3)
-      .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
-    }
-
     if waitingTotal > 0 {
       HStack(spacing: WorkspaceTheme.Spacing.x3) {
         Image(systemName: "bell.badge.fill")
@@ -3591,13 +3774,22 @@ struct SupervisorWorkspaceView: View {
         WorkspaceActionButton(small: true) {
           Task { await approvals.dismissAll() }
         } label: {
-          Text("Dismiss all")
+          if approvals.isDismissingAll {
+            HStack(spacing: 5) {
+              ProgressView().controlSize(.mini)
+              Text("Dismissing…")
+            }
+          } else {
+            Text("Dismiss all")
+          }
         }
+        .disabled(approvals.isDismissingAll || filteredApprovals.isEmpty)
       }
 
       WorkspaceRowGroup {
         ForEach(Array(filteredApprovals.enumerated()), id: \.element.id) { idx, item in
           if idx > 0 { WorkspaceHairline() }
+          let isRowBusy = approvals.inFlight.contains(item.id) || approvals.isDismissingAll
           HStack(alignment: .center, spacing: WorkspaceTheme.Spacing.x3) {
             VStack(alignment: .leading, spacing: 2) {
               Text(item.summary)
@@ -3608,16 +3800,22 @@ struct SupervisorWorkspaceView: View {
                 .foregroundStyle(WorkspaceTheme.muted)
             }
             Spacer()
+            if isRowBusy {
+              ProgressView()
+                .controlSize(.mini)
+            }
             WorkspaceActionButton(small: true) {
               Task { await approvals.deny(item.id) }
             } label: {
               Text("Deny")
             }
+            .disabled(isRowBusy)
             WorkspaceActionButton(prominent: true, small: true) {
               Task { await approvals.approve(item.id) }
             } label: {
               Text("Approve")
             }
+            .disabled(isRowBusy)
           }
           .padding(WorkspaceTheme.Spacing.x3)
         }
@@ -3625,12 +3823,75 @@ struct SupervisorWorkspaceView: View {
     }
 
     let layout = needsYouLayout
+    let projectsWithOpenQuestionCards = Set(layout.groups.map { $0.project.lowercased() })
+    let waitingProjectsWithoutQuestions: [ProjectBoardItem] = ProjectsBoardBuilder.build(
+      portfolio: fleet.portfolio,
+      hierarchyProjects: fleet.hierarchyProjects,
+      threads: fleet.threads,
+      questions: fleet.questions,
+      liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
+      actedQuestionIDs: fleet.activeActedQuestionIDs
+    ).items.filter { proj in
+      guard proj.stage == .waitingOnYou,
+            proj.openQuestions.isEmpty,
+            !projectsWithOpenQuestionCards.contains(proj.name.lowercased()),
+            !projectsWithOpenQuestionCards.contains(proj.id.lowercased()) else {
+        return false
+      }
+      return matchesQuery([proj.name, proj.stageReason, proj.headline])
+    }
 
     if !availableBoardLabels.isEmpty {
       WorkspaceLabelChipsRow(labels: availableBoardLabels, activeFilters: $activeLabelFilters)
     }
 
-    if layout.groups.isEmpty && filteredApprovals.isEmpty {
+    if !waitingProjectsWithoutQuestions.isEmpty {
+      VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+        HStack {
+          Text("Projects Waiting on You (\(waitingProjectsWithoutQuestions.count))")
+            .font(WorkspaceTheme.Typography.section)
+            .foregroundStyle(WorkspaceTheme.ink)
+          Spacer()
+        }
+        WorkspaceRowGroup {
+          ForEach(Array(waitingProjectsWithoutQuestions.enumerated()), id: \.element.id) { idx, proj in
+            if idx > 0 { WorkspaceHairline() }
+            HStack(alignment: .center, spacing: WorkspaceTheme.Spacing.x3) {
+              Circle()
+                .fill(WorkspaceTheme.caution)
+                .frame(width: 7, height: 7)
+              VStack(alignment: .leading, spacing: 2) {
+                Text("#\(proj.name)")
+                  .font(WorkspaceTheme.Typography.body.weight(.semibold))
+                  .foregroundStyle(WorkspaceTheme.ink)
+                Text(proj.stageReason)
+                  .font(WorkspaceTheme.Typography.secondary)
+                  .foregroundStyle(WorkspaceTheme.muted)
+                  .lineLimit(2)
+              }
+              Spacer(minLength: 8)
+              WorkspaceActionButton(small: true) {
+                nav.selectedChannel = .project(proj.name)
+              } label: {
+                Text("Open Project")
+              }
+              WorkspaceActionButton(prominent: true, small: true) {
+                composerText = "Check on #\(proj.name) (\(proj.stageReason)): "
+                nav.selectedChannel = .general
+                Task { @MainActor in
+                  composerFocused = true
+                }
+              } label: {
+                Text("Message Supervisor")
+              }
+            }
+            .padding(WorkspaceTheme.Spacing.x3)
+          }
+        }
+      }
+    }
+
+    if layout.groups.isEmpty && filteredApprovals.isEmpty && waitingProjectsWithoutQuestions.isEmpty {
       VStack(spacing: WorkspaceTheme.Spacing.x2) {
         Text(trimmedQuery.isEmpty ? "Queue clear" : "Nothing matching \"\(trimmedQuery)\"")
           .font(WorkspaceTheme.Typography.body.weight(.medium))
@@ -4520,7 +4781,7 @@ struct SupervisorWorkspaceView: View {
       against: messages
     )
     let fallbackExcerpt = detail?.lastAgentText ?? thread?.lastAgentText
-    let hasFullMessages = !renderedMessages.isEmpty || !visibleOptimistic.isEmpty
+    let hasFullMessages = !renderedMessages.isEmpty
     let canLoadOlder = hasFullMessages && (detail?.conversation?.hasOlder == true || detail?.conversation?.truncated == true)
     let isLoadingOlder = fleet.loadingOlderDetail.contains(threadKey)
     let isRefreshing = fleet.detailLoading.contains(threadKey)
@@ -4734,10 +4995,6 @@ struct SupervisorWorkspaceView: View {
                   .padding(.top, msg.showSpeakerHeader && index > 0 ? 10 : 0)
                   .id(msg.id)
                 }
-                ForEach(visibleOptimistic) { opt in
-                  optimisticAgentMessageRow(opt, slotKey: slotKey)
-                    .padding(.top, renderedMessages.isEmpty ? 0 : 10)
-                }
               } else if let excerpt = fallbackExcerpt, !excerpt.isEmpty {
                 let cleanedExcerpt = Self.cleanChatMessageText(excerpt)
                 if !cleanedExcerpt.body.isEmpty {
@@ -4755,6 +5012,65 @@ struct SupervisorWorkspaceView: View {
                       showSpeakerHeader: true
                     )
                   }
+                }
+              }
+
+              if !visibleOptimistic.isEmpty {
+                if renderedMessages.isEmpty {
+                  let queueBannerText: String = {
+                    if let reason = detail?.conversation?.unavailableReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !reason.isEmpty {
+                      return reason
+                    }
+                    return "Queued — waiting for the coding host to start this turn. No prior transcript events recorded yet."
+                  }()
+                  HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                      .font(.system(size: 12.5, weight: .medium))
+                      .foregroundStyle(appearance.accent)
+                    Text(queueBannerText)
+                      .font(WorkspaceTheme.Typography.secondary)
+                      .foregroundStyle(appearance.inkSecondary)
+                      .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button {
+                      Task { await fleet.retryLoadDetail(threadKey) }
+                    } label: {
+                      Text("Refresh")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(appearance.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                          RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRefreshing)
+                  }
+                  .padding(.horizontal, 12)
+                  .padding(.vertical, 9)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                      .strokeBorder(appearance.accentBorder, lineWidth: 0.6)
+                  )
+                }
+                ForEach(visibleOptimistic) { opt in
+                  optimisticAgentMessageRow(
+                    opt,
+                    slotKey: slotKey,
+                    onRetry: {
+                      retryOptimisticAgentMessage(opt, slotKey: slotKey, threadKey: threadKey)
+                    },
+                    onCancel: {
+                      cancelOptimisticAgentMessage(opt, slotKey: slotKey)
+                    }
+                  )
+                  .padding(.top, renderedMessages.isEmpty ? 4 : 10)
                 }
               }
 
@@ -4807,7 +5123,43 @@ struct SupervisorWorkspaceView: View {
                   RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(appearance.caution.opacity(0.32), lineWidth: 0.75)
                 )
-              } else if !hasFullMessages && (fallbackExcerpt ?? "").isEmpty {
+              } else if !hasFullMessages && visibleOptimistic.isEmpty,
+                        let unavailable = detail?.conversation?.unavailableReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+                        !unavailable.isEmpty {
+                HStack(spacing: 10) {
+                  Image(systemName: "info.circle")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(appearance.muted)
+                  Text(unavailable)
+                    .font(WorkspaceTheme.Typography.secondary)
+                    .foregroundStyle(appearance.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                  Spacer(minLength: 8)
+                  Button {
+                    Task { await fleet.retryLoadDetail(threadKey) }
+                  } label: {
+                    Text("Refresh")
+                      .font(.system(size: 11.5, weight: .medium))
+                      .foregroundStyle(appearance.ink)
+                      .padding(.horizontal, 9)
+                      .padding(.vertical, 4)
+                      .background(appearance.surfaceActive, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                      .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                          .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+                      )
+                  }
+                  .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(appearance.edge, lineWidth: 0.5)
+                )
+              } else if !hasFullMessages && visibleOptimistic.isEmpty && (fallbackExcerpt ?? "").isEmpty {
                 Text("No transcript turns loaded yet. Send a message below to wake or reply to \(displayName).")
                   .font(WorkspaceTheme.Typography.secondary)
                   .foregroundStyle(appearance.muted)
@@ -4826,7 +5178,7 @@ struct SupervisorWorkspaceView: View {
             .frame(maxWidth: .infinity)
           }
 
-          if !isAgentScrollAtBottom && hasFullMessages {
+          if !isAgentScrollAtBottom && (hasFullMessages || !visibleOptimistic.isEmpty) {
             Button {
               isAgentScrollAtBottom = true
               withAnimation(.easeOut(duration: 0.18)) {
@@ -4917,13 +5269,11 @@ struct SupervisorWorkspaceView: View {
               }
             }
           ) { text, payloadImages in
-            let note = await fleet.sendWorkspaceThreadReply(
+            await fleet.sendWorkspaceThreadReply(
               threadKey: threadKey,
               message: text,
               images: payloadImages
             )
-            await fleet.loadDetail(threadKey)
-            return note
           }
 
           // Paseo-Grade Agent Composer Controls Bar
@@ -4957,6 +5307,26 @@ struct SupervisorWorkspaceView: View {
         try? await Task.sleep(for: .seconds(interval))
         guard !Task.isCancelled else { break }
         await fleet.loadDetail(threadKey, silent: true)
+        if let current = optimisticAgentMessages[slotKey], !current.isEmpty {
+          let latestMessages = fleet.details[threadKey]?.conversation?.messages ?? []
+          let reconciled = AgentChatOptimisticReconciler.reconcile(current, against: latestMessages)
+          let latestState = fleet.details[threadKey]?.agentStatus ?? fleet.thread(threadKey)?.state ?? "idle"
+          let expired = AgentChatOptimisticReconciler.expireStaleSending(
+            reconciled,
+            now: Date(),
+            maxAge: 60,
+            threadIsIdle: !isActiveAgentState(latestState)
+          )
+          if !expired.expiredIDs.isEmpty {
+            threadReplyTasks[slotKey]?.cancel()
+            threadReplyTasks[slotKey] = nil
+            threadReplyTaskTokens[slotKey] = nil
+            threadReplyBusy.remove(slotKey)
+          }
+          if expired.items != current {
+            optimisticAgentMessages[slotKey] = expired.items.isEmpty ? nil : expired.items
+          }
+        }
         tickCount += 1
         if (curRunning || hasOpt) && tickCount % 5 == 0 {
           await fleet.refresh()
@@ -5268,8 +5638,57 @@ struct SupervisorWorkspaceView: View {
     return preview.trimmingCharacters(in: .whitespacesAndNewlines) + "\u{2026}"
   }
 
-  private func optimisticAgentMessageRow(_ opt: OptimisticAgentMessage, slotKey: String) -> some View {
-    let ago = FleetThreadSummary.ago(opt.sentAt, now: Date())
+  private func cancelOptimisticAgentMessage(_ opt: OptimisticAgentMessage, slotKey: String) {
+    if case .sending = opt.status {
+      threadReplyTasks[slotKey]?.cancel()
+      threadReplyTasks[slotKey] = nil
+      threadReplyTaskTokens[slotKey] = nil
+      threadReplyBusy.remove(slotKey)
+    }
+    if var queued = threadReplyQueues[slotKey] {
+      queued.removeAll { $0.id == opt.id }
+      threadReplyQueues[slotKey] = queued.isEmpty ? nil : queued
+    }
+    if var opts = optimisticAgentMessages[slotKey] {
+      opts.removeAll { $0.id == opt.id }
+      optimisticAgentMessages[slotKey] = opts.isEmpty ? nil : opts
+    }
+  }
+
+  private func retryOptimisticAgentMessage(
+    _ opt: OptimisticAgentMessage,
+    slotKey: String,
+    threadKey: String
+  ) {
+    cancelOptimisticAgentMessage(opt, slotKey: slotKey)
+    let savedDraft = threadReplyText[slotKey]
+    let savedImages = threadReplyImages[slotKey]
+    threadReplyText[slotKey] = opt.text
+    threadReplyImages[slotKey] = []
+    sendDirectReply(slotKey: slotKey) { text, payloadImages in
+      await fleet.sendWorkspaceThreadReply(
+        threadKey: threadKey,
+        message: text,
+        images: payloadImages
+      )
+    }
+    if let savedDraft, !savedDraft.isEmpty, savedDraft != opt.text {
+      threadReplyText[slotKey] = savedDraft
+    }
+    if let savedImages, !savedImages.isEmpty {
+      threadReplyImages[slotKey] = savedImages
+    }
+  }
+
+  private func optimisticAgentMessageRow(
+    _ opt: OptimisticAgentMessage,
+    slotKey: String,
+    onRetry: (() -> Void)? = nil,
+    onCancel: (() -> Void)? = nil
+  ) -> some View {
+    let now = Date()
+    let ago = FleetThreadSummary.ago(opt.sentAt, now: now)
+    let canRetrySending = now.timeIntervalSince(opt.sentAt) >= 20
     return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
         Text("You")
@@ -5301,14 +5720,65 @@ struct SupervisorWorkspaceView: View {
           }
         }())
         Spacer()
-        if case .failed = opt.status {
-          Button("Dismiss") {
-            optimisticAgentMessages[slotKey]?.removeAll(where: { $0.id == opt.id })
+        switch opt.status {
+        case .failed:
+          HStack(spacing: 8) {
+            if let onRetry {
+              Button("Retry") { onRetry() }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(appearance.accent)
+            }
+            Button("Dismiss") {
+              if let onCancel {
+                onCancel()
+              } else {
+                optimisticAgentMessages[slotKey]?.removeAll(where: { $0.id == opt.id })
+              }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.muted)
           }
-          .buttonStyle(.plain)
-          .font(.system(size: 10.5, weight: .medium))
-          .foregroundStyle(WorkspaceTheme.muted)
-        } else {
+        case .sending:
+          HStack(spacing: 8) {
+            if canRetrySending, let onRetry {
+              Button("Retry") { onRetry() }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(appearance.accent)
+            }
+            Button("Cancel") {
+              if let onCancel {
+                onCancel()
+              } else {
+                cancelOptimisticAgentMessage(opt, slotKey: slotKey)
+              }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.muted)
+            Text(ago)
+              .font(WorkspaceTheme.Typography.dataMono)
+              .foregroundStyle(appearance.muted.opacity(0.85))
+          }
+        case .queued:
+          HStack(spacing: 8) {
+            Button("Cancel") {
+              if let onCancel {
+                onCancel()
+              } else {
+                cancelOptimisticAgentMessage(opt, slotKey: slotKey)
+              }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.muted)
+            Text(ago)
+              .font(WorkspaceTheme.Typography.dataMono)
+              .foregroundStyle(appearance.muted.opacity(0.85))
+          }
+        case .sent:
           Text(ago)
             .font(WorkspaceTheme.Typography.dataMono)
             .foregroundStyle(appearance.muted.opacity(0.85))
@@ -5668,6 +6138,10 @@ struct SupervisorWorkspaceView: View {
                   let idx = list.firstIndex(where: { $0.id == id }) else { return }
             let popped = list.remove(at: idx)
             threadReplyQueues[slotKey] = list.isEmpty ? nil : list
+            if var opts = optimisticAgentMessages[slotKey] {
+              opts.removeAll { $0.id == id }
+              optimisticAgentMessages[slotKey] = opts.isEmpty ? nil : opts
+            }
             if (threadReplyText[slotKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
               threadReplyText[slotKey] = popped.text
             } else {
@@ -5895,17 +6369,26 @@ struct SupervisorWorkspaceView: View {
     )
 
     threadReplyBusy.insert(slotKey)
-    Task {
-      defer { threadReplyBusy.remove(slotKey) }
+    let taskToken = UUID()
+    threadReplyTaskTokens[slotKey] = taskToken
+    threadReplyTasks[slotKey] = Task {
+      defer {
+        if threadReplyTaskTokens[slotKey] == taskToken {
+          threadReplyBusy.remove(slotKey)
+          threadReplyTasks[slotKey] = nil
+          threadReplyTaskTokens[slotKey] = nil
+        }
+      }
       var currentId = optId
       var currentText = effectiveText
       var currentImgs = imgs
       var isInitial = true
-      while true {
+      while !Task.isCancelled {
         if let idx = optimisticAgentMessages[slotKey]?.firstIndex(where: { $0.id == currentId }) {
           optimisticAgentMessages[slotKey]?[idx].status = .sending
         }
         let note = await onSubmitReply(currentText, currentImgs.map(\.fleetPayload))
+        guard !Task.isCancelled else { break }
         threadReplyFeedback[slotKey] = note
         lastAgentSendAt[slotKey] = Date()
         let nextStatus = AgentChatOptimisticReconciler.classifyNote(note)
@@ -5976,17 +6459,21 @@ struct SupervisorWorkspaceView: View {
   @ViewBuilder
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
+    let threadIndex = SupervisorThreadIndex(messages: supervisor.messages)
     ForEach(messages) { msg in
       let isHighlighted = highlightedMessageID == msg.id
-      let retryPrompt = msg.isFailedTurn ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages) : nil
+      let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
+        ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages)
+        : nil
       Group {
         if msg.role == "user" {
-          userBubbleRow(msg)
+          userBubbleRow(msg, threadIndex: threadIndex)
         } else {
           assistantDocumentRow(
             msg,
             showsActions: msg.id == lastAssistantId && !supervisor.isSending,
-            retryPrompt: retryPrompt
+            retryPrompt: retryPrompt,
+            threadIndex: threadIndex
           )
         }
       }
@@ -6042,14 +6529,94 @@ struct SupervisorWorkspaceView: View {
     Color.clear.frame(height: 20)
   }
 
-  private func userBubbleRow(_ msg: SyncedSupervisorMessage) -> some View {
-    VStack(alignment: .trailing, spacing: WorkspaceTheme.Spacing.x1) {
+  private func openFocusedThread(rootId: String) {
+    withAnimation(.spring(duration: 0.22)) {
+      focusedThreadRootID = rootId
+    }
+    threadOverlayComposerText = ""
+    Task { @MainActor in
+      threadOverlayComposerFocused = true
+    }
+  }
+
+  private func closeFocusedThread() {
+    withAnimation(.easeOut(duration: 0.16)) {
+      focusedThreadRootID = nil
+    }
+    threadOverlayComposerText = ""
+  }
+
+  @ViewBuilder
+  private func replyReferencePill(quoted: String, isParallel: Bool = false, rootId: String) -> some View {
+    Button {
+      openFocusedThread(rootId: rootId)
+    } label: {
+      HStack(spacing: 5) {
+        if isParallel {
+          Image(systemName: "arrow.triangle.branch")
+            .font(.system(size: 10, weight: .semibold))
+        }
+        Text("\u{21B3} \"\(quoted)\"")
+          .font(.caption2.weight(.medium))
+          .lineLimit(1)
+          .truncationMode(.tail)
+      }
+      .foregroundStyle(isParallel ? WorkspaceTheme.live : appearance.inkSecondary)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 3)
+      .background(
+        (isParallel ? WorkspaceTheme.live.opacity(0.10) : appearance.surfaceActive),
+        in: Capsule()
+      )
+      .overlay(
+        Capsule().strokeBorder(
+          isParallel ? WorkspaceTheme.live.opacity(0.25) : appearance.edge,
+          lineWidth: 0.5
+        )
+      )
+    }
+    .buttonStyle(.plain)
+    .help("Open focused thread")
+  }
+
+  @ViewBuilder
+  private func threadReplyCountPill(count: Int, rootId: String) -> some View {
+    Button {
+      openFocusedThread(rootId: rootId)
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: "bubble.left.and.bubble.right")
+          .font(.system(size: 9.5, weight: .semibold))
+        Text("\(count) \(count == 1 ? "reply" : "replies") \u{203A}")
+          .font(.caption2.weight(.semibold))
+      }
+      .foregroundStyle(appearance.accent)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 3)
+      .background(appearance.accentSoft, in: Capsule())
+      .overlay(Capsule().strokeBorder(appearance.accentBorder, lineWidth: 0.5))
+    }
+    .buttonStyle(.plain)
+    .help("View all \(count) \(count == 1 ? "reply" : "replies") in focused thread")
+  }
+
+  private func userBubbleRow(_ msg: SyncedSupervisorMessage, threadIndex: SupervisorThreadIndex) -> some View {
+    let messagePreview = Self.compactReplyPreview(msg.text)
+    let isReply = msg.replyToMessageId != nil || msg.replyToText != nil
+    let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText) : nil
+    let parentRootId = isReply ? (threadIndex.parentThreadRootId(for: msg) ?? msg.threadRootId ?? msg.replyToMessageId ?? msg.id) : nil
+    let repliesCount = threadIndex.replyCount(for: msg.id)
+
+    return VStack(alignment: .trailing, spacing: WorkspaceTheme.Spacing.x1) {
       if let src = msg.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines),
          !src.isEmpty,
          src.caseInsensitiveCompare("Mac") != .orderedSame {
         Text("From \(src)")
           .font(WorkspaceTheme.Typography.caption)
           .foregroundStyle(WorkspaceTheme.muted)
+      }
+      if let quotedSnippet, !quotedSnippet.isEmpty, let parentRootId {
+        replyReferencePill(quoted: quotedSnippet, rootId: parentRootId)
       }
       let thumbs = msg.thumbnailImageData
       if !thumbs.isEmpty {
@@ -6081,8 +6648,34 @@ struct SupervisorWorkspaceView: View {
         )
         .frame(maxWidth: 520, alignment: .trailing)
         .contextMenu {
+          Button("Reply to this message") {
+            composerReplyTarget = .message(id: msg.id, preview: messagePreview)
+            composerMode = .chat
+            composerFocused = true
+          }
+          if repliesCount > 0 {
+            Button("Open thread (\(repliesCount))") {
+              openFocusedThread(rootId: msg.id)
+            }
+          }
           Button("Copy") { copyText(msg.text) }
         }
+      HStack(spacing: 10) {
+        if repliesCount > 0 {
+          threadReplyCountPill(count: repliesCount, rootId: msg.id)
+        }
+        Button {
+          composerReplyTarget = .message(id: msg.id, preview: messagePreview)
+          composerMode = .chat
+          composerFocused = true
+        } label: {
+          Label("Reply", systemImage: "arrowshape.turn.up.left")
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(appearance.muted)
+        }
+        .buttonStyle(.plain)
+        .help("Reply targeting this message")
+      }
     }
     .frame(maxWidth: .infinity, alignment: .trailing)
   }
@@ -6094,7 +6687,8 @@ struct SupervisorWorkspaceView: View {
   private func assistantDocumentRow(
     _ msg: SyncedSupervisorMessage,
     showsActions: Bool,
-    retryPrompt: String? = nil
+    retryPrompt: String? = nil,
+    threadIndex: SupervisorThreadIndex
   ) -> some View {
     let dispatchedAgents = SupervisorDispatchedAgentResolver.resolve(
       for: msg,
@@ -6102,25 +6696,31 @@ struct SupervisorWorkspaceView: View {
       threadsByKey: cachedThreadsByKey
     )
     let messagePreview = Self.compactReplyPreview(msg.text)
+    let isReply = msg.replyToMessageId != nil || msg.replyToText != nil
+    let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText) : nil
+    let parentRootId = isReply ? (threadIndex.parentThreadRootId(for: msg) ?? msg.threadRootId ?? msg.replyToMessageId ?? msg.id) : nil
+    let repliesCount = threadIndex.replyCount(for: msg.id)
 
     return VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
-      if msg.parallelLane == true, let quoted = msg.replyToText, !quoted.isEmpty {
-        HStack(spacing: 5) {
-          Image(systemName: "arrow.triangle.branch")
-            .font(.system(size: 10, weight: .semibold))
-          Text("Parallel reply to \"\(quoted)\"")
-            .font(.caption2.weight(.medium))
-            .lineLimit(1)
-        }
-        .foregroundStyle(WorkspaceTheme.live)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(WorkspaceTheme.live.opacity(0.10), in: Capsule())
+      if let quotedSnippet, !quotedSnippet.isEmpty, let parentRootId {
+        replyReferencePill(quoted: quotedSnippet, isParallel: msg.parallelLane == true, rootId: parentRootId)
       }
       if let tools = msg.tools, !tools.isEmpty {
         persistedWorkTracePill(messageId: msg.id, tools: tools)
       }
-      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
+      let parsedBlocks = WorkspaceMarkdownParser.parse(msg.text)
+      WorkspaceMarkdownContent(blocks: parsedBlocks)
+
+      if let mediaItems = msg.media, !mediaItems.isEmpty {
+        let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
+        let extraVisuals = mediaItems
+          .map(\.asInlineVisual)
+          .filter { !inlineURLs.contains($0.normalizedURLKey) }
+        if !extraVisuals.isEmpty {
+          InlineVisualGalleryView(items: extraVisuals)
+            .padding(.top, 2)
+        }
+      }
 
       if !dispatchedAgents.isEmpty {
         VStack(alignment: .leading, spacing: 5) {
@@ -6169,8 +6769,85 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
+      let showInlineBudgetRecovery = msg.isBudgetError
+        || (msg.isFailedTurn && supervisor.budgetStatus?.isExceeded == true)
+
+      if showInlineBudgetRecovery {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 6) {
+            Image(systemName: "dollarsign.circle.fill")
+              .font(.system(size: 12))
+              .foregroundStyle(WorkspaceTheme.alert)
+            if let b = supervisor.budgetStatus {
+              Text(String(format: "Daily budget reached ($%.2f / $%.2f)", b.spentUsd, b.effectiveLimit))
+                .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+                .foregroundStyle(appearance.ink)
+            } else {
+              Text("Daily budget reached — add room for today or raise your daily limit to retry.")
+                .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+                .foregroundStyle(appearance.ink)
+            }
+          }
+          HStack(spacing: 8) {
+            WorkspaceActionButton(prominent: true, small: true) {
+              Task {
+                let ok = await supervisor.updateBudget(addUsdToday: 10)
+                if ok, let retryPrompt {
+                  _ = await supervisor.sendMessage(retryPrompt)
+                }
+              }
+            } label: {
+              Text("+$10 & Retry")
+            }
+            .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+
+            WorkspaceActionButton(prominent: false, small: true) {
+              Task {
+                let ok = await supervisor.updateBudget(addUsdToday: 25)
+                if ok, let retryPrompt {
+                  _ = await supervisor.sendMessage(retryPrompt)
+                }
+              }
+            } label: {
+              Text("+$25 & Retry")
+            }
+            .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+
+            WorkspaceActionButton(prominent: false, small: true) {
+              Task {
+                let ok = await supervisor.updateBudget(dailyUsdLimit: 50)
+                if ok, let retryPrompt {
+                  _ = await supervisor.sendMessage(retryPrompt)
+                }
+              }
+            } label: {
+              Text("Set $50/day & Retry")
+            }
+            .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+
+            if let retryPrompt {
+              WorkspaceActionButton(prominent: false, small: true) {
+                Task { _ = await supervisor.sendMessage(retryPrompt) }
+              } label: {
+                Label("Retry", systemImage: "arrow.clockwise")
+              }
+              .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+            }
+          }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .strokeBorder(WorkspaceTheme.alert.opacity(0.32), lineWidth: 0.75)
+        )
+        .padding(.top, 3)
+      }
+
       HStack(spacing: 12) {
-        if msg.isFailedTurn, let retryPrompt {
+        if msg.isFailedTurn && !showInlineBudgetRecovery, let retryPrompt {
           Button {
             Task { _ = await supervisor.sendMessage(retryPrompt) }
           } label: {
@@ -6194,6 +6871,10 @@ struct SupervisorWorkspaceView: View {
         }
         .buttonStyle(.plain)
         .help("Reply targeting this Supervisor message")
+
+        if repliesCount > 0 {
+          threadReplyCountPill(count: repliesCount, rootId: msg.id)
+        }
 
         if showsActions {
           Button {
@@ -6221,6 +6902,287 @@ struct SupervisorWorkspaceView: View {
         composerFocused = true
       }
       Button("Copy") { copyText(msg.text) }
+    }
+  }
+
+  /// iMessage-style Focused Thread Overlay mounted over `.general` when `focusedThreadRootID != nil`.
+  private func focusedThreadOverlay(rootId: String) -> some View {
+    let threadIndex = SupervisorThreadIndex(messages: supervisor.messages)
+    let threadMessages = threadIndex.threadMessages(for: rootId)
+    let rootMessage = threadMessages.first
+    let replyCount = max(0, threadMessages.count - (rootMessage == nil ? 0 : 1))
+    let rootPreview = rootMessage.map { SupervisorThreadIndex.compactSnippet($0.text, maxLength: 88) } ?? "Focused Thread"
+    let linkedAgent: ResolvedDispatchedAgent? = threadMessages
+      .reversed()
+      .compactMap { msg -> ResolvedDispatchedAgent? in
+        SupervisorDispatchedAgentResolver.resolve(
+          for: msg,
+          threads: fleet.threads,
+          threadsByKey: cachedThreadsByKey
+        ).first
+      }
+      .first
+    let lastThreadMsgId = threadMessages.last?.id ?? rootId
+    let isStreamingInThisThread: Bool = {
+      guard supervisor.isSending else { return false }
+      if let lastUser = threadMessages.last(where: { $0.role == "user" }) {
+        if lastUser.id.hasPrefix("local_") { return true }
+        if let prompt = supervisor.replyPromptText,
+           lastUser.text.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.trimmingCharacters(in: .whitespacesAndNewlines) {
+          return true
+        }
+      }
+      return false
+    }()
+
+    return GeometryReader { geo in
+      ZStack {
+        // Dimmed ultraThinMaterial backdrop (tap anywhere outside to dismiss)
+        Color.black.opacity(0.28)
+          .background(.ultraThinMaterial)
+          .ignoresSafeArea()
+          .contentShape(Rectangle())
+          .onTapGesture {
+            closeFocusedThread()
+          }
+
+        // Hidden cancel button so `Esc` always dismisses the overlay cleanly.
+        Button("") { closeFocusedThread() }
+          .keyboardShortcut(.cancelAction)
+          .frame(width: 0, height: 0)
+          .opacity(0)
+          .accessibilityHidden(true)
+
+        VStack(spacing: 0) {
+          // Header: root preview + reply count + linked agent status badge + Close button
+          HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+              HStack(spacing: 7) {
+                Text("Thread")
+                  .font(.system(size: 12.5, weight: .semibold))
+                  .foregroundStyle(appearance.ink)
+                Text("\(replyCount) \(replyCount == 1 ? "reply" : "replies")")
+                  .font(.caption2.weight(.semibold).monospacedDigit())
+                  .foregroundStyle(appearance.inkSecondary)
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 2)
+                  .background(appearance.surfaceActive, in: Capsule())
+                if let linkedAgent {
+                  Button {
+                    closeFocusedThread()
+                    fleet.keepThread(linkedAgent.threadKey)
+                    nav.selectedChannel = .agentChat(linkedAgent.threadKey)
+                    Task { await fleet.loadDetail(linkedAgent.threadKey) }
+                  } label: {
+                    HStack(spacing: 5) {
+                      dispatchedAgentStatusIndicator(linkedAgent.status)
+                      Text("\(linkedAgent.title) · \(linkedAgent.statusLine)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(dispatchedAgentStatusColor(linkedAgent.status))
+                        .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(appearance.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(appearance.edge, lineWidth: 0.5))
+                  }
+                  .buttonStyle(.plain)
+                  .help("Open live agent chat for \(linkedAgent.title)")
+                }
+              }
+              Text(rootPreview)
+                .font(WorkspaceTheme.Typography.caption)
+                .foregroundStyle(appearance.muted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+            Spacer(minLength: 8)
+            Button {
+              closeFocusedThread()
+            } label: {
+              Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(appearance.muted)
+                .frame(width: 24, height: 24)
+                .background(appearance.surfaceActive, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Close thread (Esc)")
+            .accessibilityLabel("Close thread")
+          }
+          .padding(.horizontal, 16)
+          .padding(.vertical, 12)
+
+          Rectangle()
+            .fill(appearance.edge)
+            .frame(height: 0.5)
+
+          // Scrollable full thread conversation + live streaming turn
+          ScrollViewReader { threadProxy in
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+                if threadMessages.isEmpty {
+                  Text("Thread messages aren't loaded yet.")
+                    .font(WorkspaceTheme.Typography.secondary)
+                    .foregroundStyle(appearance.muted)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 28)
+                } else {
+                  ForEach(Array(threadMessages.enumerated()), id: \.element.id) { idx, msg in
+                    VStack(alignment: msg.role == "user" ? .trailing : .leading, spacing: 4) {
+                      if idx == 0 {
+                        Text("Original message")
+                          .font(.caption2.weight(.semibold))
+                          .foregroundStyle(appearance.muted)
+                      }
+                      if msg.role == "user" {
+                        Text(msg.text)
+                          .font(WorkspaceTheme.Typography.chatBody)
+                          .foregroundStyle(WorkspaceTheme.ink)
+                          .textSelection(.enabled)
+                          .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+                          .padding(.vertical, WorkspaceTheme.Spacing.x3)
+                          .background(
+                            WorkspaceTheme.surfaceFill,
+                            in: RoundedRectangle(cornerRadius: WorkspaceTheme.bubbleRadius, style: .continuous)
+                          )
+                          .frame(maxWidth: 480, alignment: .trailing)
+                      } else {
+                        let msgAgents = SupervisorDispatchedAgentResolver.resolve(
+                          for: msg,
+                          threads: fleet.threads,
+                          threadsByKey: cachedThreadsByKey
+                        )
+                        VStack(alignment: .leading, spacing: 6) {
+                          WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
+                          if !msgAgents.isEmpty {
+                            ForEach(msgAgents) { agent in
+                              inlineDispatchedAgentStrip(agent)
+                            }
+                          }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                      }
+                    }
+                    .frame(maxWidth: .infinity, alignment: msg.role == "user" ? .trailing : .leading)
+                    .id("focused-thread-msg-\(msg.id)")
+                    if idx == 0 && threadMessages.count > 1 {
+                      Rectangle()
+                        .fill(appearance.edge)
+                        .frame(height: 0.5)
+                        .padding(.vertical, 4)
+                    }
+                  }
+                }
+
+                if isStreamingInThisThread {
+                  VStack(alignment: .leading, spacing: 6) {
+                    if let liveText = supervisor.liveReplyText {
+                      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+                    }
+                    HStack(spacing: 8) {
+                      ProgressView().controlSize(.small)
+                      Text(sendingStageLabel)
+                        .font(WorkspaceTheme.Typography.caption)
+                        .foregroundStyle(WorkspaceTheme.muted)
+                    }
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Color.clear
+                  .frame(height: 1)
+                  .id("focused-thread-bottom")
+              }
+              .padding(16)
+            }
+            .onAppear {
+              threadProxy.scrollTo("focused-thread-bottom", anchor: .bottom)
+            }
+            .onChange(of: threadMessages.count) { _, _ in
+              withAnimation(.easeOut(duration: 0.16)) {
+                threadProxy.scrollTo("focused-thread-bottom", anchor: .bottom)
+              }
+            }
+          }
+
+          Rectangle()
+            .fill(appearance.edge)
+            .frame(height: 0.5)
+
+          // Docked inline reply composer sending directly into `threadRootId`
+          let canSend = !threadOverlayComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          HStack(alignment: .bottom, spacing: 8) {
+            TextField("Reply in thread…", text: $threadOverlayComposerText, axis: .vertical)
+              .textFieldStyle(.plain)
+              .font(WorkspaceTheme.Typography.secondary)
+              .lineLimit(1...4)
+              .focused($threadOverlayComposerFocused)
+              .onSubmit {
+                sendFocusedThreadReply(replyToId: lastThreadMsgId, rootId: rootId)
+              }
+
+            Button {
+              sendFocusedThreadReply(replyToId: lastThreadMsgId, rootId: rootId)
+            } label: {
+              Image(systemName: "arrow.up")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(canSend ? appearance.accentForeground : appearance.muted)
+                .frame(width: 26, height: 26)
+                .background(
+                  canSend ? appearance.accent : appearance.surfaceActive,
+                  in: Circle()
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .help("Send reply in thread")
+          }
+          .padding(.horizontal, 12)
+          .padding(.vertical, 8)
+          .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+              .strokeBorder(threadOverlayComposerFocused ? appearance.accentBorder : appearance.edge, lineWidth: 0.75)
+          )
+          .padding(12)
+        }
+        .frame(maxWidth: 660)
+        .frame(maxHeight: max(320, geo.size.height * 0.82))
+        .background(appearance.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(appearance.edgeStrong, lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.28), radius: 28, y: 12)
+        .padding(.horizontal, 24)
+        .onExitCommand {
+          closeFocusedThread()
+        }
+      }
+      .frame(width: geo.size.width, height: geo.size.height)
+    }
+  }
+
+  private func sendFocusedThreadReply(replyToId: String, rootId: String) {
+    let trimmed = threadOverlayComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let draftToRestore = threadOverlayComposerText
+    threadOverlayComposerText = ""
+    Task {
+      let ok = await supervisor.sendMessage(
+        trimmed,
+        attachments: [],
+        override: nil,
+        parallel: parallelDefault,
+        replyToMessageId: replyToId,
+        threadRootId: rootId
+      )
+      if !ok && threadOverlayComposerText.isEmpty {
+        threadOverlayComposerText = draftToRestore
+      } else if ok {
+        await fleet.fetchOwnerRequests()
+      }
     }
   }
 
@@ -6445,7 +7407,7 @@ struct SupervisorWorkspaceView: View {
         Text("Watching for You")
           .font(.callout.weight(.semibold))
         Spacer()
-        Text("\(activeWatchCount) active · \(waitingTotal) waiting")
+        Text("Fleet: \(activeWatchCount) running · \(waitingTotal) need you")
           .font(.caption2)
           .foregroundStyle(WorkspaceTheme.muted)
       }
@@ -6790,6 +7752,84 @@ struct SupervisorWorkspaceView: View {
 
   // MARK: - Floating Liquid Glass Bottom Dock & Inline Supervisor Sheet
 
+  /// Sticky Daily Budget banner pinned above the composer (outside the ScrollView)
+  /// so it stays immediately actionable even in a 1,000-message transcript.
+  @ViewBuilder
+  private var stickyDailyBudgetBanner: some View {
+    let latestAssistant = supervisor.messages.last(where: { $0.role != "user" })
+    let latestHitBudget = (latestAssistant?.isBudgetError ?? false)
+      || (supervisor.lastError?.localizedCaseInsensitiveContains("daily budget") ?? false)
+    if supervisor.budgetStatus?.isExceeded == true || latestHitBudget {
+      let retryPrompt: String? = latestAssistant.flatMap { msg in
+        guard msg.isBudgetError || msg.isFailedTurn else { return nil }
+        return SyncedSupervisorMessage.triggeringPrompt(for: msg, in: supervisor.messages)
+      }
+      HStack(spacing: WorkspaceTheme.Spacing.x3) {
+        Image(systemName: "dollarsign.circle.fill")
+          .foregroundStyle(WorkspaceTheme.alert)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Daily budget limit reached")
+            .font(WorkspaceTheme.Typography.secondary.weight(.semibold))
+            .foregroundStyle(WorkspaceTheme.ink)
+          if let b = supervisor.budgetStatus {
+            Text(String(format: "Spent $%.2f of $%.2f today. Add room for today or raise your daily limit.", b.spentUsd, b.effectiveLimit))
+              .font(WorkspaceTheme.Typography.caption)
+              .foregroundStyle(WorkspaceTheme.muted)
+              .lineLimit(2)
+          } else {
+            Text("Add budget for today or raise your daily limit to continue.")
+              .font(WorkspaceTheme.Typography.caption)
+              .foregroundStyle(WorkspaceTheme.muted)
+              .lineLimit(2)
+          }
+        }
+        Spacer(minLength: 8)
+        WorkspaceActionButton(prominent: true, small: true) {
+          Task {
+            let ok = await supervisor.updateBudget(addUsdToday: 10)
+            if ok, let retryPrompt {
+              _ = await supervisor.sendMessage(retryPrompt)
+            }
+          }
+        } label: {
+          Text(retryPrompt != nil ? "+$10 & Retry" : "+$10 Today")
+        }
+        .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+
+        WorkspaceActionButton(prominent: false, small: true) {
+          Task {
+            let ok = await supervisor.updateBudget(addUsdToday: 25)
+            if ok, let retryPrompt {
+              _ = await supervisor.sendMessage(retryPrompt)
+            }
+          }
+        } label: {
+          Text(retryPrompt != nil ? "+$25 & Retry" : "+$25 Today")
+        }
+        .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+
+        WorkspaceActionButton(prominent: false, small: true) {
+          Task {
+            let ok = await supervisor.updateBudget(dailyUsdLimit: 50)
+            if ok, let retryPrompt {
+              _ = await supervisor.sendMessage(retryPrompt)
+            }
+          }
+        } label: {
+          Text(retryPrompt != nil ? "Set $50/day & Retry" : "Set $50/day")
+        }
+        .disabled(supervisor.isUpdatingBudget || supervisor.isSending)
+      }
+      .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+      .padding(.vertical, 9)
+      .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
+      .overlay(
+        RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous)
+          .strokeBorder(WorkspaceTheme.alert.opacity(0.32), lineWidth: 0.75)
+      )
+    }
+  }
+
   private var floatingBottomDock: some View {
     VStack(spacing: WorkspaceTheme.Spacing.x2) {
       SupervisorActiveOnCallTray()
@@ -6864,6 +7904,8 @@ struct SupervisorWorkspaceView: View {
         }
         .padding(.horizontal, 10)
       }
+
+      stickyDailyBudgetBanner
 
       if !supervisor.queuedMessages.isEmpty || !supervisor.hubParallelRunning.isEmpty {
         SupervisorQueueTray(supervisor: supervisor)
@@ -7341,7 +8383,7 @@ struct SupervisorWorkspaceView: View {
               Circle()
                 .fill(appearance.caution)
                 .frame(width: 6, height: 6)
-              Text("\(count) waiting for you")
+              Text(count == 1 ? "1 approval in chat" : "\(count) approvals in chat")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(appearance.ink)
             }
@@ -7365,7 +8407,7 @@ struct SupervisorWorkspaceView: View {
               Image(systemName: "record.circle")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(appearance.accent)
-              Text(count == 1 ? "1 agent working" : "\(count) agents working")
+              Text(count == 1 ? "This chat: 1 working" : "This chat: \(count) working")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(appearance.ink)
             }
@@ -7769,20 +8811,21 @@ struct SupervisorWorkspaceView: View {
           }
         }
         return
-      case let .message(_, preview):
-        let targeted = raw.isEmpty
-          ? "[Replying to: \"\(preview)\"] Please inspect the attached screenshot(s)."
-          : "[Replying to: \"\(preview)\"]\n\(raw)"
+      case let .message(id, _):
+        let resolvedRootId = SupervisorThreadIndex(messages: supervisor.messages).resolvedThreadRootId(replyingTo: id)
+        let cleanText = raw.isEmpty ? "Please inspect the attached screenshot(s)." : raw
         composerText = ""
         composerImages = []
         composerReplyTarget = nil
         composerStatusNote = nil
         Task {
           let ok = await supervisor.sendMessage(
-            targeted,
+            cleanText,
             attachments: imgs,
             override: override,
-            parallel: override == nil ? parallelDefault : nil
+            parallel: override == nil ? parallelDefault : nil,
+            replyToMessageId: id,
+            threadRootId: resolvedRootId
           )
           if !ok {
             if composerText.isEmpty { composerText = rawDraft }

@@ -929,7 +929,11 @@ final class ChatConversation {
                         messages[index].isStreaming = false
                         messages[index].activity = nil
                     } else {
-                        fail(replyID, text: (frame.error ?? "OpenAGI couldn't finish.") + " Check the conversation before sending again.")
+                        fail(
+                            replyID,
+                            text: (frame.error ?? "OpenAGI couldn't finish.") + " Check the conversation before sending again.",
+                            errorCode: frame.code
+                        )
                     }
                 case .status(let frame):
                     if messages[index].isStreaming, let label = frame.activityLabel {
@@ -1095,12 +1099,13 @@ final class ChatConversation {
         messages[index].isFailed = false
     }
 
-    private func fail(_ replyID: UUID, text: String, retrySafe: Bool = false) {
+    private func fail(_ replyID: UUID, text: String, retrySafe: Bool = false, errorCode: String? = nil) {
         guard let index = messages.firstIndex(where: { $0.id == replyID }) else { return }
         messages[index].text = text
         messages[index].isStreaming = false
         messages[index].activity = nil
         messages[index].isFailed = true
+        messages[index].errorCode = errorCode
         messages[index].retrySafe = retrySafe
         // Main's own answer (or no turn ids at all): nothing left to ask.
         messages[index].receiptCheck = false

@@ -36,6 +36,10 @@ struct ChatView: View {
                 conversationSplitView
             }
         }
+        .environment(\.hubMediaAuth, HubMediaAuthContext(
+            baseURL: model.credentials.server,
+            bearerToken: model.credentials.token
+        ))
         .sheet(item: $destination) { sheet in
             switch sheet {
             case .model:
@@ -1722,6 +1726,14 @@ private struct MessageBubbleRow: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if let mediaItems = message.media, !mediaItems.isEmpty {
+                    let inlineURLs = MarkdownParser.extractImageURLs(from: displayText)
+                    let extraVisuals = mediaItems.filter { !inlineURLs.contains($0.normalizedURLKey) }
+                    if !extraVisuals.isEmpty {
+                        InlineVisualGalleryView(items: extraVisuals)
+                            .padding(.top, 2)
+                    }
+                }
             }
             if message.isStreaming {
                 ChatWorkingLine(text: message.activity ?? "Thinking")
@@ -1927,6 +1939,10 @@ struct ChatScrollGeometry: Equatable {
 enum BudgetLimitPrompt {
     static func isBudgetExceeded(_ message: ChatMessage) -> Bool {
         guard message.role == .assistant, !message.isStreaming else { return false }
+        if let code = message.errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code == "budget" {
+            return true
+        }
         let lower = message.text.lowercased()
         return lower.contains("daily budget exceeded") || lower.contains("daily budget reached")
     }

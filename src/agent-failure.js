@@ -66,7 +66,10 @@ export function classifyAgentFailure(error) {
     return { code: "provider-region", message: PUBLIC_FAILURES["provider-region"] };
   }
   if (code === "BUDGET_EXCEEDED" || /\b(?:daily )?budget\b|spend cap/i.test(detail)) {
-    return { code: "budget", message: PUBLIC_FAILURES.budget };
+    return {
+      code: "budget",
+      message: formatBudgetFailureMessage(PUBLIC_FAILURES.budget, `${message} ${causeMessage}`)
+    };
   }
   const status = Number(error?.status ?? error?.providerStatus);
   if (status === 401 || status === 403 || /\b(?:401|403)\b|api[_ -]?key|credential|authentication|unauthori[sz]ed|forbidden/i.test(detail)) {
@@ -122,6 +125,21 @@ export function isTransientProviderError(error) {
   if (typeof error.code === "string" && error.code.startsWith("chatgpt-")) return false;
   if (error.name === "TimeoutError" || error.code === "TimeoutError") return false;
   return TRANSIENT_PROVIDER_TEXT.test(text);
+}
+
+function formatBudgetDollar(raw) {
+  const numeric = Number(String(raw ?? "").replace(/,/g, ""));
+  if (!Number.isFinite(numeric)) return `$${raw}`;
+  if (numeric > 0 && numeric < 0.01) return `$${numeric.toFixed(4)}`;
+  return `$${numeric.toFixed(2)}`;
+}
+
+function formatBudgetFailureMessage(baseMessage, detail) {
+  const match = /\$(\d[\d,]*(?:\.\d+)?)\s*(?:\/|\bof\b)\s*\$(\d[\d,]*(?:\.\d+)?)/i.exec(String(detail ?? ""));
+  if (!match) return baseMessage;
+  const spent = formatBudgetDollar(match[1]);
+  const limit = formatBudgetDollar(match[2]);
+  return `${baseMessage} (${spent} / ${limit}). Add budget for today or raise your daily limit to continue.`;
 }
 
 function safeProviderTag(value) {

@@ -1514,7 +1514,16 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
         }
         const cleanReply = cleanOwnerPermissionReply(text, ownerChoice);
         if (!cleanReply) return blocked("Empty permission response");
-        if (targetPerm.kind === "question") {
+        const isQuestionPerm = targetPerm.kind === "question"
+          || /^(?:ask_question|AskUserQuestion|request_user_input(?:_async)?)$/i.test(String(targetPerm.name ?? "").trim());
+        if (isQuestionPerm) {
+          if (cleanReply.toLowerCase() === "dismiss") {
+            await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
+              behavior: "deny",
+              message: "Dismissed by owner"
+            }, markPromptDispatched);
+            return { status: "sent", route: "paseo-send", actionId, detail: "Dismissed Paseo question directly" };
+          }
           const parsedAnswers = buildQuestionPermissionAnswers(targetPerm, text, ownerChoice);
           if (parsedAnswers.error) return blocked(parsedAnswers.error);
           await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
