@@ -1420,11 +1420,22 @@ private struct ModelSettingsResponse: Decodable {
   }
   struct CliProvider: Decodable {
     let available: Bool
+    let installed: Bool?
+    let signedIn: Bool?
     let model: String?
   }
   struct ChatGPTProvider: Decodable {
     let signedIn: Bool
     let email: String?
+  }
+  struct LocalProvider: Decodable {
+    let configured: Bool?
+    let model: String?
+    let baseUrl: String?
+  }
+  struct OnDeviceProvider: Decodable {
+    let available: Bool?
+    let connected: Bool?
   }
   struct Providers: Decodable {
     let anthropic: KeyProvider?
@@ -1432,6 +1443,8 @@ private struct ModelSettingsResponse: Decodable {
     let chatgpt: ChatGPTProvider?
     let claudeCli: CliProvider?
     let codexCli: CliProvider?
+    let local: LocalProvider?
+    let onDevice: OnDeviceProvider?
   }
   let preference: String?
   let active: Active?
@@ -1717,9 +1730,17 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var activeProvider: String? = nil
   @Published private(set) var modelPreference: String = "auto"
   @Published private(set) var claudeCliAvailable = false
+  @Published private(set) var claudeCliInstalled = false
+  @Published private(set) var claudeCliModel: String? = nil
   @Published private(set) var codexCliAvailable = false
+  @Published private(set) var codexCliInstalled = false
+  @Published private(set) var codexCliModel: String? = nil
   @Published private(set) var chatgptSignedIn = false
   @Published private(set) var anthropicConfigured = false
+  @Published private(set) var localConfigured = false
+  @Published private(set) var localModel: String? = nil
+  @Published private(set) var onDeviceAvailable = false
+  @Published private(set) var onDeviceConnected = false
   @Published private(set) var isSwitchingModel = false
   @Published private(set) var reasoningEffort: String? = nil
   @Published private(set) var reasoningEffortOptions: [String] = ["low", "medium", "high", "xhigh"]
@@ -1735,11 +1756,15 @@ final class SharedSupervisorClient: ObservableObject {
     let base = MacModelOption.displayName(for: activeModelId)
     switch activeProvider {
     case "claude-cli":
-      return activeModelId == nil ? "Claude Account" : "Claude CLI · \(base)"
+      return activeModelId == nil ? "Claude Code CLI" : "Claude CLI · \(base)"
     case "codex-cli":
-      return activeModelId == nil ? "Codex Account" : "Codex CLI · \(base)"
+      return activeModelId == nil ? "Codex CLI" : "Codex CLI · \(base)"
     case "chatgpt":
       return activeModelId == nil ? "ChatGPT Plan" : "ChatGPT · \(base)"
+    case "local":
+      return activeModelId == nil ? "Local Model" : "Local · \(base)"
+    case "on-device":
+      return "Apple Intelligence"
     default:
       return base
     }
@@ -2443,9 +2468,17 @@ final class SharedSupervisorClient: ObservableObject {
     activeProvider = decoded.active?.provider
     activeModelId = decoded.active?.model
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
+    claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
+    claudeCliModel = decoded.providers?.claudeCli?.model
     codexCliAvailable = decoded.providers?.codexCli?.available ?? false
+    codexCliInstalled = decoded.providers?.codexCli?.installed ?? codexCliAvailable
+    codexCliModel = decoded.providers?.codexCli?.model
     chatgptSignedIn = decoded.providers?.chatgpt?.signedIn ?? false
     anthropicConfigured = decoded.providers?.anthropic?.configured ?? false
+    localConfigured = decoded.providers?.local?.configured ?? false
+    localModel = decoded.providers?.local?.model
+    onDeviceAvailable = decoded.providers?.onDevice?.available ?? false
+    onDeviceConnected = decoded.providers?.onDevice?.connected ?? false
   }
 
   func selectOpenAIModel(_ modelId: String) async {

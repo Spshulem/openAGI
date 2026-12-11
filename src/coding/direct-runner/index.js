@@ -76,8 +76,12 @@ export function parseDirectRunnerAllowlist(raw = process.env.OPENAGI_DIRECT_RUNN
   if (Array.isArray(raw)) {
     return new Set(raw.map((s) => String(s ?? "").trim()).filter(Boolean));
   }
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || /^(?:none|off|false|0)$/i.test(trimmed)) {
+    return new Set();
+  }
   return new Set(
-    String(raw ?? "")
+    trimmed
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean)
@@ -175,12 +179,36 @@ export class DirectRunnerManager {
     });
   }
 
+  _resolvedLocalHostNodeId() {
+    const val = typeof this.localHostNodeId === "function" ? this.localHostNodeId() : this.localHostNodeId;
+    const clean = String(val ?? "").trim();
+    return clean || "local";
+  }
+
+  _hasExplicitEnvAllowlist() {
+    return Object.prototype.hasOwnProperty.call(process.env, "OPENAGI_DIRECT_RUNNER_NODES")
+      && process.env.OPENAGI_DIRECT_RUNNER_NODES !== undefined;
+  }
+
   allowedNodes() {
     const raw = typeof this.getAllowedNodes === "function" ? this.getAllowedNodes() : this.getAllowedNodes;
     const merged = raw instanceof Set ? new Set(raw) : parseDirectRunnerAllowlist(raw);
     if (!this._customGetAllowedNodes) {
-      for (const node of this._readPersistedAllowedNodes()) {
-        merged.add(node);
+      const explicitEnv = this._hasExplicitEnvAllowlist();
+      const rawEnvTrimmed = explicitEnv ? String(process.env.OPENAGI_DIRECT_RUNNER_NODES ?? "").trim() : "";
+      const explicitDeny = explicitEnv && (!rawEnvTrimmed || /^(?:none|off|false|0)$/i.test(rawEnvTrimmed));
+      if (!explicitDeny) {
+        for (const node of this._readPersistedAllowedNodes()) {
+          merged.add(node);
+        }
+      }
+      if (!explicitEnv) {
+        // Fresh-install default: allow local host execution out of the box when
+        // OPENAGI_DIRECT_RUNNER_NODES is not explicitly set, while keeping all
+        // remote nodes fail-closed unless explicitly allowlisted.
+        merged.add("local");
+        const localId = this._resolvedLocalHostNodeId();
+        if (localId) merged.add(localId);
       }
     }
     return merged;

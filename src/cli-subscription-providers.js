@@ -9,13 +9,33 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { clipToolOutput } from "./context-trim.js";
+import {
+  DEFAULT_MAX_INPUT_TOKENS,
+  KEEP_RECENT_TOOL_OUTPUTS,
+  ToolLoopContext,
+  clipToolOutput,
+  estimateTokens,
+  maxInputTokensFromEnv,
+  trimmedToolStub
+} from "./context-trim.js";
 import { isTransientProviderError } from "./agent-failure.js";
 import { recordModelTransientFailure } from "./fleet/proxy-health.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
+import { providerFailureStop } from "./model-provider.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
-const CLAUDE_CLI_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
+const CLAUDE_CLI_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+const LIGHTWEIGHT_CLI_TASKS = Object.freeze(new Set([
+  "observer",
+  "scrutiny",
+  "condense",
+  "sweep",
+  "extract",
+  "triage",
+  "classify"
+]));
+const DEFAULT_CLAUDE_CLI_FAST_MODEL = "haiku";
+const DISABLED_FAST_MODEL_VALUES = new Set(["none", "off", "false", "0", "base", "default"]);
 // What the CLI's config accepts AND the target model takes.
 const codexEffortsForModel = (model) => reasoningEffortsForModel(model).filter((e) => CODEX_CLI_EFFORTS.includes(e));
 const claudeEffortsForModel = (model) => {
@@ -54,64 +74,239 @@ export const CLI_TURN_SCHEMA = Object.freeze({
   additionalProperties: false
 });
 
-function isExecutableFile(candidate) {
+function isExecutableFile(candidate, fsImpl = fs) {
   try {
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return fs.statSync(candidate).isFile();
+    fsImpl.accessSync(candidate, (fsImpl.constants ?? fs.constants).X_OK);
+    return fsImpl.statSync(candidate).isFile();
   } catch {
     return false;
   }
 }
 
-export function findCliBinary(name, { env = process.env, homeDir = os.homedir() } = {}) {
+function compareNodeVersionsDesc(a, b) {
+  const pa = String(a).replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10));
+  const pb = String(b).replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const na = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const nb = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (na !== nb) return nb - na;
+  }
+  return String(b).localeCompare(String(a));
+}
+
+function discoverNvmNodeBinDirs(homeDir, fsImpl = fs) {
+  if (!homeDir || typeof fsImpl?.readdirSync !== "function") return [];
+  const nvmRoot = path.join(homeDir, ".nvm", "versions", "node");
+  try {
+    const entries = fsImpl.readdirSync(nvmRoot);
+    if (!Array.isArray(entries)) return [];
+    return entries
+      .map((entry) => (typeof entry === "string" ? entry : entry?.name))
+      .filter((name) => typeof name === "string" && name.trim().length > 0)
+      .sort(compareNodeVersionsDesc)
+      .map((ver) => path.join(nvmRoot, ver, "bin"));
+  } catch {
+    return [];
+  }
+}
+
+export function findCliBinary(name, { env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
   const overrideKey = name === "claude" ? "CLAUDE_CLI_BIN" : name === "codex" ? "CODEX_CLI_BIN" : null;
   const override = overrideKey && typeof env?.[overrideKey] === "string" ? env[overrideKey].trim() : "";
-  if (override && isExecutableFile(override)) return override;
+  if (override && isExecutableFile(override, fsImpl)) return override;
 
+  const explicitCcodexHome = typeof env?.CCODEX_HOME === "string" && env.CCODEX_HOME.trim()
+    ? env.CCODEX_HOME.trim()
+    : null;
+  const homeDirs = homeDir
+    ? [
+        path.join(homeDir, ".claude", "local"),
+        path.join(homeDir, ".local", "bin"),
+        path.join(homeDir, ".ccodex", "bin"),
+        path.join(homeDir, ".npm-global", "bin"),
+        path.join(homeDir, ".npm", "bin"),
+        path.join(homeDir, ".volta", "bin"),
+        path.join(homeDir, ".bun", "bin"),
+        path.join(homeDir, "Library", "pnpm"),
+        path.join(homeDir, ".local", "share", "pnpm"),
+        path.join(homeDir, ".fnm", "aliases", "default", "bin"),
+        path.join(homeDir, "Library", "Application Support", "fnm", "aliases", "default", "bin"),
+        path.join(homeDir, ".asdf", "shims"),
+        path.join(homeDir, ".mise", "shims"),
+        ...discoverNvmNodeBinDirs(homeDir, fsImpl)
+      ]
+    : [];
   const searchDirs = [
     ...String(env?.PATH ?? "").split(path.delimiter),
-    path.join(homeDir, ".local", "bin"),
-    path.join(homeDir, ".ccodex", "bin"),
+    ...(explicitCcodexHome ? [path.join(explicitCcodexHome, "bin")] : []),
+    ...homeDirs,
     "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
     "/usr/local/bin",
     path.dirname(process.execPath)
   ].filter(Boolean);
 
   for (const dir of new Set(searchDirs)) {
     const candidate = path.join(dir, name);
-    if (isExecutableFile(candidate)) return candidate;
+    if (isExecutableFile(candidate, fsImpl)) return candidate;
   }
   return null;
 }
 
-export function claudeCliStatus({ env = process.env, homeDir = os.homedir() } = {}) {
-  const bin = findCliBinary("claude", { env, homeDir });
-  const configDir = typeof env?.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()
-    ? env.CLAUDE_CONFIG_DIR.trim()
-    : path.join(homeDir, ".claude");
-  let hasAuthDir = false;
+function readJsonFileSafe(filePath, fsImpl = fs) {
   try {
-    hasAuthDir = fs.statSync(configDir).isDirectory();
+    const raw = fsImpl.readFileSync(filePath, "utf8");
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return null;
+    return JSON.parse(trimmed);
   } catch {
-    hasAuthDir = false;
+    return null;
   }
+}
+
+function hasCredentialFile(filePath, fsImpl = fs) {
+  try {
+    const stat = fsImpl.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    const raw = fsImpl.readFileSync(filePath, "utf8");
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith("{")) {
+      const parsed = JSON.parse(trimmed);
+      return Boolean(parsed && typeof parsed === "object" && Object.keys(parsed).length > 0);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasClaudeJsonLogin(filePath, fsImpl = fs) {
+  const parsed = readJsonFileSafe(filePath, fsImpl);
+  if (!parsed || typeof parsed !== "object") return false;
+  if (parsed.oauthAccount && typeof parsed.oauthAccount === "object" && Object.keys(parsed.oauthAccount).length > 0) {
+    return true;
+  }
+  if (parsed.claudeAiOauth && typeof parsed.claudeAiOauth === "object" && Object.keys(parsed.claudeAiOauth).length > 0) {
+    return true;
+  }
+  if (typeof parsed.primaryApiKey === "string" && parsed.primaryApiKey.trim().length > 0) {
+    return true;
+  }
+  if (parsed.loggedIn === true) {
+    return true;
+  }
+  if (parsed.hasCompletedOnboarding === true) {
+    return true;
+  }
+  if (typeof parsed.userID === "string" && parsed.userID.trim().length > 0 && Number(parsed.numStartups) > 0) {
+    return true;
+  }
+  return false;
+}
+
+function hasClaudeSettingsAuth(filePath, fsImpl = fs) {
+  const parsed = readJsonFileSafe(filePath, fsImpl);
+  if (!parsed || typeof parsed !== "object") return false;
+  if (typeof parsed.apiKeyHelper === "string" && parsed.apiKeyHelper.trim().length > 0) return true;
+  const settingsEnv = parsed.env && typeof parsed.env === "object" ? parsed.env : null;
+  if (!settingsEnv) return false;
+  return Boolean(
+    String(settingsEnv.ANTHROPIC_API_KEY ?? "").trim()
+    || String(settingsEnv.ANTHROPIC_AUTH_TOKEN ?? "").trim()
+    || String(settingsEnv.CLAUDE_CODE_OAUTH_TOKEN ?? "").trim()
+  );
+}
+
+export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
+  const bin = findCliBinary("claude", { env, homeDir, fs: fsImpl });
+  const explicitConfigDir = typeof env?.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()
+    ? env.CLAUDE_CONFIG_DIR.trim()
+    : null;
+  const configDir = explicitConfigDir || path.join(homeDir, ".claude");
+  const hasEnvAuth = Boolean(
+    String(env?.ANTHROPIC_API_KEY ?? "").trim()
+    || String(env?.ANTHROPIC_AUTH_TOKEN ?? "").trim()
+    || String(env?.CLAUDE_CODE_OAUTH_TOKEN ?? "").trim()
+  );
+  const hasAuth = hasEnvAuth
+    || hasCredentialFile(path.join(configDir, ".credentials.json"), fsImpl)
+    || hasCredentialFile(path.join(configDir, "credentials.json"), fsImpl)
+    || hasCredentialFile(path.join(configDir, "auth.json"), fsImpl)
+    || hasCredentialFile(path.join(configDir, "oauth.json"), fsImpl)
+    || hasCredentialFile(path.join(configDir, ".oauth-token"), fsImpl)
+    || hasClaudeJsonLogin(path.join(configDir, ".claude.json"), fsImpl)
+    || (!explicitConfigDir && hasClaudeJsonLogin(path.join(homeDir, ".claude.json"), fsImpl))
+    || hasClaudeSettingsAuth(path.join(configDir, "settings.json"), fsImpl);
   return {
-    available: Boolean(bin && hasAuthDir),
+    available: Boolean(bin && hasAuth),
+    installed: Boolean(bin),
+    bin: bin ?? null,
+    signedIn: Boolean(hasAuth),
     model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL
   };
 }
 
-export function codexCliStatus({ env = process.env, homeDir = os.homedir() } = {}) {
-  const bin = findCliBinary("codex", { env, homeDir });
+export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
+  const bin = findCliBinary("codex", { env, homeDir, fs: fsImpl });
   const hasFile = (p) => {
-    try { return fs.existsSync(p); } catch { return false; }
+    try { return fsImpl.existsSync(p); } catch { return false; }
   };
+  const hasNonEmptyDir = (dirPath) => {
+    try {
+      const stat = fsImpl.statSync(dirPath);
+      return Boolean(stat.isDirectory() && typeof fsImpl.readdirSync === "function" && fsImpl.readdirSync(dirPath).length > 0);
+    } catch {
+      return false;
+    }
+  };
+  const hasCodexDirAuth = (dir) => (
+    hasFile(path.join(dir, "auth.json"))
+    || hasFile(path.join(dir, "config.toml"))
+    || hasFile(path.join(dir, ".credentials.json"))
+    || hasNonEmptyDir(path.join(dir, "sessions"))
+  );
+  const hasCcodexDirAuth = (dir) => {
+    if (
+      hasFile(path.join(dir, "auth.json"))
+      || hasFile(path.join(dir, "config.toml"))
+      || hasFile(path.join(dir, ".credentials.json"))
+      || hasFile(path.join(dir, "install.json"))
+      || hasFile(path.join(dir, "current"))
+    ) {
+      return true;
+    }
+    try {
+      const stat = fsImpl.statSync(dir);
+      if (stat.isDirectory() && typeof fsImpl.readdirSync === "function") {
+        return fsImpl.readdirSync(dir).length > 0;
+      }
+      return stat.isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  const explicitCodexHome = typeof env?.CODEX_HOME === "string" && env.CODEX_HOME.trim()
+    ? env.CODEX_HOME.trim()
+    : null;
+  const explicitCcodexHome = typeof env?.CCODEX_HOME === "string" && env.CCODEX_HOME.trim()
+    ? env.CCODEX_HOME.trim()
+    : null;
+
+  const codexHome = explicitCodexHome || path.join(homeDir, ".codex");
+  const ccodexHome = explicitCcodexHome || path.join(homeDir, ".ccodex");
   const hasAuth =
-    hasFile(path.join(homeDir, ".codex", "auth.json"))
-    || hasFile(path.join(homeDir, ".codex", "config.toml"))
-    || hasFile(path.join(homeDir, ".ccodex"));
+    hasCodexDirAuth(codexHome)
+    || (explicitCcodexHome
+      ? hasCcodexDirAuth(ccodexHome)
+      : (!explicitCodexHome && (hasCcodexDirAuth(ccodexHome) || hasFile(path.join(homeDir, ".ccodex")))));
   return {
     available: Boolean(bin && hasAuth),
+    installed: Boolean(bin),
+    bin: bin ?? null,
+    signedIn: Boolean(hasAuth),
     model: String(env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL
   };
 }
@@ -183,15 +378,39 @@ export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIM
   });
 }
 
-export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
+export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind, binPath } = {}) {
   const allowed = {};
-  for (const key of ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE"]) {
+  for (const key of ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE"]) {
     if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
   }
   if (!allowed.HOME) allowed.HOME = homeDir;
-  if (!allowed.PATH) {
-    allowed.PATH = `${path.join(homeDir, ".local", "bin")}:${path.join(homeDir, ".ccodex", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
-  }
+  const explicitCcodexHome = typeof env?.CCODEX_HOME === "string" && env.CCODEX_HOME.trim()
+    ? env.CCODEX_HOME.trim()
+    : null;
+  const existingPathEntries = typeof env?.PATH === "string" && env.PATH
+    ? env.PATH.split(path.delimiter).filter(Boolean)
+    : [];
+  const enrichedPathEntries = [
+    ...(binPath ? [path.dirname(binPath)] : []),
+    path.dirname(process.execPath),
+    ...(explicitCcodexHome ? [path.join(explicitCcodexHome, "bin")] : []),
+    ...(homeDir
+      ? [
+          path.join(homeDir, ".local", "bin"),
+          path.join(homeDir, ".claude", "local"),
+          path.join(homeDir, ".ccodex", "bin"),
+          path.join(homeDir, ".volta", "bin"),
+          path.join(homeDir, ".bun", "bin"),
+          path.join(homeDir, ".npm-global", "bin")
+        ]
+      : []),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    ...existingPathEntries,
+    "/usr/bin",
+    "/bin"
+  ].filter(Boolean);
+  allowed.PATH = [...new Set(enrichedPathEntries)].join(path.delimiter);
   if (kind === "claude") {
     for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
@@ -249,6 +468,12 @@ function buildSystemPrompt({ baseInstructions, toolList }) {
   return parts.join("\n");
 }
 
+function formatStepArguments(args) {
+  const raw = JSON.stringify(args ?? {});
+  if (raw.length <= 2000) return raw;
+  return `${raw.slice(0, 2000)}…[clipped]`;
+}
+
 function formatConversationPrompt({ history, latestPrompt, toolSteps }) {
   const sections = [];
   if (history.length > 0) {
@@ -264,11 +489,71 @@ function formatConversationPrompt({ history, latestPrompt, toolSteps }) {
     sections.push(
       "Completed tool steps this turn:\n" +
         toolSteps
-          .map((step, i) => `Step ${i + 1} (${step.name} args=${JSON.stringify(step.arguments)}):\n${step.outputText}`)
+          .map((step, i) => `Step ${i + 1} (${step.name} args=${formatStepArguments(step.arguments)}):\n${step.output ?? step.outputText ?? ""}`)
           .join("\n\n")
     );
   }
   return sections.join("\n\n---\n\n");
+}
+
+function fitCliTurnConversation({
+  contextWindow,
+  systemPrompt,
+  history,
+  anchor,
+  toolSteps,
+  keepRecent = KEEP_RECENT_TOOL_OUTPUTS
+}) {
+  // Proactively stub large older toolSteps beyond the most recent `keepRecent`
+  // so multi-hop Supervisor turns never re-send huge stale outputs on stdin.
+  if (toolSteps.length > keepRecent) {
+    const cutoff = toolSteps.length - keepRecent;
+    for (let i = 0; i < cutoff; i += 1) {
+      const step = toolSteps[i];
+      const info = contextWindow.meta.get(step);
+      if (info && !info.stubbed && String(step.output ?? "").length >= 1_000) {
+        contextWindow.stub(step);
+      }
+    }
+  }
+
+  const items = [...history, anchor, ...toolSteps];
+  const stepHeaderChars = toolSteps.reduce(
+    (sum, step) => sum + 32 + String(step.name ?? "").length + formatStepArguments(step.arguments).length,
+    0
+  );
+  const fixedChars = String(systemPrompt ?? "").length + stepHeaderChars + 128;
+  contextWindow.fit(items, { fixedChars });
+
+  // Sync dropped history turns back into the caller's history array.
+  const kept = new Set(items);
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    if (!kept.has(history[i])) history.splice(i, 1);
+  }
+
+  // Final safety pass on exact serialized prompt length against token ceiling.
+  let userPrompt = formatConversationPrompt({ history, latestPrompt: anchor.content, toolSteps });
+  const maxTokens = contextWindow.maxInputTokens;
+  if (estimateTokens(String(systemPrompt ?? "").length + userPrompt.length) > maxTokens) {
+    // Stub any remaining older toolSteps (beyond newest) first, then drop oldest history turns.
+    for (let i = 0; i < Math.max(0, toolSteps.length - 1); i += 1) {
+      if (estimateTokens(String(systemPrompt ?? "").length + userPrompt.length) <= maxTokens) break;
+      const step = toolSteps[i];
+      const info = contextWindow.meta.get(step);
+      if (info && !info.stubbed && String(step.output ?? "").length >= 100) {
+        contextWindow.stub(step);
+        userPrompt = formatConversationPrompt({ history, latestPrompt: anchor.content, toolSteps });
+      } else if (!info && String(step.output ?? "").length >= 100) {
+        step.output = trimmedToolStub(step.name, String(step.output ?? "").length);
+        userPrompt = formatConversationPrompt({ history, latestPrompt: anchor.content, toolSteps });
+      }
+    }
+    while (history.length > 0 && estimateTokens(String(systemPrompt ?? "").length + userPrompt.length) > maxTokens) {
+      history.shift();
+      userPrompt = formatConversationPrompt({ history, latestPrompt: anchor.content, toolSteps });
+    }
+  }
+  return userPrompt;
 }
 
 function safeNotify(fn, payload) {
@@ -374,12 +659,13 @@ const DEFAULT_CLI_TRANSIENT_RETRIES = 2;
 const DEFAULT_CLI_RETRY_DELAYS_MS = Object.freeze([2000, 6000]);
 
 class CliTurnRunner {
-  constructor({ name, env, homeDir, timeoutMs, maxToolHops, transientRetries = DEFAULT_CLI_TRANSIENT_RETRIES, retryDelayMs = undefined, retryDelaysMs = undefined, runImpl, executeSingleTurn }) {
+  constructor({ name, env, homeDir, timeoutMs, maxToolHops, maxInputTokens, transientRetries = DEFAULT_CLI_TRANSIENT_RETRIES, retryDelayMs = undefined, retryDelaysMs = undefined, runImpl, executeSingleTurn }) {
     this.name = name;
     this.env = env;
     this.homeDir = homeDir;
     this.timeoutMs = timeoutMs;
     this.maxToolHops = maxToolHops;
+    this.maxInputTokens = maxInputTokens ?? maxInputTokensFromEnv(env, DEFAULT_MAX_INPUT_TOKENS);
     this.transientRetries = Math.max(0, Number(transientRetries) || 0);
     this.retryDelayMs = retryDelayMs !== undefined ? Math.max(0, Number(retryDelayMs) || 0) : null;
     this.retryDelaysMs = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_CLI_RETRY_DELAYS_MS;
@@ -441,9 +727,12 @@ class CliTurnRunner {
     let maxHops = clampHops(maxToolHopsOverride, this.maxToolHops);
     const contextBlock = buildContextBlock({ turnContext, memoryHits, scrutiny });
     const latestPrompt = contextBlock ? `${contextBlock}\n\n${input}` : String(input ?? "");
+    const contextWindow = new ToolLoopContext({ maxInputTokens: this.maxInputTokens });
     const history = (messages ?? [])
       .filter((m) => (m?.role === "user" || m?.role === "assistant") && typeof m?.content === "string" && m.content.trim())
-      .slice(-14);
+      .slice(-14)
+      .map((m) => contextWindow.mark({ role: m.role, content: String(m.content).slice(0, 2000) }, { kind: "history" }));
+    const anchor = contextWindow.mark({ role: "user", content: latestPrompt }, { kind: "anchor" });
     const allTools = tools.length > 0 ? tools : toolRegistry?.toOpenAITools?.() ?? [];
     const baseInstructions = instructions ?? `You are ${agent?.name ?? "OpenAGI"}, an always-on local assistant.`;
     const toolCalls = [];
@@ -460,15 +749,28 @@ class CliTurnRunner {
         ? "\n\nYour previous turn returned an empty reply with no tool_calls. Tools are still active: call the needed tools now to investigate or act, or provide a complete direct reply."
         : "";
       const systemPrompt = buildSystemPrompt({ baseInstructions: `${baseInstructions}${retryNote}`, toolList: allTools });
-      const userPrompt = formatConversationPrompt({ history, latestPrompt, toolSteps });
-
-      const turnOut = await this.runSingleTurnWithRetry({
-        model,
+      const userPrompt = fitCliTurnConversation({
+        contextWindow,
         systemPrompt,
-        userPrompt,
-        attachments: hop === 0 ? attachments : [],
-        signal: context.signal
+        history,
+        anchor,
+        toolSteps
       });
+
+      let turnOut;
+      try {
+        turnOut = await this.runSingleTurnWithRetry({
+          model,
+          systemPrompt,
+          userPrompt,
+          attachments: hop === 0 ? attachments : [],
+          signal: context.signal
+        });
+      } catch (error) {
+        const stop = providerFailureStop(error, { provider: this.name, model, toolCalls, signal: context.signal });
+        if (stop) return stop;
+        throw error;
+      }
       const pendingCalls = Array.isArray(turnOut.tool_calls) ? turnOut.tool_calls.filter((c) => c && typeof c.name === "string" && c.name.trim()) : [];
       if (pendingCalls.length === 0) {
         finalReply = String(turnOut.reply ?? "").trim();
@@ -502,11 +804,12 @@ class CliTurnRunner {
             : {})
         });
         const payload = invocation.ok ? invocation.result : { error: invocation.error };
-        toolSteps.push({
+        const clipped = clipToolOutput(JSON.stringify(payload), call.name);
+        toolSteps.push(contextWindow.mark({
           name: call.name,
           arguments: parsedArgs,
-          outputText: clipToolOutput(JSON.stringify(payload), call.name)
-        });
+          output: clipped
+        }, { kind: "output", contentKey: "output", tool: call.name, hop }));
       }
 
       if (typeof extendToolHops === "function") {
@@ -522,13 +825,28 @@ class CliTurnRunner {
 
     if (needsFinalAnswer || (!finalReply && toolSteps.length > 0)) {
       safeNotify(onProgress, { stage: "model", provider: this.name, model, hop: maxHops + 1, maxToolHops: maxHops + 1 });
-      const finalOut = await this.runSingleTurnWithRetry({
-        model,
-        systemPrompt: buildSystemPrompt({ baseInstructions: `${baseInstructions}\n\n${FINAL_ANSWER_NOTE}`, toolList: [] }),
-        userPrompt: formatConversationPrompt({ history, latestPrompt, toolSteps }),
-        attachments: [],
-        signal: context.signal
+      const finalSystemPrompt = buildSystemPrompt({ baseInstructions: `${baseInstructions}\n\n${FINAL_ANSWER_NOTE}`, toolList: [] });
+      const finalUserPrompt = fitCliTurnConversation({
+        contextWindow,
+        systemPrompt: finalSystemPrompt,
+        history,
+        anchor,
+        toolSteps
       });
+      let finalOut;
+      try {
+        finalOut = await this.runSingleTurnWithRetry({
+          model,
+          systemPrompt: finalSystemPrompt,
+          userPrompt: finalUserPrompt,
+          attachments: [],
+          signal: context.signal
+        });
+      } catch (error) {
+        const stop = providerFailureStop(error, { provider: this.name, model, toolCalls, signal: context.signal });
+        if (stop) return stop;
+        throw error;
+      }
       finalReply = String(finalOut.reply ?? "").trim();
     }
 
@@ -556,8 +874,14 @@ export class ClaudeCliProvider {
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
     this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
+    this.fastModel = options.fastModel !== undefined
+      ? options.fastModel
+      : (this.env?.CLAUDE_CLI_FAST_MODEL !== undefined
+        ? String(this.env.CLAUDE_CLI_FAST_MODEL).trim()
+        : DEFAULT_CLAUDE_CLI_FAST_MODEL);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
+    this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv(this.env, DEFAULT_MAX_INPUT_TOKENS);
     this.transientRetries = options.transientRetries ?? DEFAULT_CLI_TRANSIENT_RETRIES;
     this.retryDelayMs = options.retryDelayMs;
     this.retryDelaysMs = options.retryDelaysMs;
@@ -574,19 +898,48 @@ export class ClaudeCliProvider {
     return claudeCliStatus({ env: this.env, homeDir: this.homeDir }).available;
   }
 
-  resolveModel({ model } = {}) {
-    return model || this.model;
+  resolveModel({ model, task } = {}) {
+    if (model) return model;
+    const normalizedTask = String(task ?? "").trim().toLowerCase();
+    if (normalizedTask) {
+      const taskPin = String(this.env?.[`CLAUDE_CLI_MODEL_TASK_${normalizedTask.toUpperCase()}`] ?? "").trim();
+      if (taskPin) return taskPin;
+      if (LIGHTWEIGHT_CLI_TASKS.has(normalizedTask)) {
+        const fast = String(this.fastModel ?? "").trim();
+        if (fast && !DISABLED_FAST_MODEL_VALUES.has(fast.toLowerCase())) {
+          return fast;
+        }
+      }
+    }
+    return this.model;
   }
 
-  reasoningEffortSupport() {
-    const options = claudeEffortsForModel(this.model);
+  _configuredEffort(model, task = "chat") {
+    const allowed = claudeEffortsForModel(model);
+    if (allowed.length === 0) return null;
+    const normalizedTask = String(task ?? "").trim().toUpperCase();
+    const candidates = [
+      normalizedTask ? this.env?.[`CLAUDE_CLI_REASONING_EFFORT_TASK_${normalizedTask}`] : null,
+      this.env?.CLAUDE_CLI_REASONING_EFFORT
+    ];
+    for (const raw of candidates) {
+      const val = String(raw ?? "").trim().toLowerCase();
+      if (val && allowed.includes(val)) return val;
+    }
+    return null;
+  }
+
+  reasoningEffortSupport({ task = "chat" } = {}) {
+    const model = this.resolveModel({ task });
+    const options = claudeEffortsForModel(model);
+    const configuredDefault = this._configuredEffort(model, task);
     return {
       supported: options.length > 0,
       provider: this.name,
-      model: this.model,
+      model,
       options,
-      configuredDefault: null,
-      ...(options.length > 0 ? {} : { reason: `${this.model} does not take a reasoning-effort setting.` })
+      configuredDefault,
+      ...(options.length > 0 ? {} : { reason: `${model} does not take a reasoning-effort setting.` })
     };
   }
 
@@ -594,13 +947,17 @@ export class ClaudeCliProvider {
     const bin = this.resolveBinary();
     if (!bin) throw new Error("Claude Code CLI ('claude') was not found on this host.");
     const chosenModel = this.resolveModel(args);
-    const effort = claudeEffortsForModel(chosenModel).includes(args.reasoningEffort) ? args.reasoningEffort : null;
+    const requestedEffort = args.reasoningEffort !== undefined
+      ? args.reasoningEffort
+      : this._configuredEffort(chosenModel, args.task ?? "chat");
+    const effort = claudeEffortsForModel(chosenModel).includes(requestedEffort) ? requestedEffort : null;
     const runner = new CliTurnRunner({
       name: this.name,
       env: this.env,
       homeDir: this.homeDir,
       timeoutMs: this.timeoutMs,
       maxToolHops: this.maxToolHops,
+      maxInputTokens: this.maxInputTokens,
       transientRetries: this.transientRetries,
       retryDelayMs: this.retryDelayMs,
       retryDelaysMs: this.retryDelaysMs,
@@ -640,7 +997,7 @@ export class ClaudeCliProvider {
         try {
           res = await this.run(bin, cliArgs, {
             cwd: os.tmpdir(),
-            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude" }),
+            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
             timeoutMs: this.timeoutMs,
             input: `${userPrompt}${attachmentNote}`,
             signal
@@ -695,8 +1052,12 @@ export class CodexCliProvider {
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
     this.model = options.model ?? (String(this.env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL);
+    this.fastModel = options.fastModel !== undefined
+      ? options.fastModel
+      : (String(this.env?.CODEX_CLI_FAST_MODEL ?? "").trim() || null);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
+    this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv(this.env, DEFAULT_MAX_INPUT_TOKENS);
     this.transientRetries = options.transientRetries ?? DEFAULT_CLI_TRANSIENT_RETRIES;
     this.retryDelayMs = options.retryDelayMs;
     this.retryDelaysMs = options.retryDelaysMs;
@@ -713,17 +1074,47 @@ export class CodexCliProvider {
     return codexCliStatus({ env: this.env, homeDir: this.homeDir }).available;
   }
 
-  resolveModel({ model } = {}) {
-    return model || this.model;
+  resolveModel({ model, task } = {}) {
+    if (model) return model;
+    const normalizedTask = String(task ?? "").trim().toLowerCase();
+    if (normalizedTask) {
+      const taskPin = String(this.env?.[`CODEX_CLI_MODEL_TASK_${normalizedTask.toUpperCase()}`] ?? "").trim();
+      if (taskPin) return taskPin;
+      if (LIGHTWEIGHT_CLI_TASKS.has(normalizedTask)) {
+        const fast = String(this.fastModel ?? "").trim();
+        if (fast && !DISABLED_FAST_MODEL_VALUES.has(fast.toLowerCase())) {
+          return fast;
+        }
+      }
+    }
+    return this.model;
+  }
+
+  _configuredEffort(model, task = "chat") {
+    const allowed = codexEffortsForModel(model);
+    if (allowed.length === 0) return null;
+    const normalizedTask = String(task ?? "").trim().toUpperCase();
+    const candidates = [
+      normalizedTask ? this.env?.[`CODEX_CLI_REASONING_EFFORT_TASK_${normalizedTask}`] : null,
+      this.env?.CODEX_CLI_REASONING_EFFORT,
+      normalizedTask ? this.env?.[`OPENAI_REASONING_EFFORT_TASK_${normalizedTask}`] : null
+    ];
+    for (const raw of candidates) {
+      const val = String(raw ?? "").trim().toLowerCase();
+      if (val && allowed.includes(val)) return val;
+    }
+    return null;
   }
 
   // `codex exec -c model_reasoning_effort=...` per turn; unset keeps the
   // CLI's own configured default.
-  reasoningEffortSupport() {
-    const options = codexEffortsForModel(this.model);
+  reasoningEffortSupport({ task = "chat" } = {}) {
+    const model = this.resolveModel({ task });
+    const options = codexEffortsForModel(model);
+    const configuredDefault = this._configuredEffort(model, task);
     return {
-      supported: options.length > 0, provider: this.name, model: this.model, options, configuredDefault: null,
-      ...(options.length > 0 ? {} : { reason: `${this.model} does not take a reasoning-effort setting.` })
+      supported: options.length > 0, provider: this.name, model, options, configuredDefault,
+      ...(options.length > 0 ? {} : { reason: `${model} does not take a reasoning-effort setting.` })
     };
   }
 
@@ -731,13 +1122,17 @@ export class CodexCliProvider {
     const bin = this.resolveBinary();
     if (!bin) throw new Error("Codex CLI ('codex') was not found on this host.");
     const chosenModel = this.resolveModel(args);
-    const effort = codexEffortsForModel(chosenModel).includes(args.reasoningEffort) ? args.reasoningEffort : null;
+    const requestedEffort = args.reasoningEffort !== undefined
+      ? args.reasoningEffort
+      : this._configuredEffort(chosenModel, args.task ?? "chat");
+    const effort = codexEffortsForModel(chosenModel).includes(requestedEffort) ? requestedEffort : null;
     const runner = new CliTurnRunner({
       name: this.name,
       env: this.env,
       homeDir: this.homeDir,
       timeoutMs: this.timeoutMs,
       maxToolHops: this.maxToolHops,
+      maxInputTokens: this.maxInputTokens,
       transientRetries: this.transientRetries,
       retryDelayMs: this.retryDelayMs,
       retryDelaysMs: this.retryDelaysMs,
@@ -769,6 +1164,7 @@ export class CodexCliProvider {
             "-s", "read-only",
             "-m", model,
             ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
+            "--config", "mcp_servers={}",
             "--config", 'approval_policy="never"',
             ...imageArgs,
             "--output-schema", schemaPath,
@@ -777,7 +1173,7 @@ export class CodexCliProvider {
           ];
           const res = await this.run(bin, cliArgs, {
             cwd: dir,
-            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "codex" }),
+            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "codex", binPath: bin }),
             timeoutMs: this.timeoutMs,
             input: combinedPrompt,
             signal

@@ -14,6 +14,7 @@ import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
+import { runDayOneBootstrap } from "./bootstrap.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 
@@ -708,7 +709,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             return fail(400, "Send a JSON object: { enabled?, slots? }.");
           }
           try {
-            const config = upsertBriefScheduleConfig(cronScheduler, body, { timezone: body.timezone });
+            const ownerName = supervisor?.config?.ownerName ?? resolveRuntime()?.config?.ownerName ?? null;
+            const config = upsertBriefScheduleConfig(cronScheduler, body, { timezone: body.timezone, ownerName });
             return ok({ ok: true, ...config });
           } catch (err) {
             return fail(400, String(err?.message ?? "Invalid brief schedule.").slice(0, 220));
@@ -725,7 +727,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const body = (await readObject(readBody)) ?? {};
         const slotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : "morning";
         try {
-          const res = triggerBriefNow(cronScheduler, resolveRuntime(), { slotId });
+          const ownerName = supervisor?.config?.ownerName ?? resolveRuntime()?.config?.ownerName ?? null;
+          const res = triggerBriefNow(cronScheduler, resolveRuntime(), { slotId, ownerName });
           return ok({
             ok: true,
             queued: res.queued !== false,
@@ -736,6 +739,29 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         } catch (err) {
           return fail(400, String(err?.message ?? "Could not trigger brief run.").slice(0, 220));
         }
+      }
+      if (parts.length === 1 && parts[0] === "bootstrap") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const body = (await readObject(readBody)) ?? {};
+        const roots = Array.isArray(body.roots)
+          ? body.roots.filter((r) => typeof r === "string" && r.trim()).slice(0, 20)
+          : null;
+        const autoPinMax = body.autoPinMax !== undefined && Number.isInteger(Number(body.autoPinMax))
+          ? Math.max(0, Math.min(40, Number(body.autoPinMax)))
+          : 12;
+        const result = await runDayOneBootstrap({
+          runtime: resolveRuntime(),
+          supervisor,
+          cron: resolveCron(),
+          ...(typeof body.homeDir === "string" && body.homeDir.trim() ? { homeDir: body.homeDir.trim() } : {}),
+          ...(roots ? { roots } : {}),
+          enableFleet: body.enableFleet !== false,
+          enableBriefSchedule: body.enableBriefSchedule !== false,
+          enableLocalDirectRunner: body.enableLocalDirectRunner !== false,
+          importHarnesses: body.importHarnesses !== false,
+          autoPinMax
+        });
+        return ok(result);
       }
       if (parts[0] === "requests" && (parts.length === 1 || (parts.length === 3 && parts[2] === "status"))) {
         const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now());

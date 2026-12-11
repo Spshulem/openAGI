@@ -64,16 +64,23 @@ test("brief schedule defaults, upsert, legacy job migration/deduplication, and H
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cron = new FileBackedCronScheduler({ storePath: path.join(dir, "jobs.json") });
 
-  // Defaults before any jobs are created
+  // Honest defaults before any jobs are provisioned
   const initial = getBriefScheduleConfig(cron, { timezone: "America/Los_Angeles" });
-  assert.equal(initial.enabled, true);
+  assert.equal(initial.enabled, false);
+  assert.equal(initial.provisioned, false);
   assert.equal(initial.timezone, "America/Los_Angeles");
   assert.deepEqual(
-    initial.slots.map((s) => ({ id: s.id, dailyAt: s.dailyAt, enabled: s.enabled, jobId: s.jobId })),
+    initial.slots.map((s) => ({
+      id: s.id,
+      dailyAt: s.dailyAt,
+      suggestedDailyAt: s.suggestedDailyAt,
+      enabled: s.enabled,
+      jobId: s.jobId
+    })),
     [
-      { id: "morning", dailyAt: "08:30", enabled: true, jobId: "portfolio-brief-morning" },
-      { id: "midday", dailyAt: "13:00", enabled: true, jobId: "portfolio-brief-midday" },
-      { id: "evening", dailyAt: "18:00", enabled: true, jobId: "portfolio-brief-evening" }
+      { id: "morning", dailyAt: "08:30", suggestedDailyAt: "08:30", enabled: false, jobId: "portfolio-brief-morning" },
+      { id: "midday", dailyAt: "13:00", suggestedDailyAt: "13:00", enabled: false, jobId: "portfolio-brief-midday" },
+      { id: "evening", dailyAt: "18:00", suggestedDailyAt: "18:00", enabled: false, jobId: "portfolio-brief-evening" }
     ]
   );
 

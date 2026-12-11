@@ -380,10 +380,11 @@ export function noticeHoldScope(question) {
 }
 
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
-  if (!question || question.status && question.status !== "open") return false;
+  if (!question || (question.status && question.status !== "open")) return false;
+  if (question.suppressed === true) return false;
   const verifiedBlocker = questionHasVerifiedOwnerBlocker(question, { kind });
   if (kind === "completed" && !verifiedBlocker) return false;
-  if (kind === "suggestion" && question.meta?.plan?.nextAction == null) return false;
+  if ((question.askType === "fyi" || question.meta?.askType === "fyi") && !verifiedBlocker) return false;
   // By the question's own kind: a card passes its display kind (blocker,
   // ci_failed), which does not say where the question came from.
   if (isSupervisorFollowThrough(question, { kind: question?.kind ?? kind }) && !verifiedBlocker) return false;
@@ -548,16 +549,24 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
   if (!question || question.status !== "open") return false;
   if (row?.muted) return false;
   const prRef = question.prRef ?? row?.prRef ?? pr?.ref ?? null;
-  const effectivePr = pr ?? row?.pr ?? question.contextSnapshot?.pr ?? null;
-  if (row?.pr?.state && SETTLED_PR.has(row.pr.state)) {
+  const rowPrMatches = Boolean(
+    row?.pr
+    && (!prRef || !row.pr.ref || String(row.pr.ref).trim().toLowerCase() === String(prRef).trim().toLowerCase())
+  );
+  const effectivePr = pr ?? (rowPrMatches ? row.pr : null) ?? question.contextSnapshot?.pr ?? null;
+  const settledPr = effectivePr && SETTLED_PR.has(effectivePr.state)
+    && (!prRef || !effectivePr.ref || String(effectivePr.ref).trim().toLowerCase() === String(prRef).trim().toLowerCase())
+    ? effectivePr
+    : null;
+  if (settledPr) {
     const isPrBoundMergeOrError = question.kind === "ready"
       || question.kind === "session-error"
       || question.mergeAsk
-      || isMergeReadyQuestion(question, row, prRef);
+      || isMergeReadyQuestion(question, row, prRef, settledPr);
     if (isPrBoundMergeOrError) return false;
     if (question.prRef) {
-      if (row.pr.state === "CLOSED") return false;
-      const mergedMs = Date.parse(row.pr.mergedAt ?? "");
+      if (settledPr.state === "CLOSED") return false;
+      const mergedMs = Date.parse(settledPr.mergedAt ?? "");
       const askedMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
       const mergedAfterAsk = Number.isFinite(mergedMs) && Number.isFinite(askedMs) && mergedMs >= askedMs;
       const isPreMergeActionAsk = /\b(?:merge|close|rebuild|rebase|fix ci|push|review|approve pr)\b/i.test(`${question.title ?? ""} ${question.body ?? ""}`);
@@ -1494,7 +1503,7 @@ function redactStringsInPlace(value) {
 
 export function buildSupervisorCard(
   question,
-  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, now = Date.now() } = {}
+  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
   const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
@@ -1639,10 +1648,20 @@ export function buildSupervisorCard(
     || cleanWorkspaceName(row?.workspace ?? thread?.workspace ?? snap?.workspace)
     || (prTitle ? clampText(prTitle, 90) : null)
     || null;
-  const fallbackProjectForTitle = deriveCardProject(
-    { repo: row?.repo ?? thread?.repo ?? snap?.repo ?? parsedPr?.repo ?? null, workspace: row?.workspace ?? thread?.workspace ?? snap?.workspace ?? null, project: question?.project ?? row?.project ?? null, cwd: row?.cwd ?? null },
-    thread ?? row
-  );
+  const projectInput = {
+    ...question,
+    repo: row?.repo ?? thread?.repo ?? snap?.repo ?? parsedPr?.repo ?? null,
+    workspace: row?.workspace ?? thread?.workspace ?? snap?.workspace ?? null,
+    project: question?.project ?? row?.project ?? null,
+    prRef: prRef ?? candidatePrRef ?? question?.prRef ?? null,
+    cwd: row?.cwd ?? thread?.cwd ?? null
+  };
+  const fallbackProjectForTitle = resolveCanonicalCardProject(projectInput, {
+    organizationProjects,
+    thread: thread ?? row,
+    projectAliases,
+    orgOverride
+  });
   const humanProjectFallback = fallbackProjectForTitle && fallbackProjectForTitle !== "general" ? fallbackProjectForTitle : null;
   const labelForOpaquePrefix = distinctTitle || sessionTitle || humanProjectFallback;
 
@@ -1742,10 +1761,12 @@ export function buildSupervisorCard(
       : null
   } : null;
 
-  const project = deriveCardProject(
-    { repo: row?.repo ?? thread?.repo ?? snap?.repo ?? parsedPr?.repo ?? null, workspace: row?.workspace ?? thread?.workspace ?? snap?.workspace ?? null, project: question?.project ?? row?.project ?? null, cwd: row?.cwd ?? null },
-    thread ?? row
-  );
+  const project = resolveCanonicalCardProject(projectInput, {
+    organizationProjects,
+    thread: thread ?? row,
+    projectAliases,
+    orgOverride
+  });
   const actorLabel = deriveActorLabel(row, thread);
   const subchannel = deriveSubchannel(row, thread, project);
   const blockingImpact = computeBlockingImpact({
@@ -1913,6 +1934,11 @@ export function buildSupervisorCard(
     && asksMergeOrReviewer
   );
 
+  const effectiveAskType = (question?.askType === "fyi" || question?.meta?.askType === "fyi")
+    ? "fyi"
+    : decisionContext.askType;
+  const fyiSuppressed = effectiveAskType === "fyi" && !ownerDecision.ownerBlocker;
+
   return {
     id: question.id,
     questionId: question.id,
@@ -1924,11 +1950,11 @@ export function buildSupervisorCard(
     ...ownerDecision,
     // The decision's default action is the aligned (recommended) one.
     ...(aligned.primaryAction && ownerDecision.decisionAction ? { decisionAction: buildOwnerDecision(question, { kind, primaryAction: aligned.primaryAction }).decisionAction } : {}),
-    // Held for context, or Supervisor delivery recovery ("N stopped. Nudges
-    // can't get through"): neither waits on the owner, so no Done is needed.
+    // Held for context, passive FYIs, or Supervisor delivery recovery ("N stopped.
+    // Nudges can't get through"): none wait on the owner, so no Done is needed.
     // (a send that may have landed stays the owner's: needsOwnerDecision).
-    ...(heldForContext ? { needsYou: false } : {}),
-    askType: decisionContext.askType,
+    ...(heldForContext || fyiSuppressed ? { needsYou: false } : {}),
+    askType: effectiveAskType,
     contextStatus: decisionContext.complete ? "complete" : (heldForContext ? "requested" : "incomplete"),
     decisionContext: { ...decisionContext, text: renderDecisionContext(decisionContext, { markdown: true }) },
     decisionView,
@@ -2140,6 +2166,249 @@ function applyProjectAlias(name, aliases = null) {
 
 function extractProjectFromPath(rawPath) {
   return extractProjectFromCwd(rawPath);
+}
+
+const GENERIC_CONTAINER_PROJECT_KEYS = new Set(["buildbetter", "openagi", "general"]);
+
+export const SANDBOX_BWRAP_GROUP_KEY = "infra:sandbox-bwrap";
+const SANDBOX_BWRAP_FAILURE_RE = /\bbwrap\b|no\s+permissions?\s+to\s+create\s+(?:a\s+)?new\s+namespace|bubblewrap|unprivileged\s+user\s+namespaces?|user\s+namespace\s+(?:creation|permission)|operation\s+not\s+permitted[^\n]{0,80}namespace/i;
+
+export function isSandboxBwrapFailure(question = null, card = null) {
+  if (String(question?.dedupeKey ?? card?.dedupeKey ?? "").trim().toLowerCase() === SANDBOX_BWRAP_GROUP_KEY) {
+    return true;
+  }
+  const combined = [
+    question?.title,
+    question?.body,
+    question?.askContext,
+    question?.card,
+    question?.meta?.error,
+    card?.headline,
+    card?.summary,
+    card?.decisionFact
+  ].filter(Boolean).join(" ");
+  return Boolean(combined && SANDBOX_BWRAP_FAILURE_RE.test(combined));
+}
+
+function escapeProjectRegex(str) {
+  return String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function compactProjectKey(str) {
+  return String(str ?? "").trim().replace(/^#/, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function projectTokenMatches(haystack, token) {
+  const clean = String(token ?? "").trim();
+  if (!clean || clean.length < 2 || !haystack) return false;
+  if (clean.includes("/") || clean.includes("#")) {
+    return haystack.toLowerCase().includes(clean.toLowerCase());
+  }
+  try {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeProjectRegex(clean)}(?:$|[^a-z0-9])`, "i").test(haystack);
+  } catch {
+    return haystack.toLowerCase().includes(clean.toLowerCase());
+  }
+}
+
+function repoFromOrgProject(proj) {
+  if (typeof proj?.repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(proj.repo.trim())) {
+    return proj.repo.trim();
+  }
+  for (const m of Array.isArray(proj?.matchers) ? proj.matchers : []) {
+    if (typeof m === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.trim())) {
+      return m.trim();
+    }
+  }
+  return null;
+}
+
+// Resolves a question/card's canonical project name against organization.projects[]
+// (name, repo, matchers, aliases) so every card and projected question shares the
+// exact same canonical pinned project name instead of raw repo slugs or container
+// buckets like openAGI / BuildBetter swallowing subprojects such as Paid Ads or Strictly.
+export function resolveCanonicalCardProject(
+  question = null,
+  { organizationProjects = [], thread = null, projectAliases = null, orgOverride = null } = {}
+) {
+  const effectiveAliases = projectAliases ?? orgOverride?.projectAliases ?? null;
+  const effectiveOrgOverride = orgOverride ?? (effectiveAliases ? { projectAliases: effectiveAliases } : null);
+  const orgList = Array.isArray(organizationProjects)
+    ? organizationProjects.filter((p) => p && typeof p.name === "string" && p.name.trim())
+    : [];
+
+  const matchByDirectToken = (rawValue) => {
+    const clean = String(rawValue ?? "").trim().replace(/^#/, "");
+    if (!clean || isJunkProjectToken(clean)) return null;
+    const cleanLower = clean.toLowerCase();
+    const cleanCompact = compactProjectKey(clean);
+    if (!cleanCompact) return null;
+    let best = null;
+    let bestScore = -1;
+    for (const proj of orgList) {
+      const name = proj.name.trim();
+      const nameLower = name.toLowerCase();
+      const nameCompact = compactProjectKey(name);
+      const cfgRepo = repoFromOrgProject(proj)?.toLowerCase() ?? null;
+      const cfgRepoLeaf = cfgRepo ? cfgRepo.split("/").pop() : null;
+      const aliases = Array.isArray(proj.aliases) ? proj.aliases : [];
+      const matchers = Array.isArray(proj.matchers) ? proj.matchers : [];
+      const pinnedBonus = proj.pinned === true ? 10 : 0;
+      const specificBonus = GENERIC_CONTAINER_PROJECT_KEYS.has(nameCompact) ? 0 : 20;
+      let score = -1;
+      if (cleanLower === nameLower || cleanCompact === nameCompact) {
+        score = 100 + specificBonus + pinnedBonus;
+      } else if (cfgRepo && (cleanLower === cfgRepo || (cfgRepoLeaf && (cleanLower === cfgRepoLeaf || cleanCompact === compactProjectKey(cfgRepoLeaf))))) {
+        score = 95 + specificBonus + pinnedBonus;
+      } else {
+        for (const token of [...aliases, ...matchers]) {
+          const t = String(token ?? "").trim();
+          if (!t || t.length < 2) continue;
+          const tLower = t.toLowerCase();
+          const tCompact = compactProjectKey(t);
+          if (cleanLower === tLower || (tCompact && cleanCompact === tCompact)) {
+            score = Math.max(score, 90 + specificBonus + pinnedBonus);
+          } else if (projectTokenMatches(clean, t)) {
+            score = Math.max(score, 75 + specificBonus + pinnedBonus + Math.min(10, t.length));
+          }
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = name;
+      }
+    }
+    return best;
+  };
+
+  // Explicit per-thread owner assignment wins first (canonicalized through org projects if possible).
+  const overrideProj = typeof orgOverride?.project === "string" ? orgOverride.project.trim().replace(/^#/, "") : "";
+  if (overrideProj && overrideProj.toLowerCase() !== "general") {
+    return matchByDirectToken(overrideProj) ?? applyProjectAlias(overrideProj, effectiveAliases);
+  }
+
+  if (orgList.length > 0) {
+    const prRef = String(
+      question?.prRef ?? thread?.pr?.ref ?? thread?.prRefs?.[0] ?? question?.contextSnapshot?.pr?.ref ?? ""
+    ).trim();
+    const parsedPr = parsePrRef(prRef);
+    const prRepoLower = parsedPr?.repo?.toLowerCase() ?? null;
+    const prNum = parsedPr?.number ?? null;
+    const explicitRepoLower = String(
+      question?.repo ?? thread?.repo ?? question?.contextSnapshot?.repo ?? prRepoLower ?? ""
+    ).trim().toLowerCase() || null;
+    const rawProject = String(question?.project ?? thread?.project ?? "").trim().replace(/^#/, "");
+    const rawWorkspace = String(question?.workspace ?? thread?.workspace ?? question?.contextSnapshot?.workspace ?? "").trim();
+    const paseoProjectName = String(thread?.meta?.paseoProjectName ?? "").trim();
+    const cwdProject = extractProjectFromPath(
+      thread?.cwd ?? thread?.meta?.paseoProjectRoot ?? thread?.meta?.paseoCwd ?? thread?.meta?.agentLabels?.["migration.originalCwd"] ?? question?.cwd ?? null
+    );
+    const titleHaystack = [
+      question?.title,
+      question?.headline,
+      thread?.title,
+      thread?.pr?.title,
+      thread?.branch,
+      prRef,
+      rawWorkspace,
+      rawProject
+    ].filter(Boolean).join(" | ");
+    const bodyHaystack = [
+      question?.body,
+      question?.summary,
+      question?.askContext
+    ].filter(Boolean).join(" | ").slice(0, 1200);
+
+    const directCandidates = [rawProject, rawWorkspace, paseoProjectName, cwdProject]
+      .filter((v) => v && !isJunkProjectToken(v));
+
+    let bestName = null;
+    let bestScore = 0;
+
+    for (const proj of orgList) {
+      const name = proj.name.trim();
+      const nameLower = name.toLowerCase();
+      const nameCompact = compactProjectKey(name);
+      const isGeneric = GENERIC_CONTAINER_PROJECT_KEYS.has(nameCompact);
+      const pinnedBonus = proj.pinned === true ? 10 : 0;
+      const cfgRepoLower = repoFromOrgProject(proj)?.toLowerCase() ?? null;
+      const cfgRepoLeaf = cfgRepoLower ? cfgRepoLower.split("/").pop() : null;
+      const cfgRepoLeafCompact = cfgRepoLeaf ? compactProjectKey(cfgRepoLeaf) : null;
+      const rawTokens = [
+        ...(Array.isArray(proj.aliases) ? proj.aliases : []),
+        ...(Array.isArray(proj.matchers) ? proj.matchers : []),
+        name
+      ].map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2);
+
+      let score = 0;
+
+      // 1. Direct identity match on project / workspace / paseoProjectName / cwd leaf.
+      for (const cand of directCandidates) {
+        const cLower = cand.toLowerCase();
+        const cCompact = compactProjectKey(cand);
+        if (!cCompact) continue;
+        const baseDirect = isGeneric ? 45 : 120;
+        if (cLower === nameLower || cCompact === nameCompact) {
+          score = Math.max(score, baseDirect + pinnedBonus);
+        } else if (cfgRepoLower && (cLower === cfgRepoLower || cLower === cfgRepoLeaf || (cfgRepoLeafCompact && cCompact === cfgRepoLeafCompact))) {
+          score = Math.max(score, baseDirect + pinnedBonus);
+        } else {
+          for (const t of rawTokens) {
+            const tl = t.toLowerCase();
+            const tc = compactProjectKey(t);
+            if (isGeneric && GENERIC_CONTAINER_PROJECT_KEYS.has(tc)) continue;
+            if (cLower === tl || (tc && cCompact === tc)) {
+              score = Math.max(score, (isGeneric ? 42 : 118) + pinnedBonus);
+            } else if (!isGeneric && projectTokenMatches(cand, t)) {
+              score = Math.max(score, 108 + pinnedBonus + Math.min(10, t.length));
+            }
+          }
+        }
+      }
+
+      // 2. Repo match from PR ref or thread/question repo.
+      if (cfgRepoLower) {
+        if (prRepoLower && cfgRepoLower === prRepoLower) {
+          score = Math.max(score, (isGeneric ? 40 : 115) + pinnedBonus);
+        } else if (explicitRepoLower && cfgRepoLower === explicitRepoLower) {
+          score = Math.max(score, (isGeneric ? 38 : 110) + pinnedBonus);
+        }
+      }
+
+      // 3. Matcher / alias / name match in title, branch, PR ref, workspace, body.
+      for (const t of rawTokens) {
+        const tl = t.toLowerCase();
+        const tc = compactProjectKey(t);
+        if (tl === "buildbetter" || tl === "buildbetter-app/buildbetter" || tl === "general") continue;
+        if (isGeneric && GENERIC_CONTAINER_PROJECT_KEYS.has(tc)) {
+          if (titleHaystack && projectTokenMatches(titleHaystack, t)) {
+            score = Math.max(score, 30 + pinnedBonus);
+          }
+          continue;
+        }
+        if (prNum && (tl === String(prNum) || tl.endsWith(`#${prNum}`))) {
+          score = Math.max(score, 130 + pinnedBonus);
+          continue;
+        }
+        if (titleHaystack && projectTokenMatches(titleHaystack, t)) {
+          score = Math.max(score, (isGeneric ? 35 : 95) + pinnedBonus + Math.min(15, t.length));
+        } else if (bodyHaystack && projectTokenMatches(bodyHaystack, t)) {
+          score = Math.max(score, (isGeneric ? 25 : 75) + pinnedBonus + Math.min(10, t.length));
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestName = name;
+      }
+    }
+
+    if (bestName && bestScore > 0) {
+      return bestName;
+    }
+  }
+
+  return deriveCardProject(question, thread, effectiveOrgOverride);
 }
 
 export function deriveCardProject(card = null, thread = null, orgOverride = null) {
@@ -2357,7 +2626,7 @@ export function computeBlockingImpact({
 
 export function buildSupervisorDeck(
   state,
-  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), knownRepos = null, knownPrRefs = null, blockingResolver = null, projectAliases = null, activeGoalResolver = null, onCardError = null } = {}
+  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), knownRepos = null, knownPrRefs = null, blockingResolver = null, projectAliases = null, organizationProjects = null, threadAssignments = null, activeGoalResolver = null, onCardError = null } = {}
 ) {
   const prefs = normalizePreferences(preferences ?? state?.preferences);
   const snapshot = state?.snapshot ?? null;
@@ -2366,7 +2635,19 @@ export function buildSupervisorDeck(
   for (const r of snapshot?.threads ?? []) if (r?.key) rowsByKey.set(r.key, r);
   const actions = Array.isArray(state?.actions) ? state.actions : [];
   const questions = Array.isArray(state?.questions) ? state.questions : [];
+  const orgProjects = Array.isArray(organizationProjects)
+    ? organizationProjects
+    : (Array.isArray(state?.organization?.projects) ? state.organization.projects : []);
+  const assignments = threadAssignments ?? state?.organization?.threadAssignments ?? null;
   const aliasOverride = projectAliases ? { projectAliases } : null;
+  const orgOverrideForThread = (threadKey) => {
+    const rawAssign = threadKey && assignments && typeof assignments === "object" ? assignments[threadKey] : null;
+    const assigned = typeof rawAssign === "string"
+      ? { project: rawAssign }
+      : (rawAssign && typeof rawAssign === "object" ? rawAssign : null);
+    if (!assigned && !projectAliases) return null;
+    return { ...(assigned ?? {}), ...(projectAliases ? { projectAliases } : {}) };
+  };
 
   const deckKnownRepos = new Set(knownRepos ?? []);
   const deckKnownPrRefs = new Set();
@@ -2440,7 +2721,22 @@ export function buildSupervisorDeck(
     // it never takes the whole deck, and the state route, down with it.
     .flatMap((q) => {
       try {
-        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, knownRepos: deckKnownRepos, knownPrRefs: deckKnownPrRefs, actions, prefs, blockingResolver, activeGoalResolver, now })];
+        const primaryKey = q.threadKey ?? q.threadKeys?.[0] ?? null;
+        return [buildSupervisorCard(q, {
+          rowsByKey,
+          threadsByKey,
+          prsByKey,
+          knownRepos: deckKnownRepos,
+          knownPrRefs: deckKnownPrRefs,
+          actions,
+          prefs,
+          blockingResolver,
+          activeGoalResolver,
+          organizationProjects: orgProjects,
+          projectAliases,
+          orgOverride: orgOverrideForThread(primaryKey),
+          now
+        })];
       } catch (error) {
         if (!onCardError) throw error;
         onCardError(q, error);
@@ -2490,9 +2786,41 @@ export function buildSupervisorDeck(
   const seenPrThreads = new Map();
   const actionableCardByPr = new Map(); // canonicalPr -> richer actionable card
   const seenSnagGroups = new Map(); // groupKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
+  let bwrapGroup = null; // Single grouped infra card for all sandbox/bwrap namespace failures
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
     const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
+    if (isSandboxBwrapFailure(srcQ, card)) {
+      const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length
+        ? card.threadKeys
+        : (card.threadKey ? [card.threadKey] : []);
+      const cardRow = card.threadKey ? rowsByKey.get(card.threadKey) : null;
+      const cardThread = card.threadKey ? (threadsByKey.get(card.threadKey) ?? cardRow) : null;
+      const cardTitleLabel = card.sessionTitle || cleanSessionTitle(cardRow?.title) || cleanWorkspaceName(cardRow?.workspace) || card.threadKey || null;
+      const cardProject = resolveCanonicalCardProject(
+        { ...srcQ, ...card },
+        { organizationProjects: orgProjects, thread: cardThread, projectAliases, orgOverride: orgOverrideForThread(card.threadKey) }
+      );
+      if (bwrapGroup) {
+        for (const tk of cardThreadKeys) if (tk) bwrapGroup.threadKeys.add(tk);
+        if (cardTitleLabel) bwrapGroup.titles.add(cardTitleLabel);
+        if (cardProject && cardProject !== "general") bwrapGroup.projects.add(cardProject);
+        if (card.questionId) bwrapGroup.questionIds.add(card.questionId);
+        if (card.needsYou !== false && card.askType !== "fyi") bwrapGroup.card.needsYou = true;
+        continue;
+      }
+      card.dedupeKey = SANDBOX_BWRAP_GROUP_KEY;
+      card.groupKey = SANDBOX_BWRAP_GROUP_KEY;
+      bwrapGroup = {
+        card,
+        threadKeys: new Set(cardThreadKeys.filter(Boolean)),
+        titles: new Set(cardTitleLabel ? [cardTitleLabel] : []),
+        projects: new Set(cardProject && cardProject !== "general" ? [cardProject] : []),
+        questionIds: new Set(card.questionId ? [card.questionId] : [])
+      };
+      dedupedAllQuestionCards.push(card);
+      continue;
+    }
     const isPermissionPrompt = srcQ?.kind === "prompt" || card?.kind === "permission";
     const isStructuredChoice = srcQ?.kind === "agent-card" && Boolean(srcQ?.meta?.cardId);
     const isStuckOrDeliver = srcQ?.kind === "stuck" || srcQ?.kind === "deliver";
@@ -2559,7 +2887,11 @@ export function buildSupervisorDeck(
       }
     }
     if (isStuckOrDeliver && !isPermissionPrompt && !isStructuredChoice) {
-      const normProj = deriveCardProject(card, card.threadKey ? rowsByKey.get(card.threadKey) : null, aliasOverride).toLowerCase();
+      const cardThread = card.threadKey ? (threadsByKey.get(card.threadKey) ?? rowsByKey.get(card.threadKey)) : null;
+      const normProj = resolveCanonicalCardProject(
+        { ...srcQ, ...card },
+        { organizationProjects: orgProjects, thread: cardThread, projectAliases, orgOverride: orgOverrideForThread(card.threadKey) }
+      ).toLowerCase();
       const snagKey = normalizeSnagKeyForCard(srcQ, card);
       const visibilityBucket = card?.needsYou === false ? "bg" : "you";
       const groupKey = snagKey ? `${visibilityBucket}|${normProj}|${snagKey}` : (canonicalPr ? `pr:${canonicalPr}` : null);
@@ -2612,16 +2944,53 @@ export function buildSupervisorDeck(
       : `Affects ${count} threads.`;
     entry.card.summary = clampText(`${affectedLine} ${entry.card.summary ?? ""}`.trim(), 520);
   }
-  const questionCards = dedupedAllQuestionCards.filter((card) => card.needsYou !== false);
+  if (bwrapGroup && bwrapGroup.questionIds.size > 1) {
+    const mergedKeys = [...bwrapGroup.threadKeys];
+    const count = Math.max(mergedKeys.length, bwrapGroup.questionIds.size);
+    const titles = [...bwrapGroup.titles].slice(0, 6);
+    const projects = [...bwrapGroup.projects].slice(0, 6);
+    bwrapGroup.card.kind = "infra";
+    bwrapGroup.card.kindLabel = "System";
+    bwrapGroup.card.dedupeKey = SANDBOX_BWRAP_GROUP_KEY;
+    bwrapGroup.card.groupKey = SANDBOX_BWRAP_GROUP_KEY;
+    bwrapGroup.card.threadKeys = mergedKeys;
+    bwrapGroup.card.affectedThreadCount = count;
+    bwrapGroup.card.affectedThreads = titles;
+    bwrapGroup.card.affectedProjects = projects;
+    bwrapGroup.card.collapsedQuestionIds = [...bwrapGroup.questionIds];
+    bwrapGroup.card.headline = clampText(
+      `Sandbox namespace (bwrap) failure across ${count} threads`,
+      140
+    );
+    const projPart = projects.length > 0 ? `Projects: ${projects.join(", ")}. ` : "";
+    const threadPart = titles.length > 0
+      ? `Affected threads (${count}): ${titles.join(", ")}${count > titles.length ? ` (+${count - titles.length} more)` : ""}.`
+      : `Affects ${count} threads.`;
+    bwrapGroup.card.summary = clampText(
+      `${projPart}${threadPart} Multiple sessions failed to create a Linux user namespace (bwrap).`.trim(),
+      520
+    );
+  }
+  const questionCards = dedupedAllQuestionCards.filter(
+    (card) => card.needsYou !== false && (card.askType !== "fyi" || card.ownerBlocker === true)
+  );
 
   const prefCards = buildProgressivePreferenceCards(prefs, { now });
+  const resolveFinalProject = (card) => {
+    const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
+    const cardThread = card.threadKey ? (threadsByKey.get(card.threadKey) ?? rowsByKey.get(card.threadKey)) : null;
+    return resolveCanonicalCardProject(
+      { ...(srcQ ?? {}), ...card },
+      { organizationProjects: orgProjects, thread: cardThread, projectAliases, orgOverride: orgOverrideForThread(card.threadKey) }
+    );
+  };
   const cards = [...questionCards, ...prefCards].map(({ rank: _rank, ...card }) => ({
     ...card,
-    project: deriveCardProject(card, card.threadKey ? rowsByKey.get(card.threadKey) : null, aliasOverride)
+    project: resolveFinalProject(card)
   }));
   const allCards = [...dedupedAllQuestionCards, ...prefCards].map(({ rank: _rank, ...card }) => ({
     ...card,
-    project: deriveCardProject(card, card.threadKey ? rowsByKey.get(card.threadKey) : null, aliasOverride)
+    project: resolveFinalProject(card)
   }));
 
   const activeSummary = buildActiveSummary(snapshot, cards);

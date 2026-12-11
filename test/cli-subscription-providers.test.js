@@ -29,6 +29,7 @@ test("claudeCliStatus and codexCliStatus detect host binary and account config s
   assert.equal(codexCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, false);
 
   fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }));
   fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
 
@@ -156,6 +157,7 @@ test("createModelProvider selects claude-cli and codex-cli when preferred and co
   fs.writeFileSync(path.join(binDir, "claude"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
   fs.writeFileSync(path.join(binDir, "codex"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
   fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }));
   fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
 

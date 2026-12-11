@@ -2,7 +2,7 @@
 name: openagi-setup
 description: Guide a person through finishing OpenAGI setup on this computer after install.sh or a manual install. Checks prerequisites, gets a model signed in through a local CLI or the browser setup page, verifies it with a real test prompt, and recovers when the provider, sign-in or daemon is missing. Use when the user says "set up OpenAGI", "finish OpenAGI setup", "OpenAGI isn't answering", or opens a session from the OpenAGI installer handoff.
 metadata:
-  version: 1.0.1
+  version: 1.1.0
   owner: openagi
 ---
 
@@ -13,7 +13,7 @@ is a local agent runtime: a daemon on port 43210, a browser dashboard, and an
 `openagi` CLI. Your job is to get it to **one verified, real model reply**, and
 then stop and let the person choose what to do next.
 
-Skill version: 1.0.1. If `HANDOFF.md` sits next to this session (the installer
+Skill version: 1.1.0. If `HANDOFF.md` sits next to this session (the installer
 writes one), read it first. It says how OpenAGI was installed. It never
 contains secrets.
 
@@ -103,8 +103,17 @@ service running as user `openagi`, or the Docker container, cannot see your
 own `~/.claude` or `~/.codex` sign-in. In that case recommend the browser
 choices instead, or explain the trade-off of moving to a user service.
 
-- Claude Code: the person runs `claude auth login` in their own terminal.
-- Codex: the person runs `codex login` in their own terminal.
+- **Claude Code:** the person runs `claude auth login` in their own terminal.
+- **Codex:** the person runs `codex login` in their own terminal. If Codex is not
+  installed yet, recommend a user-local install with zero `sudo` (avoids global
+  `EACCES` permission errors):
+  `mkdir -p ~/.local && npm install --prefix ~/.local -g @openai/codex && ~/.local/bin/codex login`
+- **macOS Keychain & automatic PATH detection:** On macOS, Claude Code and Codex
+  may store OAuth credentials in macOS Keychain alongside `~/.claude.json` or
+  `~/.codex`; OpenAGI detects sign-in indicators safely without opening or
+  reading Keychain secrets. OpenAGI also automatically checks `~/.local/bin`,
+  `~/.claude/local`, Homebrew (`/opt/homebrew/bin`), `nvm`, `volta`, and `bun`
+  paths even when a launchd/systemd daemon starts with a minimal `PATH`.
 
 Then rerun `OA provider` until the chosen CLI shows "found". If it says not
 found, see **Recovery: CLI not seen**. Don't tell the person they are signed
@@ -141,13 +150,19 @@ in yet; step 4 verifies that.
 3. Report: provider, model, and both results. If either fails, go to
    **Recovery** and do not call setup done.
 
-### 6. Hand back
+### 6. Hand back & Zero-to-One next options
 
 Summarize in three or four lines: what is configured, what was verified, and
 what was **not** set up (phone pairing, integrations, screen capture,
 background automation are all optional and off). Offer the dashboard
-(`http://127.0.0.1:43210/`) and the in-app **Get started** guide. Do not
-enable anything else unprompted.
+(`http://127.0.0.1:43210/`), the in-app **Get started** guide, and these 4
+optional zero-to-one next steps — **do not run or enable any of them until the
+person explicitly asks**:
+
+1. **Audit & map your projects** via 1-click Day-1 bootstrap (`POST /fleet/api/bootstrap` / `fleet_portfolio`) to discover local git repos and active work.
+2. **Learn how you work** in 3 short one-at-a-time questions (goals, check-in cadence & safe autonomy, Hard Red Lines).
+3. **Set up your workspace & 3×/day daily briefs** (pinned projects, Morning/Midday/Evening Chief-of-Staff schedule, quiet hours).
+4. **Import existing agent chats** read-only from Claude Code, Codex, Cursor, Paseo, Conductor, Antigravity, and OpenCode with automatic secret stripping and deduplication.
 
 ## Recovery
 
@@ -168,11 +183,15 @@ enable anything else unprompted.
   the person has no subscription and no key, say plainly that OpenAGI needs one
   model to reason. The deterministic fallback only gives canned replies.
 - **CLI not seen.** `command -v claude` or `command -v codex` as the daemon's
-  user. Not found: the person installs the CLI first, from the vendor's
-  instructions. Found but not signed in: rerun the sign-in command. Found and
-  signed in, but the daemon is a different user: see step 3. OpenAGI also
-  honours `CLAUDE_CLI_BIN` and `CODEX_CLI_BIN` for non-standard paths. Set them
-  in the browser setup page or the service environment, never with a secret.
+  user. Not found: the person installs the CLI first (for Codex, prefer the
+  user-local `--prefix ~/.local` install with zero `sudo`:
+  `mkdir -p ~/.local && npm install --prefix ~/.local -g @openai/codex`). Found
+  but not signed in: rerun the sign-in command (`claude auth login` or
+  `codex login`). Found and signed in, but the daemon is a different user: see
+  step 3. OpenAGI automatically searches `~/.local/bin`, `~/.claude/local`,
+  Homebrew, `nvm`, `volta`, and `bun`, and honours `CLAUDE_CLI_BIN` and
+  `CODEX_CLI_BIN` for custom paths. Set them in the browser setup page or the
+  service environment, never with a secret.
 - **Test prompt fails.** The provider could not answer: subscription limits,
   expired sign-in, or network. Have the person run `claude` or `codex` once
   themselves to see the vendor's message, fix that, and retry step 4.

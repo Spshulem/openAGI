@@ -18,9 +18,21 @@ import { classifyClaudeExecutability, claudeSessionExistsSync, findClaudeTranscr
 import { scanConductorSource } from "./conductor.js";
 import { findAntigravityTranscriptPathSync, parseAntigravityTranscriptChunk, scanAntigravitySource } from "./antigravity.js";
 import { scanOpencodeSource } from "./opencode.js";
+import { importCursorSessions, scanCursorSource } from "./cursor.js";
 export { discoverCodingHarnesses } from "./discover.js";
+export { importCursorSessions, scanCursorSource } from "./cursor.js";
 
-export const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude", "conductor", "antigravity", "opencode"]);
+export const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"]);
+
+export const IMPORTERS = Object.freeze({
+  paseo: scanPaseoSource,
+  codex: scanCodexSource,
+  claude: scanClaudeSource,
+  conductor: scanConductorSource,
+  antigravity: scanAntigravitySource,
+  opencode: scanOpencodeSource,
+  cursor: scanCursorSource
+});
 
 function normalizeSources(sources) {
   if (!Array.isArray(sources) || sources.length === 0) return [...SUPPORTED_SOURCES];
@@ -54,7 +66,8 @@ function sortCandidatesForDedup(candidates) {
           : kind === "claude" ? 3
             : kind === "antigravity" ? 4
               : kind === "opencode" ? 5
-                : 6
+                : kind === "cursor" ? 6
+                  : 7
   );
   return [...candidates].sort((a, b) => rank(a.sourceKind) - rank(b.sourceKind));
 }
@@ -290,7 +303,11 @@ async function scanSelectedSources({
     }));
   }
   if (activeSources.includes("conductor")) {
-    const hasExplicitOtherRoots = Boolean(roots.paseoHome || roots.codexHome || roots.claudeHome || roots.antigravityDir || roots.opencodeDir);
+    const hasExplicitOtherRoots = Boolean(
+      roots.paseoHome || roots.codexHome || roots.claudeHome
+      || roots.antigravityDir || roots.opencodeDir
+      || roots.cursorDir || roots.cursorAppSupportDir
+    );
     const hasConductorRoot = roots.conductorDir !== undefined || roots.conductorWorkspacesDir !== undefined || roots.conductorDb !== undefined;
     const conductorExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("conductor");
     const isolateConductor = hasExplicitOtherRoots && !hasConductorRoot && !conductorExplicitlyRequested;
@@ -314,7 +331,7 @@ async function scanSelectedSources({
     const hasExplicitOtherRoots = Boolean(
       roots.paseoHome || roots.codexHome || roots.claudeHome
       || roots.conductorDir || roots.conductorWorkspacesDir || roots.conductorDb
-      || roots.opencodeDir
+      || roots.opencodeDir || roots.cursorDir || roots.cursorAppSupportDir
     );
     const hasAntigravityRoot = roots.antigravityDir !== undefined;
     const antigravityExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("antigravity");
@@ -333,7 +350,7 @@ async function scanSelectedSources({
     const hasExplicitOtherRoots = Boolean(
       roots.paseoHome || roots.codexHome || roots.claudeHome
       || roots.conductorDir || roots.conductorWorkspacesDir || roots.conductorDb
-      || roots.antigravityDir
+      || roots.antigravityDir || roots.cursorDir || roots.cursorAppSupportDir
     );
     const hasOpencodeRoot = roots.opencodeDir !== undefined;
     const opencodeExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("opencode");
@@ -342,6 +359,28 @@ async function scanSelectedSources({
       ...(isolateOpencode
         ? { opencodeDir: null }
         : (roots.opencodeDir !== undefined ? { opencodeDir: roots.opencodeDir } : {})),
+      hostNodeId,
+      includeArchived,
+      includeThinking,
+      sinceMs
+    }));
+  }
+  if (activeSources.includes("cursor")) {
+    const hasExplicitOtherRoots = Boolean(
+      roots.paseoHome || roots.codexHome || roots.claudeHome
+      || roots.conductorDir || roots.conductorWorkspacesDir || roots.conductorDb
+      || roots.antigravityDir || roots.opencodeDir
+    );
+    const hasCursorRoot = roots.cursorDir !== undefined || roots.cursorAppSupportDir !== undefined;
+    const cursorExplicitlyRequested = Array.isArray(sources) && sources.map((s) => String(s).trim().toLowerCase()).includes("cursor");
+    const isolateCursor = hasExplicitOtherRoots && !hasCursorRoot && !cursorExplicitlyRequested;
+    scans.push(await IMPORTERS.cursor({
+      ...(isolateCursor
+        ? { cursorDir: null, cursorAppSupportDir: null }
+        : {
+            ...(roots.cursorDir !== undefined ? { cursorDir: roots.cursorDir } : {}),
+            ...(roots.cursorAppSupportDir !== undefined ? { cursorAppSupportDir: roots.cursorAppSupportDir } : {})
+          }),
       hostNodeId,
       includeArchived,
       includeThinking,
@@ -1043,6 +1082,14 @@ export function verifyChatResumable({
       historyOnlyReason: chat.archivedAt ? "archived" : "opencode_hosted",
       executionBinding: { ...(chat.executionBinding ?? {}), mode: "history_only", runner: "opencode" },
       metadata: { ...(chat.metadata ?? {}), opencodeHosted: true }
+    }, { preserveUpdatedAt: true });
+  }
+  if (runner === "cursor") {
+    return store.updateChat(chatId, {
+      executionState: "history_only",
+      historyOnlyReason: chat.archivedAt ? "archived" : "cursor_hosted",
+      executionBinding: { ...(chat.executionBinding ?? {}), mode: "history_only", runner: "cursor" },
+      metadata: { ...(chat.metadata ?? {}), source: "cursor", cursorHosted: true }
     }, { preserveUpdatedAt: true });
   }
   if (runner === "paseo") {
