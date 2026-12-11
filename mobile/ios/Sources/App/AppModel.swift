@@ -138,7 +138,7 @@ final class AppModel {
     /// Shared 90s TTL tombstones so acted Needs You cards and approvals vanish
     /// instantaneously across Inbox, Supervisor, Projects, and badges without
     /// resurrecting on stale polls.
-    static let actedTombstoneTTL: TimeInterval = 90
+    nonisolated static let actedTombstoneTTL: TimeInterval = 90
     private(set) var recentlyActedCardIDs: [String: Date] = [:]
     private(set) var recentlyActedApprovalIDs: [String: Date] = [:]
 
