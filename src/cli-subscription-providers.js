@@ -83,6 +83,34 @@ function isExecutableFile(candidate, fsImpl = fs) {
   }
 }
 
+function compareNodeVersionsDesc(a, b) {
+  const pa = String(a).replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10));
+  const pb = String(b).replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const na = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const nb = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (na !== nb) return nb - na;
+  }
+  return String(b).localeCompare(String(a));
+}
+
+function discoverNvmNodeBinDirs(homeDir, fsImpl = fs) {
+  if (!homeDir || typeof fsImpl?.readdirSync !== "function") return [];
+  const nvmRoot = path.join(homeDir, ".nvm", "versions", "node");
+  try {
+    const entries = fsImpl.readdirSync(nvmRoot);
+    if (!Array.isArray(entries)) return [];
+    return entries
+      .map((entry) => (typeof entry === "string" ? entry : entry?.name))
+      .filter((name) => typeof name === "string" && name.trim().length > 0)
+      .sort(compareNodeVersionsDesc)
+      .map((ver) => path.join(nvmRoot, ver, "bin"));
+  } catch {
+    return [];
+  }
+}
+
 export function findCliBinary(name, { env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
   const overrideKey = name === "claude" ? "CLAUDE_CLI_BIN" : name === "codex" ? "CODEX_CLI_BIN" : null;
   const override = overrideKey && typeof env?.[overrideKey] === "string" ? env[overrideKey].trim() : "";
@@ -91,12 +119,30 @@ export function findCliBinary(name, { env = process.env, homeDir = os.homedir(),
   const explicitCcodexHome = typeof env?.CCODEX_HOME === "string" && env.CCODEX_HOME.trim()
     ? env.CCODEX_HOME.trim()
     : null;
+  const homeDirs = homeDir
+    ? [
+        path.join(homeDir, ".claude", "local"),
+        path.join(homeDir, ".local", "bin"),
+        path.join(homeDir, ".ccodex", "bin"),
+        path.join(homeDir, ".npm-global", "bin"),
+        path.join(homeDir, ".npm", "bin"),
+        path.join(homeDir, ".volta", "bin"),
+        path.join(homeDir, ".bun", "bin"),
+        path.join(homeDir, "Library", "pnpm"),
+        path.join(homeDir, ".local", "share", "pnpm"),
+        path.join(homeDir, ".fnm", "aliases", "default", "bin"),
+        path.join(homeDir, "Library", "Application Support", "fnm", "aliases", "default", "bin"),
+        path.join(homeDir, ".asdf", "shims"),
+        path.join(homeDir, ".mise", "shims"),
+        ...discoverNvmNodeBinDirs(homeDir, fsImpl)
+      ]
+    : [];
   const searchDirs = [
     ...String(env?.PATH ?? "").split(path.delimiter),
-    path.join(homeDir, ".local", "bin"),
     ...(explicitCcodexHome ? [path.join(explicitCcodexHome, "bin")] : []),
-    path.join(homeDir, ".ccodex", "bin"),
+    ...homeDirs,
     "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
     "/usr/local/bin",
     path.dirname(process.execPath)
   ].filter(Boolean);
@@ -151,6 +197,12 @@ function hasClaudeJsonLogin(filePath, fsImpl = fs) {
   if (parsed.loggedIn === true) {
     return true;
   }
+  if (parsed.hasCompletedOnboarding === true) {
+    return true;
+  }
+  if (typeof parsed.userID === "string" && parsed.userID.trim().length > 0 && Number(parsed.numStartups) > 0) {
+    return true;
+  }
   return false;
 }
 
@@ -189,6 +241,9 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
     || hasClaudeSettingsAuth(path.join(configDir, "settings.json"), fsImpl);
   return {
     available: Boolean(bin && hasAuth),
+    installed: Boolean(bin),
+    bin: bin ?? null,
+    signedIn: Boolean(hasAuth),
     model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL
   };
 }
@@ -198,10 +253,19 @@ export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: 
   const hasFile = (p) => {
     try { return fsImpl.existsSync(p); } catch { return false; }
   };
+  const hasNonEmptyDir = (dirPath) => {
+    try {
+      const stat = fsImpl.statSync(dirPath);
+      return Boolean(stat.isDirectory() && typeof fsImpl.readdirSync === "function" && fsImpl.readdirSync(dirPath).length > 0);
+    } catch {
+      return false;
+    }
+  };
   const hasCodexDirAuth = (dir) => (
     hasFile(path.join(dir, "auth.json"))
     || hasFile(path.join(dir, "config.toml"))
     || hasFile(path.join(dir, ".credentials.json"))
+    || hasNonEmptyDir(path.join(dir, "sessions"))
   );
   const hasCcodexDirAuth = (dir) => {
     if (
@@ -240,6 +304,9 @@ export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: 
       : (!explicitCodexHome && (hasCcodexDirAuth(ccodexHome) || hasFile(path.join(homeDir, ".ccodex")))));
   return {
     available: Boolean(bin && hasAuth),
+    installed: Boolean(bin),
+    bin: bin ?? null,
+    signedIn: Boolean(hasAuth),
     model: String(env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL
   };
 }
@@ -311,15 +378,39 @@ export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIM
   });
 }
 
-export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind }) {
+export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), kind, binPath } = {}) {
   const allowed = {};
-  for (const key of ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE"]) {
+  for (const key of ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE"]) {
     if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
   }
   if (!allowed.HOME) allowed.HOME = homeDir;
-  if (!allowed.PATH) {
-    allowed.PATH = `${path.join(homeDir, ".local", "bin")}:${path.join(homeDir, ".ccodex", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
-  }
+  const explicitCcodexHome = typeof env?.CCODEX_HOME === "string" && env.CCODEX_HOME.trim()
+    ? env.CCODEX_HOME.trim()
+    : null;
+  const existingPathEntries = typeof env?.PATH === "string" && env.PATH
+    ? env.PATH.split(path.delimiter).filter(Boolean)
+    : [];
+  const enrichedPathEntries = [
+    ...(binPath ? [path.dirname(binPath)] : []),
+    path.dirname(process.execPath),
+    ...(explicitCcodexHome ? [path.join(explicitCcodexHome, "bin")] : []),
+    ...(homeDir
+      ? [
+          path.join(homeDir, ".local", "bin"),
+          path.join(homeDir, ".claude", "local"),
+          path.join(homeDir, ".ccodex", "bin"),
+          path.join(homeDir, ".volta", "bin"),
+          path.join(homeDir, ".bun", "bin"),
+          path.join(homeDir, ".npm-global", "bin")
+        ]
+      : []),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    ...existingPathEntries,
+    "/usr/bin",
+    "/bin"
+  ].filter(Boolean);
+  allowed.PATH = [...new Set(enrichedPathEntries)].join(path.delimiter);
   if (kind === "claude") {
     for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
@@ -906,7 +997,7 @@ export class ClaudeCliProvider {
         try {
           res = await this.run(bin, cliArgs, {
             cwd: os.tmpdir(),
-            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude" }),
+            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
             timeoutMs: this.timeoutMs,
             input: `${userPrompt}${attachmentNote}`,
             signal
@@ -1082,7 +1173,7 @@ export class CodexCliProvider {
           ];
           const res = await this.run(bin, cliArgs, {
             cwd: dir,
-            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "codex" }),
+            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "codex", binPath: bin }),
             timeoutMs: this.timeoutMs,
             input: combinedPrompt,
             signal

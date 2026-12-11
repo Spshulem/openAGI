@@ -7971,6 +7971,70 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  /// Compact Zero-Key Model Connection Banner pinned above the Supervisor composer
+  /// whenever the daemon has no real AI model connected yet.
+  @ViewBuilder
+  private var zeroKeyModelConnectionBanner: some View {
+    let isUnconfigured = supervisor.activeProvider == "deterministic"
+      || (app.providerConfigured == false
+          && (supervisor.activeProvider == nil || supervisor.activeProvider == "deterministic"))
+    if isUnconfigured {
+      let hasLocalSubscriptionReady = supervisor.claudeCliAvailable
+        || supervisor.codexCliAvailable
+        || supervisor.chatgptSignedIn
+      VStack(alignment: .leading, spacing: 7) {
+        HStack(spacing: 7) {
+          Image(systemName: "sparkles")
+            .foregroundStyle(WorkspaceTheme.accent)
+          Text("No AI model connected yet — use your local subscription ($0 API key) or open setup.")
+            .font(WorkspaceTheme.Typography.caption.weight(.medium))
+            .foregroundStyle(WorkspaceTheme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 0)
+        }
+        HStack(spacing: 6) {
+          if supervisor.claudeCliAvailable {
+            WorkspaceActionButton(prominent: true, small: true) {
+              Task { await supervisor.selectModelPreference(preference: "claude-cli") }
+            } label: {
+              Text("Use Claude Code ($0)")
+            }
+            .disabled(supervisor.isSwitchingModel)
+          }
+          if supervisor.codexCliAvailable {
+            WorkspaceActionButton(prominent: true, small: true) {
+              Task { await supervisor.selectModelPreference(preference: "codex-cli") }
+            } label: {
+              Text("Use Codex ($0)")
+            }
+            .disabled(supervisor.isSwitchingModel)
+          }
+          if supervisor.chatgptSignedIn {
+            WorkspaceActionButton(prominent: true, small: true) {
+              Task { await supervisor.selectModelPreference(preference: "chatgpt") }
+            } label: {
+              Text("Use ChatGPT Plan ($0)")
+            }
+            .disabled(supervisor.isSwitchingModel)
+          }
+          WorkspaceActionButton(prominent: !hasLocalSubscriptionReady, small: true) {
+            SupervisorWindowController.shared.showOnboarding()
+          } label: {
+            Text("Open Setup")
+          }
+          Spacer(minLength: 0)
+        }
+      }
+      .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+      .padding(.vertical, 8)
+      .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
+      .overlay(
+        RoundedRectangle(cornerRadius: WorkspaceTheme.cardRadius, style: .continuous)
+          .strokeBorder(WorkspaceTheme.accentBorder, lineWidth: 0.75)
+      )
+    }
+  }
+
   private var floatingBottomDock: some View {
     VStack(spacing: WorkspaceTheme.Spacing.x2) {
       SupervisorActiveOnCallTray()
@@ -8047,6 +8111,8 @@ struct SupervisorWorkspaceView: View {
       }
 
       stickyDailyBudgetBanner
+
+      zeroKeyModelConnectionBanner
 
       if !supervisor.queuedMessages.isEmpty || !supervisor.hubParallelRunning.isEmpty {
         SupervisorQueueTray(supervisor: supervisor)
