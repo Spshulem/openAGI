@@ -6,7 +6,7 @@ import SwiftUI
 
 /// Spencer's 4-stage honest project lifecycle model:
 /// - `waitingOnYou`: genuine open decisions, unmuted orphaned needs-human, or escalated owner blockers
-/// - `movingForward`: agents actively executing, CI checks running, Supervisor auto-recovering, or open PRs advancing
+/// - `movingForward`: agents actively executing, CI checks running, Supervisor auto-recovering, or active agent work
 /// - `idle` ("Quiet"): no active agents, no open questions, no owner blockers, not yet marked 100% done
 /// - `done`: when `approvedDone == true` (or Hub explicitly marks done with no open items)
 enum ProjectBoardStage: String, CaseIterable, Equatable, Sendable {
@@ -111,6 +111,9 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
   let stage: ProjectBoardStage
   let stageReason: String
   let headline: String?
+  let goal: String?
+  let hasExplicitGoal: Bool
+  let matchers: [String]
   let latestActivityAt: String?
   let runningCount: Int
   let waitingCICount: Int
@@ -203,6 +206,8 @@ struct ProjectBoardItem: Equatable, Identifiable, Sendable {
     if stageReason.lowercased().contains(query) { return true }
     if let repo, repo.lowercased().contains(query) { return true }
     if let headline, headline.lowercased().contains(query) { return true }
+    if let goal, goal.lowercased().contains(query) { return true }
+    if matchers.contains(where: { $0.lowercased().contains(query) }) { return true }
     if let charter {
       if let obj = charter.objective, obj.lowercased().contains(query) { return true }
       if let strat = charter.strategy, strat.lowercased().contains(query) { return true }
@@ -259,6 +264,48 @@ struct ProjectsBoardSummary: Equatable, Sendable {
   let blockedCount: Int
   let isUsingPortfolioAPI: Bool
   let snapshotAt: String?
+  let briefPrompt: String?
+  let shippedLast24hCount: Int?
+  let autoUnblockingCount: Int?
+  let missingGoalCount: Int?
+
+  init(
+    pinnedProjects: Int,
+    activeProjects: Int,
+    totalProjects: Int,
+    runningAgents: Int,
+    waitingCI: Int,
+    needsYouDecisions: Int,
+    waitingOnYouProjects: Int,
+    movingForwardProjects: Int,
+    idleProjects: Int,
+    doneProjects: Int,
+    blockedCount: Int,
+    isUsingPortfolioAPI: Bool,
+    snapshotAt: String?,
+    briefPrompt: String? = nil,
+    shippedLast24hCount: Int? = nil,
+    autoUnblockingCount: Int? = nil,
+    missingGoalCount: Int? = nil
+  ) {
+    self.pinnedProjects = pinnedProjects
+    self.activeProjects = activeProjects
+    self.totalProjects = totalProjects
+    self.runningAgents = runningAgents
+    self.waitingCI = waitingCI
+    self.needsYouDecisions = needsYouDecisions
+    self.waitingOnYouProjects = waitingOnYouProjects
+    self.movingForwardProjects = movingForwardProjects
+    self.idleProjects = idleProjects
+    self.doneProjects = doneProjects
+    self.blockedCount = blockedCount
+    self.isUsingPortfolioAPI = isUsingPortfolioAPI
+    self.snapshotAt = snapshotAt
+    self.briefPrompt = briefPrompt
+    self.shippedLast24hCount = shippedLast24hCount
+    self.autoUnblockingCount = autoUnblockingCount
+    self.missingGoalCount = missingGoalCount
+  }
 
   static let empty = ProjectsBoardSummary(
     pinnedProjects: 0,
@@ -332,8 +379,8 @@ enum ProjectsBoardBuilder {
 
   /// Derives Spencer's honest 4-stage lifecycle for a project:
   /// - `.waitingOnYou`: ONLY when there is a real open Needs You question, unmuted orphaned needs-human, or non-auto-retrying owner blocker.
-  /// - `.movingForward`: agents running, waiting on CI, Supervisor auto-recovering, or active PR/goal work.
-  /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done.
+  /// - `.movingForward`: ONLY when agents are running, CI checks are running, Supervisor is auto-recovering, or active agent work is in flight (or explicit Hub `.movingForward`).
+  /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done (even if stale open PRs or tracked backlog work exist).
   /// - `.done`: when `approvedDone == true` (or Hub explicitly marks done with no open items and `approvedDoneExplicit != false`).
   static func deriveStage(
     hubStage: String?,
@@ -362,9 +409,6 @@ enum ProjectsBoardBuilder {
     }
     if approvedDone {
       return .done
-    }
-    if hasOpenPRs || activeWorkCount > 0 {
-      return .movingForward
     }
     if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
       switch explicit {
@@ -429,6 +473,7 @@ enum ProjectsBoardBuilder {
       guard let text = cleanedExplicit else { return false }
       if isLegacyQuietDirectionReason(text) { return false }
       if isGenericHubCountReason(text) { return false }
+      if stage == .movingForward && text.lowercased().hasPrefix("quiet") { return false }
       return true
     }()
 
@@ -436,7 +481,10 @@ enum ProjectsBoardBuilder {
       if isSpecificExplicit, let text = cleanedExplicit {
         return text
       }
-      return "Quiet — no active agents or open questions"
+      if !openPRs.isEmpty {
+        return "Idle — \(openPRs.count) open PR\(openPRs.count == 1 ? "" : "s"), no active agent"
+      }
+      return "Quiet — no active work or pending decisions"
     }
     if isSpecificExplicit, let text = cleanedExplicit {
       return text
@@ -478,7 +526,9 @@ enum ProjectsBoardBuilder {
     if let h = cleaned(headline), !h.lowercased().hasPrefix("quiet"), !isGenericHubCountReason(h) {
       return h
     }
-    if let fallbackExplicit = cleanedExplicit, !isLegacyQuietDirectionReason(fallbackExplicit) {
+    if let fallbackExplicit = cleanedExplicit,
+       !isLegacyQuietDirectionReason(fallbackExplicit),
+       !(stage == .movingForward && fallbackExplicit.lowercased().hasPrefix("quiet")) {
       return fallbackExplicit
     }
     if blockedCount > 0 {
@@ -490,7 +540,10 @@ enum ProjectsBoardBuilder {
     if waitingCICount > 0 {
       return "\(waitingCICount) check\(waitingCICount == 1 ? "" : "s") waiting on CI"
     }
-    return "Quiet — no active agents or open questions"
+    if stage == .movingForward {
+      return "Moving forward"
+    }
+    return "Quiet — no active work or pending decisions"
   }
 
   /// Collects concrete real blockers from Hub `blockedItems`, real blocked threads
@@ -879,6 +932,9 @@ enum ProjectsBoardBuilder {
 
       let latestFromProj = cleaned(proj.latestActivityAt)
       let latestFromThreads = liveThreads.compactMap(\.lastActivityAt).max()
+      let resolvedGoal = cleaned(proj.goal) ?? cleaned(matchedH?.goal) ?? cleaned(proj.charter?.objective)
+      let resolvedHasExplicitGoal = proj.hasExplicitGoal ?? (resolvedGoal != nil)
+      let resolvedMatchers = (proj.matchers ?? []).compactMap { cleaned($0) }
       let item = ProjectBoardItem(
         id: canonicalKey,
         name: displayName,
@@ -888,6 +944,9 @@ enum ProjectsBoardBuilder {
         stage: stage,
         stageReason: stageReason,
         headline: headline,
+        goal: resolvedGoal,
+        hasExplicitGoal: resolvedHasExplicitGoal,
+        matchers: resolvedMatchers,
         latestActivityAt: latestFromProj ?? latestFromThreads,
         runningCount: effectiveRunning,
         waitingCICount: waitingCICount,
@@ -1009,6 +1068,9 @@ enum ProjectsBoardBuilder {
         stage: stage,
         stageReason: stageReason,
         headline: headline,
+        goal: goalText,
+        hasExplicitGoal: goalText != nil,
+        matchers: [],
         latestActivityAt: latestAt,
         runningCount: running,
         waitingCICount: waitingCI,
@@ -1107,6 +1169,9 @@ enum ProjectsBoardBuilder {
           stage: stage,
           stageReason: stageReason,
           headline: headline,
+          goal: nil,
+          hasExplicitGoal: false,
+          matchers: [],
           latestActivityAt: liveThreads.compactMap { $0.lastActivityAt ?? $0.lastAgentAt }.max(),
           runningCount: running,
           waitingCICount: waitingCI,
@@ -1165,7 +1230,12 @@ enum ProjectsBoardBuilder {
       doneProjects: doneProjects,
       blockedCount: realBlockedTotal,
       isUsingPortfolioAPI: portfolio != nil,
-      snapshotAt: portfolio?.at ?? portfolio?.snapshotAt
+      snapshotAt: portfolio?.at ?? portfolio?.snapshotAt,
+      briefPrompt: portfolio?.briefPrompt,
+      shippedLast24hCount: portfolio?.summary?.shippedLast24hCount ?? portfolio?.totals.shippedLast24hCount,
+      autoUnblockingCount: portfolio?.summary?.autoUnblockingCount ?? portfolio?.totals.autoUnblockingCount,
+      missingGoalCount: portfolio?.summary?.missingGoalCount
+        ?? sortedItems.filter { !$0.hasExplicitGoal && ($0.isPinned || $0.stage != .done) }.count
     )
 
     return ProjectsBoardSnapshot(summary: summary, items: sortedItems)
@@ -1190,6 +1260,7 @@ extension ProjectBoardStage {
 
 struct ProjectsStatusBoardView: View {
   @ObservedObject var fleet: FleetConsumer
+  @ObservedObject var supervisor: SharedSupervisorClient = .shared
   @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
 
   let selectedProjectId: String?
@@ -1202,6 +1273,7 @@ struct ProjectsStatusBoardView: View {
   @State private var selectedFilter: ProjectsBoardFilter = .all
   @State private var searchQuery: String = ""
   @State private var expandedProjectIds: Set<String> = []
+  @State private var showBriefSchedulePopover: Bool = false
 
   private var board: ProjectsBoardSnapshot {
     ProjectsBoardBuilder.build(
@@ -1222,11 +1294,41 @@ struct ProjectsStatusBoardView: View {
     board.items.filter { $0.matches(filter: filter) }.count
   }
 
+  /// Builds the full-portfolio Chief-of-Staff brief prompt. Prefers the Hub's
+  /// canonical `briefPrompt` when available; otherwise covers ALL pinned projects
+  /// (never truncating to 6) with decision context, inline visuals, links, and 24h wins.
+  static func buildSupervisorBriefPrompt(for snapshot: ProjectsBoardSnapshot) -> String {
+    if let hubPrompt = snapshot.summary.briefPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !hubPrompt.isEmpty {
+      return hubPrompt
+    }
+    let s = snapshot.summary
+    let pinnedNames = snapshot.items.filter(\.isPinned).map(\.name)
+    let pinnedContext = pinnedNames.isEmpty
+      ? ""
+      : " Cover ALL \(pinnedNames.count) pinned projects (\(pinnedNames.joined(separator: ", ")))."
+    var extraMetrics: [String] = []
+    if let shipped = s.shippedLast24hCount, shipped > 0 {
+      extraMetrics.append("\(shipped) shipped in last 24h")
+    }
+    if let autoUnblocking = s.autoUnblockingCount, autoUnblocking > 0 {
+      extraMetrics.append("\(autoUnblocking) auto-unblocking")
+    }
+    let extraSuffix = extraMetrics.isEmpty ? "" : "; \(extraMetrics.joined(separator: ", "))"
+    return "Give me a human Chief-of-Staff portfolio brief across the entire fleet (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.idleProjects) quiet, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Include full decision context with recommended options, inline before/after visuals and screenshots where available, clickable website and PR links, concrete blockers, 24h shipped wins, and the highest-leverage next actions."
+  }
+
   private var supervisorBriefPrompt: String {
-    let s = board.summary
-    let pinnedNames = board.items.filter(\.isPinned).prefix(6).map(\.name)
-    let pinnedContext = pinnedNames.isEmpty ? "" : " Focus on pinned projects (\(pinnedNames.joined(separator: ", ")))."
-    return "Give me a concise live portfolio status brief (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.idleProjects) quiet, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked).\(pinnedContext) Highlight decisions waiting on me, concrete blockers, open PRs ready to move, and the highest-leverage next action."
+    Self.buildSupervisorBriefPrompt(for: board)
+  }
+
+  static func buildAuditGoalsPrompt(for snapshot: ProjectsBoardSnapshot) -> String {
+    let missing = snapshot.items.filter { !$0.hasExplicitGoal && ($0.isPinned || $0.stage != .done) }
+    if missing.isEmpty {
+      return "Audit project goals across all pinned and active projects, verify each has a crisp, up-to-date goal and success criteria, and propose any updates to save."
+    }
+    let names = missing.map { "#\($0.name)" }.joined(separator: ", ")
+    return "Audit all pinned and active projects missing explicit goals (\(missing.count): \(names)). For each one, inspect recent context/PRs/threads, propose a crisp 1-sentence goal (and charter mode/metrics if helpful), and save the approved goals."
   }
 
   var body: some View {
@@ -1359,6 +1461,61 @@ struct ProjectsStatusBoardView: View {
       .buttonStyle(.plain)
       .disabled(fleet.isLoadingPortfolio)
       .help("Refresh live portfolio status across all projects")
+
+      Button {
+        onAskSupervisorForBrief(Self.buildAuditGoalsPrompt(for: board))
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "target")
+            .font(.system(size: 11.5, weight: .medium))
+          Text("Audit Goals")
+            .font(.system(size: 12, weight: .medium))
+          if let missing = summary.missingGoalCount, missing > 0 {
+            Text("\(missing)")
+              .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+              .foregroundStyle(appearance.caution)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(appearance.caution.opacity(0.14), in: Capsule())
+          }
+        }
+        .foregroundStyle(appearance.ink)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+      }
+      .buttonStyle(.plain)
+      .help("Ask Supervisor to audit pinned and active projects missing explicit goals and propose/save crisp goals")
+
+      Button {
+        showBriefSchedulePopover.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "clock.badge.checkmark")
+            .font(.system(size: 11.5, weight: .medium))
+          Text("3×/day Briefs")
+            .font(.system(size: 12, weight: .medium))
+        }
+        .foregroundStyle(appearance.ink)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+      }
+      .buttonStyle(.plain)
+      .help("Configure automatic 3×/day Chief-of-Staff briefs")
+      .popover(isPresented: $showBriefSchedulePopover, arrowEdge: .bottom) {
+        MacBriefSchedulePopoverView(supervisor: supervisor)
+      }
 
       Button {
         onAskSupervisorForBrief(supervisorBriefPrompt)
@@ -1796,6 +1953,8 @@ private struct ProjectCompactRowView: View {
       ProjectStrategicCharterCard(
         projectName: item.name,
         charter: item.charter,
+        goal: item.goal,
+        hasExplicitGoal: item.hasExplicitGoal,
         appearance: appearance,
         useElevatedSurface: true,
         onUpdateStrategy: { prompt in
@@ -2238,6 +2397,8 @@ struct ProjectDetailInspectorView: View {
           ProjectStrategicCharterCard(
             projectName: item.name,
             charter: item.charter,
+            goal: item.goal,
+            hasExplicitGoal: item.hasExplicitGoal,
             appearance: appearance,
             useElevatedSurface: false,
             onUpdateStrategy: { prompt in
@@ -3346,9 +3507,18 @@ private struct CharterChipFlow: Layout {
 private struct ProjectStrategicCharterCard: View {
   let projectName: String
   let charter: FleetProjectCharter?
+  var goal: String? = nil
+  var hasExplicitGoal: Bool = false
   @ObservedObject var appearance: WorkspaceAppearanceStore
   let useElevatedSurface: Bool
   let onUpdateStrategy: (String) -> Void
+
+  private var cleanedGoal: String? {
+    guard let trimmed = goal?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+      return nil
+    }
+    return trimmed
+  }
 
   private var updatePrompt: String {
     "Let's review and update the strategic charter (goal, success criteria, metrics, strategy, and approval gates) for #\(projectName)."
@@ -3368,13 +3538,69 @@ private struct ProjectStrategicCharterCard: View {
   var body: some View {
     if let charter, charter.hasContent {
       populatedCard(charter)
+    } else if let cleanedGoal {
+      goalOnlyCard(cleanedGoal)
     } else {
       emptySetButton
     }
   }
 
+  private func goalOnlyCard(_ goalText: String) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .center, spacing: 6) {
+        HStack(spacing: 5) {
+          Image(systemName: "scope")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+          Text("Goal")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(appearance.ink)
+            .lineLimit(1)
+        }
+        if !hasExplicitGoal {
+          Text("No explicit goal")
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(appearance.caution)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(appearance.caution.opacity(0.12), in: Capsule())
+        }
+        Spacer(minLength: 4)
+        Button {
+          onUpdateStrategy(updatePrompt)
+        } label: {
+          Text("Update Goal")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(appearance.accent.opacity(0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.accent.opacity(0.28), lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("Ask Supervisor to refine the goal and strategy for #\(projectName)")
+      }
+      Text(goalText)
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(appearance.ink)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      useElevatedSurface ? appearance.elevated : appearance.surface,
+      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+    )
+  }
+
   private var emptySetButton: some View {
-    HStack(spacing: 6) {
+    HStack(spacing: 8) {
       Button {
         onUpdateStrategy(updatePrompt)
       } label: {
@@ -3398,6 +3624,15 @@ private struct ProjectStrategicCharterCard: View {
       }
       .buttonStyle(.plain)
       .help("Ask Supervisor to define a goal, strategy, and metrics for #\(projectName)")
+      if !hasExplicitGoal {
+        Text("No explicit goal set")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(appearance.muted)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(appearance.surfaceActive, in: Capsule())
+          .overlay(Capsule().strokeBorder(appearance.edge, lineWidth: 0.5))
+      }
       Spacer(minLength: 0)
     }
   }
@@ -3488,6 +3723,18 @@ private struct ProjectStrategicCharterCard: View {
             .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
         }
+      } else if let cleanedGoal {
+        VStack(alignment: .leading, spacing: 1.5) {
+          Text("GOAL")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(appearance.muted)
+            .tracking(0.35)
+          Text(cleanedGoal)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.ink)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
 
       if let strategy = charter.strategy, !strategy.isEmpty {
@@ -3547,5 +3794,228 @@ private struct ProjectStrategicCharterCard: View {
       RoundedRectangle(cornerRadius: 8, style: .continuous)
         .strokeBorder(isMutedMode ? appearance.edge : tint.opacity(0.26), lineWidth: 0.5)
     )
+  }
+}
+
+// MARK: - 3x/Day Chief-of-Staff Brief Schedule Popover
+
+private struct MacBriefSchedulePopoverView: View {
+  @ObservedObject var supervisor: SharedSupervisorClient
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
+
+  @State private var config: BriefScheduleConfig = BriefScheduleConfig(
+    ok: true,
+    enabled: true,
+    timezone: TimeZone.current.identifier,
+    slots: [
+      BriefScheduleSlot(id: "morning", label: "Morning", dailyAt: "08:30", enabled: true),
+      BriefScheduleSlot(id: "midday", label: "Midday", dailyAt: "13:00", enabled: true),
+      BriefScheduleSlot(id: "evening", label: "Evening", dailyAt: "18:30", enabled: true)
+    ]
+  )
+  @State private var isLoading: Bool = true
+  @State private var isSaving: Bool = false
+  @State private var runningSlotId: String? = nil
+  @State private var statusBanner: String? = nil
+  @State private var errorBanner: String? = nil
+
+  private var preferredRunSlotId: String {
+    config.slots.first(where: \.enabled)?.id ?? config.slots.first?.id ?? "morning"
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("3×/day Chief-of-Staff Briefs")
+            .font(WorkspaceTheme.Typography.headline)
+            .foregroundStyle(appearance.ink)
+          Text("Timezone: \(config.timezone)")
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(appearance.muted)
+        }
+        Spacer()
+        Toggle("", isOn: $config.enabled)
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .controlSize(.small)
+      }
+
+      Divider()
+
+      if isLoading {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Loading brief schedule…")
+            .font(WorkspaceTheme.Typography.secondary)
+            .foregroundStyle(appearance.muted)
+        }
+        .padding(.vertical, 8)
+      } else {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach($config.slots) { $slot in
+            HStack(spacing: 8) {
+              Toggle(isOn: $slot.enabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(slot.label)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(appearance.ink)
+                  if let meta = slotMetaText(slot) {
+                    Text(meta)
+                      .font(.system(size: 10.5))
+                      .foregroundStyle(appearance.muted)
+                      .lineLimit(1)
+                  }
+                }
+              }
+              .toggleStyle(.checkbox)
+              .disabled(!config.enabled)
+
+              Spacer(minLength: 6)
+
+              TextField("HH:MM", text: $slot.dailyAt)
+                .textFieldStyle(.roundedBorder)
+                .font(WorkspaceTheme.Typography.dataMono)
+                .frame(width: 68)
+                .multilineTextAlignment(.center)
+                .disabled(!config.enabled || !slot.enabled)
+
+              Button {
+                runSlot(slot.id)
+              } label: {
+                if runningSlotId == slot.id {
+                  ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.75)
+                } else {
+                  Image(systemName: "play.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                }
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.small)
+              .disabled(runningSlotId != nil)
+              .help("Run \(slot.label) brief now")
+            }
+          }
+        }
+      }
+
+      if let statusBanner {
+        Text(statusBanner)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(appearance.accent)
+      }
+      if let errorBanner {
+        Text(errorBanner)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(appearance.alert)
+      }
+
+      Divider()
+
+      HStack(spacing: 8) {
+        Button {
+          runSlot(preferredRunSlotId)
+        } label: {
+          HStack(spacing: 5) {
+            if runningSlotId != nil {
+              ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            } else {
+              Image(systemName: "sparkles")
+                .font(.system(size: 11, weight: .semibold))
+            }
+            Text("Run Brief Now")
+              .font(.system(size: 12, weight: .medium))
+          }
+        }
+        .buttonStyle(.bordered)
+        .disabled(isLoading || runningSlotId != nil)
+
+        Spacer()
+
+        Button {
+          saveSchedule()
+        } label: {
+          HStack(spacing: 5) {
+            if isSaving {
+              ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            }
+            Text("Save")
+              .font(.system(size: 12, weight: .semibold))
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(appearance.accent)
+        .disabled(isLoading || isSaving)
+      }
+    }
+    .padding(14)
+    .frame(width: 340)
+    .task {
+      await loadSchedule()
+    }
+  }
+
+  private func slotMetaText(_ slot: BriefScheduleSlot) -> String? {
+    var parts: [String] = []
+    if let status = slot.lastRunStatus, !status.isEmpty {
+      parts.append("Last: \(status)")
+    }
+    if let nextRun = slot.nextRunAt.flatMap(FleetWatching.parseDate) {
+      let formatter = DateFormatter()
+      formatter.timeStyle = .short
+      formatter.dateStyle = .none
+      parts.append("Next \(formatter.string(from: nextRun))")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+
+  private func loadSchedule() async {
+    isLoading = true
+    errorBanner = nil
+    defer { isLoading = false }
+    do {
+      config = try await supervisor.fetchBriefSchedule()
+    } catch {
+      errorBanner = "Could not load schedule: \(error.localizedDescription)"
+    }
+  }
+
+  private func saveSchedule() {
+    guard !isSaving else { return }
+    isSaving = true
+    statusBanner = nil
+    errorBanner = nil
+    let snapshot = config
+    Task { @MainActor in
+      defer { isSaving = false }
+      do {
+        config = try await supervisor.updateBriefSchedule(snapshot)
+        statusBanner = "Saved brief schedule"
+      } catch {
+        errorBanner = "Save failed: \(error.localizedDescription)"
+      }
+    }
+  }
+
+  private func runSlot(_ slotId: String) {
+    guard runningSlotId == nil else { return }
+    runningSlotId = slotId
+    statusBanner = nil
+    errorBanner = nil
+    Task { @MainActor in
+      defer { runningSlotId = nil }
+      do {
+        let res = try await supervisor.runBriefNow(slotId: slotId)
+        statusBanner = res.queued == true ? "Brief queued (\(slotId))" : "Brief triggered (\(slotId))"
+      } catch {
+        errorBanner = "Run failed: \(error.localizedDescription)"
+      }
+    }
   }
 }

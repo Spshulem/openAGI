@@ -13,6 +13,7 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
     public var text: String
     public var retrySafe: Bool?
     public var failed: Bool
+    public var errorCode: String?
     public var sourceNodeId: String?
     public var sourceName: String?
     public var attachments: [ChatAttachment]?
@@ -34,12 +35,14 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
     public var tools: [SavedChatTool]?
     // Agents dispatched or nudged by a Supervisor reply. Optional: older caches decode.
     public var dispatchedAgents: [DispatchedAgentRef]?
+    // Inline visual media attached to an assistant reply. Optional: older caches decode.
+    public var media: [InlineVisualItem]?
 
     public init(id: UUID, serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
-                sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil,
+                errorCode: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil,
                 requestID: String? = nil, detached: Bool? = nil, autoRetry: Bool? = nil, newRequestOnRetry: Bool? = nil,
                 deliveryUnknown: Bool? = nil, receiptCheck: Bool? = nil, tools: [SavedChatTool]? = nil,
-                dispatchedAgents: [DispatchedAgentRef]? = nil) {
+                dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil) {
         self.id = id
         self.serverID = serverID
         self.role = role
@@ -47,6 +50,7 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
         self.text = text
         self.failed = failed
         self.retrySafe = retrySafe
+        self.errorCode = errorCode
         self.sourceNodeId = sourceNodeId
         self.sourceName = sourceName
         self.attachments = attachments
@@ -58,6 +62,7 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
         self.receiptCheck = receiptCheck
         self.tools = tools
         self.dispatchedAgents = dispatchedAgents
+        self.media = media
     }
 }
 

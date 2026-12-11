@@ -786,6 +786,7 @@ struct NeedsYouMediaGallery: View {
   let media: [FleetDecisionView.Media]
   var compact = false
 
+  @Environment(\.hubMediaAuth) private var hubMediaAuth
   @State private var selectedItem: FleetDecisionView.Media? = nil
 
   private var pairedGroups: [(before: FleetDecisionView.Media, after: FleetDecisionView.Media)] {
@@ -837,28 +838,25 @@ struct NeedsYouMediaGallery: View {
           Text(item.label ?? item.kind.capitalized)
             .font(.headline)
           Spacer()
-          if let link = item.link {
-            Link("Open in Browser", destination: link)
+          if hubMediaAuth.isExternalURL(item.url),
+             let externalURL = hubMediaAuth.resolveURL(item.url) {
+            Link("Open in Browser", destination: externalURL)
               .font(.caption)
           }
           Button("Close") { selectedItem = nil }
+            .keyboardShortcut(.cancelAction)
         }
-        if let link = item.link {
-          AsyncImage(url: link) { phase in
-            switch phase {
-            case .success(let img):
-              img.resizable().scaledToFit()
-            case .failure:
-              Text("Unable to load screenshot").foregroundStyle(WorkspaceTheme.muted)
-            default:
-              ProgressView().padding(32)
-            }
-          }
-          .frame(maxWidth: 760, maxHeight: 540)
-        }
+        AuthenticatedHubImage(
+          rawURL: item.url,
+          contentMode: .fit,
+          showExternalFallbackLink: true,
+          placeholderMinHeight: 260
+        )
+        .frame(maxWidth: 760, maxHeight: 540)
       }
       .padding(16)
       .frame(minWidth: 420, minHeight: 300)
+      .environment(\.hubMediaAuth, hubMediaAuth)
     }
   }
 
@@ -874,23 +872,15 @@ struct NeedsYouMediaGallery: View {
   private func tile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
     Button { selectedItem = item } label: {
       ZStack(alignment: .topLeading) {
-        if let link = item.link {
-          AsyncImage(url: link) { phase in
-            switch phase {
-            case .success(let img):
-              img.resizable().scaledToFill()
-            case .failure:
-              Color.secondary.opacity(0.15)
-                .overlay(Image(systemName: "photo").foregroundStyle(WorkspaceTheme.muted))
-            default:
-              Color.secondary.opacity(0.12)
-                .overlay(ProgressView().controlSize(.small))
-            }
-          }
-        } else {
-          Color.secondary.opacity(0.15)
-            .overlay(Image(systemName: "photo").foregroundStyle(WorkspaceTheme.muted))
-        }
+        AuthenticatedHubImage(
+          rawURL: item.url,
+          contentMode: .fill,
+          showExternalFallbackLink: false,
+          placeholderMinHeight: height
+        )
+        .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+        .clipped()
+
         Text(badge(item))
           .font(.system(size: 10, weight: .semibold))
           .foregroundStyle(.white)

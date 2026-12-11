@@ -2,6 +2,63 @@ import { imageHistoryPreview } from "./message-attachments.js";
 import { createHash, randomUUID } from "node:crypto";
 import { lifelogState, moments } from "./conversation-lifelog.js";
 import { sanitizeDispatchedAgents } from "./dispatched-agents.js";
+import { MEDIA_ID_RE } from "./media-store.js";
+
+const HUB_MEDIA_URL_RE = /^\/api\/media\/(med_[a-f0-9]{16,32})$/;
+const SAFE_MEDIA_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
+const MAX_VISUAL_MEDIA = 12;
+
+function sanitizeVisualMediaUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  if (HUB_MEDIA_URL_RE.test(trimmed)) return trimmed;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  return parsed.href;
+}
+
+export function normalizeVisualMedia(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const url = sanitizeVisualMediaUrl(item.url);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const hubMatch = HUB_MEDIA_URL_RE.exec(url);
+    const id = typeof item.id === "string" && MEDIA_ID_RE.test(item.id.trim())
+      ? item.id.trim()
+      : (hubMatch ? hubMatch[1] : null);
+    const label = typeof item.label === "string" && item.label.trim()
+      ? item.label.trim().slice(0, 200)
+      : null;
+    const kind = typeof item.kind === "string" && item.kind.trim()
+      ? item.kind.trim().slice(0, 40)
+      : null;
+    const pairGroupId = typeof item.pairGroupId === "string" && item.pairGroupId.trim()
+      ? item.pairGroupId.trim().slice(0, 80)
+      : null;
+    const rawMime = typeof item.mimeType === "string" ? item.mimeType.trim().toLowerCase() : "";
+    const mimeType = SAFE_MEDIA_MIME_RE.test(rawMime) ? rawMime : null;
+    out.push({
+      ...(id ? { id } : {}),
+      url,
+      ...(label ? { label } : {}),
+      ...(kind ? { kind } : {}),
+      ...(pairGroupId ? { pairGroupId } : {}),
+      ...(mimeType ? { mimeType } : {})
+    });
+    if (out.length >= MAX_VISUAL_MEDIA) break;
+  }
+  return out;
+}
 
 // One conversation per thread for every paired device (phones and G2s). The
 // session ids are fixed and never derived from anything a client sends, so a
@@ -186,7 +243,8 @@ export function appendSharedThreadMessages(
         }
       : null;
     const dispatchedAgents = role === "assistant" ? sanitizeDispatchedAgents(item.dispatchedAgents) : [];
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, dispatchedAgents });
+    const media = role === "assistant" ? normalizeVisualMedia(item.media) : [];
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, dispatchedAgents, media });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -207,6 +265,7 @@ export function appendSharedThreadMessages(
         thread,
         ...(entry.proactive ? { proactive: true, ...(entry.proactiveMeta ? { proactiveMeta: entry.proactiveMeta } : {}) } : {}),
         ...(entry.role === "assistant" && entry.dispatchedAgents?.length ? { dispatchedAgents: entry.dispatchedAgents } : {}),
+        ...(entry.role === "assistant" && entry.media?.length ? { media: entry.media } : {}),
         ...(entry.role === "user" && typeof entry.sourceName === "string" && entry.sourceName.trim()
           ? { sourceName: entry.sourceName.trim().slice(0, 80) }
           : {}),
@@ -226,18 +285,25 @@ export function appendSharedThreadMessages(
 
 function projectMessage(m) {
   const user = m.role === "user";
+  const media = !user && Array.isArray(m.metadata?.media) && m.metadata.media.length
+    ? normalizeVisualMedia(m.metadata.media)
+    : [];
   return {
     id: m.id, role: m.role, text: m.content.slice(0, 16000), at: m.createdAt,
     sourceNodeId: user && typeof m.metadata?.sourceNodeId === "string" ? m.metadata.sourceNodeId : null,
     sourceName: user && typeof m.metadata?.sourceName === "string" ? m.metadata.sourceName : null,
     ...(user && m.metadata?.attachments?.length ? { attachments: imageHistoryPreview(m.metadata.attachments) } : {}),
+    ...(media.length ? { media } : {}),
     // The turn this line belongs to: a client matches its own send and the
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),
     ...(m.metadata?.parallelLane === true ? { parallelLane: true } : {}),
     ...(!user && typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
       ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
-    ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
+    ...(!user && m.metadata?.status === "failed" ? {
+      status: "failed",
+      ...(typeof m.metadata?.code === "string" && m.metadata.code.trim() ? { errorCode: m.metadata.code.trim() } : {})
+    } : {}),
     ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {}),
     ...(!user ? projectDispatchedAgents(m.metadata?.dispatchedAgents ?? m.dispatchedAgents) : {})
   };

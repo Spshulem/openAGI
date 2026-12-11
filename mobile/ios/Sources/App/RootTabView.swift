@@ -68,9 +68,14 @@ struct RootTabView: View {
     }
 
     var body: some View {
+        let mediaAuth = HubMediaAuthContext(
+            baseURL: model.credentials.server,
+            bearerToken: model.credentials.token
+        )
         nativeTabs
         .tint(accentPalette.color)
         .environment(model)
+        .environment(\.hubMediaAuth, mediaAuth)
         .alert("Switch to another OpenAGI?", isPresented: switchAlertShown) {
             Button("Switch", role: .destructive) {
                 // The agent on this iPhone is kept, not revoked: connecting to

@@ -76,6 +76,8 @@ import { registerDefaultWorkflows, WorkflowRegistry } from "./workflow-registry.
 import { applyPersona } from "./persona.js";
 import { createId, nowIso, summarizeText } from "./utils.js";
 import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
+import { MediaStore } from "./media-store.js";
+import { isPortfolioBriefJob } from "./fleet/brief.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -171,6 +173,10 @@ export class AbiRuntime {
     // The actual tools only register when OPENAGI_COMPUTER_USE=1.
     this.computerUseLog = options.computerUseLog ?? new ComputerUseLog({
       dir: options.dataDir ? path.join(options.dataDir, "computer-use") : undefined
+    });
+    this.mediaStore = options.mediaStore ?? new MediaStore({
+      dataDir: options.dataDir ?? null,
+      ...(options.mediaStoreOptions ?? {})
     });
     this.skills = options.skills ?? null;
     this.budget = options.budget ?? new BudgetGuard(options.budgetOptions ?? {});
@@ -285,8 +291,8 @@ export class AbiRuntime {
     // Watches every recent Codex/Claude/Conductor coding thread. The
     // constructor has no side effects; hosted-interface starts it on listen.
     this.fleetSupervisor = options.fleetSupervisor ?? (process.env.OPENAGI_FLEET_NODE
-      ? new RemoteFleetSupervisor({ runtime: this, nodeId: process.env.OPENAGI_FLEET_NODE, dataDir: options.dataDir ?? resolveDataDir() })
-      : new FleetSupervisor({ ...options.fleetSupervisorOptions, dataDir: options.dataDir, runtime: this }));
+      ? new RemoteFleetSupervisor({ runtime: this, mediaStore: this.mediaStore, nodeId: process.env.OPENAGI_FLEET_NODE, dataDir: options.dataDir ?? resolveDataDir() })
+      : new FleetSupervisor({ ...options.fleetSupervisorOptions, dataDir: options.dataDir, runtime: this, mediaStore: this.mediaStore }));
     if (this.outreachConfig.enabled) {
       this.outreachMapper = new OutreachMapper({ store: this.outreach, events: this.events });
       if (this.events) this.outreachMapper.attach();
@@ -1678,21 +1684,34 @@ export class AbiRuntime {
     // Also surface Supervisor-originated scheduled runs (e.g. weekly SEO review,
     // daily blog check, video performance digest) into the Supervisor chat feed
     // when available so the owner sees them directly in OpenAGI.
+    const fleet = this.fleet ?? this.fleetSupervisor;
     if (
       !result.delivered
-      && typeof this.fleet?.postSupervisorChatUpdate === "function"
+      && typeof fleet?.postSupervisorChatUpdate === "function"
       && String(result?.reply ?? "").trim()
-      && (input.sessionId === "devices:supervisor:main" || Boolean(input.project))
+      && (input.sessionId === "devices:supervisor:main" || Boolean(input.project) || isPortfolioBriefJob(job))
     ) {
       try {
+        const isBrief = isPortfolioBriefJob(job);
+        const maxChars = isBrief ? 16_000 : 4_000;
         const heading = input.project
           ? `**Scheduled check — ${input.project} (${job.name ?? "Routine"})**`
           : `**Scheduled check — ${job.name ?? "Routine"}**`;
-        await this.fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, 1400)}`, {
+        const replyMedia = Array.isArray(result?.media) && result.media.length > 0
+          ? result.media
+          : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
+        await fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, maxChars)}`, {
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
           minGapMs: 60_000,
           proactive: false,
-          metadata: { kind: "scheduled_routine", scheduledJobId: job.id, project: input.project ?? null }
+          maxChars,
+          ...(replyMedia ? { media: replyMedia } : {}),
+          metadata: {
+            kind: isBrief ? "portfolio_brief" : "scheduled_routine",
+            scheduledJobId: job.id,
+            project: input.project ?? null,
+            ...(replyMedia ? { media: replyMedia } : {})
+          }
         });
       } catch { /* best-effort */ }
     }
@@ -1738,13 +1757,14 @@ export class AbiRuntime {
       if (oldestKey) this._scheduledFailureNoticeAt.delete(oldestKey);
     }
     this.noticeScheduledRun(job, summary);
-    if (typeof this.fleet?.postSupervisorChatUpdate === "function") {
+    const fleet = this.fleet ?? this.fleetSupervisor;
+    if (typeof fleet?.postSupervisorChatUpdate === "function") {
       try {
         const heading = input.project
           ? `**Scheduled run failed — ${input.project} (${jobName})**`
           : `**Scheduled run failed — ${jobName}**`;
         const bucketSlot = Math.floor(nowMs / Math.max(60_000, dedupeWindowMs));
-        await this.fleet.postSupervisorChatUpdate(`${heading}\n${cleanErr}`, {
+        await fleet.postSupervisorChatUpdate(`${heading}\n${cleanErr}`, {
           dedupeKey: `cron-fail:${jobId}:${bucketSlot}`,
           minGapMs: dedupeWindowMs,
           proactive: false,

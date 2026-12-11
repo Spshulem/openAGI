@@ -354,6 +354,144 @@ struct SyncedAttachmentPreview: Decodable, Equatable, Sendable {
   let thumbnail: String?
 }
 
+struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
+  let id: String
+  let url: String
+  let label: String?
+  let kind: String?
+  let pairGroupId: String?
+  let mimeType: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, url, label, kind, pairGroupId, mimeType
+  }
+
+  init(
+    id: String = "",
+    url: String,
+    label: String? = nil,
+    kind: String? = nil,
+    pairGroupId: String? = nil,
+    mimeType: String? = nil
+  ) {
+    let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.id = trimmedID.isEmpty ? trimmedURL : trimmedID
+    self.url = trimmedURL
+    self.label = label
+    self.kind = kind
+    self.pairGroupId = pairGroupId
+    self.mimeType = mimeType
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawURL = (try? c.decode(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawURL.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "SyncedVisualMedia missing url")
+    }
+    let rawID = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.id = rawID.isEmpty ? rawURL : rawID
+    self.url = rawURL
+    self.label = try? c.decodeIfPresent(String.self, forKey: .label)
+    self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    self.pairGroupId = try? c.decodeIfPresent(String.self, forKey: .pairGroupId)
+    self.mimeType = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+  }
+
+  var asInlineVisual: InlineVisualItem {
+    InlineVisualItem(
+      id: id,
+      url: url,
+      label: label,
+      kind: kind,
+      pairGroupId: pairGroupId,
+      mimeType: mimeType
+    )
+  }
+}
+
+struct BriefScheduleSlot: Codable, Hashable, Identifiable, Sendable {
+  let id: String
+  var label: String
+  var dailyAt: String
+  var enabled: Bool
+  let lastRunAt: String?
+  let lastRunStatus: String?
+  let nextRunAt: String?
+
+  enum CodingKeys: String, CodingKey {
+    case id, label, dailyAt, enabled, lastRunAt, lastRunStatus, nextRunAt
+  }
+
+  init(
+    id: String,
+    label: String,
+    dailyAt: String,
+    enabled: Bool,
+    lastRunAt: String? = nil,
+    lastRunStatus: String? = nil,
+    nextRunAt: String? = nil
+  ) {
+    self.id = id
+    self.label = label
+    self.dailyAt = dailyAt
+    self.enabled = enabled
+    self.lastRunAt = lastRunAt
+    self.lastRunStatus = lastRunStatus
+    self.nextRunAt = nextRunAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? id.capitalized
+    dailyAt = (try? c.decodeIfPresent(String.self, forKey: .dailyAt)) ?? "09:00"
+    enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+    lastRunAt = try? c.decodeIfPresent(String.self, forKey: .lastRunAt)
+    lastRunStatus = try? c.decodeIfPresent(String.self, forKey: .lastRunStatus)
+    nextRunAt = try? c.decodeIfPresent(String.self, forKey: .nextRunAt)
+  }
+}
+
+struct BriefScheduleConfig: Codable, Equatable, Sendable {
+  let ok: Bool?
+  var enabled: Bool
+  var timezone: String
+  var slots: [BriefScheduleSlot]
+
+  enum CodingKeys: String, CodingKey {
+    case ok, enabled, timezone, slots
+  }
+
+  init(
+    ok: Bool? = true,
+    enabled: Bool = true,
+    timezone: String = TimeZone.current.identifier,
+    slots: [BriefScheduleSlot] = []
+  ) {
+    self.ok = ok
+    self.enabled = enabled
+    self.timezone = timezone
+    self.slots = slots
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
+    enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+    timezone = (try? c.decodeIfPresent(String.self, forKey: .timezone)) ?? TimeZone.current.identifier
+    slots = (try? c.decodeIfPresent([BriefScheduleSlot].self, forKey: .slots)) ?? []
+  }
+}
+
+struct BriefScheduleRunResponse: Codable, Equatable, Sendable {
+  let ok: Bool
+  let queued: Bool?
+  let jobId: String?
+  let slotId: String?
+}
+
 struct SyncedSupervisorToolCall: Identifiable, Decodable, Equatable, Sendable {
   let name: String
   let ok: Bool
@@ -542,13 +680,29 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var tools: [SyncedSupervisorToolCall]? = nil
   /// Agents dispatched or referenced by this assistant reply.
   var dispatchedAgents: [SyncedDispatchedAgent]? = nil
+  /// Inline visual media attached to this assistant reply (Hub `/api/media/...` or external URLs).
+  var media: [SyncedVisualMedia]? = nil
   /// Optional turn completion status from main (e.g., "failed").
   var status: String? = nil
+  /// Optional structured error code from main (e.g., "budget", "input-limit", "provider-rate-limit").
+  var errorCode: String? = nil
+
+  var isBudgetError: Bool {
+    guard role != "user" else { return false }
+    if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       code == "budget" {
+      return true
+    }
+    return text.localizedCaseInsensitiveContains("daily budget")
+  }
 
   var isFailedTurn: Bool {
     guard role != "user" else { return false }
     if let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
        normalizedStatus == "failed" {
+      return true
+    }
+    if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
       return true
     }
     let normalized = text
@@ -601,7 +755,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, status
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, tools, dispatchedAgents, media, status, errorCode
   }
 
   init(
@@ -618,7 +772,9 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     replyToText: String? = nil,
     tools: [SyncedSupervisorToolCall]? = nil,
     dispatchedAgents: [SyncedDispatchedAgent]? = nil,
-    status: String? = nil
+    media: [SyncedVisualMedia]? = nil,
+    status: String? = nil,
+    errorCode: String? = nil
   ) {
     self.id = id
     self.role = role
@@ -633,7 +789,9 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     self.replyToText = replyToText
     self.tools = tools
     self.dispatchedAgents = dispatchedAgents
+    self.media = media
     self.status = status
+    self.errorCode = errorCode
   }
 
   init(from decoder: Decoder) throws {
@@ -656,7 +814,14 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     } else {
       dispatchedAgents = nil
     }
+    if let rawMedia = try? c.decodeIfPresent([LossySyncedItem<SyncedVisualMedia>].self, forKey: .media) {
+      let parsedMedia = rawMedia.compactMap(\.value)
+      media = parsedMedia.isEmpty ? nil : parsedMedia
+    } else {
+      media = nil
+    }
     status = try? c.decodeIfPresent(String.self, forKey: .status)
+    errorCode = try? c.decodeIfPresent(String.self, forKey: .errorCode)
   }
 }
 
@@ -1368,6 +1533,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var isUpdatingReasoningEffort = false
   @Published private(set) var budgetStatus: MacBudgetStatus? = nil
   @Published private(set) var isUpdatingBudget = false
+  private var lastBudgetRefreshAt: Date? = nil
   @Published private(set) var lastError: String? = nil
 
   var activeModelLabel: String {
@@ -1894,6 +2060,14 @@ final class SharedSupervisorClient: ObservableObject {
   private let tokenOverride: String?
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
 
+  /// Active Hub base URL + bearer token for loading authenticated `/api/media/...` visuals.
+  var mediaAuthContext: HubMediaAuthContext {
+    HubMediaAuthContext(
+      baseURL: baseURL,
+      bearerToken: tokenOverride ?? AppState.shared.authToken()
+    )
+  }
+
   private init() {
     session = .shared
     baseURLOverride = nil
@@ -1985,6 +2159,13 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
+  func fetchBudgetStatus(force: Bool = false) async {
+    if !force, let last = lastBudgetRefreshAt, Date().timeIntervalSince(last) < 5 {
+      return
+    }
+    await refreshBudget()
+  }
+
   func refreshBudget() async {
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
@@ -1995,6 +2176,7 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      lastBudgetRefreshAt = Date()
     } catch {
       // Non-fatal on older mains or while restarting.
     }
@@ -2021,6 +2203,7 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       budgetStatus = try JSONDecoder().decode(MacBudgetStatus.self, from: data)
+      lastBudgetRefreshAt = Date()
       if let err = lastError, err.localizedCaseInsensitiveContains("daily budget") {
         lastError = nil
       }
@@ -2474,6 +2657,11 @@ final class SharedSupervisorClient: ObservableObject {
       if messages != merged {
         messages = merged
       }
+      if let lastMsg = merged.last, lastMsg.isFailedTurn || lastMsg.isBudgetError {
+        Task { [weak self] in
+          await self?.fetchBudgetStatus()
+        }
+      }
       if !hasLoadedOlderPages {
         olderCursor = decoded.nextBefore
         let nextHasMore = decoded.nextBefore != nil || (decoded.messages.count >= effectiveLimit && effectiveLimit < 100)
@@ -2885,6 +3073,9 @@ final class SharedSupervisorClient: ObservableObject {
       lastError = outstandingRequestIds.contains(requestId)
         ? "Lost the connection to this reply. Main is still working on it; it will appear here when it finishes."
         : error.localizedDescription
+      Task { [weak self] in
+        await self?.fetchBudgetStatus()
+      }
       return false
     }
   }
@@ -3204,6 +3395,60 @@ final class SharedSupervisorClient: ObservableObject {
     authed(&req)
     _ = try? await session.data(for: req)
     await refreshTasks()
+  }
+
+  // MARK: - 3x/Day Chief-of-Staff Brief Schedule
+
+  func fetchBriefSchedule() async throws -> BriefScheduleConfig {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/brief-schedule"))
+    req.httpMethod = "GET"
+    req.timeoutInterval = 15
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(BriefScheduleConfig.self, from: data)
+  }
+
+  func updateBriefSchedule(_ config: BriefScheduleConfig) async throws -> BriefScheduleConfig {
+    let slotPayloads: [[String: Any]] = config.slots.map { slot in
+      [
+        "id": slot.id,
+        "dailyAt": slot.dailyAt,
+        "enabled": slot.enabled
+      ]
+    }
+    let body: [String: Any] = [
+      "enabled": config.enabled,
+      "timezone": config.timezone,
+      "slots": slotPayloads
+    ]
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/brief-schedule"))
+    req.httpMethod = "PUT"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    req.timeoutInterval = 20
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(BriefScheduleConfig.self, from: data)
+  }
+
+  func runBriefNow(slotId: String) async throws -> BriefScheduleRunResponse {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/brief-schedule/run"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try JSONSerialization.data(withJSONObject: ["slotId": slotId])
+    req.timeoutInterval = 20
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(BriefScheduleRunResponse.self, from: data)
   }
 
   private func authed(_ req: inout URLRequest) {

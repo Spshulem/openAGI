@@ -13,6 +13,7 @@ import { summarizeSupervisorActivity } from "./activity-summary.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
+import { getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 
@@ -283,7 +284,9 @@ export function slimHttpState(raw) {
   return out;
 }
 
-export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null } = {}) {
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null } = {}) {
+  const resolveCron = () => cron ?? runtime?.cron ?? supervisor?.runtime?.cron ?? null;
+  const resolveRuntime = () => runtime ?? supervisor?.runtime ?? null;
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
@@ -628,6 +631,50 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
       }
+      if (parts.length === 1 && parts[0] === "brief-schedule") {
+        const cronScheduler = resolveCron();
+        if (!cronScheduler) {
+          return fail(503, "Brief schedule is not available.");
+        }
+        if (method === "GET") {
+          const timezone = url?.searchParams?.get("timezone") ?? undefined;
+          return ok({ ok: true, ...getBriefScheduleConfig(cronScheduler, { timezone }) });
+        }
+        if (method === "PUT") {
+          const body = await readObject(readBody);
+          if (!body) {
+            return fail(400, "Send a JSON object: { enabled?, slots? }.");
+          }
+          try {
+            const config = upsertBriefScheduleConfig(cronScheduler, body, { timezone: body.timezone });
+            return ok({ ok: true, ...config });
+          } catch (err) {
+            return fail(400, String(err?.message ?? "Invalid brief schedule.").slice(0, 220));
+          }
+        }
+        return fail(405, "Use GET or PUT.");
+      }
+      if (parts.length === 2 && parts[0] === "brief-schedule" && parts[1] === "run") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const cronScheduler = resolveCron();
+        if (!cronScheduler) {
+          return fail(503, "Brief schedule is not available.");
+        }
+        const body = (await readObject(readBody)) ?? {};
+        const slotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : "morning";
+        try {
+          const res = triggerBriefNow(cronScheduler, resolveRuntime(), { slotId });
+          return ok({
+            ok: true,
+            queued: res.queued !== false,
+            jobId: res.jobId,
+            slotId: res.slotId,
+            ...(res.runId ? { runId: res.runId } : {})
+          });
+        } catch (err) {
+          return fail(400, String(err?.message ?? "Could not trigger brief run.").slice(0, 220));
+        }
+      }
       if (parts[0] === "requests" && (parts.length === 1 || (parts.length === 3 && parts[2] === "status"))) {
         const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now());
         if (parts.length === 1) {
@@ -676,6 +723,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 snapshot: currentState?.snapshot ?? null,
                 openQuestions: currentState?.questions ?? [],
                 organization: currentState?.organization ?? null,
+                terminalPrs: currentState?.terminalPrs ?? null,
                 now: clock()
               });
             }
