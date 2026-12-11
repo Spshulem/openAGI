@@ -166,7 +166,7 @@ test("CliTurnRunner trims older toolSteps beyond 3 and drops oldest history turn
   assert.doesNotMatch(lastPrompt, /History turn 0:/);
 });
 
-test("CodexCliProvider isolates MCP servers via -c mcp_servers={}", async () => {
+test("CodexCliProvider isolates MCP servers via --config mcp_servers={}", async () => {
   let capturedArgs = null;
   const provider = new CodexCliProvider({
     bin: "/fake/codex",
@@ -181,8 +181,8 @@ test("CodexCliProvider isolates MCP servers via -c mcp_servers={}", async () => 
 
   const res = await provider.generate({ input: "hi", messages: [] });
   assert.equal(res.text, "Isolated codex ok");
-  const mcpFlagIdx = capturedArgs.findIndex((a, i) => a === "-c" && capturedArgs[i + 1] === "mcp_servers={}");
-  assert.ok(mcpFlagIdx >= 0, `Expected -c mcp_servers={} in codex args: ${JSON.stringify(capturedArgs)}`);
+  const mcpFlagIdx = capturedArgs.findIndex((a, i) => (a === "--config" || a === "-c") && capturedArgs[i + 1] === "mcp_servers={}");
+  assert.ok(mcpFlagIdx >= 0, `Expected --config mcp_servers={} in codex args: ${JSON.stringify(capturedArgs)}`);
 });
 
 test("CliTurnRunner returns providerFailureStop receipt on hop 2+ failure after side-effecting tools", async () => {

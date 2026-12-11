@@ -269,10 +269,7 @@ final class AppState: ObservableObject {
         offeredSetupThisLaunch = true
         notify(title: "Welcome to OpenAGI", body: "Set up your look, harnesses, and model right inside OpenAGI.", path: "/")
         SupervisorWindowController.shared.showOnboarding()
-      } else if h.firstRun != true
-        && providerSetupStatus == .needsSetup
-        && !offeredSetupThisLaunch
-        && !UserDefaults.standard.bool(forKey: WorkspaceOnboardingViewModel.completedDefaultsKey) {
+      } else if h.firstRun != true && providerSetupStatus == .needsSetup && !offeredSetupThisLaunch && !UserDefaults.standard.bool(forKey: WorkspaceOnboardingViewModel.completedDefaultsKey) {
         // Partially-configured install (auth token saved, model key missing —
         // isFirstRun() is false but the agent can't think). Nudge once per
         // launch with a notification only; don't grab a window from someone

@@ -1073,7 +1073,7 @@ export class CodexCliProvider {
             "-s", "read-only",
             "-m", model,
             ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
-            "-c", "mcp_servers={}",
+            "--config", "mcp_servers={}",
             "--config", 'approval_policy="never"',
             ...imageArgs,
             "--output-schema", schemaPath,
