@@ -1886,6 +1886,45 @@ export function buildCanonicalPortfolio({
     bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
     bucket.headline = deriveProjectHeadline(bucket, cfgMeta?.goal ?? null);
+
+    // Honest unmet-goal / dropped-ball tracking: a pinned project with an
+    // explicit goal that is not verified done and currently has 0 running
+    // agents (or has failing CI / stalled work with 0 running) must NEVER be
+    // silently treated as "we're good" in briefs or audits.
+    const hasFailingCiPr = Array.isArray(bucket.openPrs)
+      && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+    const isUnmetInactiveGoal = Boolean(
+      bucket.pinned === true
+      && bucket.hasExplicitGoal
+      && bucket.stage === "idle"
+      && (bucket.counts?.running ?? 0) === 0
+      && (bucket.counts?.waitingCi ?? 0) === 0
+    );
+    const isStalledOrRedNoAgent = Boolean(
+      (bucket.counts?.running ?? 0) === 0
+      && (bucket.counts?.waitingCi ?? 0) === 0
+      && (hasFailingCiPr || (bucket.counts?.blocked ?? 0) > 0 || (bucket.counts?.stalled ?? 0) > 0)
+    );
+    bucket.goalStatus = bucket.stage === "done"
+      ? "verified_done"
+      : !bucket.hasExplicitGoal
+        ? "no_goal"
+        : (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+          ? "unmet_inactive"
+          : "active";
+    bucket.needsFollowUp = Boolean(
+      bucket.pinned === true && (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+    );
+    bucket.unmetGoalSummary = bucket.needsFollowUp
+      ? clampText(
+          redactSecrets(
+            isStalledOrRedNoAgent && bucket.stageReason && bucket.stageReason !== "Quiet — no active work or pending decisions"
+              ? bucket.stageReason
+              : `Unmet goal (0 agents running): ${bucket.goal || bucket.name}`
+          ),
+          160
+        )
+      : null;
   }
 
   const matchingProjects = [...buckets.values()].filter((p) => {
@@ -1982,6 +2021,17 @@ export function buildCanonicalPortfolio({
   const missingGoalProjects = missingGoalAudit
     .slice(0, 30)
     .map((p) => p.name);
+  const overduePinnedGoals = matchingProjects
+    .filter((p) => p.pinned === true && p.needsFollowUp === true)
+    .map((p) => ({
+      name: p.name,
+      priority: p.priority ?? "normal",
+      goal: p.goal ?? null,
+      reason: p.unmetGoalSummary ?? p.stageReason ?? "Unmet goal with 0 agents running",
+      openPrCount: Array.isArray(p.openPrs) ? p.openPrs.length : 0,
+      latestActivityAt: p.latestActivityAt ?? null
+    }))
+    .slice(0, 30);
   const summary = {
     pinnedProjects: pinnedProjectNames.length,
     totalProjects: matchingProjects.length,
@@ -1989,7 +2039,9 @@ export function buildCanonicalPortfolio({
     autoUnblockingCount,
     shippedLast24hCount: scopedShippedLast24h.length,
     missingGoalCount: missingGoalAudit.length,
-    missingGoalProjects
+    missingGoalProjects,
+    overduePinnedGoalCount: overduePinnedGoals.length,
+    overduePinnedGoals
   };
   const briefPrompt = buildChiefOfStaffBriefPrompt({
     cadence: "live",

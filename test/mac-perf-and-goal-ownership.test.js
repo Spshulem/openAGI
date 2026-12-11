@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildCanonicalPortfolio } from "../src/fleet/portfolio.js";
+import { buildChiefOfStaffBriefPrompt } from "../src/fleet/brief.js";
+import { DEFAULT_SUPERVISOR_SKILLS } from "../src/supervisor-skills.js";
+import { AbiRuntime } from "../src/abi-runtime.js";
+
+test("pinned project with explicit unmet goal and 0 running agents is flagged in overduePinnedGoals", () => {
+  const now = Date.parse("2026-12-11T20:00:00Z");
+  const snapshot = {
+    at: new Date(now).toISOString(),
+    threads: []
+  };
+  const organization = {
+    projects: [
+      {
+        name: "SIWC",
+        pinned: true,
+        priority: "high",
+        goal: "Sign in with ChatGPT integration (#11122)",
+        matchers: ["SIWC", "Sign in with ChatGPT"]
+      },
+      {
+        name: "BB Recorder",
+        pinned: true,
+        priority: "high",
+        goal: "Cut new BB Recorder release & submit to App Store",
+        matchers: ["bb-recorder", "BB Recorder"]
+      },
+      {
+        name: "Quiet Unconfigured",
+        pinned: true,
+        priority: "normal",
+        matchers: ["quiet-unconfigured"]
+      }
+    ]
+  };
+
+  const pf = buildCanonicalPortfolio({
+    snapshot,
+    openQuestions: [],
+    organization,
+    activeWork: [],
+    now
+  });
+
+  const siwc = pf.projects.find((p) => p.name === "SIWC");
+  assert.ok(siwc);
+  assert.equal(siwc.stage, "idle", "preserves existing stage enum compatibility");
+  assert.equal(siwc.goalStatus, "unmet_inactive");
+  assert.equal(siwc.needsFollowUp, true);
+  assert.match(siwc.unmetGoalSummary, /Unmet goal \(0 agents running\): Sign in with ChatGPT/);
+
+  const quiet = pf.projects.find((p) => p.name === "Quiet Unconfigured");
+  assert.ok(quiet);
+  assert.equal(quiet.goalStatus, "no_goal");
+  assert.equal(quiet.needsFollowUp, false);
+
+  assert.equal(pf.summary.overduePinnedGoalCount, 2);
+  assert.deepEqual(
+    pf.summary.overduePinnedGoals.map((g) => g.name).sort(),
+    ["BB Recorder", "SIWC"]
+  );
+});
+
+test("Chief-of-Staff brief prompt and supervisor skills enforce overdue P0/P1 goals, visual before/afters, preconditions, and history checks", () => {
+  const prompt = buildChiefOfStaffBriefPrompt({
+    cadence: "morning",
+    pinnedProjects: ["SIWC", "BB Recorder", "Paid Ads"],
+    totalProjects: 18
+  });
+  assert.match(prompt, /Dropped-Ball Check \(P0\/P1 Unmet Goals\)/);
+  assert.match(prompt, /summary\.overduePinnedGoals/);
+  assert.match(prompt, /End-to-End Outcome Standard/);
+  assert.match(prompt, /Check Chat History Before Labeling Unknown/);
+
+  const briefing = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-briefing");
+  const strategic = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-strategic-management");
+  assert.match(briefing.instructions, /MANDATORY for UI, website, comparison page, landing page, or ad creative PRs/);
+  assert.match(briefing.instructions, /overduePinnedGoals/);
+  assert.match(strategic.instructions, /NEVER treat PR merge as the finish line/);
+  assert.match(strategic.instructions, /explicit owner precondition/);
+  assert.match(strategic.instructions, /unrecognized/);
+});
+
+test("AbiRuntime.deliverScheduledResult skips duplicate mirror when reply is already persisted in devices:supervisor:main", async () => {
+  let mirrorCalls = 0;
+  const persistedReply = "# Paid Ads Daily Decision Brief";
+  const fakeRuntime = {
+    agentHost: {
+      store: {
+        getSession(id) {
+          if (id === "devices:supervisor:main") {
+            return { messages: [{ role: "assistant", content: persistedReply }] };
+          }
+          return null;
+        }
+      }
+    },
+    fleet: {
+      postSupervisorChatUpdate: async () => {
+        mirrorCalls += 1;
+        return { ok: true };
+      }
+    },
+    noticeScheduledRun: () => {}
+  };
+
+  // Already saved in devices:supervisor:main -> must NOT post a duplicate mirror.
+  await AbiRuntime.prototype.deliverScheduledResult.call(
+    fakeRuntime,
+    { id: "job_cadence_paid_ads", name: "Paid Ads Daily Check", input: { sessionId: "devices:supervisor:main", project: "Paid Ads" } },
+    { reply: persistedReply }
+  );
+  assert.equal(mirrorCalls, 0, "must not duplicate messages already persisted in devices:supervisor:main");
+
+  // Separate session (cron:job_other) -> MUST mirror into devices:supervisor:main.
+  await AbiRuntime.prototype.deliverScheduledResult.call(
+    fakeRuntime,
+    { id: "job_other", name: "Separate Session Routine", input: { sessionId: "cron:job_other", project: "AI-SEO" } },
+    { reply: "## AI-SEO update" }
+  );
+  assert.equal(mirrorCalls, 1, "separate-session scheduled checks must still surface into Supervisor chat");
+});

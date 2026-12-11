@@ -2223,9 +2223,7 @@ final class FleetConsumer: ObservableObject {
 
   func apply(_ state: FleetState) {
     generation &+= 1
-    stateRevision &+= 1
     let now = Date()
-    lastFetchedAt = now
     pruneExpiredQuestionTombstones(now: now)
     let activeTombstones = activeActedQuestionIDs
     let filteredQuestions = activeTombstones.isEmpty
@@ -2234,7 +2232,19 @@ final class FleetConsumer: ObservableObject {
     let filteredCards = activeTombstones.isEmpty
       ? state.cards
       : state.cards.filter { !activeTombstones.contains($0.questionKey) && !activeTombstones.contains($0.id) }
+    let nextCardBriefs = Dictionary(filteredCards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
     let open = Set(filteredQuestions.map(\.id))
+    let dataChanged = (
+      filteredQuestions != questions
+      || nextCardBriefs != cardBriefs
+      || state.threads != threads
+      || state.activityEvents != activityEvents
+      || state.status != status
+    )
+    if dataChanged || lastFetchedAt == nil {
+      stateRevision &+= 1
+      lastFetchedAt = now
+    }
     // A timed-out answer whose question has since closed: say so, since its
     // row (and the "may still be sending" note in it) is about to go.
     for id in stillSending where !open.contains(id) {
@@ -2242,14 +2252,16 @@ final class FleetConsumer: ObservableObject {
       sendingDeadline[id] = nil
     }
     stillSending.formIntersection(open)
-    notes = notes.filter { open.contains($0.key) }
+    let nextNotes = notes.filter { open.contains($0.key) }
+    if nextNotes != notes { notes = nextNotes }
     let oldQuestions = questions
-    questions = filteredQuestions
+    if questions != filteredQuestions { questions = filteredQuestions }
     if currentQuestionIndex >= questions.count {
-      currentQuestionIndex = max(0, questions.count - 1)
+      let clamped = max(0, questions.count - 1)
+      if currentQuestionIndex != clamped { currentQuestionIndex = clamped }
     }
-    openQuestionIDs = open
-    cardBriefs = Dictionary(filteredCards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    if openQuestionIDs != open { openQuestionIDs = open }
+    if cardBriefs != nextCardBriefs { cardBriefs = nextCardBriefs }
     if let currentPortfolio = portfolio, !activeTombstones.isEmpty {
       let filteredPortfolio = Self.filterPortfolio(currentPortfolio, tombstones: activeTombstones)
       if filteredPortfolio != currentPortfolio {
@@ -2259,10 +2271,10 @@ final class FleetConsumer: ObservableObject {
     }
     reconcileMergeWaits(state)
     reconcileQuestionItems(closed: oldQuestions.map(\.id).filter { !open.contains($0) })
-    threads = state.threads
-    activityEvents = state.activityEvents
-    nextTickAt = state.nextTickAt
-    status = state.status
+    if threads != state.threads { threads = state.threads }
+    if activityEvents != state.activityEvents { activityEvents = state.activityEvents }
+    if nextTickAt != state.nextTickAt { nextTickAt = state.nextTickAt }
+    if status != state.status { status = state.status }
     // The detail screen stays while its question or thread does; a closed
     // question falls back to its thread.
     let keys = Set(state.threads.map(\.key))
