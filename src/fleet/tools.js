@@ -375,6 +375,11 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     approvalStillValid: (args, action) => fleetSendStillValid(supervisor, args, action),
     // One card per chat, thread and text: a repeated ask reuses it.
     approvalDedupeKey: (args, context) => `fleet-send:${digest([context?.sessionId ?? null, args.key, args.message, args.queue ?? null, args.attachRecentImages === true])}`,
+    // Repeated pending sends to the same thread supersede older pending ones.
+    supersedeKey: (args) => {
+      const threadKey = String(args?.key ?? args?.threadKey ?? "").trim();
+      return threadKey ? `fleet-send:${threadKey}` : null;
+    },
     summarize: (args) => {
       const target = args.name && args.name !== args.key ? `${args.name} (${args.key})` : args.key;
       return `Send to ${target}${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${sendPreview(args.message)}`;
@@ -770,6 +775,14 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     prepareApprovalArgs: (args) => fleetStartSessionTarget(supervisor, args),
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.prompt, args.attachRecentImages === true])}`,
+    supersedeKey: (args) => {
+      const scope = [
+        args?.project ?? args?.workspace,
+        args?.cwd,
+        args?.fromThreadKey
+      ].map((v) => String(v ?? "").trim().toLowerCase()).filter(Boolean).join("|");
+      return scope ? `fleet-start:${scope}` : null;
+    },
     summarize: (args) => `Start ${args.resolvedLocation === "openagi" ? "OpenAGI" : "Paseo"} session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}${args.forceNew ? " [force new]" : ""}:\n${clip(args.prompt, 240)}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
@@ -1210,6 +1223,11 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     scrutinyConfirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
+    supersedeKey: (args) => {
+      const project = String(args?.project ?? "").trim().toLowerCase() || "workspace";
+      const target = String(args?.targetKey ?? args?.cwd ?? args?.pinnedAction ?? "auto").trim().toLowerCase();
+      return `fleet-goal:${project}:${target}`;
+    },
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
       if (args?.pinnedAction === "blocked_waiting_session") {
@@ -1474,6 +1492,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       };
     },
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    confirmationRequired: (args) => args?.action !== "list_projects",
+    scrutinyConfirmationRequired: (args) => args?.action !== "list_projects",
     approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.charter ?? null, args.projects ?? null, args.threadKey ?? null])}`,
     summarize: (args) => {
       if (args.action === "list_projects") return "List saved OpenAGI projects and pins";

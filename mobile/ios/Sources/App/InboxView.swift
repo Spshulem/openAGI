@@ -20,7 +20,9 @@ struct InboxView: View {
     @State private var selectedFilter: InboxFilterTab = .all
     @State private var showingSearch = false
 
-    private var pendingActions: [PendingAction] { model.workspace.pendingActions ?? [] }
+    private var pendingActions: [PendingAction] {
+        AppModel.filterPendingActions(model.workspace.pendingActions ?? [], tombstones: model.activeActedApprovalIDs)
+    }
     private var pendingActionsError: String? { model.pendingActionsError }
     private var clarifications: [Clarification] { model.workspace.clarifications ?? [] }
     private var clarificationsError: String? { model.clarificationsError }
@@ -178,7 +180,7 @@ struct InboxView: View {
             .refreshable { await load(force: true) }
             .onAppear {
                 if !model.isOnPhone && !isUITesting, let cached = model.latestFleetState {
-                    fleetCards = SupervisorFormat.allActionableCards(cached)
+                    fleetCards = model.actionableFleetCards(from: cached)
                 }
             }
             .task(id: "\(model.inboxGeneration)-\(model.fleetGeneration)") { await load() }
@@ -468,6 +470,7 @@ struct InboxView: View {
         guard !busyActionIDs.contains(action.id) else { return }
         busyActionIDs.insert(action.id)
         defer { busyActionIDs.remove(action.id) }
+        let rollback = model.markApprovalActedOptimistically(id: action.id)
         do {
             if approve {
                 let res = try await model.client.approvePendingAction(id: action.id)
@@ -478,7 +481,12 @@ struct InboxView: View {
             }
             model.bumpInboxGeneration()
             await load(force: true)
+        } catch let error as DaemonError where error == .notFound || error == .conflict || error == .server(410) {
+            actionBanner = ApprovalError.message(for: error)
+            model.bumpInboxGeneration()
+            await load(force: true)
         } catch {
+            model.rollbackApprovalActed(rollback)
             actionBanner = "Couldn't reach OpenAGI to update that approval."
         }
     }
@@ -487,6 +495,8 @@ struct InboxView: View {
         guard !busyActionIDs.contains(card.id) else { return }
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
+        let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
+        fleetCards.removeAll { $0.id == card.id }
         do {
             let result = try await model.client.fleetActCard(
                 id: card.id,
@@ -497,28 +507,54 @@ struct InboxView: View {
             )
             let note = SupervisorFormat.cardActNote(result)
             actionBanner = note.text
+            if note.isAlert {
+                model.rollbackCardActed(rollback)
+            }
             if let fresh = result.state {
-                model.latestFleetState = fresh
-                fleetCards = SupervisorFormat.allActionableCards(fresh)
+                let filtered = model.acceptFleetState(fresh)
+                fleetCards = model.actionableFleetCards(from: filtered)
             } else {
                 await load(force: true)
             }
             model.bumpFleetGeneration()
         } catch let refusal as FleetCardActRefusal {
+            if !refusal.isAlreadyHandled {
+                model.rollbackCardActed(rollback)
+            }
+            if let fresh = refusal.state {
+                let filtered = model.acceptFleetState(fresh)
+                fleetCards = model.actionableFleetCards(from: filtered)
+            } else if let cached = model.latestFleetState {
+                fleetCards = model.actionableFleetCards(from: cached)
+            }
             actionBanner = SupervisorFormat.refusalNote(refusal, op: action.op).text
         } catch {
-            if let qid = card.questionId, action.op == "answer", let val = action.value {
-                if let res = try? await model.client.fleetAnswer(questionID: qid, answer: val) {
+            if let qid = card.questionId, (action.op == "answer" || action.op == "reply"), let val = action.value {
+                let fallbackRes: FleetMutationResult?
+                if action.op == "reply" {
+                    fallbackRes = try? await model.client.fleetReply(questionID: qid, reply: val)
+                } else {
+                    fallbackRes = try? await model.client.fleetAnswer(questionID: qid, answer: val)
+                }
+                if let res = fallbackRes {
                     actionBanner = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to the agent.").text
                     if let fresh = res.state {
-                        model.latestFleetState = fresh
-                        fleetCards = SupervisorFormat.allActionableCards(fresh)
+                        let filtered = model.acceptFleetState(fresh)
+                        fleetCards = model.actionableFleetCards(from: filtered)
                     } else {
                         await load(force: true)
                     }
                     model.bumpFleetGeneration()
                     return
                 }
+            }
+            if let daemonErr = error as? DaemonError, daemonErr == .notFound || daemonErr == .conflict {
+                await load(force: true)
+                return
+            }
+            model.rollbackCardActed(rollback)
+            if let cached = model.latestFleetState {
+                fleetCards = model.actionableFleetCards(from: cached)
             }
             actionBanner = "Couldn't send that decision right now."
         }
@@ -528,21 +564,29 @@ struct InboxView: View {
         guard !busyActionIDs.contains(card.id) else { return }
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
+        let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
         fleetCards.removeAll { $0.id == card.id }
         do {
             let res = try await model.client.fleetActCard(id: card.id, op: "dismiss", value: "dismiss")
             actionBanner = "Dismissed: \(card.decisionHeadline ?? card.headline)"
             if let fresh = res.state {
-                model.latestFleetState = fresh
-                fleetCards = SupervisorFormat.allActionableCards(fresh)
+                let filtered = model.acceptFleetState(fresh)
+                fleetCards = model.actionableFleetCards(from: filtered)
             } else {
                 await load(force: true)
             }
             model.bumpFleetGeneration()
         } catch {
-            if let qid = card.questionId {
-                _ = try? await model.client.fleetDismiss(questionID: qid)
+            if let qid = card.questionId, (try? await model.client.fleetDismiss(questionID: qid)) != nil {
+                await load(force: true)
+                model.bumpFleetGeneration()
+                return
             }
+            if let daemonErr = error as? DaemonError, daemonErr == .notFound || daemonErr == .conflict {
+                await load(force: true)
+                return
+            }
+            model.rollbackCardActed(rollback)
             await load(force: true)
         }
     }
@@ -558,10 +602,10 @@ struct InboxView: View {
         await model.refreshInbox(force: force)
         if !model.isOnPhone && !isUITesting {
             if let fleet = try? await model.client.fleetState() {
-                model.latestFleetState = fleet
-                fleetCards = SupervisorFormat.allActionableCards(fleet)
+                let filtered = model.acceptFleetState(fleet)
+                fleetCards = model.actionableFleetCards(from: filtered)
             } else if let cached = model.latestFleetState {
-                fleetCards = SupervisorFormat.allActionableCards(cached)
+                fleetCards = model.actionableFleetCards(from: cached)
             }
         } else {
             fleetCards = []

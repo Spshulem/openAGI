@@ -322,6 +322,9 @@ export class HandoffWatchStore {
     baselineLastAgentAt = null,
     baselineMsgHash = null,
     maxIterationPushes = 2,
+    originMessageId = null,
+    threadRootId = null,
+    originTextSnippet = null,
     now = null
   } = {}) {
     const cleanKey = String(threadKey ?? "").trim();
@@ -332,6 +335,15 @@ export class HandoffWatchStore {
     const cleanProject = projectName ? clampText(normalizeWhitespace(projectName), 80) : null;
     const cleanMode = charterMode ? normalizeWhitespace(charterMode) : null;
     const maxPushes = Math.max(0, Math.min(5, Number.isFinite(Number(maxIterationPushes)) ? Number(maxIterationPushes) : 2));
+    const cleanOriginMessageId = typeof originMessageId === "string" && originMessageId.trim()
+      ? originMessageId.trim().slice(0, 200)
+      : null;
+    const cleanThreadRootId = typeof threadRootId === "string" && threadRootId.trim()
+      ? threadRootId.trim().slice(0, 200)
+      : cleanOriginMessageId;
+    const cleanOriginSnippet = typeof originTextSnippet === "string" && originTextSnippet.trim()
+      ? clampText(redactSecrets(normalizeWhitespace(originTextSnippet)), 160)
+      : null;
 
     const existing = this.watches.find(
       (w) => w?.threadKey === cleanKey && (w.status === "awaiting_reply" || w.status === "iterating")
@@ -343,6 +355,11 @@ export class HandoffWatchStore {
       existing.baselineLastAgentAt = baselineLastAgentAt ?? existing.baselineLastAgentAt ?? null;
       existing.baselineMsgHash = baselineMsgHash ?? existing.baselineMsgHash ?? null;
       existing.maxIterationPushes = maxPushes;
+      if (cleanOriginMessageId) existing.originMessageId = cleanOriginMessageId;
+      if (cleanThreadRootId) existing.threadRootId = cleanThreadRootId;
+      if (cleanOriginSnippet) existing.originTextSnippet = cleanOriginSnippet;
+      existing.lastReportedCardSig = null;
+      existing.lastCardReportedAt = null;
       existing.status = "awaiting_reply";
       existing.iterationPushes = 0;
       existing.stallNudges = 0;
@@ -364,6 +381,11 @@ export class HandoffWatchStore {
       ownerGoal: cleanGoal,
       baselineLastAgentAt: baselineLastAgentAt ?? null,
       baselineMsgHash: baselineMsgHash ?? null,
+      originMessageId: cleanOriginMessageId,
+      threadRootId: cleanThreadRootId,
+      originTextSnippet: cleanOriginSnippet,
+      lastReportedCardSig: null,
+      lastCardReportedAt: null,
       maxIterationPushes: maxPushes,
       iterationPushes: 0,
       stallNudges: 0,
@@ -465,6 +487,67 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
   if (thread?.archived === true) {
     return { action: "wait" };
   }
+
+  const label = clampText(
+    redactSecrets(project?.name || watch.projectName || thread?.title || thread?.workspace || watch.threadKey),
+    80
+  );
+
+  // Surface live interactive question cards or permission prompts immediately —
+  // even while the underlying agent is still "running" or before a new prose
+  // reply arrives — and never fire stall nudges while waiting on the owner.
+  const pendingCard = thread?.meta?.pendingCard;
+  const pendingCardItems = Array.isArray(pendingCard?.items) ? pendingCard.items.filter(Boolean) : [];
+  if (pendingCardItems.length > 0) {
+    const itemSigs = pendingCardItems.map((it) => `${it?.itemId ?? ""}|${it?.question ?? ""}|${(Array.isArray(it?.options) ? it.options : []).join(",")}`);
+    const cardSig = `card:${shortHash(`${pendingCard.cardId ?? ""}:${pendingCard.requestId ?? ""}:${itemSigs.join("||")}`)}`;
+    if (watch.lastReportedCardSig === cardSig) {
+      return { action: "wait" };
+    }
+    const lines = [
+      `**${label} is waiting on your input**`,
+      `- **Session:** \`${watch.threadKey}\``
+    ];
+    for (let i = 0; i < pendingCardItems.length; i += 1) {
+      const item = pendingCardItems[i];
+      const qText = clampText(redactSecrets(normalizeWhitespace(item?.question || item?.header || "Owner decision")), 260);
+      const qPrefix = pendingCardItems.length > 1 ? `Q${i + 1}: ` : "Question: ";
+      lines.push(`- **${qPrefix}**${qText}`);
+      const opts = Array.isArray(item?.options)
+        ? item.options.map((o) => clampText(redactSecrets(normalizeWhitespace(o)), 80)).filter(Boolean)
+        : [];
+      if (opts.length > 0) {
+        lines.push(`  Options: ${opts.map((o, idx) => `${idx + 1}. ${o}`).join(" | ")}`);
+      }
+    }
+    const summary = clampText(
+      `${label} asked: ${pendingCardItems.map((it) => normalizeWhitespace(it?.question || it?.header || "")).filter(Boolean).join(" / ")}`,
+      240
+    );
+    return { action: "report_question_card", cardSig, message: lines.join("\n"), summary };
+  }
+
+  const pendingPermission = thread?.meta?.pendingPermission;
+  if (pendingPermission && typeof pendingPermission === "object") {
+    const cardSig = `perm:${shortHash(`${pendingPermission.id ?? ""}:${pendingPermission.name ?? ""}:${pendingPermission.title ?? ""}:${pendingPermission.command ?? pendingPermission.description ?? ""}`)}`;
+    if (watch.lastReportedCardSig === cardSig) {
+      return { action: "wait" };
+    }
+    const permTitle = clampText(redactSecrets(normalizeWhitespace(pendingPermission.title || pendingPermission.name || "Permission requested")), 180);
+    const permDetail = clampText(redactSecrets(normalizeWhitespace(pendingPermission.command || pendingPermission.description || "")), 240);
+    const actions = Array.isArray(pendingPermission.actions)
+      ? pendingPermission.actions.map((a) => clampText(redactSecrets(normalizeWhitespace(a?.label ?? "")), 60)).filter(Boolean)
+      : [];
+    const lines = [
+      `**${label} is waiting on your approval**`,
+      `- **Session:** \`${watch.threadKey}\``,
+      `- **Request:** ${permTitle}${permDetail ? ` — \`${permDetail}\`` : ""}`,
+      ...(actions.length > 0 ? [`- **Options:** ${actions.map((a, idx) => `${idx + 1}. ${a}`).join(" | ")}`] : [])
+    ];
+    const summary = clampText(`${label} needs approval: ${permTitle}`, 240);
+    return { action: "report_question_card", cardSig, message: lines.join("\n"), summary };
+  }
+
   const agentStatus = String(thread?.agentStatus ?? "").toLowerCase();
   if (agentStatus === "running") {
     return { action: "wait" };
@@ -486,10 +569,6 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, now
     || (Boolean(watch.baselineMsgHash) && Boolean(replyHash) && replyHash !== watch.baselineMsgHash && (currentAgentAtMs === 0 || currentAgentAtMs >= baselineAgentAtMs))
   );
 
-  const label = clampText(
-    redactSecrets(project?.name || watch.projectName || thread?.title || thread?.workspace || watch.threadKey),
-    80
-  );
   const goalSnippet = clampText(redactSecrets(watch.ownerGoal || thread?.title || "the assigned directive"), 160);
 
   if (!hasNewReply) {

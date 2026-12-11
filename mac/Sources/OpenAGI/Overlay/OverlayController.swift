@@ -32,7 +32,7 @@ final class OverlayController {
     self.defaults = defaults
   }
 
-  private static let enabledKey = "openagi.overlay.enabled"
+  nonisolated static let enabledKey = "openagi.overlay.enabled"
   // Where the collapsed pill sits: its bottom-left corner. Size-independent,
   // so a position saved while expanded restores without a jump.
   static let pillOriginXKey = "openagi.overlay.pillOriginX"
@@ -57,6 +57,7 @@ final class OverlayController {
   func startIfEnabled() { if Self.isEnabled { show() } }
 
   func show() {
+    guard Self.isEnabled else { return }
     if panel == nil {
       panel = makePanel()
       // Restore the saved spot only once. Re-applying it on every show()
@@ -71,6 +72,7 @@ final class OverlayController {
 
   func hide() {
     VoiceSession.shared.stop()
+    OverlayState.shared.expanded = false
     panel?.orderOut(nil)
   }
 
@@ -246,8 +248,8 @@ final class OverlayController {
   private var resizeRevision: UInt64 = 0
 
   private func sizeToContent(animate: Bool = true, isFollowUp: Bool = false) {
-    // endDrag runs this once at the drop.
-    guard !isDragging else { return }
+    // endDrag runs this once at the drop; never resize while Quick Ask is disabled.
+    guard !isDragging, Self.isEnabled else { return }
     guard let p = panel, let host = p.contentView else { return }
     if !isFollowUp { resizeRevision &+= 1 }
     let rev = resizeRevision

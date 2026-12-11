@@ -410,7 +410,7 @@ struct NeedsYouDetailView: View {
                 request: request,
                 isBusy: isBusy,
                 onSend: { answer in
-                    let customAction = SupervisorCardAction(op: "answer", label: answer, value: answer)
+                    let customAction = SupervisorCardAction(op: "reply", label: answer, value: answer)
                     pendingAnswerRequest = nil
                     onAct(request.card, customAction)
                 },

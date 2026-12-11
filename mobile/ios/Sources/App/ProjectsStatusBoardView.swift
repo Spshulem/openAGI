@@ -546,7 +546,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
     static func build(
         portfolio: FleetPortfolio?,
         hierarchy: FleetHierarchyResponse?,
-        fleetState: FleetState?
+        fleetState: FleetState?,
+        actedCardIDs: Set<String> = [],
+        liveStateAuthoritative: Bool = false
     ) -> ProjectStatusBoardSnapshot {
         struct Draft {
             let key: String
@@ -728,6 +730,22 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             return created
         }
 
+        let liveActionableCards: [SupervisorCard] = {
+            guard let fleetState else { return [] }
+            return SupervisorFormat.allActionableCards(fleetState).filter { card in
+                !AppModel.isCardTombstoned(card, tombstones: actedCardIDs)
+            }
+        }()
+        let hasAuthoritativeLiveDecisions = fleetState != nil && (liveStateAuthoritative || !liveActionableCards.isEmpty)
+        var portfolioQuestionMetaByID: [String: FleetPortfolioQuestion] = [:]
+        if let portfolio {
+            for proj in portfolio.projects {
+                for q in proj.openQuestions {
+                    portfolioQuestionMetaByID[q.id] = q
+                }
+            }
+        }
+
         // 1. Primary source: GET /fleet/api/portfolio
         if let portfolio {
             for proj in portfolio.projects {
@@ -760,8 +778,17 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 draft.runningCount = max(draft.runningCount, proj.counts.running)
                 draft.waitingCiCount = max(draft.waitingCiCount, proj.counts.waitingCi)
                 draft.agentWorkCount = max(draft.agentWorkCount, max(proj.counts.agentWork ?? 0, proj.counts.prNotReady ?? 0))
-                let portfolioNeedsYou = max(proj.counts.needsYou + proj.counts.orphanedNeedsHuman, proj.openQuestions.count)
-                draft.needsYouCount = max(draft.needsYouCount, portfolioNeedsYou)
+                let unactedPortfolioQuestions = proj.openQuestions.filter { q in
+                    !actedCardIDs.contains(q.id) && !actedCardIDs.contains("question:\(q.id)")
+                }
+                let removedPortfolioQuestions = proj.openQuestions.count - unactedPortfolioQuestions.count
+                if !hasAuthoritativeLiveDecisions {
+                    let adjustedPortfolioNeedsYou = max(
+                        max(0, proj.counts.needsYou - removedPortfolioQuestions) + proj.counts.orphanedNeedsHuman,
+                        unactedPortfolioQuestions.count
+                    )
+                    draft.needsYouCount = max(draft.needsYouCount, adjustedPortfolioNeedsYou)
+                }
                 // Real blocked count ONLY (NEVER historical `idle-no-pr` `stalled`!).
                 if let explicitBlocked = proj.counts.blocked {
                     draft.explicitBlockedCount = max(draft.explicitBlockedCount ?? 0, explicitBlocked)
@@ -775,17 +802,19 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                     draft.recordActivity(CachedISO8601Parser.parse(iso))
                 }
 
-                for q in proj.openQuestions {
-                    draft.addDecision(
-                        id: q.id,
-                        title: q.title,
-                        threadKey: q.threadKey,
-                        kind: q.kind,
-                        body: q.body,
-                        goal: q.goal,
-                        recommendation: q.recommendation,
-                        options: q.options
-                    )
+                for q in unactedPortfolioQuestions {
+                    if !hasAuthoritativeLiveDecisions {
+                        draft.addDecision(
+                            id: q.id,
+                            title: q.title,
+                            threadKey: q.threadKey,
+                            kind: q.kind,
+                            body: q.body,
+                            goal: q.goal,
+                            recommendation: q.recommendation,
+                            options: q.options
+                        )
+                    }
                     if let prRef = nonEmpty(q.prRef) {
                         draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: nil, ciStatus: nil, threadKey: q.threadKey)
                     }
@@ -919,7 +948,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 if draft.goal == nil, let g = nonEmpty(proj.goal) { draft.goal = g }
 
                 draft.runningCount = max(draft.runningCount, proj.counts.running)
-                draft.needsYouCount = max(draft.needsYouCount, proj.needsYouCount)
+                if !hasAuthoritativeLiveDecisions && actedCardIDs.isEmpty {
+                    draft.needsYouCount = max(draft.needsYouCount, proj.needsYouCount)
+                }
                 draft.totalThreads = max(draft.totalThreads, proj.counts.total)
 
                 if let prSummary = proj.prSummary {
@@ -980,20 +1011,27 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
             }
         }
 
-        // 3. Live FleetState enrichment & fallback (cards, open PR URLs, thread states)
+        // 3. Live FleetState enrichment & authoritative open decisions (cards, open PR URLs, thread states)
         if let fleetState {
-            let resolvedCards = SupervisorFormat.resolvedCards(fleetState)
-            for card in resolvedCards {
+            for card in liveActionableCards {
                 guard let resolved = canonicalKey(explicit: card.project, repo: card.repo, workspace: card.workspace) else { continue }
                 var draft = ensureDraft(key: resolved.key, display: resolved.display)
                 if draft.repo == nil, let r = nonEmpty(card.repo) { draft.repo = r }
+                let decisionID = card.questionId ?? card.id
+                let meta = portfolioQuestionMetaByID[decisionID] ?? portfolioQuestionMetaByID[card.id]
                 draft.addDecision(
-                    id: card.questionId ?? card.id,
+                    id: decisionID,
                     title: card.decisionHeadline ?? card.headline,
                     threadKey: card.threadKey ?? card.threadKeys.first,
-                    kind: card.kindLabel
+                    kind: card.kindLabel ?? meta?.kind,
+                    body: meta?.body,
+                    goal: meta?.goal,
+                    recommendation: meta?.recommendation,
+                    options: meta?.options ?? (card.options.isEmpty ? nil : card.options)
                 )
-                draft.needsYouCount = max(draft.needsYouCount, draft.decisions.count)
+                draft.needsYouCount = hasAuthoritativeLiveDecisions
+                    ? draft.decisions.count
+                    : max(draft.needsYouCount, draft.decisions.count)
                 if let prRef = nonEmpty(card.prRef) {
                     draft.addPR(ref: prRef, number: nil, title: nil, explicitURL: card.prUrl, ciStatus: card.ciState, threadKey: card.threadKey)
                 }
@@ -1124,8 +1162,19 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 || (draft.charter?.hasContent == true)
             guard draft.isPinned || hasActivity else { return nil }
 
+            let effectiveHubStage: String? = {
+                let raw = draft.explicitStage ?? draft.explicitStatus
+                if (hasAuthoritativeLiveDecisions || !actedCardIDs.isEmpty),
+                   draft.needsYouCount == 0,
+                   draft.decisions.isEmpty,
+                   ProjectBoardStage.fromHubStage(raw) == .waitingOnYou {
+                    return nil
+                }
+                return raw
+            }()
+
             let stage = deriveStage(
-                hubStage: draft.explicitStage ?? draft.explicitStatus,
+                hubStage: effectiveHubStage,
                 approvedDone: draft.approvedDone,
                 approvedDoneExplicit: draft.approvedDoneExplicit,
                 isPinned: draft.isPinned,
@@ -1299,7 +1348,9 @@ struct ProjectsStatusBoardView: View {
         ProjectStatusBoardSnapshot.build(
             portfolio: model.latestFleetPortfolio,
             hierarchy: model.latestFleetHierarchy,
-            fleetState: model.latestFleetState
+            fleetState: model.latestFleetState,
+            actedCardIDs: model.activeActedCardIDs,
+            liveStateAuthoritative: model.latestFleetState != nil
         )
     }
 
@@ -2034,7 +2085,7 @@ struct ProjectDetailSheet: View {
 
     private var liveCardsForProject: [SupervisorCard] {
         guard let state = model.latestFleetState else { return [] }
-        let allCards = SupervisorFormat.resolvedCards(state)
+        let allCards = model.actionableFleetCards(from: state)
         let targetKey = item.id.lowercased()
         let knownDecisionIDs = Set(item.decisions.map(\.id))
         let knownThreadKeys = Set(item.threads.map(\.key))

@@ -9,7 +9,7 @@ import SupervisorChannelsKit
 /// advanced the outreach cursor without rebuilding unresolved items. This
 /// consumer always reconciles against `/pending-actions`, so the floating UI is
 /// an authoritative approval surface rather than a transient event viewer.
-struct PendingApproval: Identifiable, Decodable, Equatable {
+struct PendingApproval: Identifiable, Decodable, Equatable, Sendable {
   let id: String
   let toolName: String
   let summary: String
@@ -23,7 +23,7 @@ struct PendingApproval: Identifiable, Decodable, Equatable {
 
   /// fleet_send_message: the owner's own words, typed into a coding thread.
   /// The generic summary is cut at 240 characters; this is the whole text.
-  struct FleetMessageReview: Decodable, Equatable {
+  struct FleetMessageReview: Decodable, Equatable, Sendable {
     let key: String
     let message: String
     let name: String?
@@ -41,7 +41,7 @@ struct PendingApproval: Identifiable, Decodable, Equatable {
     ["reply_to_coding_agent", "start_coding_agent", "fleet_send_message"].contains(toolName) && reviewText == nil
   }
 
-  struct CodingReplyReview: Decodable, Equatable {
+  struct CodingReplyReview: Decodable, Equatable, Sendable {
     let provider: String
     let sessionId: String
     let project: String?
@@ -102,13 +102,43 @@ final class PendingApprovalConsumer: ObservableObject {
 
   @Published private(set) var items: [PendingApproval] = []
   @Published private(set) var inFlight: Set<String> = []
+  @Published private(set) var isDismissingAll: Bool = false
   @Published private(set) var lastOutcome: String? = nil
   @Published private(set) var lastError: String? = nil
   @Published private(set) var lastChatSessionId: String? = nil
   @Published var overlayExpanded: Bool = false
 
+  static let actedTombstoneTTL: TimeInterval = 90
+  private var recentlyActedIds: [String: Date] = [:]
+
   func toggleOverlayExpanded() {
     overlayExpanded.toggle()
+  }
+
+  /// Pure helper for pruning expired tombstones and filtering incoming pending approvals.
+  static func activeTombstoneIDs(
+    from tombstones: [String: Date],
+    now: Date = Date(),
+    ttl: TimeInterval = actedTombstoneTTL
+  ) -> Set<String> {
+    Set(tombstones.compactMap { id, actedAt in
+      now.timeIntervalSince(actedAt) <= ttl ? id : nil
+    })
+  }
+
+  static func filterUnacted(
+    _ incoming: [PendingApproval],
+    tombstones: [String: Date],
+    now: Date = Date(),
+    ttl: TimeInterval = actedTombstoneTTL
+  ) -> [PendingApproval] {
+    let active = activeTombstoneIDs(from: tombstones, now: now, ttl: ttl)
+    guard !active.isEmpty else { return incoming }
+    return incoming.filter { !active.contains($0.id) }
+  }
+
+  private func pruneExpiredTombstones(now: Date = Date()) {
+    recentlyActedIds = recentlyActedIds.filter { now.timeIntervalSince($0.value) <= Self.actedTombstoneTTL }
   }
 
   /// Only the newest reconciliation may publish. Refreshes arrive from panel
@@ -130,7 +160,9 @@ final class PendingApprovalConsumer: ObservableObject {
       try AppState.ensureOK(response, data)
       let decoded = try JSONDecoder().decode(PendingApprovalsResponse.self, from: data)
       guard generation == refreshGeneration else { return }
-      items = decoded.actions.filter {
+      let now = Date()
+      pruneExpiredTombstones(now: now)
+      let overlayItems = decoded.actions.filter {
         $0.status == "pending" &&
           SupervisorChannelGrouping.shouldShowInOverlay(
             mode: $0.mode,
@@ -138,6 +170,7 @@ final class PendingApprovalConsumer: ObservableObject {
             createdAtISO: $0.createdAt
           )
       }
+      items = Self.filterUnacted(overlayItems, tombstones: recentlyActedIds, now: now)
       if items.isEmpty { overlayExpanded = false }
       lastError = nil
     } catch let error as MainConnectionError {
@@ -153,6 +186,22 @@ final class PendingApprovalConsumer: ObservableObject {
   func deny(_ id: String) async { await decide(id, decision: "deny") }
 
   func dismissAll(mode: String? = nil, olderThanMs: Int? = nil) async {
+    guard !isDismissingAll else { return }
+    isDismissingAll = true
+    defer { isDismissingAll = false }
+
+    let targets = items.filter { mode == nil || $0.mode == mode }
+    let now = Date()
+    for target in targets {
+      recentlyActedIds[target.id] = now
+    }
+    if let mode {
+      items.removeAll { $0.mode == mode }
+    } else {
+      items.removeAll()
+    }
+    if items.isEmpty { overlayExpanded = false }
+
     var req = URLRequest(url: AppState.buildURL(
       base: AppState.shared.baseURL,
       path: "/pending-actions/dismiss-all"))
@@ -162,23 +211,22 @@ final class PendingApprovalConsumer: ObservableObject {
     if let mode { payload["mode"] = mode }
     if let olderThanMs { payload["olderThanMs"] = olderThanMs }
     req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+    req.timeoutInterval = 30
     authed(&req)
     do {
       let (data, response) = try await URLSession.shared.data(for: req)
       try AppState.ensureOK(response, data)
-      if let mode {
-        items.removeAll { $0.mode == mode }
-      } else {
-        items.removeAll()
-      }
       lastOutcome = "Cleared stale requests."
       lastError = nil
       await refresh()
     } catch {
-      let targets = items.filter { mode == nil || $0.mode == mode }
       if !targets.isEmpty {
-        for item in targets {
-          await decide(item.id, decision: "deny")
+        await withTaskGroup(of: Void.self) { group in
+          for item in targets {
+            group.addTask {
+              await self.decide(item.id, decision: "deny", rollbackSnapshot: item, skipPostRefresh: true)
+            }
+          }
         }
         await refresh()
         if items.allSatisfy({ mode != nil && $0.mode != mode }) {
@@ -195,13 +243,35 @@ final class PendingApprovalConsumer: ObservableObject {
     }
   }
 
-  private func decide(_ id: String, decision: String) async {
+  private func decide(
+    _ id: String,
+    decision: String,
+    rollbackSnapshot: PendingApproval? = nil,
+    skipPostRefresh: Bool = false
+  ) async {
     guard !inFlight.contains(id) else { return }
     inFlight.insert(id)
     defer { inFlight.remove(id) }
-    let approval = items.first(where: { $0.id == id })
+
+    let existingIndex = items.firstIndex(where: { $0.id == id })
+    let approval = existingIndex.map { items[$0] } ?? rollbackSnapshot
     let sourceSessionId = approval?.sourceSessionId
     let isComputerUseApproval = Self.isComputerUseApproval(approval?.toolName)
+
+    // Optimistically tombstone and hide BEFORE awaiting the network.
+    recentlyActedIds[id] = Date()
+    items.removeAll { $0.id == id }
+    if items.isEmpty { overlayExpanded = false }
+
+    func rollbackOptimisticRemoval() {
+      recentlyActedIds.removeValue(forKey: id)
+      guard let approval, !items.contains(where: { $0.id == id }) else { return }
+      if let existingIndex, existingIndex <= items.count {
+        items.insert(approval, at: existingIndex)
+      } else {
+        items.append(approval)
+      }
+    }
 
     var req = URLRequest(url: AppState.buildURL(
       base: AppState.shared.baseURL,
@@ -209,6 +279,7 @@ final class PendingApprovalConsumer: ObservableObject {
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = Data("{}".utf8)
+    req.timeoutInterval = 30
     authed(&req)
     do {
       let (data, response) = try await URLSession.shared.data(for: req)
@@ -217,15 +288,13 @@ final class PendingApprovalConsumer: ObservableObject {
       }
       if !(200..<300).contains(http.statusCode) {
         if let terminalError = Self.terminalDecisionError(statusCode: http.statusCode, data: data) {
-          // 400 means the approved handler ran and failed; 409 means another
-          // surface already claimed/decided it. Either way it is no longer a
-          // pending action, so never offer a retry that can only fail again.
-          items.removeAll { $0.id == id }
+          // 400 means the approved handler ran and failed; 404/409 means another
+          // surface already claimed/decided it. Keep tombstoned — never rollback.
           if isComputerUseApproval {
             activeComputerSessionId = nil
             lastChatSessionId = sourceSessionId ?? lastChatSessionId
           }
-          await refresh()
+          if !skipPostRefresh { await refresh() }
           lastOutcome = decision == "approve"
             ? "Approval recorded, but the action did not complete."
             : "The request was already being handled."
@@ -234,7 +303,6 @@ final class PendingApprovalConsumer: ObservableObject {
         }
         try AppState.ensureOK(response, data)
       }
-      items.removeAll { $0.id == id }
       let decoded = try? JSONDecoder().decode(PendingApprovalDecisionResponse.self, from: data)
       if decision == "approve" {
         if isComputerUseApproval {
@@ -253,10 +321,12 @@ final class PendingApprovalConsumer: ObservableObject {
         lastOutcome = "Request denied."
       }
       lastError = nil
-      await refresh()
+      if !skipPostRefresh { await refresh() }
     } catch let error as MainConnectionError {
+      rollbackOptimisticRemoval()
       lastError = error.localizedDescription
     } catch {
+      rollbackOptimisticRemoval()
       lastError = decision == "approve" ? "Approval failed. Try again." : "Couldn't deny the request."
     }
   }
@@ -303,7 +373,7 @@ final class PendingApprovalConsumer: ObservableObject {
   }
 
   static func terminalDecisionError(statusCode: Int, data: Data) -> String? {
-    guard statusCode == 400 || statusCode == 409 else { return nil }
+    guard statusCode == 400 || statusCode == 404 || statusCode == 409 else { return nil }
     let decoded = try? JSONDecoder().decode(PendingApprovalDecisionResponse.self, from: data)
     let message = decoded?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
     if let message, !message.isEmpty { return String(message.prefix(300)) }

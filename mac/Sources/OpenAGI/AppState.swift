@@ -541,14 +541,12 @@ final class AppState: ObservableObject {
     }
     if event == "pending-action" {
       // Agent queued something that needs approval (gated tool). Reconcile the
-      // durable queue and expand Quick Ask so the user can decide right in the
-      // floating surface; the native notification remains a second route.
+      // durable queue and post a native notification without auto-popping or
+      // expanding the floating Quick Ask overlay uninvited.
       let summary = parseField(data, "summary") ?? "Agent action awaiting approval"
       let actionId = parseField(data, "id") ?? ""
       let pathPart = actionId.isEmpty ? "/?tab=chat" : "/?tab=chat&pending=\(urlEncode(actionId))"
       Task { await PendingApprovalConsumer.shared.refresh() }
-      OverlayController.shared.show()
-      OverlayState.shared.expanded = true
       notify(title: "🤖 Agent wants to: \(summary)", body: "Tap to approve or deny.", path: pathPart)
     }
     if event == "pending-action-resolved" {

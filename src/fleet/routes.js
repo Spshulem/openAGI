@@ -383,27 +383,76 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       if (!question) return fail(409, "Question already closed.");
       return ok({ question, state: state() });
     }
-    // The owner's own words to the agent that asked (questions whose
-    // canReply is true): sent or kept closes it, blocked leaves it open.
+    // Explicit free-text custom answer ({ customAnswer } or { freeText }).
+    if (body.customAnswer !== undefined || body.freeText !== undefined) {
+      const rawCustom = body.customAnswer !== undefined ? body.customAnswer : body.freeText;
+      const customText = typeof rawCustom === "string" ? rawCustom.trim() : "";
+      if (!customText || customText.length > REPLY_MAX) return fail(400, "Pick one of the question's options.");
+      if (!open) return fail(404, "No open question with that id.");
+      if (open.kind === "suggestion" && Array.isArray(open.options) && open.options.includes("Answer question")) {
+        if (typeof supervisor.answerQuestion !== "function") return fail(503, "Questions are not available.");
+        const result = await supervisor.answerQuestion(id, "Answer question", {
+          ...sendOptions,
+          clarification: customText.slice(0, 2000)
+        });
+        if (!result) return fail(409, "Question already closed.");
+        return ok({
+          question: result.question ?? null,
+          delivery: outcomeOf(result.delivery),
+          ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}),
+          state: state()
+        });
+      }
+      if (typeof supervisor.answerWithCustomText === "function") {
+        const result = await supervisor.answerWithCustomText(id, customText, sendOptions);
+        if (!result) return fail(409, "Question already closed.");
+        return ok({
+          question: result.question ?? null,
+          delivery: outcomeOf(result.delivery),
+          ...(result.closed ? { closed: true } : {}),
+          ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}),
+          state: state()
+        });
+      }
+      if (open.canReply === true && typeof supervisor.replyQuestion === "function") {
+        const result = await supervisor.replyQuestion(id, customText, sendOptions);
+        if (!result) return fail(409, "Question already closed.");
+        return ok({ question: result.question ?? null, delivery: outcomeOf(result.delivery), state: state() });
+      }
+      return fail(503, "Custom answers are not available.");
+    }
+    // The owner's own words to the agent that asked (or custom free-text
+    // answer when supervisor supports answerWithCustomText).
     if (body.reply !== undefined) {
       const reply = typeof body.reply === "string" ? body.reply.trim() : "";
       if (!reply || reply.length > REPLY_MAX) return fail(400, `Reply must be 1-${REPLY_MAX} characters.`);
       if (!open) return fail(404, "No open question with that id.");
+      if (open.kind === "suggestion" && Array.isArray(open.options) && open.options.includes("Answer question")) {
+        if (typeof supervisor.answerQuestion !== "function") return fail(503, "Questions are not available.");
+        const result = await supervisor.answerQuestion(id, "Answer question", {
+          ...sendOptions,
+          clarification: reply.slice(0, 2000)
+        });
+        if (!result) return fail(409, "Question already closed.");
+        return ok({
+          question: result.question ?? null,
+          delivery: result.delivery ?? null,
+          ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}),
+          state: state()
+        });
+      }
+      if (typeof supervisor.answerWithCustomText === "function") {
+        const result = await supervisor.answerWithCustomText(id, reply, sendOptions);
+        if (!result) return fail(409, "Question already closed.");
+        return ok({
+          question: result.question ?? null,
+          delivery: outcomeOf(result.delivery),
+          ...(result.closed ? { closed: true } : {}),
+          ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}),
+          state: state()
+        });
+      }
       if (open.canReply !== true) {
-        if (open.kind === "suggestion" && Array.isArray(open.options) && open.options.includes("Answer question")) {
-          if (typeof supervisor.answerQuestion !== "function") return fail(503, "Questions are not available.");
-          const result = await supervisor.answerQuestion(id, "Answer question", {
-            ...sendOptions,
-            clarification: reply.slice(0, 2000)
-          });
-          if (!result) return fail(409, "Question already closed.");
-          return ok({
-            question: result.question ?? null,
-            delivery: result.delivery ?? null,
-            ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}),
-            state: state()
-          });
-        }
         return fail(409, "This question takes no typed reply. Pick an option, or answer it in its chat.");
       }
       if (typeof supervisor.replyQuestion !== "function") return fail(503, "Replies are not available.");
@@ -412,7 +461,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       return ok({ question: result.question ?? null, delivery: outcomeOf(result.delivery), state: state() });
     }
     const answer = typeof body.answer === "string" ? body.answer.trim() : "";
-    if (!answer || answer.length > ANSWER_MAX) return fail(400, "Pick one of the question's options.");
+    if (!answer || answer.length > REPLY_MAX) return fail(400, "Pick one of the question's options.");
     if (!open) return fail(404, "No open question with that id.");
     const options = Array.isArray(open.options) ? open.options : [];
     const lowerAnswer = answer.toLowerCase();
@@ -427,8 +476,21 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         || (lowerAnswer === "retry" && options.some((o) => String(o).toLowerCase() === "retry"))
       );
     const hasExactOrCaseOption = options.includes(answer)
-      || (lowerAnswer === "retry" && options.some((o) => String(o).toLowerCase() === "retry"));
-    if (answer !== "dismiss" && !isSessionErrorRetry && !isRecoveryAction && !hasExactOrCaseOption) return fail(400, "Pick one of the question's options.");
+      || options.some((o) => String(o ?? "").trim().toLowerCase() === lowerAnswer);
+    if (answer !== "dismiss" && !isSessionErrorRetry && !isRecoveryAction && !hasExactOrCaseOption) {
+      if (typeof supervisor.answerWithCustomText === "function") {
+        const result = await supervisor.answerWithCustomText(id, answer, sendOptions);
+        if (!result) return fail(409, "Question already closed.");
+        return ok({
+          question: result.question ?? null,
+          delivery: outcomeOf(result.delivery),
+          ...(result.closed ? { closed: true } : {}),
+          ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}),
+          state: state()
+        });
+      }
+      return fail(400, "Pick one of the question's options.");
+    }
     if (answer === "Answer question" && typeof body.clarification === "string" && body.clarification.length > 2000) {
       return fail(400, "Provide a clarification of 1 to 2000 characters.");
     }

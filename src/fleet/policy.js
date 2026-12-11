@@ -670,13 +670,16 @@ function cardIntent(ctx, card) {
   const body = [item.question, choices, item.freeText ? `Or your own answer.${extra}` : extra.trim(), also].filter(Boolean).join("\n");
   const key = `card:${thread.key}:${oldest.itemId}`;
   const count = items.length > 1 ? ` (${items.length} open)` : "";
-  const rawChoices = card.app === "paseo" && items.length === 1 && item.options.length > 0 && !item.multiSelect
-    ? item.options.slice(0, 3)
+  const rawChoices = card.app === "paseo" && item.options.length > 0 && !item.multiSelect
+    ? item.options.slice(0, 4)
     : [];
   const clampedChoices = rawChoices.map((opt) => clampText(opt, 40));
   const needsNumberPrefix = rawChoices.some((opt, idx) => opt.length > 40 || clampedChoices.indexOf(clampedChoices[idx]) !== idx);
-  const inlineOptions = rawChoices.length > 0
-    ? [...rawChoices.map((opt, idx) => (needsNumberPrefix ? clampText(`${idx + 1}. ${opt}`, 40) : opt)), "open thread"]
+  const formattedChoices = rawChoices.map((opt, idx) => (needsNumberPrefix ? clampText(`${idx + 1}. ${opt}`, 40) : opt));
+  const inlineOptions = card.app === "paseo"
+    ? (formattedChoices.length > 0
+        ? (formattedChoices.some((opt) => opt.trim().toLowerCase() === "dismiss") ? formattedChoices : [...formattedChoices, "Dismiss"])
+        : ["Dismiss", "open thread"])
     : ["open thread"];
   const question = {
     ...clampQuestion({ title: `${late ? "Still open: " : ""}${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: late ? `${key}:late` : key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1200) }),
@@ -689,9 +692,9 @@ function cardIntent(ctx, card) {
         question: clampText(stripTags(open.question || open.header || "Owner decision"), 260),
         options: open.options.map((option) => clampText(option, 240)),
         multiSelect: open.multiSelect === true,
-        freeText: open.freeText === true
+        freeText: card.app === "paseo" ? (open.freeText !== false) : (open.freeText === true)
       })),
-      count: String(items.length), freeText: item.freeText ? "1" : "0", multiSelect: item.multiSelect ? "1" : "0", labels: [...item.options],
+      count: String(items.length), freeText: (card.app === "paseo" ? item.freeText !== false : Boolean(item.freeText)) ? "1" : "0", multiSelect: item.multiSelect ? "1" : "0", labels: [...item.options],
       ...(card.requestId ? { paseoPermissionId: String(card.requestId) } : {})
     },
     ...(late ? { baseKey: key } : {}),

@@ -244,7 +244,16 @@ export function appendSharedThreadMessages(
       : null;
     const dispatchedAgents = role === "assistant" ? sanitizeDispatchedAgents(item.dispatchedAgents) : [];
     const media = role === "assistant" ? normalizeVisualMedia(item.media) : [];
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, dispatchedAgents, media });
+    const replyToMessageId = typeof item.replyToMessageId === "string" && MESSAGE_ID.test(item.replyToMessageId.trim())
+      ? item.replyToMessageId.trim()
+      : null;
+    const threadRootId = typeof item.threadRootId === "string" && MESSAGE_ID.test(item.threadRootId.trim())
+      ? item.threadRootId.trim()
+      : null;
+    const replyToText = typeof item.replyToText === "string" && item.replyToText.trim()
+      ? item.replyToText.trim().replace(/\s+/g, " ").slice(0, 160)
+      : null;
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, dispatchedAgents, media, replyToMessageId, threadRootId, replyToText });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -266,6 +275,9 @@ export function appendSharedThreadMessages(
         ...(entry.proactive ? { proactive: true, ...(entry.proactiveMeta ? { proactiveMeta: entry.proactiveMeta } : {}) } : {}),
         ...(entry.role === "assistant" && entry.dispatchedAgents?.length ? { dispatchedAgents: entry.dispatchedAgents } : {}),
         ...(entry.role === "assistant" && entry.media?.length ? { media: entry.media } : {}),
+        ...(entry.replyToMessageId ? { replyToMessageId: entry.replyToMessageId } : {}),
+        ...(entry.threadRootId ? { threadRootId: entry.threadRootId } : {}),
+        ...(entry.replyToText ? { replyToText: entry.replyToText } : {}),
         ...(entry.role === "user" && typeof entry.sourceName === "string" && entry.sourceName.trim()
           ? { sourceName: entry.sourceName.trim().slice(0, 80) }
           : {}),
@@ -298,7 +310,11 @@ function projectMessage(m) {
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),
     ...(m.metadata?.parallelLane === true ? { parallelLane: true } : {}),
-    ...(!user && typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
+    ...(typeof m.metadata?.replyToMessageId === "string" && MESSAGE_ID.test(m.metadata.replyToMessageId.trim())
+      ? { replyToMessageId: m.metadata.replyToMessageId.trim() } : {}),
+    ...(typeof m.metadata?.threadRootId === "string" && MESSAGE_ID.test(m.metadata.threadRootId.trim())
+      ? { threadRootId: m.metadata.threadRootId.trim() } : {}),
+    ...(typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
       ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
     ...(!user && m.metadata?.status === "failed" ? {
       status: "failed",

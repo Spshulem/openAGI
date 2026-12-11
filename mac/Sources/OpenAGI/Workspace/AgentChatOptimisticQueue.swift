@@ -66,15 +66,44 @@ enum AgentChatOptimisticReconciler {
     return s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
   }
 
+  static let staleSendingErrorMessage = "Timed out while sending — tap Retry or Cancel."
+
   static func classifyNote(_ note: FleetNote) -> OptimisticAgentMessageStatus {
     if note.isError {
       return .failed(note.text)
     }
     let lower = note.text.lowercased()
+    if lower.contains("timed out") || lower.contains("timeout") {
+      return .failed(note.text)
+    }
     if lower.contains("queued") || lower.contains("held behind") || lower.contains("mid-turn") || lower.contains("when idle") {
       return .queued(note.text)
     }
     return .sent(note.text)
+  }
+
+  /// Transitions any `.sending` item that has exceeded `maxAge` (or `30s` when the
+  /// thread is idle) into `.failed(...)` so optimistic pills never stay wedged on
+  /// `"Sending…"`.
+  static func expireStaleSending(
+    _ items: [OptimisticAgentMessage],
+    now: Date = Date(),
+    maxAge: TimeInterval = 60,
+    threadIsIdle: Bool = false
+  ) -> (items: [OptimisticAgentMessage], expiredIDs: [String]) {
+    let threshold = threadIsIdle ? min(maxAge, 30) : maxAge
+    var expiredIDs: [String] = []
+    let updated = items.map { item -> OptimisticAgentMessage in
+      guard case .sending = item.status,
+            now.timeIntervalSince(item.sentAt) > threshold else {
+        return item
+      }
+      var copy = item
+      copy.status = .failed(staleSendingErrorMessage)
+      expiredIDs.append(item.id)
+      return copy
+    }
+    return (items: updated, expiredIDs: expiredIDs)
   }
 
   /// Drops optimistic messages that have now appeared in the hub's canonical transcript
@@ -99,7 +128,12 @@ enum AgentChatOptimisticReconciler {
     return pending.filter { item in
       let norm = normalize(item.text)
       switch item.status {
-      case .sending, .failed:
+      case .sending:
+        if !norm.isEmpty && tailUserTexts.contains(norm) {
+          return false
+        }
+        return true
+      case .failed:
         return true
       case .queued, .sent:
         if !norm.isEmpty && tailUserTexts.contains(norm) {

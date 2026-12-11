@@ -11,6 +11,7 @@ import {
   isOwnerPrincipal,
   isSupervisorActionableDirective,
   matchesActionTargetBinding,
+  ownerAuthorityEnabled,
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
@@ -63,6 +64,16 @@ export class ToolRegistry {
       // Optional stable identity used to collapse repeated requests for the
       // same approval while the first card is still pending.
       approvalDedupeKey: typeof tool.approvalDedupeKey === "function" ? tool.approvalDedupeKey : null,
+      // Optional logical identity used to supersede/expire an older pending
+      // card for the same logical target (e.g., repeated cron runs with new
+      // goal text for the same project/thread) before inserting a fresh one.
+      approvalSupersedeKey: typeof tool.approvalSupersedeKey === "function"
+        ? tool.approvalSupersedeKey
+        : (typeof tool.supersedeKey === "function"
+          ? tool.supersedeKey
+          : (typeof tool.supersedeKey === "string" && tool.supersedeKey.trim()
+            ? () => tool.supersedeKey.trim()
+            : null)),
       // Particularly sensitive approvals (for example physical computer
       // control) expire even if the dashboard card is left untouched.
       approvalTtlMs: Number.isFinite(Number(tool.approvalTtlMs)) && Number(tool.approvalTtlMs) > 0
@@ -149,6 +160,7 @@ export class ToolRegistry {
       scrutinyConfirmationRequired,
       prepareApprovalArgs,
       approvalDedupeKey,
+      approvalSupersedeKey,
       ownerConfirm,
       supervisorAutoApprove,
       ...rest
@@ -284,9 +296,14 @@ export class ToolRegistry {
     if ((toolConfirm || scrutinyConfirm) && !context?.__confirmed && this.pendingActions) {
       const summary = tool.summarize ? safeSummarize(tool.summarize, invocationArgs) : `Run ${name}`;
       const dedupeKey = safeApprovalDedupeKey(tool.approvalDedupeKey, invocationArgs, context);
+      const supersedeKey = safeApprovalSupersedeKey(tool.approvalSupersedeKey, invocationArgs, context);
       const ttlMs = toolConfirm ? tool.approvalTtlMs : null;
       if (isOwnerPrincipal(context?.__owner)) {
-        return this.ownerInvoke(tool, invocationArgs, context, { summary, dedupeKey, ttlMs });
+        return this.ownerInvoke(tool, invocationArgs, context, { summary, dedupeKey, supersedeKey, ttlMs });
+      }
+      if (context?.ownerSchedule === true) {
+        const scheduledOutcome = await this.ownerScheduleAutoInvoke(tool, invocationArgs, context, { summary, dedupeKey, supersedeKey });
+        if (scheduledOutcome) return scheduledOutcome;
       }
       const action = this.pendingActions.enqueue({
         toolName: name,
@@ -295,6 +312,7 @@ export class ToolRegistry {
         summary,
         reason: context.__reason ?? null,
         dedupeKey,
+        supersedeKey,
         ttlMs
       });
       const code = action.confirmCode;
@@ -358,6 +376,71 @@ export class ToolRegistry {
     }
   }
 
+  // A gated call on an owner-created scheduled run. When the tool is NOT a
+  // Hard Red Line and its bounded category is set to "auto" in live
+  // preferences, execute directly with __confirmed=true and record an
+  // automatic approval receipt instead of queuing a Pending Tool Approval.
+  async ownerScheduleAutoInvoke(tool, args, context, { summary, dedupeKey, supersedeKey }) {
+    if (!ownerAuthorityEnabled()) return null;
+    if (isHardRedLineAction(tool.name, args)) return null;
+    if (safeOwnerConfirm(tool.ownerConfirm, args, context)) return null;
+    const categoryId = autoApproveCategoryForTool(tool.name, args);
+    if (!categoryId) return null;
+    const liveCategories = resolveAutoApproveCategories(context, context?.__turn);
+    if (!liveCategories || liveCategories[categoryId] !== "auto") return null;
+    if (context?.signal?.aborted) return { ok: false, error: "Request cancelled; tool was not run." };
+    const approvedBy = `owner:schedule:category:${categoryId}`;
+    const chatKey = dedupeKey ?? argsDigest(tool.name, args, context.sessionId);
+    const claim = this.pendingActions.recordOwnerApproved({
+      toolName: tool.name,
+      args,
+      context,
+      summary,
+      reason: context.__reason ?? (context.scheduledJobName ? `owner schedule: ${context.scheduledJobName}` : "owner schedule"),
+      dedupeKey: chatKey,
+      approvedBy,
+      approvalSource: "automatic",
+      autoApproveCategory: categoryId
+    });
+    if (!claim) return { ok: false, error: "Could not record the owner's approval; nothing was run." };
+    if (supersedeKey) {
+      for (const card of this.pendingActions.list({ status: "pending" })) {
+        if (card.toolName === tool.name && card.supersedeKey === supersedeKey) {
+          this.pendingActions.expire(card.id, "superseded: auto-approved owner schedule ran it");
+        }
+      }
+    }
+    const outcome = await this.runHandler(tool, args, {
+      ...context,
+      __confirmed: true,
+      __confirmationActionId: claim.action.id,
+      __approvedBy: approvedBy
+    });
+    this.pendingActions.decide(claim.action.id, {
+      decision: "approve",
+      decidedBy: approvedBy,
+      result: outcome.ok ? outcome.result : null,
+      error: outcome.ok ? null : outcome.error,
+      executionId: claim.executionId
+    });
+    if (typeof context?.runtime?.fleetSupervisor?.store?.recordAction === "function") {
+      try {
+        context.runtime.fleetSupervisor.store.recordAction({
+          kind: "auto-approve",
+          playbook: `category:${categoryId}`,
+          category: categoryId,
+          tool: tool.name,
+          threadKey: typeof args?.targetKey === "string" ? args.targetKey : (typeof args?.key === "string" ? args.key : (typeof args?.threadKey === "string" ? args.threadKey : null)),
+          status: outcome.ok ? "done" : "failed",
+          by: approvedBy,
+          via: "schedule",
+          reason: `Auto-approved (${categoryId}): ${spokenSummary(summary ?? tool.name)}`
+        });
+      } catch { /* activity logging never breaks tool outcome */ }
+    }
+    return outcome;
+  }
+
   // A gated call on the authenticated owner's turn. The owner's instruction is
   // the approval: it runs now and is journaled as owner-approved. It asks for
   // the spoken code instead only when the turn read untrusted text and the
@@ -367,7 +450,7 @@ export class ToolRegistry {
   // back and only the owner's own transcript ("yes 42") runs it. Except a
   // message to a coding chat whose transcript names that chat and says the
   // exact message: the words already are the approval.
-  async ownerInvoke(tool, args, context, { summary, dedupeKey, ttlMs }) {
+  async ownerInvoke(tool, args, context, { summary, dedupeKey, supersedeKey = null, ttlMs }) {
     const owner = context.__owner;
     const turn = context.__turn && typeof context.__turn === "object" ? context.__turn : {};
     const prevAssistant = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
@@ -375,22 +458,24 @@ export class ToolRegistry {
       && /\b(?:computer[- ]?(?:use|control)|screenshot)\b/i.test(prevAssistant)
       && /\b(?:dropped|failed|ended|timed out|could not|couldn['’]t)\b/i.test(prevAssistant)
       && /^\s*(?:try again|retry|run it again|do it again)(?:\s*[.!])?\s*$/i.test(String(turn.intent ?? ""));
+    const isOwnerNonVoice = owner.via !== "voice";
     const isOwnerNonVoiceSupervisor = Boolean(
       (turn.isSupervisorThread === true || turn.supervisorAutoApprove === true)
-      && owner.via !== "voice"
+      && isOwnerNonVoice
     );
     const hardRedLine = isHardRedLineAction(tool.name, args);
     const categoryId = hardRedLine ? null : autoApproveCategoryForTool(tool.name, args);
+    const liveCategories = resolveAutoApproveCategories(context, turn);
     const categoryMode = (
-      isOwnerNonVoiceSupervisor
+      isOwnerNonVoice
       && categoryId
-      && turn.autoApproveCategories
-      && typeof turn.autoApproveCategories === "object"
+      && liveCategories
+      && typeof liveCategories === "object"
     )
-      ? (turn.autoApproveCategories[categoryId] ?? "default")
+      ? (liveCategories[categoryId] ?? "default")
       : "default";
-    const categoryAutoApprove = isOwnerNonVoiceSupervisor && !hardRedLine && categoryMode === "auto";
-    const categoryAlwaysAsk = isOwnerNonVoiceSupervisor && categoryMode === "ask";
+    const categoryAutoApprove = isOwnerNonVoice && !hardRedLine && categoryMode === "auto";
+    const categoryAlwaysAsk = isOwnerNonVoice && categoryMode === "ask";
     // Internal non-destructive Supervisor bookkeeping & notification-display
     // preferences never need a spoken "yes <N>" gate on an authenticated
     // non-voice owner turn (unless the owner explicitly set active_work to 'ask').
@@ -405,7 +490,10 @@ export class ToolRegistry {
       "snooze",
       "enroll_project",
       "dismiss_proposal",
-      "assign_orphan"
+      "assign_orphan",
+      "resume_owner",
+      "update_tracking",
+      "ack_owner"
     ]);
     const prefFields = (tool.name === "fleet_preferences" && args?.patch && typeof args.patch === "object" && !Array.isArray(args.patch))
       ? args.patch
@@ -433,7 +521,7 @@ export class ToolRegistry {
     const isSafeCardHousekeeping = !isPreferenceCardMutation
       && ((tool.name === "fleet_act_card" && SAFE_CARD_HOUSEKEEPING_OPS.has(cardOp))
         || (tool.name === "fleet_batch_cards" && SAFE_CARD_HOUSEKEEPING_OPS.has(cardOp)));
-    const isNonDestructiveOwnerBookkeeping = isOwnerNonVoiceSupervisor && !categoryAlwaysAsk && (
+    const isNonDestructiveOwnerBookkeeping = isOwnerNonVoice && !categoryAlwaysAsk && (
       isSafePreferenceBookkeeping
       || (!hardRedLine && (
         ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes", "fleet_session_lifecycle"].includes(tool.name)
@@ -462,17 +550,18 @@ export class ToolRegistry {
     );
     const categoryDirectiveAllowed = !categoryAlwaysAsk && !isAutonomyPreferenceMutation && (
       categoryAutoApprove
-      || (turn.supervisorAutoApprove === true && tool.supervisorAutoApprove === true && !(hardRedLine && tool.name.startsWith("fleet_")))
+      || (isOwnerNonVoiceSupervisor && turn.supervisorAutoApprove === true && tool.supervisorAutoApprove === true && !(hardRedLine && tool.name.startsWith("fleet_")))
     );
     const directiveMatch = categoryDirectiveAllowed
       && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
+    const autoCategoryUntainted = categoryAutoApprove && !turn.untrusted && !conversationalCover;
     const refinedBinding = turn.refinedConfirmedTools instanceof Map
       ? (turn.refinedConfirmedTools.get(tool.name) ?? null)
       : null;
     const refinedConfirmed = Boolean(
       !hardRedLine
       && !isAutonomyPreferenceMutation
-      && owner.via !== "voice"
+      && isOwnerNonVoice
       && refinedBinding
       && matchesActionTargetBinding(refinedBinding, tool.name, args)
     );
@@ -490,7 +579,7 @@ export class ToolRegistry {
     if (refinedConfirmed && !insist) {
       turn.refinedConfirmedTools.delete(tool.name);
     }
-    const allowedByCategory = (categoryAutoApprove && directiveMatch)
+    const allowedByCategory = (categoryAutoApprove && (directiveMatch || autoCategoryUntainted))
       ? categoryId
       : (isNonDestructiveOwnerBookkeeping && categoryId && turn.supervisorAutoApprove !== true)
         ? categoryId
@@ -526,7 +615,7 @@ export class ToolRegistry {
     if (tainted || insist) {
       const action = this.pendingActions.enqueue({
         toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
-        dedupeKey: chatKey, ttlMs, announce: false, mode: "chat", ownerIntent: turn.intent ?? null
+        dedupeKey: chatKey, supersedeKey, ttlMs, announce: false, mode: "chat", ownerIntent: turn.intent ?? null
       });
       const what = spokenSummary(summary ?? action.summary);
       const why = typeof insist === "string" && insist ? `; ${insist.slice(0, 200)}` : "";
@@ -549,7 +638,7 @@ export class ToolRegistry {
       ?? (autoApproved && categoryId ? categoryId : null);
     // A category label can also accompany the owner's assent. Keep actual
     // automatic authorization separate from owner authorization in the receipt.
-    const approvalSource = isNonDestructiveOwnerBookkeeping || (directiveMatch && !conversationalCover)
+    const approvalSource = isNonDestructiveOwnerBookkeeping || ((directiveMatch || autoCategoryUntainted) && !conversationalCover)
       ? "automatic" : "owner";
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
@@ -647,6 +736,33 @@ function safeApprovalDedupeKey(fn, args, context) {
   } catch {
     return null;
   }
+}
+
+function safeApprovalSupersedeKey(fn, args, context) {
+  if (typeof fn !== "function") return null;
+  try {
+    const value = fn(args ?? {}, context ?? {});
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    return trimmed ? trimmed.slice(0, 500) : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAutoApproveCategories(context, turn = null) {
+  if (turn?.autoApproveCategories && typeof turn.autoApproveCategories === "object") {
+    return turn.autoApproveCategories;
+  }
+  const sup = context?.runtime?.fleetSupervisor;
+  const fromStore = typeof sup?.store?.preferences === "function"
+    ? sup.store.preferences()?.autoApproveCategories
+    : null;
+  if (fromStore && typeof fromStore === "object") return fromStore;
+  const fromState = typeof sup?.getState === "function"
+    ? sup.getState()?.preferences?.autoApproveCategories
+    : null;
+  if (fromState && typeof fromState === "object") return fromState;
+  return null;
 }
 
 export function registerCoreTools(registry, runtime) {

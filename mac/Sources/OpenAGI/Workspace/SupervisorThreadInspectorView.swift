@@ -832,7 +832,7 @@ struct SupervisorThreadInspectorView: View {
             isBusy: busy,
             onSubmit: { answer in
               inlineAnswerDraft = nil
-              Task { await fleet.answer(q, option: answer) }
+              Task { await fleet.submitCustomAnswer(q, text: answer) }
             },
             onCancel: {
               inlineAnswerDraft = nil
