@@ -1442,15 +1442,11 @@ const READ_THE_APP = /^(turn running|draft in composer|could not verify thread|t
 
 export class FleetSupervisor {
   // forceMode pins the mode over the owner's saved choice (the dry-run CLI).
-  constructor({ dataDir, runtime = null, config = null, deps = {}, executor = null, skip = {}, forceMode = null, now = null } = {}) {
+  constructor({ dataDir, runtime = null, config = null, deps = {}, executor = null, skip = {}, forceMode = null } = {}) {
     this.dataDirOption = dataDir ?? null;
     this.forceMode = MODES.includes(forceMode) ? forceMode : null;
     this.runtime = runtime;
-    this.deps = {
-      ...(typeof now === "function" ? { now } : {}),
-      ...(deps ?? {}),
-      ...(executor ? { executor } : {})
-    };
+    this.deps = { ...(deps ?? {}), ...(executor ? { executor } : {}) };
     this.skip = { bb3: false, github: false, ...skip };
     // Background item sends from before this time belong to an earlier
     // process, whose settlement callbacks are gone.
@@ -9435,14 +9431,20 @@ export class FleetSupervisor {
     let threads = this._collectIndexThreads(state);
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
-    // Keep remote embedding backfill off the lexical search critical path so a slow/unavailable
-    // embedding endpoint never delays search responses; backfill runs asynchronously in the background.
+    // Keep remote embedding backfill off the lexical search critical path, and skip
+    // blocking sync re-indexing when the index was already synced within 60s so
+    // Command-K Deep Search returns immediately instead of hanging for seconds.
     const activeWork = this._activeWorkItems();
-    await this.sessionIndex.indexThreads(threads, {
-      cards: state?.cards ?? [],
-      activeWork,
-      embedBudget: 0
-    });
+    const lastSearchSyncAgeMs = Date.now() - (this._lastSearchIndexSyncAt ?? 0);
+    const shouldSyncInline = forceDeep || lastSearchSyncAgeMs > 60_000 || !this._lastSearchIndexSyncAt;
+    if (shouldSyncInline) {
+      await this.sessionIndex.indexThreads(threads, {
+        cards: state?.cards ?? [],
+        activeWork,
+        embedBudget: 0
+      });
+      this._lastSearchIndexSyncAt = Date.now();
+    }
     void this._refreshSessionIndexBackground();
 
     // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.

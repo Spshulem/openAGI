@@ -293,7 +293,8 @@ export const PROMISED_WORK_PATTERNS = Object.freeze([
   /^I(?:'ll| will| am going to|'m going to)\s+(?!(?:be|keep|only|never|not|also|wait|stop|leave|hold|pause|stand|let|report back when you|check back|circle back)\b)\w/i,
   /^(?:next(?:\s+steps?|\s+up)?|then|after that)\s*:\s*(?!(?:none|nothing|n\/a|nope|no(?:thing)? (?:more|else|left)|you|your|owner)\b)[a-z]/i,
   /^(?:now\s+)?(?:running|starting|kicking off|re-?running)\s+(?:the|a|an|full|my|all|both)\b/i,
-  /^(?:continuing|moving on to)\b/i
+  /^(?:continuing|moving on to)\b/i,
+  /^(?:scheduling|setting)\s+(?:a|an|another)\s+(?:\d+(?:-\w+|\s+\w+)?\s+)?(?:check|timer|poll|recheck|follow-?up)\b/i
 ]);
 
 // Reports that mention "you" but ask for nothing.

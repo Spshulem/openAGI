@@ -438,7 +438,6 @@ export function listCodingFleetThreads(
     const prRefs = [...new Set([...explicitPrRefs, ...scannedPrRefs])].slice(0, 8);
     const createdPrRefs = extractCreatedCodingPrRefs(assistantTexts.reverse(), repo);
 
-    const isRunning = activeSet.has(chat.chatId) || chat.status === "running";
     const latestMessageAt = [lastAgentAt, lastUserAt]
       .filter((ts) => typeof ts === "string" && ts && Number.isFinite(Date.parse(ts)))
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
@@ -450,6 +449,15 @@ export function listCodingFleetThreads(
       ?? chat.metadata?.lastActivityAt
       ?? (chat.executionBinding?.transferredFrom ? (chat.createdAt ?? chat.updatedAt) : (chat.updatedAt ?? chat.createdAt))
       ?? null;
+    // Never let an imported or crashed chat with stale `status: "running"` and
+    // NO live runner in `activeSet` impersonate a running agent forever (which
+    // blinds the Supervisor from nudging stalled threads).
+    const lastActivityMs = lastActivityAt ? Date.parse(lastActivityAt) : NaN;
+    const staleRunningGhost = !activeSet.has(chat.chatId)
+      && chat.status === "running"
+      && Number.isFinite(lastActivityMs)
+      && (Date.now() - lastActivityMs) > 30 * 60_000;
+    const isRunning = activeSet.has(chat.chatId) || (chat.status === "running" && !staleRunningGhost);
 
     threads.push({
       key: `coding:${chat.chatId}`,

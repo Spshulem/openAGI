@@ -502,7 +502,7 @@ test("FleetSupervisor.postSupervisorChatUpdate supports up to 24,000 chars + med
   const nowMs = Date.parse("2026-12-10T18:00:00.000Z");
   const supervisor = new FleetSupervisor({
     dataDir: dir,
-    now: () => nowMs,
+    deps: { now: () => nowMs },
     runtime: {
       agentHost: { store: agentStore },
       events: { emit() {} }
