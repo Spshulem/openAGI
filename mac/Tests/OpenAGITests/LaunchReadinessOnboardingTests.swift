@@ -344,4 +344,186 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     XCTAssertEqual(perms & 0o100, 0o100)
     try? FileManager.default.removeItem(at: scriptURL)
   }
+
+  // MARK: - 9. Zero-to-One Onboarding Playbooks catalog
+
+  nonisolated func testZeroToOneOnboardingStartersContainAllFourPlaybooks() {
+    let starters = ZeroToOneOnboardingStarter.all
+    XCTAssertEqual(starters.count, 4)
+    XCTAssertEqual(
+      starters.map(\.id),
+      ["audit-projects", "learn-style", "workspace-briefs", "import-chats"]
+    )
+    for starter in starters {
+      XCTAssertFalse(starter.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      XCTAssertFalse(starter.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      XCTAssertFalse(starter.icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      XCTAssertFalse(starter.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    let byId = Dictionary(uniqueKeysWithValues: starters.map { ($0.id, $0) })
+    XCTAssertTrue(byId["audit-projects"]?.prompt.contains("supervisor-onboarding") == true)
+    XCTAssertTrue(byId["learn-style"]?.prompt.contains("supervisor-onboarding") == true)
+    XCTAssertTrue(byId["workspace-briefs"]?.prompt.contains("supervisor-onboarding") == true)
+    XCTAssertTrue(byId["import-chats"]?.prompt.localizedCaseInsensitiveContains("read-only") == true)
+    XCTAssertTrue(byId["import-chats"]?.prompt.localizedCaseInsensitiveContains("secrets stripped") == true)
+  }
+
+  // MARK: - 10. Calm pre-test guidance prevents harsh errors before sign-in or API key entry
+
+  nonisolated func testFriendlyPreTestGuidanceReturnsCalmGuidanceUntilProviderIsReady() throws {
+    // Unsigned Claude Code CLI -> calm guidance, never raw HTTP errors; once ready -> nil.
+    let claudeUnsigned = try XCTUnwrap(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .claudeCli,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+    XCTAssertTrue(claudeUnsigned.contains("Sign in in Terminal"))
+    XCTAssertFalse(claudeUnsigned.contains("HTTP"))
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .claudeCli,
+        claudeAvailable: true,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+
+    // Unsigned Codex CLI -> calm guidance; once ready -> nil.
+    let codexUnsigned = try XCTUnwrap(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .codexCli,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+    XCTAssertTrue(codexUnsigned.contains("Sign in in Terminal"))
+    XCTAssertFalse(codexUnsigned.contains("HTTP"))
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .codexCli,
+        claudeAvailable: false,
+        codexAvailable: true,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+
+    // Unsigned ChatGPT -> calm guidance; once signed in -> nil.
+    let chatgptUnsigned = try XCTUnwrap(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .chatgpt,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+    XCTAssertTrue(chatgptUnsigned.contains("Continue with ChatGPT"))
+    XCTAssertFalse(chatgptUnsigned.contains("HTTP"))
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .chatgpt,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: true,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+
+    // Empty Anthropic / OpenAI API key -> calm guidance; once entered -> nil.
+    let anthropicEmpty = try XCTUnwrap(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .anthropic,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "   ",
+        localModelDraft: "llama3.2"
+      )
+    )
+    XCTAssertTrue(anthropicEmpty.contains("Anthropic API key"))
+    XCTAssertFalse(anthropicEmpty.contains("HTTP"))
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .anthropic,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "sk-ant-test-key",
+        localModelDraft: "llama3.2"
+      )
+    )
+
+    let openaiEmpty = try XCTUnwrap(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .openai,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+    XCTAssertTrue(openaiEmpty.contains("OpenAI API key"))
+    XCTAssertFalse(openaiEmpty.contains("HTTP"))
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .openai,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "sk-test-key",
+        localModelDraft: "llama3.2"
+      )
+    )
+
+    // Empty local model -> calm guidance; non-empty -> nil.
+    let localEmpty = try XCTUnwrap(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .local,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "  "
+      )
+    )
+    XCTAssertTrue(localEmpty.contains("local model"))
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .local,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: "llama3.2"
+      )
+    )
+
+    // On-device requires no credentials.
+    XCTAssertNil(
+      WorkspaceOnboardingViewModel.friendlyPreTestGuidance(
+        for: .onDevice,
+        claudeAvailable: false,
+        codexAvailable: false,
+        chatgptSignedIn: false,
+        apiKeyDraft: "",
+        localModelDraft: ""
+      )
+    )
+  }
 }

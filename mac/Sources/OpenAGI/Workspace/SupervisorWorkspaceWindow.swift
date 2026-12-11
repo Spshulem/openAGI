@@ -1308,6 +1308,9 @@ struct SupervisorWorkspaceView: View {
             await fleet.fetchPortfolio()
             await codingClient.refresh()
           }
+        },
+        onLaunchStarter: { starter in
+          launchZeroToOneStarter(starter)
         }
       )
     }
@@ -3265,6 +3268,33 @@ struct SupervisorWorkspaceView: View {
     sendDirectMessageToSupervisor(scoped)
   }
 
+  private var hasConfiguredSupervisorModel: Bool {
+    let active = supervisor.activeProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !active.isEmpty && active != "deterministic" {
+      return true
+    }
+    if app.providerConfigured == true {
+      return true
+    }
+    return supervisor.claudeCliAvailable
+      || supervisor.codexCliAvailable
+      || supervisor.chatgptSignedIn
+      || supervisor.anthropicConfigured
+  }
+
+  private func launchZeroToOneStarter(_ starter: ZeroToOneOnboardingStarter) {
+    nav.selectedChannel = .general
+    Task { @MainActor in
+      await supervisor.refreshModelSettings()
+      if hasConfiguredSupervisorModel {
+        sendDirectMessageToSupervisor(starter.prompt)
+      } else {
+        composerText = starter.prompt
+        composerFocused = true
+      }
+    }
+  }
+
   private func sendDirectMessageToSupervisor(_ text: String) {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
@@ -3868,6 +3898,58 @@ struct SupervisorWorkspaceView: View {
       }
       .frame(maxWidth: .infinity)
 
+      VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+        HStack {
+          Text("Zero-to-One Onboarding Playbooks")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(WorkspaceTheme.muted)
+          Spacer()
+          Text("1-click setup")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.live)
+        }
+
+        LazyVGrid(
+          columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+          spacing: 10
+        ) {
+          ForEach(ZeroToOneOnboardingStarter.all) { starter in
+            Button {
+              launchZeroToOneStarter(starter)
+            } label: {
+              VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                  Image(systemName: starter.icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(WorkspaceTheme.live)
+                    .frame(width: 26, height: 26)
+                    .background(WorkspaceTheme.live.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                  Spacer(minLength: 4)
+                  Image(systemName: "arrow.up.right")
+                    .font(.caption)
+                    .foregroundStyle(WorkspaceTheme.muted)
+                }
+                Text(starter.title)
+                  .font(WorkspaceTheme.Typography.body.weight(.semibold))
+                  .foregroundStyle(WorkspaceTheme.ink)
+                  .lineLimit(1)
+                Text(starter.subtitle)
+                  .font(WorkspaceTheme.Typography.secondary)
+                  .foregroundStyle(WorkspaceTheme.muted)
+                  .lineLimit(3)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              .padding(WorkspaceTheme.Spacing.x4)
+              .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
+              .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+      .frame(maxWidth: 580)
+      .frame(maxWidth: .infinity)
+
       VStack(spacing: WorkspaceTheme.Spacing.x2) {
         ForEach(supervisorStarters) { starter in
           Button {
@@ -3893,7 +3975,7 @@ struct SupervisorWorkspaceView: View {
                 .foregroundStyle(WorkspaceTheme.muted)
             }
             .padding(WorkspaceTheme.Spacing.x4)
-            .frame(maxWidth: 520, alignment: .leading)
+            .frame(maxWidth: 580, alignment: .leading)
             .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
           }
           .buttonStyle(.plain)

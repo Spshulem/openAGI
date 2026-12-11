@@ -71,6 +71,50 @@ enum OnboardingModelProvider: String, CaseIterable, Identifiable, Equatable, Sen
     default: return nil
     }
   }
+
+  static let existingPlanProviders: [OnboardingModelProvider] = [.claudeCli, .codexCli, .chatgpt]
+  static let apiKeyAndLocalProviders: [OnboardingModelProvider] = [.anthropic, .openai, .local, .onDevice]
+}
+
+/// Zero-to-one onboarding playbooks backed by the `supervisor-onboarding` skill.
+/// Displayed on Onboarding Step 4 and in the fresh empty Supervisor chat canvas.
+struct ZeroToOneOnboardingStarter: Identifiable, Hashable, Sendable {
+  let id: String
+  let title: String
+  let subtitle: String
+  let icon: String
+  let prompt: String
+
+  static let all: [ZeroToOneOnboardingStarter] = [
+    ZeroToOneOnboardingStarter(
+      id: "audit-projects",
+      title: "Audit & map all my projects",
+      subtitle: "Scan local repos & harnesses, auto-pin projects, seed goals, and show what's open or blocked.",
+      icon: "folder.badge.gearshape",
+      prompt: "Run my zero-to-one project audit using the supervisor-onboarding skill: discover my local git repos and coding harnesses, run Day-1 bootstrap to auto-pin active projects and seed starter goals, and give me a crisp summary of what is active, blocked, or ready for my decision."
+    ),
+    ZeroToOneOnboardingStarter(
+      id: "learn-style",
+      title: "Learn how I work",
+      subtitle: "3 quick questions to save your priorities, check-in cadence, autonomy comfort, and Hard Red Lines.",
+      icon: "person.crop.circle.badge.questionmark",
+      prompt: "Run the Learn How I Work onboarding interview from supervisor-onboarding: ask me 3 short questions one at a time about my top priorities, check-in cadence, and autonomy rules, then save them to memory and preferences."
+    ),
+    ZeroToOneOnboardingStarter(
+      id: "workspace-briefs",
+      title: "Set up workspace & daily briefs",
+      subtitle: "Configure pinned projects, 3×/day Chief-of-Staff briefs (Morning/Midday/Evening), and quiet hours.",
+      icon: "calendar.badge.clock",
+      prompt: "Help me set up my OpenAGI workspace and daily briefs using supervisor-onboarding: confirm my pinned projects, enable my 3x/day Chief-of-Staff brief schedule (Morning, Midday, Evening), and ask for my preferred timezone and quiet hours."
+    ),
+    ZeroToOneOnboardingStarter(
+      id: "import-chats",
+      title: "Import & monitor existing agent chats",
+      subtitle: "Read-only import across Claude Code, Codex, Cursor, Conductor, Antigravity & Paseo (secrets stripped).",
+      icon: "tray.and.arrow.down.fill",
+      prompt: "Preview and run a read-only import of my existing coding agent chats across Claude Code, Codex, Cursor, Conductor, Antigravity, and Paseo (with secrets stripped), then summarize the active threads you found."
+    )
+  ]
 }
 
 /// Decoded response from `POST /fleet/api/bootstrap`.
@@ -259,19 +303,21 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
     refreshMicrophoneStatus()
   }
 
-  func refreshSetupStatus(supervisor: SharedSupervisorClient) async {
+  func refreshSetupStatus(supervisor: SharedSupervisorClient, preserveSelection: Bool = false) async {
     isCheckingProviderStatus = true
     defer { isCheckingProviderStatus = false }
     await supervisor.refreshModelSettings()
-    if let active = supervisor.activeProvider,
-       let mapped = OnboardingModelProvider(rawValue: active) {
-      selectedProvider = mapped
-    } else if supervisor.claudeCliAvailable {
-      selectedProvider = .claudeCli
-    } else if supervisor.codexCliAvailable {
-      selectedProvider = .codexCli
-    } else if supervisor.chatgptSignedIn {
-      selectedProvider = .chatgpt
+    if !preserveSelection {
+      if let active = supervisor.activeProvider,
+         let mapped = OnboardingModelProvider(rawValue: active) {
+        selectedProvider = mapped
+      } else if supervisor.claudeCliAvailable {
+        selectedProvider = .claudeCli
+      } else if supervisor.codexCliAvailable {
+        selectedProvider = .codexCli
+      } else if supervisor.chatgptSignedIn {
+        selectedProvider = .chatgpt
+      }
     }
 
     var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/setup/status"))
@@ -379,8 +425,8 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
       openURL(scriptURL)
       modelFeedback = (
         installed
-          ? "Terminal opened for \(provider.title) sign-in — return to OpenAGI and click Re-check."
-          : "Terminal opened to install & sign in to \(provider.title) — return to OpenAGI and click Re-check.",
+          ? "Terminal opened for \(provider.title) sign-in — waiting to detect sign-in automatically…"
+          : "Terminal opened to install & sign in to \(provider.title) — waiting to detect sign-in automatically…",
         false
       )
     } catch {
@@ -388,8 +434,9 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
     }
   }
 
-  func startChatGPTSignIn(supervisor: SharedSupervisorClient) async {
-    guard !isStartingChatGPTAuth else { return }
+  @discardableResult
+  func startChatGPTSignIn(supervisor: SharedSupervisorClient) async -> Bool {
+    guard !isStartingChatGPTAuth else { return false }
     isStartingChatGPTAuth = true
     modelFeedback = nil
     defer { isStartingChatGPTAuth = false }
@@ -409,13 +456,16 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
          let rawURL = obj?["authorizeUrl"] as? String,
          let url = URL(string: rawURL) {
         openURL(url)
-        modelFeedback = ("Browser opened — finish signing in with ChatGPT, then click Re-check.", false)
+        modelFeedback = ("Browser opened — finish signing in with ChatGPT. OpenAGI will detect it automatically…", false)
+        return true
       } else {
         let msg = (obj?["message"] as? String) ?? (obj?["error"] as? String) ?? AppState.extractErrorMessage(data)
         modelFeedback = (msg.isEmpty ? "Couldn't start ChatGPT sign-in (HTTP \(code))." : msg, true)
+        return false
       }
     } catch {
       modelFeedback = ("Couldn't reach local OpenAGI daemon: \(error.localizedDescription)", true)
+      return false
     }
   }
 
@@ -453,8 +503,57 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
     }
   }
 
-  func testSelectedModel() async {
+  /// Calm, non-error pre-flight guidance shown before calling `/setup/test` when
+  /// the user has not yet signed in to a CLI/subscription provider or entered an API key.
+  nonisolated static func friendlyPreTestGuidance(
+    for provider: OnboardingModelProvider,
+    claudeAvailable: Bool,
+    codexAvailable: Bool,
+    chatgptSignedIn: Bool,
+    apiKeyDraft: String,
+    localModelDraft: String
+  ) -> String? {
+    switch provider {
+    case .claudeCli:
+      guard !claudeAvailable else { return nil }
+      return "Click Sign in in Terminal (or Install & Sign in) above to connect Claude Code — OpenAGI will detect it automatically ($0 API key)."
+    case .codexCli:
+      guard !codexAvailable else { return nil }
+      return "Click Sign in in Terminal (or Install & Sign in) above to connect Codex CLI — OpenAGI will detect it automatically ($0 API key)."
+    case .chatgpt:
+      guard !chatgptSignedIn else { return nil }
+      return "Click Continue with ChatGPT above to sign in with your ChatGPT plan — OpenAGI will detect it automatically ($0 API key)."
+    case .anthropic:
+      guard apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+      return "Paste your Anthropic API key above before testing, or pick a $0 existing plan above."
+    case .openai:
+      guard apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+      return "Paste your OpenAI API key above before testing, or pick a $0 existing plan above."
+    case .local:
+      guard localModelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+      return "Enter a local model name (such as llama3.2) above before testing."
+    case .onDevice:
+      return nil
+    }
+  }
+
+  func testSelectedModel(supervisor: SharedSupervisorClient? = nil) async {
     guard !isTestingModel else { return }
+    if let supervisor {
+      let alreadySavedAnthropic = selectedProvider == .anthropic && supervisor.anthropicConfigured
+      if !alreadySavedAnthropic,
+         let guidance = Self.friendlyPreTestGuidance(
+           for: selectedProvider,
+           claudeAvailable: supervisor.claudeCliAvailable,
+           codexAvailable: supervisor.codexCliAvailable,
+           chatgptSignedIn: supervisor.chatgptSignedIn,
+           apiKeyDraft: apiKeyDraft,
+           localModelDraft: localModelDraft
+         ) {
+        modelFeedback = (guidance, false)
+        return
+      }
+    }
     isTestingModel = true
     modelFeedback = nil
     defer { isTestingModel = false }
@@ -581,9 +680,12 @@ struct WorkspaceOnboardingView: View {
   @ObservedObject var permissions: CapturePermissions = .shared
   @ObservedObject var app: AppState = .shared
   let onComplete: () -> Void
+  var onLaunchStarter: (@MainActor (ZeroToOneOnboardingStarter) -> Void)? = nil
 
   @StateObject private var vm = WorkspaceOnboardingViewModel()
   @State private var showCutoverWizardSheet = false
+  @State private var awaitingSignInForProvider: OnboardingModelProvider? = nil
+  @State private var selectedStarter: ZeroToOneOnboardingStarter? = ZeroToOneOnboardingStarter.all.first
 
   var body: some View {
     VStack(spacing: 0) {
@@ -624,7 +726,36 @@ struct WorkspaceOnboardingView: View {
       permissions.refresh()
       vm.refreshMicrophoneStatus()
     }
+    .task(id: awaitingSignInForProvider) {
+      guard let target = awaitingSignInForProvider else { return }
+      for _ in 0..<60 {
+        if Task.isCancelled { return }
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        if Task.isCancelled { return }
+        await vm.refreshSetupStatus(supervisor: supervisor, preserveSelection: true)
+        let isReady: Bool = {
+          switch target {
+          case .claudeCli: return supervisor.claudeCliAvailable
+          case .codexCli: return supervisor.codexCliAvailable
+          case .chatgpt: return supervisor.chatgptSignedIn
+          default: return false
+          }
+        }()
+        if isReady {
+          vm.selectedProvider = target
+          vm.modelFeedback = ("Connected — ready ($0 API key)!", false)
+          awaitingSignInForProvider = nil
+          return
+        }
+      }
+      if awaitingSignInForProvider == target {
+        awaitingSignInForProvider = nil
+      }
+    }
     .onChange(of: vm.step) { _, next in
+      if next != .harnessesAndModel {
+        awaitingSignInForProvider = nil
+      }
       if next == .importSessions && !vm.didAutoPreviewImport {
         vm.didAutoPreviewImport = true
         let sources = Array(vm.selectedImportSources).sorted()
@@ -1032,49 +1163,25 @@ struct WorkspaceOnboardingView: View {
           }
         }
 
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
-          ForEach(OnboardingModelProvider.allCases) { provider in
-            let selected = vm.selectedProvider == provider
-            Button {
-              vm.selectedProvider = provider
-              vm.modelFeedback = nil
-            } label: {
-              HStack(spacing: 8) {
-                Image(systemName: provider.icon)
-                  .font(.system(size: 12, weight: .medium))
-                  .foregroundStyle(selected ? appearance.accent : appearance.muted)
-                  .frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                  HStack(spacing: 5) {
-                    Text(provider.title)
-                      .font(.system(size: 12, weight: .semibold))
-                      .foregroundStyle(appearance.ink)
-                      .lineLimit(1)
-                    if let badge = providerAvailabilityBadge(provider) {
-                      Text(badge)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(appearance.accentSoft, in: Capsule())
-                    }
-                  }
-                  Text(provider.subtitle)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(appearance.muted)
-                    .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-              }
-              .padding(.horizontal, 10)
-              .padding(.vertical, 8)
-              .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-              .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                  .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.2 : 0.5)
-              )
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Use Your Existing Plan ($0 API key)")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+          LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
+            ForEach(OnboardingModelProvider.existingPlanProviders) { provider in
+              providerSelectionCard(provider)
             }
-            .buttonStyle(.plain)
+          }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Or Use an API Key / Local Model")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(appearance.muted)
+          LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
+            ForEach(OnboardingModelProvider.apiKeyAndLocalProviders) { provider in
+              providerSelectionCard(provider)
+            }
           }
         }
 
@@ -1149,7 +1256,7 @@ struct WorkspaceOnboardingView: View {
 
         HStack(spacing: 8) {
           WorkspaceActionButton(prominent: false, small: true) {
-            Task { await vm.testSelectedModel() }
+            Task { await vm.testSelectedModel(supervisor: supervisor) }
           } label: {
             if vm.isTestingModel {
               HStack(spacing: 5) {
@@ -1187,8 +1294,58 @@ struct WorkspaceOnboardingView: View {
     }
   }
 
+  private func providerSelectionCard(_ provider: OnboardingModelProvider) -> some View {
+    let selected = vm.selectedProvider == provider
+    let badge = providerAvailabilityBadge(provider)
+    let highlightBadge = isProviderReadyBadge(provider)
+    return Button {
+      vm.selectedProvider = provider
+      vm.modelFeedback = nil
+      if awaitingSignInForProvider != provider {
+        awaitingSignInForProvider = nil
+      }
+    } label: {
+      HStack(spacing: 8) {
+        Image(systemName: provider.icon)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(selected ? appearance.accent : appearance.muted)
+          .frame(width: 16)
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 5) {
+            Text(provider.title)
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(appearance.ink)
+              .lineLimit(1)
+            if let badge {
+              Text(badge)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(highlightBadge ? appearance.accent : appearance.muted)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(highlightBadge ? appearance.accentSoft : appearance.canvas, in: Capsule())
+            }
+          }
+          Text(provider.subtitle)
+            .font(.system(size: 10.5))
+            .foregroundStyle(appearance.muted)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
+      .background(selected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .strokeBorder(selected ? appearance.accent : appearance.edge, lineWidth: selected ? 1.2 : 0.5)
+      )
+    }
+    .buttonStyle(.plain)
+  }
+
   private func cliLoginGuidanceCard(provider: OnboardingModelProvider, command: String, installed: Bool) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let isPolling = awaitingSignInForProvider == provider
+    return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 7) {
         Image(systemName: "terminal")
           .font(.system(size: 12, weight: .semibold))
@@ -1200,11 +1357,20 @@ struct WorkspaceOnboardingView: View {
         )
         .font(.system(size: 12, weight: .semibold))
         .foregroundStyle(appearance.ink)
+        Spacer(minLength: 4)
+        if isPolling {
+          HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            Text("Checking automatically…")
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(appearance.accent)
+          }
+        }
       }
       Text(
         installed
-          ? "Click Sign in in Terminal (or run '\(command)'), then click Re-check."
-          : "Click Install & Sign in to install and authorize \(provider.title) in Terminal, then click Re-check."
+          ? "Click Sign in in Terminal (or run '\(command)') — OpenAGI will detect sign-in automatically."
+          : "Click Install & Sign in to install and authorize \(provider.title) in Terminal — OpenAGI will detect it automatically."
       )
       .font(.system(size: 11.5))
       .foregroundStyle(appearance.inkSecondary)
@@ -1221,6 +1387,7 @@ struct WorkspaceOnboardingView: View {
       HStack(spacing: 8) {
         WorkspaceActionButton(prominent: true, small: true) {
           vm.launchCLISignInInTerminal(for: provider, installed: installed, supervisor: supervisor)
+          awaitingSignInForProvider = provider
         } label: {
           Label(installed ? "Sign in in Terminal" : "Install & Sign in", systemImage: "terminal")
         }
@@ -1235,7 +1402,15 @@ struct WorkspaceOnboardingView: View {
         .controlSize(.small)
 
         Button {
-          Task { await vm.refreshSetupStatus(supervisor: supervisor) }
+          Task {
+            await vm.refreshSetupStatus(supervisor: supervisor, preserveSelection: true)
+            let ready = (provider == .claudeCli && supervisor.claudeCliAvailable)
+              || (provider == .codexCli && supervisor.codexCliAvailable)
+            if ready {
+              awaitingSignInForProvider = nil
+              vm.modelFeedback = ("Connected — ready ($0 API key)!", false)
+            }
+          }
         } label: {
           if vm.isCheckingProviderStatus {
             ProgressView().controlSize(.mini)
@@ -1256,7 +1431,8 @@ struct WorkspaceOnboardingView: View {
   }
 
   private var chatGPTSignInGuidanceCard: some View {
-    HStack(spacing: 10) {
+    let isPolling = awaitingSignInForProvider == .chatgpt && !supervisor.chatgptSignedIn
+    return HStack(spacing: 10) {
       Image(systemName: supervisor.chatgptSignedIn ? "checkmark.circle.fill" : "person.crop.circle.badge.checkmark")
         .font(.system(size: 14, weight: .semibold))
         .foregroundStyle(appearance.accent)
@@ -1264,16 +1440,30 @@ struct WorkspaceOnboardingView: View {
         Text(supervisor.chatgptSignedIn ? "Signed in with ChatGPT" : "Use your ChatGPT subscription ($0 API key)")
           .font(.system(size: 12, weight: .semibold))
           .foregroundStyle(appearance.ink)
-        Text(supervisor.chatgptSignedIn
-             ? "Ready to use — click Save Provider or Continue."
-             : "Authorize in your browser, then click Re-check to activate ChatGPT.")
-          .font(.system(size: 11))
-          .foregroundStyle(appearance.muted)
+        if isPolling {
+          HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            Text("Waiting for ChatGPT sign-in in your browser…")
+              .font(.system(size: 11))
+              .foregroundStyle(appearance.accent)
+          }
+        } else {
+          Text(supervisor.chatgptSignedIn
+               ? "Ready to use — click Save Provider or Continue."
+               : "Authorize in your browser — OpenAGI will detect your sign-in automatically.")
+            .font(.system(size: 11))
+            .foregroundStyle(appearance.muted)
+        }
       }
       Spacer(minLength: 6)
       if !supervisor.chatgptSignedIn {
         WorkspaceActionButton(prominent: true, small: true) {
-          Task { await vm.startChatGPTSignIn(supervisor: supervisor) }
+          Task {
+            let started = await vm.startChatGPTSignIn(supervisor: supervisor)
+            if started {
+              awaitingSignInForProvider = .chatgpt
+            }
+          }
         } label: {
           if vm.isStartingChatGPTAuth {
             HStack(spacing: 4) {
@@ -1281,13 +1471,19 @@ struct WorkspaceOnboardingView: View {
               Text("Opening…")
             }
           } else {
-            Label("Sign in with ChatGPT", systemImage: "arrow.up.right.square")
+            Label("Continue with ChatGPT", systemImage: "arrow.up.right.square")
           }
         }
         .disabled(vm.isStartingChatGPTAuth)
       }
       Button {
-        Task { await vm.refreshSetupStatus(supervisor: supervisor) }
+        Task {
+          await vm.refreshSetupStatus(supervisor: supervisor, preserveSelection: true)
+          if supervisor.chatgptSignedIn {
+            awaitingSignInForProvider = nil
+            vm.modelFeedback = ("Connected — ready ($0 API key)!", false)
+          }
+        }
       } label: {
         if vm.isCheckingProviderStatus {
           ProgressView().controlSize(.mini)
@@ -1309,20 +1505,33 @@ struct WorkspaceOnboardingView: View {
   private func providerAvailabilityBadge(_ provider: OnboardingModelProvider) -> String? {
     switch provider {
     case .claudeCli:
-      if supervisor.claudeCliAvailable { return "Ready" }
-      if supervisor.claudeCliInstalled { return "Sign in" }
-      return nil
+      if supervisor.claudeCliAvailable { return "Ready · $0" }
+      return supervisor.claudeCliInstalled ? "Sign in" : "Install"
     case .codexCli:
-      if supervisor.codexCliAvailable { return "Ready" }
-      if supervisor.codexCliInstalled { return "Sign in" }
-      return nil
-    case .chatgpt: return supervisor.chatgptSignedIn ? "Signed in" : nil
-    case .anthropic: return supervisor.anthropicConfigured ? "Saved" : nil
+      if supervisor.codexCliAvailable { return "Ready · $0" }
+      return supervisor.codexCliInstalled ? "Sign in" : "Install"
+    case .chatgpt:
+      return supervisor.chatgptSignedIn ? "Signed in · $0" : "$0 API"
+    case .anthropic:
+      return supervisor.anthropicConfigured ? "Saved" : "API key"
+    case .openai:
+      return "API key"
     case .onDevice:
       if vm.setupStatus?.onDevice == true { return "Ready" }
       return nil
-    default:
+    case .local:
       return nil
+    }
+  }
+
+  private func isProviderReadyBadge(_ provider: OnboardingModelProvider) -> Bool {
+    switch provider {
+    case .claudeCli: return supervisor.claudeCliAvailable
+    case .codexCli: return supervisor.codexCliAvailable
+    case .chatgpt: return true
+    case .anthropic: return supervisor.anthropicConfigured
+    case .onDevice: return vm.setupStatus?.onDevice == true
+    case .openai, .local: return false
     }
   }
 
@@ -1677,10 +1886,12 @@ struct WorkspaceOnboardingView: View {
         Text("Companion & macOS Permissions")
           .font(.system(size: 18, weight: .bold))
           .foregroundStyle(appearance.ink)
-        Text("Optionally pair your iPhone or smart glasses and verify voice & accessibility permissions.")
+        Text("Pick a Day-1 playbook to run first, optionally pair your iPhone, and verify voice & accessibility permissions.")
           .font(.system(size: 12.5))
           .foregroundStyle(appearance.inkSecondary)
       }
+
+      zeroToOneLaunchpadSection
 
       HStack(spacing: 12) {
         Image(systemName: "iphone.and.arrow.forward")
@@ -1735,6 +1946,66 @@ struct WorkspaceOnboardingView: View {
       }
       .background(appearance.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+    }
+  }
+
+  private var zeroToOneLaunchpadSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .firstTextBaseline) {
+        Text("Start From Zero to One")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(appearance.ink)
+        Spacer()
+        Text(selectedStarter != nil ? "Runs on Enter OpenAGI · click to toggle" : "Optional · click any card to run first")
+          .font(.system(size: 10.5))
+          .foregroundStyle(appearance.muted)
+      }
+
+      LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+        ForEach(ZeroToOneOnboardingStarter.all) { starter in
+          let isSelected = selectedStarter?.id == starter.id
+          Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+              selectedStarter = isSelected ? nil : starter
+            }
+          } label: {
+            VStack(alignment: .leading, spacing: 6) {
+              HStack(spacing: 7) {
+                Image(systemName: starter.icon)
+                  .font(.system(size: 12.5, weight: .semibold))
+                  .foregroundStyle(isSelected ? appearance.accent : appearance.inkSecondary)
+                  .frame(width: 24, height: 24)
+                  .background(isSelected ? appearance.accentSoft : appearance.canvas, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                      .strokeBorder(isSelected ? appearance.accentBorder : appearance.edge, lineWidth: 0.5)
+                  )
+                Spacer(minLength: 4)
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                  .font(.system(size: 14))
+                  .foregroundStyle(isSelected ? appearance.accent : appearance.dim)
+              }
+              Text(starter.title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+                .lineLimit(1)
+              Text(starter.subtitle)
+                .font(.system(size: 10.5))
+                .foregroundStyle(appearance.inkSecondary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
+            .background(isSelected ? appearance.surfaceActive : appearance.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isSelected ? appearance.accent : appearance.edge, lineWidth: isSelected ? 1.3 : 0.5)
+            )
+          }
+          .buttonStyle(.plain)
+        }
+      }
     }
   }
 
@@ -1886,7 +2157,7 @@ struct WorkspaceOnboardingView: View {
 
       if vm.step == .companionAndPermissions {
         WorkspaceActionButton(prominent: true, small: false) {
-          finishOnboarding()
+          finishOnboarding(launchSelectedStarter: true)
         } label: {
           Label("Enter OpenAGI", systemImage: "arrow.right")
         }
@@ -1914,7 +2185,11 @@ struct WorkspaceOnboardingView: View {
     .background(appearance.sidebarBg)
   }
 
-  private func finishOnboarding() {
+  private func finishOnboarding(launchSelectedStarter: Bool = false) {
+    awaitingSignInForProvider = nil
+    let starterToLaunch = launchSelectedStarter ? selectedStarter : nil
+    let launchCallback = onLaunchStarter
+    var didSpawnModelSave = false
     if !vm.modelSaved {
       let viewModel = vm
       let sup = supervisor
@@ -1926,8 +2201,12 @@ struct WorkspaceOnboardingView: View {
         } else if sup.chatgptSignedIn {
           viewModel.selectedProvider = .chatgpt
         }
+        didSpawnModelSave = true
         Task { @MainActor in
           _ = await viewModel.saveSelectedModel(supervisor: sup)
+          if let starterToLaunch {
+            launchCallback?(starterToLaunch)
+          }
         }
       } else {
         Task { @MainActor in
@@ -1937,5 +2216,8 @@ struct WorkspaceOnboardingView: View {
     }
     UserDefaults.standard.set(true, forKey: WorkspaceOnboardingViewModel.completedDefaultsKey)
     onComplete()
+    if !didSpawnModelSave, let starterToLaunch {
+      launchCallback?(starterToLaunch)
+    }
   }
 }
