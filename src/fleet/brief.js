@@ -96,17 +96,29 @@ function resolveTimezone(timezone) {
   }
 }
 
-function cadenceHeading(cadence) {
+function resolveOwnerLabel(ownerName) {
+  const clean = typeof ownerName === "string" ? ownerName.trim() : "";
+  if (!clean || clean.toLowerCase() === "the owner") return null;
+  return clean;
+}
+
+function ownerPossessive(owner) {
+  if (!owner) return "your";
+  return owner.endsWith("s") ? `${owner}'` : `${owner}'s`;
+}
+
+function cadenceHeading(cadence, owner = null) {
   const clean = String(cadence ?? "live").trim().toLowerCase();
+  const target = owner ?? "the owner";
   switch (clean) {
     case "morning":
-      return "Morning Portfolio Brief — kick off Spencer's day with crisp decisions, overnight wins, and full visibility across every pinned project.";
+      return `Morning Portfolio Brief — kick off ${ownerPossessive(owner)} day with crisp decisions, overnight wins, and full visibility across every pinned project.`;
     case "midday":
       return "Midday Portfolio Brief — surface midday decisions blocking afternoon execution, what moved since morning, and every pinned project's pulse.";
     case "evening":
       return "Evening Portfolio Brief — wrap up what shipped today, flag decisions needed before tomorrow, and account for every pinned project.";
     default:
-      return "Live Chief-of-Staff Portfolio Brief — give Spencer an instant, human executive read across every pinned and active project right now.";
+      return `Live Chief-of-Staff Portfolio Brief — give ${target} an instant, human executive read across every pinned and active project right now.`;
   }
 }
 
@@ -118,8 +130,12 @@ export function buildChiefOfStaffBriefPrompt({
   cadence = "live",
   summary = null,
   pinnedProjects = [],
-  totalProjects = null
+  totalProjects = null,
+  ownerName = null
 } = {}) {
+  const owner = resolveOwnerLabel(ownerName);
+  const ownerTarget = owner ?? "the owner";
+  const ownerApprovalPhrase = owner ? `${ownerPossessive(owner)} explicit owner approval` : "explicit owner approval";
   const pinnedList = Array.isArray(pinnedProjects)
     ? pinnedProjects.map((p) => String(p ?? "").trim()).filter(Boolean)
     : [];
@@ -132,7 +148,7 @@ export function buildChiefOfStaffBriefPrompt({
     const parts = [];
     if (Number.isFinite(Number(summary.pinnedProjects))) parts.push(`${summary.pinnedProjects} pinned projects`);
     if (Number.isFinite(Number(summary.totalProjects))) parts.push(`${summary.totalProjects} total projects`);
-    if (Number.isFinite(Number(summary.needsHumanDecisionCount))) parts.push(`${summary.needsHumanDecisionCount} waiting on Spencer`);
+    if (Number.isFinite(Number(summary.needsHumanDecisionCount))) parts.push(`${summary.needsHumanDecisionCount} waiting on ${owner ?? "you"}`);
     if (Number.isFinite(Number(summary.autoUnblockingCount))) parts.push(`${summary.autoUnblockingCount} auto-unblocking`);
     if (Number.isFinite(Number(summary.shippedLast24hCount))) parts.push(`${summary.shippedLast24hCount} shipped in last 24h`);
     if (parts.length > 0) {
@@ -148,24 +164,24 @@ export function buildChiefOfStaffBriefPrompt({
   }
 
   return [
-    cadenceHeading(cadence),
+    cadenceHeading(cadence, owner),
     ...(snapshotLines.length > 0 ? ["", ...snapshotLines] : []),
     "",
     "### Role & Voice (Non-Negotiable)",
-    "- Talk like a sharp **human Chief of Staff** briefing Spencer over coffee — never robotic audit jargon or ticket-dump prose.",
+    `- Talk like a sharp **human Chief of Staff** briefing ${ownerTarget} over coffee — never robotic audit jargon or ticket-dump prose.`,
     "- **BANNED phrases & anti-patterns:** NEVER write \"Evidence gap\", bare \"Review PR #X\" without explaining what the PR changes in plain English, or vague bullets like \"Make decision on ads\" without naming WHICH ad/campaign/feature, WHAT changed, and WHY it matters.",
     "- **Full Portfolio Coverage:** Call `fleet_portfolio` with `limit: 100` FIRST so you have ALL pinned and active projects, `shippedLast24h` merged PRs, full structured `decisionView` records, clickable `evidenceUrls`, and `recentMedia`. **Never stop at 6 projects** or summarize only the top few threads.",
     "",
     "### Required 4-Section Structure",
     "",
     "#### 1. Needs Your Call Right Now",
-    "List every real human decision waiting on Spencer (open questions, orphaned needs-human asks, and owner-only blockers). For EACH item include:",
+    `List every real human decision waiting on ${ownerTarget} (open questions, orphaned needs-human asks, and owner-only blockers). For EACH item include:`,
     "- **What this is & why it matters** in plain English (customer, revenue, user, or milestone impact).",
     "- **What changed / exact specifics** — name the exact ad creative/budget, feature/UI change, PR summary, or customer/amount (never just a PR number).",
     "- **Options + My Recommendation (and why)** — concrete options with consequences and your clear pick.",
     "- **Clickable links** — live site, Vercel preview, or GitHub PR URL from `evidenceUrls` / `decisionView.evidence`.",
-    "- **Inline visuals when visual/UI/ad/website review is involved** — embed `![Before: ...](/api/media/...)` and `![After: ...](/api/media/...)` from `recentMedia` / `decisionView.media`, or capture a live website/preview screenshot via `fleet_screen` (`mode: \"website\"` or `mode: \"publish_image\"`) so Spencer can see it inline without leaving chat.",
-    "- **1-line reply prompt** so Spencer can reply in 3 seconds (e.g., *Reply: \"Approve Option A\" or \"Hold until Friday\"*).",
+    `- **Inline visuals when visual/UI/ad/website review is involved** — embed \`![Before: ...](/api/media/...)\` and \`![After: ...](/api/media/...)\` from \`recentMedia\` / \`decisionView.media\`, or capture a live website/preview screenshot via \`fleet_screen\` (\`mode: "website"\` or \`mode: "publish_image"\`) so ${owner ?? "you"} can see it inline without leaving chat.`,
+    `- **1-line reply prompt** so ${owner ?? "you"} can reply in 3 seconds (e.g., *Reply: "Approve Option A" or "Hold until Friday"*).`,
     "",
     "#### 2. What Shipped & Moved in the Last 24h",
     "- Summarize plain-English wins and merged PRs from `shippedLast24h` with clickable PR links — explain the actual user/business progress, never raw git SHAs or commit hashes.",
@@ -176,10 +192,10 @@ export function buildChiefOfStaffBriefPrompt({
     "",
     "#### 4. Handling Automatically For You",
     "- Give a short 2–3 line reassurance summarizing CI failures, model/provider failovers, and stalled sessions the Supervisor is already unblocking autonomously.",
-    "- NEVER dump raw CI logs or transient auto-retrying failures onto Spencer unless they genuinely require a human decision.",
+    `- NEVER dump raw CI logs or transient auto-retrying failures onto ${ownerTarget} unless they genuinely require a human decision.`,
     "",
     "### Hard Red Lines (Strict)",
-    "- NEVER merge PRs, deploy to production, touch/modify customer data, send external messages/emails, or spend money without Spencer's explicit owner approval."
+    `- NEVER merge PRs, deploy to production, touch/modify customer data, send external messages/emails, or spend money without ${ownerApprovalPhrase}.`
   ].join("\n");
 }
 
@@ -200,6 +216,7 @@ export function getBriefScheduleConfig(cronScheduler, { timezone } = {}) {
     }
   }
 
+  const provisioned = bestBySlot.size > 0;
   const slots = BRIEF_SLOTS.map((def) => {
     const matched = bestBySlot.get(def.id)?.job ?? null;
     const canonicalId = CANONICAL_BRIEF_JOB_IDS[def.id];
@@ -207,7 +224,8 @@ export function getBriefScheduleConfig(cronScheduler, { timezone } = {}) {
       id: def.id,
       label: def.label,
       dailyAt: matched?.dailyAt ?? def.dailyAt,
-      enabled: matched ? matched.enabled !== false : def.enabled,
+      suggestedDailyAt: def.dailyAt,
+      enabled: matched ? matched.enabled !== false : false,
       jobId: matched?.id ?? canonicalId,
       lastRunAt: matched?.lastRunAt ?? null,
       lastRunStatus: matched?.lastRunStatus ?? null,
@@ -216,7 +234,8 @@ export function getBriefScheduleConfig(cronScheduler, { timezone } = {}) {
   });
 
   return {
-    enabled: slots.some((slot) => slot.enabled),
+    enabled: provisioned && slots.some((slot) => slot.enabled),
+    provisioned,
     timezone: resolveTimezone(timezone),
     slots
   };
@@ -265,7 +284,8 @@ export function upsertBriefScheduleConfig(
     channel = "local",
     target = "supervisor",
     sessionId = "devices:supervisor:main",
-    timezone
+    timezone,
+    ownerName = null
   } = {}
 ) {
   if (!cronScheduler || typeof cronScheduler.listJobs !== "function" || typeof cronScheduler.addJob !== "function") {
@@ -338,7 +358,7 @@ export function upsertBriefScheduleConfig(
       }
     }
 
-    const prompt = buildChiefOfStaffBriefPrompt({ cadence: def.id });
+    const prompt = buildChiefOfStaffBriefPrompt({ cadence: def.id, ownerName });
     const existingInput = primaryExisting?.input && typeof primaryExisting.input === "object"
       ? primaryExisting.input
       : {};
@@ -407,7 +427,8 @@ export function triggerBriefNow(
     channel = "local",
     target = "supervisor",
     sessionId = "devices:supervisor:main",
-    timezone
+    timezone,
+    ownerName = null
   } = {}
 ) {
   if (!cronScheduler || typeof cronScheduler.listJobs !== "function") {
@@ -421,7 +442,7 @@ export function triggerBriefNow(
   const canonicalId = CANONICAL_BRIEF_JOB_IDS[normalizedSlot];
   let job = cronScheduler.listJobs().find((j) => j.id === canonicalId) ?? null;
   if (!job) {
-    upsertBriefScheduleConfig(cronScheduler, {}, { channel, target, sessionId, timezone });
+    upsertBriefScheduleConfig(cronScheduler, {}, { channel, target, sessionId, timezone, ownerName });
     job = cronScheduler.listJobs().find((j) => j.id === canonicalId) ?? null;
   }
   if (!job) {

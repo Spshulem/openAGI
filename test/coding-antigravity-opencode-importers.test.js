@@ -112,9 +112,9 @@ function createOpencodeDb(dbPath, { projects = [], sessions = [], messages = [],
   });
 }
 
-test("SUPPORTED_SOURCES exposes all 6 harnesses by default", () => {
-  assert.deepEqual([...SUPPORTED_SOURCES], ["paseo", "codex", "claude", "conductor", "antigravity", "opencode"]);
-  assert.equal(SUPPORTED_SOURCES.length, 6);
+test("SUPPORTED_SOURCES exposes all 7 harnesses by default", () => {
+  assert.deepEqual([...SUPPORTED_SOURCES], ["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"]);
+  assert.equal(SUPPORTED_SOURCES.length, 7);
 });
 
 test("Antigravity importer reads transcript.jsonl + metadata + summary DB, strips secrets, resumes watermarks, and dedups Paseo-hosted Antigravity agents", async (t) => {

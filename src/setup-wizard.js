@@ -42,6 +42,8 @@ const WIZARD_FIELDS = [
   "OPENAGI_ALLOW_INSECURE_NODE_RELAY",
   "OPENAGI_PUBLIC_URL",
   "OPENAGI_DAILY_USD_LIMIT", "OPENAGI_TIMEZONE",
+  "OPENAGI_OWNER_NAME",
+  "OPENAGI_FLEET_SUPERVISOR", "OPENAGI_FLEET_PASEO",
   "OPENAGI_FLEET_MODE", "OPENAGI_SUPERVISOR_AUTO_APPROVE",
   "OPENAGI_SUPERVISOR_AUTO_SLICES", "OPENAGI_SUPERVISOR_CADENCE", "OPENAGI_SUPERVISOR_NUDGES",
   "OPENAGI_WORD_OF_MODEL",
@@ -54,14 +56,22 @@ const WIZARD_FIELDS = [
   ...MCP_CATALOG.filter((e) => e.apiKeyEnvVar).map((e) => e.apiKeyEnvVar)
 ];
 
-export function isFirstRun() {
-  // Considered a first run if both:
-  //   - no provider API key or local model in env
-  //   - no auth token in env
+const CONFIGURED_NON_KEY_PROVIDERS = new Set(["claude-cli", "codex-cli", "chatgpt", "local", "on-device"]);
+
+export function isFirstRun(env = process.env) {
+  // Considered a first run if neither a configured provider (API key, local
+  // model, or explicit subscription/local/on-device provider choice) nor an
+  // auth token exists in env.
   // (We don't use the .env file directly here because env-loading already
   // happened at boot; the wizard saves to .env so subsequent boots have it.)
-  const hasProvider = Boolean(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || process.env.OPENAGI_LOCAL_MODEL?.trim());
-  const hasAuth = Boolean(process.env.OPENAGI_AUTH_TOKEN);
+  const provider = String(env?.OPENAGI_PROVIDER ?? "").trim().toLowerCase();
+  const hasProvider = Boolean(
+    String(env?.ANTHROPIC_API_KEY ?? "").trim()
+    || String(env?.OPENAI_API_KEY ?? "").trim()
+    || String(env?.OPENAGI_LOCAL_MODEL ?? "").trim()
+    || CONFIGURED_NON_KEY_PROVIDERS.has(provider)
+  );
+  const hasAuth = Boolean(String(env?.OPENAGI_AUTH_TOKEN ?? "").trim());
   return !hasProvider && !hasAuth;
 }
 
@@ -282,6 +292,9 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
         <label class="opt"><input type="radio" name="OPENAGI_PROVIDER" value="anthropic" ${providerChecked("anthropic")}> Anthropic · Claude Sonnet 4.6</label>
         <label class="opt"><input type="radio" name="OPENAGI_PROVIDER" value="openai" ${providerChecked("openai")}> OpenAI · API key (GPT-5)</label>
         <label class="opt"><input type="radio" name="OPENAGI_PROVIDER" value="chatgpt" ${providerChecked("chatgpt")}> ChatGPT · your Plus or Pro plan, no API key</label>
+        <label class="opt"><input type="radio" name="OPENAGI_PROVIDER" value="claude-cli" ${providerChecked("claude-cli")}> Claude Code CLI · your Claude subscription ($0 API key)</label>
+        <label class="opt"><input type="radio" name="OPENAGI_PROVIDER" value="codex-cli" ${providerChecked("codex-cli")}> Codex CLI · your ChatGPT/Codex subscription ($0 API key)</label>
+        <label class="opt"><input type="radio" name="OPENAGI_PROVIDER" value="local" ${providerChecked("local")}> Local model · Ollama, LM Studio, or compatible server</label>
       </div>
 
       <h3 style="margin-top:14px;">Sign in with ChatGPT</h3>

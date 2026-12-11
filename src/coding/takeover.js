@@ -62,6 +62,11 @@ export function extractNativeSessionId(chat, provider = null) {
   const bindingNative = cleanNativeHandle(chat.executionBinding?.nativeSessionId, normProv);
   if (bindingNative) return bindingNative;
 
+  if (normProv && normalizeDirectProvider(chat.executionBinding?.runner) === normProv && chat.executionBinding?.externalRef) {
+    const bindingExt = cleanNativeHandle(chat.executionBinding.externalRef, normProv);
+    if (bindingExt) return bindingExt;
+  }
+
   const provList = Array.isArray(chat.provenance) ? chat.provenance : [];
   if (normProv) {
     const matching = provList.find((p) => {
@@ -230,6 +235,16 @@ function isPaseoOriginatedChat(chat) {
   return Array.isArray(chat.provenance) && chat.provenance.some((p) => p?.sourceKind === "paseo");
 }
 
+function isStandaloneTakeoverCandidate(chat) {
+  if (!chat || typeof chat !== "object" || chat.archivedAt) return false;
+  const provider = normalizeDirectProvider(
+    chat.executionBinding?.provider ?? chat.metadata?.provider ?? chat.provider
+  );
+  if (!provider) return false;
+  return chat.executionState === "verified_resumable"
+    || chat.executionState === "direct_owned";
+}
+
 function hostMatches(chatHost, targetHost, localHostNodeId) {
   const c = String(chatHost || "local").trim();
   const t = String(targetHost || "local").trim();
@@ -303,6 +318,7 @@ export function batchPaseoTakeover({
   localHostNodeId = "local",
   includeSchedules = true,
   enableDirectRunner = true,
+  includeStandalone = false,
   isDirectory = DEFAULT_IS_DIRECTORY
 } = {}) {
   if (!store) throw new DirectRunnerError("store_required", 503, "CodingStore is required for batch takeover.");
@@ -320,6 +336,7 @@ export function batchPaseoTakeover({
     : store.listChats({ includeArchived: false, limit: 5000 });
 
   let promoted = 0;
+  let promotedStandalone = 0;
   let alreadyDirect = 0;
   let skipped = 0;
   let queuesMigrated = 0;
@@ -327,7 +344,8 @@ export function batchPaseoTakeover({
   const promotedChatIds = [];
 
   for (const chat of allChats) {
-    if (!isPaseoOriginatedChat(chat)) continue;
+    const isPaseo = isPaseoOriginatedChat(chat);
+    if (!isPaseo && !(includeStandalone === true && isStandaloneTakeoverCandidate(chat))) continue;
     const chatHost = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
     if (!hostMatches(chatHost, targetHost, localHostNodeId)) continue;
 
@@ -348,6 +366,7 @@ export function batchPaseoTakeover({
         alreadyDirect += 1;
       } else {
         promoted += 1;
+        if (!isPaseo) promotedStandalone += 1;
         promotedChatIds.push(chat.chatId);
         queuesMigrated += migrateChatPendingPrompts({
           chat: res.chat,
@@ -382,6 +401,7 @@ export function batchPaseoTakeover({
     hostNodeId: targetHost,
     directRunnerEnabled,
     promoted,
+    ...(includeStandalone === true ? { promotedStandalone } : {}),
     alreadyDirect,
     skipped,
     skippedReasons,
@@ -390,6 +410,13 @@ export function batchPaseoTakeover({
     suppressedPaseoRefs: refs.externalRefs.size,
     promotedChatIds
   };
+}
+
+export function batchNativeTakeover(options = {}) {
+  return batchPaseoTakeover({
+    ...options,
+    includeStandalone: true
+  });
 }
 
 function readPaseoDiskInventory(paseoHome) {

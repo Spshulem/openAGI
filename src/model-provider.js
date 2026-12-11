@@ -1148,6 +1148,8 @@ export function createModelProvider(options = {}) {
   // falls back to it when the network is gone.
   const mobile = options.mobile ?? isMobileProfile();
   const onDevice = () => new OnDeviceModelProvider(options.onDevice ?? {});
+  const dataDir = options.dataDir ?? env.OPENAGI_DATA_DIR;
+  const cliHomeDir = options.homeDir ?? (options.env && typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : undefined);
   const instances = new Map([
     ["anthropic", anthropic],
     ["openai", openai]
@@ -1155,10 +1157,38 @@ export function createModelProvider(options = {}) {
   const getProvider = (key) => {
     if (instances.has(key)) return instances.get(key);
     let created = null;
-    if (key === "claude-cli") created = new ClaudeCliProvider({ ...(options.claudeCli ?? {}) });
-    else if (key === "codex-cli") created = new CodexCliProvider({ ...(options.codexCli ?? {}) });
-    else if (key === "chatgpt") created = new ChatGPTPlanProvider({ ...(options.chatgpt ?? {}) });
-    else if (key === "local") created = new LocalModelProvider(options.local ?? {});
+    if (key === "claude-cli") {
+      created = new ClaudeCliProvider({
+        env,
+        ...(cliHomeDir ? { homeDir: cliHomeDir } : {}),
+        ...(options.claudeCli ?? {})
+      });
+    } else if (key === "codex-cli") {
+      created = new CodexCliProvider({
+        env,
+        ...(cliHomeDir ? { homeDir: cliHomeDir } : {}),
+        ...(options.codexCli ?? {})
+      });
+    } else if (key === "chatgpt") {
+      created = new ChatGPTPlanProvider({
+        env,
+        ...(dataDir ? { dataDir } : {}),
+        ...(options.chatgpt ?? {})
+      });
+    } else if (key === "local") {
+      const localEnvDefaults = options.env
+        ? {
+            model: env.OPENAGI_LOCAL_MODEL ?? "",
+            baseUrl: env.OPENAGI_LOCAL_BASE_URL ?? "http://localhost:11434/v1",
+            apiKey: env.OPENAGI_LOCAL_API_KEY ?? ""
+          }
+        : {};
+      created = new LocalModelProvider({
+        ...localEnvDefaults,
+        env,
+        ...(options.local ?? {})
+      });
+    }
     if (created) instances.set(key, created);
     return created;
   };
@@ -1200,13 +1230,27 @@ export function createModelProvider(options = {}) {
   if (preference === "chatgpt" && chatgpt.isConfigured()) return cloud(chatgpt, "chatgpt");
 
   // auto: anthropic first if configured, then openai, then ChatGPT sign-in,
-  // then on-device on a phone, then a configured local server, then deterministic.
+  // then on-device on a phone, then a configured local server, then signed-in
+  // local Claude Code / Codex CLI subscriptions ($0 API key), then deterministic.
   if (anthropic.isConfigured()) return cloud(anthropic, "anthropic");
   if (openai.isConfigured()) return cloud(openai, "openai");
   if (chatgpt.isConfigured()) return cloud(chatgpt, "chatgpt");
   if (mobile) return onDevice();
   const local = getProvider("local");
   if (local.isConfigured()) return local;
+  const inTest = Boolean(process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === "test");
+  const hasExplicitCliIsolation = Boolean(
+    options.claudeCli
+    || options.codexCli
+    || options.homeDir
+    || (options.env && (options.env.HOME || options.env.CLAUDE_CONFIG_DIR || options.env.CODEX_HOME || options.env.CCODEX_HOME))
+  );
+  if (!inTest || hasExplicitCliIsolation) {
+    const claudeCli = getProvider("claude-cli");
+    if (claudeCli.isConfigured()) return cloud(claudeCli, "claude-cli");
+    const codexCli = getProvider("codex-cli");
+    if (codexCli.isConfigured()) return cloud(codexCli, "codex-cli");
+  }
   return new DeterministicModelProvider();
 }
 

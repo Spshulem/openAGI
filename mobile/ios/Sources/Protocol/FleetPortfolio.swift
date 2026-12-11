@@ -1804,3 +1804,74 @@ public struct SupervisorReasoningEffortState: Codable, Sendable, Equatable {
         }
     }
 }
+
+// MARK: - Day-1 Customer Bootstrap (POST /fleet/api/bootstrap)
+
+public struct DayOneBootstrapResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var discoveredRepos: Int
+    public var addedProjects: Int
+    public var pinnedCount: Int
+    public var goalsSeeded: Int
+    public var briefScheduleEnabled: Bool
+    public var directRunnerEnabled: Bool
+
+    public init(
+        ok: Bool = true,
+        discoveredRepos: Int = 0,
+        addedProjects: Int = 0,
+        pinnedCount: Int = 0,
+        goalsSeeded: Int = 0,
+        briefScheduleEnabled: Bool = false,
+        directRunnerEnabled: Bool = false
+    ) {
+        self.ok = ok
+        self.discoveredRepos = discoveredRepos
+        self.addedProjects = addedProjects
+        self.pinnedCount = pinnedCount
+        self.goalsSeeded = goalsSeeded
+        self.briefScheduleEnabled = briefScheduleEnabled
+        self.directRunnerEnabled = directRunnerEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, discoveredRepos, addedProjects, pinnedCount, goalsSeeded, briefScheduleEnabled, directRunnerEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, .ok) ?? false
+        discoveredRepos = c.lenient(Int.self, .discoveredRepos) ?? 0
+        addedProjects = c.lenient(Int.self, .addedProjects) ?? 0
+        pinnedCount = c.lenient(Int.self, .pinnedCount) ?? 0
+        goalsSeeded = c.lenient(Int.self, .goalsSeeded) ?? 0
+        briefScheduleEnabled = c.lenient(Bool.self, .briefScheduleEnabled) ?? false
+        directRunnerEnabled = c.lenient(Bool.self, .directRunnerEnabled) ?? false
+    }
+
+    public var summaryLine: String {
+        let repoWord = discoveredRepos == 1 ? "repo" : "repos"
+        let projectWord = pinnedCount == 1 ? "project" : "projects"
+        let goalWord = goalsSeeded == 1 ? "goal" : "goals"
+        var parts = [
+            "Mapped \(discoveredRepos) \(repoWord)",
+            "Pinned \(pinnedCount) \(projectWord)",
+            "Seeded \(goalsSeeded) \(goalWord)"
+        ]
+        if briefScheduleEnabled {
+            parts.append("3×/day Briefs scheduled")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public static func needsBootstrap(
+        fleetEnabled: Bool?,
+        projectCount: Int?,
+        fleetUnconfiguredError: Bool = false
+    ) -> Bool {
+        if fleetUnconfiguredError { return true }
+        if fleetEnabled == false { return true }
+        if let projectCount, projectCount == 0 { return true }
+        return false
+    }
+}

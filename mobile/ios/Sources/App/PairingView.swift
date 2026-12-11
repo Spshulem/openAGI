@@ -14,6 +14,12 @@ struct PairingView: View {
     @State private var isPairing = false
     @State private var didPair = false
     @State private var pairedServerHost: String?
+    @State private var pairedClient: DaemonClient?
+    @State private var checkingHubBootstrap = false
+    @State private var hubNeedsBootstrap = false
+    @State private var isBootstrappingHub = false
+    @State private var bootstrapResult: DayOneBootstrapResult?
+    @State private var bootstrapError: String?
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var requestingNotifications = false
     @State private var errorHeadline: String?
@@ -85,6 +91,108 @@ struct PairingView: View {
                     Text("Your iPhone is now synced with your OpenAGI 1.2 hub.")
                         .font(Theme.Typography.secondary)
                         .foregroundStyle(Theme.muted)
+                }
+
+                if let result = bootstrapResult {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                            Text("Supervisor Bootstrapped")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            Spacer()
+                            Text("Ready")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Theme.live.opacity(0.14), in: Capsule())
+                        }
+                        Text(result.summaryLine)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if result.directRunnerEnabled || result.addedProjects > 0 {
+                            Text(
+                                [
+                                    result.addedProjects > 0 ? "\(result.addedProjects) project\(result.addedProjects == 1 ? "" : "s") added" : nil,
+                                    result.directRunnerEnabled ? "Local direct runner enabled" : nil
+                                ]
+                                .compactMap { $0 }
+                                .joined(separator: " · ")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.live.opacity(0.4), lineWidth: 1)
+                    )
+                    .accessibilityIdentifier("pairing-bootstrap-complete")
+                } else if hubNeedsBootstrap {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                            Text("Set Up Projects & Supervisor")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            Spacer()
+                            Text("1-Tap")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Theme.live.opacity(0.14), in: Capsule())
+                        }
+                        Text("Your paired Mac Hub doesn't have any mapped projects yet. Scan local git repos, pin active projects, seed starter goals, and turn on 3×/day Chief-of-Staff briefs right from your iPhone.")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let bootstrapError, !bootstrapError.isEmpty {
+                            Text(bootstrapError)
+                                .font(.caption)
+                                .foregroundStyle(Theme.alert)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button {
+                            Task { await runPairedHubBootstrap() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isBootstrappingHub { ProgressView().controlSize(.small) }
+                                Label(
+                                    isBootstrappingHub ? "Mapping Projects…" : "Map Projects & Start Supervisor",
+                                    systemImage: "folder.badge.plus"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isBootstrappingHub)
+                        .accessibilityIdentifier("pairing-run-bootstrap")
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                            .strokeBorder(Theme.live.opacity(0.35), lineWidth: 1)
+                    )
+                } else if checkingHubBootstrap {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking paired Mac Hub projects…")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -173,6 +281,68 @@ struct PairingView: View {
         .task {
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             notificationStatus = settings.authorizationStatus
+            await checkPairedHubBootstrapStatus()
+        }
+    }
+
+    private func resolvePairedClient() -> DaemonClient? {
+        if let pairedClient { return pairedClient }
+        guard let credentials = Credentials.load() else { return nil }
+        let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token)
+        pairedClient = client
+        return client
+    }
+
+    private func checkPairedHubBootstrapStatus() async {
+        guard bootstrapResult == nil, !checkingHubBootstrap else { return }
+        guard let client = resolvePairedClient() else { return }
+        checkingHubBootstrap = true
+        defer { checkingHubBootstrap = false }
+
+        var fleetEnabled: Bool? = nil
+        var fleetUnconfiguredError = false
+        do {
+            let state = try await client.fleetState()
+            fleetEnabled = state.enabled
+        } catch DaemonError.notFound {
+            fleetUnconfiguredError = true
+        } catch DaemonError.server(let code, _) where code == 503 {
+            fleetUnconfiguredError = true
+        } catch {
+            // Non-fatal; fall through to portfolio probe.
+        }
+
+        var projectCount: Int? = nil
+        do {
+            let portfolio = try await client.fleetPortfolio()
+            projectCount = portfolio.projects.count
+        } catch DaemonError.notFound {
+            fleetUnconfiguredError = true
+        } catch DaemonError.server(let code, _) where code == 503 {
+            fleetUnconfiguredError = true
+        } catch {
+            // Non-fatal if offline or older hub.
+        }
+
+        hubNeedsBootstrap = DayOneBootstrapResult.needsBootstrap(
+            fleetEnabled: fleetEnabled,
+            projectCount: projectCount,
+            fleetUnconfiguredError: fleetUnconfiguredError
+        )
+    }
+
+    private func runPairedHubBootstrap() async {
+        guard !isBootstrappingHub, let client = resolvePairedClient() else { return }
+        isBootstrappingHub = true
+        bootstrapError = nil
+        defer { isBootstrappingHub = false }
+        do {
+            let result = try await client.runDayOneBootstrap()
+            bootstrapResult = result
+            hubNeedsBootstrap = false
+            _ = await RefreshCoordinator(client: client).refresh()
+        } catch {
+            bootstrapError = error.localizedDescription
         }
     }
 
@@ -475,6 +645,7 @@ struct PairingView: View {
             // by the time the tab bar appears; failure here is not fatal to
             // pairing itself, so it's not surfaced as a pairing error.
             let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token)
+            pairedClient = client
             _ = try? await client.updateModelSettings(ModelSettingsUpdate(wordOfModel: WordOfModelPreference.isEnabled))
             _ = await RefreshCoordinator(client: client).refresh()
             pairedServerHost = credentials.server.host ?? credentials.server.absoluteString

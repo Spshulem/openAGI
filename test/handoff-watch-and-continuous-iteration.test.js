@@ -182,7 +182,7 @@ test("formatCharterHeaderForWorker and buildStrategicIterationPrompt stay ground
     kind: "continuous_iteration"
   });
   assert.match(iterPrompt, /^\[OpenAGI supervisor\]/);
-  assert.match(iterPrompt, /\(1\) Tested, \(2\) Shipped, \(3\) Metric delta \(up\/down\), \(4\) Next iteration or exact decision for Spencer/);
+  assert.match(iterPrompt, /\(1\) Tested, \(2\) Shipped, \(3\) Metric delta \(up\/down\), \(4\) Next iteration or exact decision for the owner/);
   assert.match(iterPrompt, /Approval gates/i);
 
   const blockerPrompt = buildStrategicIterationPrompt({

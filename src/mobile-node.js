@@ -237,7 +237,9 @@ const PATTERNS = [
   // 3x/day Chief-of-Staff brief schedule read, update, and manual run.
   { method: "GET", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ },
   { method: "PUT", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ },
-  { method: "POST", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ }
+  { method: "POST", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ },
+  // 1-click Day-1 customer bootstrap (repo discovery, auto-pin, starter goals, brief schedule).
+  { method: "POST", re: /^\/fleet\/api\/bootstrap$/ }
 ];
 
 export function isMobileRouteAllowed(method, pathname) {

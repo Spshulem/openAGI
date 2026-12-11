@@ -12,7 +12,76 @@
 
 import { clampText, isSelfThread, parsePaseoThreadKey, redactSecrets, SUPERVISOR_PREFIX } from "./contracts.js";
 import { resolveCloseoutChecklist } from "./preferences.js";
+import { listCodingFleetThreads } from "./sources/coding.js";
 import { stripAgentInternalMarkup } from "./sources/paseo.js";
+
+export function parseCodingThreadKey(key) {
+  const raw = String(key ?? "").trim();
+  if (!raw.startsWith("coding:")) return null;
+  const chatId = raw.slice("coding:".length).trim();
+  if (!chatId) return null;
+  return { chatId };
+}
+
+function resolveCodingStore(supervisor, explicitCodingStore = null) {
+  return explicitCodingStore
+    ?? supervisor?.deps?.codingStore
+    ?? supervisor?.codingStore
+    ?? supervisor?.runtime?.codingStore
+    ?? supervisor?.runtime?.getCodingStore?.()
+    ?? null;
+}
+
+function isSupportedCleanupKey(key, codingStore = null) {
+  if (parsePaseoThreadKey(key)) return true;
+  return Boolean(parseCodingThreadKey(key) && codingStore && typeof codingStore.getChat === "function");
+}
+
+function resolveActiveCodingTurnIds(supervisor) {
+  const directRunner = supervisor?.deps?.directRunner
+    ?? supervisor?.codingDirectRunner
+    ?? supervisor?.runtime?.getCodingDirectRunner?.()
+    ?? null;
+  const ids = directRunner?.status?.()?.activeTurnChatIds
+    ?? (directRunner?.activeTurns instanceof Map ? [...directRunner.activeTurns.keys()] : []);
+  return new Set(Array.isArray(ids) ? ids : []);
+}
+
+function readCodingSessionLive(codingStore, chatId, { activeTurnChatIds = new Set(), limit = 12 } = {}) {
+  if (!codingStore || typeof codingStore.getChat !== "function" || !chatId) {
+    return { exists: false, chat: null, messages: [], agentStatus: "unknown", archived: false, live: false, fresh: false };
+  }
+  const chat = codingStore.getChat(chatId);
+  if (!chat) {
+    return { exists: false, chat: null, messages: [], agentStatus: "unknown", archived: false, live: false, fresh: false };
+  }
+  const rawEvents = typeof codingStore.readEvents === "function"
+    ? (codingStore.readEvents(chatId, { limit })?.events ?? [])
+    : [];
+  const messages = [];
+  for (const ev of rawEvents) {
+    if (!ev || ev.type !== "message" || typeof ev.text !== "string") continue;
+    messages.push({
+      role: ev.role ?? "assistant",
+      text: ev.text,
+      at: ev.ts ?? ev.at ?? null
+    });
+  }
+  const archived = Boolean(chat.archivedAt);
+  const isRunning = activeTurnChatIds.has(chatId) || String(chat.status ?? "").toLowerCase() === "running";
+  const agentStatus = archived
+    ? "archived"
+    : (isRunning ? "running" : (String(chat.status ?? "idle").toLowerCase() || "idle"));
+  return {
+    exists: true,
+    chat,
+    messages,
+    agentStatus,
+    archived,
+    live: true,
+    fresh: true
+  };
+}
 
 const MIN_MS = 60_000;
 const CLOSEOUT_ACTIVITY_SKEW_MS = 10_000;
@@ -126,7 +195,7 @@ export function isSupervisorCreatedThread(thread, store = null) {
   return false;
 }
 
-function collectKnownThreads(supervisor) {
+function collectKnownThreads(supervisor, codingStore = null) {
   const byKey = new Map();
   const snapThreads = supervisor?.store?.snapshot?.threads
     ?? supervisor?.getState?.()?.snapshot?.threads
@@ -139,6 +208,29 @@ function collectKnownThreads(supervisor) {
   }
   for (const [key, thread] of supervisor?.lastThreads ?? []) {
     if (key && thread) byKey.set(key, { ...(byKey.get(key) ?? {}), ...thread });
+  }
+  const effectiveCodingStore = resolveCodingStore(supervisor, codingStore);
+  if (effectiveCodingStore) {
+    const activeTurnChatIds = resolveActiveCodingTurnIds(supervisor);
+    const codingThreads = listCodingFleetThreads(effectiveCodingStore, {
+      includeArchived: true,
+      activeTurnChatIds
+    });
+    for (const ct of codingThreads) {
+      if (!ct?.key) continue;
+      const existing = byKey.get(ct.key);
+      if (existing) {
+        const mergedPrRefs = [...new Set([...(existing.prRefs ?? []), ...(ct.prRefs ?? [])])];
+        byKey.set(ct.key, {
+          ...existing,
+          ...ct,
+          prRefs: mergedPrRefs,
+          meta: { ...(existing.meta ?? {}), ...(ct.meta ?? {}) }
+        });
+      } else {
+        byKey.set(ct.key, ct);
+      }
+    }
   }
   return byKey;
 }
@@ -182,7 +274,8 @@ function normalizedAgentStatus(thread) {
   if (!thread) return "unknown";
   if (thread.archived || thread.state === "archived") return "archived";
   const raw = String(thread.agentStatus ?? thread.state ?? "unknown").trim().toLowerCase();
-  if (raw === "running" || thread.live || thread.meta?.settings?.busy === true) return "running";
+  const isCodingThread = thread.kind === "coding" || String(thread.key ?? "").startsWith("coding:");
+  if (raw === "running" || (!isCodingThread && thread.live) || thread.meta?.settings?.busy === true) return "running";
   if (raw === "waiting" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner) return "waiting";
   if (raw === "closed" || thread.meta?.paseoClosed) return "sleeping";
   if (raw === "error" || thread.error) return "error";
@@ -531,9 +624,12 @@ export async function listCleanupCandidates(
     includeOpenPrs = false,
     minIdleMinutes = 10,
     limit = 30,
-    refreshAwaiting = true
+    refreshAwaiting = true,
+    codingStore = null
   } = {}
 ) {
+  const effectiveCodingStore = resolveCodingStore(supervisor, codingStore);
+  const activeTurnChatIds = resolveActiveCodingTurnIds(supervisor);
   const nowMs = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
   const prefs = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
   const cleanupPrefs = prefs?.sessionCleanup ?? { suggestCleanup: true, closeoutChecks: [], replaceDefaultChecks: false };
@@ -543,23 +639,35 @@ export async function listCleanupCandidates(
   const safeMinIdle = Number.isFinite(Number(minIdleMinutes)) ? Math.max(0, Number(minIdleMinutes)) : 10;
   const projectNeedle = typeof project === "string" && project.trim() ? project.trim().toLowerCase() : null;
 
-  const byKey = collectKnownThreads(supervisor);
+  const byKey = collectKnownThreads(supervisor, effectiveCodingStore);
   const prsByRef = prMapFromSupervisor(supervisor);
 
   // Hydrate fresh transcripts for a bounded subset of awaiting_reply /
   // ready_to_archive chats so fresh close-out replies AND post-verification
   // activity are detected immediately between background ticks.
   const hydratedMessagesByKey = new Map();
-  if (refreshAwaiting && typeof supervisor?.readChatTranscript === "function") {
+  if (refreshAwaiting) {
     const hydrateKeys = [];
     for (const [key, thread] of byKey.entries()) {
-      if (!parsePaseoThreadKey(key) || thread.archived || isProtectedSelfThread(thread, supervisor)) continue;
+      if (!isSupportedCleanupKey(key, effectiveCodingStore) || thread.archived || isProtectedSelfThread(thread, supervisor)) continue;
       const rec = supervisor?.store?.closeoutStatus?.(key);
       if (rec?.status === "awaiting_reply" || rec?.status === "ready_to_archive") hydrateKeys.push(key);
       if (hydrateKeys.length >= CLOSEOUT_HYDRATE_LIMIT) break;
     }
     await Promise.all(
       hydrateKeys.map(async (key) => {
+        const codingParsed = parseCodingThreadKey(key);
+        if (codingParsed && effectiveCodingStore) {
+          try {
+            const live = readCodingSessionLive(effectiveCodingStore, codingParsed.chatId, { activeTurnChatIds, limit: 12 });
+            if (live.exists) {
+              hydratedMessagesByKey.set(key, live.messages);
+              byKey.set(key, mergeHydratedThread(byKey.get(key), null, live, key));
+            }
+          } catch { /* best-effort live check */ }
+          return;
+        }
+        if (typeof supervisor?.readChatTranscript !== "function") return;
         try {
           const transcript = await supervisor.readChatTranscript({ key, limit: 8 });
           if (Array.isArray(transcript?.messages)) {
@@ -576,7 +684,7 @@ export async function listCleanupCandidates(
 
   const rows = [];
   for (const [key, thread] of byKey.entries()) {
-    if (!parsePaseoThreadKey(key)) continue;
+    if (!isSupportedCleanupKey(key, effectiveCodingStore)) continue;
     if (thread.archived || thread.state === "archived" || thread.excluded === "paseo-migrated") continue;
     if (isProtectedSelfThread(thread, supervisor)) continue;
 
@@ -694,11 +802,12 @@ export async function listCleanupCandidates(
   };
 }
 
-export function summarizeCleanupForStatus(supervisor) {
+export function summarizeCleanupForStatus(supervisor, { codingStore = null } = {}) {
+  const effectiveCodingStore = resolveCodingStore(supervisor, codingStore);
   const prefs = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
   const cleanupPrefs = prefs?.sessionCleanup ?? { suggestCleanup: true, closeoutChecks: [], replaceDefaultChecks: false };
   const closeoutChecklist = resolveCloseoutChecklist(prefs);
-  const byKey = collectKnownThreads(supervisor);
+  const byKey = collectKnownThreads(supervisor, effectiveCodingStore);
   const prsByRef = prMapFromSupervisor(supervisor);
   const nowMs = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
 
@@ -708,7 +817,7 @@ export function summarizeCleanupForStatus(supervisor) {
   let awaitingCloseout = 0;
 
   for (const [key, thread] of byKey.entries()) {
-    if (!parsePaseoThreadKey(key)) continue;
+    if (!isSupportedCleanupKey(key, effectiveCodingStore)) continue;
     if (thread.archived || thread.state === "archived" || thread.excluded === "paseo-migrated") continue;
     if (isProtectedSelfThread(thread, supervisor)) continue;
     const status = normalizedAgentStatus(thread);
@@ -754,26 +863,46 @@ export function summarizeCleanupForStatus(supervisor) {
 
 export async function requestSessionCloseout(
   supervisor,
-  { keys = [], extraChecks = [], note = null } = {}
+  { keys = [], extraChecks = [], note = null, codingStore = null } = {}
 ) {
+  const effectiveCodingStore = resolveCodingStore(supervisor, codingStore);
+  const activeTurnChatIds = resolveActiveCodingTurnIds(supervisor);
   const uniqueKeys = [...new Set((Array.isArray(keys) ? keys : []).map((k) => String(k ?? "").trim()).filter(Boolean))];
-  if (uniqueKeys.length === 0) throw new Error("Provide at least one Paseo session key.");
+  if (uniqueKeys.length === 0) throw new Error("Provide at least one session key.");
   if (uniqueKeys.length > MAX_CLOSEOUT_BATCH) {
     throw new Error(`At most ${MAX_CLOSEOUT_BATCH} sessions may be checked per call.`);
   }
 
   const prefs = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
   const checklist = resolveCloseoutChecklist(prefs, extraChecks);
-  const byKey = collectKnownThreads(supervisor);
+  const byKey = collectKnownThreads(supervisor, effectiveCodingStore);
   const nowMs = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
   const results = [];
 
   for (const key of uniqueKeys) {
-    if (!parsePaseoThreadKey(key)) {
-      results.push({ key, ok: false, status: "unsupported", detail: "Only Paseo sessions support close-out verification and archiving." });
+    const paseoParsed = parsePaseoThreadKey(key);
+    const codingParsed = parseCodingThreadKey(key);
+    if (!paseoParsed && !(codingParsed && effectiveCodingStore && typeof effectiveCodingStore.getChat === "function")) {
+      results.push({
+        key,
+        ok: false,
+        status: "unsupported",
+        detail: codingParsed
+          ? "Native OpenAGI coding session cleanup requires codingStore."
+          : "Only Paseo and native OpenAGI coding sessions support close-out verification and archiving."
+      });
       continue;
     }
-    const thread = byKey.get(key) ?? null;
+    let thread = byKey.get(key) ?? null;
+    if (codingParsed && effectiveCodingStore) {
+      const live = readCodingSessionLive(effectiveCodingStore, codingParsed.chatId, { activeTurnChatIds, limit: 12 });
+      if (!live.exists) {
+        results.push({ key, ok: false, status: "not_found", detail: `Coding session not found: ${codingParsed.chatId}` });
+        continue;
+      }
+      thread = mergeHydratedThread(thread, null, live, key);
+      if (!thread.title && live.chat?.title) thread.title = live.chat.title;
+    }
     if (isProtectedSelfThread(thread, supervisor, key)) {
       results.push({ key, ok: false, status: "blocked_self", detail: "Cannot run close-out or archive the Supervisor's own session." });
       continue;
@@ -794,7 +923,9 @@ export async function requestSessionCloseout(
       prRefs: thread?.prRefs ?? [],
       note
     });
-    const sent = await supervisor.sendOwnerMessage(key, prompt, { queue: true, exactThread: true });
+    const sent = typeof supervisor?.sendOwnerMessage === "function"
+      ? await supervisor.sendOwnerMessage(key, prompt, { queue: true, exactThread: true })
+      : { ok: false, delivery: { status: "blocked", detail: "Supervisor message delivery is not available." } };
     const deliveryStatus = sent?.delivery?.status ?? "blocked";
     const redirected = Boolean(sent?.delivery?.redirectedFrom);
     const replacedBy = sent?.delivery?.replacedBy ?? null;
@@ -809,7 +940,7 @@ export async function requestSessionCloseout(
         kind: "session-closeout-check",
         playbook: "session-cleanup",
         threadKey: key,
-        route: sent?.delivery?.route ?? "paseo-send",
+        route: sent?.delivery?.route ?? (codingParsed ? "coding-send" : "paseo-send"),
         status: deliveryStatus,
         by: "owner",
         reason: clampText(`sent close-out checklist (${checklist.length} checks) to ${thread?.title || key}`, 240)
@@ -842,34 +973,100 @@ export async function requestSessionCloseout(
 
 export async function archiveSessions(
   supervisor,
-  { keys = [], action = "archive", force = false, requireCloseout = true, confirmed = false } = {}
+  { keys = [], action = "archive", force = false, requireCloseout = true, confirmed = false, codingStore = null } = {}
 ) {
   if (confirmed !== true) {
     return { ok: false, status: "confirmation_required", detail: "Explicit owner confirmation is required before archiving sessions." };
   }
+  const effectiveCodingStore = resolveCodingStore(supervisor, codingStore);
+  const activeTurnChatIds = resolveActiveCodingTurnIds(supervisor);
   const normAction = action === "unarchive" ? "unarchive" : "archive";
   const uniqueKeys = [...new Set((Array.isArray(keys) ? keys : []).map((k) => String(k ?? "").trim()).filter(Boolean))];
-  if (uniqueKeys.length === 0) throw new Error("Provide at least one Paseo session key.");
+  if (uniqueKeys.length === 0) throw new Error("Provide at least one session key.");
   if (uniqueKeys.length > MAX_ARCHIVE_BATCH) {
     throw new Error(`At most ${MAX_ARCHIVE_BATCH} sessions may be ${normAction}d per call.`);
   }
 
   const prefs = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
   const closeoutChecklist = resolveCloseoutChecklist(prefs);
-  const byKey = collectKnownThreads(supervisor);
+  const byKey = collectKnownThreads(supervisor, effectiveCodingStore);
   const prsByRef = prMapFromSupervisor(supervisor);
   const nowMs = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
   const results = [];
   for (const key of uniqueKeys) {
-    if (!parsePaseoThreadKey(key)) {
-      results.push({ key, ok: false, status: "unsupported", detail: "Only Paseo sessions support archiving." });
+    const paseoParsed = parsePaseoThreadKey(key);
+    const codingParsed = parseCodingThreadKey(key);
+    if (!paseoParsed && !(codingParsed && effectiveCodingStore && typeof effectiveCodingStore.getChat === "function")) {
+      results.push({
+        key,
+        ok: false,
+        status: "unsupported",
+        detail: codingParsed
+          ? "Native OpenAGI coding session archiving requires codingStore."
+          : "Only Paseo and native OpenAGI coding sessions support archiving."
+      });
       continue;
     }
     const thread = byKey.get(key) ?? null;
 
     if (normAction === "unarchive") {
+      if (codingParsed && effectiveCodingStore) {
+        const chat = effectiveCodingStore.getChat(codingParsed.chatId);
+        if (!chat) {
+          results.push({ key, ok: false, status: "not_found", detail: `Coding session not found: ${codingParsed.chatId}` });
+          continue;
+        }
+        if (typeof effectiveCodingStore.updateChat !== "function") {
+          results.push({ key, ok: false, status: "unavailable", detail: "CodingStore does not support updating chat archive state." });
+          continue;
+        }
+        effectiveCodingStore.updateChat(codingParsed.chatId, {
+          archivedAt: null,
+          status: chat.status === "archived" ? "idle" : (chat.status ?? "idle")
+        });
+        const prev = supervisor?.knownThreads?.get?.(key) ?? supervisor?.lastThreads?.get?.(key) ?? thread;
+        if (prev) {
+          const restored = { ...prev, archived: false, state: prev.state === "archived" ? "idle" : (prev.state ?? "idle"), live: true };
+          if (typeof supervisor?.recordDiscoveredThread === "function") supervisor.recordDiscoveredThread(restored);
+          else {
+            supervisor?.knownThreads?.set?.(key, restored);
+            supervisor?.lastThreads?.set?.(key, restored);
+          }
+        }
+        try { supervisor?.sessionIndex?.setArchived?.(key, false); } catch { /* best-effort */ }
+        const awItems = activeWorkItemsForThread(supervisor, key);
+        if (awItems.length > 0 && supervisor?.activeWork) {
+          let touched = false;
+          for (const item of awItems) {
+            if (item.archivedAt) {
+              item.archivedAt = null;
+              item.updatedAt = nowIso;
+              touched = true;
+            }
+          }
+          if (touched) supervisor.activeWork._save?.();
+        }
+        supervisor?.store?.clearCloseout?.(key);
+        supervisor?.store?.recordAction?.({
+          kind: "session-unarchive",
+          playbook: "session-cleanup",
+          threadKey: key,
+          status: "done",
+          by: "owner",
+          reason: clampText(`restored archived OpenAGI coding session ${chat.title || thread?.title || key}`, 240)
+        });
+        supervisor?.emitFleet?.("thread-unarchived");
+        results.push({
+          key,
+          title: (chat.title || thread?.title) ? clampText(redactSecrets(chat.title || thread.title), 100) : key,
+          ok: true,
+          status: "unarchived_session",
+          detail: "Restored archived OpenAGI coding session."
+        });
+        continue;
+      }
       if (typeof supervisor?.unarchiveThread !== "function") {
         results.push({ key, ok: false, status: "unavailable", detail: "Session restore is not available." });
         continue;
@@ -926,7 +1123,16 @@ export async function archiveSessions(
     // fails or returns stale cached fallback data.
     let effectiveThread = thread;
     let extraMessages = null;
-    if (!force && typeof supervisor?.readChatTranscript === "function") {
+    if (codingParsed && effectiveCodingStore) {
+      const live = readCodingSessionLive(effectiveCodingStore, codingParsed.chatId, { activeTurnChatIds, limit: 12 });
+      if (!live.exists) {
+        results.push({ key, ok: false, status: "not_found", detail: `Coding session not found: ${codingParsed.chatId}` });
+        continue;
+      }
+      extraMessages = live.messages;
+      effectiveThread = mergeHydratedThread(thread, null, live, key);
+      if (!effectiveThread.title && live.chat?.title) effectiveThread.title = live.chat.title;
+    } else if (!force && typeof supervisor?.readChatTranscript === "function") {
       try {
         const transcript = await supervisor.readChatTranscript({ key, limit: 8, requireLive: true });
         if (!transcript || typeof transcript !== "object" || transcript.live === false || transcript.fresh === false) {
@@ -1057,6 +1263,66 @@ export async function archiveSessions(
         });
         continue;
       }
+    }
+
+    if (codingParsed && effectiveCodingStore) {
+      if (typeof effectiveCodingStore.updateChat !== "function") {
+        results.push({ key, ok: false, status: "unavailable", detail: "CodingStore does not support updating chat archive state." });
+        continue;
+      }
+      effectiveCodingStore.updateChat(codingParsed.chatId, {
+        archivedAt: nowIso,
+        status: "archived"
+      });
+      supervisor?.store?.markCompletionReviewed?.(key, nowMs);
+      const prev = supervisor?.knownThreads?.get?.(key) ?? supervisor?.lastThreads?.get?.(key) ?? effectiveThread;
+      if (prev) {
+        const archivedThread = { ...prev, archived: true, state: "archived", live: false };
+        if (typeof supervisor?.recordDiscoveredThread === "function") supervisor.recordDiscoveredThread(archivedThread);
+        else {
+          supervisor?.knownThreads?.set?.(key, archivedThread);
+          supervisor?.lastThreads?.set?.(key, archivedThread);
+        }
+      }
+      try { supervisor?.sessionIndex?.setArchived?.(key, true); } catch { /* best-effort */ }
+      if (typeof supervisor?.store?.openQuestions === "function") {
+        for (const q of supervisor.store.openQuestions()) {
+          if (q.threadKey === key) {
+            supervisor.store.resolveQuestion?.(q.id, "session archived by owner");
+            supervisor.resolveOutreach?.(q, "archived", "acted");
+          }
+        }
+      }
+      const awItems = activeWorkItemsForThread(supervisor, key);
+      if (awItems.length > 0 && supervisor?.activeWork) {
+        let touched = false;
+        for (const item of awItems) {
+          if (!item.archivedAt) {
+            item.archivedAt = nowIso;
+            item.updatedAt = nowIso;
+            touched = true;
+          }
+        }
+        if (touched) supervisor.activeWork._save?.();
+      }
+      supervisor?.store?.recordAction?.({
+        kind: "session-archive",
+        playbook: "session-cleanup",
+        threadKey: key,
+        status: "done",
+        by: "owner",
+        reason: clampText(`archived OpenAGI coding session ${effectiveThread?.title || key}${force ? " (force)" : ""}`, 240)
+      });
+      supervisor?.emitFleet?.("thread-archived");
+      results.push({
+        key,
+        title: effectiveThread?.title ? clampText(redactSecrets(effectiveThread.title), 100) : key,
+        createdBySupervisor: isSupervisorCreatedThread(effectiveThread, supervisor?.store),
+        ok: true,
+        status: "archived_session",
+        detail: "Archived OpenAGI coding session."
+      });
+      continue;
     }
 
     if (typeof supervisor?.archiveThread !== "function") {

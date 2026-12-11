@@ -209,6 +209,15 @@ final class AppState: ObservableObject {
   // unconfigured daemon, and never showing the user ANYTHING.)
   private var offeredSetupThisLaunch = false
 
+  nonisolated static func shouldAutoShowOnboarding(
+    firstRun: Bool?,
+    alreadyOfferedThisLaunch: Bool,
+    defaults: UserDefaults = .standard
+  ) -> Bool {
+    guard firstRun == true, !alreadyOfferedThisLaunch else { return false }
+    return !defaults.bool(forKey: WorkspaceOnboardingViewModel.completedDefaultsKey)
+  }
+
   private func pollOnce() async {
     // Always probe /health on its own so we can distinguish "daemon is dead"
     // from "daemon is up but /audit is throwing".
@@ -256,11 +265,11 @@ final class AppState: ObservableObject {
         // Same for the supervisor's questions: the pill badge counts them.
         Task { await FleetConsumer.shared.refresh() }
       }
-      if h.firstRun == true && !offeredSetupThisLaunch {
+      if Self.shouldAutoShowOnboarding(firstRun: h.firstRun, alreadyOfferedThisLaunch: offeredSetupThisLaunch) {
         offeredSetupThisLaunch = true
         notify(title: "Welcome to OpenAGI", body: "Set up your look, harnesses, and model right inside OpenAGI.", path: "/")
         SupervisorWindowController.shared.showOnboarding()
-      } else if h.firstRun != true && providerSetupStatus == .needsSetup && !offeredSetupThisLaunch {
+      } else if h.firstRun != true && providerSetupStatus == .needsSetup && !offeredSetupThisLaunch && !UserDefaults.standard.bool(forKey: WorkspaceOnboardingViewModel.completedDefaultsKey) {
         // Partially-configured install (auth token saved, model key missing —
         // isFirstRun() is false but the agent can't think). Nudge once per
         // launch with a notification only; don't grab a window from someone

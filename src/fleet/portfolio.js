@@ -12,6 +12,7 @@ import { buildDecisionView } from "./decision-view.js";
 import { buildChiefOfStaffBriefPrompt } from "./brief.js";
 
 const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
+const STALE_ACTIVITY_MS = 2 * 60 * 60 * 1000;
 const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i;
 
 function classifyPortfolioMediaKind(label, url) {
@@ -738,7 +739,31 @@ function mergeUniqueMatchers(existing = [], incoming = []) {
   return out;
 }
 
-function deriveProjectStage(bucket) {
+function formatElapsedAge(isoOrMs, nowMs = Date.now()) {
+  const ts = toMs(isoOrMs);
+  if (ts === null || ts > nowMs) return null;
+  const elapsedMs = nowMs - ts;
+  if (elapsedMs < 60_000) return null;
+  const mins = Math.round(elapsedMs / 60_000);
+  if (mins < 90) return `${mins}m`;
+  const hours = elapsedMs / 3_600_000;
+  if (hours < 10) {
+    const rounded = Math.round(hours * 10) / 10;
+    return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}h`;
+  }
+  return `${Math.round(hours)}h`;
+}
+
+function isActivelyAutoRecoveringItem(item, nowMs = Date.now()) {
+  if (!item?.remediationStatus || item.remediationStatus === "needs_owner") return false;
+  const retryMs = toMs(item.nextRetryAt);
+  if (retryMs !== null && retryMs > nowMs) return true;
+  const itemMs = toMs(item.lastActivityAt);
+  if (itemMs !== null && (nowMs - itemMs) > STALE_ACTIVITY_MS) return false;
+  return true;
+}
+
+function deriveProjectStage(bucket, nowMs = Date.now()) {
   const c = bucket.counts;
   const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
   const blockedItems = Array.isArray(bucket.blockedItems) ? bucket.blockedItems : [];
@@ -746,14 +771,24 @@ function deriveProjectStage(bucket) {
   const ownerBlockedCount = blockedItems.length > 0
     ? ownerBlockedItems.length
     : (c.blocked ?? 0);
-  const autoRecoveringItems = blockedItems.filter((item) => item?.remediationStatus && item.remediationStatus !== "needs_owner");
-  const autoRecoveringCount = blockedItems.length > 0
-    ? autoRecoveringItems.length
+  const activeAutoRecoveringItems = blockedItems.filter((item) => isActivelyAutoRecoveringItem(item, nowMs));
+  const staleAutoRecoveringItems = blockedItems.filter(
+    (item) => item?.remediationStatus && item.remediationStatus !== "needs_owner" && !isActivelyAutoRecoveringItem(item, nowMs)
+  );
+  const activeAutoRecoveringCount = blockedItems.length > 0
+    ? activeAutoRecoveringItems.length
     : Math.max(0, (c.blocked ?? 0) - ownerBlockedCount);
+  const blockedCount = Math.max(0, Number(c.blocked ?? 0) || 0);
+  const stalledCount = Math.max(0, Number(c.stalled ?? 0) || 0);
   const runningCount = Math.max(0, Number(c.running ?? 0) || 0);
   const waitingCiCount = Math.max(0, Number(c.waitingCi ?? 0) || 0);
   const agentWorkCount = Math.max(0, Number(c.agentWork ?? 0) || 0);
   const approvedDone = bucket.approvedDone === true;
+  const failingPrs = (Array.isArray(bucket.openPrs) ? bucket.openPrs : [])
+    .filter((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+  const hasFailingCiPr = failingPrs.length > 0;
+  const latestMs = toMs(bucket.latestActivityAt);
+  const isStaleActivity = latestMs !== null && (nowMs - latestMs) > STALE_ACTIVITY_MS;
 
   const approvalWaitingItems = (Array.isArray(bucket.activeWork) ? bucket.activeWork : [])
     .filter((item) => isActiveWorkWaitingOnApproval(item));
@@ -785,16 +820,61 @@ function deriveProjectStage(bucket) {
       stageReason: approvalWaitingStageReason(approvalWaitingItems)
     };
   }
-  if (runningCount > 0 || waitingCiCount > 0 || agentWorkCount > 0 || autoRecoveringCount > 0) {
+  // Honest stage guard when 0 agents are running:
+  // Never claim "moving_forward" when a PR has red CI with no CI run pending,
+  // when sessions are blocked/stalled without active auto-recovery right now,
+  // or when stale (>2h) agentWork is the only remaining signal.
+  if (runningCount === 0) {
+    if (hasFailingCiPr && waitingCiCount === 0) {
+      const topFail = failingPrs[0];
+      const suffix = failingPrs.length > 1 ? ` (+${failingPrs.length - 1} more)` : "";
+      return {
+        stage: "idle",
+        stageReason: clampText(redactSecrets(`PR #${topFail.number} CI failing${suffix} — no active agent running`), 140)
+      };
+    }
+    if ((blockedCount > 0 || stalledCount > 0) && activeAutoRecoveringCount === 0) {
+      if (staleAutoRecoveringItems.length > 0) {
+        const topStale = staleAutoRecoveringItems[0];
+        const age = formatElapsedAge(topStale.lastActivityAt ?? bucket.latestActivityAt, nowMs);
+        return {
+          stage: "idle",
+          stageReason: clampText(
+            redactSecrets(`Stalled${age ? ` ${age}` : ""}: ${concreteBlockerStageReason(topStale, staleAutoRecoveringItems.length)}`),
+            140
+          )
+        };
+      }
+      const topStopped = (bucket.threads ?? []).find((t) => !t.muted && t.state === "stopped") ?? null;
+      const age = formatElapsedAge(topStopped?.lastActivityAt ?? bucket.latestActivityAt, nowMs);
+      const lead = topStopped?.title || `${stalledCount} stalled session${stalledCount === 1 ? "" : "s"}`;
+      return {
+        stage: "idle",
+        stageReason: clampText(redactSecrets(`Stalled${age ? ` ${age}` : ""}: ${lead} (0 running)`), 140)
+      };
+    }
+    if (waitingCiCount === 0 && activeAutoRecoveringCount === 0 && agentWorkCount > 0 && isStaleActivity) {
+      const age = formatElapsedAge(bucket.latestActivityAt, nowMs);
+      const openPrCount = Array.isArray(bucket.openPrs) ? bucket.openPrs.length : 0;
+      const detail = openPrCount > 0
+        ? `${openPrCount} open PR${openPrCount === 1 ? "" : "s"}, 0 running`
+        : "no active agent running";
+      return {
+        stage: "idle",
+        stageReason: clampText(redactSecrets(`Idle${age ? ` (${age})` : ""} — ${detail}`), 140)
+      };
+    }
+  }
+  if (runningCount > 0 || waitingCiCount > 0 || activeAutoRecoveringCount > 0 || (agentWorkCount > 0 && !isStaleActivity)) {
     const parts = [];
     if (runningCount > 0) parts.push(`${runningCount} running`);
     if (waitingCiCount > 0) parts.push(`${waitingCiCount} waiting on CI`);
     if (agentWorkCount > 0) parts.push(`${agentWorkCount} agent work`);
-    if (autoRecoveringCount > 0) parts.push(`${autoRecoveringCount} auto-recovering`);
+    if (activeAutoRecoveringCount > 0) parts.push(`${activeAutoRecoveringCount} auto-recovering`);
     const topGoal = bucket.activeWork?.[0]?.goal || null;
     const topRunning = (bucket.threads ?? []).find((t) => t.state === "running" && t.title)?.title || null;
     const topWaitingCi = bucket.waitingCiItems?.[0] ?? null;
-    const topAuto = autoRecoveringItems[0] ?? null;
+    const topAuto = activeAutoRecoveringItems[0] ?? null;
     let stageReason = parts.join(" · ");
     if (runningCount > 0 && (topGoal || topRunning)) {
       stageReason = clampText(redactSecrets(`${topGoal || topRunning} (${parts.join(" · ")})`), 140);
@@ -802,7 +882,7 @@ function deriveProjectStage(bucket) {
       const prNum = parsePrRef(topWaitingCi.prRef)?.number;
       const prLabel = prNum ? `PR #${prNum}` : topWaitingCi.prRef;
       stageReason = clampText(redactSecrets(`${prLabel} waiting on CI (${parts.join(" · ")})`), 140);
-    } else if (autoRecoveringCount > 0 && topAuto) {
+    } else if (activeAutoRecoveringCount > 0 && topAuto) {
       const lead = topAuto.title || "Session";
       const summary = topAuto.supervisorTried || topAuto.blockerDetail || "auto-recovering";
       stageReason = clampText(redactSecrets(`${lead}: ${summary}`), 140);
@@ -891,15 +971,69 @@ function deriveProjectHeadline(bucket, configuredGoal = null) {
 }
 
 function repoFromConfiguredProject(proj) {
-  if (typeof proj?.repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(proj.repo.trim())) {
+  if (typeof proj?.repo === "string" && /^[^/\s#]+\/[^/\s#]+$/.test(proj.repo.trim())) {
     return proj.repo.trim();
   }
   for (const m of Array.isArray(proj?.matchers) ? proj.matchers : []) {
-    if (typeof m === "string" && /^[^/\s]+\/[^/\s]+$/.test(m.trim())) {
+    if (typeof m === "string" && /^[^/\s#]+\/[^/\s#]+$/.test(m.trim())) {
       return m.trim();
     }
   }
   return null;
+}
+
+/**
+ * Derive shared/monorepo repos and their generic umbrella bucket IDs purely
+ * from configured `organization.projects` — completely owner-agnostic.
+ */
+function buildMonorepoContext(customProjects) {
+  const list = Array.isArray(customProjects) ? customProjects : [];
+  const repoOwners = new Map();
+  const prRefReposByProject = new Map();
+
+  for (const proj of list) {
+    if (!proj?.name) continue;
+    const projId = normalizeProjectKey(proj.name);
+    const cfgRepo = repoFromConfiguredProject(proj)?.toLowerCase() ?? null;
+    if (cfgRepo) {
+      const set = repoOwners.get(cfgRepo) ?? new Set();
+      set.add(projId);
+      repoOwners.set(cfgRepo, set);
+    }
+    for (const m of Array.isArray(proj.matchers) ? proj.matchers : []) {
+      const parsed = typeof m === "string" ? parsePrRef(m) : null;
+      if (parsed?.repo) {
+        const refRepo = parsed.repo.toLowerCase();
+        const set = prRefReposByProject.get(refRepo) ?? new Set();
+        set.add(projId);
+        prRefReposByProject.set(refRepo, set);
+      }
+    }
+  }
+
+  const sharedRepos = new Set();
+  const genericMonorepoIds = new Set(["general"]);
+
+  for (const [repo, owners] of repoOwners.entries()) {
+    const refProjects = prRefReposByProject.get(repo);
+    const hasSubprojectPrRef = Boolean(refProjects && [...refProjects].some((id) => !owners.has(id)));
+    if (owners.size >= 2 || hasSubprojectPrRef) {
+      sharedRepos.add(repo);
+    }
+  }
+  for (const proj of list) {
+    if (proj?.monorepo === true && proj?.name) {
+      const cfgRepo = repoFromConfiguredProject(proj)?.toLowerCase() ?? null;
+      if (cfgRepo) sharedRepos.add(cfgRepo);
+      genericMonorepoIds.add(normalizeProjectKey(proj.name));
+    }
+  }
+  for (const repo of sharedRepos) {
+    const leaf = repo.split("/").pop();
+    if (leaf) genericMonorepoIds.add(normalizeProjectKey(leaf));
+  }
+
+  return { sharedRepos, genericMonorepoIds };
 }
 
 /**
@@ -926,67 +1060,77 @@ function tokenMatchesText(haystack, token) {
 /**
  * Route monorepo and cross-workspace threads/items into the most specific pinned
  * project whose `matchers` (or PR repo) match the item's title, branch,
- * PR ref/title, or workspace — so customer/product projects like Loopit,
- * Brex, BoB, Sales, StayVista, SIWC, Strictly, Paid Ads, and AI-SEO receive
- * their live threads instead of all piling into one generic monorepo bucket.
+ * PR ref/title, or workspace — generically across ANY configured monorepo
+ * sharing a `repo` across multiple projects, while protecting dedicated repos
+ * and preventing unrelated threads from misrouting.
  */
-function resolvePinnedProjectForThread(thread, customProjects, defaultName, threadAssignments) {
-  if (thread?.key && typeof threadAssignments?.[thread.key] === "string" && threadAssignments[thread.key].trim()) {
+function resolvePinnedProjectForThread(thread, customProjects, defaultName, threadAssignments, monorepoCtx = null) {
+  const rawAssignment = thread?.key ? threadAssignments?.[thread.key] : null;
+  const assignedProject = typeof rawAssignment === "string"
+    ? rawAssignment.trim()
+    : (typeof rawAssignment?.project === "string" ? rawAssignment.project.trim() : "");
+  if (assignedProject) {
     return defaultName;
   }
   const pinnedList = (Array.isArray(customProjects) ? customProjects : []).filter((p) => p?.pinned === true && p?.name);
   if (!pinnedList.length) return defaultName;
 
+  const { sharedRepos, genericMonorepoIds } = monorepoCtx ?? buildMonorepoContext(customProjects);
+
   const prRef = String(thread?.pr?.ref ?? thread?.prRefs?.[0] ?? "").trim();
   const prRepo = parsePrRef(prRef)?.repo?.toLowerCase() ?? null;
   const prNum = parsePrRef(prRef)?.number ?? null;
 
-  // 1. If the attached PR belongs to a specific non-monorepo pinned repo
-  //    (e.g. spshulem/ai-seo#18 on an openAGI workspace thread), route to that repo's project.
-  if (prRepo) {
+  // 1. If the attached PR belongs to a dedicated non-shared pinned repo
+  //    (e.g. owner/app#18 on another workspace thread), route to that repo's project.
+  if (prRepo && !sharedRepos.has(prRepo)) {
     const repoMatch = pinnedList.find((p) => {
       const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
-      return cfgRepo && cfgRepo === prRepo && cfgRepo !== "buildbetter-app/buildbetter";
+      return cfgRepo && cfgRepo === prRepo && !sharedRepos.has(cfgRepo);
     });
     if (repoMatch) return repoMatch.name;
   }
 
-  // Protect dedicated non-monorepo pinned repos (e.g. bb-website, bb-recorder, ai-seo)
-  // from being stolen by generic topic keywords like "Sales" unless the item came from
-  // the monorepo, openAGI, or a generic bucket.
-  const defaultLower = String(defaultName ?? "").trim().toLowerCase();
-  const GENERIC_MONOREPO_IDS = new Set(["buildbetter", "general"]);
+  // Protect dedicated non-shared pinned repos from being stolen by generic topic
+  // keywords unless the item came from a shared monorepo or a generic bucket.
+  const defaultId = normalizeProjectKey(defaultName);
   const threadRepo = String(thread?.repo ?? "").trim().toLowerCase();
-  const dedicatedNonMonorepo = pinnedList.find((p) => {
-    const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
-    return cfgRepo && cfgRepo === threadRepo && cfgRepo !== "buildbetter-app/buildbetter";
-  });
-  if (dedicatedNonMonorepo && !GENERIC_MONOREPO_IDS.has(defaultLower)) {
-    return dedicatedNonMonorepo.name;
+  const effectiveRepo = prRepo || threadRepo || null;
+  if (threadRepo && !sharedRepos.has(threadRepo)) {
+    const dedicatedNonMonorepo = pinnedList.find((p) => {
+      const cfgRepo = repoFromConfiguredProject(p)?.toLowerCase();
+      return cfgRepo && cfgRepo === threadRepo && !sharedRepos.has(cfgRepo);
+    });
+    if (dedicatedNonMonorepo && !genericMonorepoIds.has(defaultId)) {
+      return dedicatedNonMonorepo.name;
+    }
   }
 
   const alreadyDedicatedPinned = pinnedList.find((p) => {
     const id = normalizeProjectKey(p.name);
-    return id === defaultLower && !GENERIC_MONOREPO_IDS.has(id);
+    return id === defaultId && !genericMonorepoIds.has(id);
   });
   if (alreadyDedicatedPinned) {
     return alreadyDedicatedPinned.name;
   }
 
-  const haystack = [
+  const primaryHaystack = [
     thread?.title,
-    thread?.branch,
     thread?.pr?.title,
-    prRef,
-    thread?.workspace,
-    defaultName
+    thread?.branch,
+    prRef
   ].filter(Boolean).join(" | ");
-  if (!haystack) return defaultName;
+  const workspaceHaystack = typeof thread?.workspace === "string" ? thread.workspace.trim() : "";
+  if (!primaryHaystack && !workspaceHaystack) return defaultName;
 
   let best = null;
   let bestScore = 0;
   for (const proj of pinnedList) {
     const projId = normalizeProjectKey(proj.name);
+    const projRepo = repoFromConfiguredProject(proj)?.toLowerCase() ?? null;
+    const isForeignDedicatedRepo = Boolean(
+      effectiveRepo && projRepo && !sharedRepos.has(projRepo) && projRepo !== effectiveRepo
+    );
     const matchers = [
       ...(Array.isArray(proj.matchers) ? proj.matchers : []),
       proj.name
@@ -995,12 +1139,46 @@ function resolvePinnedProjectForThread(thread, customProjects, defaultName, thre
     let score = 0;
     for (const m of matchers) {
       const ml = m.toLowerCase();
-      // Skip broad repo catch-all matchers when evaluating specific subprojects
-      if (ml === "buildbetter" || ml === "buildbetter-app/buildbetter" || ml === "general") continue;
-      if (prNum && (ml === String(prNum) || ml.endsWith(`#${prNum}`))) {
-        score = Math.max(score, 100);
-      } else if (tokenMatchesText(haystack, m)) {
-        const specificity = GENERIC_MONOREPO_IDS.has(projId) ? 10 : 50 + Math.min(20, m.length);
+      const mlKey = normalizeProjectKey(m);
+      // Skip broad repo/umbrella catch-all matchers when evaluating specific subprojects
+      if (ml === "general" || sharedRepos.has(ml) || genericMonorepoIds.has(mlKey)) continue;
+      if (projRepo && sharedRepos.has(projRepo)) {
+        const repoLeaf = projRepo.split("/").pop();
+        if (ml === projRepo || (repoLeaf && mlKey === normalizeProjectKey(repoLeaf))) continue;
+      }
+
+      // Explicit PR reference matcher (owner/repo#N, #N, or N)
+      const parsedMatcherPr = parsePrRef(m);
+      if (parsedMatcherPr) {
+        if (
+          prNum
+          && prRepo
+          && parsedMatcherPr.repo.toLowerCase() === prRepo
+          && parsedMatcherPr.number === prNum
+        ) {
+          score = Math.max(score, 120);
+        }
+        continue;
+      }
+      if (/^#?\d+$/.test(ml)) {
+        const numOnly = Number(ml.replace(/^#/, ""));
+        if (prNum && numOnly === prNum && (!projRepo || !prRepo || projRepo === prRepo)) {
+          score = Math.max(score, 110);
+        }
+        continue;
+      }
+
+      // Do not allow a dedicated different repo's text keywords to steal threads
+      if (isForeignDedicatedRepo) continue;
+
+      if (primaryHaystack && tokenMatchesText(primaryHaystack, m)) {
+        const isUmbrella = genericMonorepoIds.has(projId);
+        const exactNameBonus = ml === proj.name.toLowerCase() ? 10 : 0;
+        const specificity = isUmbrella ? 15 : (60 + Math.min(30, m.length * 2) + exactNameBonus);
+        score = Math.max(score, specificity);
+      } else if (workspaceHaystack && m.length >= 3 && tokenMatchesText(workspaceHaystack, m)) {
+        const isUmbrella = genericMonorepoIds.has(projId);
+        const specificity = isUmbrella ? 10 : (45 + Math.min(15, m.length));
         score = Math.max(score, specificity);
       }
     }
@@ -1009,7 +1187,7 @@ function resolvePinnedProjectForThread(thread, customProjects, defaultName, thre
       best = proj.name;
     }
   }
-  if (best && (GENERIC_MONOREPO_IDS.has(defaultLower) || bestScore >= 50)) {
+  if (best && (bestScore >= 60 || (genericMonorepoIds.has(defaultId) && bestScore >= 45))) {
     return best;
   }
   return defaultName;
@@ -1025,6 +1203,7 @@ export function buildCanonicalPortfolio({
   organization = null,
   muted = {},
   terminalPrs = null,
+  ownerName = null,
   now = Date.now(),
   projectFilter = null,
   limit = 60
@@ -1040,6 +1219,7 @@ export function buildCanonicalPortfolio({
   const threadAssignments = organization?.threadAssignments ?? {};
   const projectAliases = organization?.projectAliases ?? {};
   const customProjects = Array.isArray(organization?.projects) ? organization.projects : [];
+  const monorepoCtx = buildMonorepoContext(customProjects);
   const resolvedFilter = projectFilter ? resolveProjectAlias(projectFilter, projectAliases) : null;
   const filterKey = resolvedFilter ? normalizeProjectKey(resolvedFilter) : null;
 
@@ -1331,7 +1511,7 @@ export function buildCanonicalPortfolio({
   for (const t of threads) {
     if (!t?.key || t.excluded) continue;
     const rawProjName = projectFromThread(t, threadAssignments);
-    const projName = resolvePinnedProjectForThread(t, customProjects, rawProjName, threadAssignments);
+    const projName = resolvePinnedProjectForThread(t, customProjects, rawProjName, threadAssignments, monorepoCtx);
     const bucket = ensureBucket(projName);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
     if (!bucket.repo && typeof t.repo === "string" && t.repo.includes("/")) {
@@ -1542,7 +1722,8 @@ export function buildCanonicalPortfolio({
       { key: q.threadKey ?? null, title: q.title ?? "", pr: q.prRef ? { ref: q.prRef } : null },
       customProjects,
       rawQProj,
-      threadAssignments
+      threadAssignments,
+      monorepoCtx
     );
     const bucket = ensureBucket(resolvedQProj);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
@@ -1570,7 +1751,8 @@ export function buildCanonicalPortfolio({
       },
       customProjects,
       rawProj,
-      threadAssignments
+      threadAssignments,
+      monorepoCtx
     );
     const bucket = ensureBucket(resolvedAwProj);
     if (item.pinned === true) bucket.pinned = true;
@@ -1624,7 +1806,8 @@ export function buildCanonicalPortfolio({
         },
         customProjects,
         repoLeaf,
-        threadAssignments
+        threadAssignments,
+        monorepoCtx
       );
       const aliased = resolveProjectAlias(routed, projectAliases);
       projectId = normalizeProjectKey(aliased);
@@ -1698,7 +1881,7 @@ export function buildCanonicalPortfolio({
     bucket.goal = rawProjectGoal ? clampText(redactSecrets(rawProjectGoal), 180) : null;
     bucket.hasExplicitGoal = Boolean(explicitGoal || charterObjective);
 
-    const { stage, stageReason } = deriveProjectStage(bucket);
+    const { stage, stageReason } = deriveProjectStage(bucket, nowMs);
     bucket.stage = stage;
     bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
@@ -1812,7 +1995,8 @@ export function buildCanonicalPortfolio({
     cadence: "live",
     summary,
     pinnedProjects: pinnedProjectNames,
-    totalProjects: matchingProjects.length
+    totalProjects: matchingProjects.length,
+    ownerName
   });
 
   return {

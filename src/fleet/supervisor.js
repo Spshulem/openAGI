@@ -26,7 +26,8 @@ import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } fro
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
 import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
-import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
+import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, isFailoverHold, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
+import { classifyErrorText } from "./errors.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
 import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
@@ -34,7 +35,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -1340,7 +1341,41 @@ const SWITCHED_FAST_DELIVERY = "Owner switched Speed from Ultrafast to Fast (pri
 const SWITCHED_NORMAL_DELIVERY = "Owner switched Speed from Ultrafast to Normal (default) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
 const STALE_AGENT_ASK_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const STALE_CODING_AGENT_ASK_MAX_AGE_MS = 24 * 60 * 60_000;
+const STALE_PROMPT_TRIAGE_MAX_AGE_MS = 48 * 60 * 60_000;
 const AUTO_MODEL_FAILOVER_COOLDOWN_MS = 30 * 60_000;
+
+const TRANSIENT_MODEL_STUCK_ERR_RE = /\b400\b[^\n]{0,40}\bunknown provider for model\b|\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i;
+
+export function isTransientModelErrorStuckQuestion(question, thread = null) {
+  if (!question || question.kind !== "stuck") return false;
+  if (isFailoverHold(question)) return false;
+  if (question.meta?.ownerBlocker === true || question.meta?.ownerBlocker === "true") return false;
+  const text = [
+    question.title,
+    question.body,
+    question.askContext,
+    question.meta?.error,
+    thread?.error?.text,
+    thread?.lastAgentText
+  ].filter(Boolean).join("\n");
+  if (!text) return false;
+  const classified = classifyErrorText(text);
+  const isTransientModelLimit = TRANSIENT_MODEL_STUCK_ERR_RE.test(text)
+    || Boolean(classified && (classified.kind === "model-limit" || classified.kind === "overloaded" || classified.kind === "network"));
+  if (!isTransientModelLimit) return false;
+  const opts = Array.isArray(question.options) ? question.options.map((o) => String(o ?? "").trim().toLowerCase()) : [];
+  return opts.length === 0 || opts.some((o) => /^(?:keep going|stop|retry|later|dismiss)$/.test(o));
+}
+
+function isPromptOrTriageQuestion(question) {
+  if (!question) return false;
+  const kind = String(question.kind ?? "").toLowerCase();
+  if (kind === "prompt" || kind === "triage" || kind === "agent-card") return true;
+  if (question.meta?.triage === true || question.meta?.triage === "true") return true;
+  if (/^triage:/i.test(String(question.dedupeKey ?? ""))) return true;
+  if (/\btriage\b/i.test(String(question.playbook ?? ""))) return true;
+  return false;
+}
 
 function pickFallbackPaseoModel(supportedModels, failedModel, provider = null) {
   const failedLow = String(failedModel ?? "").trim().toLowerCase();
@@ -3798,6 +3833,128 @@ export class FleetSupervisor {
       organization: store?.organization() ?? null, enabled: this.config.enabled };
   }
 
+  reapGhostQuestions({ prs = null, byKey = null, now = this.now() } = {}) {
+    const store = this.store;
+    if (!store) return [];
+    const nowMs = typeof now === "number" && Number.isFinite(now) ? now : this.now();
+    const settledPrs = new Map();
+    const recordSettled = (refKey, entry) => {
+      const ref = String(entry?.ref ?? refKey ?? "").trim();
+      const state = String(entry?.state ?? "").toUpperCase();
+      if (!ref || !SETTLED_PR_STATES.has(state)) return;
+      settledPrs.set(ref.toLowerCase(), {
+        ref,
+        state,
+        title: entry?.title ?? null,
+        mergedAt: entry?.mergedAt ?? (state === "MERGED" ? (entry?.closedAt ?? entry?.settledAt ?? null) : null),
+        closedAt: entry?.closedAt ?? entry?.settledAt ?? null
+      });
+    };
+    const terminalLedger = typeof store.terminalPrs === "function" ? store.terminalPrs() : (store.state?.terminalPrs ?? null);
+    if (terminalLedger && typeof terminalLedger === "object") {
+      for (const [k, v] of Object.entries(terminalLedger)) recordSettled(k, v);
+    }
+    if (this.lastPrs instanceof Map) {
+      for (const [k, v] of this.lastPrs.entries()) recordSettled(k, v);
+    }
+    if (prs instanceof Map) {
+      for (const [k, v] of prs.entries()) recordSettled(k, v);
+    }
+
+    const reaped = [];
+    for (const q of store.openQuestions()) {
+      if (!q || q.status !== "open") continue;
+      const known = q.threadKey
+        ? (byKey?.get?.(q.threadKey) ?? this.lastThreads?.get?.(q.threadKey) ?? this.knownThreads?.get?.(q.threadKey) ?? null)
+        : null;
+
+      // 1. Suppress/close stuck "Keep going / Stop" cards caused purely by
+      //    400 unknown provider for model / transient model-limit errors.
+      if (isTransientModelErrorStuckQuestion(q, known)) {
+        const reason = "suppressed: transient model/provider error handled by auto-remediation";
+        store.resolveQuestion(q.id, reason);
+        this.resolveOutreach(q, "resolved", "dismissed");
+        reaped.push({ id: q.id, reason });
+        continue;
+      }
+
+      // 2. Auto-reap open ready / agent-ask / stuck questions whose linked PR
+      //    is already MERGED or CLOSED in livePrs or terminalPrs.
+      if (q.kind === "ready" || q.kind === "agent-ask" || q.kind === "stuck") {
+        const ref = this.inferQuestionPrRef(q, known) || q.prRef || null;
+        const settled = ref ? settledPrs.get(String(ref).trim().toLowerCase()) : null;
+        if (settled) {
+          let keepPostMerge = false;
+          if (q.kind === "agent-ask" && settled.state === "MERGED") {
+            const replyText = known?.lastAgentFull || known?.lastAgentText || q.askContext || "";
+            if (isDeployApprovalGoalGate(q)) {
+              const nonDeploy = isNonDeployPrTitle(settled.title)
+                || isAlreadyDeployedAndVerified(replyText)
+                || (replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText));
+              if (!nonDeploy) keepPostMerge = true;
+            } else if (!q.mergeAsk) {
+              const prNum = parsePrRef(settled.ref)?.number;
+              const textHay = `${q.title ?? ""} ${q.body ?? ""}`;
+              const treatsPrAsOpen = Boolean(
+                !/\bmerged\b/i.test(textHay)
+                && prNum
+                && new RegExp(`#${prNum}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(textHay)
+              );
+              const settledMs = Date.parse(settled.mergedAt ?? "");
+              const askedMs = Date.parse(q.agentAskedAt ?? known?.lastAgentAt ?? q.createdAt ?? "");
+              const recentAgentMs = Date.parse(known?.lastAgentAt ?? q.agentAskedAt ?? "");
+              const staleMergedGhost = Number.isFinite(settledMs)
+                && (nowMs - settledMs) > STALE_PROMPT_TRIAGE_MAX_AGE_MS
+                && (!Number.isFinite(recentAgentMs) || (nowMs - recentAgentMs) > STALE_PROMPT_TRIAGE_MAX_AGE_MS);
+              if (!treatsPrAsOpen && !staleMergedGhost && Number.isFinite(settledMs) && Number.isFinite(askedMs) && askedMs > settledMs) {
+                keepPostMerge = true;
+              }
+            }
+          }
+          if (!keepPostMerge) {
+            const prNum = parsePrRef(settled.ref)?.number;
+            const reason = `${prNum ? `#${prNum}` : "PR"} already ${settled.state.toLowerCase()}`;
+            store.resolveQuestion(q.id, reason);
+            this.resolveOutreach(q, "resolved", "dismissed");
+            reaped.push({ id: q.id, reason });
+            continue;
+          }
+        }
+      }
+
+      // 3. Auto-expire stale prompt / triage / agent-card questions older than
+      //    48 hours when the underlying thread has moved on or been idle >48h
+      //    without re-raising.
+      if (isPromptOrTriageQuestion(q) && q.pinned !== true && !isQuestionSnoozed(q, nowMs)) {
+        const createdMs = Date.parse(q.agentAskedAt ?? q.createdAt ?? "");
+        if (Number.isFinite(createdMs) && (nowMs - createdMs) > STALE_PROMPT_TRIAGE_MAX_AGE_MS) {
+          const threadAgentMs = Date.parse(known?.lastAgentAt ?? "") || 0;
+          const threadActivityMs = Math.max(
+            threadAgentMs,
+            Date.parse(known?.lastActivityAt ?? "") || 0,
+            Date.parse(known?.lastUserAt ?? "") || 0
+          );
+          const hasLivePrompt = Boolean(known?.meta?.pendingPermission || known?.meta?.pendingCard);
+          const hasFreshReRaise = Boolean(hasLivePrompt && threadActivityMs > 0 && (nowMs - threadActivityMs) <= STALE_PROMPT_TRIAGE_MAX_AGE_MS);
+          const movedOn = Boolean(known && threadAgentMs > createdMs + 2000 && !hasLivePrompt);
+          const idleTooLong = !known
+            || Boolean(known.archived || known.excluded)
+            || (!hasFreshReRaise && (threadActivityMs === 0 || (nowMs - Math.max(createdMs, threadActivityMs)) > STALE_PROMPT_TRIAGE_MAX_AGE_MS));
+          if (movedOn || idleTooLong) {
+            const reason = movedOn
+              ? "stale: prompt/triage/agent-card >48h old and thread moved on"
+              : "stale: prompt/triage/agent-card >48h old with thread idle >48h";
+            store.resolveQuestion(q.id, reason);
+            this.resolveOutreach(q, "expired", "dismissed");
+            reaped.push({ id: q.id, reason });
+            continue;
+          }
+        }
+      }
+    }
+    return reaped;
+  }
+
   getState() {
     const store = this.store;
     const now = this.now();
@@ -3869,8 +4026,11 @@ export class FleetSupervisor {
         return { count: 0, blockingTaskIds: [], blockingTitles: [] };
       }
     };
+    const organization = store.organization?.() ?? null;
+    const organizationProjects = Array.isArray(organization?.projects) ? organization.projects : [];
+    const threadAssignments = organization?.threadAssignments ?? null;
     const viewOf = (question) => {
-      try { return this.enrichQuestionView(this.questionView(question, rows), rows, blockingResolver); }
+      try { return this.enrichQuestionView(this.questionView(question, rows), rows, blockingResolver, { organizationProjects }); }
       catch (error) {
         degrade("question", error, question.id);
         return { ...question, inApp: false, risky: riskyQuestion(question), canReply: canReplyTo(question) };
@@ -3944,6 +4104,8 @@ export class FleetSupervisor {
       knownRows: this.knownRows,
       blockingResolver,
       projectAliases,
+      organizationProjects,
+      threadAssignments,
       knownRepos: this.knownRepoSlugs(),
       activeGoalResolver: (tKey, prRef) => {
         try { return this.activeWork.findActiveGoalForThread(tKey, prRef); }
@@ -3958,13 +4120,18 @@ export class FleetSupervisor {
     part("needs-you", () => {
       const deckBuilt = Boolean(deck && deck.activeSummary);
       const byQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId).map((card) => [card.questionId, card.needsYou !== false]));
+      const projectByQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId && card?.project).map((card) => [card.questionId, card.project]));
       baseState.questions = baseState.questions.map((question) => {
+        const cardProject = projectByQuestion.get(question.id);
+        const nextProject = cardProject && cardProject !== question.project ? cardProject : question.project;
+        let nextNeedsYou = question.needsYou !== false;
         if (byQuestion.has(question.id)) {
-          const cardNeedsYou = byQuestion.get(question.id);
-          return (question.needsYou !== false) !== cardNeedsYou ? { ...question, needsYou: cardNeedsYou } : question;
+          nextNeedsYou = byQuestion.get(question.id);
+        } else if (deckBuilt && nextNeedsYou) {
+          nextNeedsYou = false;
         }
-        if (deckBuilt && question.needsYou !== false) {
-          return { ...question, needsYou: false };
+        if ((question.needsYou !== false) !== nextNeedsYou || nextProject !== question.project) {
+          return { ...question, needsYou: nextNeedsYou, ...(nextProject ? { project: nextProject } : {}) };
         }
         return question;
       });
@@ -4130,14 +4297,25 @@ export class FleetSupervisor {
       };
     }
 
-  enrichQuestionView(questionView, rows, blockingResolver) {
+  enrichQuestionView(questionView, rows, blockingResolver, { organizationProjects = null } = {}) {
     const key = questionView?.threadKey ?? null;
     const row = key ? rows.get(key) ?? null : null;
     const thread = key ? (this.lastThreads.get(key) ?? this.knownThreads.get(key) ?? null) : null;
     const rawOverride = key ? this.store?.threadAssignment?.(key) ?? null : null;
     const projectAliases = this.store?.projectAliases?.() ?? null;
     const orgOverride = (rawOverride || projectAliases) ? { ...(rawOverride ?? {}), projectAliases } : null;
-    const project = deriveCardProject({ project: questionView?.project ?? null, repo: row?.repo ?? thread?.repo ?? null, workspace: row?.workspace ?? thread?.workspace ?? null }, thread ?? row, orgOverride);
+    const orgProjects = Array.isArray(organizationProjects)
+      ? organizationProjects
+      : (Array.isArray(this.store?.organization?.()?.projects) ? this.store.organization().projects : []);
+    const project = resolveCanonicalCardProject(
+      {
+        ...questionView,
+        project: questionView?.project ?? null,
+        repo: questionView?.repo ?? row?.repo ?? thread?.repo ?? null,
+        workspace: questionView?.workspace ?? row?.workspace ?? thread?.workspace ?? null
+      },
+      { organizationProjects: orgProjects, thread: thread ?? row, projectAliases, orgOverride }
+    );
     const actorLabel = deriveActorLabel(row, thread);
     const subchannel = deriveSubchannel(row, thread, project);
     const impact = computeBlockingImpact({
@@ -4158,6 +4336,7 @@ export class FleetSupervisor {
     });
     return {
       ...questionView,
+      project,
       actorLabel,
       subchannel,
       labels,
@@ -8490,10 +8669,8 @@ export class FleetSupervisor {
       }
     }
     const resolveWatchedThread = (watchKey) => {
-      const direct = rowMap?.get(watchKey)
-        ?? this.lastThreads.get(watchKey)
-        ?? this.knownThreads.get(watchKey)
-        ?? null;
+      const liveDirect = rowMap?.get(watchKey) ?? this.lastThreads.get(watchKey) ?? null;
+      const staleDirect = this.knownThreads.get(watchKey) ?? null;
       const hasLiveCard = (t) => Boolean(t?.meta?.pendingCard?.items?.length || t?.meta?.pendingPermission);
       // Resolve via transferredRefs (paseo -> coding or coding -> preserved paseo with live card) and thread aliases.
       const lookupAliasOrTransfer = () => {
@@ -8523,29 +8700,49 @@ export class FleetSupervisor {
         }
         return allCandidateThreads.find((t) => Array.isArray(t?.meta?.aliases) && t.meta.aliases.includes(watchKey)) ?? null;
       };
-      if (!direct) return lookupAliasOrTransfer();
-      if (!hasLiveCard(direct)) {
-        const sibling = lookupAliasOrTransfer();
-        if (sibling && sibling !== direct && hasLiveCard(sibling)) {
+      // Prefer a live transferred/aliased thread over a stale knownThreads cache
+      // or an excluded/migrated placeholder so stalled-watch checks always see
+      // the active session's real status & replies.
+      const sibling = lookupAliasOrTransfer();
+      if (!liveDirect || liveDirect.excluded === "paseo-migrated") {
+        if (sibling) return sibling;
+        return liveDirect ?? staleDirect;
+      }
+      if (sibling && sibling !== liveDirect) {
+        const liveTs = Math.max(Date.parse(liveDirect.lastAgentAt ?? "") || 0, Date.parse(liveDirect.lastActivityAt ?? "") || 0);
+        const sibTs = Math.max(Date.parse(sibling.lastAgentAt ?? "") || 0, Date.parse(sibling.lastActivityAt ?? "") || 0);
+        if (liveDirect.archived && !sibling.archived) return sibling;
+        if (!hasLiveCard(liveDirect) && hasLiveCard(sibling)) {
           return {
-            ...direct,
+            ...liveDirect,
             meta: {
-              ...(direct.meta ?? {}),
+              ...(liveDirect.meta ?? {}),
               ...(sibling.meta?.pendingCard ? { pendingCard: sibling.meta.pendingCard } : {}),
               ...(sibling.meta?.pendingPermission ? { pendingPermission: sibling.meta.pendingPermission } : {})
             }
           };
         }
+        if (watchKey.startsWith("paseo:") && String(sibling.key ?? "").startsWith("coding:") && sibTs > liveTs) {
+          return sibling;
+        }
       }
-      return direct;
+      return liveDirect;
     };
     const outcomes = [];
+    const ownerName = this.config?.ownerName || "the owner";
     for (const watch of active) {
-      if (waitingOfflineKeys.has(watch.threadKey)) continue;
       const thread = resolveWatchedThread(watch.threadKey);
-      const project = this.resolveProjectForThread(watch.threadKey, thread);
-      const decision = evaluateHandoffWatch({ watch, thread, project, now: nowMs });
+      const targetKey = thread?.key || watch.threadKey;
+      if (waitingOfflineKeys.has(watch.threadKey) && waitingOfflineKeys.has(targetKey)) continue;
+      const project = this.resolveProjectForThread(targetKey, thread);
+      const decision = evaluateHandoffWatch({ watch, thread, project, ownerName, now: nowMs });
       if (!decision || decision.action === "wait") continue;
+
+      if (decision.action === "close_archived") {
+        this.handoffWatches.markClosed(watch.id, decision.reason ?? "watched thread archived", nowMs);
+        outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action });
+        continue;
+      }
 
       if (decision.action === "report_question_card") {
         try {
@@ -8557,7 +8754,7 @@ export class FleetSupervisor {
             replyToText: watch.originTextSnippet || (watch.ownerGoal ? String(watch.ownerGoal).slice(0, 160) : null),
             metadata: {
               kind: "handoff-watch-question-card",
-              threadKey: watch.threadKey,
+              threadKey: targetKey,
               cardSig: decision.cardSig,
               project: watch.projectName ?? project?.name ?? null
             }
@@ -8575,7 +8772,7 @@ export class FleetSupervisor {
 
       if (decision.action === "push_iteration") {
         try {
-          const sent = await this.sendOwnerMessage(watch.threadKey, decision.prompt, {
+          const sent = await this.sendOwnerMessage(targetKey, decision.prompt, {
             skipHandoffWatch: true,
             skipCharterContext: true
           });
@@ -8598,20 +8795,33 @@ export class FleetSupervisor {
       }
 
       if (decision.action === "stall_nudge") {
+        let status = "error";
+        let detail = null;
+        let permissionRequired = false;
         try {
-          const sent = await this.sendOwnerMessage(watch.threadKey, decision.prompt, {
+          const sent = await this.sendOwnerMessage(targetKey, decision.prompt, {
             skipHandoffWatch: true,
             skipCharterContext: true
           });
-          const status = String(sent?.delivery?.status ?? "").toLowerCase();
-          if (status === "sent" || status === "queued" || status === "delivered") {
-            this.handoffWatches.update(watch.id, {
-              stallNudges: Number(watch.stallNudges ?? 0) + 1,
-              lastNudgeAt: new Date(nowMs).toISOString()
-            }, nowMs);
-            outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action });
-          }
-        } catch { /* never break watch reconciliation on send error */ }
+          status = String(sent?.delivery?.status ?? "").toLowerCase() || "blocked";
+          detail = sent?.delivery?.detail ?? null;
+          permissionRequired = sent?.delivery?.permissionRequired === true;
+        } catch (err) {
+          status = "error";
+          detail = clampText(redactSecrets(String(err?.message ?? err ?? "stall nudge send failed")), 160);
+        }
+        // Always record the nudge attempt (unless blocked on an active permission
+        // prompt waiting on the owner) so an unreachable/dead session never stays
+        // wedged at stallNudges: 0 / lastNudgeAt: null forever without escalating.
+        if (!permissionRequired) {
+          this.handoffWatches.update(watch.id, {
+            stallNudges: Number(watch.stallNudges ?? 0) + 1,
+            lastNudgeAt: new Date(nowMs).toISOString(),
+            lastNudgeStatus: status,
+            ...(detail ? { lastNudgeDetail: clampText(redactSecrets(String(detail)), 160) } : {})
+          }, nowMs);
+          outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: decision.action, deliveryStatus: status });
+        }
         continue;
       }
 
@@ -13340,7 +13550,9 @@ export class FleetSupervisor {
       } catch { /* orphan reconciliation never breaks a tick */ }
     }
     try {
-      await this.reconcileFollowThroughWatches({ byKey, items, started });
+      try {
+        await this.reconcileFollowThroughWatches({ byKey, items, started });
+      } catch { /* follow-through watch reconciliation never skips handoff watches */ }
       if (this.mode !== "read-only") {
         try {
           await this.reconcileHandoffWatches(byKey);
@@ -15802,6 +16014,31 @@ export class FleetSupervisor {
         asked.add(fields.dedupeKey);
         continue;
       }
+      // Never open "Keep going / Stop" stuck cards caused purely by 400 unknown
+      // provider for model / transient model-limit errors (auto-remediation owns those).
+      if (isTransientModelErrorStuckQuestion(fields, askThread)) {
+        continue;
+      }
+      // Do not re-open stale (>48h) un-pinned prompt / triage / agent-card ghosts
+      // when the underlying thread has been idle >48h without re-raising.
+      if (isPromptOrTriageQuestion(fields)) {
+        const existingOpen = store.openQuestions().find((q) => q.dedupeKey === fields.dedupeKey) ?? null;
+        if (existingOpen?.pinned !== true) {
+          const askedMs = Date.parse(String(fields.agentAskedAt ?? existingOpen?.createdAt ?? ""));
+          const threadActivityMs = Math.max(
+            Date.parse(String(askThread?.lastAgentAt ?? "")) || 0,
+            Date.parse(String(askThread?.lastActivityAt ?? "")) || 0,
+            Date.parse(String(askThread?.lastUserAt ?? "")) || 0
+          );
+          if (
+            Number.isFinite(askedMs)
+            && (started - askedMs) > STALE_PROMPT_TRIAGE_MAX_AGE_MS
+            && (threadActivityMs === 0 || (started - Math.max(askedMs, threadActivityMs)) > STALE_PROMPT_TRIAGE_MAX_AGE_MS)
+          ) {
+            continue;
+          }
+        }
+      }
       // Do not open or keep alive ancient (>7d) un-pinned agent-asks when the
       // thread has had no new agent activity in >7 days; let any existing open
       // copy fall through to the stale expiration pass instead of re-adding it.
@@ -16952,6 +17189,7 @@ export class FleetSupervisor {
         this.resolveOutreach(older, "resolved", "dismissed");
       }
     }
+    this.reapGhostQuestions({ prs, byKey, now: started });
     this.closeExpired();
     return attempted;
   }

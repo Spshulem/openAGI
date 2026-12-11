@@ -314,6 +314,94 @@ private let supervisorStarters: [StarterPrompt] = [
   )
 ]
 
+enum MacLaunchModelCatalog {
+  static let defaultModels: [MacModelOption] = [
+    MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
+    MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
+    MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
+    MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
+  ]
+
+  static func codexAccountMenuLabel(
+    activeProvider: String?,
+    activeModelId: String?,
+    configuredCodexModel: String?
+  ) -> String {
+    let resolvedId: String = {
+      if activeProvider == "codex-cli",
+         let active = activeModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !active.isEmpty {
+        return active
+      }
+      if let configured = configuredCodexModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !configured.isEmpty {
+        return configured
+      }
+      return "gpt-6.2-sol"
+    }()
+    return "Codex Account · \(MacModelOption.displayName(for: resolvedId))"
+  }
+
+  static func resolveLaunchModels(
+    sessionSettings: [FleetSessionSettings],
+    hierarchyProjects: [FleetHierarchyProject],
+    loadBalancerPools: [LoadBalancerProviderPool],
+    activeModelId: String? = nil,
+    currentSelection: String? = nil
+  ) -> [MacModelOption] {
+    var discovered: [MacModelOption] = []
+    var seen = Set<String>()
+
+    func appendUnique(id rawId: String?, label rawLabel: String? = nil) {
+      guard let id = rawId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return }
+      let key = id.lowercased()
+      guard !seen.contains(key) else { return }
+      seen.insert(key)
+      let trimmedLabel = rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let label = trimmedLabel.isEmpty ? MacModelOption.displayName(for: id) : trimmedLabel
+      discovered.append(MacModelOption(id: id, label: label))
+    }
+
+    for settings in sessionSettings {
+      for option in settings.availableModels where option.selectable {
+        appendUnique(id: option.id, label: option.label)
+      }
+    }
+
+    for pool in loadBalancerPools {
+      for modelId in pool.models {
+        appendUnique(id: modelId, label: MacModelOption.displayName(for: modelId))
+      }
+    }
+
+    for project in hierarchyProjects {
+      for theme in project.themes {
+        for session in theme.sessions {
+          appendUnique(id: session.model, label: MacModelOption.displayName(for: session.model))
+        }
+      }
+    }
+
+    var result = discovered.isEmpty ? defaultModels : discovered
+    var resultKeys = Set(result.map { $0.id.lowercased() })
+
+    if let active = activeModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !active.isEmpty,
+       !resultKeys.contains(active.lowercased()) {
+      result.insert(MacModelOption(id: active, label: MacModelOption.displayName(for: active)), at: 0)
+      resultKeys.insert(active.lowercased())
+    }
+
+    if let selected = currentSelection?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !selected.isEmpty,
+       !resultKeys.contains(selected.lowercased()) {
+      result.insert(MacModelOption(id: selected, label: MacModelOption.displayName(for: selected)), at: 0)
+    }
+
+    return result
+  }
+}
+
 struct SupervisorWorkspaceView: View {
   @ObservedObject var nav: SupervisorWorkspaceNavigation
   @ObservedObject private var app = AppState.shared
@@ -392,6 +480,16 @@ struct SupervisorWorkspaceView: View {
 
   private var defaultAgentLocationName: String {
     defaultAgentLocation == "paseo" ? "Paseo" : "OpenAGI"
+  }
+
+  private var quickLaunchModelOptions: [MacModelOption] {
+    MacLaunchModelCatalog.resolveLaunchModels(
+      sessionSettings: Array(fleet.sessionSettings.values),
+      hierarchyProjects: fleet.hierarchyProjects,
+      loadBalancerPools: infraStore.loadBalancer?.providers ?? [],
+      activeModelId: supervisor.activeModelId,
+      currentSelection: newSessionModel
+    )
   }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
@@ -2389,10 +2487,9 @@ struct SupervisorWorkspaceView: View {
 
       HStack(spacing: 10) {
         Picker("Model", selection: $newSessionModel) {
-          Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
-          Text("GPT-6.1 Sol").tag("gpt-6.1-sol")
-          Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
-          Text("Claude Opus 5.5").tag("claude-opus-5-5")
+          ForEach(quickLaunchModelOptions) { option in
+            Text(option.label).tag(option.id)
+          }
         }
         .pickerStyle(.menu)
 
@@ -2473,6 +2570,11 @@ struct SupervisorWorkspaceView: View {
     .padding(18)
     .frame(width: 460)
     .background(WorkspaceTheme.surface)
+    .task {
+      if infraStore.loadBalancer == nil {
+        await infraStore.refreshLoadBalancer()
+      }
+    }
   }
 
   private enum SidebarTrailingTone {
@@ -3330,57 +3432,97 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private var supervisorModelMenuContent: some View {
-    if supervisor.claudeCliAvailable || supervisor.codexCliAvailable || supervisor.chatgptSignedIn {
-      Section("Accounts (Pass-Through)") {
-        if supervisor.claudeCliAvailable {
-          ForEach(MacModelOption.curatedClaude) { option in
-            Button {
-              Task {
-                await supervisor.selectModelPreference(
-                  preference: "claude-cli",
-                  modelField: "claudeCliModel",
-                  modelId: option.id
-                )
-              }
-            } label: {
-              if supervisor.activeProvider == "claude-cli" && supervisor.activeModelId == option.id {
-                Label("Claude Account · \(option.label)", systemImage: "checkmark")
-              } else {
-                Text("Claude Account · \(option.label)")
-              }
-            }
-          }
-        }
-        if supervisor.codexCliAvailable {
+    Section("Subscriptions & CLI ($0 API)") {
+      if supervisor.claudeCliAvailable {
+        ForEach(MacModelOption.curatedClaude) { option in
           Button {
             Task {
               await supervisor.selectModelPreference(
-                preference: "codex-cli",
-                modelField: "codexCliModel",
-                modelId: "gpt-6.2-sol"
+                preference: "claude-cli",
+                modelField: "claudeCliModel",
+                modelId: option.id
               )
             }
           } label: {
-            if supervisor.activeProvider == "codex-cli" {
-              Label("Codex Account · GPT-5.4", systemImage: "checkmark")
+            if supervisor.activeProvider == "claude-cli" && supervisor.activeModelId == option.id {
+              Label("Claude Code CLI ($0 API) · \(option.label)", systemImage: "checkmark")
             } else {
-              Text("Codex Account · GPT-5.4")
+              Text("Claude Code CLI ($0 API) · \(option.label)")
             }
           }
         }
-        if supervisor.chatgptSignedIn {
-          Button {
-            Task { await supervisor.selectModelPreference(preference: "chatgpt") }
-          } label: {
-            if supervisor.activeProvider == "chatgpt" {
-              Label("ChatGPT Plan", systemImage: "checkmark")
-            } else {
-              Text("ChatGPT Plan")
-            }
+      } else {
+        Button {
+          Task { await supervisor.selectModelPreference(preference: "claude-cli") }
+        } label: {
+          if supervisor.activeProvider == "claude-cli" {
+            Label("Claude Code CLI ($0 API)", systemImage: "checkmark")
+          } else {
+            Text("Claude Code CLI ($0 API)")
+          }
+        }
+      }
+
+      let codexModelId = (supervisor.activeProvider == "codex-cli" ? supervisor.activeModelId : nil)
+        ?? supervisor.codexCliModel
+        ?? "gpt-6.2-sol"
+      let codexLabel = MacLaunchModelCatalog.codexAccountMenuLabel(
+        activeProvider: supervisor.activeProvider,
+        activeModelId: supervisor.activeModelId,
+        configuredCodexModel: supervisor.codexCliModel
+      )
+      Button {
+        Task {
+          await supervisor.selectModelPreference(
+            preference: "codex-cli",
+            modelField: "codexCliModel",
+            modelId: codexModelId
+          )
+        }
+      } label: {
+        if supervisor.activeProvider == "codex-cli" {
+          Label("Codex CLI ($0 API) · \(codexLabel)", systemImage: "checkmark")
+        } else {
+          Text("Codex CLI ($0 API) · \(codexLabel)")
+        }
+      }
+
+      if supervisor.chatgptSignedIn {
+        Button {
+          Task { await supervisor.selectModelPreference(preference: "chatgpt") }
+        } label: {
+          if supervisor.activeProvider == "chatgpt" {
+            Label("ChatGPT Plan ($0 API)", systemImage: "checkmark")
+          } else {
+            Text("ChatGPT Plan ($0 API)")
           }
         }
       }
     }
+
+    Section("Local / On-device") {
+      Button {
+        Task { await supervisor.selectModelPreference(preference: "on-device") }
+      } label: {
+        if supervisor.activeProvider == "on-device" {
+          Label("Apple Intelligence (On-device)", systemImage: "checkmark")
+        } else {
+          Text("Apple Intelligence (On-device)")
+        }
+      }
+
+      let localDisplay = supervisor.localModel.map { "Ollama / Local · \($0)" } ?? "Ollama / Local"
+      Button {
+        Task { await supervisor.selectModelPreference(preference: "local") }
+      } label: {
+        if supervisor.activeProvider == "local" {
+          Label(localDisplay, systemImage: "checkmark")
+        } else {
+          Text(localDisplay)
+        }
+      }
+    }
+
     Section("OpenAI API") {
       ForEach(MacModelOption.curatedOpenAI) { option in
         Button {
@@ -4429,10 +4571,9 @@ struct SupervisorWorkspaceView: View {
 
           HStack(spacing: WorkspaceTheme.Spacing.x3) {
             Picker("Model", selection: $newSessionModel) {
-              Text("GPT-6.2 Sol").tag("gpt-6.2-sol")
-              Text("GPT-6.1 Sol").tag("gpt-6.1-sol")
-              Text("Claude Sonnet 5.5").tag("claude-sonnet-5-5")
-              Text("Claude Opus 5.5").tag("claude-opus-5-5")
+              ForEach(quickLaunchModelOptions) { option in
+                Text(option.label).tag(option.id)
+              }
             }
             .pickerStyle(.menu)
             .frame(maxWidth: 220)
