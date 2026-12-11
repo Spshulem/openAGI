@@ -31,7 +31,7 @@ export function normalizePrRefKey(prRef) {
 
 function isReadyOrMergeAsk(questionOrFields, key = null) {
   if (!questionOrFields && !key) return false;
-  if (questionOrFields?.kind === "ready" || questionOrFields?.mergeAsk === true) return true;
+  if (questionOrFields?.kind === "ready") return true;
   const dKey = String(key ?? questionOrFields?.dedupeKey ?? "").trim().toLowerCase();
   return dKey.startsWith("ready:");
 }
@@ -1795,9 +1795,14 @@ export class FleetStore {
         if (!sameKey && !samePrRef) continue;
         if (samePrRef) {
           const closedHead = typeof question.askedHead === "string" && question.askedHead.trim() ? question.askedHead.trim() : null;
-          // Only re-open a closed ready/mergeAsk PR card if a strictly newer head commit landed.
-          if (normIncomingHead && closedHead && normIncomingHead !== closedHead) continue;
-          if (now - closedAt >= READY_PR_HEAD_HOLD_MS) continue;
+          if (closedHead) {
+            // Only re-open a closed ready PR card for a known head SHA if a strictly newer head commit landed.
+            if (normIncomingHead && normIncomingHead !== closedHead) continue;
+            if (now - closedAt >= READY_PR_HEAD_HOLD_MS) continue;
+            if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
+            continue;
+          }
+          if (holdEnded(question, now)) continue;
           if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
           continue;
         }

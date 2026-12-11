@@ -156,9 +156,11 @@ function extractPaseoPendingCard(agent) {
   const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
   const questionPerms = perms.filter(isPaseoQuestionPermission);
   if (questionPerms.length > 0) {
-    const firstPerm = questionPerms[0];
-    const items = [];
+    // Keep each pendingCard scoped to one Paseo permission requestId so answers
+    // route cleanly to that exact permission; any remaining question permissions
+    // surface immediately once the active one is answered.
     for (const perm of questionPerms) {
+      const items = [];
       const permKey = String(perm.id || "perm");
       const pQuestions = Array.isArray(perm.input?.questions) ? perm.input.questions : [];
       if (pQuestions.length > 0) {
@@ -193,16 +195,17 @@ function extractPaseoPendingCard(agent) {
           at: agent.updatedAt ?? null
         }));
       }
-    }
-    if (items.length > 0) {
-      return {
-        app: "paseo",
-        cardId: String(firstPerm.id ?? `paseo-${agent.id}`),
-        requestId: String(firstPerm.id ?? ""),
-        at: items[0].at ?? agent.updatedAt ?? null,
-        count: items.length,
-        items
-      };
+      if (items.length > 0) {
+        return {
+          app: "paseo",
+          cardId: String(perm.id ?? `paseo-${agent.id}`),
+          requestId: String(perm.id ?? ""),
+          at: items[0].at ?? agent.updatedAt ?? null,
+          count: items.length,
+          ...(questionPerms.length > 1 ? { queuedPermissionCount: questionPerms.length - 1 } : {}),
+          items
+        };
+      }
     }
   }
 

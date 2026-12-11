@@ -108,7 +108,7 @@ final class PendingApprovalConsumer: ObservableObject {
   @Published private(set) var lastChatSessionId: String? = nil
   @Published var overlayExpanded: Bool = false
 
-  static let actedTombstoneTTL: TimeInterval = 90
+  nonisolated static let actedTombstoneTTL: TimeInterval = 90
   private var recentlyActedIds: [String: Date] = [:]
 
   func toggleOverlayExpanded() {
@@ -116,7 +116,7 @@ final class PendingApprovalConsumer: ObservableObject {
   }
 
   /// Pure helper for pruning expired tombstones and filtering incoming pending approvals.
-  static func activeTombstoneIDs(
+  nonisolated static func activeTombstoneIDs(
     from tombstones: [String: Date],
     now: Date = Date(),
     ttl: TimeInterval = actedTombstoneTTL
@@ -126,7 +126,7 @@ final class PendingApprovalConsumer: ObservableObject {
     })
   }
 
-  static func filterUnacted(
+  nonisolated static func filterUnacted(
     _ incoming: [PendingApproval],
     tombstones: [String: Date],
     now: Date = Date(),

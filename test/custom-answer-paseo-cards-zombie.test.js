@@ -247,17 +247,26 @@ test("store.js PR #20 zombie suppression: 30-day hold per (normalized prRef, ask
   });
   assert.equal(zombieNoHead.suppressed, true);
 
-  // mergeAsk for same PR + same headSha -> also suppressed!
-  const zombieMergeAsk = store.upsertQuestion({
-    dedupeKey: "ask:paseo:local.x:9",
-    kind: "agent-ask",
-    mergeAsk: true,
-    prRef: "acme/app#20",
-    askedHead: "deadbeef1",
-    title: "Merge #20?",
-    options: ["Wait", "Skip"]
+  // Review-closed ready card for same PR + same headSha -> also suppressed for 30 days!
+  const qReview = store.upsertQuestion({
+    dedupeKey: "ready:acme/app#21",
+    kind: "ready",
+    prRef: "acme/app#21",
+    askedHead: "bead1111",
+    title: "PR #21 ready",
+    options: ["Check PR", "skip"]
   });
-  assert.equal(zombieMergeAsk.suppressed, true);
+  store.closeByReview(qReview.id, { category: "stale", reason: "owner asked to close" });
+  now.advance(7 * 24 * 60 * 60 * 1000);
+  const zombieReview = store.upsertQuestion({
+    dedupeKey: "ready:Acme/App#21",
+    kind: "ready",
+    prRef: "Acme/App#21",
+    askedHead: "bead1111",
+    title: "PR #21 ready",
+    options: ["Check PR", "skip"]
+  });
+  assert.equal(zombieReview.suppressed, true);
 
   // Strictly newer headSha lands -> re-opens cleanly!
   const freshHead = store.upsertQuestion({
@@ -332,6 +341,12 @@ test("paseo.js + contracts.js + policy.js + paseo-delivery.js: interactive multi
               header: "Google Search Console",
               question: "Which GSC verification method should we use?",
               options: ["DNS TXT record", "HTML file", "Meta tag", "GA4 link", "Overflow 5th"]
+            },
+            {
+              id: "sitemap",
+              header: "Sitemap",
+              question: "Submit sitemap immediately?",
+              options: ["Yes", "No"]
             }
           ]
         }
@@ -356,8 +371,10 @@ test("paseo.js + contracts.js + policy.js + paseo-delivery.js: interactive multi
   const thread = paseoThread(agent, "local", [], true);
   assert.equal(thread.agentStatus, "waiting");
   assert.equal(thread.meta.blockedOnOwner, false, "question-only permissions keep blockedOnOwner false for cardIntent");
+  assert.equal(thread.meta.pendingCard?.requestId, "perm-gsc");
   assert.equal(thread.meta.pendingCard?.count, 2);
   assert.equal(thread.meta.pendingCard?.items.length, 2);
+  assert.equal(thread.meta.pendingCard?.queuedPermissionCount, 1);
 
   // 2. policy.js keeps up to 4 inline options on active item EVEN when items.length > 1, includes "Dismiss", preserves freeText
   const classified = classifyThread(thread);
