@@ -38,12 +38,22 @@ public struct PushRelayClient: Sendable {
 
     // No start token (Live Activities off or unsupported): the relay makes
     // no broadcast channel and the pass carries alerts only.
-    public func register(deviceToken: String, startToken: String?, env: String) async throws -> String {
+    //
+    // `bundleId`: this app's id, its APNs topic (one relay serves every app of
+    // the team). A relay that does not echo it would mint a pass for its
+    // default app, whose pushes this app never gets, so that pass is refused
+    // and registration is tried again later.
+    public func register(deviceToken: String, startToken: String?, env: String,
+                         bundleId: String? = Bundle.main.bundleIdentifier) async throws -> String {
         var body = ["deviceToken": deviceToken, "env": env]
         if let startToken { body["startToken"] = startToken }
+        if let bundleId { body["bundleId"] = bundleId }
         let object = try await post("/v1/register", body: body)
         guard let pass = object?["pass"] as? String, pass.hasPrefix("p1."), pass.count <= 2000 else {
             throw PushRelayError.malformedResponse
+        }
+        if let bundleId, object?["bundleId"] as? String != bundleId {
+            throw PushRelayError.rejected("bundle_unsupported")
         }
         return pass
     }

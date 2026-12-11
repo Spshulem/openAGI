@@ -64,7 +64,7 @@ npx wrangler deploy
 ```
 
 The rate-limit bindings ship enabled. Uncomment the `routes` block (and the
-`REVOKED` KV block, below) in `wrangler.toml` as needed and deploy again. `BUNDLE_ID` defaults to `com.spencershulem.openagi` and must equal the iOS app's bundle id (`OPENAGI_BUNDLE_ID`): it is the APNs topic. The App ID also needs the Broadcast Push Notifications capability for Live Activity channels.
+`REVOKED` KV block, below) in `wrangler.toml` as needed and deploy again. The APNs topic is the iOS app's bundle id (`OPENAGI_BUNDLE_ID`). The phone sends it at registration (`bundleId`); the relay accepts only ids in `BUNDLE_IDS` (comma-separated) or `BUNDLE_ID`, seals the id into the pass, and echoes it (a phone refuses a pass for another app). `BUNDLE_ID` (default `com.spencershulem.openagi`, every build before 2026-12) is the app assumed when a phone does not name one, and a pass minted before passes named their app is for `com.spencershulem.openagi`. Each App ID also needs the Broadcast Push Notifications capability for Live Activity channels.
 
 ## Pass lifetime and revocation
 
