@@ -590,8 +590,8 @@ test("fleet_screen supports app, website, and publish_image modes without adding
 
 test("fleet_screen website mode captures a real headless Chromium PNG against a local HTTP preview when Chromium is installed", async (t) => {
   const chromium = findLocalChromiumBinary();
-  if (!chromium) {
-    t.skip("No local Chromium binary installed");
+  if (!chromium || process.env.CI) {
+    t.skip(process.env.CI ? "Skip live system Chrome launch in CI (covered by injected website capture test)" : "No local Chromium binary installed");
     return;
   }
   const server = http.createServer((_req, res) => {
