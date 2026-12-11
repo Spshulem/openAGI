@@ -7823,8 +7823,9 @@ export class FleetSupervisor {
     return watch;
   }
 
-  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, maxChars = 1600, proactive = true } = {}) {
-    let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), Math.max(200, Math.min(8000, Number(maxChars) || 1600)));
+  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true } = {}) {
+    const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
+    let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
     if (!cleanContent) return { posted: false, reason: "empty" };
     const nowMs = this.now();
     if (dedupeKey) {
@@ -7845,6 +7846,9 @@ export class FleetSupervisor {
     const stableMsgId = typeof messageId === "string" && /^[\w-]{1,200}$/.test(messageId)
       ? messageId
       : (dedupeKey ? `msg_sup_${shortHash(`${dedupeKey}:${windowIndex}`)}` : null);
+    const resolvedMedia = Array.isArray(media) && media.length > 0
+      ? media
+      : (Array.isArray(metadata?.media) && metadata.media.length > 0 ? metadata.media : null);
     const buildSharedPayload = (textBody, reviewedFlag) => {
       const proactiveMeta = proactive
         ? {
@@ -7860,6 +7864,7 @@ export class FleetSupervisor {
         role: "assistant",
         text: textBody,
         at: nowIso,
+        ...(resolvedMedia ? { media: resolvedMedia } : {}),
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
@@ -7911,7 +7916,7 @@ export class FleetSupervisor {
         alreadyAgentReviewed: false,
         judgeFn: this.deps.judgeProactiveUpdate ?? null,
         persist: async (finalText, { agentReviewed: reviewedFlag }) => {
-          const clamped = clampTailLines(redactSecrets(String(finalText ?? cleanContent).trim()), Math.max(200, Math.min(8000, Number(maxChars) || 1600)));
+          const clamped = clampTailLines(redactSecrets(String(finalText ?? cleanContent).trim()), clampedMaxChars);
           cleanContent = clamped;
           const ok = persistLocalPayload(buildSharedPayload(clamped, reviewedFlag));
           if (!ok) return { ok: false };
@@ -7956,7 +7961,7 @@ export class FleetSupervisor {
         return { posted: false, suppressed: true, deferred: isDeferred, agentReviewed, reason: verdict.reason || "suppressed_by_agent" };
       }
       if (verdict.text) {
-        cleanContent = clampTailLines(redactSecrets(String(verdict.text).trim()), Math.max(200, Math.min(8000, Number(maxChars) || 1600)));
+        cleanContent = clampTailLines(redactSecrets(String(verdict.text).trim()), clampedMaxChars);
       }
     }
 
@@ -9305,6 +9310,9 @@ export class FleetSupervisor {
     // thread is not an orphan either.
     const nowMs = this.now();
     const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
+    const terminalPrs = typeof this.store?.terminalPrs === "function"
+      ? this.store.terminalPrs()
+      : (this.store?.state?.terminalPrs ?? null);
     const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions,
@@ -9314,6 +9322,7 @@ export class FleetSupervisor {
       activeWorkItems,
       organization,
       muted,
+      terminalPrs,
       now: this.now(),
       projectFilter: options.project ?? null,
       limit: options.limit ?? 60

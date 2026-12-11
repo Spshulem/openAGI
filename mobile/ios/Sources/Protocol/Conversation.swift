@@ -128,6 +128,162 @@ public struct DispatchedAgentRef: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// An inline visual attached to an assistant reply, parsed from Markdown
+/// `![alt](url)`, or rendered on a Needs You decision card.
+/// Kept Foundation-only in `Sources/Protocol` so both `OpenAGI` and
+/// `OpenAGIWidget` compile cleanly.
+public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let url: String
+    public let label: String?
+    public let kind: String
+    public let pairGroupId: String?
+    public let mimeType: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, label, kind, pairGroupId, mimeType
+    }
+
+    public init(
+        id: String = "",
+        url: String,
+        label: String? = nil,
+        kind: String? = nil,
+        pairGroupId: String? = nil,
+        mimeType: String? = nil
+    ) {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = (cleanedLabel?.isEmpty == false) ? cleanedLabel : nil
+        let cleanedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedKind = (cleanedKind?.isEmpty == false)
+            ? cleanedKind!
+            : Self.inferKind(label: resolvedLabel, url: trimmedURL)
+        let cleanedPair = pairGroupId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedMime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        self.id = trimmedID.isEmpty ? trimmedURL : trimmedID
+        self.url = trimmedURL
+        self.label = resolvedLabel
+        self.kind = resolvedKind
+        self.pairGroupId = (cleanedPair?.isEmpty == false) ? cleanedPair : nil
+        self.mimeType = (cleanedMime?.isEmpty == false) ? cleanedMime : nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawURL = (try? c.decode(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawURL.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "InlineVisualItem missing url")
+        }
+        let rawID = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        let rawLabel = try? c.decodeIfPresent(String.self, forKey: .label)
+        let rawKind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        let rawPair = try? c.decodeIfPresent(String.self, forKey: .pairGroupId)
+        let rawMime = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+        self.init(
+            id: rawID,
+            url: rawURL,
+            label: rawLabel,
+            kind: rawKind,
+            pairGroupId: rawPair,
+            mimeType: rawMime
+        )
+    }
+
+    public var normalizedKind: String {
+        kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public var badgeText: String {
+        switch normalizedKind {
+        case "before": return "BEFORE"
+        case "after": return "AFTER"
+        case "diff": return "DIFF"
+        case "asset": return "ASSET"
+        default: return "SCREENSHOT"
+        }
+    }
+
+    public var normalizedURLKey: String {
+        url.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func inferKind(label: String?, url: String) -> String {
+        let lowerLabel = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if matchesWord(lowerLabel, word: "before") { return "before" }
+        if matchesWord(lowerLabel, word: "after") { return "after" }
+        if matchesWord(lowerLabel, word: "diff") { return "diff" }
+
+        let lowerURL = url.lowercased()
+        if lowerURL.contains("before") && !lowerURL.contains("after") { return "before" }
+        if lowerURL.contains("after") && !lowerURL.contains("before") { return "after" }
+        if lowerURL.contains("diff") { return "diff" }
+        return "screenshot"
+    }
+
+    private static func matchesWord(_ text: String, word: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if text == word || text.hasPrefix("\(word):") || text.hasPrefix("\(word) ") || text.hasPrefix("\(word)-") || text.hasPrefix("\(word)_") {
+            return true
+        }
+        return text.range(of: #"\b\#(word)\b"#, options: .regularExpression) != nil
+    }
+
+    /// Pairs consecutive `before` + `after` items that do not yet share a `pairGroupId`.
+    public static func pairConsecutive(_ items: [InlineVisualItem]) -> [InlineVisualItem] {
+        guard items.count >= 2 else { return items }
+        var out: [InlineVisualItem] = []
+        out.reserveCapacity(items.count)
+        var idx = 0
+        var pairCounter = 0
+        while idx < items.count {
+            let current = items[idx]
+            if idx + 1 < items.count {
+                let next = items[idx + 1]
+                let curKind = current.normalizedKind
+                let nextKind = next.normalizedKind
+                let canPair = current.pairGroupId == nil
+                    && next.pairGroupId == nil
+                    && ((curKind == "before" && nextKind == "after") || (curKind == "after" && nextKind == "before"))
+                if canPair {
+                    pairCounter += 1
+                    let groupId = "pair_\(pairCounter)"
+                    let first = InlineVisualItem(
+                        id: current.id,
+                        url: current.url,
+                        label: current.label,
+                        kind: current.kind,
+                        pairGroupId: groupId,
+                        mimeType: current.mimeType
+                    )
+                    let second = InlineVisualItem(
+                        id: next.id,
+                        url: next.url,
+                        label: next.label,
+                        kind: next.kind,
+                        pairGroupId: groupId,
+                        mimeType: next.mimeType
+                    )
+                    if curKind == "before" {
+                        out.append(first)
+                        out.append(second)
+                    } else {
+                        out.append(second)
+                        out.append(first)
+                    }
+                    idx += 2
+                    continue
+                }
+            }
+            out.append(current)
+            idx += 1
+        }
+        return out
+    }
+}
+
 // One stored turn, user or assistant text -- plus, on a reply, the names of
 // the tools it used and whether each worked (never their arguments or
 // results). `sourceName` is the device that sent a user turn
@@ -153,10 +309,13 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let tools: [ConversationTool]?
     // Coding agents dispatched or nudged during this Supervisor reply.
     public let dispatchedAgents: [DispatchedAgentRef]?
+    // Inline visual media attached to this assistant reply.
+    public let media: [InlineVisualItem]?
 
     public init(id: String, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
                 attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
-                tools: [ConversationTool]? = nil, dispatchedAgents: [DispatchedAgentRef]? = nil) {
+                tools: [ConversationTool]? = nil, dispatchedAgents: [DispatchedAgentRef]? = nil,
+                media: [InlineVisualItem]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -168,10 +327,11 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.status = status
         self.tools = tools
         self.dispatchedAgents = dispatchedAgents
+        self.media = media
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, tools, dispatchedAgents
+        case id, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, tools, dispatchedAgents, media
     }
 
     public init(from decoder: Decoder) throws {
@@ -191,6 +351,12 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
             dispatchedAgents = valid.isEmpty ? nil : valid
         } else {
             dispatchedAgents = nil
+        }
+        if let rawMedia = (try? c.decodeIfPresent([Lenient<InlineVisualItem>].self, forKey: .media)) ?? nil {
+            let validMedia = rawMedia.compactMap(\.value)
+            media = validMedia.isEmpty ? nil : validMedia
+        } else {
+            media = nil
         }
     }
 }

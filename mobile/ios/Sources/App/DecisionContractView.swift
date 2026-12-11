@@ -754,6 +754,7 @@ struct DecisionMediaGallery: View {
     let media: [SupervisorDecisionView.Media]
     var compact: Bool = false
 
+    @Environment(\.hubMediaAuth) private var hubMediaAuth
     @State private var selectedItem: SupervisorDecisionView.Media? = nil
 
     private var pairedGroups: [(before: SupervisorDecisionView.Media, after: SupervisorDecisionView.Media)] {
@@ -802,6 +803,7 @@ struct DecisionMediaGallery: View {
         .accessibilityIdentifier("decision-media-gallery")
         .sheet(item: $selectedItem) { item in
             DecisionMediaLightbox(item: item)
+                .environment(\.hubMediaAuth, hubMediaAuth)
         }
     }
 
@@ -819,23 +821,15 @@ struct DecisionMediaGallery: View {
             selectedItem = item
         } label: {
             ZStack(alignment: .topLeading) {
-                if let url = URL(string: item.url), url.scheme == "https" || url.scheme == "http" {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        case .failure:
-                            Color.secondary.opacity(0.15)
-                                .overlay(Image(systemName: "photo").foregroundStyle(Theme.muted))
-                        default:
-                            Color.secondary.opacity(0.12)
-                                .overlay(ProgressView().controlSize(.small))
-                        }
-                    }
-                } else {
-                    Color.secondary.opacity(0.15)
-                        .overlay(Image(systemName: "photo").foregroundStyle(Theme.muted))
-                }
+                AuthenticatedHubImage(
+                    rawURL: item.url,
+                    contentMode: .fill,
+                    showExternalFallbackLink: false,
+                    placeholderMinHeight: height
+                )
+                .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+                .clipped()
+
                 Text(badgeTitle(for: item))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
@@ -856,23 +850,18 @@ struct DecisionMediaGallery: View {
 private struct DecisionMediaLightbox: View {
     let item: SupervisorDecisionView.Media
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hubMediaAuth) private var hubMediaAuth
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
-                    if let url = URL(string: item.url), url.scheme == "https" || url.scheme == "http" {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image.resizable().scaledToFit()
-                            case .failure:
-                                ContentUnavailableView("Could not load image", systemImage: "photo")
-                            default:
-                                ProgressView().padding(40)
-                            }
-                        }
-                    }
+                    AuthenticatedHubImage(
+                        rawURL: item.url,
+                        contentMode: .fit,
+                        showExternalFallbackLink: true,
+                        placeholderMinHeight: 240
+                    )
                     if let label = DecisionContract.clean(item.label), !label.isEmpty {
                         Text(label).font(.footnote).foregroundStyle(Theme.muted)
                     }
@@ -882,9 +871,10 @@ private struct DecisionMediaLightbox: View {
             .navigationTitle(item.kind.capitalized)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if let url = URL(string: item.url), url.scheme == "https" || url.scheme == "http" {
+                if hubMediaAuth.isExternalURL(item.url),
+                   let externalURL = hubMediaAuth.resolveURL(item.url) {
                     ToolbarItem(placement: .topBarLeading) {
-                        Link("Open", destination: url)
+                        Link("Open", destination: externalURL)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

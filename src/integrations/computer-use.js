@@ -334,7 +334,7 @@ export function unregisterComputerUseTools(registry) {
   return count;
 }
 
-export function registerComputerUseTools(registry, runtime, { fetchImpl = globalThis.fetch } = {}) {
+export function registerComputerUseTools(registry, runtime, { fetchImpl = globalThis.fetch, mediaStore = null } = {}) {
   if (!runtime.computerUseLog) return { registered: false, reason: "no computer-use log bound" };
 
   const requireActiveSession = (context = {}) => {
@@ -704,6 +704,32 @@ export function registerComputerUseTools(registry, runtime, { fetchImpl = global
             status: "executed",
             result: { width: shot.width, height: shot.height, bytes: shot.bytes }
           });
+          const activeMediaStore = mediaStore ?? runtime?.mediaStore ?? null;
+          let savedMedia = null;
+          if (activeMediaStore && typeof activeMediaStore.saveBuffer === "function" && typeof shot.base64 === "string" && shot.base64.length > 0) {
+            try {
+              const fmt = String(shot.format ?? "png").toLowerCase();
+              const mimeType = fmt === "jpg" || fmt === "jpeg"
+                ? "image/jpeg"
+                : fmt === "webp"
+                  ? "image/webp"
+                  : fmt === "gif"
+                    ? "image/gif"
+                    : "image/png";
+              savedMedia = activeMediaStore.saveBuffer({
+                buffer: Buffer.from(shot.base64, "base64"),
+                mimeType,
+                label: typeof args.reasoning === "string" && args.reasoning.trim()
+                  ? args.reasoning.trim().slice(0, 120)
+                  : "Desktop screenshot",
+                kind: "screenshot",
+                width: Number.isInteger(shot.width) ? shot.width : null,
+                height: Number.isInteger(shot.height) ? shot.height : null
+              });
+            } catch {
+              // Best-effort: never fail live computer_screenshot if buffer cannot be persisted.
+            }
+          }
           return {
             actionId: action.id,
             image: shot.base64,
@@ -712,6 +738,11 @@ export function registerComputerUseTools(registry, runtime, { fetchImpl = global
             height: shot.height,
             frameId: shot.frameId,
             accessibility: typeof shot.accessibility === "string" ? shot.accessibility : "",
+            ...(savedMedia ? {
+              mediaId: savedMedia.id,
+              mediaUrl: savedMedia.url,
+              markdown: `![${String(savedMedia.label || "Desktop screenshot").replace(/[\[\]\r\n]/g, " ").trim()}](${savedMedia.url})`
+            } : {}),
             note: "Live screenshot and fresh Accessibility state from the computer-use node. Element indices are valid only for this frameId."
           };
         } catch (error) {

@@ -686,12 +686,12 @@ struct WorkspaceHairline: View {
 
 // MARK: - Native Markdown Rendering (Shared with mobile/ios DESIGN.md)
 
-struct WorkspaceMarkdownBulletItem: Equatable {
+struct WorkspaceMarkdownBulletItem: Equatable, Hashable {
   let depth: Int
   let text: String
 }
 
-enum WorkspaceMarkdownBlock: Equatable {
+enum WorkspaceMarkdownBlock: Equatable, Hashable {
   case paragraph(String)
   case heading(level: Int, text: String)
   case bulletList([String])
@@ -701,6 +701,8 @@ enum WorkspaceMarkdownBlock: Equatable {
   case thematicBreak
   case table(headers: [String], rows: [[String]])
   case codeBlock(language: String?, code: String)
+  case image(InlineVisualItem)
+  case mediaGallery([InlineVisualItem])
 }
 
 private final class ParsedMarkdownBox: NSObject {
@@ -741,6 +743,19 @@ enum WorkspaceMarkdownParser {
     var paragraphLines: [String] = []
     var bulletItems: [WorkspaceMarkdownBulletItem] = []
     var numberedItems: [String] = []
+    var pendingImages: [InlineVisualItem] = []
+    var pendingListImages: [InlineVisualItem] = []
+
+    func flushImages() {
+      guard !pendingImages.isEmpty else { return }
+      let paired = InlineVisualItem.pairConsecutive(pendingImages)
+      if paired.count == 1 {
+        blocks.append(.image(paired[0]))
+      } else {
+        blocks.append(.mediaGallery(paired))
+      }
+      pendingImages.removeAll()
+    }
 
     func flushParagraph() {
       guard !paragraphLines.isEmpty else { return }
@@ -762,6 +777,11 @@ enum WorkspaceMarkdownParser {
         blocks.append(.numberedList(numberedItems))
         numberedItems.removeAll()
       }
+      if !pendingListImages.isEmpty {
+        pendingImages.append(contentsOf: pendingListImages)
+        pendingListImages.removeAll()
+        flushImages()
+      }
     }
 
     var index = 0
@@ -772,6 +792,7 @@ enum WorkspaceMarkdownParser {
       if line.hasPrefix("```") {
         flushParagraph()
         flushList()
+        flushImages()
         let language = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
         var codeLines: [String] = []
         index += 1
@@ -787,6 +808,7 @@ enum WorkspaceMarkdownParser {
       if let parsedTable = parseTable(from: lines, startIndex: index) {
         flushParagraph()
         flushList()
+        flushImages()
         blocks.append(.table(headers: parsedTable.headers, rows: parsedTable.rows))
         index = parsedTable.nextIndex
         continue
@@ -795,6 +817,7 @@ enum WorkspaceMarkdownParser {
       if let heading = headingText(line) {
         flushParagraph()
         flushList()
+        flushImages()
         blocks.append(.heading(level: heading.level, text: heading.text))
         index += 1
         continue
@@ -803,6 +826,7 @@ enum WorkspaceMarkdownParser {
       if isThematicBreak(line) {
         flushParagraph()
         flushList()
+        flushImages()
         blocks.append(.thematicBreak)
         index += 1
         continue
@@ -811,6 +835,7 @@ enum WorkspaceMarkdownParser {
       if line.hasPrefix(">") {
         flushParagraph()
         flushList()
+        flushImages()
         var quoteLines: [String] = []
         while index < lines.count {
           let trimmedQuote = lines[index].trimmingCharacters(in: .whitespaces)
@@ -827,18 +852,44 @@ enum WorkspaceMarkdownParser {
         continue
       }
 
+      if let standaloneImages = parseStandaloneImageLine(line) {
+        flushParagraph()
+        flushList()
+        pendingImages.append(contentsOf: standaloneImages)
+        index += 1
+        continue
+      }
+
       if let item = bulletItem(from: rawLine) {
         flushParagraph()
+        flushImages()
         if !numberedItems.isEmpty { flushList() }
-        bulletItems.append(item)
+        let extracted = extractInlineImages(from: item.text)
+        if !extracted.images.isEmpty {
+          if !extracted.cleanedText.isEmpty {
+            bulletItems.append(WorkspaceMarkdownBulletItem(depth: item.depth, text: extracted.cleanedText))
+          }
+          pendingListImages.append(contentsOf: extracted.images)
+        } else {
+          bulletItems.append(item)
+        }
         index += 1
         continue
       }
 
       if let item = numberedItemText(line) {
         flushParagraph()
+        flushImages()
         if !bulletItems.isEmpty { flushList() }
-        numberedItems.append(item)
+        let extracted = extractInlineImages(from: item)
+        if !extracted.images.isEmpty {
+          if !extracted.cleanedText.isEmpty {
+            numberedItems.append(extracted.cleanedText)
+          }
+          pendingListImages.append(contentsOf: extracted.images)
+        } else {
+          numberedItems.append(item)
+        }
         index += 1
         continue
       }
@@ -846,18 +897,124 @@ enum WorkspaceMarkdownParser {
       if line.isEmpty {
         flushParagraph()
         flushList()
+        if !pendingImages.isEmpty && !nextNonEmptyLineIsImage(lines, after: index) {
+          flushImages()
+        }
         index += 1
         continue
       }
 
       flushList()
-      paragraphLines.append(line)
+      flushImages()
+      let extracted = extractInlineImages(from: line)
+      if !extracted.images.isEmpty {
+        if !extracted.cleanedText.isEmpty {
+          paragraphLines.append(extracted.cleanedText)
+        }
+        flushParagraph()
+        pendingImages.append(contentsOf: extracted.images)
+      } else {
+        paragraphLines.append(line)
+      }
       index += 1
     }
 
     flushParagraph()
     flushList()
+    flushImages()
     return blocks
+  }
+
+  private static let markdownImageRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#
+  )
+
+  private static func isValidImageURL(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    if trimmed.hasPrefix("/api/media/") { return true }
+    guard let url = URL(string: trimmed),
+          let scheme = url.scheme?.lowercased(),
+          scheme == "https" || scheme == "http",
+          url.host != nil else {
+      return false
+    }
+    return true
+  }
+
+  private static func parseStandaloneImageLine(_ line: String) -> [InlineVisualItem]? {
+    guard line.contains("!["), line.contains("](") else { return nil }
+    let extracted = extractInlineImages(from: line)
+    guard !extracted.images.isEmpty, extracted.cleanedText.isEmpty else { return nil }
+    return extracted.images
+  }
+
+  private static func nextNonEmptyLineIsImage(_ lines: [String], after index: Int) -> Bool {
+    var lookahead = index + 1
+    while lookahead < lines.count {
+      let trimmed = lines[lookahead].trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty {
+        lookahead += 1
+        continue
+      }
+      return parseStandaloneImageLine(trimmed) != nil
+    }
+    return false
+  }
+
+  private static func extractInlineImages(from text: String) -> (cleanedText: String, images: [InlineVisualItem]) {
+    guard text.contains("!["), text.contains("]("), let regex = markdownImageRegex else {
+      return (text, [])
+    }
+    let ns = text as NSString
+    let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+    guard !matches.isEmpty else { return (text, []) }
+
+    var images: [InlineVisualItem] = []
+    var rangesToRemove: [NSRange] = []
+    for match in matches {
+      let altRange = match.range(at: 1)
+      let urlRange = match.range(at: 2)
+      guard urlRange.location != NSNotFound else { continue }
+      let rawURL = ns.substring(with: urlRange).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard isValidImageURL(rawURL) else { continue }
+      let rawAlt = altRange.location != NSNotFound
+        ? ns.substring(with: altRange).trimmingCharacters(in: .whitespacesAndNewlines)
+        : ""
+      let label: String? = rawAlt.isEmpty ? nil : rawAlt
+      images.append(InlineVisualItem(url: rawURL, label: label))
+      rangesToRemove.append(match.range(at: 0))
+    }
+    guard !images.isEmpty else { return (text, []) }
+
+    let mutable = NSMutableString(string: text)
+    for range in rangesToRemove.reversed() {
+      mutable.replaceCharacters(in: range, with: " ")
+    }
+    let cleaned = (mutable as String)
+      .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (cleaned, images)
+  }
+
+  /// Extracts all image URLs rendered inline in Markdown so structured `msg.media`
+  /// attachments can avoid duplicating visuals already embedded in the body.
+  static func extractImageURLs(from text: String) -> Set<String> {
+    guard text.contains("!["), text.contains("](") else { return [] }
+    var urls: Set<String> = []
+    for block in parse(text) {
+      switch block {
+      case let .image(item):
+        urls.insert(item.normalizedURLKey)
+      case let .mediaGallery(items):
+        for item in items {
+          urls.insert(item.normalizedURLKey)
+        }
+      default:
+        break
+      }
+    }
+    return urls
   }
 
   private static func isThematicBreak(_ line: String) -> Bool {
@@ -1149,6 +1306,10 @@ struct WorkspaceMarkdownContent: View {
       WorkspaceMarkdownTableView(headers: headers, rows: rows, bodyFont: bodyFont, textColor: textColor)
     case let .codeBlock(language, code):
       WorkspaceCodeBlockView(language: language, code: code)
+    case let .image(item):
+      InlineVisualGalleryView(items: [item])
+    case let .mediaGallery(items):
+      InlineVisualGalleryView(items: items)
     }
   }
 

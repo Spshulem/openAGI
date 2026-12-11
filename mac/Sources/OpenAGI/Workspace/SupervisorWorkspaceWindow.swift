@@ -975,6 +975,7 @@ struct SupervisorWorkspaceView: View {
       }
     }
     .background(appearance.canvas)
+    .environment(\.hubMediaAuth, supervisor.mediaAuthContext)
     .ignoresSafeArea(.container, edges: .top)
     .task {
       syncPinnedDetailKeys()
@@ -6120,7 +6121,19 @@ struct SupervisorWorkspaceView: View {
       if let tools = msg.tools, !tools.isEmpty {
         persistedWorkTracePill(messageId: msg.id, tools: tools)
       }
-      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
+      let parsedBlocks = WorkspaceMarkdownParser.parse(msg.text)
+      WorkspaceMarkdownContent(blocks: parsedBlocks)
+
+      if let mediaItems = msg.media, !mediaItems.isEmpty {
+        let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
+        let extraVisuals = mediaItems
+          .map(\.asInlineVisual)
+          .filter { !inlineURLs.contains($0.normalizedURLKey) }
+        if !extraVisuals.isEmpty {
+          InlineVisualGalleryView(items: extraVisuals)
+            .padding(.top, 2)
+        }
+      }
 
       if !dispatchedAgents.isEmpty {
         VStack(alignment: .leading, spacing: 5) {

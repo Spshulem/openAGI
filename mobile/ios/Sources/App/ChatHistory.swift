@@ -40,6 +40,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var tools: [ChatToolStep] = []
     // Agents dispatched or nudged during this Supervisor reply.
     var dispatchedAgents: [DispatchedAgentRef]? = nil
+    // Inline visual media attached to this assistant reply.
+    var media: [InlineVisualItem]? = nil
     // Turn recovery (mobile/PROTOCOL.md §3.1). The client's id for the turn,
     // on the user line and on the reply placeholder.
     var requestID: String?
@@ -69,7 +71,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false, isFailed: Bool = false,
          timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil,
-         attachments: [ChatAttachment] = [], dispatchedAgents: [DispatchedAgentRef]? = nil) {
+         attachments: [ChatAttachment] = [], dispatchedAgents: [DispatchedAgentRef]? = nil,
+         media: [InlineVisualItem]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -81,6 +84,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         self.sourceName = sourceName
         self.attachments = attachments
         self.dispatchedAgents = dispatchedAgents
+        self.media = media
     }
 }
 
@@ -128,7 +132,8 @@ enum ChatHistoryCodec {
             newRequestOnRetry: message.newRequestOnRetry ? true : nil,
             receiptCheck: message.receiptCheck ? true : nil,
             tools: savedTools(message),
-            dispatchedAgents: (message.dispatchedAgents?.isEmpty == false) ? message.dispatchedAgents : nil
+            dispatchedAgents: (message.dispatchedAgents?.isEmpty == false) ? message.dispatchedAgents : nil,
+            media: (message.media?.isEmpty == false) ? message.media : nil
         )
     }
 
@@ -155,6 +160,7 @@ enum ChatHistoryCodec {
         message.receiptCheck = entry.receiptCheck ?? false
         message.tools = (entry.tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok, approval: $0.approval == true) }
         message.dispatchedAgents = (entry.dispatchedAgents?.isEmpty == false) ? entry.dispatchedAgents : nil
+        message.media = (entry.media?.isEmpty == false) ? entry.media : nil
         if entry.deliveryUnknown == true, entry.requestID != nil {
             message.deliveryUnknown = true
             message.isFailed = false
@@ -224,7 +230,8 @@ enum ChatHistoryMerge {
                                             timestamp: item.at, serverID: item.id,
                                             sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
                                             attachments: item.attachments ?? [],
-                                            dispatchedAgents: item.dispatchedAgents)
+                                            dispatchedAgents: item.dispatchedAgents,
+                                            media: item.media)
                 result[index].requestID = item.requestId
                 result[index].tools = ChatToolStep.from(item.tools)
                 continue
@@ -237,7 +244,8 @@ enum ChatHistoryMerge {
             var older = ChatMessage(role: role(item.role), text: item.text, timestamp: item.at,
                                     serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
                                     attachments: item.attachments ?? [],
-                                    dispatchedAgents: item.dispatchedAgents)
+                                    dispatchedAgents: item.dispatchedAgents,
+                                    media: item.media)
             older.requestID = item.requestId
             older.tools = ChatToolStep.from(item.tools)
             result.insert(older, at: index)
@@ -307,7 +315,8 @@ enum ChatHistoryMerge {
                 attachments: (item.attachments ?? []).map { preview in
                     local.first(where: { $0.id == uuidForServerID[item.id] })?.attachments.first(where: { $0.id == preview.id && $0.data != nil }) ?? preview
                 },
-                dispatchedAgents: item.dispatchedAgents
+                dispatchedAgents: item.dispatchedAgents,
+                media: item.media
             )
             message.requestID = item.requestId
             message.tools = ChatToolStep.from(item.tools)

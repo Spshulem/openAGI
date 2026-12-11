@@ -259,6 +259,45 @@ struct ProjectsBoardSummary: Equatable, Sendable {
   let blockedCount: Int
   let isUsingPortfolioAPI: Bool
   let snapshotAt: String?
+  let briefPrompt: String?
+  let shippedLast24hCount: Int?
+  let autoUnblockingCount: Int?
+
+  init(
+    pinnedProjects: Int,
+    activeProjects: Int,
+    totalProjects: Int,
+    runningAgents: Int,
+    waitingCI: Int,
+    needsYouDecisions: Int,
+    waitingOnYouProjects: Int,
+    movingForwardProjects: Int,
+    idleProjects: Int,
+    doneProjects: Int,
+    blockedCount: Int,
+    isUsingPortfolioAPI: Bool,
+    snapshotAt: String?,
+    briefPrompt: String? = nil,
+    shippedLast24hCount: Int? = nil,
+    autoUnblockingCount: Int? = nil
+  ) {
+    self.pinnedProjects = pinnedProjects
+    self.activeProjects = activeProjects
+    self.totalProjects = totalProjects
+    self.runningAgents = runningAgents
+    self.waitingCI = waitingCI
+    self.needsYouDecisions = needsYouDecisions
+    self.waitingOnYouProjects = waitingOnYouProjects
+    self.movingForwardProjects = movingForwardProjects
+    self.idleProjects = idleProjects
+    self.doneProjects = doneProjects
+    self.blockedCount = blockedCount
+    self.isUsingPortfolioAPI = isUsingPortfolioAPI
+    self.snapshotAt = snapshotAt
+    self.briefPrompt = briefPrompt
+    self.shippedLast24hCount = shippedLast24hCount
+    self.autoUnblockingCount = autoUnblockingCount
+  }
 
   static let empty = ProjectsBoardSummary(
     pinnedProjects: 0,
@@ -1165,7 +1204,10 @@ enum ProjectsBoardBuilder {
       doneProjects: doneProjects,
       blockedCount: realBlockedTotal,
       isUsingPortfolioAPI: portfolio != nil,
-      snapshotAt: portfolio?.at ?? portfolio?.snapshotAt
+      snapshotAt: portfolio?.at ?? portfolio?.snapshotAt,
+      briefPrompt: portfolio?.briefPrompt,
+      shippedLast24hCount: portfolio?.summary?.shippedLast24hCount ?? portfolio?.totals.shippedLast24hCount,
+      autoUnblockingCount: portfolio?.summary?.autoUnblockingCount ?? portfolio?.totals.autoUnblockingCount
     )
 
     return ProjectsBoardSnapshot(summary: summary, items: sortedItems)
@@ -1190,6 +1232,7 @@ extension ProjectBoardStage {
 
 struct ProjectsStatusBoardView: View {
   @ObservedObject var fleet: FleetConsumer
+  @ObservedObject var supervisor: SharedSupervisorClient = .shared
   @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
 
   let selectedProjectId: String?
@@ -1202,6 +1245,7 @@ struct ProjectsStatusBoardView: View {
   @State private var selectedFilter: ProjectsBoardFilter = .all
   @State private var searchQuery: String = ""
   @State private var expandedProjectIds: Set<String> = []
+  @State private var showBriefSchedulePopover: Bool = false
 
   private var board: ProjectsBoardSnapshot {
     ProjectsBoardBuilder.build(
@@ -1222,11 +1266,32 @@ struct ProjectsStatusBoardView: View {
     board.items.filter { $0.matches(filter: filter) }.count
   }
 
+  /// Builds the full-portfolio Chief-of-Staff brief prompt. Prefers the Hub's
+  /// canonical `briefPrompt` when available; otherwise covers ALL pinned projects
+  /// (never truncating to 6) with decision context, inline visuals, links, and 24h wins.
+  static func buildSupervisorBriefPrompt(for snapshot: ProjectsBoardSnapshot) -> String {
+    if let hubPrompt = snapshot.summary.briefPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !hubPrompt.isEmpty {
+      return hubPrompt
+    }
+    let s = snapshot.summary
+    let pinnedNames = snapshot.items.filter(\.isPinned).map(\.name)
+    let pinnedContext = pinnedNames.isEmpty
+      ? ""
+      : " Cover ALL \(pinnedNames.count) pinned projects (\(pinnedNames.joined(separator: ", ")))."
+    var extraMetrics: [String] = []
+    if let shipped = s.shippedLast24hCount, shipped > 0 {
+      extraMetrics.append("\(shipped) shipped in last 24h")
+    }
+    if let autoUnblocking = s.autoUnblockingCount, autoUnblocking > 0 {
+      extraMetrics.append("\(autoUnblocking) auto-unblocking")
+    }
+    let extraSuffix = extraMetrics.isEmpty ? "" : "; \(extraMetrics.joined(separator: ", "))"
+    return "Give me a human Chief-of-Staff portfolio brief across the entire fleet (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.idleProjects) quiet, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Include full decision context with recommended options, inline before/after visuals and screenshots where available, clickable website and PR links, concrete blockers, 24h shipped wins, and the highest-leverage next actions."
+  }
+
   private var supervisorBriefPrompt: String {
-    let s = board.summary
-    let pinnedNames = board.items.filter(\.isPinned).prefix(6).map(\.name)
-    let pinnedContext = pinnedNames.isEmpty ? "" : " Focus on pinned projects (\(pinnedNames.joined(separator: ", ")))."
-    return "Give me a concise live portfolio status brief (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.idleProjects) quiet, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked).\(pinnedContext) Highlight decisions waiting on me, concrete blockers, open PRs ready to move, and the highest-leverage next action."
+    Self.buildSupervisorBriefPrompt(for: board)
   }
 
   var body: some View {
@@ -1359,6 +1424,31 @@ struct ProjectsStatusBoardView: View {
       .buttonStyle(.plain)
       .disabled(fleet.isLoadingPortfolio)
       .help("Refresh live portfolio status across all projects")
+
+      Button {
+        showBriefSchedulePopover.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "clock.badge.checkmark")
+            .font(.system(size: 11.5, weight: .medium))
+          Text("3×/day Briefs")
+            .font(.system(size: 12, weight: .medium))
+        }
+        .foregroundStyle(appearance.ink)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(appearance.edgeStrong, lineWidth: 0.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+      }
+      .buttonStyle(.plain)
+      .help("Configure automatic 3×/day Chief-of-Staff briefs")
+      .popover(isPresented: $showBriefSchedulePopover, arrowEdge: .bottom) {
+        MacBriefSchedulePopoverView(supervisor: supervisor)
+      }
 
       Button {
         onAskSupervisorForBrief(supervisorBriefPrompt)
@@ -3547,5 +3637,228 @@ private struct ProjectStrategicCharterCard: View {
       RoundedRectangle(cornerRadius: 8, style: .continuous)
         .strokeBorder(isMutedMode ? appearance.edge : tint.opacity(0.26), lineWidth: 0.5)
     )
+  }
+}
+
+// MARK: - 3x/Day Chief-of-Staff Brief Schedule Popover
+
+private struct MacBriefSchedulePopoverView: View {
+  @ObservedObject var supervisor: SharedSupervisorClient
+  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
+
+  @State private var config: BriefScheduleConfig = BriefScheduleConfig(
+    ok: true,
+    enabled: true,
+    timezone: TimeZone.current.identifier,
+    slots: [
+      BriefScheduleSlot(id: "morning", label: "Morning", dailyAt: "08:30", enabled: true),
+      BriefScheduleSlot(id: "midday", label: "Midday", dailyAt: "13:00", enabled: true),
+      BriefScheduleSlot(id: "evening", label: "Evening", dailyAt: "18:30", enabled: true)
+    ]
+  )
+  @State private var isLoading: Bool = true
+  @State private var isSaving: Bool = false
+  @State private var runningSlotId: String? = nil
+  @State private var statusBanner: String? = nil
+  @State private var errorBanner: String? = nil
+
+  private var preferredRunSlotId: String {
+    config.slots.first(where: \.enabled)?.id ?? config.slots.first?.id ?? "morning"
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("3×/day Chief-of-Staff Briefs")
+            .font(WorkspaceTheme.Typography.headline)
+            .foregroundStyle(appearance.ink)
+          Text("Timezone: \(config.timezone)")
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(appearance.muted)
+        }
+        Spacer()
+        Toggle("", isOn: $config.enabled)
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .controlSize(.small)
+      }
+
+      Divider()
+
+      if isLoading {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Loading brief schedule…")
+            .font(WorkspaceTheme.Typography.secondary)
+            .foregroundStyle(appearance.muted)
+        }
+        .padding(.vertical, 8)
+      } else {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach($config.slots) { $slot in
+            HStack(spacing: 8) {
+              Toggle(isOn: $slot.enabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(slot.label)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(appearance.ink)
+                  if let meta = slotMetaText(slot) {
+                    Text(meta)
+                      .font(.system(size: 10.5))
+                      .foregroundStyle(appearance.muted)
+                      .lineLimit(1)
+                  }
+                }
+              }
+              .toggleStyle(.checkbox)
+              .disabled(!config.enabled)
+
+              Spacer(minLength: 6)
+
+              TextField("HH:MM", text: $slot.dailyAt)
+                .textFieldStyle(.roundedBorder)
+                .font(WorkspaceTheme.Typography.dataMono)
+                .frame(width: 68)
+                .multilineTextAlignment(.center)
+                .disabled(!config.enabled || !slot.enabled)
+
+              Button {
+                runSlot(slot.id)
+              } label: {
+                if runningSlotId == slot.id {
+                  ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.75)
+                } else {
+                  Image(systemName: "play.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                }
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.small)
+              .disabled(runningSlotId != nil)
+              .help("Run \(slot.label) brief now")
+            }
+          }
+        }
+      }
+
+      if let statusBanner {
+        Text(statusBanner)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(appearance.accent)
+      }
+      if let errorBanner {
+        Text(errorBanner)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(appearance.alert)
+      }
+
+      Divider()
+
+      HStack(spacing: 8) {
+        Button {
+          runSlot(preferredRunSlotId)
+        } label: {
+          HStack(spacing: 5) {
+            if runningSlotId != nil {
+              ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            } else {
+              Image(systemName: "sparkles")
+                .font(.system(size: 11, weight: .semibold))
+            }
+            Text("Run Brief Now")
+              .font(.system(size: 12, weight: .medium))
+          }
+        }
+        .buttonStyle(.bordered)
+        .disabled(isLoading || runningSlotId != nil)
+
+        Spacer()
+
+        Button {
+          saveSchedule()
+        } label: {
+          HStack(spacing: 5) {
+            if isSaving {
+              ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            }
+            Text("Save")
+              .font(.system(size: 12, weight: .semibold))
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(appearance.accent)
+        .disabled(isLoading || isSaving)
+      }
+    }
+    .padding(14)
+    .frame(width: 340)
+    .task {
+      await loadSchedule()
+    }
+  }
+
+  private func slotMetaText(_ slot: BriefScheduleSlot) -> String? {
+    var parts: [String] = []
+    if let status = slot.lastRunStatus, !status.isEmpty {
+      parts.append("Last: \(status)")
+    }
+    if let nextRun = slot.nextRunAt.flatMap(FleetWatching.parseDate) {
+      let formatter = DateFormatter()
+      formatter.timeStyle = .short
+      formatter.dateStyle = .none
+      parts.append("Next \(formatter.string(from: nextRun))")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+
+  private func loadSchedule() async {
+    isLoading = true
+    errorBanner = nil
+    defer { isLoading = false }
+    do {
+      config = try await supervisor.fetchBriefSchedule()
+    } catch {
+      errorBanner = "Could not load schedule: \(error.localizedDescription)"
+    }
+  }
+
+  private func saveSchedule() {
+    guard !isSaving else { return }
+    isSaving = true
+    statusBanner = nil
+    errorBanner = nil
+    let snapshot = config
+    Task { @MainActor in
+      defer { isSaving = false }
+      do {
+        config = try await supervisor.updateBriefSchedule(snapshot)
+        statusBanner = "Saved brief schedule"
+      } catch {
+        errorBanner = "Save failed: \(error.localizedDescription)"
+      }
+    }
+  }
+
+  private func runSlot(_ slotId: String) {
+    guard runningSlotId == nil else { return }
+    runningSlotId = slotId
+    statusBanner = nil
+    errorBanner = nil
+    Task { @MainActor in
+      defer { runningSlotId = nil }
+      do {
+        let res = try await supervisor.runBriefNow(slotId: slotId)
+        statusBanner = res.queued == true ? "Brief queued (\(slotId))" : "Brief triggered (\(slotId))"
+      } catch {
+        errorBanner = "Run failed: \(error.localizedDescription)"
+      }
+    }
   }
 }

@@ -991,6 +991,8 @@ public struct FleetPortfolioTotals: Codable, Sendable, Equatable {
     public var waitingOnYou: Int?
     public var movingForward: Int?
     public var done: Int?
+    public var shippedLast24hCount: Int?
+    public var autoUnblockingCount: Int?
 
     public init(
         projects: Int = 0,
@@ -1007,7 +1009,9 @@ public struct FleetPortfolioTotals: Codable, Sendable, Equatable {
         working: Int? = nil,
         waitingOnYou: Int? = nil,
         movingForward: Int? = nil,
-        done: Int? = nil
+        done: Int? = nil,
+        shippedLast24hCount: Int? = nil,
+        autoUnblockingCount: Int? = nil
     ) {
         self.projects = projects
         self.threads = threads
@@ -1024,12 +1028,14 @@ public struct FleetPortfolioTotals: Codable, Sendable, Equatable {
         self.waitingOnYou = waitingOnYou
         self.movingForward = movingForward
         self.done = done
+        self.shippedLast24hCount = shippedLast24hCount
+        self.autoUnblockingCount = autoUnblockingCount
     }
 
     private enum CodingKeys: String, CodingKey {
         case projects, threads, running, waitingCi, needsYou, orphanedNeedsHuman
         case stalled, activeWorkItems, activeWorkUnowned, pinned, blocked, working
-        case waitingOnYou, movingForward, done
+        case waitingOnYou, movingForward, done, shippedLast24hCount, autoUnblockingCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -1049,6 +1055,28 @@ public struct FleetPortfolioTotals: Codable, Sendable, Equatable {
         waitingOnYou = c.lenient(Int.self, .waitingOnYou)
         movingForward = c.lenient(Int.self, .movingForward)
         done = c.lenient(Int.self, .done)
+        shippedLast24hCount = c.lenient(Int.self, .shippedLast24hCount)
+        autoUnblockingCount = c.lenient(Int.self, .autoUnblockingCount)
+    }
+}
+
+public struct FleetPortfolioSummary: Codable, Sendable, Equatable {
+    public var shippedLast24hCount: Int?
+    public var autoUnblockingCount: Int?
+
+    public init(shippedLast24hCount: Int? = nil, autoUnblockingCount: Int? = nil) {
+        self.shippedLast24hCount = shippedLast24hCount
+        self.autoUnblockingCount = autoUnblockingCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shippedLast24hCount, autoUnblockingCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        shippedLast24hCount = c.lenient(Int.self, .shippedLast24hCount)
+        autoUnblockingCount = c.lenient(Int.self, .autoUnblockingCount)
     }
 }
 
@@ -1057,21 +1085,27 @@ public struct FleetPortfolio: Codable, Sendable, Equatable {
     public var snapshotAt: String?
     public var totals: FleetPortfolioTotals
     public var projects: [FleetPortfolioProject]
+    public var briefPrompt: String?
+    public var summary: FleetPortfolioSummary?
 
     public init(
         at: String? = nil,
         snapshotAt: String? = nil,
         totals: FleetPortfolioTotals = FleetPortfolioTotals(),
-        projects: [FleetPortfolioProject] = []
+        projects: [FleetPortfolioProject] = [],
+        briefPrompt: String? = nil,
+        summary: FleetPortfolioSummary? = nil
     ) {
         self.at = at
         self.snapshotAt = snapshotAt
         self.totals = totals
         self.projects = projects
+        self.briefPrompt = briefPrompt
+        self.summary = summary
     }
 
     private enum CodingKeys: String, CodingKey {
-        case at, snapshotAt, totals, projects
+        case at, snapshotAt, totals, projects, briefPrompt, summary
     }
 
     public init(from decoder: Decoder) throws {
@@ -1080,6 +1114,98 @@ public struct FleetPortfolio: Codable, Sendable, Equatable {
         snapshotAt = c.lenient(String.self, .snapshotAt)
         projects = c.lenientList(FleetPortfolioProject.self, .projects)
         totals = c.lenient(FleetPortfolioTotals.self, .totals) ?? FleetPortfolioTotals(projects: projects.count)
+        briefPrompt = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .briefPrompt))
+        summary = c.lenient(FleetPortfolioSummary.self, .summary)
+    }
+}
+
+// MARK: - 3x/Day Chief-of-Staff Brief Schedule (GET/PUT /fleet/api/brief-schedule)
+
+public struct BriefScheduleSlot: Codable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public var label: String
+    public var dailyAt: String
+    public var enabled: Bool
+    public let lastRunAt: String?
+    public let lastRunStatus: String?
+    public let nextRunAt: String?
+
+    public init(
+        id: String,
+        label: String,
+        dailyAt: String,
+        enabled: Bool,
+        lastRunAt: String? = nil,
+        lastRunStatus: String? = nil,
+        nextRunAt: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.dailyAt = dailyAt
+        self.enabled = enabled
+        self.lastRunAt = lastRunAt
+        self.lastRunStatus = lastRunStatus
+        self.nextRunAt = nextRunAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, dailyAt, enabled, lastRunAt, lastRunStatus, nextRunAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.lenient(String.self, .label) ?? id.capitalized
+        dailyAt = c.lenient(String.self, .dailyAt) ?? "09:00"
+        enabled = c.lenient(Bool.self, .enabled) ?? true
+        lastRunAt = c.lenient(String.self, .lastRunAt)
+        lastRunStatus = c.lenient(String.self, .lastRunStatus)
+        nextRunAt = c.lenient(String.self, .nextRunAt)
+    }
+}
+
+public struct BriefScheduleConfig: Codable, Equatable, Sendable {
+    public let ok: Bool?
+    public var enabled: Bool
+    public var timezone: String
+    public var slots: [BriefScheduleSlot]
+
+    public init(
+        ok: Bool? = true,
+        enabled: Bool = true,
+        timezone: String = TimeZone.current.identifier,
+        slots: [BriefScheduleSlot] = []
+    ) {
+        self.ok = ok
+        self.enabled = enabled
+        self.timezone = timezone
+        self.slots = slots
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, enabled, timezone, slots
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, .ok)
+        enabled = c.lenient(Bool.self, .enabled) ?? false
+        timezone = c.lenient(String.self, .timezone) ?? TimeZone.current.identifier
+        slots = c.lenientList(BriefScheduleSlot.self, .slots)
+    }
+}
+
+public struct BriefScheduleRunResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let queued: Bool?
+    public let jobId: String?
+    public let slotId: String?
+
+    public init(ok: Bool, queued: Bool? = nil, jobId: String? = nil, slotId: String? = nil) {
+        self.ok = ok
+        self.queued = queued
+        self.jobId = jobId
+        self.slotId = slotId
     }
 }
 

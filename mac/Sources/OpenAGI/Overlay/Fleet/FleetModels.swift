@@ -1916,11 +1916,13 @@ struct FleetPortfolioTotals: Codable, Equatable, Sendable {
   let waitingOnYou: Int?
   let movingForward: Int?
   let done: Int?
+  let shippedLast24hCount: Int?
+  let autoUnblockingCount: Int?
 
   enum CodingKeys: String, CodingKey {
     case projects, threads, running, waitingCi, needsYou, orphanedNeedsHuman, stalled
     case activeWorkItems, activeWorkUnowned, pinned, blocked, openPrs
-    case waitingOnYou, movingForward, done
+    case waitingOnYou, movingForward, done, shippedLast24hCount, autoUnblockingCount
   }
 
   private enum AltKeys: String, CodingKey {
@@ -1942,7 +1944,9 @@ struct FleetPortfolioTotals: Codable, Equatable, Sendable {
     openPrs: Int? = nil,
     waitingOnYou: Int? = nil,
     movingForward: Int? = nil,
-    done: Int? = nil
+    done: Int? = nil,
+    shippedLast24hCount: Int? = nil,
+    autoUnblockingCount: Int? = nil
   ) {
     self.projects = projects
     self.threads = threads
@@ -1959,6 +1963,8 @@ struct FleetPortfolioTotals: Codable, Equatable, Sendable {
     self.waitingOnYou = waitingOnYou
     self.movingForward = movingForward
     self.done = done
+    self.shippedLast24hCount = shippedLast24hCount
+    self.autoUnblockingCount = autoUnblockingCount
   }
 
   init(from decoder: Decoder) throws {
@@ -1981,6 +1987,8 @@ struct FleetPortfolioTotals: Codable, Equatable, Sendable {
     waitingOnYou = try? c.decodeIfPresent(Int.self, forKey: .waitingOnYou)
     movingForward = try? c.decodeIfPresent(Int.self, forKey: .movingForward)
     done = try? c.decodeIfPresent(Int.self, forKey: .done)
+    shippedLast24hCount = try? c.decodeIfPresent(Int.self, forKey: .shippedLast24hCount)
+    autoUnblockingCount = try? c.decodeIfPresent(Int.self, forKey: .autoUnblockingCount)
   }
 }
 
@@ -2893,27 +2901,54 @@ struct FleetPortfolioProject: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+/// Optional Chief-of-Staff summary block returned alongside `totals` on `GET /fleet/api/portfolio`.
+struct FleetPortfolioSummary: Codable, Equatable, Sendable {
+  let shippedLast24hCount: Int?
+  let autoUnblockingCount: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case shippedLast24hCount, autoUnblockingCount
+  }
+
+  init(shippedLast24hCount: Int? = nil, autoUnblockingCount: Int? = nil) {
+    self.shippedLast24hCount = shippedLast24hCount
+    self.autoUnblockingCount = autoUnblockingCount
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    shippedLast24hCount = try? c.decodeIfPresent(Int.self, forKey: .shippedLast24hCount)
+    autoUnblockingCount = try? c.decodeIfPresent(Int.self, forKey: .autoUnblockingCount)
+  }
+}
+
 /// Canonical response envelope from `GET /fleet/api/portfolio`.
 struct FleetPortfolioSnapshot: Codable, Equatable, Sendable {
   let at: String?
   let snapshotAt: String?
   let totals: FleetPortfolioTotals
   let projects: [FleetPortfolioProject]
+  let briefPrompt: String?
+  let summary: FleetPortfolioSummary?
 
   enum CodingKeys: String, CodingKey {
-    case at, snapshotAt, totals, projects
+    case at, snapshotAt, totals, projects, briefPrompt, summary
   }
 
   init(
     at: String? = nil,
     snapshotAt: String? = nil,
     totals: FleetPortfolioTotals = FleetPortfolioTotals(),
-    projects: [FleetPortfolioProject] = []
+    projects: [FleetPortfolioProject] = [],
+    briefPrompt: String? = nil,
+    summary: FleetPortfolioSummary? = nil
   ) {
     self.at = at
     self.snapshotAt = snapshotAt
     self.totals = totals
     self.projects = projects
+    self.briefPrompt = briefPrompt
+    self.summary = summary
   }
 
   init(from decoder: Decoder) throws {
@@ -2922,6 +2957,10 @@ struct FleetPortfolioSnapshot: Codable, Equatable, Sendable {
     snapshotAt = try? c.decodeIfPresent(String.self, forKey: .snapshotAt)
     totals = (try? c.decodeIfPresent(FleetPortfolioTotals.self, forKey: .totals)) ?? FleetPortfolioTotals()
     projects = ((try? c.decodeIfPresent([Lossy<FleetPortfolioProject>].self, forKey: .projects)) ?? []).compactMap(\.value)
+    let rawBrief = (try? c.decodeIfPresent(String.self, forKey: .briefPrompt))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    briefPrompt = (rawBrief?.isEmpty == false) ? rawBrief : nil
+    summary = try? c.decodeIfPresent(FleetPortfolioSummary.self, forKey: .summary)
   }
 }
 

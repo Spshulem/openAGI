@@ -231,7 +231,13 @@ const PATTERNS = [
   { method: "GET", re: /^\/coding\/api\/browser\/sessions\/bsess_[A-Za-z0-9_-]{4,80}$/ },
   { method: "POST", re: /^\/coding\/api\/browser\/sessions\/bsess_[A-Za-z0-9_-]{4,80}\/(?:takeover|private-login|handback|input|save-profile|close)$/ },
   { method: "POST", re: /^\/coding\/api\/browser\/profiles\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/(?:revoke|logout)$/ },
-  { method: "GET", re: /^\/coding\/api\/browser\/preview\/bsess_[A-Za-z0-9_-]{4,80}(?:\/.*)?$/ }
+  { method: "GET", re: /^\/coding\/api\/browser\/preview\/bsess_[A-Za-z0-9_-]{4,80}(?:\/.*)?$/ },
+  // Authenticated Hub media assets (inline screenshots & visual attachments).
+  { method: "GET", re: /^\/api\/media\/med_[a-f0-9]{16,32}$/ },
+  // 3x/day Chief-of-Staff brief schedule read, update, and manual run.
+  { method: "GET", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ },
+  { method: "PUT", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ },
+  { method: "POST", re: /^\/fleet\/api\/brief-schedule(?:\/run)?$/ }
 ];
 
 export function isMobileRouteAllowed(method, pathname) {
