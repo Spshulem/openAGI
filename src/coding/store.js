@@ -2110,7 +2110,7 @@ export class CodingStore {
       if (hostNodeId && chat.hostNodeId !== hostNodeId) continue;
       if (sourceKind && chat.sourceKind !== sourceKind) continue;
       if (!includeArchived && isArchived) continue;
-      const proj = chat.projectId ? this.projectsCache?.get?.(chat.projectId) : null;
+      const proj = this.projects.get(chat.projectId);
       const haystack = [
         chat.title,
         chat.branch,

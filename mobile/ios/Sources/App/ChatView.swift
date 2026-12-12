@@ -1975,7 +1975,9 @@ private struct ChatBudgetExceededBar: View {
     let message: ChatMessage
     let conversation: ChatConversation
     let onOpenBudgetSettings: () -> Void
-    @State private var usesPlan: Bool?
+    private enum RouteState { case loading, plan, api, unavailable }
+    @State private var route: RouteState = .loading
+    @State private var lookupAttempt = 0
     @State private var isWorking = false
     @State private var showingCustomPrompt = false
     @State private var customAmountText = "50"
@@ -1983,7 +1985,8 @@ private struct ChatBudgetExceededBar: View {
 
     var body: some View {
         Group {
-            if usesPlan == true {
+            switch route {
+            case .plan:
                 if !message.retrySafe {
                     Button("Retry with subscription") {
                         Task {
@@ -1995,12 +1998,29 @@ private struct ChatBudgetExceededBar: View {
                     .disabled(isWorking || conversation.isSending)
                 }
                 if let note { Text(note.text).font(Theme.Typography.caption) }
-            } else if usesPlan == false {
+            case .api:
                 budgetActions
+            case .loading:
+                ProgressView("Checking model settings…")
+            case .unavailable:
+                VStack(alignment: .leading) {
+                    Text("Couldn’t check which model account this chat uses.")
+                    HStack {
+                        Button("Check again") { lookupAttempt += 1 }
+                        Button("Settings", action: onOpenBudgetSettings)
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
         }
-        .task(id: message.id) {
-            usesPlan = try? await model.client.modelSettings().active.usesCodexPlan
+        .task(id: "\(message.id):\(lookupAttempt)") {
+            route = .loading
+            do {
+                let plan = try await model.client.modelSettings().active.usesCodexPlan
+                if !Task.isCancelled { route = plan ? .plan : .api }
+            } catch {
+                if !Task.isCancelled { route = .unavailable }
+            }
         }
     }
 
