@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -79,8 +80,8 @@ test("findCliBinary discovers ~/.claude/local, Volta, Bun, and newest NVM Node v
 });
 
 test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user bins, and binPath dir", async () => {
-  const homeDir = "/Users/example";
-  const nvmCodexBin = "/Users/example/.nvm/versions/node/v22.14.0/bin/codex";
+  const homeDir = codexPlanHome();
+  const nvmCodexBin = path.join(homeDir, ".nvm/versions/node/v22.14.0/bin/codex");
   const childEnv = buildCliChildEnv({
     env: {
       PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -116,7 +117,7 @@ test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user
 
   // ClaudeCliProvider and CodexCliProvider forward binPath to buildCliChildEnv
   let claudePathSeen = "";
-  const claudeBin = "/Users/example/.claude/local/claude";
+  const claudeBin = path.join(homeDir, ".claude/local/claude");
   const claudeProvider = new ClaudeCliProvider({
     bin: claudeBin,
     env: { PATH: "/usr/bin:/bin", HOME: homeDir },
@@ -132,8 +133,6 @@ test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user
   await claudeProvider.generate({ input: "hi", messages: [] });
   assert.equal(claudePathSeen.split(path.delimiter)[0], path.dirname(claudeBin));
 
-  fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(homeDir, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "fixture" } }));
   let codexPathSeen = "";
   const codexProvider = new CodexCliProvider({
     bin: nvmCodexBin,
