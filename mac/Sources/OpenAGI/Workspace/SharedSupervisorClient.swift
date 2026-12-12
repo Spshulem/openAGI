@@ -1955,6 +1955,8 @@ final class SharedSupervisorClient: ObservableObject {
           body["focusedCardId"] = card
         }
         if !next.payload.attachments.isEmpty { body["attachments"] = next.payload.attachments.map(\.agentHostPayload) }
+        if let parent = next.payload.replyToMessageId { body["replyToMessageId"] = parent }
+        if let root = next.payload.threadRootId { body["threadRootId"] = root }
         if next.origin?.sendNext == true { body["next"] = true }
         self.uploadingRequestID = next.requestID
         // An earlier try that got no answer stays uncertain until the hub
