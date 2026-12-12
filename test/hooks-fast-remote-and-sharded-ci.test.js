@@ -191,6 +191,8 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
       return { ok: true, accounts: [{ id: "acc1" }], call: lbCalls };
     },
     upsertProject: async (input) => ({ ok: true, project: input }),
+    paseoSessionSettings: async (threadKey) => ({ ok: true, settings: { threadKey, model: "before" } }),
+    updatePaseoSessionSettings: async (threadKey, input) => ({ ok: true, settings: { threadKey, model: input.model } }),
     onCodingTurnSettled: async (event) => {
       hookCalls.push(event);
       return { ok: true, handled: true, threadKey: event.threadKey };
@@ -224,6 +226,13 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
   assert.equal("state" in directLightweight, false);
   assert.equal("activeWork" in directLightweight, false);
   assert.equal(stateCalls, 0, "lightweight call must never serialize supervisor.getState()");
+
+  const threadKey = "coding:chat_settings";
+  const read = await remote.paseoSessionSettings(threadKey);
+  const updated = await remote.updatePaseoSessionSettings(threadKey, { confirmed: true, model: "after" });
+  assert.deepEqual(read.settings, { threadKey, model: "before" });
+  assert.deepEqual(updated.settings, { threadKey, model: "after" });
+  assert.equal(stateCalls, 0, "reading and updating one chat must not serialize the worker's entire fleet");
 
   // 2. Remote getHierarchy uses lightweight + SWR cache; upsertProject invalidates cache.
   const h1 = await remote.getHierarchy({});
