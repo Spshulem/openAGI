@@ -318,7 +318,9 @@ test("startSession / fleet_start_session / fleet_dispatch_goal / POST /fleet/api
   });
 
   // 1. Spawn default Claude native coding session via startSession using alias 'bbapp'
+  h.supervisor.config.paseo.localServerId = "srv_mac";
   const claudeRes = await startSession(h.supervisor, {
+    serverId: "srv_mac",
     workspace: "bbapp",
     title: "Refactor auth tokens",
     prompt: "Audit token refresh flow in BuildBetter",

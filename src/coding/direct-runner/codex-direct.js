@@ -620,6 +620,12 @@ export class CodexDirectDriver {
         return;
       }
 
+      // Unknown server requests (e.g. a newer MCP elicitation) must get a
+      // response. Otherwise the CLI waits forever while we hold the writer.
+      if (msg.id != null && msg.method) {
+        transport.send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Unsupported Codex client request" } });
+        return;
+      }
       if (msg.method === "turn/started") {
         const startedTurnId = msg.params?.turn?.id ?? msg.params?.turnId ?? null;
         if (startedTurnId && !activeTurnId) activeTurnId = startedTurnId;

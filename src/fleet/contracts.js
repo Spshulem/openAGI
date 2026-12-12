@@ -414,7 +414,11 @@ function resolveLocalPaseoDefaults(home, env = process.env) {
     const rawPw = fs.readFileSync(path.join(paseoHome, "pilot-password"), "utf8").trim();
     if (rawPw) password = rawPw;
   } catch { /* optional */ }
-  return { url: normalizeLocalPaseoListen(listen, tlsEnabled), password };
+  let serverId = null;
+  try {
+    serverId = fs.readFileSync(path.join(paseoHome, "server-id"), "utf8").trim() || null;
+  } catch { /* no local Paseo installation */ }
+  return { url: normalizeLocalPaseoListen(listen, tlsEnabled), password, serverId };
 }
 
 // Single place that turns env + explicit overrides into the config every
@@ -573,6 +577,7 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         only: overrides.paseo?.only ?? envFlag(env.OPENAGI_FLEET_PASEO_ONLY),
         pollMs: Math.max(15000, envNumber(env.OPENAGI_PASEO_POLL_MS, 30000)),
         url: env.OPENAGI_PASEO_URL || localPaseo.url,
+        localServerId: localPaseo.serverId,
         password: env.OPENAGI_PASEO_PASSWORD ?? localPaseo.password,
         serverIds: String(env.OPENAGI_PASEO_SERVER_IDS ?? "").split(/[,\s]+/).filter(Boolean),
         autoHosts: overrides.paseo?.autoHosts ?? !envOff(env.OPENAGI_PASEO_AUTO_HOSTS),

@@ -16,6 +16,7 @@ import { MEDIA_ID_RE } from "../media-store.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
+import { changedPaseoSettings } from "./paseo-settings.js";
 import {
   BATCH_DELIVERY_DEADLINE_MS,
   BATCH_DELIVERY_PER_CARD_MS,
@@ -1624,18 +1625,18 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       sideEffects: false,
       timeoutMs: 30_000,
       description:
-        "Inspect live per-session settings on one exact Paseo coding session (`paseo:<serverId>.<agentId>`): current `model`, `reasoningEffort`, `serviceTier` (e.g. `default` / `priority` / `ultrafast`), and `permissions`, every selectable choice supported by that Paseo host/provider, `status` (`ready` / `busy` / `pending`), `activeTurn`, `pendingPermissionCount`, and `targetFingerprint`. Use this before retrying a failing Paseo session (`503 auth_not_found`, `400 unknown provider for model`, `model_not_found`) so you can diagnose and fix `serviceTier` or `model` in-place via `fleet_update_session_settings` instead of blindly resending.",
+        "Inspect one OpenAGI (`coding:<chatId>`) or Paseo (`paseo:<serverId>.<agentId>`) session: current `model`, `reasoningEffort`, `serviceTier` (e.g. `default` / `priority` / `ultrafast`), and `permissions`, every selectable choice supported by that Paseo host/provider, `status` (`ready` / `busy` / `pending`), `activeTurn`, `pendingPermissionCount`, and `targetFingerprint`. Use this before retrying a failing Paseo session (`503 auth_not_found`, `400 unknown provider for model`, `model_not_found`) so you can diagnose and fix `serviceTier` or `model` in-place via `fleet_update_session_settings` instead of blindly resending.",
       parameters: {
         type: "object",
         properties: {
-          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Paseo session key (`paseo:<serverId>.<agentId>`)." }
+          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Exact key: coding:<chatId> or paseo:<serverId>.<agentId>." }
         },
         required: ["key"],
         additionalProperties: false
       },
       handler: async (args = {}) => {
         const key = typeof args.key === "string" ? args.key.trim() : "";
-        if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
+        if (!/^(?:paseo|coding):\S+$/.test(key)) throw new Error("Pass an exact coding: or paseo: session key.");
         const res = await supervisor.paseoSessionSettings(key);
         if (!res?.ok) {
           throw new Error(`Could not read Paseo session settings (${res?.status ?? "unavailable"}): ${clip(res?.detail ?? "unavailable", 240)}`);
@@ -1657,12 +1658,12 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           : false
       ),
       description:
-        "Update per-session settings (`serviceTier`, `model`, `reasoningEffort`, or `permissions`) in-place on one idle Paseo coding session (`paseo:<serverId>.<agentId>`) with readback verification—preserving its conversation history and background tasks without restarting or creating a new session. Use this to unblock Codex sessions failing with `503 auth_not_found` on `serviceTier: 'ultrafast'` (switch `serviceTier` to `'priority'` [Fast], or `'default'` [Normal]), or to switch an unavailable/capped model to a supported model from `fleet_session_settings`. Never clears or approves pending permission requests, and refuses while a turn is actively running.",
+        "Update per-session settings (`serviceTier`, `model`, `reasoningEffort`, or `permissions`) in-place on one idle native OpenAGI (`coding:<chatId>`) or Paseo (`paseo:<serverId>.<agentId>`) session with readback verification—preserving its conversation history and background tasks without restarting or creating a new session. Use this to unblock Codex sessions failing with `503 auth_not_found` on `serviceTier: 'ultrafast'` (switch `serviceTier` to `'priority'` [Fast], or `'default'` [Normal]), or to switch an unavailable/capped model to a supported model from `fleet_session_settings`. Never clears or approves pending permission requests, and refuses while a turn is actively running.",
       parameters: {
         type: "object",
         properties: {
-          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Paseo session key (`paseo:<serverId>.<agentId>`)." },
-          serviceTier: { type: "string", minLength: 1, maxLength: 80, description: "Speed tier ID supported by the host/provider (for Codex: `'default'` [Normal], `'priority'` [Fast], `'ultrafast'` [Ultrafast])." },
+          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Exact key: coding:<chatId> or paseo:<serverId>.<agentId>." },
+          serviceTier: { type: "string", minLength: 1, maxLength: 80, description: "Speed ID: default (Normal), priority (Fast), ultrafast (Ultrafast). For speed alone send only key and serviceTier. If rejected, inspect this session's options; never repeat an identical failed call." },
           model: { type: "string", minLength: 1, maxLength: 160, description: "Selectable model ID from `fleet_session_settings` (e.g. `'gpt-6.2-astra'`, `'gpt-6.2-sol'`)." },
           reasoningEffort: { type: "string", minLength: 1, maxLength: 80, description: "Selectable reasoning/thinking effort ID from `fleet_session_settings` (e.g. `'medium'`, `'high'`, `'xhigh'`)." },
           permissions: { type: "string", minLength: 1, maxLength: 80, description: "Selectable per-session permission control ID from `fleet_session_settings` (always requires explicit owner confirmation)." },
@@ -1733,11 +1734,11 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       needsConfirmation: true,
       supervisorAutoApprove: true,
       description:
-        "Fail over a Paseo coding session (`paseo:<serverId>.<agentId>`) that hit a provider usage/quota/auth limit onto a ready alternate provider (such as Claude or Antigravity) in the exact same workspace directory, transferring Active Work goal ownership and bounded conversation context.",
+        "Fail over a Paseo session, or move an idle native OpenAGI coding:<chatId> from Claude or Antigravity to Codex in place with preferredProviders: ['codex']. For native sessions this only prepares the next turn. Inspect settings and send one scoped continuation if still needed. Never duplicate a running owner.",
       parameters: {
         type: "object",
         properties: {
-          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Paseo session key (`paseo:<serverId>.<agentId>`)" },
+          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Exact coding:<chatId> or paseo:<serverId>.<agentId> key" },
           preferredProviders: {
             type: "array",
             items: { type: "string", enum: ["claude", "antigravity", "codex"] },
@@ -1751,7 +1752,10 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       },
       prepareApprovalArgs: (args = {}) => {
         const key = typeof args.key === "string" ? args.key.trim() : "";
-        if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
+        if (!/^(?:coding|paseo):\S+$/.test(key)) throw new Error("Pass an exact coding: or paseo: session key.");
+        if (key.startsWith("coding:") && (args.preferredProviders?.length !== 1 || args.preferredProviders[0] !== "codex")) {
+          throw new Error("Native handoff requires the single explicit target codex.");
+        }
         const ctx = resolveSessionSummaryContext(supervisor, key);
         return {
           key,
@@ -2366,7 +2370,7 @@ function resolveSessionSettingChoice(settingName, rawValue, choices) {
 
 function normalizeSessionSettingsArgs(args = {}) {
   const key = typeof args?.key === "string" ? args.key.trim() : "";
-  if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
+  if (!/^(?:paseo|coding):\S+$/.test(key)) throw new Error("Pass an exact coding: or paseo: session key.");
   const patch = {
     ...(typeof args.serviceTier === "string" && args.serviceTier.trim() ? { serviceTier: args.serviceTier.trim() } : {}),
     ...(typeof args.model === "string" && args.model.trim() ? { model: args.model.trim() } : {}),
@@ -2414,7 +2418,7 @@ async function fleetSessionSettingsTarget(supervisor, args = {}) {
   let ctx = resolveSessionSummaryContext(supervisor, key);
   let targetFingerprint = callerFingerprint ?? null;
   let current = null;
-  const resolved = { ...rawPatch };
+  let resolved = { ...rawPatch };
   if (typeof supervisor.paseoSessionSettings === "function") {
     const read = await supervisor.paseoSessionSettings(key);
     if (!read?.ok || !read.settings) {
@@ -2436,14 +2440,19 @@ async function fleetSessionSettingsTarget(supervisor, args = {}) {
     if (settings.status === "busy") {
       throw new Error("This Paseo session has an active turn running; wait for the turn to finish before changing settings.");
     }
+    resolved = changedPaseoSettings(rawPatch, current);
+    // Leave a no-op verifiable against the same fingerprint at execution.
+    if (!Object.keys(resolved).length) {
+      return { key, ...rawPatch, current, targetFingerprint: targetFingerprint || settings.targetFingerprint };
+    }
     for (const settingName of ["serviceTier", "model", "permissions"]) {
-      if (!rawPatch[settingName]) continue;
+      if (!resolved[settingName]) continue;
       if (settings.unavailable?.[settingName]) {
         throw new Error(`${settingName} cannot be changed on this Paseo session: ${clip(settings.unavailable[settingName], 200)}`);
       }
       resolved[settingName] = resolveSessionSettingChoice(settingName, rawPatch[settingName], settings.supported?.[settingName]);
     }
-    if (rawPatch.reasoningEffort) {
+    if (resolved.reasoningEffort) {
       const targetModelChoice = resolved.model
         ? (settings.supported?.model ?? []).find((item) => item?.id === resolved.model) ?? null
         : null;

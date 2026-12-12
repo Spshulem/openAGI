@@ -934,7 +934,7 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
       const emit = (m) => { for (const fn of listeners) fn(m); };
       return {
         send(msg) {
-          if (msg.id != null && !msg.method && msg.result) {
+          if (msg.id != null && !msg.method && (msg.result || msg.error)) {
             v2Responses.push(msg);
             return;
           }
@@ -955,7 +955,8 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
                 method: "item/fileChange/requestApproval",
                 params: { reason: "Edit app.js", changes: [{ path: "app.js", diff: "+export const v = 2;" }] }
               });
-              for (let i = 0; i < 20 && v2Responses.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+              emit({ jsonrpc: "2.0", id: 703, method: "unknown/request" });
+              for (let i = 0; i < 20 && v2Responses.length < 3; i++) await new Promise((r) => setTimeout(r, 10));
               emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_v2", turn: { status: "completed" } } });
             });
           }
@@ -978,6 +979,7 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
   assert.deepEqual(seenKinds, ["command", "file_change"]);
   assert.deepEqual(v2Responses.find((r) => r.id === 701)?.result, { decision: "accept" });
   assert.deepEqual(v2Responses.find((r) => r.id === 702)?.result, { decision: "decline" });
+  assert.equal(v2Responses.find((r) => r.id === 703)?.error.code, -32601);
 
   // 6. Codex v2 `error` notification AND `turn/completed` with `turn.status === "failed"` reject
   const failNotifCodex = new CodexDirectDriver({

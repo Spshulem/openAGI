@@ -39,7 +39,7 @@ import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
 import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
 import { readLiveClaudePeers } from "./coding/importers/claude.js";
-import { runImport as runCodingImport } from "./coding/importers/index.js";
+import { runImport as runCodingImport, shouldAutoImportHistory } from "./coding/importers/index.js";
 import { batchPaseoTakeover } from "./coding/takeover.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
@@ -1260,13 +1260,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // one (the main can then list, start and reply to coding sessions here);
   // OPENAGI_CODING_NODE=0 or 1 overrides. With no workspaces chosen it lists
   // nothing and starts nothing.
-  const codingNodeEnabledHere = () => {
+  const configuredCodingNode = () => {
     if (typeof options.codingNodeEnabled === "boolean") return options.codingNodeEnabled;
     const value = String(getServiceEnv().OPENAGI_CODING_NODE ?? "").trim().toLowerCase();
     if (["0", "false", "no", "off"].includes(value)) return false;
     if (["1", "true", "yes", "on"].includes(value)) return true;
-    return Boolean(readNodeConfig(dataDir)?.remote);
+    return undefined;
   };
+  const codingNodeEnabledHere = () => configuredCodingNode() ?? Boolean(readNodeConfig(dataDir)?.remote);
   const codingNodeProvider = () => {
     // This Mac's own supervisor when it is local (the store its Integrations
     // page configures); a separate one only when this Mac itself dispatches
@@ -1487,16 +1488,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     if (pairing.nodeToken && pairing.nodeEnrollmentConfirmed === true) return pairing.nodeToken;
     const nodeToken = pairing.nodeToken ?? randomBytes(32).toString("base64url");
     const ownerProxyToken = pairing.ownerProxyToken ?? randomBytes(32).toString("base64url");
-    pairing.nodeToken = nodeToken;
-    pairing.ownerProxyToken = ownerProxyToken;
-    pairing.nodeEnrollmentConfirmed = false;
-    writeNodeConfig({
-      remote: pairing.remote,
-      token: pairing.token,
-      nodeToken,
-      ownerProxyToken,
-      nodeEnrollmentConfirmed: false
-    }, dataDir);
+    if (pairing.nodeToken !== nodeToken || pairing.ownerProxyToken !== ownerProxyToken
+        || pairing.nodeEnrollmentConfirmed !== false) {
+      writeNodeConfig({ remote: pairing.remote, token: pairing.token,
+        nodeToken, ownerProxyToken, nodeEnrollmentConfirmed: false }, dataDir);
+    }
     const enrollmentController = new AbortController();
     const enrollmentTimeoutMs = Math.max(1_000, Math.min(30_000,
       Number(options.nodeEnrollmentTimeoutMs) || 15_000));
@@ -1518,8 +1514,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     if (!response.ok) {
       throw new Error(body.error || `node enrollment rejected: ${response.status}`);
     }
-    pairing.nodeEnrollmentConfirmed = true;
-    pairing.token = null;
+    // A CLI repair may finish while the old enrollment request is on the
+    // wire. Never overwrite the repaired pairing with that late response.
+    const current = readNodeConfig(dataDir);
+    if (current?.remote !== pairing.remote || current.nodeToken !== nodeToken
+        || current.ownerProxyToken !== ownerProxyToken || current.token !== pairing.token) {
+      throw new Error("pairing changed during enrollment");
+    }
     writeNodeConfig({
       remote: pairing.remote,
       token: null,
@@ -5887,11 +5888,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
             const heartbeatBuild = resolveBuildInfo({ packageVersion: PACKAGE_VERSION });
             let heartbeatFailStreak = 0;
+            let heartbeatPending = false;
             const sendHeartbeat = async () => {
-              if (closing) return;
+              if (closing || heartbeatPending) return;
+              heartbeatPending = true;
               try {
+                // A failed enrollment must not keep re-saving stale tokens
+                // over a repair. Never switch the running worker to a new hub.
+                const saved = readNodeConfig(dataDir);
+                if (saved?.remote !== pairing.remote) return;
                 const identity = readOrCreateIdentity(dataDir);
-                const scopedToken = await ensureScopedNodeToken(pairing, identity);
+                const scopedToken = await ensureScopedNodeToken(saved, identity);
                 if (closing) return;
                 const ctrl = new AbortController();
                 const heartbeatTimeoutMs = Math.max(1_000, Math.min(30_000,
@@ -5936,6 +5943,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (heartbeatFailStreak === 1) {
                   console.warn(`[openagi] heartbeat to main failing (${error.message}) - will keep retrying`);
                 }
+              } finally {
+                heartbeatPending = false;
               }
             };
             // Check in as soon as the listener is ready. Waiting one full
@@ -5960,9 +5969,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           // Periodic lightweight coding delta-sync across Paseo and standalone local
           // harnesses (Claude Code, Codex, Conductor, Antigravity), keeping active
           // sessions fresh in CodingStore without manual re-import.
-          const paseoDeltaSyncEnabled = options.codingPaseoDeltaSync !== false
-            && process.env.NODE_ENV !== "test"
-            && process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC !== "1";
+          const paseoDeltaSyncEnabled = process.env.NODE_ENV !== "test" && shouldAutoImportHistory({
+            paired: Boolean(pairing?.remote),
+            codingNode: configuredCodingNode() === true,
+            fleetHost: getServiceEnv().OPENAGI_FLEET_SUPERVISOR === "1" && !getServiceEnv().OPENAGI_FLEET_NODE,
+            enabled: options.codingPaseoDeltaSync,
+            disabled: process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC === "1"
+          });
           if (paseoDeltaSyncEnabled) {
             const homeDir = os.homedir();
             const paseoHomeDir = process.env.PASEO_HOME || path.join(homeDir, ".paseo");
