@@ -60,7 +60,8 @@ test("handoff waits through capacity errors and planned checks, then accepts an 
   const promise = "I’ll check the live App Store Connect draft and look for a smoke-test result.";
   assert.equal(decide(promise, 3), "wait");
   assert.equal(decide(promise, 30), "stall_nudge");
-  assert.equal(decide(promise, 60, "running"), "wait");
+  assert.equal(decide(promise, 30, "running"), "wait");
+  assert.equal(decide(promise, 60, "running"), "stall_nudge");
   assert.equal(decide("Verified build 10. The earlier [System Error] is resolved.", 35), "report_outcome");
 });
 

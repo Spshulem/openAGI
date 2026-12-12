@@ -33,6 +33,42 @@ export function describeSchedule(job) {
   return 'on a schedule';
 }
 
+// A checkpoint is bookkeeping, not another model turn. Resolve the target
+// only from the saved owner instruction. A multi-session schedule must
+// identify one of its original sessions in the follow-up, never guess.
+export async function trackedRecheckTarget(fleet, source, args) {
+  const requested = String(source?.prompt ?? "");
+  if (source?.createdBy !== "owner" || !fleet?.getActiveWork
+      || !/\b(?:recheck|monitor|follow[ -]?up|keep checking|check again|bounded checkpoint)\b/i.test(requested)) return null;
+  const project = source.project?.trim();
+  if (args.project && args.project !== project) return null;
+  const refs = text => [...new Set(String(text).match(/\bcoding:chat_[a-z0-9-]+\b/gi) ?? [])];
+  const owners = refs(requested);
+  const targets = refs(args.prompt);
+  if (targets.length > 1 || targets.some(key => !owners.includes(key))) return null;
+  const owner = targets[0] ?? (owners.length === 1 ? owners[0] : null);
+  if ((!project && !owner) || (owners.length && !owner)) return null;
+  const ids = new Set(requested.match(/\btw_[a-z0-9]+\b/gi) ?? []);
+  if (ids.size > 1) return null;
+  const candidates = new Map();
+  // Fleet digests page at 200. A quiet session can be on a later page.
+  for (let offset = 0; offset < 1000; offset += 200) {
+    const snap = await fleet.getActiveWork({ ...(project ? { project } : {}), limit: 200, offset });
+    if (!Array.isArray(snap?.items)) return null;
+    for (const item of snap.items) {
+      if ((project && item.project !== project) || (owner && item.owner?.threadKey !== owner)) continue;
+      if (ids.size && !ids.has(item.id)) continue;
+      if (["active", "blocked"].includes(item.state) && !item.outcomeVerified && !item.archivedAt) candidates.set(item.id, item);
+    }
+    if (candidates.size > 1) return null;
+    if (offset + snap.items.length >= (snap.totalMatching ?? Infinity) || (snap.totalMatching == null && snap.items.length < 200)) {
+      return candidates.keys().next().value ?? null;
+    }
+    if (snap.items.length !== 200) return null;
+  }
+  return null;
+}
+
 // Validate at the tool boundary: model schemas alone do not enforce this.
 export function scheduledPromptSpec(args, context = {}) {
   if (context.origin === 'cron' || context.scheduledJobId) {

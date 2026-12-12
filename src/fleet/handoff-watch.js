@@ -607,7 +607,7 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
     && replyText.length <= 480 && !/[.!?]\s+\S/.test(replyText)
     && !isHardOwnerGateText(replyText) && !OWNER_RED_LINE_ASK_RE.test(replyText);
   if (!hasNewReply || progressOnly) {
-    if (agentStatus === "running" || agentStatus === "waiting" || thread?.meta?.blockedOnOwner) return { action: "wait" };
+    if (agentStatus === "waiting" || thread?.meta?.blockedOnOwner) return { action: "wait" };
     const maxStallNudges = Math.max(1, Number.isFinite(Number(watch.maxStallNudges)) ? Number(watch.maxStallNudges) : MAX_STALL_NUDGES);
     if (
       stallNudges < maxStallNudges

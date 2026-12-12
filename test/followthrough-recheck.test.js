@@ -9,6 +9,21 @@ import { OutreachStore } from "../src/outreach-store.js";
 import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { registerActiveWorkTools } from "../src/fleet/active-work.js";
+import { trackedRecheckTarget } from "../src/scheduled-prompt.js";
+
+test("a two-app checkpoint may select one original session on page two, never another chat", async () => {
+  const source = { createdBy: "owner", prompt: "Verify coding:chat_tiles and coding:chat_titan; maintain a bounded checkpoint." };
+  const items = Array.from({ length: 201 }, (_, i) => ({
+    id: "tw_" + i, state: "active", owner: { threadKey: i === 200 ? "coding:chat_tiles" : "coding:chat_other" }
+  }));
+  const fleet = { getActiveWork: ({ limit, offset }) => ({ items: items.slice(offset, offset + limit), totalMatching: items.length }) };
+  const find = prompt => trackedRecheckTarget(fleet, source, { prompt });
+  assert.equal(await find("Recheck coding:chat_tiles"), "tw_200");
+  assert.equal(await find("Check both"), null);
+  assert.equal(await find("Recheck coding:chat_other"), null);
+  items[199].owner.threadKey = "coding:chat_tiles";
+  assert.equal(await find("Recheck coding:chat_tiles"), null);
+});
 
 test("an owner monitoring job falls back only to one scoped recheck under the existing approval policy", async () => {
   const { supervisor } = fixture();
