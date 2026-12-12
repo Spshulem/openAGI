@@ -16,12 +16,63 @@
 // ask, or label the gap honestly if the agent cannot be reached.
 
 import { iconsToWords, stripEmphasis } from "./decision-view.js";
+import { isServiceTurn } from "./goal-contract.js";
 import { clampText, parsePrRef, redactSecrets } from "./contracts.js";
 
 // How long a new ask is held back while its owning agent supplies missing
 // context. After this it surfaces anyway, with the gaps named, so nothing is
 // lost because an agent never answered.
 export const CONTEXT_REQUEST_WAIT_MS = 2 * 60 * 60 * 1000;
+
+// Bind evidence to the question, not the last turn we happened to scan.
+// Older stores kept only a tail; never label it as a complete message.
+export function decisionSource(question, thread = null, max = 12000) {
+  if (!question?.threadKey || question.threadKeys?.length > 1) return null;
+  let value = question.originalMessage;
+  let excerpt = question.originalMessageTruncated === true;
+  if ((!value || excerpt) && ["agent-ask", "agent-card"].includes(question.kind)) {
+    const at = question.agentAskedAt;
+    const snapshot = question.contextSnapshot;
+    const matchedThread = at && thread?.key === question.threadKey ? thread : null;
+    const sameTurn = matchedThread && matchedThread.lastAgentAt === at;
+    const exact = sameTurn && !thread.lastAgentPreviewOnly && thread.lastAgentFull?.trim();
+    const saved = at && snapshot?.lastAgentAt === at && snapshot.agentSummary;
+    const turns = [matchedThread?.meta?.conversation, snapshot?.recentMessages]
+      .filter(Array.isArray).flat().filter(m => at && m?.role === "assistant" && m.at === at);
+    const fragments = [value, question.askContext, saved, sameTurn && thread.lastAgentText, ...turns.map(m => m.text)]
+      .filter((s) => typeof s === "string" && s.trim());
+    value = exact || fragments.sort((a, b) => b.length - a.length)[0];
+    excerpt = !exact;
+  }
+  if (typeof value !== "string" || !value.trim()) return null;
+  const clean = redactSecrets(value).trim();
+  if (clean.length > max) {
+    const head = Math.floor(max * 0.6);
+    return { originalMessage: clean.slice(0, head) + "\n[…]\n" + clean.slice(-(max - head - 5)), originalMessageTruncated: true };
+  }
+  return { originalMessage: clean, originalMessageTruncated: excerpt };
+}
+
+// A workspace's last PR is not evidence for a different task. Never turn
+// other PR mentions into new action targets, even when there's only one.
+export function conflictsWithDecisionSource(question, ref, origin) {
+  const pr = parsePrRef(ref);
+  if (!pr || !origin || !["agent-ask", "agent-card"].includes(question.kind)) return false;
+  const source = origin.originalMessage;
+  const refs = [...source.matchAll(/(?:github\.com\/([\w.-]+\/[\w.-]+)\/pull\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)\b/gi)];
+  if (refs.some(([, urlRepo, repo, n]) => Number(n) === Number(pr.number)
+    && (urlRepo ?? repo ?? pr.repo).toLowerCase() === pr.repo.toLowerCase())) return false;
+  if (refs.length && !origin.originalMessageTruncated) return true;
+  return /\b(?:deal stage|sales stage|move (?:the )?.{1,80} deal from .{1,50} to |pending suggestion.{1,50}deal|refund (?:the )?\$\d)/i.test(source)
+    && !/\b(?:merge|pull request|deploy|PR)\b/i.test(source);
+}
+
+export function withoutConflictingPr(question, origin) {
+  const label = question.title?.replace(/^[^:]*#\d+\s*:\s*/, "");
+  const title = label && !/#\d+|\b(?:merge|deploy)\b/i.test(label) ? label : "Check the agent’s report";
+  return { ...question, title, body: origin.originalMessage, options: [], prRef: null,
+    askedHead: null, mergeAsk: false, reviewBrief: null, reviewReason: null };
+}
 
 // The labeled block the owning agent is asked to reply with.
 export const AGENT_CONTEXT_MARKER = "DECISION CONTEXT";
@@ -175,12 +226,15 @@ function latestAgentContext(messages, agentSummary) {
   return parseAgentSuppliedContext(latest) ?? parseAgentSuppliedContext(sameFuller);
 }
 
+export function isDecisionBoilerplate(text) {
+  return isServiceTurn(text) || /^(?:remaining open milestones:|keep progressing every safe in-scope step)/i.test(String(text ?? "").trim());
+}
+
 function sourceRequest(messages) {
   const userMsgs = (messages ?? [])
     .filter((m) => m && m.role === "user" && typeof m.text === "string")
     .map((m) => m.text.trim())
-    .filter((text) => text && !TRIVIAL_USER_MSG_RE.test(text) && !SUPERVISOR_MSG_RE.test(text)
-      && !/^The previous turn stopped because of a temporary provider/i.test(text));
+    .filter((text) => text && !TRIVIAL_USER_MSG_RE.test(text) && !SUPERVISOR_MSG_RE.test(text) && !isDecisionBoilerplate(text));
   if (!userMsgs.length) return { first: null, latest: null };
   const first = userMsgs.find((text) => text.length >= 28) ?? userMsgs[0];
   const latest = userMsgs[userMsgs.length - 1];
@@ -703,9 +757,6 @@ function humanOption(label) {
 
 // Builds the four-part context from whatever the caller can see. Inputs are
 // all optional; the result says which parts are still missing.
-// Internal Supervisor review triage notes that should never be presented to
-// the owner as "Verified / Done" work bullets.
-const INTERNAL_REVIEW_REASON_RE = /^(?:guarded:|pinned by the owner|no related thread names|close without a reason|still needs you$|no verdict from the review$|unclear duplicate$|kept:\s*separate thread)/i;
 
 // Slices the tail of a long transcript without starting mid-word or mid-sentence
 // (prevents chopped fragments like "Eal can be tested..." or "...he previewed").
@@ -783,12 +834,13 @@ export function buildDecisionContext({
     || null;
 
   // 1. Goal + what this is.
-  const goalFromTracked = activeGoal?.goal ? prose(activeGoal.goal, 600) : null;
+  const goalFromTracked = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
+    ? prose(activeGoal.goal, 600) : null;
   const goal = supplied?.goal
     || goalFromTracked
     || prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary)
-    || (reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) ? prose(reviewBrief.context, 600) : null)
     || req.first
+    || (reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) && !isDecisionBoilerplate(reviewBrief.context) ? prose(reviewBrief.context, 600) : null)
     || (prName && prTitle ? `${prName}: ${prTitle}` : null)
     || null;
 
@@ -816,9 +868,7 @@ export function buildDecisionContext({
   if (Array.isArray(prMeta?.gates) && prMeta.gates.length) {
     verified.push(`Gates: ${prMeta.gates.map((g) => `${g.label} ${String(g.state ?? "unknown").toLowerCase()}`).join(", ")}.`);
   }
-  if (question?.reviewedAt && question?.reviewReason && !INTERNAL_REVIEW_REASON_RE.test(String(question.reviewReason).trim())) {
-    verified.push(`Supervisor review: ${prose(question.reviewReason, 200)}`);
-  }
+  // Triage reasons belong in the timeline, never in verified progress.
   for (const link of (followUp?.evidenceLinks ?? []).filter((l) => l?.verified).slice(0, 2)) {
     verified.push(`${prose(link.label ?? link.kind, 60)} verified${link.state ? ` (${String(link.state).toLowerCase()})` : ""}.`);
   }
@@ -909,7 +959,7 @@ export function buildDecisionContext({
       followUp?.lastMeaningfulProgress?.summary,
       changed ? changed.replace(/^Agent's latest update:\s*/i, "") : null,
       blocked && !/^(?:It is waiting|It needs permission|Merging needs)/.test(blocked) ? blocked : null,
-      ...verified.filter((v) => !/^Supervisor review:/i.test(v)),
+      ...verified,
       blocked
     ],
     avoid: [goal, decision, assignment],
@@ -1155,8 +1205,15 @@ export function groupItemName(question, lookup = () => null) {
 }
 
 export function decisionContextFromQuestion(question, { activeGoal = null, thread = null, recommendation = null, now = Date.now(), itemName = null } = {}) {
+  const origin = decisionSource(question, thread);
   const snap = question?.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : {};
-  const pr = snap.pr && typeof snap.pr === "object" ? snap.pr : null;
+  const conflict = conflictsWithDecisionSource(question, question?.prRef ?? snap.pr?.ref, origin);
+  if (conflict) {
+    question = withoutConflictingPr(question, origin);
+    activeGoal = null;
+    recommendation = null;
+  }
+  const pr = !conflict && snap.pr && typeof snap.pr === "object" && (!question?.prRef || question.prRef === snap.pr.ref) ? snap.pr : null;
   const messages = Array.isArray(thread?.meta?.conversation) && thread.meta.conversation.length
     ? thread.meta.conversation.slice(-6)
     : (Array.isArray(snap.recentMessages) && snap.recentMessages.length
@@ -1173,7 +1230,7 @@ export function decisionContextFromQuestion(question, { activeGoal = null, threa
     sessionTitle: thread?.title ?? snap.threadTitle ?? snap.workspace ?? null,
     prMeta: pr ? { ...pr, rawBody: pr.bodySummary, failingChecks: pr.failingChecks ?? [] } : (question?.prRef ? { ref: question.prRef } : null),
     recentMessages: messages,
-    agentSummary: thread?.lastAgentFull ?? snap.agentSummary ?? null,
+    agentSummary: thread?.lastAgentFull ?? origin?.originalMessage ?? snap.agentSummary ?? null,
     activeGoal,
     openChat,
     recommendation,

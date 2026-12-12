@@ -12,7 +12,10 @@ export { isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceho
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
-import { buildDecisionContext, groupItemName, isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
+import {
+  buildDecisionContext, conflictsWithDecisionSource, decisionSource, groupItemName, isDecisionBoilerplate,
+  isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext, withoutConflictingPr
+} from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 import {
   isAlreadyDeployedAndVerified,
@@ -20,8 +23,7 @@ import {
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
   isNonDeployGoalGate,
-  isNonDeployPrTitle,
-  isServiceTurn
+  isNonDeployPrTitle
 } from "./goal-contract.js";
 
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
@@ -824,7 +826,7 @@ const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|
 
 function extractSubstantiveGoalMessage(messages = []) {
   const userMsgs = messages
-    .filter((m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim() && !isServiceTurn(m.text))
+    .filter((m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim() && !isDecisionBoilerplate(m.text))
     .map((m) => cleanBriefProse(m.text))
     .filter((txt) => txt && !/^The previous turn stopped because of a temporary provider/i.test(txt) && !TRIVIAL_CONTINUATION_USER_MSG_RE.test(txt.trim()));
   if (!userMsgs.length) return null;
@@ -1066,7 +1068,7 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
   const rb = activeReviewBrief(question);
   const substantiveUserGoal = extractSubstantiveGoalMessage(recentMessages);
   const prUserStory = extractUserStoryFromPrBody(prMeta?.rawBody ?? prMeta?.bodySummary);
-  const goalStory = activeGoal?.goal
+  const goalStory = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
     ? `${clampText(cleanBriefProse(activeGoal.goal), 200)}${activeGoal.doneCriteria ? ` (Done when: ${clampText(cleanBriefProse(activeGoal.doneCriteria), 140)})` : ""}`
     : null;
   const combinedGoalAndStory = [goalStory, prUserStory].filter(Boolean).join(" — ") || null;
@@ -1459,6 +1461,7 @@ const BOILERPLATE_CURRENT_STATE_RE = /^(?:Paused at a decision checkpoint|Blocke
 
 function enrichBriefWithDecisionContext(brief, ctx) {
   if (!brief || !ctx) return brief;
+  if (isDecisionBoilerplate(brief.context)) brief.context = null;
   if (!brief.context && ctx.goal) brief.context = clampText(ctx.goal, 420);
   // "Where it stands" is factual status; never let generic boilerplate
   // ("Paused at a decision checkpoint...") stand when we have real status.
@@ -1513,8 +1516,9 @@ export function buildSupervisorCard(
   { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
-  const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
+  let row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
+  const origin = decisionSource(question, thread);
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
   const allKnownRepos = new Set(knownRepos ?? []);
   const allKnownPrRefs = new Set();
@@ -1571,10 +1575,18 @@ export function buildSupervisorCard(
       || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs })))
     )
   );
-  const candidatePrRef = preferExplicitPr
+  const proposedRef = preferExplicitPr
     ? explicitPrRef
     : (rawPrConflictsWithNamedRepo ? null : rawCandidatePrRef);
-  const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
+  const conflict = conflictsWithDecisionSource(question, proposedRef ?? rawThreadPr?.ref, origin);
+  const candidatePrRef = conflict ? null : proposedRef;
+  if (conflict) {
+    // Presentation only. Don't re-target an action to a PR mentioned in
+    // the reply. Discard the stale review and its quick approval buttons.
+    question = withoutConflictingPr(question, origin);
+    if (row) row = { ...row, pr: null, prRef: null };
+  }
+  const matchesPrRef = (candidate) => Boolean(!conflict && candidate && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
   let candidatePrLookup = candidatePrRef ? prsByKey.get(candidatePrRef) : null;
   if (!candidatePrLookup && candidatePrRef && prsByKey?.entries) {
@@ -1709,7 +1721,7 @@ export function buildSupervisorCard(
   }
   const headline = clampText(redactSecrets(cleanTitle), 140);
 
-  const rawAgentSummary = stripAttachmentMarkdown(thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");
+  const rawAgentSummary = stripAttachmentMarkdown(origin?.originalMessage || thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");
   const agentSummary = clampTailLines(redactSecrets(rawAgentSummary), 1600) || null;
 
   const candidateMessages = Array.isArray(thread?.meta?.conversation) && thread.meta.conversation.length
@@ -1755,7 +1767,7 @@ export function buildSupervisorCard(
     && !["suggestion", "self-fix", "preference"].includes(String(question.kind ?? ""))
     && !((question.threadKeys ?? []).length > 1)
     && answerIn === "here";
-  const activeGoal = typeof activeGoalResolver === "function"
+  const activeGoal = !conflict && typeof activeGoalResolver === "function"
     ? activeGoalResolver(primaryKey, prRef)
     : null;
   let recommendation = buildRecommendation(question, row, prRef, prefs, prMeta, thread);
@@ -1816,7 +1828,7 @@ export function buildSupervisorCard(
     // DECISION CONTEXT block must still be parsed from its marker.
     agentSummary: groupedQuestion ? null : (thread?.lastAgentFull
       ? redactSecrets(stripAttachmentMarkdown(thread.lastAgentFull))
-      : (snap?.agentSummary ? redactSecrets(String(snap.agentSummary)) : agentSummary)),
+      : (origin?.originalMessage || (snap?.agentSummary ? redactSecrets(String(snap.agentSummary)) : agentSummary))),
     activeGoal: groupedQuestion ? null : activeGoal,
     openChat,
     currentState: brief.currentState,
@@ -1848,7 +1860,7 @@ export function buildSupervisorCard(
     // Oldest to newest (saved snapshot, ask, live message), so newer facts
     // win. A grouped question is not about any one member: no member's
     // transcript is used, as for its decision context.
-    agentTexts: groupedQuestion ? [] : [snap?.agentSummary, question.askContext, thread?.lastAgentFull].filter((t) => typeof t === "string").map((t) => redactSecrets(t)),
+    agentTexts: groupedQuestion ? [] : [...new Set([snap?.agentSummary, origin?.originalMessage || question.askContext, thread?.lastAgentFull].filter((t) => typeof t === "string").map((t) => redactSecrets(t)))],
     itemName: decisionContext.itemName ?? sessionTitle
   });
   redactStringsInPlace(decisionView);
@@ -1877,7 +1889,8 @@ export function buildSupervisorCard(
     ? question.meta.questionItemDefs
     : null;
   const parsedItems = savedDefs ?? (itemsEligible
-    ? questionItemsFor([thread?.lastAgentFull, snap?.agentSummary, question.askContext, question.body]
+    ? questionItemsFor((origin && !origin.originalMessageTruncated ? [origin.originalMessage]
+      : [origin?.originalMessage, thread?.lastAgentFull, snap?.agentSummary, question.askContext, question.body])
       .filter((t) => typeof t === "string").map((t) => redactSecrets(t)))
     : []);
   let questionItems = null;
@@ -1990,7 +2003,7 @@ export function buildSupervisorCard(
     suggestedReplies,
     canReply,
     agentSummary,
-    ...(question.originalMessage ? { originalMessage: question.originalMessage, originalMessageTruncated: question.originalMessageTruncated === true } : {}),
+    ...origin,
     prContext,
     recentMessages,
     threadKey: primaryKey,

@@ -67,8 +67,6 @@ struct FleetDetailScreen: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 4) {
         if let decision {
-          // The four-part decision replaces the raw ask; the agent's words
-          // stay in the conversation below.
           NeedsYouDecisionSections(presentation: decision, style: .compact)
           NeedsYouDecisionEvidence(evidence: decision.evidence, compact: true)
         } else if !question.body.isEmpty {
@@ -81,7 +79,9 @@ struct FleetDetailScreen: View {
         }
         // The ask's own words: always for a risky ask, else when the chat
         // below can't show them.
-        if decision == nil, let context = question.displayAskContext, question.risky || (conversation?.messages.isEmpty ?? true) {
+        if let card = fleet.cardBriefs[question.id], let message = card.originalMessage, !message.isEmpty {
+          AgentDecisionSource(message, excerpt: card.originalMessageTruncated).id(question.id)
+        } else if decision == nil, let context = question.displayAskContext, question.risky || (conversation?.messages.isEmpty ?? true) {
           Text("The agent said:").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
           Text(context).font(.system(size: 11))
             .fixedSize(horizontal: false, vertical: true)

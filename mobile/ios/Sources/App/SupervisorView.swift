@@ -5754,6 +5754,16 @@ private struct ThreadDetailSheet: View {
     }
 
     var body: some View {
+        ScrollViewReader { reader in
+            threadSheet.onChange(of: replyOpen) { _, open in
+                // The composer is a lazy row below the decision. Reveal
+                // it even when the reply button is at the bottom edge.
+                if open { reader.scrollTo("thread-reply-composer", anchor: .center) }
+            }
+        }
+    }
+
+    private var threadSheet: some View {
         NavigationStack {
             List {
                 Section {
@@ -5830,6 +5840,11 @@ private struct ThreadDetailSheet: View {
                                     .font(.footnote.weight(.semibold))
                                     .foregroundStyle(Theme.live)
                             }
+                        }
+
+                        if let card {
+                            AgentDecisionSource(card.originalMessage, excerpt: card.originalMessageTruncated == true)
+                                .id(card.id)
                         }
 
                         // Quick replies prefill the composer, so a decision-
@@ -5910,6 +5925,7 @@ private struct ThreadDetailSheet: View {
                                 }
                             }
                             .padding(.top, 4)
+                            .id("thread-reply-composer")
                         }
 
                         if let questionNote { NoteLine(note: questionNote) }

@@ -563,7 +563,7 @@ const ITEM_ANSWER_MAX = 1200;
 function isMultiQuestionAsk(question) {
   if (Array.isArray(question?.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2) return true;
   if (!["agent-ask", "stuck"].includes(String(question?.kind ?? ""))) return false;
-  return questionItemsFor([question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
+  return questionItemsFor([question.originalMessage, question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
 }
 
 const PR_APPROVAL_QUESTION_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|checks?\s+(?:are\s+)?green|both\s+checks)\b/i;
@@ -10055,6 +10055,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // thread is not an orphan either.
     const nowMs = this.now();
     const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
+    const decisionCards = new Map();
     // Reuse the deck's presentation rules, not getState() (which can
     // refresh model health and wake questions). A collapsed duplicate or
     // context hold must not reappear in Projects as a new owner decision.
@@ -10070,9 +10071,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
           onCardError: (q) => failed.add(q.id)
         });
-        const actionable = new Set(deck.cards.filter((c) => c.needsYou !== false).map((c) => c.questionId));
+        const actionable = new Map(deck.cards.filter((c) => c.needsYou !== false).map((c) => [c.questionId, c]));
         for (const q of eligible) {
           if (!failed.has(q.id) && !actionable.has(q.id)) heldIds.add(q.id);
+          const card = actionable.get(q.id);
+          if (card) decisionCards.set(q.id, card);
         }
       } catch { /* Preserve all potential decisions if deck construction fails. */ }
     }
@@ -10081,7 +10084,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : (this.store?.state?.terminalPrs ?? null);
     const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
-      openQuestions,
+      openQuestions: openQuestions.map(q => {
+        const card = decisionCards.get(q.id);
+        if (!card) return q;
+        // Use the same source and decision as the app without mutating stored questions.
+        return { ...q, decisionView: card.decisionView, boundPrRef: card.prRef,
+          checked: card.decisionContext?.verified,
+          title: card.headline, originalMessage: card.originalMessage,
+          originalMessageTruncated: card.originalMessageTruncated, questionItems: card.questionItems };
+      }),
       allQuestions,
       awaitingReviewIds: heldIds,
       followupReminderHours,
@@ -16273,7 +16284,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
       const project = this.ownerDecisionProject(fields, askThread, scanOrganization);
       const originTime = fields.agentAskedAt;
-      const originalMessage = fields.kind === "agent-ask" && originTime && originTime === askThread?.lastAgentAt
+      const originalMessage = ["agent-ask", "agent-card"].includes(fields.kind) && originTime && originTime === askThread?.lastAgentAt && !askThread.lastAgentPreviewOnly
         ? askThread.lastAgentFull : null;
       const question = store.upsertQuestion({ ...fields, originalMessage,
         meta: project ? { ...fields.meta, projectPriority: project.priority } : fields.meta, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });

@@ -391,6 +391,7 @@ export function listCodingFleetThreads(
     let lastUserAt = null;
     let lastAgentText = "";
     let lastAgentFull = "";
+    let lastAgentPreviewOnly = false;
     let lastAgentAt = null;
     let terminalError = null;
     const recentTexts = [];
@@ -441,6 +442,7 @@ export function listCodingFleetThreads(
       if (cleanPreview) {
         lastAgentText = cleanPreview;
         lastAgentFull = cleanPreview;
+        lastAgentPreviewOnly = true;
         lastAgentAt = chat.updatedAt ?? chat.createdAt ?? null;
         recentTexts.push(cleanPreview);
       }
@@ -503,6 +505,7 @@ export function listCodingFleetThreads(
       lastUserAt,
       lastAgentText,
       lastAgentFull,
+      ...(lastAgentPreviewOnly ? { lastAgentPreviewOnly } : {}),
       lastAgentAt,
       lastActivityAt,
       meta: {

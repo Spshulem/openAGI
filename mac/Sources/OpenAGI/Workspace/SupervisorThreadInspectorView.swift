@@ -421,11 +421,6 @@ struct SupervisorThreadInspectorView: View {
 
         let fallbackRepo = resolvedFallbackRepo(question: q, card: card)
         let fallbackPRURL = resolvedFallbackPRURL(card: card)
-        if let original = card?.originalMessage, !original.isEmpty {
-          DisclosureGroup(card?.originalMessageTruncated == true ? "Agent’s message (excerpt)" : "Agent’s original message") {
-            Text(original).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-          }
-        }
         let sanitizedBody = Self.sanitizeTranscriptText(q.body)
         let sanitizedContext = q.displayAskContext.map(Self.sanitizeTranscriptText)
         if let decision {
@@ -487,6 +482,8 @@ struct SupervisorThreadInspectorView: View {
           }
         }
 
+        AgentDecisionSource(card?.originalMessage, excerpt: card?.originalMessageTruncated == true)
+          .id(q.id)
         if let itemsCard = fleet.questionItemsCard(for: q) {
           // Several separate questions: each one inline, or one at a time.
           if fleet.walkthroughs[q.id] != nil {

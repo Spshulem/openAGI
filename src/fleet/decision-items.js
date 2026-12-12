@@ -93,7 +93,19 @@ function sentenceCase(s) {
 // list with at least two items that ask something counts; the last such
 // list wins (the agent's current questions, not an earlier recap).
 export function extractQuestionItems(text) {
-  const lines = String(text ?? "").replace(/\r/g, "").split("\n");
+  let source = String(text ?? "").replace(/\r/g, "");
+  // "Decide whether to (1) publish ... and (2) send .... Answer yes or
+  // no to each." A numbered plan or an either/or is not independent consent.
+  const independent = /\bwhether to\s+(\(1\)\s+.{1,1600}?)\s*[.?]\s*(?:please\s+)?(?:answer|reply)\s+yes or no (?:to|for) each\b/i.exec(source);
+  if (independent) {
+    const parts = [...independent[1].matchAll(/\((\d{1,2})\)\s+(.+?)(?=\s+\(\d{1,2}\)\s+|$)/g)];
+    if (parts.length >= 2 && parts.every(([_, n, body], i) =>
+      Number(n) === i + 1 && body.length < 375 && !/\bor\s*$/i.test(body))) {
+      source = parts.map(([, n, body]) =>
+        n + ". Should I " + body.replace(/(?:,?\s+and|,)\s*$/i, "") + "?").join("\n");
+    }
+  }
+  const lines = source.split("\n");
   const lists = [];
   let current = null;
   for (const line of lines) {

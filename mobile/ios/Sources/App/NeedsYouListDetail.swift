@@ -469,14 +469,6 @@ struct NeedsYouDetailView: View {
                 .padding(.vertical, 2)
             }
 
-            if let original = card.originalMessage, !original.isEmpty {
-                Section {
-                    DisclosureGroup(card.originalMessageTruncated == true ? "Agent’s message (excerpt)" : "Agent’s original message") {
-                        Text(original).textSelection(.enabled)
-                    }
-                }
-            }
-
             if card.hasQuestionWalkthrough {
                 questionItems(card, actions: actions)
             } else if let decisionView = card.decisionView {
@@ -525,6 +517,16 @@ struct NeedsYouDetailView: View {
         .accessibilityIdentifier("needs-you-more")
     }
 
+    @ViewBuilder
+    private func source(_ card: SupervisorCard) -> some View {
+        if let original = card.originalMessage, !original.isEmpty {
+            Section {
+                AgentDecisionSource(original, excerpt: card.originalMessageTruncated == true)
+                    .id(card.id)
+            }
+        }
+    }
+
     /// The decision contract: Goal, Status, Decision and Recommendation,
     /// then the options (each once, the recommended one filled and tagged),
     /// Reply and Dismiss, then evidence links on their own.
@@ -537,6 +539,7 @@ struct NeedsYouDetailView: View {
             ? DecisionContract.choices(for: card)
             : DecisionContract.passthrough(actions.decisions, recommendation: decisionView.recommendation)
         DecisionContractSections(view: decisionView, choices: choices)
+        source(card)
 
         Section {
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
@@ -604,6 +607,7 @@ struct NeedsYouDetailView: View {
         if let decisionView = card.decisionView {
             DecisionContractSections(view: decisionView, choices: [])
         }
+        source(card)
 
         Section {
             QuestionItemsSection(card: card, idPrefix: "needs-you")
@@ -657,6 +661,7 @@ struct NeedsYouDetailView: View {
             }
         }
 
+        source(card)
         Section {
             ForEach(Array(actions.decisions.enumerated()), id: \.offset) { index, action in
                 Button {

@@ -5,6 +5,7 @@
 // and roll back on failure: an unsaved Auto choice must never be acknowledged.
 
 import { ownerAnswerText, questionItemsFor } from "./decision-items.js";
+import { decisionSource } from "./decision-context.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -839,11 +840,7 @@ export class FleetStore {
     // Where an agent's ask came from, as first seen: the thread may move on
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
-    const source = originalMessage ? redactSecrets(originalMessage) : "";
-    if (source) {
-      origin.originalMessage = source.slice(0, 12000);
-      origin.originalMessageTruncated = source.length > 12000;
-    }
+    if (originalMessage) Object.assign(origin, decisionSource({ threadKey, threadKeys, originalMessage }));
     const cleanReviewBrief = isObject(reviewBrief)
       ? {
           context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
@@ -974,7 +971,11 @@ export class FleetStore {
     if (resolved) {
       keepReviewWording(resolved, fields);
       const mergedSnap = mergeContext(resolved.contextSnapshot, cleanContext, fields.prRef);
-      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
+      if (origin.agentAskedAt && resolved.agentAskedAt !== origin.agentAskedAt) {
+        delete resolved.originalMessage;
+        delete resolved.originalMessageTruncated;
+      }
+      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt || origin.originalMessage) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
         lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + questionTtlMs(resolved))
@@ -986,7 +987,7 @@ export class FleetStore {
       id: makeId("fq"),
       dedupeKey: key,
       ...fields,
-      ...((origin.askContext || origin.agentAskedAt) ? origin : {}),
+      ...((origin.askContext || origin.agentAskedAt || origin.originalMessage) ? origin : {}),
       ...(cleanContext ? { contextSnapshot: cleanContext } : {}),
       ...(cleanReviewBrief ? { reviewBrief: cleanReviewBrief } : {}),
       ...(head ? { askedHead: head } : {}),
@@ -1880,6 +1881,10 @@ export class FleetStore {
     const mergedSnap = typeof mergeContext === "function"
       ? mergeContext(older.contextSnapshot, contextSnapshot, fields.prRef)
       : (contextSnapshot ?? older.contextSnapshot);
+    if (older.agentAskedAt !== origin.agentAskedAt) {
+      delete older.originalMessage;
+      delete older.originalMessageTruncated;
+    }
     Object.assign(older, fields, origin, {
       ...(mergedSnap ? { contextSnapshot: mergedSnap } : {}),
       dedupeKey: key, askedAs: null, pinned: false, reviewedAt: null, reviewFingerprint: null, reviewReason: null, reviewCategory: null, reviewStreak: 0, reviewBrief: null,
@@ -1896,7 +1901,7 @@ export class FleetStore {
     // answers; they stay only when it asks the same numbered questions.
     if (!restated && older.meta && (older.meta.itemAnswers || older.meta.questionItemDefs)) {
       const savedIds = (older.meta.questionItemDefs ?? []).map((d) => d?.itemId).filter((id) => typeof id === "string" && !id.startsWith("main-"));
-      const newIds = new Set(questionItemsFor([fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
+      const newIds = new Set(questionItemsFor([origin.originalMessage, fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
       const sameQuestions = savedIds.length >= 2 && savedIds.every((id) => newIds.has(id));
       if (!sameQuestions) {
         const { itemAnswers: _a, questionItemDefs: _d, questionItemsTotal: _t, ...rest } = older.meta;

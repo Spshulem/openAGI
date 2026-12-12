@@ -16,6 +16,7 @@ import { MEDIA_ID_RE } from "../media-store.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
+import { portfolioReader } from "./portfolio-reader.js";
 import { changedPaseoSettings } from "./paseo-settings.js";
 import {
   BATCH_DELIVERY_DEADLINE_MS,
@@ -690,14 +691,13 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       type: "object",
       properties: {
         project: { type: "string", maxLength: 160, description: "Optional project name filter." },
-        limit: { type: "integer", minimum: 1, maximum: 100 }
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        cursor: { type: "string", maxLength: 100, description: "Continue the same portfolio with nextCursor until null." },
+        questionId: { type: "string", maxLength: 180, description: "Read the original agent reply for a specific open decision. Omit cursor." }
       },
       additionalProperties: false
     },
-    handler: async (args) => supervisor.getPortfolio({
-      project: typeof args?.project === "string" && args.project.trim() ? args.project.trim() : null,
-      limit: Number.isInteger(args?.limit) ? args.limit : 60
-    }) });
+    handler: portfolioReader(supervisor) });
   if (typeof supervisor.listWorkspaces === "function") registry.register({ name: "fleet_workspaces", source: SOURCE, sideEffects: false, untrustedOutput: true,
     description: "List all workspaces/projects across all Paseo hosts (local and remote Macs/servers) and local coding sources: active/idle/sleeping chat counts, default host & directory target, referenced PRs, overlapping sessions (multiple chats touching the same PR or directory), and recent chats per workspace. Pass `query` (e.g. 'bb-recorder') to focus on one workspace and see up to 25 of its sessions.",
     parameters: {
