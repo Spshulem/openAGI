@@ -979,8 +979,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
                 headline: clip(target.headline ?? target.cardId, 100),
                 prRef: target.prRef ?? null,
                 ok: true,
-                status: "done",
-                detail: null
+                status: "accepted",
+                detail: "Batch accepted; no per-card result was returned."
               });
             } else {
               halted += 1;
@@ -1106,6 +1106,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           else halted += 1;
           results.push({
             cardId: target.cardId,
+            threadKey: target.threadKey ?? null,
             headline: clip(target.headline ?? target.cardId, 100),
             prRef: target.prRef ?? null,
             ok: itemOk,
@@ -2666,6 +2667,7 @@ function fleetBatchCardsTarget(supervisor, args = {}) {
     });
     return {
       cardId: pinned.cardId,
+      ...(card.threadKey ? { threadKey: card.threadKey } : {}),
       op: pinned.op,
       ...(pinned.value ? { value: pinned.value } : {}),
       ...(card.prRef ? { prRef: card.prRef } : {}),

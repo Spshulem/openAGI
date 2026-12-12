@@ -402,7 +402,7 @@ export class RemoteFleetSupervisor {
   // A merge card or question about a PR verified merged is left out.
   withoutMergedCards(state) {
     const blocked = (item) => Boolean(item?.prRef) && Boolean(
-      mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
+      mergeCardBlocked(this.terminalPrs, { ...item, prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
       || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
     );
     // A card goes with its question: a merge question shown as "CI failed"

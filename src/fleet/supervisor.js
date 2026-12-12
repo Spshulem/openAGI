@@ -54,7 +54,7 @@ import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio
 import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
-import { mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
+import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collapseDuplicateSearchRows, collectArchiveThreads, computeSearchRankingAdjustment, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
@@ -568,7 +568,7 @@ function isMultiQuestionAsk(question) {
 const PR_APPROVAL_QUESTION_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|checks?\s+(?:are\s+)?green|both\s+checks)\b/i;
 const NON_PR_ASK_TOPIC_RE = /\b(?:prod(?:uction)?|credentials?|password|api\s+key|oauth|2fa|billing|migration|sudo|admin[- ]merge)\b|--admin\b/i;
 function isPrMergeOrApprovalQuestion(question) {
-  if (!question || question.kind !== "agent-ask") return false;
+  if (!question || question.kind !== "agent-ask" || hasFollowupChoice(question)) return false;
   const headlineText = [question.title, question.body].filter(Boolean).join(" ");
   const text = [headlineText, question.askContext].filter(Boolean).join(" ");
   if (/--admin\b|\badmin[- ]merge\b/i.test(text)) return false;
@@ -590,7 +590,7 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   );
   const askedAt = Number.isFinite(effectiveAskedAt) ? effectiveAskedAt : Date.parse(question.createdAt ?? "");
   if (question.kind === "ready" && prMissing) return "PR not found";
-  if (pr && SETTLED_PR_STATES.has(pr.state)) {
+  if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
     // OR the PR settled >48h ago with no fresh agent activity in the last 48h (merged-PR ghost).
@@ -1952,6 +1952,7 @@ export class FleetSupervisor {
     const ledger = this.store.terminalPrs();
     for (const question of this.store.openQuestions()) {
       const known = question.threadKey ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null) : null;
+      if (hasFollowupChoice(question)) continue;
       const inferredRef = this.inferQuestionPrRef(question, known);
       if (isGoalGateQuestion(question)) {
         const prInfo = this.resolveKnownPrForQuestion(question, known, inferredRef);
@@ -3883,7 +3884,7 @@ export class FleetSupervisor {
       if (q.kind === "ready" || q.kind === "agent-ask" || q.kind === "stuck") {
         const ref = this.inferQuestionPrRef(q, known) || q.prRef || null;
         const settled = ref ? settledPrs.get(String(ref).trim().toLowerCase()) : null;
-        if (settled) {
+        if (settled && !hasFollowupChoice(q)) {
           let keepPostMerge = false;
           if (q.kind === "agent-ask" && settled.state === "MERGED") {
             const replyText = known?.lastAgentFull || known?.lastAgentText || q.askContext || "";
@@ -5168,7 +5169,7 @@ export class FleetSupervisor {
       }
       else blocked += 1;
     }
-    return { status: blocked || late || !sent ? "blocked" : "sent", route: null, detail: `${sent} resumed, ${blocked} not reachable${late ? `, ${late} not sent (out of time)` : ""}; open the thread and retry if needed` };
+    return { status: blocked || late || !sent ? "blocked" : "sent", route: null, detail: `${sent} resume request${sent === 1 ? "" : "s"} accepted, ${blocked} not reachable${late ? `, ${late} not sent (out of time)` : ""}; open the thread and retry if needed` };
   }
 
   // When each nudge first waited on computer use (Auto only: the other modes
@@ -14112,7 +14113,7 @@ export class FleetSupervisor {
     const pr = Number(/#(\d+)$/.exec(prRef ?? "")?.[1]);
     const label = ownerLabel(thread, pr > 0 ? pr : null, parsePrRef(prRef ?? "")?.repo);
     const limits = this.config.limits ?? DEFAULTS;
-    const isMergeVerdict = asksToMerge(verdict.question);
+    const isMergeVerdict = asksToMerge(verdict.question) && !hasFollowupChoice({ ...verdict.question, askContext: reply.text });
     if (isMergeVerdict && this.mode === "auto" && item.pr?.state === "OPEN") {
       const fixable = agentFixablePrBlockers(item.pr);
       const maxAttempts = limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress;
@@ -16161,6 +16162,7 @@ export class FleetSupervisor {
       const autoExpectedHeadSha = askPr?.headOid ?? askPr?.headSha ?? null;
       const askCombinedText = `${fields.title ?? ""}\n${fields.body ?? ""}`;
       const isSoleMergeOrReviewAsk = (() => {
+        if (hasFollowupChoice(fields)) return false;
         if (fields.kind === "ready" || fields.mergeAsk) return true;
         if (!["agent-ask", "agent-card"].includes(fields.kind)) return false;
         // Reject multi-question asks or compound questions combining review/merge
@@ -16954,6 +16956,7 @@ export class FleetSupervisor {
       for (const openQ of store.openQuestions()) {
         if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick) break;
         if (String(openQ.dedupeKey ?? "").startsWith("held:")) continue;
+        if (hasFollowupChoice(openQ)) continue;
         if (!(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
         if (!openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true" || openQ.meta?.ownerBlocker === true) continue;
