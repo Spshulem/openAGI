@@ -217,3 +217,8 @@ test("node names are bounded and never empty", () => {
   assert.equal(boundedMobileNodeName("x".repeat(200)).length, 60);
   assert.equal(boundedMobileNodeName("bad\u0000name"), "badname");
 });
+
+test("paired phones can only read the delivered morning brief", () => {
+  assert.equal(isMobileRouteAllowed("GET", "/fleet/api/morning-brief"), true);
+  assert.equal(isMobileRouteAllowed("POST", "/fleet/api/morning-brief"), false);
+});

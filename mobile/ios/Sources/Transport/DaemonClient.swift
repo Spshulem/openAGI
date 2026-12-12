@@ -1250,6 +1250,18 @@ public actor DaemonClient {
         return try Self.decodeJSON(DayOneBootstrapResult.self, from: data)
     }
 
+    public struct DeliveredBrief: Decodable, Sendable {
+        public let text: String
+        public let deliveredAt: TimeInterval
+    }
+
+    public func latestMorningBrief() async throws -> DeliveredBrief? {
+        struct Response: Decodable { let brief: DeliveredBrief? }
+        let request = try authorizedRequest(path: "/fleet/api/morning-brief", method: "GET")
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(Response.self, from: data).brief
+    }
+
     public func fetchBriefSchedule() async throws -> BriefScheduleConfig {
         var request = try authorizedRequest(path: "/fleet/api/brief-schedule", method: "GET")
         request.timeoutInterval = 20
