@@ -8286,7 +8286,7 @@ export class FleetSupervisor {
     return watch;
   }
 
-  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
+  async postSupervisorChatUpdate(content, { alreadyPersistedLocally = false, dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
     const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
     let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
     if (!cleanContent) return { posted: false, reason: "empty" };
@@ -8373,7 +8373,7 @@ export class FleetSupervisor {
     // serialized `hubProactiveGuard` used by paired-node appends, committing
     // dedupe/cooldown ONLY after conversation persistence succeeds.
     let agentReviewed = false;
-    let deliveredLocal = false;
+    let deliveredLocal = alreadyPersistedLocally;
     // OpenAGI's model budget is spent: a proactive update that would be
     // reviewed by a model (hub guard or local review) waits until it resets.
     const reviewedByModel = proactive && ((!remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function")

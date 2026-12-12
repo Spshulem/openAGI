@@ -90,7 +90,7 @@ test("Chief-of-Staff brief prompt and supervisor skills enforce overdue P0/P1 go
 });
 
 test("AbiRuntime.deliverScheduledResult skips duplicate mirror when reply is already persisted in devices:supervisor:main", async () => {
-  let mirrorCalls = 0;
+  const localPersistenceFlags = [];
   const persistedReply = "# Paid Ads Daily Decision Brief";
   const fakeRuntime = {
     agentHost: {
@@ -104,8 +104,8 @@ test("AbiRuntime.deliverScheduledResult skips duplicate mirror when reply is alr
       }
     },
     fleet: {
-      postSupervisorChatUpdate: async () => {
-        mirrorCalls += 1;
+      postSupervisorChatUpdate: async (_, options) => {
+        localPersistenceFlags.push(options.alreadyPersistedLocally);
         return { ok: true };
       }
     },
@@ -118,7 +118,7 @@ test("AbiRuntime.deliverScheduledResult skips duplicate mirror when reply is alr
     { id: "job_cadence_paid_ads", name: "Paid Ads Daily Check", input: { sessionId: "devices:supervisor:main", project: "Paid Ads" } },
     { reply: persistedReply }
   );
-  assert.equal(mirrorCalls, 0, "must not duplicate messages already persisted in devices:supervisor:main");
+  assert.deepEqual(localPersistenceFlags, [true], "must not duplicate messages already persisted in devices:supervisor:main");
 
   // Separate session (cron:job_other) -> MUST mirror into devices:supervisor:main.
   await AbiRuntime.prototype.deliverScheduledResult.call(
@@ -126,7 +126,7 @@ test("AbiRuntime.deliverScheduledResult skips duplicate mirror when reply is alr
     { id: "job_other", name: "Separate Session Routine", input: { sessionId: "cron:job_other", project: "AI-SEO" } },
     { reply: "## AI-SEO update" }
   );
-  assert.equal(mirrorCalls, 1, "separate-session scheduled checks must still surface into Supervisor chat");
+  assert.deepEqual(localPersistenceFlags, [true, false], "separate-session scheduled checks must still surface into Supervisor chat");
 });
 
 test("classifyThread treats dropped scheduled check timers as promised work", () => {

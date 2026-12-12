@@ -693,8 +693,8 @@ export function createCodingRoute({
             : rawSup;
         }
 
-        const supCap = codingHits.length > 0 ? Math.max(5, Math.floor(limit / 2)) : limit;
-        const codingCap = codingHits.length > 0 ? Math.max(limit - Math.min(supervisorHits.length, supCap), Math.ceil(limit / 2)) : 0;
+        const codingCap = Math.min(codingHits.length, limit - Math.min(supervisorHits.length, Math.floor(limit / 2)));
+        const supCap = limit - codingCap;
         const merged = [
           ...codingHits.slice(0, codingCap),
           ...supervisorHits.slice(0, supCap)

@@ -1901,7 +1901,8 @@ export function buildCanonicalPortfolio({
       && (bucket.counts?.waitingCi ?? 0) === 0
     );
     const isStalledOrRedNoAgent = Boolean(
-      (bucket.counts?.running ?? 0) === 0
+      !bucket.blockedItems?.some((item) => isActivelyAutoRecoveringItem(item, nowMs))
+      && (bucket.counts?.running ?? 0) === 0
       && (bucket.counts?.waitingCi ?? 0) === 0
       && (hasFailingCiPr || (bucket.counts?.blocked ?? 0) > 0 || (bucket.counts?.stalled ?? 0) > 0)
     );

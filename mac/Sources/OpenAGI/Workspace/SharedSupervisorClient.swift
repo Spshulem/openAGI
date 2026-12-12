@@ -2862,7 +2862,11 @@ final class SharedSupervisorClient: ObservableObject {
       return list.first(where: { $0.requestId == target })
     }
     if let existing = matchIn(messages) { return existing }
-    guard !loadingEarlierMessages else { return nil }
+    while loadingEarlierMessages {
+      do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return nil }
+    }
+    if let existing = matchIn(messages) { return existing }
+    guard hasMoreMessages, !Task.isCancelled else { return nil }
     loadingEarlierMessages = true
     defer { loadingEarlierMessages = false }
 
@@ -2890,6 +2894,7 @@ final class SharedSupervisorClient: ObservableObject {
           }
           return parsed
         }.value
+        markHubReachable()
         let fresh = decoded.messages.filter { seenIds.insert($0.id).inserted }
         if !fresh.isEmpty {
           accumulated = fresh + accumulated
@@ -2902,6 +2907,10 @@ final class SharedSupervisorClient: ObservableObject {
         }
         if fresh.isEmpty { break }
       } catch {
+        if !Task.isCancelled, Self.shouldMarkHubUnreachable(for: error) {
+          if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
+          pollWhileTurnsRun()
+        }
         break
       }
     }
@@ -2913,7 +2922,6 @@ final class SharedSupervisorClient: ObservableObject {
     olderCursor = cursor
     let nextHasMore = (cursor != nil)
     if hasMoreMessages != nextHasMore { hasMoreMessages = nextHasMore }
-    markHubReachable()
     return found ?? matchIn(messages)
   }
 

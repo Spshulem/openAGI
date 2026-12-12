@@ -1702,7 +1702,6 @@ export class AbiRuntime {
     })();
     if (
       !result.delivered
-      && !alreadyInSupervisorChat
       && typeof fleet?.postSupervisorChatUpdate === "function"
       && trimmedReply
       && (input.sessionId === "devices:supervisor:main" || Boolean(input.project) || isPortfolioBriefJob(job))
@@ -1717,6 +1716,7 @@ export class AbiRuntime {
           ? result.media
           : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
         await fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, maxChars)}`, {
+          alreadyPersistedLocally: alreadyInSupervisorChat,
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
           minGapMs: 60_000,
           proactive: false,
