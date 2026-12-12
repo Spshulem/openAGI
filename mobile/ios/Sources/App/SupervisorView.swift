@@ -31,6 +31,7 @@ struct SupervisorView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var navPath = NavigationPath()
+    @State private var completedDecisionID: String?
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
@@ -498,6 +499,7 @@ struct SupervisorView: View {
                     card: card,
                     isBusy: inFlightCardIDs.contains(route.cardID),
                     showsTitle: true,
+                    actionCompleted: completedDecisionID == route.cardID,
                     onAct: { target, action in handleOrConfirmCardAction(target, action: action) },
                     onReplyInChat: { target in
                         focusCard(target.id)
@@ -2762,7 +2764,7 @@ struct SupervisorView: View {
             return "Marked done"
         }
         if lowerOp == "reply" || lowerOp == "answer" {
-            return "Sent reply"
+            return "Sending reply…"
         }
         return "\(action.label)…"
     }
@@ -2773,6 +2775,7 @@ struct SupervisorView: View {
         // "Review N questions" is a local walkthrough, never a POST; item
         // answers go through fleetAnswerCardItems.
         guard !DecisionContract.walkthroughOps.contains(action.op.lowercased()) else { return false }
+        if completedDecisionID == card.id { completedDecisionID = nil }
         inFlightCardIDs.insert(card.id)
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
         withAnimation(.spring(duration: 0.22)) {
@@ -2814,6 +2817,7 @@ struct SupervisorView: View {
                 statusNote = note
                 showToast(note.text, isError: true)
             } else {
+                completedDecisionID = card.id
                 let undoKey = (result.status == "archived_session") ? (card.threadKey ?? card.threadKeys.first) : nil
                 showToast(note.text, isError: false, undoThreadKey: undoKey)
             }
@@ -2843,6 +2847,7 @@ struct SupervisorView: View {
                         optimisticallyDismissedCardIDs.remove(card.id)
                     }
                 }
+                if ok { completedDecisionID = card.id }
                 return ok
             }
             model.rollbackCardActed(rollback)

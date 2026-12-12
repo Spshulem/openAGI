@@ -381,6 +381,8 @@ struct NeedsYouDetailView: View {
     let isBusy: Bool
     /// False beside the list, where the screen keeps its own title.
     var showsTitle: Bool = true
+    var actionCompleted: Bool = false
+    @Environment(\.dismiss) private var dismiss
     let onAct: (SupervisorCard, SupervisorCardAction) -> Void
     let onReplyInChat: (SupervisorCard) -> Void
     let onOpenContext: (SupervisorCard) -> Void
@@ -402,6 +404,9 @@ struct NeedsYouDetailView: View {
             }
         }
         .modifier(DecisionTitle(isShown: showsTitle))
+        .onChange(of: actionCompleted) { _, completed in
+            if showsTitle && completed { dismiss() }
+        }
         .onChange(of: card?.id) { _, _ in
             pendingAnswerRequest = nil
         }
@@ -462,6 +467,14 @@ struct NeedsYouDetailView: View {
                     }
                 }
                 .padding(.vertical, 2)
+            }
+
+            if let original = card.originalMessage, !original.isEmpty {
+                Section {
+                    DisclosureGroup(card.originalMessageTruncated == true ? "Agent’s message (excerpt)" : "Agent’s original message") {
+                        Text(original).textSelection(.enabled)
+                    }
+                }
             }
 
             if card.hasQuestionWalkthrough {

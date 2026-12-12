@@ -790,6 +790,8 @@ struct FleetCardBrief: Decodable, Equatable {
   var adminMergeEligible: Bool = false
   /// Goal / Status / Decision / Recommendation (src/fleet/decision-view.js).
   /// Nil from a hub before it: the card keeps the older brief rendering.
+  var originalMessage: String? = nil
+  var originalMessageTruncated: Bool = false
   var decisionView: FleetDecisionView? = nil
   var primaryAction: FleetCardAction? = nil
   var secondaryAction: FleetCardAction? = nil
@@ -826,7 +828,7 @@ struct FleetCardBrief: Decodable, Equatable {
   enum CodingKeys: String, CodingKey {
     case id, questionId, needsYou, kind, headline, summary, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
-    case questionItems, questionItemsSummary, mergeAttempt
+    case questionItems, questionItemsSummary, mergeAttempt, originalMessage, originalMessageTruncated
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision, details, verified, blocked }
 
@@ -909,6 +911,8 @@ struct FleetCardBrief: Decodable, Equatable {
       .compactMap(\.value)
       .filter { seenItems.insert($0.itemId).inserted }
     questionItemsSummary = try? c.decodeIfPresent(FleetQuestionItemsSummary.self, forKey: .questionItemsSummary)
+    originalMessage = try? c.decodeIfPresent(String.self, forKey: .originalMessage)
+    originalMessageTruncated = (try? c.decode(Bool.self, forKey: .originalMessageTruncated)) ?? false
     mergeAttempt = try? c.decodeIfPresent(FleetMergeAttempt.self, forKey: .mergeAttempt)
   }
 }

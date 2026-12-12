@@ -1680,6 +1680,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var suggestedReplies: [String]
     public var canReply: Bool
     public var agentSummary: String?
+    public var originalMessage: String?
+    public var originalMessageTruncated: Bool?
     public var recommendation: String?
     public var threadKey: String?
     public var threadKeys: [String]
@@ -1808,7 +1810,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, questionId, adminMergeEligible, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, recommendation
+        case id, questionId, adminMergeEligible, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, originalMessage, originalMessageTruncated, recommendation
         case threadKey, threadKeys, repo, branch, workspace, prRef, prUrl, prNumber, headSha
         case ciState, mergeState, noticedAt, risky, options, primaryAction, secondaryAction, extraActions
         case prContext, recentMessages, timeline, resources, openChat, project, plan
@@ -1839,6 +1841,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         brief = c.lenient(SupervisorCardBrief.self, .brief)
         suggestedReplies = c.lenientList(String.self, .suggestedReplies)
         agentSummary = c.lenient(String.self, .agentSummary)
+        originalMessage = c.lenient(String.self, .originalMessage)
+        originalMessageTruncated = c.lenient(Bool.self, .originalMessageTruncated)
         recommendation = c.lenient(String.self, .recommendation)
         threadKey = c.lenient(String.self, .threadKey)
         threadKeys = c.lenientList(String.self, .threadKeys)
