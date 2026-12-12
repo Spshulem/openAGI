@@ -203,17 +203,17 @@ final class NativeNavigationTests: XCTestCase {
         tap(app, "open-settings")
         tap(app, "settings-model", in: "settings-form")
         tap(app, "model-provider")
-        let option = app.buttons["OpenAI"]
-        let openAI = option.exists ? option : app.staticTexts["OpenAI"].firstMatch
+        let option = app.buttons["OpenAI API"]
+        let openAI = option.exists ? option : app.staticTexts["OpenAI API"].firstMatch
         XCTAssertTrue(openAI.waitForExistence(timeout: 5))
         openAI.tap()
         let active = element(app, "model-active")
         let selected = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "OpenAI · demo-model"), object: active)
+            predicate: NSPredicate(format: "label CONTAINS %@", "OpenAI API · demo-model"), object: active)
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 10), .completed)
         capture("native-model-selection", app: app)
         tap(app, "model-test", in: "model-form")
-        XCTAssertTrue(app.staticTexts["Works. demo-model answered."].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["OpenAI API · demo-model answered."].waitForExistence(timeout: 10))
         back(app, from: "Model", to: "Settings")
     }
 

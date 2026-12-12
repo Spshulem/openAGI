@@ -1101,6 +1101,37 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args, context) => {
       if (!runtime.cron) throw new Error("Cron scheduler is not available.");
+      // A scheduled turn may try to chain a reminder while monitoring an
+      // existing goal. Only recheck the owner's original, unambiguous target.
+      // Never store the new prompt, start a model turn or transfer approval.
+      if (context.origin === "cron" && context.ownerSchedule === true && context.scheduledJobId
+          && !context.__confirmed && Number.isSafeInteger(args.delaySeconds)
+          && args.delaySeconds >= 30 && args.delaySeconds <= 31536000
+          && !["intervalSeconds", "dailyAt", "days", "channel", "target"].some(k => args[k] != null)) {
+        const job = runtime.cron.listJobs().find(j => j.id === context.scheduledJobId && j.task === "prompt");
+        const source = job?.input;
+        const project = source?.project?.trim();
+        const requested = String(source?.prompt ?? "");
+        const fleet = runtime.fleetSupervisor;
+        if (source?.createdBy === "owner" && project && fleet?.getActiveWork
+            && (!args.project || args.project === project)
+            && /\b(?:recheck|monitor|follow[ -]?up|keep checking|check again)\b/i.test(requested)) {
+          const snapshot = await fleet.getActiveWork({ project, limit: 200 });
+          const ids = new Set(requested.match(/\btw_[a-z0-9]+\b/gi) ?? []);
+          const matches = (snapshot?.items ?? []).filter(item =>
+            item.project === project && ["active", "blocked"].includes(item.state)
+            && !item.outcomeVerified && (!ids.size || ids.has(item.id)));
+          if (matches.length === 1 && ids.size <= 1 && snapshot.items.length < 200) {
+            const id = matches[0].id;
+            const result = await registry.invoke("fleet_act_active_work", {
+              op: "schedule_recheck", id, delaySeconds: args.delaySeconds
+            }, context);
+            if (!result.ok) throw new Error(result.error || "Active Work recheck was not scheduled.");
+            if (!result.result?.recheck?.dueAt) throw new Error("No recheck receipt; do not report this as scheduled.");
+            return { ...result.result, kind: "active_work_recheck", note: "One tracked outcome will be checked. No reminder was created." };
+          }
+        }
+      }
       const spec = scheduledPromptSpec(args, context);
       const existing = runtime.cron.listJobs().find(job => sameScheduledPrompt(job, spec));
       if (existing && !existing.enabled && isScheduleOwner(context)) {

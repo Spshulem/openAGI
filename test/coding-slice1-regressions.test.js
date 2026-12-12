@@ -450,7 +450,15 @@ test("metadata search finds a chat by its project name or repository even withou
   const chat = store.createChat({ projectId: project.projectId, title: "General discussion" });
   const other = store.upsertProject({ name: "Other" });
   store.createChat({ projectId: other.projectId, title: "General discussion" });
-  for (const query of ["orchid discussion", "iris"]) {
-    assert.deepEqual((await store.search(query)).map(({ eventId }) => eventId), [`meta:${chat.chatId}`]);
+  for (const fallback of [false, true]) {
+    if (fallback) store.fallback = true;
+    for (const query of ["orchid discussion", "iris"]) {
+      assert.deepEqual((await store.search(query)).map(({ eventId }) => eventId), [`meta:${chat.chatId}`]);
+      assert.deepEqual(await store.search(query, { projectId: other.projectId }), []);
+    }
   }
+  await store.appendEvent(chat.chatId, { role: "user", text: "iris", sourceEventKey: "iris:1" });
+  const hits = await store.search("iris");
+  assert.equal(hits.length, 1);
+  assert.ok(!hits[0].eventId.startsWith("meta:"));
 });

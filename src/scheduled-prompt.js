@@ -36,7 +36,7 @@ export function describeSchedule(job) {
 // Validate at the tool boundary: model schemas alone do not enforce this.
 export function scheduledPromptSpec(args, context = {}) {
   if (context.origin === 'cron' || context.scheduledJobId) {
-    throw new Error('A scheduled reminder cannot create more reminders. Ask the user to create or change the schedule.');
+    throw new Error('A scheduled reminder cannot create more reminders. For an already tracked outcome, use fleet_act_active_work with op=schedule_recheck, its exact id and delaySeconds under the current approval policy. Do not recreate the job.');
   }
   const hasValue = (v) => v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '');
   const rawDailyAt = hasValue(args.dailyAt) ? String(args.dailyAt).trim() : null;

@@ -1598,7 +1598,7 @@ export class AbiRuntime {
         from: input.target ?? "cron",
         agentId: input.agentId ?? "main",
         sessionId: input.sessionId,
-        text: `${header}\n\n${input.prompt ?? "(empty scheduled prompt)"}`,
+        text: `${header}\nDo not create another reminder. If an authorized follow-up is needed, find the exact existing Active Work goal and use fleet_act_active_work (op=schedule_recheck, id, delaySeconds). Verify the returned status and due time. A queued request or a promise to check is not a result.\n\n${input.prompt ?? "(empty scheduled prompt)"}`,
         metadata: { scheduledJobId: job.id, scheduledJobName: job.name, requestId: createId("req") },
         origin: "cron"
       }, {

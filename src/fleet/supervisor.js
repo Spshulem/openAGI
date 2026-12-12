@@ -1367,6 +1367,14 @@ export function isTransientModelErrorStuckQuestion(question, thread = null) {
   return opts.length === 0 || opts.some((o) => /^(?:keep going|stop|retry|later|dismiss)$/.test(o));
 }
 
+// An unanswered live permission can be days old. Match its identity, not just
+// the chat: a new prompt must not keep an earlier, answered card alive.
+function stillPendingInPaseo(question, thread) {
+  if (thread?.kind !== "paseo" || thread.archived || thread.excluded) return false;
+  const id = question?.meta?.paseoPermissionId;
+  return Boolean(id && (id === thread.meta?.pendingCard?.requestId || id === thread.meta?.pendingPermission?.id));
+}
+
 function isPromptOrTriageQuestion(question) {
   if (!question) return false;
   const kind = String(question.kind ?? "").toLowerCase();
@@ -3936,7 +3944,7 @@ export class FleetSupervisor {
             Date.parse(known?.lastUserAt ?? "") || 0
           );
           const hasLivePrompt = Boolean(known?.meta?.pendingPermission || known?.meta?.pendingCard);
-          const hasFreshReRaise = Boolean(hasLivePrompt && threadActivityMs > 0 && (nowMs - threadActivityMs) <= STALE_PROMPT_TRIAGE_MAX_AGE_MS);
+          const hasFreshReRaise = stillPendingInPaseo(q, known) || Boolean(hasLivePrompt && threadActivityMs > 0 && (nowMs - threadActivityMs) <= STALE_PROMPT_TRIAGE_MAX_AGE_MS);
           const movedOn = Boolean(known && threadAgentMs > createdMs + 2000 && !hasLivePrompt);
           const idleTooLong = !known
             || Boolean(known.archived || known.excluded)
@@ -7099,25 +7107,32 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (byRepo) return byRepo;
     }
 
+    // Project matchers are words, not substrings of transport IDs or paths
+    // (e.g. "SEO" matched every "paseo:" key and /home/dev/paseo/...).
     const hay = [
       resolvedThread?.project,
       resolvedThread?.repo,
       resolvedThread?.title,
       resolvedThread?.workspace,
-      resolvedThread?.cwd,
-      cleanKey
+      resolvedThread?.cwd
     ].filter(Boolean).join(" ").toLowerCase();
     if (!hay) return null;
+    const matches = (term) => {
+      const escaped = term.replace(/[.*+?^$(){|}[\]\\]/g, "\\$&");
+      return new RegExp("(?:^|[^\\p{L}\\p{N}])" + escaped + "(?:$|[^\\p{L}\\p{N}])", "u").test(hay);
+    };
+    const exact = projects.find((p) => p?.name && p.name.trim().toLowerCase() === String(resolvedThread?.project ?? "").trim().toLowerCase());
+    if (exact) return exact;
 
     for (const p of projects) {
       const matchers = Array.isArray(p?.matchers)
         ? p.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
         : [];
-      if (matchers.some((m) => hay.includes(m))) return p;
+      if (matchers.some(matches)) return p;
     }
     for (const p of projects) {
       const nameLower = String(p?.name ?? "").trim().toLowerCase();
-      if (nameLower && nameLower.length >= 3 && hay.includes(nameLower)) return p;
+      if (nameLower && nameLower.length >= 3 && matches(nameLower)) return p;
     }
     return null;
   }
@@ -16113,7 +16128,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       // Do not re-open stale (>48h) un-pinned prompt / triage / agent-card ghosts
       // when the underlying thread has been idle >48h without re-raising.
-      if (isPromptOrTriageQuestion(fields)) {
+      if (isPromptOrTriageQuestion(fields) && !stillPendingInPaseo(fields, askThread)) {
         const existingOpen = store.openQuestions().find((q) => q.dedupeKey === fields.dedupeKey) ?? null;
         if (existingOpen?.pinned !== true) {
           const askedMs = Date.parse(String(fields.agentAskedAt ?? existingOpen?.createdAt ?? ""));

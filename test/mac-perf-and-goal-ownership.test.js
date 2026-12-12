@@ -11,6 +11,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+test("only the latest terminal native failure enters fleet recovery, never the active runner", () => {
+  const events = [{ type: "message", role: "assistant", text: "I'll check.", ts: "2026-12-11T20:00:00Z" }];
+  const store = {
+    listAllChats: () => [{ chatId: "a", executionState: "direct_owned", status: "idle" }],
+    readEvents: () => ({ events })
+  };
+  for (const type of ["message", "error"]) {
+    events.push({ type, role: "assistant", text: "[System Error] 503 Service Unavailable: auth_not_found", ts: "2026-12-11T20:01:00Z" });
+    const [failed] = listCodingFleetThreads(store);
+    assert.equal(failed.agentStatus, "error");
+    assert.equal(failed.error.kind, "provider-auth");
+    assert.equal(listCodingFleetThreads(store, { activeTurnChatIds: ["a"] })[0].error, undefined);
+    events.push({ type: "message", role: "assistant", text: "Recovered from 503: auth_not_found.", ts: "2026-12-11T20:02:00Z" });
+    assert.equal(listCodingFleetThreads(store)[0].error, undefined);
+  }
+});
+
 test("pinned project with explicit unmet goal and 0 running agents is flagged in overduePinnedGoals", () => {
   const now = Date.parse("2026-12-11T20:00:00Z");
   const snapshot = {

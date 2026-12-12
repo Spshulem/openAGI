@@ -468,6 +468,7 @@ struct ChatConversationView: View {
                             .padding(.top, Theme.Spacing.x8)
                     } else if messages.isEmpty && (conversation.historyStatus == .synced || conversation.historyStatus == .needsUpdate) {
                         chatHome
+                            .padding(.horizontal, max(0, 20 - Theme.gutter))
                         if !starters.isEmpty { starterButtons }
                     }
                     ForEach(MessageGrouping.displayItems(for: messages), id: \.message.id) { item in
@@ -1053,7 +1054,7 @@ struct ChatConversationView: View {
                         .rotationEffect(.degrees(open ? 0 : 180))
                 }
                 .padding(.horizontal, open ? 2 : 12)
-                .frame(minHeight: open ? 36 : 40)
+                .frame(minHeight: 44)
                 .background {
                     if !open {
                         RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)

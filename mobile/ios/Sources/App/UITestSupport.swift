@@ -264,7 +264,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                                           "openai": ["configured": true, "model": "demo-model"],
                                           "chatgpt": ["signedIn": false]]])
         case "/settings/models/test":
-            finish(object: ["ok": true, "model": "demo-model"])
+            finish(object: ["ok": true, "provider": Self.preference.withLock { $0 == "openai" ? "openai" : "anthropic" }, "model": "demo-model"])
         case "/budget":
             if request.httpMethod == "POST", let body = Self.body(request),
                let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {

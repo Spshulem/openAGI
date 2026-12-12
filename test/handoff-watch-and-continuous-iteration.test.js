@@ -37,6 +37,33 @@ const SEO_CHARTER = {
   approvalGates: ["Publishing to prod blog/CMS", "merging PRs", "increasing paid spend"]
 };
 
+test("a Paseo transport path does not enroll unrelated products in the SEO charter", () => {
+  const sup = new FleetSupervisor({ dataDir: makeTempDir() });
+  sup.upsertProject({ name: "AI-SEO", matchers: ["SEO"], charter: SEO_CHARTER });
+  const key = "paseo:local.apple";
+  const thread = { key, cwd: "/home/dev/paseo/TileNews", title: "Apple review" };
+  assert.equal(sup.resolveProjectForThread(key, thread), null);
+  assert.equal(sup.resolveProjectForThread(key, { ...thread, title: "SEO: landing pages" }).name, "AI-SEO");
+});
+
+test("handoff waits through capacity errors and planned checks, then accepts an actual result", () => {
+  const start = Date.parse("2026-12-12T12:00:00Z");
+  const watch = { status: "awaiting_reply", threadKey: "coding:t", sentAt: new Date(start).toISOString() };
+  const decide = (text, minutes, status = "idle") => evaluateHandoffWatch({
+    watch, thread: { agentStatus: status, lastAgentText: text, lastAgentAt: new Date(start + 5000).toISOString() },
+    now: start + minutes * 60_000
+  }).action;
+  for (const failure of ["[System Error] Codex app-server exited with signal SIGTERM",
+    "unexpected status 503 Service Unavailable: auth_not_found", "⚠ Individual quota reached"]) {
+    assert.equal(decide(failure, 30), "wait");
+  }
+  const promise = "I’ll check the live App Store Connect draft and look for a smoke-test result.";
+  assert.equal(decide(promise, 3), "wait");
+  assert.equal(decide(promise, 30), "stall_nudge");
+  assert.equal(decide(promise, 60, "running"), "wait");
+  assert.equal(decide("Verified build 10. The earlier [System Error] is resolved.", 35), "report_outcome");
+});
+
 const BB_RECORDER_CHARTER = {
   mode: "milestone_ship",
   objective: "Ship BB Recorder iOS build through TestFlight and App Store submission",

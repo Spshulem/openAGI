@@ -2034,6 +2034,55 @@ export class CodingStore {
     if (!q) return [];
     const cap = Math.max(1, Math.min(100, Number(limit) || 25));
 
+    const eventHits = this._searchEventHits(q, { projectId, hostNodeId, sourceKind, includeArchived, cap });
+    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const metaHits = [];
+    for (const chat of this.chatsCache.values()) {
+      if (!chat) continue;
+      const isArchived = Boolean(chat.archivedAt);
+      if (projectId && chat.projectId !== projectId) continue;
+      if (hostNodeId && chat.hostNodeId !== hostNodeId) continue;
+      if (sourceKind && chat.sourceKind !== sourceKind) continue;
+      if (!includeArchived && isArchived) continue;
+      const proj = this.projects.get(chat.projectId);
+      const haystack = [
+        chat.title,
+        chat.branch,
+        chat.cwd,
+        chat.workspace,
+        chat.metadata?.workspaceTitle,
+        chat.metadata?.workspaceName,
+        chat.lastMessagePreview,
+        proj?.name,
+        proj?.repoSlug
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (terms.length > 0 && terms.every((t) => haystack.includes(t))) {
+        metaHits.push({
+          eventId: `meta:${chat.chatId}`,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? null,
+          hostNodeId: chat.hostNodeId ?? null,
+          sourceKind: chat.sourceKind ?? "coding",
+          archived: isArchived,
+          ts: chat.lastEventAt ?? chat.updatedAt ?? chat.createdAt ?? null,
+          role: "assistant",
+          snippet: capSnippet([chat.title, chat.branch, chat.lastMessagePreview].filter(Boolean).join(" · "))
+        });
+      }
+    }
+
+    if (metaHits.length === 0) return eventHits;
+    const seenChatIds = new Set(eventHits.map((h) => h.chatId));
+    const combined = [
+      ...eventHits,
+      ...metaHits.filter((h) => !seenChatIds.has(h.chatId))
+    ];
+    return combined
+      .sort((a, b) => String(b.ts ?? "").localeCompare(String(a.ts ?? "")))
+      .slice(0, cap);
+  }
+
+  _searchEventHits(q, { projectId, hostNodeId, sourceKind, includeArchived, cap }) {
     if (this.fallback || !this.db) {
       const rows = [];
       try {
@@ -2048,7 +2097,7 @@ export class CodingStore {
           }
         }
       } catch {
-        return [];
+        // Metadata remains available even when the event index is missing.
       }
       const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
       return rows
@@ -2101,43 +2150,7 @@ export class CodingStore {
       LIMIT ?
     `).all(...params);
 
-    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
-    const metaHits = [];
-    for (const chat of this.chatsCache.values()) {
-      if (!chat) continue;
-      const isArchived = Boolean(chat.archivedAt);
-      if (projectId && chat.projectId !== projectId) continue;
-      if (hostNodeId && chat.hostNodeId !== hostNodeId) continue;
-      if (sourceKind && chat.sourceKind !== sourceKind) continue;
-      if (!includeArchived && isArchived) continue;
-      const proj = this.projects.get(chat.projectId);
-      const haystack = [
-        chat.title,
-        chat.branch,
-        chat.cwd,
-        chat.workspace,
-        chat.metadata?.workspaceTitle,
-        chat.metadata?.workspaceName,
-        chat.lastMessagePreview,
-        proj?.name,
-        proj?.repoSlug
-      ].filter(Boolean).join(" ").toLowerCase();
-      if (terms.length > 0 && terms.every((t) => haystack.includes(t))) {
-        metaHits.push({
-          eventId: `meta:${chat.chatId}`,
-          chatId: chat.chatId,
-          projectId: chat.projectId ?? null,
-          hostNodeId: chat.hostNodeId ?? null,
-          sourceKind: chat.sourceKind ?? "coding",
-          archived: isArchived,
-          ts: chat.lastEventAt ?? chat.updatedAt ?? chat.createdAt ?? null,
-          role: "assistant",
-          snippet: capSnippet([chat.title, chat.branch, chat.lastMessagePreview].filter(Boolean).join(" · "))
-        });
-      }
-    }
-
-    const eventHits = rows
+    return rows
       .filter((r) => {
         const curChat = this.chatsCache.get(r.chat_id);
         const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
@@ -2159,15 +2172,6 @@ export class CodingStore {
         };
       });
 
-    if (metaHits.length === 0) return eventHits;
-    const seenChatIds = new Set(eventHits.map((h) => h.chatId));
-    const combined = [
-      ...eventHits,
-      ...metaHits.filter((h) => !seenChatIds.has(h.chatId))
-    ];
-    return combined
-      .sort((a, b) => String(b.ts ?? "").localeCompare(String(a.ts ?? "")))
-      .slice(0, cap);
   }
 
   // ---------- Import Jobs & Watermarks ----------

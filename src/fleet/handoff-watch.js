@@ -19,6 +19,7 @@ import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
 import { checkHardRedLine } from "./precedent-memory.js";
+import { isWorkerFailure } from "./errors.js";
 
 export const HANDOFF_WATCHES_FILE = "handoff-watches.json";
 export const MAX_WATCHES = 120;
@@ -594,14 +595,26 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
 
   const goalSnippet = clampText(redactSecrets(watch.ownerGoal || thread?.title || "the assigned directive"), 160);
 
-  if (!hasNewReply) {
+  // The fleet recovery policy owns provider retries, backoff and failover.
+  // A diagnostic must neither close the watch nor trigger a second send.
+  if (thread?.error || agentStatus === "error" || isWorkerFailure(replyText)) {
+    return { action: "wait" };
+  }
+
+  // Streaming introductions and checks promised in the future are not
+  // delivery receipts. Leave the existing bounded stall timer in charge.
+  const progressOnly = /^(?:I['’]ll|I will|I['’]m going to|Let me)\s+(?:first\s+)?(?:check|look|inspect|review|verify|investigate|trace|compare|run|try|start|test|find|pull|read|audit|pick up)\b/i.test(replyText)
+    && replyText.length <= 480 && !/[.!?]\s+\S/.test(replyText)
+    && !isHardOwnerGateText(replyText) && !OWNER_RED_LINE_ASK_RE.test(replyText);
+  if (!hasNewReply || progressOnly) {
+    if (agentStatus === "running" || agentStatus === "waiting" || thread?.meta?.blockedOnOwner) return { action: "wait" };
     const maxStallNudges = Math.max(1, Number.isFinite(Number(watch.maxStallNudges)) ? Number(watch.maxStallNudges) : MAX_STALL_NUDGES);
     if (
       stallNudges < maxStallNudges
       && elapsedSinceSendMs >= STALL_NUDGE_MS
       && (lastNudgeMs === 0 || (nowMs - lastNudgeMs) >= STALL_NUDGE_MS)
     ) {
-      const prompt = `${SUPERVISOR_PREFIX} Status check on ${label}: No reply received for "${goalSnippet}" after ${Math.round(elapsedSinceSendMs / 60_000)}m. Please report concrete progress, shipped artifacts, or any exact blocker immediately.`;
+      const prompt = `${SUPERVISOR_PREFIX} Status check on ${label}: ${progressOnly ? "Only a planned check was received" : "No reply received"} for "${goalSnippet}" after ${Math.round(elapsedSinceSendMs / 60_000)}m. Check what already completed, continue unfinished authorized steps using safe alternatives, and report evidence or an exact blocker. Respect the original scope and approvals; do not repeat external actions.`;
       return { action: "stall_nudge", prompt };
     }
     const elapsedAfterNudgeMs = lastNudgeMs > 0 ? Math.max(0, nowMs - lastNudgeMs) : elapsedSinceSendMs;
@@ -615,7 +628,7 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
         ? ` (nudge delivery ${watch.lastNudgeStatus})`
         : "";
       const message = [
-        `**Handoff stalled — ${label} has not replied (${minutesSilent}m)**`,
+        `**Handoff stalled — ${label} ${progressOnly ? "has only promised a check" : "has not replied"} (${minutesSilent}m)**`,
         `- **Session:** \`${watch.threadKey}\``,
         `- **Directive:** ${goalSnippet}`,
         `- **Status:** Nudged ${stallNudges === 1 ? "once" : `${stallNudges} times`} with no response${nudgeStatusNote}${agentStatus ? ` (current state: \`${agentStatus}\`)` : ""}. Needs a retry, reassignment, or manual check.`

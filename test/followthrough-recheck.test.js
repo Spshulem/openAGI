@@ -6,6 +6,36 @@ import path from "node:path";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { OutreachStore } from "../src/outreach-store.js";
+import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
+import { PendingActionStore } from "../src/pending-actions.js";
+import { registerActiveWorkTools } from "../src/fleet/active-work.js";
+
+test("an owner monitoring job falls back only to one scoped recheck under the existing approval policy", async () => {
+  const { supervisor } = fixture();
+  const { item } = supervisor.trackWork({ project: "TileNews", goal: "Verify review disposition", doneCriteria: "Apple confirms" });
+  const input = { project: "TileNews", prompt: "Monitor Apple review", createdBy: "owner" };
+  const runtime = { fleetSupervisor: supervisor, cron: { listJobs: () => [{ task: "prompt", id: "check", input }] } };
+  const registry = new ToolRegistry();
+  registry.bindPendingActions(new PendingActionStore({ dir: path.join(supervisor.dataDir, "pending") }));
+  registerCoreTools(registry, runtime);
+  registerActiveWorkTools(registry, supervisor);
+  const ctx = { sessionId: "fixture", origin: "cron", ownerSchedule: true, scheduledJobId: "check", runtime };
+  const attempt = (args = {}, context = ctx) => registry.invoke("schedule_message", { prompt: "Check again", delaySeconds: 60, ...args }, context);
+  supervisor.updatePreferences({ autoApproveCategories: { active_work: "auto" } });
+  assert.equal((await attempt({}, { ...ctx, ownerSchedule: false })).ok, false);
+  assert.equal((await attempt({ intervalSeconds: 3600 })).ok, false);
+  assert.equal((await attempt({ project: "Other" })).ok, false);
+  assert.equal((await attempt({}, { ...ctx, __allowedTools: ["schedule_message"] })).ok, false);
+  assert.equal(supervisor.listActiveWorkRechecks().length, 0);
+  const first = await attempt();
+  assert.equal(first.result?.status, "scheduled", JSON.stringify(first));
+  assert.equal(first.result.recheck.itemId, item.id);
+  assert.equal((await attempt()).result.status, "reused");
+  supervisor.trackWork({ project: "TileNews", theme: "Android", goal: "Verify Android availability", doneCriteria: "Play confirms" });
+  assert.equal((await attempt()).ok, false);
+  const restarted = new FleetSupervisor({ dataDir: supervisor.dataDir, config: { enabled: false } });
+  assert.equal(restarted.listActiveWorkRechecks({ status: "pending" }).length, 1);
+});
 
 function fixture() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-followthrough-"));

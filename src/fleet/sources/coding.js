@@ -3,7 +3,8 @@
 
 import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
-import { parsePrRef, prRefKey } from "../contracts.js";
+import { parsePrRef, prRefKey, redactSecrets } from "../contracts.js";
+import { classifyErrorText, isWorkerFailure } from "../errors.js";
 import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
 
 export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
@@ -391,13 +392,22 @@ export function listCodingFleetThreads(
     let lastAgentText = "";
     let lastAgentFull = "";
     let lastAgentAt = null;
+    let terminalError = null;
     const recentTexts = [];
     const assistantTexts = [];
 
     try {
       const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
       for (const ev of tail) {
+        if (ev?.type === "error" && ev.text) {
+          terminalError = { text: ev.text, at: ev.ts ?? ev.at };
+          continue;
+        }
         if (!ev || ev.type !== "message" || !ev.text) continue;
+        if (ev.role === "user" || ev.role === "assistant") {
+          terminalError = ev.role === "assistant" && isWorkerFailure(ev.text)
+            ? { text: ev.text, at: ev.ts ?? ev.at } : null;
+        }
         if (ev.role === "user" && isSystemPreambleUserMessage(ev.text)) continue;
         const cleanText = cleanTranscriptMessageText(ev.text);
         if (!cleanText) continue;
@@ -438,7 +448,7 @@ export function listCodingFleetThreads(
     const prRefs = [...new Set([...explicitPrRefs, ...scannedPrRefs])].slice(0, 8);
     const createdPrRefs = extractCreatedCodingPrRefs(assistantTexts.reverse(), repo);
 
-    const latestMessageAt = [lastAgentAt, lastUserAt]
+    const latestMessageAt = [lastAgentAt, lastUserAt, terminalError?.at]
       .filter((ts) => typeof ts === "string" && ts && Number.isFinite(Date.parse(ts)))
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
     // Prefer real conversation activity timestamps over chat.updatedAt, because
@@ -458,6 +468,11 @@ export function listCodingFleetThreads(
       && Number.isFinite(lastActivityMs)
       && (Date.now() - lastActivityMs) > 30 * 60_000;
     const isRunning = activeSet.has(chat.chatId) || (chat.status === "running" && !staleRunningGhost);
+    // Surface the failure on the single owned chat, never the transferred copy.
+    const error = !isRunning && !chat.archivedAt && chat.status !== "closed" && terminalError
+      ? { ...(classifyErrorText(terminalError.text, new Date(terminalError.at)) ?? { kind: "other" }),
+          at: terminalError.at, text: redactSecrets(terminalError.text).slice(0, 800) }
+      : null;
 
     threads.push({
       key: `coding:${chat.chatId}`,
@@ -469,7 +484,8 @@ export function listCodingFleetThreads(
       repo,
       branch,
       cwd,
-      agentStatus: isRunning ? "running" : "idle",
+      agentStatus: isRunning ? "running" : error ? "error" : "idle",
+      ...(error ? { error } : {}),
       live: !chat.archivedAt,
       archived: Boolean(chat.archivedAt),
       prRefs,

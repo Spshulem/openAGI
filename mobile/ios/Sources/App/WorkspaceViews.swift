@@ -332,18 +332,22 @@ struct ModelSettingsView: View {
     }
 
     private func activeLabel(_ settings: ModelSettings) -> String {
+        modelLabel(provider: settings.active.provider, model: settings.active.model, usable: settings.hasUsableCloudModel)
+    }
+
+    private func modelLabel(provider: String?, model: String?, usable: Bool) -> String {
         let name: String
-        switch settings.active.provider {
+        switch provider {
         case "anthropic": name = "Claude API"
         case "claude-cli": name = "Claude Account"
         case "openai": name = "OpenAI API"
-        case "codex-cli": name = settings.hasUsableCloudModel ? "Codex subscription" : "Codex · Sign in on hub"
+        case "codex-cli": name = usable ? "Codex subscription" : "Codex · Sign in on hub"
         case "chatgpt": name = "ChatGPT plan"
         case "on-device": return "This iPhone's model"
         case "none", nil: return "No model set up"
-        default: name = settings.active.provider ?? "Model"
+        default: name = provider ?? "Model"
         }
-        return [name, settings.active.model].compactMap { $0 }.joined(separator: " · ")
+        return [name, model].compactMap { $0 }.joined(separator: " · ")
     }
 
     private func reload() async {
@@ -390,7 +394,7 @@ struct ModelSettingsView: View {
         do {
             let result = try await model.client.testModel()
             status = result.ok
-                ? ("\(result.provider ?? "Model") · \(result.model ?? "Default") answered.", false)
+                ? ("\(modelLabel(provider: result.provider ?? "Model", model: result.model, usable: true)) answered.", false)
                 : (result.message ?? "The model didn't answer.", true)
         } catch {
             status = (ModelSettingsErrorCopy.message(for: error), true)

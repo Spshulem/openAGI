@@ -1396,7 +1396,7 @@ enum UITestNeedsYouFixture {
    "headSha": null,
    "ciState": null,
    "mergeState": null,
-   "noticedAt": null,
+   "noticedAt": "2026-11-26T15:59:00.000Z",
    "answerIn": "here",
    "risky": false,
    "options": [
