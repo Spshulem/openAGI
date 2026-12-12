@@ -227,6 +227,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     supervisor: runtime.fleetSupervisor,
     pendingActions: runtime.pendingActions,
     dataDir,
+    runtime,
     getSupervisorChatMessages
   });
   let codingStore = options.codingStore ?? null;

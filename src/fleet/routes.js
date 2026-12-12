@@ -13,7 +13,7 @@ import { summarizeSupervisorActivity } from "./activity-summary.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
-import { getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
+import { latestMorningBrief, getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
 import { runDayOneBootstrap } from "./bootstrap.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
@@ -693,6 +693,15 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, "Pass project up to 160 characters and limit of 1-100.");
         }
         return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
+      }
+      if (parts.length === 1 && parts[0] === "morning-brief") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const store = resolveRuntime()?.agentHost?.store;
+        if (!store?.getSession) return fail(503, "Supervisor history is unavailable.");
+        const sessionId = "devices:supervisor:main";
+        const session = store.getSession(sessionId);
+        const older = store.archivedMessages?.(sessionId) ?? [];
+        return ok({ brief: latestMorningBrief([...older, ...session.messages]) });
       }
       if (parts.length === 1 && parts[0] === "brief-schedule") {
         const cronScheduler = resolveCron();

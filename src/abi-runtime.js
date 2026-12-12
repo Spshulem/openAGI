@@ -1599,7 +1599,7 @@ export class AbiRuntime {
         agentId: input.agentId ?? "main",
         sessionId: input.sessionId,
         text: `${header}\n\n${input.prompt ?? "(empty scheduled prompt)"}`,
-        metadata: { scheduledJobId: job.id, scheduledJobName: job.name },
+        metadata: { scheduledJobId: job.id, scheduledJobName: job.name, requestId: createId("req") },
         origin: "cron"
       }, {
         // Set only from the stored job, which only an owner turn can mark
@@ -1724,6 +1724,7 @@ export class AbiRuntime {
           ...(replyMedia ? { media: replyMedia } : {}),
           metadata: {
             kind: isBrief ? "portfolio_brief" : "scheduled_routine",
+            ...(result.stoppedAtProviderFailure ? { stoppedAtProviderFailure: result.stoppedAtProviderFailure } : {}),
             scheduledJobId: job.id,
             project: input.project ?? null,
             ...(replyMedia ? { media: replyMedia } : {})

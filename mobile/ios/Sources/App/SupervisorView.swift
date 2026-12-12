@@ -127,7 +127,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, search, requests
+        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
         var id: String { rawValue }
     }
 
@@ -742,6 +742,11 @@ struct SupervisorView: View {
             case .hosts:
                 ServerDiscoverySheet(server: model.credentials.server) { _ in
                     activeSheet = nil
+                }
+            case .morningBrief:
+                NavigationStack {
+                    MorningBriefSheet(client: model.client)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
                 }
             case .schedules:
                 NavigationStack {
@@ -1422,6 +1427,8 @@ struct SupervisorView: View {
             }
             .accessibilityIdentifier("supervisor-hosts-button")
 
+            Button("Morning Brief", systemImage: "sunrise") { activeSheet = .morningBrief }
+                .accessibilityIdentifier("supervisor-morning-brief-button")
             Button("Schedules", systemImage: "calendar.badge.clock") {
                 activeSheet = .schedules
             }
@@ -6557,5 +6564,45 @@ private struct ChipButtonStyle: ButtonStyle {
             .padding(.vertical, 9)
             .contentShape(.rect)
             .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+private struct MorningBriefSheet: View {
+    let client: DaemonClient
+    @State private var brief: DaemonClient.DeliveredBrief?
+    @State private var loading = true
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        Group {
+            if loading { ProgressView("Loading morning brief…") }
+            else if failed {
+                VStack {
+                    Text("Couldn’t load Supervisor history.")
+                    Button("Try again") { attempt += 1 }
+                }
+            } else if let brief {
+                let date = Date(timeIntervalSince1970: brief.deliveredAt)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(Calendar.current.isDateInToday(date) ? "Delivered today" : "Latest available brief")
+                            .font(.headline)
+                        Text(date.formatted(date: .complete, time: .shortened)).foregroundStyle(.secondary)
+                        MarkdownContent(blocks: MarkdownParser.parse(brief.text)).textSelection(.enabled)
+                    }.padding()
+                }
+            } else {
+                Text("No delivered morning brief found in Supervisor history.").padding()
+            }
+        }
+        .navigationTitle("Morning Brief")
+        .task(id: attempt) {
+            loading = true
+            failed = false
+            do { brief = try await client.latestMorningBrief() }
+            catch { failed = true }
+            loading = false
+        }
     }
 }
