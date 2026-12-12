@@ -409,6 +409,12 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   assert.ok(pendingApproval, "Direct turn 1 should raise an interactive approval card");
   assert.equal(pendingApproval.readOnlyExternal, false);
 
+  const resolvePath = `/coding/api/approvals/${pendingApproval.approvalId}/resolve`;
+  const missing = await route("POST", resolvePath, new URL(resolvePath, "http://x"), async () => ({}));
+  assert.equal(missing.status, 400);
+  assert.equal(approvalStore.get(pendingApproval.approvalId).status, "pending");
+  assert.equal(approvalLog.length, 0);
+
   // iPhone approves the Direct tool prompt (and concurrent duplicate tap returns alreadyResolved)
   const [tapIphone, tapMacRace] = await Promise.all([
     route(

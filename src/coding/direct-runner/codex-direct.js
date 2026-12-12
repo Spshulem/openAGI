@@ -595,7 +595,7 @@ export class CodexDirectDriver {
                 ? msg.params.changes.map((c) => c?.diff ?? c?.path).filter(Boolean).join("\n")
                 : null);
             const res = await onApproval({
-              kind: isV2FileApproval ? "file_change" : (isV2CommandApproval ? "command" : (msg.params?.kind ?? "tool")),
+              kind: isV2FileApproval ? "file_change" : ((isV2CommandApproval || msg.method === "execCommandApproval") ? "command" : (msg.params?.kind ?? "tool")),
               title: msg.params?.title ?? msg.params?.reason ?? rawCmd ?? rawFilePath ?? "Codex tool approval",
               command: rawCmd,
               filePath: rawFilePath,

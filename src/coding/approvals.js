@@ -88,6 +88,15 @@ export class CodingApprovalStore {
     return { ...card };
   }
 
+  liveCodexCommands() {
+    // Saved pending records survive restart; their callbacks do not.
+    return [...this.handlers.keys()].flatMap(id => {
+      const c = this.cards.get(id);
+      return c?.status === "pending" && c.sourceKind === "direct:codex"
+        && c.kind === "command" && !c.readOnlyExternal && !this.inFlight.has(id) ? [{ ...c }] : [];
+    });
+  }
+
   list({ chatId = null, status = null } = {}) {
     return [...this.cards.values()]
       .filter((c) => (!chatId || c.chatId === chatId) && (!status || c.status === status))
