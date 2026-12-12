@@ -475,7 +475,7 @@ test("saveEnv persists ANTHROPIC_BASE_URL and /setup/test passes ANTHROPIC_BASE_
   assert.deepEqual(seen, ["http://100.99.3.113:8318/v1/messages"]);
 });
 
-test("buildCliChildEnv preserves proxy/config vars for claude-cli and codex-cli while stripping direct API keys", () => {
+test("buildCliChildEnv keeps Claude's proxy but isolates Codex subscription turns from API credentials", () => {
   const baseEnv = {
     PATH: "/usr/bin:/bin",
     HOME: "/tmp/home",
@@ -497,8 +497,8 @@ test("buildCliChildEnv preserves proxy/config vars for claude-cli and codex-cli 
 
   const codexEnv = buildCliChildEnv({ env: baseEnv, homeDir: "/tmp/home", kind: "codex" });
   assert.equal(codexEnv.OPENAI_API_KEY, undefined);
-  assert.equal(codexEnv.OPENAI_BASE_URL, "http://100.99.3.113:8318/v1");
-  assert.equal(codexEnv.CODEX_LB_API_KEY, "lb-key");
+  assert.equal(codexEnv.OPENAI_BASE_URL, undefined);
+  assert.equal(codexEnv.CODEX_LB_API_KEY, undefined);
   assert.equal(codexEnv.ANTHROPIC_AUTH_TOKEN, undefined);
 });
 

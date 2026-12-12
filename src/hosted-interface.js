@@ -62,7 +62,7 @@ import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js"
 import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
 import { OWNER_RULE_TAG } from "./owner-guidance.js";
-import { handleChatGPTAuthRoute, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
+import { handleChatGPTAuthRoute, isPlanUsable, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
 import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -183,6 +183,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // Sign-out (or a refused token refresh) must drop the ChatGPT provider,
   // or every turn keeps failing with "sign-in needed".
   const stopSignedOutListener = onChatGPTSignedOut(() => { rebuildModelProvider().catch(() => {}); });
+  const subscriptionError = (choice) => {
+    if (choice === "codex-cli" && !codexCliStatus().available) {
+      return "Codex is not connected on the OpenAGI hub. Install Codex there and run 'codex login' with ChatGPT.";
+    }
+    if (choice === "chatgpt" && !isPlanUsable(dataDir)) {
+      return "Sign in with ChatGPT on the OpenAGI hub and allow plan access.";
+    }
+    return null;
+  };
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
     const inner = unwrapProvider(active);
@@ -190,6 +199,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
       active: {
         provider: providerKind(inner),
+        configured: Boolean(inner?.isConfigured?.()),
+        fallbacks: (active?.fallbacks ?? active?.primary?.fallbacks ?? []).map(providerKind),
         model: inner?.model ?? null,
         offlineFallback: active?.constructor?.name === "OfflineFallbackProvider"
       },
@@ -1731,6 +1742,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname === "/setup/save") {
         const body = await readJson(req);
+        const unavailable = subscriptionError(body.OPENAGI_PROVIDER?.toLowerCase?.());
+        if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
         if (body.setupModel === true) {
           const choice = body.OPENAGI_PROVIDER;
           if (!["anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local", "on-device"].includes(choice)) {
@@ -3720,11 +3733,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 202, { accepted: true });
       }
 
+      const pairedChatBudget = (status) => {
+        if (!status || (!requestNodeId && req.headers["x-openagi-main-hop"] !== "1")) return status;
+        const provider = unwrapProvider(runtime.agentHost?.modelProvider);
+        const plan = ["codex-cli", "chatgpt"].includes(provider?.name);
+        return { ...status, apiBudgetExceeded: status.exceeded, appliesToChat: !plan, exceeded: !plan && status.exceeded };
+      };
       if (method === "GET" && pathname === "/budget") {
         if (typeof req.headers["x-openagi-timezone"] === "string") {
           runtime.budget?.adoptClientTimeZone?.(req.headers["x-openagi-timezone"]);
         }
-        return sendJson(res, 200, runtime.budget?.status?.() ?? { error: "no-budget" });
+        return sendJson(res, 200, pairedChatBudget(runtime.budget?.status?.()) ?? { error: "no-budget" });
       }
       if (method === "POST" && pathname === "/budget") {
         if (!runtime.budget) return sendJson(res, 503, { error: "no-budget" });
@@ -3789,8 +3808,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (hasBonus) {
             runtime.budget.addBonusToday(Number(body.addUsdToday));
           }
-          const updated = runtime.budget.status();
-          runtime.events?.emit?.("budget-updated", updated);
+          const ledgerStatus = runtime.budget.status();
+          runtime.events?.emit?.("budget-updated", ledgerStatus);
+          const updated = pairedChatBudget(ledgerStatus);
           if (notPersisted.length > 0) {
             return sendJson(res, 200, {
               ...updated,
@@ -4009,6 +4029,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (preference !== undefined && !MODEL_PREFERENCES.includes(preference)) {
             return sendJson(res, 400, { error: "invalid_preference", allowed: MODEL_PREFERENCES });
           }
+          const unavailable = subscriptionError(preference);
+          if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
           const values = {};
           const take = (field, key, max) => {
             if (typeof body[field] !== "string") return;
@@ -4050,17 +4072,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // A one-line round trip through the active model, so the settings
       // screen can say "works" or show why not.
       if (method === "POST" && pathname === "/settings/models/test") {
-        const provider = runtime.agentHost?.modelProvider;
-        if (!provider || providerKind(provider.primary ?? provider) === "none") return sendJson(res, 503, { ok: false, error: "no_model" });
+        const provider = unwrapProvider(runtime.agentHost?.modelProvider);
+        const kind = providerKind(provider);
+        if (!provider || kind === "none") return sendJson(res, 503, { ok: false, error: "no_model" });
+        const preference = (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase();
+        if (preference !== "auto" && preference !== kind) {
+          return sendJson(res, 200, { ok: false, error: "provider_mismatch", message: "The selected provider is not active on the hub." });
+        }
         const started = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30_000);
         try {
-          const result = await Promise.race([
-            provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" } }),
-            new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error("The model took too long to answer."), { code: "timeout" })), 30_000))
-          ]);
-          return sendJson(res, 200, { ok: true, model: result?.model ?? provider.model ?? null, text: String(result?.text ?? "").slice(0, 200), ms: Date.now() - started });
+          const result = await provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" }, context: { signal: controller.signal } });
+          const text = String(result?.text ?? "").trim();
+          if (!text || result.provider !== kind || result.stoppedAtProviderFailure) {
+            return sendJson(res, 200, { ok: false, error: "verification_failed", message: "The selected provider did not answer." });
+          }
+          return sendJson(res, 200, { ok: true, provider: kind, model: result.model ?? provider.model ?? null, text: text.slice(0, 200), ms: Date.now() - started });
         } catch (error) {
-          return sendJson(res, 200, { ok: false, error: error.code ?? "error", message: String(error.message ?? error).slice(0, 300) });
+          const failure = publicAgentFailure(error);
+          return sendJson(res, 200, { ok: false, error: failure.code, message: failure.error });
+        } finally {
+          clearTimeout(timer);
         }
       }
       if (method === "GET" && pathname === "/admin/provider") {
@@ -4101,18 +4134,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local"].includes(choice)) {
           return sendJson(res, 400, { error: "preference must be one of: auto, anthropic, claude-cli, openai, chatgpt, codex-cli, local" });
         }
-        process.env.OPENAGI_PROVIDER = choice;
-        try {
-          const { createModelProvider } = await import("./model-provider.js");
-          if (runtime.agentHost) {
-            runtime.agentHost.modelProvider = createModelProvider({ dataDir, budgetGuard: runtime.budget });
-          }
-        } catch { /* swallow */ }
-        // Also persist to .env so it survives restart.
-        try {
-          const { saveEnv } = await import("./setup-wizard.js");
-          saveEnv({ values: { OPENAGI_PROVIDER: choice } });
-        } catch { /* fall back to runtime-only */ }
+        const unavailable = subscriptionError(choice);
+        if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
+        const { saveEnv } = await import("./setup-wizard.js");
+        saveEnv({ dataDir, values: { OPENAGI_PROVIDER: choice } });
+        await rebuildModelProvider();
         return sendJson(res, 200, {
           preference: choice,
           current: unwrapProvider(runtime.agentHost?.modelProvider)?.constructor?.name ?? null,

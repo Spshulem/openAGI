@@ -3501,20 +3501,27 @@ struct SupervisorWorkspaceView: View {
         activeModelId: supervisor.activeModelId,
         configuredCodexModel: supervisor.codexCliModel
       )
-      Button {
-        Task {
-          await supervisor.selectModelPreference(
-            preference: "codex-cli",
-            modelField: "codexCliModel",
-            modelId: codexModelId
-          )
+      if supervisor.codexCliAvailable {
+        Button {
+          Task {
+            await supervisor.selectModelPreference(
+              preference: "codex-cli",
+              modelField: "codexCliModel",
+              modelId: codexModelId
+            )
+          }
+        } label: {
+          if supervisor.activeProvider == "codex-cli" {
+            Label(codexLabel, systemImage: "checkmark")
+          } else {
+            Text(codexLabel)
+          }
         }
-      } label: {
-        if supervisor.activeProvider == "codex-cli" {
-          Label("Codex CLI ($0 API) · \(codexLabel)", systemImage: "checkmark")
-        } else {
-          Text("Codex CLI ($0 API) · \(codexLabel)")
-        }
+      } else {
+        Text(supervisor.codexCliInstalled ? "Codex · Sign in on the hub" : "Codex · Install on the hub")
+      }
+      if supervisor.usesCodexPlan, let fallbacks = supervisor.modelFallbacks {
+        Text(fallbacks.isEmpty ? "Fallback: Off" : "Fallback: \(fallbacks.joined(separator: ", "))")
       }
 
       if supervisor.chatgptSignedIn {
@@ -6992,8 +6999,9 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
-      let showInlineBudgetRecovery = msg.isBudgetError
-        || (msg.isFailedTurn && supervisor.budgetStatus?.isExceeded == true)
+      let showInlineBudgetRecovery = !supervisor.usesCodexPlan && (
+        msg.isBudgetError || (msg.isFailedTurn && supervisor.budgetStatus?.isExceeded == true)
+      )
 
       if showInlineBudgetRecovery {
         VStack(alignment: .leading, spacing: 8) {
@@ -7982,7 +7990,7 @@ struct SupervisorWorkspaceView: View {
     let latestAssistant = supervisor.messages.last(where: { $0.role != "user" })
     let latestHitBudget = (latestAssistant?.isBudgetError ?? false)
       || (supervisor.lastError?.localizedCaseInsensitiveContains("daily budget") ?? false)
-    if supervisor.budgetStatus?.isExceeded == true || latestHitBudget {
+    if !supervisor.usesCodexPlan && (supervisor.budgetStatus?.isExceeded == true || latestHitBudget) {
       let retryPrompt: String? = latestAssistant.flatMap { msg in
         guard msg.isBudgetError || msg.isFailedTurn else { return nil }
         return SyncedSupervisorMessage.triggeringPrompt(for: msg, in: supervisor.messages)

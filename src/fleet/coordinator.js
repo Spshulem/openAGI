@@ -3130,7 +3130,9 @@ export async function startNativeCodingSession(supervisor, {
       || hasExplicitModel
     );
     let proxyHealth = null;
-    if (!hasExplicitModel) {
+    if ((supervisor?.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1" && !hasExplicitProviderOrModel) {
+      agentSettings = { ...agentSettings, provider: "codex", model: ownerPreferences?.defaultModels?.codex ?? "gpt-6.2-sol" };
+    } else if (!hasExplicitModel) {
       try {
         proxyHealth = await probeProxyAvailableProviders({
           env: supervisor?.deps?.env ?? process.env,

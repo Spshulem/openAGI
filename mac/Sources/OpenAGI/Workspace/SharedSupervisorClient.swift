@@ -1413,6 +1413,7 @@ private struct ModelSettingsResponse: Decodable {
   struct Active: Decodable {
     let provider: String?
     let model: String?
+    let fallbacks: [String]?
   }
   struct KeyProvider: Decodable {
     let configured: Bool
@@ -1728,6 +1729,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var liveTurnSteps: [SupervisorLiveStep] = []
   @Published private(set) var activeModelId: String? = nil
   @Published private(set) var activeProvider: String? = nil
+  @Published private(set) var modelFallbacks: [String]? = nil
   @Published private(set) var modelPreference: String = "auto"
   @Published private(set) var claudeCliAvailable = false
   @Published private(set) var claudeCliInstalled = false
@@ -1752,13 +1754,22 @@ final class SharedSupervisorClient: ObservableObject {
   private var lastBudgetRefreshAt: Date? = nil
   @Published private(set) var lastError: String? = nil
 
+  var usesCodexPlan: Bool {
+    activeProvider == "codex-cli" || activeProvider == "chatgpt"
+  }
+
   var activeModelLabel: String {
     let base = MacModelOption.displayName(for: activeModelId)
     switch activeProvider {
     case "claude-cli":
       return activeModelId == nil ? "Claude Code CLI" : "Claude CLI · \(base)"
     case "codex-cli":
-      return activeModelId == nil ? "Codex CLI" : "Codex CLI · \(base)"
+      guard codexCliAvailable else { return "Codex · Sign in on hub" }
+      return activeModelId == nil ? "Codex plan" : "Codex plan · \(base)"
+    case "openai":
+      return "OpenAI API · \(base)"
+    case "anthropic":
+      return "Claude API · \(base)"
     case "chatgpt":
       return activeModelId == nil ? "ChatGPT Plan" : "ChatGPT · \(base)"
     case "local":
@@ -2466,6 +2477,7 @@ final class SharedSupervisorClient: ObservableObject {
   private func applyModelSettings(_ decoded: ModelSettingsResponse) {
     modelPreference = decoded.preference ?? "auto"
     activeProvider = decoded.active?.provider
+    modelFallbacks = decoded.active?.fallbacks
     activeModelId = decoded.active?.model
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
     claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
@@ -2506,8 +2518,10 @@ final class SharedSupervisorClient: ObservableObject {
       try AppState.ensureOK(response, data)
       let decoded = try JSONDecoder().decode(ModelSettingsResponse.self, from: data)
       applyModelSettings(decoded)
-      if activeProvider == nil { activeProvider = preference }
-      if activeModelId == nil, let modelId { activeModelId = modelId }
+      guard preference == "auto" || activeProvider == preference else {
+        lastError = "The hub couldn’t switch providers. Still using \(activeModelLabel)."
+        return
+      }
       lastError = nil
       await refreshReasoningEffort()
     } catch {

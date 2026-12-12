@@ -1953,12 +1953,36 @@ private struct ChatBudgetExceededBar: View {
     let message: ChatMessage
     let conversation: ChatConversation
     let onOpenBudgetSettings: () -> Void
+    @State private var usesPlan: Bool?
     @State private var isWorking = false
     @State private var showingCustomPrompt = false
     @State private var customAmountText = "50"
     @State private var note: (text: String, isError: Bool)?
 
     var body: some View {
+        Group {
+            if usesPlan == true {
+                if !message.retrySafe {
+                    Button("Retry with subscription") {
+                        Task {
+                            isWorking = true
+                            defer { isWorking = false }
+                            await retryTurn()
+                        }
+                    }
+                    .disabled(isWorking || conversation.isSending)
+                }
+                if let note { Text(note.text).font(Theme.Typography.caption) }
+            } else if usesPlan == false {
+                budgetActions
+            }
+        }
+        .task(id: message.id) {
+            usesPlan = try? await model.client.modelSettings().active.usesCodexPlan
+        }
+    }
+
+    private var budgetActions: some View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -2046,21 +2070,24 @@ private struct ChatBudgetExceededBar: View {
         do {
             let updated = try await model.client.updateBudget(BudgetUpdate(addUsdToday: amount))
             note = (String(format: "Added +$%.2f today ($%.2f remaining).", amount, max(0, updated.remainingUsd)), false)
-            guard retryTurn else { return }
-            if message.isFailed && message.retrySafe {
-                await conversation.retry(message)
-            } else {
-                switch ChatRetry.budgetResend(failedID: message.id, in: conversation.messages) {
-                case .send(let text, let attachments):
-                    await conversation.send(text, attachments: attachments)
-                case .attachmentsUnavailable:
-                    note = ("Budget added, but the images in that message can't be re-sent. Attach them again and send.", true)
-                case .nothingToResend:
-                    break
-                }
-            }
+            if retryTurn { await self.retryTurn() }
         } catch {
             note = (BudgetSettingsErrorCopy.saveMessage(for: error), true)
+        }
+    }
+
+    private func retryTurn() async {
+        if message.isFailed && message.retrySafe {
+            await conversation.retry(message)
+            return
+        }
+        switch ChatRetry.budgetResend(failedID: message.id, in: conversation.messages) {
+        case .send(let text, let attachments):
+            await conversation.send(text, attachments: attachments)
+        case .attachmentsUnavailable:
+            note = ("Attach the images again before sending this message.", true)
+        case .nothingToResend:
+            note = ("There’s no message to resend.", true)
         }
     }
 }

@@ -88,6 +88,13 @@ function formatDayInTimeZone(value, timeZone) {
   return formatter.format(date);
 }
 
+export function chatBudget(runtime) {
+  let provider = runtime?.agentHost?.modelProvider;
+  while (provider?.primary) provider = provider.primary;
+  if (["codex-cli", "chatgpt"].includes(provider?.name)) return null;
+  return runtime?.budget ?? null;
+}
+
 export class BudgetGuard {
   constructor(options = {}) {
     this.storePath = options.storePath ?? path.join(resolveDataDir(), "budget", "usage.json");

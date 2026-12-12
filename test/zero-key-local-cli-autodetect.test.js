@@ -132,6 +132,8 @@ test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user
   await claudeProvider.generate({ input: "hi", messages: [] });
   assert.equal(claudePathSeen.split(path.delimiter)[0], path.dirname(claudeBin));
 
+  fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "fixture" } }));
   let codexPathSeen = "";
   const codexProvider = new CodexCliProvider({
     bin: nvmCodexBin,
@@ -210,8 +212,10 @@ test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions a
   assert.equal(xSt.signedIn, false);
   assert.equal(xSt.available, false);
 
-  // Non-empty ~/.codex/sessions (macOS keyring credential store) -> signedIn: true, available: true
   fs.mkdirSync(path.join(codexHome, ".codex", "sessions", "2026"), { recursive: true });
+  assert.equal(codexCliStatus({ env: { PATH: "/usr/bin:/bin" }, homeDir: codexHome }).available, false);
+  fs.writeFileSync(path.join(codexHome, ".codex", "config.toml"), 'cli_auth_credentials_store = "keyring"');
+  fs.writeFileSync(codexBin, '#!/bin/sh\n[ "$*" = "login status" ] && echo "Logged in using ChatGPT" >&2\n');
   xSt = codexCliStatus({ env: { PATH: "/usr/bin:/bin" }, homeDir: codexHome });
   assert.equal(xSt.installed, true);
   assert.equal(xSt.bin, codexBin);
@@ -305,7 +309,7 @@ test("AgentHost lazily hot-upgrades _autoFallback DeterministicModelProvider whe
   const codexRuntime = createDefaultRuntime({ modelProvider: initialDetForCodex });
   // Simulate user completing `codex login` while OpenAGI is running
   fs.mkdirSync(path.join(codexHome, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(codexHome, ".codex", "auth.json"), JSON.stringify({ token: "ok" }));
+  fs.writeFileSync(path.join(codexHome, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "ok" } }));
 
   const codexTurn = await codexRuntime.agentHost.handleMessage({
     text: "Hello after codex login",

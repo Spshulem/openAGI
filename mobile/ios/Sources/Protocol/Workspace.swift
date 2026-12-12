@@ -9,6 +9,11 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
         public let provider: String?
         public let model: String?
         public let offlineFallback: Bool?
+        public var fallbacks: [String]? = nil
+
+        public var usesCodexPlan: Bool {
+            provider == "codex-cli" || provider == "chatgpt"
+        }
     }
     public struct KeyProvider: Decodable, Sendable, Equatable {
         public let configured: Bool
@@ -104,6 +109,7 @@ public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
 
 public struct ModelTestResult: Decodable, Sendable, Equatable {
     public let ok: Bool
+    public let provider: String?
     public let model: String?
     public let text: String?
     public let message: String?

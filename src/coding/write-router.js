@@ -376,6 +376,7 @@ export class CodingWriteRouter {
         if (
           runnerKey === "direct"
           && this.autoFailoverOnModelUnavailable
+          && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1"
           && !emittedSubstantiveDelta
           && !turnController.signal.aborted
           && !leaseLostError
