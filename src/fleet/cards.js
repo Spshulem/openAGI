@@ -506,6 +506,10 @@ function isMergeReadyQuestion(question, row, prRef, prMeta = null) {
 function classifyCardKind(question, row = null, prRef = null, prMeta = null) {
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeState = prMeta?.mergeState ?? row?.pr?.mergeState ?? null;
+  if (question.kind === "native-command-handoff") {
+    const tier = question.meta.priority;
+    return { kind: "permission", kindLabel: tier === "quiet" ? "Command approval" : `${tier} command approval`, rank: tier === "P0" ? 0 : tier === "P1" ? 1 : 3 };
+  }
   if (isMergeReadyQuestion(question, row, prRef, prMeta)) {
     if (ciState === "FAILURE" || ciState === "ERROR") {
       return { kind: "ci_failed", kindLabel: "CI Failed", rank: 1 };
@@ -1854,6 +1858,13 @@ export function buildSupervisorCard(
     askContext: question?.askContext ?? question?.body ?? null
   });
 
+  if (question.kind === "native-command-handoff") {
+    aligned = { primaryAction, secondaryAction: null, extraActions: [] };
+    suggestedReplies = [];
+    decisionView.decision = { question: question.body, options: [], unknown: false };
+    decisionView.recommendation = { unknown: true, why: null };
+  }
+
   // An ask carrying several independent questions is shown as those
   // questions (each with choices or free text, recommendation and what it
   // unblocks), answered one at a time in a walkthrough. A blanket "Answer all
@@ -2797,6 +2808,10 @@ export function buildSupervisorDeck(
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
     const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
+    if (srcQ?.kind === "native-command-handoff") {
+      dedupedAllQuestionCards.push(card);
+      continue;
+    }
     if (isSandboxBwrapFailure(srcQ, card)) {
       const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length
         ? card.threadKeys
