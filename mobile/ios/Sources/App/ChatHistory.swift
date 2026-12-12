@@ -26,6 +26,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var timestamp: Date
     // The daemon's id once this line is known to be stored in the shared
     // thread; nil while it exists only on this phone.
+    var threadRootId: String?
     var serverID: String?
     // Who sent a user line. Set only for lines read back from the daemon,
     // so the phone can say when a message came from another device.
@@ -106,20 +107,21 @@ enum ChatHistoryCodec {
         // A reply main has accepted is still coming: keep recovering it after
         // a relaunch instead of calling it stopped.
         if message.isStreaming, message.requestID != nil, message.accepted || message.isDetached {
-            return SavedChatEntry(id: message.id, serverID: message.serverID, role: "assistant", at: message.timestamp,
+            return SavedChatEntry(id: message.id, threadRootId: message.threadRootId, serverID: message.serverID, role: "assistant", at: message.timestamp,
                                   text: "", failed: false, retrySafe: false, requestID: message.requestID, detached: true,
                                   tools: savedTools(message))
         }
         // A send main never confirmed (cut off, or the app died mid-send):
         // delivery unknown, checked against main's history before any resend.
         if (message.isStreaming || message.deliveryUnknown), message.requestID != nil, !message.accepted {
-            return SavedChatEntry(id: message.id, serverID: message.serverID, role: "assistant", at: message.timestamp,
+            return SavedChatEntry(id: message.id, threadRootId: message.threadRootId, serverID: message.serverID, role: "assistant", at: message.timestamp,
                                   text: unknownDeliveryText, failed: false, retrySafe: true, requestID: message.requestID,
                                   deliveryUnknown: true, receiptCheck: message.receiptCheck ? true : nil)
         }
         let stopped = message.isStreaming && !message.isFailed
         return SavedChatEntry(
             id: message.id,
+            threadRootId: message.threadRootId,
             serverID: message.serverID,
             role: message.role == .user ? "user" : "assistant",
             at: message.timestamp,
@@ -158,6 +160,7 @@ enum ChatHistoryCodec {
             attachments: entry.attachments ?? []
         )
         message.retrySafe = entry.retrySafe ?? !entry.failed
+        message.threadRootId = entry.threadRootId
         message.requestID = entry.requestID
         message.autoRetry = entry.autoRetry ?? false
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
@@ -237,6 +240,7 @@ enum ChatHistoryMerge {
                                             attachments: item.attachments ?? [],
                                             dispatchedAgents: item.dispatchedAgents,
                                             media: item.media)
+                result[index].threadRootId = item.threadRootId
                 result[index].requestID = item.requestId
                 result[index].tools = ChatToolStep.from(item.tools)
                 continue
@@ -253,6 +257,7 @@ enum ChatHistoryMerge {
                                     attachments: item.attachments ?? [],
                                     dispatchedAgents: item.dispatchedAgents,
                                     media: item.media)
+            older.threadRootId = item.threadRootId
             older.requestID = item.requestId
             older.tools = ChatToolStep.from(item.tools)
             result.insert(older, at: index)
@@ -326,6 +331,7 @@ enum ChatHistoryMerge {
                 dispatchedAgents: item.dispatchedAgents,
                 media: item.media
             )
+            message.threadRootId = item.threadRootId
             message.requestID = item.requestId
             message.tools = ChatToolStep.from(item.tools)
             result.append((message, item.at))

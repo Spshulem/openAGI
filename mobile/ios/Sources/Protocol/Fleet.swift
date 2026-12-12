@@ -335,13 +335,15 @@ public struct FleetConversation: Codable, Sendable, Equatable {
 public typealias FleetThreadConversation = FleetConversation
 
 public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiable {
+    public var archiveSeq: Int?
     public var id: String
     public var role: String
     public var text: String
     public var at: Date?
     public var actor: String?
 
-    public init(id: String, role: String, text: String, at: Date? = nil, actor: String? = nil) {
+    public init(id: String, role: String, text: String, at: Date? = nil, actor: String? = nil, archiveSeq: Int? = nil) {
+        self.archiveSeq = archiveSeq
         self.id = id
         self.role = role
         self.text = text
@@ -349,7 +351,7 @@ public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiab
         self.actor = actor
     }
 
-    private enum CodingKeys: String, CodingKey { case id, role, text, at, actor }
+    private enum CodingKeys: String, CodingKey { case id, role, text, at, actor, archiveSeq }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -357,6 +359,7 @@ public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiab
         role = c.lenient(String.self, .role) ?? "assistant"
         text = c.lenient(String.self, .text) ?? ""
         at = c.lenient(Date.self, .at)
+        archiveSeq = c.lenient(Int.self, .archiveSeq)
         actor = c.lenient(String.self, .actor)
     }
 }

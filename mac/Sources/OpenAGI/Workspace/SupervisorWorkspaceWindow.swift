@@ -408,7 +408,6 @@ struct SupervisorWorkspaceView: View {
   @ObservedObject private var supervisor = SharedSupervisorClient.shared
   /// Observed so the composer's busy line follows the tray menu at once.
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
-  @AppStorage(SharedSupervisorClient.parallelDefaultKey) private var parallelDefault = true
   @AppStorage("workspace.pinnedAgentKeys") private var pinnedAgentKeysRaw = ""
   @AppStorage("workspace.sidebarPinnedCollapsed") private var sidebarPinnedCollapsed = false
   @AppStorage("workspace.sidebarRecentsCollapsed") private var sidebarRecentsCollapsed = false
@@ -1172,6 +1171,7 @@ struct SupervisorWorkspaceView: View {
     .environment(\.hubMediaAuth, supervisor.mediaAuthContext)
     .ignoresSafeArea(.container, edges: .top)
     .task {
+      fleet.restoreRecentDetails(SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw))
       syncPinnedDetailKeys()
       await supervisor.refreshAll()
       await fleet.refresh()
@@ -1459,9 +1459,14 @@ struct SupervisorWorkspaceView: View {
         openQuestionThreadKeys: cachedOpenKeys,
         limit: 8
       )
+      let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw)
+      let offlineBriefs = recentKeys.compactMap { key -> SupervisorSessionBrief? in
+        guard let detail = fleet.details[key] else { return nil }
+        return SupervisorSessionBrief(id: key, project: detail.workspace ?? "General", title: detail.title ?? key)
+      }
       let cachedRecentSessions = SidebarRecentSessionsHelper.resolveRecents(
         mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
-        briefs: cachedBriefs,
+        briefs: cachedBriefs + offlineBriefs,
         limit: 6
       )
 
@@ -2841,7 +2846,7 @@ struct SupervisorWorkspaceView: View {
                             prompt,
                             attachments: [],
                             override: nil,
-                            parallel: parallelDefault
+                            parallel: false
                           )
                         }
                       }
@@ -3303,7 +3308,7 @@ struct SupervisorWorkspaceView: View {
         trimmed,
         attachments: [],
         override: nil,
-        parallel: parallelDefault
+        parallel: false
       )
       await fleet.fetchOwnerRequests()
     }
@@ -7397,7 +7402,7 @@ struct SupervisorWorkspaceView: View {
         trimmed,
         attachments: [],
         override: nil,
-        parallel: parallelDefault,
+        parallel: false,
         replyToMessageId: replyToId,
         threadRootId: rootId
       )
@@ -8207,30 +8212,7 @@ struct SupervisorWorkspaceView: View {
       }
 
       if supervisor.isBusy && composerMode != .startTask {
-        if parallelDefault {
-          HStack(spacing: 8) {
-            Circle()
-              .fill(WorkspaceTheme.live)
-              .frame(width: 6, height: 6)
-            Text("Parallel mode · runs alongside active turn")
-              .font(.caption.weight(.medium))
-              .foregroundStyle(WorkspaceTheme.live)
-            Spacer()
-            Button("Queue instead") {
-              parallelDefault = false
-            }
-            .buttonStyle(.borderless)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(WorkspaceTheme.muted)
-          }
-          .padding(.horizontal, 10)
-          .padding(.vertical, 5)
-          .background(WorkspaceTheme.live.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-          .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-              .strokeBorder(WorkspaceTheme.live.opacity(0.24), lineWidth: 0.5)
-          )
-        } else if !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composerImages.isEmpty {
+        if !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composerImages.isEmpty {
           busySendChoice
         }
       }
@@ -8426,28 +8408,6 @@ struct SupervisorWorkspaceView: View {
           sendFromWorkspace(override: supervisor.busySendBehavior.other)
           return .handled
         }
-
-        Button {
-          parallelDefault.toggle()
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: parallelDefault ? "arrow.triangle.branch" : "clock")
-              .font(.system(size: 10, weight: .semibold))
-            Text(parallelDefault ? "Parallel" : "Queue")
-              .font(.caption2.weight(.semibold))
-          }
-          .padding(.horizontal, 8)
-          .padding(.vertical, 4)
-          .background(
-            (parallelDefault ? WorkspaceTheme.live : WorkspaceTheme.muted).opacity(0.15),
-            in: Capsule()
-          )
-          .foregroundStyle(parallelDefault ? WorkspaceTheme.live : WorkspaceTheme.muted)
-        }
-        .buttonStyle(.plain)
-        .help(parallelDefault
-          ? "Parallel mode (default): messages sent while busy run in a parallel lane alongside the active turn. Click to switch to Queue."
-          : "Queue mode: messages sent while busy wait in line behind the active turn. Click to switch to Parallel.")
 
       if composerMode == .startTask {
         Button {
@@ -9112,7 +9072,7 @@ struct SupervisorWorkspaceView: View {
             cleanText,
             attachments: imgs,
             override: override,
-            parallel: override == nil ? parallelDefault : nil,
+            parallel: false,
             replyToMessageId: id,
             threadRootId: resolvedRootId
           )
@@ -9150,7 +9110,7 @@ struct SupervisorWorkspaceView: View {
         textToSend,
         attachments: imgs,
         override: override,
-        parallel: override == nil ? parallelDefault : nil
+        parallel: false
       )
       if !ok {
         if composerText.isEmpty {

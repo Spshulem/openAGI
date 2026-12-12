@@ -4073,7 +4073,9 @@ private struct ActiveSessionsSheet: View {
     }
 
     private var threads: [FleetThread] {
-        SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        let sorted = SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        let visits = Dictionary(uniqueKeysWithValues: model.recentThreadKeys.enumerated().map { ($1, $0) })
+        return sorted.sorted { (visits[$0.key] ?? Int.max) < (visits[$1.key] ?? Int.max) }
     }
 
     private var activeProject: FleetProjectGroup? {

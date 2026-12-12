@@ -157,8 +157,8 @@ final class TrackCPerfDecisionsRetryVoiceTests: XCTestCase {
     await consumer.loadDetail("paseo:s1")
     XCTAssertEqual(consumer.details["paseo:s1"]?.conversation?.messages.count, 2)
 
-    await consumer.loadDetail("paseo:s1", silent: true)
-    XCTAssertFalse(sawLoadingDuringSilentPoll, "silent poll must not toggle detailLoading when messages are loaded")
+    await consumer.loadDetail("paseo:s1", silent: false)
+    XCTAssertFalse(sawLoadingDuringSilentPoll, "opening a cached conversation must not hide it behind a loading indicator")
     XCTAssertFalse(consumer.detailLoading.contains("paseo:s1"))
   }
 
