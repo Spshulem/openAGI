@@ -251,7 +251,7 @@ final class BudgetUxAndProjectsHonestyTests: XCTestCase {
     XCTAssertFalse(msg3.isFailedTurn)
   }
 
-  func testSidebarRecentSessionsHelperTracksMRUAndFallsBackToActiveBriefs() {
+  func testSidebarRecentsOnlyIncludeVisitedSessionsInVisitOrder() {
     var raw = ""
     raw = SidebarRecentSessionsHelper.recordVisit("t1", into: raw, limit: 8)
     raw = SidebarRecentSessionsHelper.recordVisit("t2", into: raw, limit: 8)
@@ -268,9 +268,9 @@ final class BudgetUxAndProjectsHonestyTests: XCTestCase {
       briefs: briefs,
       limit: 6
     )
-    XCTAssertEqual(resolved.map(\.id), ["t1", "t2", "t3"])
+    XCTAssertEqual(resolved.map(\.id), ["t1", "t2"])
 
     let fallbackOnly = SidebarRecentSessionsHelper.resolveRecents(mruKeys: [], briefs: briefs, limit: 2)
-    XCTAssertEqual(fallbackOnly.map(\.id), ["t3", "t2"])
+    XCTAssertTrue(fallbackOnly.isEmpty)
   }
 }
