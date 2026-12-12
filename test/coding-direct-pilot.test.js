@@ -454,6 +454,45 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   assert.equal(store.readEvents(directChatId).events.length, 4);
 });
 
+test("Codex child events cannot finish or rebind a coordinator turn", async () => {
+  const sessions = [];
+  const deltas = [];
+  const driver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let emit;
+      return {
+        onMessage(fn) { emit = fn; return () => {}; },
+        close() {},
+        send(msg) {
+          if (msg.id == null) return;
+          queueMicrotask(() => {
+            emit({ id: msg.id, result: msg.method === "turn/start" ? { turnId: "main-turn" } : {} });
+            if (msg.method !== "turn/start") return;
+            queueMicrotask(() => {
+              emit({ method: "turn/started", params: { threadId: "worker", turn: { id: "child" } } });
+              emit({ method: "item/agentMessage/delta", params: { threadId: "worker", delta: "worker progress" } });
+              emit({ method: "item/completed", params: { threadId: "worker", item: { type: "agentMessage", id: "partial", text: "partial" } } });
+              emit({ method: "turn/completed", params: { threadId: "worker", turn: { id: "child", status: "completed" } } });
+              emit({ method: "error", params: { threadId: "another-worker", message: "child error" } });
+              emit({ method: "turn/completed", params: { threadId: "parent", turn: { id: "previous", status: "failed" } } });
+              emit({ method: "turn/completed", params: { threadId: "parent", text: "Coordinator finished", turn: { id: "main-turn", status: "completed" } } });
+            });
+          });
+        }
+      };
+    }
+  });
+  const result = await driver.runTurn({
+    chatId: "qa", threadId: "parent", cwd: process.cwd(), text: "review",
+    onSession: (id) => sessions.push(id), onDelta: ({delta}) => deltas.push(delta)
+  });
+  assert.equal(result.nativeSessionId, "parent");
+  assert.equal(result.text, "Coordinator finished");
+  assert.equal(deltas.join(""), "Coordinator finished");
+  assert.ok(!sessions.includes("worker"));
+  assert.deepEqual(result.assistantMessages.map(m => m.text), ["Coordinator finished"]);
+});
+
 test("ClaudeDirectDriver bridges can_use_tool approvals, streams deltas, and captures claude --resume handle", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-claude-direct-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

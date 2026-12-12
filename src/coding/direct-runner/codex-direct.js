@@ -447,6 +447,17 @@ export class CodexDirectDriver {
         return;
       }
 
+      // Codex multiplexes subagents over this same app-server transport.
+      // Only the requested thread and turn own the stream and its terminal
+      // result. Keep JSON-RPC requests (including approvals) on their normal
+      // path, and accept older notifications without explicit identifiers.
+      if (msg.id == null && msg.method) {
+        const thread = msg.params?.threadId ?? msg.params?.thread_id;
+        const turn = msg.params?.turn?.id ?? msg.params?.turnId ?? msg.params?.turn_id;
+        if (thread && activeThreadId && thread !== activeThreadId) return;
+        if (turn && activeTurnId && turn !== activeTurnId) return;
+      }
+
       // Server-initiated user clarification request (Codex app-server v2 `item/tool/requestUserInput`)
       if (msg.id != null && msg.method === "item/tool/requestUserInput") {
         if (turnStartDispatched) markTurnSubmitted();
@@ -671,7 +682,10 @@ export class CodexDirectDriver {
           }
         }
         if (msg.params?.text && !redactor.raw) {
-          redactor.push(String(msg.params.text));
+          const initial = redactor.push(String(msg.params.text));
+          if (initial) {
+            onDelta({ delta: initial, text: redactor.text(), threadId: activeThreadId, turnId: activeTurnId });
+          }
           if (messageBuffers.size === 0) {
             appendMessageDelta(null, String(msg.params.text), msg.params?.timestamp ?? msg.params?.ts ?? null);
           }
