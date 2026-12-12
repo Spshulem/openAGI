@@ -3956,10 +3956,35 @@ export class FleetSupervisor {
     return reaped;
   }
 
+  nativeApprovalHandoffs() {
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const live = runner?.approvalStore?.liveCodexCommands?.() ?? [];
+    if (!live.length) return [];
+    const chats = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+    return live.flatMap(card => {
+      const chat = chats?.getChat?.(card.chatId);
+      if (!chat || chat.archivedAt) return [];
+      const label = redactSecrets(chat.title || "OpenAGI chat");
+      const threadKey = `coding:${chat.chatId}`;
+      const goal = this.activeWork?.findActiveGoalForThread?.(threadKey, null);
+      const priority = goal?.urgency === "asap" ? "P0" : goal?.urgency === "high" || goal?.pinned ? "P1" : "quiet";
+      return [{
+        id: `native-codex:${card.approvalId}`, kind: "native-command-handoff", status: "open",
+        threadKey, threadKeys: [threadKey], title: `Codex command approval: ${label}`,
+        body: `Review this individual request in the owning coding chat.
+${card.title}
+Command preview: ${card.command ?? "(not supplied)"}`,
+        options: [], createdAt: card.createdAt, agentAskedAt: card.createdAt,
+        meta: { approvalId: card.approvalId, revision: card.revision, app: "coding", priority },
+        openChat: openChatFor({ kind: "coding", id: chat.chatId, title: label, meta: { provider: "codex" } })
+      }];
+    });
+  }
+
   getState() {
     const store = this.store;
     const now = this.now();
-    const allOpen = store.openQuestions();
+    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()];
     // Snoozed (the owner's Later): off the questions, cards and every count
     // built from them below, and back on the first read after the snooze.
     const open = allOpen.filter((question) => {
@@ -4573,7 +4598,7 @@ export class FleetSupervisor {
       }
       return null;
     };
-    const openChat = question.threadKey ? chatOf(question.threadKey) : null;
+    const openChat = question.openChat ?? (question.threadKey ? chatOf(question.threadKey) : null);
     const chats = (question.threadKeys ?? []).map((key) => ({ threadKey: key, ...(chatOf(key) ?? { app: null, url: null, label: key, note: null }) }));
     const options = question.options ?? [];
     const isPaseoThread = Boolean(parsePaseoThreadKey(question.threadKey));
@@ -4584,7 +4609,7 @@ export class FleetSupervisor {
         || openChat?.app === "workbench" || question.meta?.app === "workbench" || String(question.threadKey ?? "").startsWith("workbench:")
         || openChat?.app === "coding" || question.meta?.app === "coding" || isCodingThread
       );
-    const inApp = (question.kind === "agent-card" && !isInlineAppCard)
+    const inApp = question.kind === "native-command-handoff" || (question.kind === "agent-card" && !isInlineAppCard)
       || (!isPaseoThread && !isCodingThread && !options.some((option) => !APP_ONLY_OPTIONS.has(option)));
     const prRef = question.prRef ?? null;
     const prUrl = question.prUrl

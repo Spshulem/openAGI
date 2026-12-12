@@ -812,3 +812,14 @@ separate from verifying a real message started and completed an agent turn.
 The Paseo SDK loads only when a Paseo operation runs. Embedded mobile bundles
 can omit this desktop dependency while Paseo is disabled without preventing
 the daemon from starting. Enabling Paseo requires the SDK to be installed.
+
+Native direct Codex command approvals appear in Needs You while the worker
+has an attached callback. Each card identifies one request in one coding
+chat. Open the owning chat and review its original prompt before deciding;
+the fleet card shows a redacted, length-limited command preview. Fleet chat
+answers cannot resolve these requests: the fleet answer method is also
+available to model tools and does not establish an individual owner gesture.
+Cards are rebuilt on state reads, so a saved pending record without a callback
+does not become an owner task. ASAP tracked work gets P0; high-urgency or
+pinned tracked work gets P1. Other live requests remain visible quietly.
+These handoffs do not initiate outreach.
