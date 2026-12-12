@@ -835,7 +835,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const unobserveSharedThreads = [...new Set([runtime.agentHost?.store, channels?.agentHost?.store, channels?.g2?.agentHost?.store].filter(Boolean))]
     .map(store => observeSharedThreads(store, data => events.emit("conversation.updated", data)));
   // Messages that were waiting when the hub last stopped run now.
-  try { conversationQueue.restore(); } catch (error) { console.error(`[openagi] conversation queue restore failed: ${error?.message ?? error}`); }
+  try {
+    conversationQueue.restore({
+      onInterrupted(sessionId, requestId) {
+        if (!sharedThreadForSession(sessionId) || !CLIENT_TURN_ID.test(requestId ?? "")) return;
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        // A completed reply may already be durable even though the queue
+        // entry was not removed. Do not add an error beside that reply.
+        try {
+          if (storedTurn(store, sessionId, requestId)?.status !== "interrupted") return;
+          const user = store.getSession(sessionId).messages.find(
+            m => m.role === "user" && m.metadata?.requestId === requestId);
+          store.appendMessage(sessionId, {
+            role: "assistant", agentId: user.agentId ?? "main", channel: user.channel, from: "openagi",
+            content: "OpenAGI restarted before saving a reply. Some work may have finished. Check progress before retrying.",
+            metadata: {
+              requestId, status: "failed", code: "interrupted", replyToMessageId: user.id,
+              ...(user.metadata.threadRootId ? { threadRootId: user.metadata.threadRootId } : {})
+            }
+          });
+        } catch {
+          console.warn("[openagi] could not record interrupted reply during queue recovery");
+        }
+      }
+    });
+  } catch (error) { console.error(`[openagi] conversation queue restore failed: ${error?.message ?? error}`); }
 
   // Expose the bus to runtime subsystems (pattern miner, session miner) so
   // they can emit "skill-candidate" without holding a reference to this
@@ -3614,8 +3638,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (kind === "progress") hooks.onProgress?.(data);
                 else hooks.onTextDelta?.(data);
               });
-              // Durably queued on the hub: accepted, even before it runs.
-              hooks.onProgress?.({ stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
+              // A session frame tells reconnecting clients that history
+              // contains the message. An immediately dispatched primary
+              // still has to pass routing before AgentHost persists it.
+              hooks.onProgress?.(submitted.item.state === "running" && !launchedParallel
+                ? { stage: "queued", sessionId }
+                : { stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
               return turn.promise
                 .then((result) => (launchedParallel && result && typeof result === "object"
                   ? { ...result, parallel: true, lane: "parallel", requestId: clientTurnId, queue: conversationQueue.snapshot(sessionId, actorKey) }
@@ -3643,7 +3671,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (kind === "progress") hooks.onProgress?.(data);
                 else if (fromStart) hooks.onTextDelta?.(data);
               });
-              hooks.onProgress?.({ stage: live.stage, session: { id: sessionId } });
+              hooks.onProgress?.(queued?.lane === "primary" && !storedTurn(turnStore, sessionId, clientTurnId)
+                ? { stage: live.stage, sessionId }
+                : { stage: live.stage, session: { id: sessionId } });
               return live.promise.finally(off);
             };
           } else if (stored) {
