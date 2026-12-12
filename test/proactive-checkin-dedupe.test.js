@@ -388,3 +388,38 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
     );
   });
 });
+
+test("quiet owner gets one urgent project decision with its source message; lower priority stays in Needs You", async () => {
+  await withTempDir(async (dir) => {
+    const now = Date.parse("2026-11-22T18:00:00Z");
+    const runtime = createMockSharedRuntime();
+    const ask = (id, title, text) => makePaseoAskThread({
+      id, title, repo: "acme/product", updatedAt: "2026-11-22T17:59:00Z", agentText: text
+    });
+    const ads = ask("ads", "Campaign creative", "**Blocked on:** your decision on the Friday launch.\n- Run the two approved ads\n- Wait for the third cut");
+    const docs = ask("docs", "Documentation", "**Blocked on:** your decision about the guide.\n- Publish the guide now\n- Include the new screenshots first");
+    const sup = new FleetSupervisor({ dataDir: dir, runtime,
+      config: { enabled: true, mode: "observe", proactiveSupervisorChat: true,
+        proactiveCooldownMs: 3600000, paseo: {enabled:true, only:true}, review:{enabled:false} },
+      deps: { now: () => now, listPaseoThreads: async () => [ads, docs], fetchPrStates: async () => new Map() }
+    });
+    sup.store.upsertProject({ name: "Paid Ads", priority: "p0" });
+    sup.store.upsertProject({ name: "Docs", priority: "p3", pinned: true });
+    sup.store.assignThread(ads.key, {project:"Paid Ads"});
+    sup.store.assignThread(docs.key, {project:"Docs"});
+    sup.store.savePreferences({...sup.store.preferences(), cadence:"quiet_until_ready"});
+    sup.store.recordProactiveChatAt(now - 5000);
+    await sup._tick("timer");
+    const state = sup.getState();
+    const urgent = state.cards.find(c => c.threadKey === ads.key && c.needsYou);
+    const quiet = state.cards.find(c => c.threadKey === docs.key && c.needsYou);
+    assert.ok(urgent && quiet, "both decisions are actionable");
+    assert.equal(urgent.originalMessage, ads.lastAgentFull);
+    assert.equal(quiet.originalMessage, docs.lastAgentFull);
+    assert.equal(runtime.getSupervisorMessages().length, 1);
+    assert.match(runtime.getSupervisorMessages()[0].content, /Friday launch|approved ads/);
+    assert.doesNotMatch(runtime.getSupervisorMessages()[0].content, /guide|screenshots/);
+    await sup.maybePostProactiveSupervisorDigest({started:now});
+    assert.equal(runtime.getSupervisorMessages().length, 1, "same decision is not posted twice");
+  });
+});

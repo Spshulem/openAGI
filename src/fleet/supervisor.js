@@ -4297,6 +4297,15 @@ export class FleetSupervisor {
       };
     }
 
+  ownerDecisionProject(question, thread, organization) {
+    const project = resolveCanonicalCardProject(question, {
+      organizationProjects: organization.projects, thread,
+      projectAliases: organization.projectAliases,
+      orgOverride: organization.threadAssignments?.[question.threadKey]
+    });
+    return organization.projects.find((p) => p.name === project) ?? null;
+  }
+
   enrichQuestionView(questionView, rows, blockingResolver, { organizationProjects = null } = {}) {
     const key = questionView?.threadKey ?? null;
     const row = key ? rows.get(key) ?? null : null;
@@ -8953,51 +8962,37 @@ export class FleetSupervisor {
     const enforceCooldown = Boolean(this.timer)
       || notifyPrefs.checkinCooldownMinutes != null
       || Number(this.config?.proactiveCooldownMs) > 0;
+    let cooling = false;
     if (enforceCooldown) {
       const cooldownMs = Number.isFinite(Number(this.config?.proactiveCooldownMs)) && Number(this.config.proactiveCooldownMs) >= 0
         ? Number(this.config.proactiveCooldownMs)
         : effectiveCheckinCooldownMs(notifyPrefs);
       const lastChatMs = Date.parse(this.store.lastProactiveChatAt?.() ?? "");
       if (cooldownMs > 0 && Number.isFinite(lastChatMs) && nowMs - lastChatMs < cooldownMs) {
-        return { posted: false, reason: "cooldown" };
+        cooling = true;
       }
     }
 
-    const pinnedProjects = (this.store.organizationState?.()?.projects ?? []).filter(
-      (p) => p && (p.pinned === true || ["asap", "high"].includes(String(p.priority ?? "").toLowerCase()))
-    );
-    const matchPinnedProject = (q) => {
-      if (!pinnedProjects.length || !q) return null;
-      const t = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
-      const hay = [
-        q.title, q.body, q.prRef, q.contextSnapshot?.project, q.contextSnapshot?.repo,
-        t?.project, t?.repo, t?.title, t?.workspace
-      ].filter(Boolean).join(" ").toLowerCase();
-      if (!hay) return null;
-      for (const p of pinnedProjects) {
-        const name = String(p.name ?? "").trim().toLowerCase();
-        const repo = String(p.repo ?? "").trim().toLowerCase();
-        const matchers = Array.isArray(p.matchers) ? p.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean) : [];
-        if ((repo && hay.includes(repo)) || (name && name.length >= 3 && hay.includes(name)) || matchers.some((m) => hay.includes(m))) {
-          return p;
-        }
-      }
-      return null;
-    };
-
+    const organization = this.store.organization();
+    const pinnedProjects = organization.projects.filter((p) => p.pinned || ["asap", "high"].includes(p.priority));
+    const urgentIds = new Set();
     const contexts = new Map();
     const openQs = this.store.openQuestions();
     // FYIs and session errors are never part of a check-in.
     const openActionable = openQs.filter((q) => {
       if (!q || q.status !== "open" || classifyAsk(q) !== "decision") return false;
-      if (this.awaitingReview.has(q.id)) return false;
       // The owner chose Later on it (snoozed now, or back from a snooze): it is
       // no news for a check-in; when it comes back it simply reappears.
       if (q.snoozedAt) return false;
-      const pinnedProj = matchPinnedProject(q);
-      const effectiveQ = pinnedProj
-        ? { ...q, pinnedProject: true, priority: pinnedProj.priority ?? q.priority ?? "high" }
-        : q;
+      const ownerThread = q.threadKey ? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) : null;
+      const project = this.ownerDecisionProject(q, ownerThread, organization);
+      const priority = project?.priority ?? q.meta?.projectPriority;
+      const urgent = priority === "asap" || priority === "high";
+      if (urgent) urgentIds.add(q.id);
+      if (this.awaitingReview.has(q.id) && !urgent) return false;
+      if (cooling && !urgent) return false;
+      if (notifyPrefs.cadence === "quiet_until_ready" && ["normal", "low"].includes(priority)) return false;
+      const effectiveQ = project ? { ...q, priority, pinnedProject: urgent } : q;
       if (isSuppressedFromProactiveChat(effectiveQ, notifyPrefs)) return false;
       const keys = q.threadKeys ?? (q.threadKey ? [q.threadKey] : []);
       if (keys.length && keys.every((key) => this.store.mutedUntil(key))) return false;
@@ -9016,7 +9011,7 @@ export class FleetSupervisor {
       const thread = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
       if (isClosedOrContradictoryDecision(q, thread, ctx)) return false;
       // Still waiting on its owning agent for context: not surfaced yet.
-      if (shouldHoldForContext(q, ctx, nowMs)) return false;
+      if (!urgent && shouldHoldForContext(q, ctx, nowMs)) return false;
       return true;
     });
 
@@ -9033,6 +9028,7 @@ export class FleetSupervisor {
     });
     const { deltas: rawDeltas } = this.store.diffSurfacedDecisions(verified, { now: started });
     if (!rawDeltas.length) {
+      if (cooling) return { posted: false, reason: "cooldown" };
       if (notifyPrefs.cadence !== "off" && pinnedProjects.length > 0) {
         const alertRes = await this.emitPinnedProjectWatchAlert(pinnedProjects, { nowMs });
         if (alertRes?.posted) return alertRes;
@@ -9044,7 +9040,7 @@ export class FleetSupervisor {
     // asks, then tool permissions; newest change first within each.
     const rank = (q) => (q.kind === "ready" || q.mergeAsk ? 0 : (q.kind === "prompt" ? 2 : 1));
     const changedAt = (q) => Date.parse(q.updatedAt ?? q.createdAt ?? "") || 0;
-    const sortedDeltas = [...rawDeltas].sort((a, b) => rank(a.question) - rank(b.question) || changedAt(b.question) - changedAt(a.question));
+    const sortedDeltas = [...rawDeltas].sort((a, b) => Number(urgentIds.has(b.question.id)) - Number(urgentIds.has(a.question.id)) || rank(a.question) - rank(b.question) || changedAt(b.question) - changedAt(a.question));
     // Collapse duplicate sessions targeting the exact same project/title or PR
     // so identical items never appear back-to-back in one check-in.
     const deltas = dedupeDecisionDeltas(sortedDeltas, (q) => contexts.get(q.id));
@@ -15984,6 +15980,7 @@ export class FleetSupervisor {
       }
     }
 
+    const scanOrganization = store.organization();
     for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
       // A send failure says whether any member's send may have landed, from
       // each chat's own ledger: the question's prose is shortened when it is
@@ -16063,7 +16060,12 @@ export class FleetSupervisor {
         }
       }
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
-      const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
+      const project = this.ownerDecisionProject(fields, askThread, scanOrganization);
+      const originTime = fields.agentAskedAt;
+      const originalMessage = fields.kind === "agent-ask" && originTime && originTime === askThread?.lastAgentAt
+        ? askThread.lastAgentFull : null;
+      const question = store.upsertQuestion({ ...fields, originalMessage,
+        meta: project ? { ...fields.meta, projectPriority: project.priority } : fields.meta, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
       asked.add(question.dedupeKey);
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;

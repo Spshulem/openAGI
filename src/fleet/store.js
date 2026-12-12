@@ -832,12 +832,17 @@ export class FleetStore {
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, originalMessage = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
     const now = this.now();
     this._expireQuestions(now);
     // Where an agent's ask came from, as first seen: the thread may move on
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
+    const source = originalMessage ? redactSecrets(originalMessage) : "";
+    if (source) {
+      origin.originalMessage = source.slice(0, 12000);
+      origin.originalMessageTruncated = source.length > 12000;
+    }
     const cleanReviewBrief = isObject(reviewBrief)
       ? {
           context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
@@ -903,7 +908,14 @@ export class FleetStore {
       // scanAskedAt: only a scan asking it sets this (a reopen does not).
       // Asking again does not push its expiry back (liveSinceMs).
       Object.assign(existing, { lastAskedAt: iso(now), scanAskedAt: iso(now) });
-      if (!existing.askContext && (origin.askContext || origin.agentAskedAt)) Object.assign(existing, origin);
+      if (!existing.askContext && (!existing.agentAskedAt || existing.agentAskedAt === origin.agentAskedAt)) {
+        existing.askContext = origin.askContext;
+        existing.agentAskedAt ??= origin.agentAskedAt;
+      }
+      if (!existing.originalMessage && origin.originalMessage && existing.agentAskedAt === origin.agentAskedAt) {
+        existing.originalMessage = origin.originalMessage;
+        existing.originalMessageTruncated = origin.originalMessageTruncated;
+      }
       if (cleanContext) existing.contextSnapshot = mergeContext(existing.contextSnapshot, cleanContext, fields.prRef);
       // Asked again at a new head: the ask stands at that head.
       if (head) existing.askedHead = head;
