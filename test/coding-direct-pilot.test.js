@@ -454,6 +454,83 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   assert.equal(store.readEvents(directChatId).events.length, 4);
 });
 
+test("Codex child events cannot finish or rebind a coordinator turn", async () => {
+  const sessions = [];
+  const deltas = [];
+  const driver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let emit;
+      return {
+        onMessage(fn) { emit = fn; return () => {}; },
+        close() {},
+        send(msg) {
+          if (msg.id == null) return;
+          queueMicrotask(() => {
+            emit({ id: msg.id, result: msg.method === "turn/start" ? { turnId: "main-turn" } : {} });
+            if (msg.method !== "turn/start") return;
+            queueMicrotask(() => {
+              emit({ method: "turn/started", params: { threadId: "worker", turn: { id: "child" } } });
+              emit({ method: "item/agentMessage/delta", params: { threadId: "worker", delta: "worker progress" } });
+              emit({ method: "item/completed", params: { threadId: "worker", item: { type: "agentMessage", id: "partial", text: "partial" } } });
+              emit({ method: "turn/completed", params: { threadId: "worker", turn: { id: "child", status: "completed" } } });
+              emit({ method: "error", params: { threadId: "another-worker", message: "child error" } });
+              emit({ method: "turn/completed", params: { threadId: "parent", turn: { id: "previous", status: "failed" } } });
+              emit({ method: "turn/completed", params: { threadId: "parent", text: "Coordinator finished", turn: { id: "main-turn", status: "completed" } } });
+            });
+          });
+        }
+      };
+    }
+  });
+  const result = await driver.runTurn({
+    chatId: "qa", threadId: "parent", cwd: process.cwd(), text: "review",
+    onSession: (id) => sessions.push(id), onDelta: ({delta}) => deltas.push(delta)
+  });
+  assert.equal(result.nativeSessionId, "parent");
+  assert.equal(result.text, "Coordinator finished");
+  assert.equal(deltas.join(""), "Coordinator finished");
+  assert.ok(!sessions.includes("worker"));
+  assert.deepEqual(result.assistantMessages.map(m => m.text), ["Coordinator finished"]);
+});
+
+test("startup repairs an accidentally adopted child only with same-chat parent evidence", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "coding-parent-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const codexHome = path.join(dataDir, "codex");
+  const sessions = path.join(codexHome, "sessions");
+  fs.mkdirSync(sessions, { recursive: true });
+  const parent = "01a2686a-4444-7777-8888-000000000001";
+  const child = "01a2686a-4444-7777-8888-000000000002";
+  const chatId = "chat_01a2686a-4444-7777-8888-000000000003";
+  const file = path.join(dataDir, "coding", "chats", chatId, "meta.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const link = (id, source, cwd) => {
+    const sourcePath = path.join(sessions, "rollout-test-" + id + ".jsonl");
+    fs.writeFileSync(sourcePath, JSON.stringify({ type: "session_meta", payload: { id, source, cwd } }));
+    return { sourceKind: "codex", role: "transcript_backfill", hostNodeId: "local", externalId: id, sourcePath };
+  };
+  const provenance = [
+    link(parent, "vscode", "/other"),
+    link(child, { subagent: { thread_spawn: { depth: 1, parent_thread_id: parent } } }, "/project")
+  ];
+  fs.writeFileSync(file, JSON.stringify({
+    chatId, provenance, executionState: "direct_owned", hostNodeId: "local",
+    executionBinding: { runner: "direct", provider: "codex", hostNodeId: "local", nativeSessionId: child },
+    metadata: { nativeSessionId: child }
+  }));
+  const read = async () => {
+    const store = new CodingStore({ dataDir, codexHome });
+    await store.ready;
+    try { return store.getChat(chatId).executionBinding.nativeSessionId; }
+    finally { await store.close(); }
+  };
+  assert.equal(await read(), child);
+  link(parent, "vscode", "/project");
+  assert.equal(await read(), parent);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).metadata.resumeCommand, "codex resume " + parent);
+  assert.equal(await read(), parent);
+});
+
 test("ClaudeDirectDriver bridges can_use_tool approvals, streams deltas, and captures claude --resume handle", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-claude-direct-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
