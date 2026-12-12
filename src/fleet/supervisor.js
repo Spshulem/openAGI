@@ -8286,7 +8286,7 @@ export class FleetSupervisor {
     return watch;
   }
 
-  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
+  async postSupervisorChatUpdate(content, { alreadyPersistedLocally = false, dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
     const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
     let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
     if (!cleanContent) return { posted: false, reason: "empty" };
@@ -8373,7 +8373,7 @@ export class FleetSupervisor {
     // serialized `hubProactiveGuard` used by paired-node appends, committing
     // dedupe/cooldown ONLY after conversation persistence succeeds.
     let agentReviewed = false;
-    let deliveredLocal = false;
+    let deliveredLocal = alreadyPersistedLocally;
     // OpenAGI's model budget is spent: a proactive update that would be
     // reviewed by a model (hub guard or local review) waits until it resets.
     const reviewedByModel = proactive && ((!remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function")
@@ -9431,14 +9431,20 @@ export class FleetSupervisor {
     let threads = this._collectIndexThreads(state);
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
-    // Keep remote embedding backfill off the lexical search critical path so a slow/unavailable
-    // embedding endpoint never delays search responses; backfill runs asynchronously in the background.
+    // Keep remote embedding backfill off the lexical search critical path, and skip
+    // blocking sync re-indexing when the index was already synced within 60s so
+    // Command-K Deep Search returns immediately instead of hanging for seconds.
     const activeWork = this._activeWorkItems();
-    await this.sessionIndex.indexThreads(threads, {
-      cards: state?.cards ?? [],
-      activeWork,
-      embedBudget: 0
-    });
+    const lastSearchSyncAgeMs = Date.now() - (this._lastSearchIndexSyncAt ?? 0);
+    const shouldSyncInline = forceDeep || lastSearchSyncAgeMs > 60_000 || !this._lastSearchIndexSyncAt;
+    if (shouldSyncInline) {
+      await this.sessionIndex.indexThreads(threads, {
+        cards: state?.cards ?? [],
+        activeWork,
+        embedBudget: 0
+      });
+      this._lastSearchIndexSyncAt = Date.now();
+    }
     void this._refreshSessionIndexBackground();
 
     // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.

@@ -693,7 +693,12 @@ export function createCodingRoute({
             : rawSup;
         }
 
-        const merged = [...codingHits, ...supervisorHits]
+        const codingCap = Math.min(codingHits.length, limit - Math.min(supervisorHits.length, Math.floor(limit / 2)));
+        const supCap = limit - codingCap;
+        const merged = [
+          ...codingHits.slice(0, codingCap),
+          ...supervisorHits.slice(0, supCap)
+        ]
           .sort((a, b) => String(b.at ?? b.ts ?? "").localeCompare(String(a.at ?? a.ts ?? "")))
           .slice(0, limit);
         return ok({ query, hits: merged });

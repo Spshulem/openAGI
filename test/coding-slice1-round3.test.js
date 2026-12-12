@@ -937,11 +937,15 @@ test("PR #426 round-10 regressions: remote import preview reconciles against hub
     /simulated_fts_write_error/
   );
   s1._indexEventRow = origIndexRow;
-  assert.equal((await s1.search("beta10")).length, 0, "sanity: beta10 missing before recovery");
+  // The chat preview may match before the canonical event has an FTS row.
+  // Check for the persisted event itself so a metadata hit cannot mask failed repair.
+  const eventMatches = async (store, term) => (await store.search(term))
+    .filter((hit) => hit.chatId === c.chatId && !hit.eventId.startsWith("meta:"));
+  assert.equal((await eventMatches(s1, "beta10")).length, 0, "beta10 event row missing before repair");
   // Retrying the persisted event repairs its missing search row even though it deduplicates!
   const retry = await s1.appendEvent(c.chatId, { role: "assistant", text: "Second missing beta10", sourceEventKey: "k:2" });
   assert.equal(retry.deduped, true);
-  assert.equal((await s1.search("beta10")).length, 1, "retrying persisted event must repair missing FTS row");
+  assert.equal((await eventMatches(s1, "beta10")).length, 1, "retrying persisted event must repair missing FTS row");
 
   // Also test reopen recovery when DB already has 1 row and another persisted event is missing from FTS
   s1._indexEventRow = async () => { throw new Error("simulated_fts_write_error_2"); };
@@ -953,7 +957,7 @@ test("PR #426 round-10 regressions: remote import preview reconciles against hub
   const s2 = new CodingStore({ dataDir: partialDir });
   await s2.ready;
   t.after(() => s2.close());
-  assert.equal((await s2.search("gamma10")).length, 1, "reopening store with partially populated FTS DB must backfill missing canonical events");
+  assert.equal((await eventMatches(s2, "gamma10")).length, 1, "reopening store with partially populated FTS DB must backfill missing canonical events");
 });
 
 test("PR #426 round-11 regressions: consistent remote Paseo serverId across preview/import, and secondary transcript backfill preserves workspace & project ownership", async (t) => {

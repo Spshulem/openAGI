@@ -149,9 +149,31 @@ final class AppState: ObservableObject {
 
   // MARK: — Auth
 
+  // Cached .env token keyed by file modification date so SwiftUI body passes
+  // (e.g. mediaAuthContext) never execute synchronous mkdir + file reads on
+  // every render frame.
+  private var cachedEnvToken: String? = nil
+  private var cachedEnvTokenModDate: Date? = nil
+  private var cachedEnvTokenCheckedAt: Date? = nil
+
   func authToken() -> String? {
     if let env = ProcessInfo.processInfo.environment["OPENAGI_AUTH_TOKEN"], !env.isEmpty { return env }
-    return Self.readEnvFile()["OPENAGI_AUTH_TOKEN"]
+    let now = Date()
+    if let checkedAt = cachedEnvTokenCheckedAt, now.timeIntervalSince(checkedAt) < 2.0 {
+      return cachedEnvToken
+    }
+    cachedEnvTokenCheckedAt = now
+    let envURL = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".openagi", isDirectory: true)
+      .appendingPathComponent(".env")
+    let modDate = (try? FileManager.default.attributesOfItem(atPath: envURL.path)[.modificationDate]) as? Date
+    if modDate != nil && modDate == cachedEnvTokenModDate {
+      return cachedEnvToken
+    }
+    let token = Self.readEnvFile()["OPENAGI_AUTH_TOKEN"]
+    cachedEnvToken = token
+    cachedEnvTokenModDate = modDate
+    return token
   }
 
   func voiceConnection() throws -> VoiceConnection {
@@ -233,9 +255,11 @@ final class AppState: ObservableObject {
       // in ~0.3s, so the headroom is ~13x.
       let h: HealthResponse = try await get("/health", timeout: 4)
       let recoveredFromOutage = consecutiveFailures > 0
-      status = computeStatus(h)
-      reachability = .serving
-      daemonManagedExternally = await DaemonController.shared.listenerOwnership() == .external
+      let nextStatus = computeStatus(h)
+      if status != nextStatus { status = nextStatus }
+      if reachability != .serving { reachability = .serving }
+      let nextExternal = await DaemonController.shared.listenerOwnership() == .external
+      if daemonManagedExternally != nextExternal { daemonManagedExternally = nextExternal }
       // The native model is optional and stays behind the owner-authenticated
       // loopback bridge already used by the iPhone app.
       if let token = authToken(), !token.isEmpty {
@@ -243,12 +267,19 @@ final class AppState: ObservableObject {
         await DeviceModelBridge.shared.connect(port: 43210, ownerToken: token,
           backend: OnDeviceModelStatus.backend(), availability: availability.availabilityName)
       }
-      providerName = h.status?.agentHost?.provider ?? "—"
-      providerConfigured = h.status?.agentHost?.providerConfigured
-      memoryShort = h.status?.memory?.short ?? 0
-      memoryMedium = h.status?.memory?.medium ?? 0
-      memoryLong = h.status?.memory?.long ?? 0
-      lastError = nil
+      let nextProviderName = h.status?.agentHost?.provider ?? "—"
+      if providerName != nextProviderName { providerName = nextProviderName }
+      let nextProviderConfigured = h.status?.agentHost?.providerConfigured
+      if providerConfigured != nextProviderConfigured {
+        providerConfigured = h.status?.agentHost?.providerConfigured
+      }
+      let nextShort = h.status?.memory?.short ?? 0
+      if memoryShort != nextShort { memoryShort = nextShort }
+      let nextMedium = h.status?.memory?.medium ?? 0
+      if memoryMedium != nextMedium { memoryMedium = nextMedium }
+      let nextLong = h.status?.memory?.long ?? 0
+      if memoryLong != nextLong { memoryLong = nextLong }
+      if lastError != nil { lastError = nil }
       consecutiveFailures = 0
       // First successful /health of the launch — now, and not before, the
       // daemon is definitely up and serving. The collapsed pill's badge counts

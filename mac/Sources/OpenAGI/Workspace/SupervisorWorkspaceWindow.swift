@@ -531,6 +531,7 @@ struct SupervisorWorkspaceView: View {
   @State private var showPulseAgentsPopover: Bool = false
   @State private var requestedScrollMessageID: String? = nil
   @State private var highlightedMessageID: String? = nil
+  @State private var lastStreamScrollAt: Date = .distantPast
   @State private var cachedChatPulse: SupervisorChatPulseSnapshot = .init(pendingApprovals: [], workingAgents: [])
   @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
   @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
@@ -542,16 +543,16 @@ struct SupervisorWorkspaceView: View {
       messages: supervisor.messages,
       threads: fleet.threads,
       fleetRevision: fleet.stateRevision,
-      lastFetchedAt: fleet.lastFetchedAt
+      lastFetchedAt: nil
     )
   }
 
   private var fleetWatchesCacheKey: String {
-    "\(fleet.stateRevision):\(fleet.threads.count):\(fleet.questions.count):\(fleet.lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0)"
+    "\(fleet.stateRevision):\(fleet.threads.count):\(fleet.questions.count)"
   }
 
   private var sessionBriefsCacheKey: String {
-    "\(fleet.stateRevision):\(fleet.hierarchyRevision):\(fleet.threads.count):\(fleet.hierarchyProjects.count):\(fleet.lastFetchedAt?.timeIntervalSinceReferenceDate ?? 0)"
+    "\(fleet.stateRevision):\(fleet.hierarchyRevision):\(fleet.threads.count):\(fleet.hierarchyProjects.count)"
   }
 
   private var projectsSummaryCacheKey: String {
@@ -2908,7 +2909,11 @@ struct SupervisorWorkspaceView: View {
             }
             .onChange(of: supervisor.streamingReplyText) { _, text in
               if activeChannel == .general && isSupervisorScrollAtBottom, text != nil {
-                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+                let now = Date()
+                if now.timeIntervalSince(lastStreamScrollAt) >= 0.15 {
+                  lastStreamScrollAt = now
+                  proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+                }
               }
             }
             .onAppear {
@@ -6682,7 +6687,7 @@ struct SupervisorWorkspaceView: View {
   @ViewBuilder
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
     let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
-    let threadIndex = SupervisorThreadIndex(messages: supervisor.messages)
+    let threadIndex = supervisor.threadIndex
     ForEach(messages) { msg in
       let isHighlighted = highlightedMessageID == msg.id
       let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
@@ -6712,6 +6717,15 @@ struct SupervisorWorkspaceView: View {
       .id(SupervisorChatPulseCalculator.messageScrollAnchorID(for: msg.id))
     }
 
+    // Keep live streaming Markdown OUTSIDE the 1 Hz TimelineView so the
+    // streaming document does not re-parse and re-layout every second when
+    // no new tokens arrived.
+    if supervisor.isSending, let liveText = supervisor.liveReplyText {
+      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+        .equatable()
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     // Where the current turn stands, from main's own record of it
     // (whichever device sent it, streaming here or not) and this Mac's
     // send: working / slow / stalled / waiting / reconnecting / offline.
@@ -6724,12 +6738,7 @@ struct SupervisorWorkspaceView: View {
       TimelineView(.periodic(from: .now, by: 1)) { context in
         let status = supervisor.turnStatus(now: context.date)
         if supervisor.isSending || status.isActive {
-          // The transcript may already hold this reply (a sync mid-stream):
-          // then only the status line shows, never a second copy.
           VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
-            if supervisor.isSending, let liveText = supervisor.liveReplyText {
-              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
-            }
             if status.isActive {
               SupervisorTurnStatusRow(status: status)
             } else {
@@ -6933,6 +6942,7 @@ struct SupervisorWorkspaceView: View {
       }
       let parsedBlocks = WorkspaceMarkdownParser.parse(msg.text)
       WorkspaceMarkdownContent(blocks: parsedBlocks)
+        .equatable()
 
       if let mediaItems = msg.media, !mediaItems.isEmpty {
         let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
@@ -7130,7 +7140,7 @@ struct SupervisorWorkspaceView: View {
 
   /// iMessage-style Focused Thread Overlay mounted over `.general` when `focusedThreadRootID != nil`.
   private func focusedThreadOverlay(rootId: String) -> some View {
-    let threadIndex = SupervisorThreadIndex(messages: supervisor.messages)
+    let threadIndex = supervisor.threadIndex
     let threadMessages = threadIndex.threadMessages(for: rootId)
     let rootMessage = threadMessages.first
     let replyCount = max(0, threadMessages.count - (rootMessage == nil ? 0 : 1))
@@ -8983,25 +8993,7 @@ struct SupervisorWorkspaceView: View {
       return
     }
     Task { @MainActor in
-      var pagesLoaded = 0
-      while pagesLoaded < 8,
-            supervisorMessage(matching: messageId) == nil,
-            supervisor.hasMoreMessages {
-        if supervisor.loadingEarlierMessages {
-          try? await Task.sleep(nanoseconds: 120_000_000)
-          continue
-        }
-        let beforeCount = supervisor.messages.count
-        await supervisor.loadEarlierMessages()
-        pagesLoaded += 1
-        if supervisor.messages.count == beforeCount && !supervisor.hasMoreMessages {
-          break
-        }
-        if supervisor.messages.count == beforeCount && !supervisor.loadingEarlierMessages {
-          break
-        }
-      }
-      let targetMsg = supervisorMessage(matching: messageId)
+      let targetMsg = await supervisor.loadMessagesUntil(matching: messageId, maxPages: 8)
       triggerSupervisorMessageJump(resolvedId: targetMsg?.id ?? messageId, targetMsg: targetMsg)
     }
   }
@@ -9013,19 +9005,14 @@ struct SupervisorWorkspaceView: View {
     let anchor = SupervisorChatPulseCalculator.messageScrollAnchorID(for: messageId)
     Task { @MainActor in
       await Task.yield()
-      withAnimation(.easeOut(duration: 0.22)) {
-        proxy.scrollTo(anchor, anchor: .center)
-      }
-      // Second settle pass ensures LazyVStack + popover dismissal land dead-center.
-      try? await Task.sleep(nanoseconds: 140_000_000)
-      withAnimation(.easeOut(duration: 0.18)) {
-        proxy.scrollTo(anchor, anchor: .center)
-      }
+      // Instant non-animated jump avoids macOS LazyVStack animating through
+      // hundreds of variable-height Markdown rows on the main thread.
+      proxy.scrollTo(anchor, anchor: .center)
+      try? await Task.sleep(nanoseconds: 90_000_000)
+      proxy.scrollTo(anchor, anchor: .center)
       try? await Task.sleep(nanoseconds: 2_800_000_000)
       if highlightedMessageID == messageId {
-        withAnimation(.easeOut(duration: 0.25)) {
-          highlightedMessageID = nil
-        }
+        highlightedMessageID = nil
       }
     }
   }
@@ -9101,7 +9088,7 @@ struct SupervisorWorkspaceView: View {
         }
         return
       case let .message(id, _):
-        let resolvedRootId = SupervisorThreadIndex(messages: supervisor.messages).resolvedThreadRootId(replyingTo: id)
+        let resolvedRootId = supervisor.threadIndex.resolvedThreadRootId(replyingTo: id)
         let cleanText = raw.isEmpty ? "Please inspect the attached screenshot(s)." : raw
         composerText = ""
         composerImages = []

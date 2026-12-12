@@ -1089,49 +1089,61 @@ export class RemoteFleetSupervisor {
     };
     let primaryRes = null;
     let primaryError = null;
-    try {
-      primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions);
-    } catch (error) {
-      if (error.unsupportedRoute || error.status === 404) {
-        if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
-        if (this.questionsAuthoritative) this.state.lastError = null;
-        primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
-      } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
-        throw error;
-      } else {
-        primaryError = error;
+    const primaryPromise = (async () => {
+      try {
+        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs: 8000 });
+      } catch (error) {
+        if (error.unsupportedRoute || error.status === 404) {
+          if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
+          if (this.questionsAuthoritative) this.state.lastError = null;
+          primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
+        } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
+          throw error;
+        } else {
+          primaryError = error;
+        }
       }
-    }
+    })();
 
     if (peerNodes.length === 0) {
+      await primaryPromise;
       return {
         ...primaryRes,
         results: (primaryRes?.results ?? []).slice(0, limit)
       };
     }
 
+    // Fan out to peer nodes IN PARALLEL with the primary hub search using a
+    // bounded 3.5s budget so one slow/offline peer can never stall Command-K
+    // Deep Search for 28+ seconds.
     let peerResponded = false;
-    const peerLists = await Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
+    const peerPromise = Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
       try {
         const res = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/search', body: fetchOptions },
-          { timeoutMs: 28000 }
+          { timeoutMs: 3500 }
         );
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
           return res.response.body.scoredResults ?? res.response.body.results;
         }
-      } catch { /* fall through to state search for older node versions */ }
+        if (res?.response?.status !== 404 && !res?.unsupportedRoute) return [];
+      } catch (err) {
+        // Only fall back to /fleet/api/state for legacy nodes that don't expose
+        // /fleet/api/search — never burn another timeout when a peer already timed out.
+        const msg = String(err?.message ?? '');
+        if (/timeout|timed out|abort/i.test(msg)) return [];
+      }
       try {
         const stateRes = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/state' },
-          { timeoutMs: 6000 }
+          { timeoutMs: 2500 }
         );
         if (stateRes?.state) {
           peerResponded = true;
@@ -1141,6 +1153,8 @@ export class RemoteFleetSupervisor {
       } catch { /* peer offline or unreachable */ }
       return [];
     }));
+
+    const [, peerLists] = await Promise.all([primaryPromise, peerPromise]);
 
     if (primaryError && !peerResponded) {
       throw primaryError;
