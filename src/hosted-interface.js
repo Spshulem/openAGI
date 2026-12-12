@@ -3638,8 +3638,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (kind === "progress") hooks.onProgress?.(data);
                 else hooks.onTextDelta?.(data);
               });
-              // Durably queued on the hub: accepted, even before it runs.
-              hooks.onProgress?.({ stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
+              // A session frame tells reconnecting clients that history
+              // contains the message. An immediately dispatched primary
+              // still has to pass routing before AgentHost persists it.
+              hooks.onProgress?.(submitted.item.state === "running" && !launchedParallel
+                ? { stage: "queued", sessionId }
+                : { stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
               return turn.promise
                 .then((result) => (launchedParallel && result && typeof result === "object"
                   ? { ...result, parallel: true, lane: "parallel", requestId: clientTurnId, queue: conversationQueue.snapshot(sessionId, actorKey) }
@@ -3667,7 +3671,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (kind === "progress") hooks.onProgress?.(data);
                 else if (fromStart) hooks.onTextDelta?.(data);
               });
-              hooks.onProgress?.({ stage: live.stage, session: { id: sessionId } });
+              hooks.onProgress?.(queued?.lane === "primary" && !storedTurn(turnStore, sessionId, clientTurnId)
+                ? { stage: live.stage, sessionId }
+                : { stage: live.stage, session: { id: sessionId } });
               return live.promise.finally(off);
             };
           } else if (stored) {
