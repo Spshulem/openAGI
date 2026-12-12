@@ -1549,6 +1549,15 @@ test("resume_owner retries a long blocked dispatch with the complete ask before 
     assert.ok(delivered.includes(finalRequirement), "the retried dispatch carries the final requirement");
     assert.equal(stored().blocker, null);
     assert.equal(stored().state, "active");
+    assert.equal(retry.item.outcomeVerified, false);
+    assert.match(retry.item.nextAction, /check the owning session/i);
+    const tracker = ctx.supervisor.activeWork;
+    stored().nextAction = "Owner evidence received and verified";
+    stored().nextMilestone = "Verify the VoiceOver recording";
+    tracker._save();
+    const restored = tracker._load().items.find(item => item.id === id);
+    assert.equal(restored.nextAction, retry.item.nextAction);
+    assert.equal(restored.nextMilestone, "Verify the VoiceOver recording");
   } finally {
     ctx.cleanup();
   }

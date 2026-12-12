@@ -22,6 +22,7 @@ import path from "node:path";
 import { readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import {
   THREAD_KEY_PATTERN,
+  VERIFY_DISPATCH_OUTCOME,
   clampTail,
   clampText,
   parsePaseoThreadKey,
@@ -800,6 +801,16 @@ export class ActiveWorkManager {
     const base = emptyPersistentState();
     const raw = readJsonFile(this.file, null);
     if (!raw || typeof raw !== "object") return base;
+    // Older dispatches used a completed-sounding milestone before seeing a
+    // reply. Repair only that placeholder; preserve custom actions and proof.
+    if (Array.isArray(raw.items)) {
+      for (const item of raw.items) {
+        if (!item || item.outcomeVerified || item.state === "done") continue;
+        for (const field of ["nextAction", "nextMilestone"]) {
+          if (item[field] === "Owner evidence received and verified") item[field] = VERIFY_DISPATCH_OUTCOME;
+        }
+      }
+    }
     return {
       version: 1,
       items: capTrackedItems(Array.isArray(raw.items) ? raw.items : [], pendingRecheckItemIds(raw.rechecks)),
@@ -3648,7 +3659,7 @@ export class ActiveWorkManager {
         ) {
           item.blocker = null;
           if (item.state === "blocked") item.state = "active";
-          item.nextAction = "Owner evidence received and verified";
+          item.nextAction = VERIFY_DISPATCH_OUTCOME;
           item.currentStep = "Owner resumed; awaiting fresh evidence";
         }
         item.updatedAt = nowIso;

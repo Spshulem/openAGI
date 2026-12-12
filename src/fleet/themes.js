@@ -3,7 +3,7 @@
 // ("Go work on <feature> in <project>").
 
 import path from "node:path";
-import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
+import { SUPERVISOR_PREFIX, VERIFY_DISPATCH_OUTCOME, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
 import {
   buildLaunchDescriptor,
   evaluateSessionRoutability,
@@ -1518,8 +1518,8 @@ export async function dispatchManagerGoal(
         ? { threadKey, label: ownerLabel || threadKey }
         : { kind: "unassigned", label: ownerLabel || "Assigned owner" },
       currentStep: "Dispatch recorded; awaiting owner evidence",
-      nextMilestone: nextAction || "Owner evidence received and verified",
-      nextAction: nextAction || "Owner evidence received and verified",
+      nextMilestone: nextAction || VERIFY_DISPATCH_OUTCOME,
+      nextAction: nextAction || VERIFY_DISPATCH_OUTCOME,
       nextActionOwner: ownerLabel || "Assigned owner",
       workflowStage,
       executionHealth: "unknown",
@@ -2371,8 +2371,8 @@ export async function dispatchManagerGoal(
       owner: { threadKey: created.key, label: created.title || suggestedTitle },
       currentStep: "Owner session started; awaiting first meaningful evidence",
       workflowStage: "implementing",
-      nextMilestone: "Owner evidence received and verified",
-      nextAction: "Owner evidence received and verified",
+      nextMilestone: VERIFY_DISPATCH_OUTCOME,
+      nextAction: VERIFY_DISPATCH_OUTCOME,
       nextActionOwner: created.title || suggestedTitle,
       permittedNudges: supervisor?.store?.preferences?.()?.defaultPermittedNudges ?? "propose_only",
       dispatching: true,
