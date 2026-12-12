@@ -162,22 +162,6 @@ enum SidebarRecentSessionsHelper {
       out.append(brief)
     }
 
-    if out.count < limit {
-      let fallback = briefs
-        .filter { !seen.contains($0.id) }
-        .sorted { lhs, rhs in
-          let lISO = lhs.lastActivityISO ?? ""
-          let rISO = rhs.lastActivityISO ?? ""
-          if lISO != rISO { return lISO > rISO }
-          return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-        }
-      for brief in fallback {
-        guard out.count < limit else { break }
-        if seen.insert(brief.id).inserted {
-          out.append(brief)
-        }
-      }
-    }
     return out
   }
 }
@@ -1660,7 +1644,7 @@ struct SupervisorWorkspaceView: View {
             }
           }
 
-          // Collapsible Recents Section (up to 6 recently opened or active coding sessions)
+          // Collapsible Recents Section (up to 6 recently opened coding sessions)
           if !cachedRecentSessions.isEmpty {
             Rectangle()
               .fill(appearance.edge)
