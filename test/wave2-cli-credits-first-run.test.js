@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -38,10 +39,9 @@ test("claudeCliStatus rejects empty ~/.claude dir and requires real auth/session
   fs.writeFileSync(credPath, "{}");
   assert.equal(claudeCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, false);
 
-  // ANTHROPIC_API_KEY env counts as auth
   assert.equal(
     claudeCliStatus({ env: { PATH: binDir, ANTHROPIC_API_KEY: "sk-ant-test" }, homeDir: dir }).available,
-    true
+    false
   );
 
   // ~/.claude.json with oauthAccount counts (e.g. macOS Keychain login)
@@ -73,7 +73,7 @@ test("codexCliStatus checks CODEX_HOME, CCODEX_HOME, and default ~/.codex / ~/.c
   // Custom CODEX_HOME with auth.json
   const customCodex = path.join(dir, "custom-codex");
   fs.mkdirSync(customCodex, { recursive: true });
-  fs.writeFileSync(path.join(customCodex, "auth.json"), JSON.stringify({ token: "abc" }));
+  fs.writeFileSync(path.join(customCodex, "auth.json"), JSON.stringify({ tokens: { access_token: "abc" } }));
   assert.equal(
     codexCliStatus({ env: { PATH: binDir, CODEX_HOME: customCodex }, homeDir: dir }).available,
     true
@@ -88,7 +88,9 @@ test("codexCliStatus checks CODEX_HOME, CCODEX_HOME, and default ~/.codex / ~/.c
     codexCliStatus({ env: { PATH: binDir, CODEX_HOME: emptyCodex }, homeDir: dir }).available,
     false
   );
-  assert.equal(codexCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, true);
+  assert.equal(codexCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, false);
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "fixture" }));
+  assert.equal(codexCliStatus({ env: { PATH: binDir }, homeDir: dir }).available, false);
 
   // Custom CCODEX_HOME (with binary inside CCODEX_HOME/bin)
   const customCcodex = path.join(dir, "custom-ccodex");
@@ -97,7 +99,7 @@ test("codexCliStatus checks CODEX_HOME, CCODEX_HOME, and default ~/.codex / ~/.c
   fs.writeFileSync(path.join(customCcodex, "config.toml"), "model = \"gpt-6.2-sol\"\n");
   assert.equal(
     codexCliStatus({ env: { PATH: "", CCODEX_HOME: customCcodex }, homeDir: path.join(dir, "empty-home") }).available,
-    true
+    false
   );
 });
 
@@ -169,6 +171,7 @@ test("CliTurnRunner trims older toolSteps beyond 3 and drops oldest history turn
 test("CodexCliProvider isolates MCP servers via --config mcp_servers={}", async () => {
   let capturedArgs = null;
   const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     model: "gpt-6.2-sol",
     run: async (_bin, args) => {
@@ -261,6 +264,7 @@ test("CLI providers route lightweight background tasks to fast models and honor 
   assert.equal(capturedClaudeArgs[capturedClaudeArgs.indexOf("--effort") + 1], "max");
 
   const codexConfigured = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     env: {
       CODEX_CLI_MODEL: "gpt-6.2-sol",
@@ -274,6 +278,7 @@ test("CLI providers route lightweight background tasks to fast models and honor 
   assert.equal(codexConfigured.reasoningEffortSupport().configuredDefault, "high");
 
   const codexDirectEffort = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     env: {
       CODEX_CLI_MODEL: "gpt-6.2-sol",
@@ -300,7 +305,7 @@ test("createModelProvider forwards env/dataDir and falls back to signed-in claud
   const codexHome = path.join(dir, "codex-only-home");
   const { binDir: codexBinDir } = makeFakeBin(codexHome, "codex");
   fs.mkdirSync(path.join(codexHome, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(codexHome, ".codex", "auth.json"), JSON.stringify({ token: "ok" }));
+  fs.writeFileSync(path.join(codexHome, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "ok" } }));
   const autoCodex = createModelProvider({ env: { PATH: codexBinDir, HOME: codexHome }, dataDir, mobile: false, failover: false });
   assert.equal(autoCodex.name, "codex-cli");
 

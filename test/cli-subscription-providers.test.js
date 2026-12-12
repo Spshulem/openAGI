@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -31,7 +32,7 @@ test("claudeCliStatus and codexCliStatus detect host binary and account config s
   fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }));
   fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fixture" } }));
 
   const cStatus = claudeCliStatus({ env: { PATH: binDir, CLAUDE_CLI_MODEL: "claude-opus-4-7" }, homeDir: dir });
   assert.equal(cStatus.available, true);
@@ -108,6 +109,7 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
   let hop = 0;
   let capturedEnv = null;
   const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/usr/local/bin/codex-stub",
     model: "gpt-5.4",
     env: {
@@ -118,6 +120,9 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
     },
     run: async (_bin, args) => {
       hop += 1;
+      assert.ok(args.includes("--ignore-user-config"));
+      assert.ok(args.includes('model_provider="openai"'));
+      assert.ok(args.includes('forced_login_method="chatgpt"'));
       const outIdx = args.indexOf("-o");
       assert.ok(outIdx >= 0);
       const outFile = args[outIdx + 1];
@@ -146,7 +151,40 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
   assert.equal(res.text, "Pong from Codex account.");
   assert.equal(res.toolCalls.length, 1);
   assert.equal(capturedEnv.OPENAI_API_KEY, undefined);
-  assert.equal(capturedEnv.CODEX_LB_API_KEY, "lb-pass");
+  assert.equal(capturedEnv.CODEX_LB_API_KEY, undefined);
+});
+
+test("a Codex plan limit is neither an API budget error nor a transient retry", async () => {
+  let attempts = 0;
+  const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
+    bin: "/stub/codex",
+    retryDelayMs: 0,
+    run: async () => {
+      attempts += 1;
+      return { code: 1, stderr: "ERROR: HTTP 429 usage_limit_reached: You've hit your usage limit." };
+    }
+  });
+  await assert.rejects(provider.generate({ input: "test" }), error => {
+    const failure = classifyAgentFailure(error);
+    assert.equal(failure.code, "provider-rate-limit");
+    assert.match(failure.message, /Codex subscription limit/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+});
+
+test("an explicit subscription never silently selects paid API keys", async () => {
+  const env = { OPENAI_API_KEY: "test-key", ANTHROPIC_API_KEY: "test-key", HOME: "/missing", PATH: "" };
+  for (const preferred of ["codex-cli", "chatgpt"]) {
+    const provider = createModelProvider({ env, preferred, mobile: false, dataDir: "/missing" });
+    assert.equal(provider.name, preferred);
+    assert.equal(provider.isConfigured(), false);
+    assert.equal(provider.fallbacks, undefined);
+    await assert.rejects(provider.generate({ input: "test" }), /login|sign.in/i);
+  }
+  const optedIn = createModelProvider({ env, preferred: "codex-cli", fallbackProviders: ["openai"], mobile: false });
+  assert.equal(optedIn.fallbacks.length, 1);
 });
 
 test("createModelProvider selects claude-cli and codex-cli when preferred and configured", (t) => {
@@ -159,7 +197,7 @@ test("createModelProvider selects claude-cli and codex-cli when preferred and co
   fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }));
   fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "fixture" } }));
 
   const c = createModelProvider({ preferred: "claude-cli", mobile: false, claudeCli: { env: { PATH: binDir }, homeDir: dir } });
   assert.equal(c.name, "claude-cli");
@@ -228,6 +266,7 @@ test("ClaudeCliProvider and CodexCliProvider handle >256KB prompts without overs
   let codexArgs = null;
   let codexInput = null;
   const codex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     run: async (_cmd, args, opts) => {
       codexArgs = args;
@@ -268,6 +307,7 @@ test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, 
   // 1) Transient retry recovers on attempt 2
   let retryCalls = 0;
   const recoveringCodex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     model: "gpt-6.2-sol",
     transientRetries: 1,
@@ -289,6 +329,7 @@ test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, 
   // 2) Persistent 503 classifies as provider-transient (not agent-error) and fails over to ClaudeCliProvider
   let persistentCodexCalls = 0;
   const overloadedCodex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     model: "gpt-6.2-sol",
     transientRetries: 1,
@@ -326,4 +367,18 @@ test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, 
   assert.equal(failoverRes.provider, "claude-cli");
   assert.equal(failoverRes.failoverFrom, "codex-cli");
   assert.equal(failoverRes.text, "Handled by Claude failover.");
+});
+
+test("a binary override cannot bypass ChatGPT authentication", async () => {
+  const homeDir = codexPlanHome();
+  const authFile = path.join(homeDir, ".codex", "auth.json");
+  let calls = 0;
+  const provider = new CodexCliProvider({ bin: "/stub/codex", env: {}, homeDir,
+    run: async () => { calls++; } });
+  for (const auth of [{}, { auth_mode: "apikey", OPENAI_API_KEY: "fixture" }]) {
+    fs.writeFileSync(authFile, JSON.stringify(auth));
+    assert.equal(provider.isConfigured(), false);
+    await assert.rejects(provider.generate({ input: "test" }), { code: "codex-login-required" });
+  }
+  assert.equal(calls, 0);
 });

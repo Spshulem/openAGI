@@ -1855,18 +1855,15 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args = {}, context = {}) => {
       const { claudeCliStatus, codexCliStatus } = await import("./cli-subscription-providers.js");
-      const { status: chatgptStatus } = await import("./chatgpt-auth.js");
+      const { isPlanUsable } = await import("./chatgpt-auth.js");
       const resolvedDataDir = runtime?.dataDir ?? resolveDataDir();
-      const safeChatgptSignedIn = () => {
-        try { return Boolean(chatgptStatus?.({ dataDir: resolvedDataDir })?.signedIn); } catch { return false; }
-      };
       const safeCliAvailable = (fn) => {
         try { return Boolean(fn?.()?.available); } catch { return false; }
       };
       const configuredProviders = {
         openai: Boolean(process.env.OPENAI_API_KEY),
         anthropic: Boolean(process.env.ANTHROPIC_API_KEY),
-        chatgpt: safeChatgptSignedIn(),
+        chatgpt: isPlanUsable(resolvedDataDir),
         codexCli: safeCliAvailable(codexCliStatus),
         claudeCli: safeCliAvailable(claudeCliStatus)
       };
@@ -2049,7 +2046,7 @@ export function registerCoreTools(registry, runtime) {
       }
 
       const { createModelProvider } = await import("./model-provider.js");
-      const candidateProvider = createModelProvider({ budgetGuard: runtime.budget });
+      const candidateProvider = createModelProvider({ dataDir: resolvedDataDir, budgetGuard: runtime.budget });
       const candidateModel = candidateProvider?.resolveModel?.({ task: "chat" }) ?? candidateProvider?.model ?? null;
 
       // Validate reasoningEffort against the selected provider & model BEFORE
@@ -2091,7 +2088,7 @@ export function registerCoreTools(registry, runtime) {
 
       // Rebuild provider with the validated effort env var in place.
       const finalProvider = (normalizedEffort || clearedEffort)
-        ? createModelProvider({ budgetGuard: runtime.budget })
+        ? createModelProvider({ dataDir: resolvedDataDir, budgetGuard: runtime.budget })
         : candidateProvider;
       // Persist to .env BEFORE finalizing success so restart persistence is
       // verified rather than silently dropped.

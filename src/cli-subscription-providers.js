@@ -5,7 +5,7 @@
 // letting the OpenAGI ToolRegistry remain the sole authority and executor for
 // OpenAGI tools (including owner confirmation / `/v1/decisions` gates).
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -226,8 +226,7 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
     : null;
   const configDir = explicitConfigDir || path.join(homeDir, ".claude");
   const hasEnvAuth = Boolean(
-    String(env?.ANTHROPIC_API_KEY ?? "").trim()
-    || String(env?.ANTHROPIC_AUTH_TOKEN ?? "").trim()
+    String(env?.ANTHROPIC_AUTH_TOKEN ?? "").trim()
     || String(env?.CLAUDE_CODE_OAUTH_TOKEN ?? "").trim()
   );
   const hasAuth = hasEnvAuth
@@ -248,60 +247,31 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
   };
 }
 
-export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
-  const bin = findCliBinary("codex", { env, homeDir, fs: fsImpl });
-  const hasFile = (p) => {
-    try { return fsImpl.existsSync(p); } catch { return false; }
-  };
-  const hasNonEmptyDir = (dirPath) => {
-    try {
-      const stat = fsImpl.statSync(dirPath);
-      return Boolean(stat.isDirectory() && typeof fsImpl.readdirSync === "function" && fsImpl.readdirSync(dirPath).length > 0);
-    } catch {
-      return false;
-    }
-  };
-  const hasCodexDirAuth = (dir) => (
-    hasFile(path.join(dir, "auth.json"))
-    || hasFile(path.join(dir, "config.toml"))
-    || hasFile(path.join(dir, ".credentials.json"))
-    || hasNonEmptyDir(path.join(dir, "sessions"))
-  );
-  const hasCcodexDirAuth = (dir) => {
-    if (
-      hasFile(path.join(dir, "auth.json"))
-      || hasFile(path.join(dir, "config.toml"))
-      || hasFile(path.join(dir, ".credentials.json"))
-      || hasFile(path.join(dir, "install.json"))
-      || hasFile(path.join(dir, "current"))
-    ) {
-      return true;
-    }
-    try {
-      const stat = fsImpl.statSync(dir);
-      if (stat.isDirectory() && typeof fsImpl.readdirSync === "function") {
-        return fsImpl.readdirSync(dir).length > 0;
-      }
-      return stat.isFile();
-    } catch {
-      return false;
-    }
-  };
+function codexCredentialStore(codexHome, fsImpl) {
+  try {
+    const config = fsImpl.readFileSync(path.join(codexHome, "config.toml"), "utf8");
+    return config.match(/^\s*cli_auth_credentials_store\s*=\s*["'](keyring|auto)["']/m)?.[1] ?? "file";
+  } catch {
+    return "file";
+  }
+}
 
-  const explicitCodexHome = typeof env?.CODEX_HOME === "string" && env.CODEX_HOME.trim()
-    ? env.CODEX_HOME.trim()
-    : null;
-  const explicitCcodexHome = typeof env?.CCODEX_HOME === "string" && env.CCODEX_HOME.trim()
-    ? env.CCODEX_HOME.trim()
-    : null;
-
-  const codexHome = explicitCodexHome || path.join(homeDir, ".codex");
-  const ccodexHome = explicitCcodexHome || path.join(homeDir, ".ccodex");
-  const hasAuth =
-    hasCodexDirAuth(codexHome)
-    || (explicitCcodexHome
-      ? hasCcodexDirAuth(ccodexHome)
-      : (!explicitCodexHome && (hasCcodexDirAuth(ccodexHome) || hasFile(path.join(homeDir, ".ccodex")))));
+export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, binary } = {}) {
+  const bin = binary ?? findCliBinary("codex", { env, homeDir, fs: fsImpl });
+  const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");
+  const store = codexCredentialStore(codexHome, fsImpl);
+  let hasAuth = false;
+  if (store === "file") {
+    const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
+    hasAuth = (!auth?.auth_mode || auth.auth_mode === "chatgpt") && !auth?.OPENAI_API_KEY
+      && Boolean(typeof auth?.tokens?.access_token === "string" && auth.tokens.access_token.trim());
+  } else if (bin) {
+    const result = spawnSync(bin, ["login", "status"], {
+      cwd: os.tmpdir(), encoding: "utf8", timeout: 1500, maxBuffer: 8192,
+      env: buildCliChildEnv({ env, homeDir, kind: "codex", binPath: bin })
+    });
+    hasAuth = result.status === 0 && /^Logged in using ChatGPT\b/im.test(`${result.stdout}\n${result.stderr}`);
+  }
   return {
     available: Boolean(bin && hasAuth),
     installed: Boolean(bin),
@@ -417,7 +387,7 @@ export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), ki
     }
   }
   if (kind === "codex") {
-    for (const key of ["CODEX_HOME", "CCODEX_HOME", "CODEX_LB_API_KEY", "OPENAI_BASE_URL"]) {
+    for (const key of ["CODEX_HOME", "CCODEX_HOME"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
     }
   }
@@ -627,6 +597,9 @@ function buildCliFailureError({ provider, label, res, parsedResult = null }) {
     stdout: res?.stdout
   });
   const err = new Error(`${label}${detail ? `: ${detail}` : ` (exit ${res?.code ?? "err"})`}.`);
+  if (provider === "codex-cli" && /usage_limit_reached|(?:hit|reached|exceeded) (?:your |the )?(?:codex |plan )?usage limit|individual quota reached|quota_exceeded/i.test(detail)) {
+    err.code = "codex-plan-limit";
+  }
   err.provider = provider;
   err.openagiProvider = provider;
   if (Number.isFinite(status)) err.status = status;
@@ -1070,8 +1043,7 @@ export class CodexCliProvider {
   }
 
   isConfigured() {
-    if (this.bin) return true;
-    return codexCliStatus({ env: this.env, homeDir: this.homeDir }).available;
+    return codexCliStatus({ env: this.env, homeDir: this.homeDir, binary: this.bin }).available;
   }
 
   resolveModel({ model, task } = {}) {
@@ -1120,7 +1092,12 @@ export class CodexCliProvider {
 
   async generate(args = {}) {
     const bin = this.resolveBinary();
-    if (!bin) throw new Error("Codex CLI ('codex') was not found on this host.");
+    if (!bin || !this.isConfigured()) {
+      throw Object.assign(new Error("Install Codex and run 'codex login' with ChatGPT on the OpenAGI hub."), {
+        code: "codex-login-required", provider: this.name
+      });
+    }
+    const store = codexCredentialStore(this.env.CODEX_HOME?.trim() || path.join(this.homeDir, ".codex"), fs);
     const chosenModel = this.resolveModel(args);
     const requestedEffort = args.reasoningEffort !== undefined
       ? args.reasoningEffort
@@ -1159,6 +1136,10 @@ export class CodexCliProvider {
           const combinedPrompt = `${systemPrompt}\n\n===\n\n${userPrompt}`;
           const cliArgs = [
             "exec",
+            "--ignore-user-config",
+            "--config", 'model_provider="openai"',
+            "--config", 'forced_login_method="chatgpt"',
+            "--config", `cli_auth_credentials_store="${store}"`,
             "--ephemeral",
             "--skip-git-repo-check",
             "-s", "read-only",

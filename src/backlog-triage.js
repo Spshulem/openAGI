@@ -58,6 +58,7 @@ import { resolveDataDir } from "./data-dir.js";
 import { createId, nowIso } from "./utils.js";
 import { listAllSuggestions } from "./suggestion-feed.js";
 import { safeJoinOrNull } from "./path-guard.js";
+import { chatBudget } from "./budget-guard.js";
 
 /// Status written to a suggestion this module retires. Deliberately NOT
 /// "dismissed" — that is what a human pressing Dismiss produces, and the two
@@ -382,7 +383,7 @@ export class BacklogTriage {
     // BudgetGuard, up front: if today's cap is already spent there is no point
     // building a prompt. The deterministic half has already run and its result
     // stands — this is the "degrade safely" path, not an error.
-    const budget = this.runtime?.budget ?? null;
+    const budget = chatBudget(this.runtime);
     try {
       budget?.check?.();
     } catch (error) {

@@ -13,7 +13,7 @@ import { FileBackedMemorySystem } from "./file-backed-memory-system.js";
 import { FileBackedPropagationController } from "./file-backed-propagation-controller.js";
 import { createAbiIntegration, IntegrationRegistry } from "./integration-registry.js";
 import { fileURLToPath } from "node:url";
-import { BudgetGuard } from "./budget-guard.js";
+import { BudgetGuard, chatBudget } from "./budget-guard.js";
 import { registerRizeIntegration } from "./integrations/rize.js";
 import { registerLinearTaskSource } from "./integrations/linear-tasks.js";
 import { registerInboxWatcher } from "./integrations/inbox-watcher.js";
@@ -1549,7 +1549,7 @@ export class AbiRuntime {
       return { skipped: true, reason: "no queued agent work" };
     }
     try {
-      this.budget.check();
+      chatBudget(this)?.check();
     } catch (error) {
       return { skipped: true, reason: error.message };
     }
