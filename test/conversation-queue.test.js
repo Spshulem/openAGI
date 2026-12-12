@@ -316,7 +316,28 @@ test("waiting messages survive a hub restart and run afterwards; the one that wa
   assert.deepEqual(second.calls, ["phone after restart", "mac after restart"], "queued work ran in order; the cut-off turn did not rerun");
   const replies = second.stored().filter(([role]) => role === "assistant").map(([, text]) => text);
   assert.ok(replies.includes("Ack: phone after restart") && replies.includes("Ack: mac after restart"));
+  const cutReplies = second.stored().filter(([role, , id]) => role === "assistant" && id === "ios-cut-0000001");
+  assert.equal(cutReplies.length, 1);
+  assert.match(cutReplies[0][1], /restarted before saving a reply/);
   assert.equal((await second.queue("mac")).body.items.length, 0);
+});
+
+test("a stale running entry cannot overwrite a durable reply on restart", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-queue-stale-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const first = await hub(t, { dataDir, keep: true });
+  const requestId = "mac-finished-001";
+  await frames(await first.message("mac", { text: "finished", requestId }));
+  await first.close();
+  // Simulate a crash after the transcript write but before the queue save.
+  fs.writeFileSync(path.join(dataDir, "conversation-queues", "stale.json"), JSON.stringify({
+    sessionId: SESSION, items: [{ requestId, state: "running", started: true }]
+  }));
+  const second = await hub(t, { dataDir, keep: true });
+  assert.deepEqual(second.calls, []);
+  assert.deepEqual(second.stored().filter(([role]) => role === "assistant"), [
+    ["assistant", "Ack: finished", requestId]
+  ]);
 });
 
 test("only paired phones and the owner may use the queue", async (t) => {
