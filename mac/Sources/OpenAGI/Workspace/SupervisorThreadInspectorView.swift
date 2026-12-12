@@ -421,6 +421,11 @@ struct SupervisorThreadInspectorView: View {
 
         let fallbackRepo = resolvedFallbackRepo(question: q, card: card)
         let fallbackPRURL = resolvedFallbackPRURL(card: card)
+        if let original = card?.originalMessage, !original.isEmpty {
+          DisclosureGroup(card?.originalMessageTruncated == true ? "Agent’s message (excerpt)" : "Agent’s original message") {
+            Text(original).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+          }
+        }
         let sanitizedBody = Self.sanitizeTranscriptText(q.body)
         let sanitizedContext = q.displayAskContext.map(Self.sanitizeTranscriptText)
         if let decision {

@@ -1972,6 +1972,7 @@ export function buildSupervisorCard(
     suggestedReplies,
     canReply,
     agentSummary,
+    ...(question.originalMessage ? { originalMessage: question.originalMessage, originalMessageTruncated: question.originalMessageTruncated === true } : {}),
     prContext,
     recentMessages,
     threadKey: primaryKey,
