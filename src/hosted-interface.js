@@ -103,7 +103,7 @@ import { logAgentFailure, publicAgentFailure, redactFailureDiagnostic } from "./
 import { logOperationalEvent, validRequestId } from "./operational-log.js";
 import { CLIENT_TURN_ID, LiveTurns, storedTurn, replayedResult, replayedFailure, interruptTurn, STOPPED_TEXT, turnStates } from "./message-turns.js";
 import { ConversationQueue, QueueError, submissionDigest } from "./conversation-queue.js";
-import { NodeControlBroker, createNodeControlWorker, matchNodeSelector, sanitizeNodeCapabilities, pinnedRemoteOrigin } from "./node-control.js";
+import { NodeControlBroker, createNodeControlWorker, matchNodeSelector, sanitizeNodeCapabilities, pinnedRemoteOrigin, MAX_NODE_RESULT_BYTES } from "./node-control.js";
 import { createConfiguredComputerExecutor } from "./integrations/cua-computer-executor.js";
 import {
   createImessageBridgeRuntime,
@@ -2509,7 +2509,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 200, { command });
       }
       if (method === "POST" && pathname === "/nodes/control/result") {
-        const body = await readJsonLimited(req, 12 * 1024 * 1024);
+        const body = await readJsonLimited(req, MAX_NODE_RESULT_BYTES);
         if (typeof body.nodeId !== "string" || typeof body.commandId !== "string") {
           return sendJson(res, 400, { error: "nodeId and commandId are required" });
         }

@@ -3,6 +3,17 @@ import XCTest
 @testable import OpenAGI
 
 final class SupervisorPaginationTests: XCTestCase {
+  func testLocalConnectionRefusalIsDistinctFromAHubOutageOrCancelledRead() throws {
+    let local = try XCTUnwrap(URL(string: "http://127.0.0.1:43210"))
+    let main = try XCTUnwrap(URL(string: "https://main.test"))
+    let refusal = URLError(.cannotConnectToHost)
+    XCTAssertTrue(SharedSupervisorClient.isLocalRelayRefusal(refusal, baseURL: local))
+    XCTAssertFalse(SharedSupervisorClient.isLocalRelayRefusal(refusal, baseURL: main))
+    XCTAssertFalse(SharedSupervisorClient.isLocalRelayRefusal(URLError(.timedOut), baseURL: local))
+    XCTAssertFalse(SharedSupervisorClient.shouldMarkHubUnreachable(for: URLError(.cancelled)))
+    XCTAssertFalse(SharedSupervisorClient.shouldMarkHubUnreachable(for: CancellationError()))
+  }
+
   func testMergeLatestHistoryPagePreservesOlderLoadedMessages() {
     let older = [
       SyncedSupervisorMessage(id: "m1", role: "user", text: "Mon kickoff", at: "2026-12-07T15:58:00Z", sourceName: "Mac", sourceNodeId: nil, attachments: nil),

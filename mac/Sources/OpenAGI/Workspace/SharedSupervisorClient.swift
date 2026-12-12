@@ -1716,6 +1716,7 @@ final class SharedSupervisorClient: ObservableObject {
   /// newest history page: the per-turn status reads them whichever device
   /// sent the turn and whether or not this Mac is streaming it.
   @Published private(set) var hubTurns: [HubTurnProgress] = []
+  @Published private var localRelayRefused = false
   /// Whether main answered the last history read.
   @Published private(set) var hubLink: HubLink = .reachable(lastSync: nil)
   private var turnPoll: Task<Void, Never>?
@@ -2850,14 +2851,33 @@ final class SharedSupervisorClient: ObservableObject {
   /// Client/validation 4xx responses prove the hub answered and must never
   /// mark the Supervisor unreachable.
   nonisolated static func shouldMarkHubUnreachable(for error: Error) -> Bool {
+    if error is CancellationError || error is DecodingError { return false }
     let nsError = error as NSError
+    if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return false }
     if nsError.domain == "OpenAGI", (400..<500).contains(nsError.code) {
       return false
     }
     return true
   }
 
+  nonisolated static func isLocalRelayRefusal(_ error: Error, baseURL: URL) -> Bool {
+    let failure = error as NSError
+    return baseURL.host == "127.0.0.1" && failure.domain == NSURLErrorDomain
+      && failure.code == NSURLErrorCannotConnectToHost
+  }
+
+  private func historyReadFailed(_ error: Error) {
+    guard Self.shouldMarkHubUnreachable(for: error) else { return }
+    let refused = Self.isLocalRelayRefusal(error, baseURL: baseURL)
+    if localRelayRefused != refused { localRelayRefused = refused }
+    if case let .reachable(lastSync) = hubLink {
+      hubLink = .unreachable(since: Date(), lastSync: lastSync)
+    }
+    pollWhileTurnsRun()
+  }
+
   private func markHubReachable() {
+    if localRelayRefused { localRelayRefused = false }
     if case .reachable(let lastSync) = hubLink, lastSync != nil {
       return
     }
@@ -2920,10 +2940,7 @@ final class SharedSupervisorClient: ObservableObject {
         }
         if fresh.isEmpty { break }
       } catch {
-        if !Task.isCancelled, Self.shouldMarkHubUnreachable(for: error) {
-          if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-          pollWhileTurnsRun()
-        }
+        if !Task.isCancelled { historyReadFailed(error) }
         break
       }
     }
@@ -3006,10 +3023,7 @@ final class SharedSupervisorClient: ObservableObject {
       markHubReachable()
       if lastError != nil { lastError = nil }
     } catch {
-      if Self.shouldMarkHubUnreachable(for: error) {
-        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-        pollWhileTurnsRun()
-      }
+      historyReadFailed(error)
     }
   }
 
@@ -3064,12 +3078,7 @@ final class SharedSupervisorClient: ObservableObject {
     } catch {
       // Keep cached transcript cleanly when daemon is restarting, and say
       // main is out of reach only on transport / 5xx failures (never 4xx).
-      if Self.shouldMarkHubUnreachable(for: error) {
-        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-        // Retry while main is out of reach, idle conversation included: the
-        // poller's own guard covers "unreachable", so "retrying" is true.
-        pollWhileTurnsRun()
-      }
+      historyReadFailed(error)
     }
   }
 
@@ -3128,7 +3137,11 @@ final class SharedSupervisorClient: ObservableObject {
 
   /// The line under the conversation: where the current turn stands.
   func turnStatus(now: Date = Date()) -> SupervisorTurnStatus {
-    SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+    var status = SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+    if hubUnreachable && localRelayRefused {
+      status.headline = "Reconnecting to OpenAGI on this Mac…"
+    }
+    return status
   }
 
   /// What the queued messages wait behind, for the queue's header.
