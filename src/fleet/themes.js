@@ -3,7 +3,7 @@
 // ("Go work on <feature> in <project>").
 
 import path from "node:path";
-import { SUPERVISOR_PREFIX, VERIFY_DISPATCH_OUTCOME, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
+import { SUPERVISOR_PREFIX, VERIFY_DISPATCH_OUTCOME, blockedDispatchNextStep, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
 import {
   buildLaunchDescriptor,
   evaluateSessionRoutability,
@@ -1541,8 +1541,8 @@ export async function dispatchManagerGoal(
       goal: item.goal,
       state: "blocked",
       blocker: `Dispatch delivery blocked: ${detail}`,
-      currentStep: "Dispatch recorded, but the owner did not receive it",
-      nextAction: "Retry delivery to the existing owner",
+      currentStep: "Dispatch recorded; delivery not confirmed",
+      nextAction: blockedDispatchNextStep(detail),
       workflowStage: item.workflowStage || "implementing",
       permittedNudges: "none"
     });
@@ -1559,7 +1559,7 @@ export async function dispatchManagerGoal(
       threadKey: recovered.key,
       owner: { threadKey: recovered.key, label: recovered.title || recovered.workspace || recovered.key },
       currentStep: "Replacement owner session received the dispatch; awaiting fresh evidence",
-      nextAction: "Replacement owner evidence received and verified",
+      nextAction: VERIFY_DISPATCH_OUTCOME,
       workflowStage: item.workflowStage || "implementing"
     });
   };
@@ -1572,7 +1572,25 @@ export async function dispatchManagerGoal(
     }
     const known = supervisor?.lastThreads?.get?.(cleanKey) ?? supervisor?.knownThreads?.get?.(cleanKey) ?? null;
     const knownTitle = clampText(redactSecrets(known?.title || known?.workspace || cleanKey), 120);
-    const knownState = known?.agentStatus ?? "running";
+    const archived = known && evaluateSessionRoutability(known, supervisor).archived;
+    const knownState = archived ? "archived" : known?.agentStatus ?? "unknown";
+    // An explicit destination is not permission to wake another session.
+    // Repeated scans of the very same undeliverable assignment should
+    // leave one open record, not evict unrelated work from the inventory.
+    if (archived) {
+      const projectName = project || known?.workspace || "General";
+      const prior = supervisor.activeWork?.state?.items?.find((item) =>
+        item.owner?.threadKey === cleanKey && item.goal === cleanGoal && item.project === projectName
+        && (item.theme || null) === (theme || null) && !item.outcomeVerified && item.state === "blocked"
+        && /^Dispatch delivery blocked: .*archived\b/i.test(item.blocker));
+      const delivery = { status: "blocked", detail: "Target session is archived. " + blockedDispatchNextStep("archived") };
+      if (!prior) {
+        const pending = persistDispatchOutcome({ projectName, threadKey: cleanKey, ownerLabel: knownTitle });
+        recordDeliveryFailure(pending, { delivery });
+      }
+      return { ok: false, status: "blocked", delivery, message: delivery.detail,
+        matchedSession: { key: cleanKey, title: knownTitle, state: knownState } };
+    }
     const persisted = persistDispatchOutcome({ projectName: project || known?.workspace || "General", threadKey: cleanKey, ownerLabel: knownTitle, workflowStage: "implementing", nextAction: "Existing owner acknowledges the request" });
     const sent = await supervisor.sendOwnerMessage(cleanKey, formatManagerDirective(cleanGoal, project || "Project"), { deadlineAt, queue: true, images, goalId: persisted?.item?.id ?? null });
     const deliveryStatus = sent?.delivery?.status ?? "blocked";

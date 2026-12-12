@@ -764,7 +764,7 @@ function exclusionReason(thread, { pr, localGit, config }) {
   // still needs provider recovery, even without a Git remote. This does not
   // enroll unrelated idle non-repository work in coding nudges.
   if (thread.kind === "coding" && thread.meta?.chatId && thread.agentStatus === "error"
-      && thread.error?.kind === "provider-auth") return null;
+      && (thread.error?.kind === "provider-auth" || thread.error?.kind === "model-limit")) return null;
   const hasRepo = thread.repo || localGit?.remote || pr?.repo;
   if (!hasRepo && !thread.branch && !thread.prRefs?.length) return "no-repo";
   return null;

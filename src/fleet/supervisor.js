@@ -85,6 +85,7 @@ import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
   GoalContractStore,
+  isServiceTurn,
   evaluateGoalCompletion,
   goalDigestForText,
   goalExcludesSeparateDeploy,
@@ -1324,6 +1325,36 @@ const QUEUED_SENDING_MS = 15 * 60_000;
 // paused-nudge alert has told the owner why by then.
 const QUEUED_ANSWER_MS = 24 * 60 * 60_000;
 
+// A narrow, deterministic exception for an agent asking whether to run
+// the local checks its owner already requested. Never answer "yes": send
+// a bounded verification instruction through the normal nudge pipeline.
+export function requestedLocalCheck(question, thread, goal, contract) {
+  if (!question || question.kind !== "agent-ask" || question.mergeAsk || question.risky
+    || question.meta?.ownerGate || question.meta?.wall || question.meta?.ownerBlocker
+    || question.meta?.cardId || question.ownerBlocker || question.threadKeys?.length
+    || !thread?.key || question.threadKey !== thread.key || thread.agentStatus !== "idle"
+    || thread.archived || thread.excluded || thread.watchOnly || thread.error || thread.meta?.watchOnly
+    || thread.meta?.activeTurn || thread.meta?.pendingCard || thread.meta?.pendingPermission
+    || thread.meta?.blockedOnOwner || thread.meta?.queued || thread.meta?.queueDepth > 0
+    || !thread.lastAgentAt || thread.lastAgentAt !== question.agentAskedAt
+    || goal?.owner?.threadKey !== thread.key || goal.state !== "active" || goal.permittedNudges !== "resume_owner"
+    || contract?.threadKey !== thread.key || contract.status !== "active" || !contract.autoContinue
+    || contract.checkpoint !== "finish_in_scope" || contract.reportOnly || contract.skipTests
+    || contract.ownerStoppedContinuation || contract.continuationCount > 0 || contract.missingOwnerGoal
+    || isServiceTurn(goal.goal) || checkHardRedLine(question).blocked) return false;
+  const permission = /^(?:should i|shall i|would you like me to|do you want me to)\s+(?:run|rerun|re-run)\s+(?:the )?(?:local )?(?:unit tests|typecheck|lint checks)\s*(?:now)?\s*\?$/i;
+  const reply = String(thread.lastAgentFull || thread.lastAgentText || "").trim();
+  if (!permission.test(reply) || !permission.test(String(question.body ?? "").trim())
+    || !Array.isArray(question.options) || question.options.length !== 2
+    || !question.options.every((o) => /^(?:yes|no)$/i.test(o))) return false;
+  const target = reply.match(/unit tests|typecheck|lint checks/i)[0].toLowerCase();
+  const instruction = String(goal.goal ?? "").trim().toLowerCase();
+  if (checkHardRedLine({ body: instruction }).blocked
+    || /\b(?:ask|before|unless|after|until|only if|do not|never|don't|don’t|skip|without|hold|pause|stop|no|approval|permission|if)\b/i.test(instruction)) return false;
+  return new RegExp("\\b(?:run|rerun|re-run) (?:the )?(?:local )?" + target + "\\b").test(instruction)
+    && question.body.toLowerCase().includes(target);
+}
+
 function ownerDelivery(answer) {
   // Options are fixed strings chosen by policy, never agent text.
   return `Owner answer: ${answer}. Continue with that.`;
@@ -1349,7 +1380,17 @@ const TRANSIENT_MODEL_STUCK_ERR_RE = /\b400\b[^\n]{0,40}\bunknown provider for m
 export function isTransientModelErrorStuckQuestion(question, thread = null) {
   if (!question || question.kind !== "stuck") return false;
   if (isFailoverHold(question)) return false;
-  if (question.meta?.ownerBlocker === true || question.meta?.ownerBlocker === "true") return false;
+  if (question.meta?.wall || question.meta?.ownerGate || question.meta?.goalContractId || question.mergeAsk) return false;
+  if (question.meta?.ownerBlocker === true || question.meta?.ownerBlocker === "true") {
+    // Older workers marked *every* exhausted generic tool retry as
+    // owner-only, including a bare model routing failure. Only concede
+    // that exact generated card with fresh, single-error evidence.
+    return question.playbook === "unblock-snag" && question.meta?.blockerKind === "env-or-tool-snag"
+      && thread?.key === question.threadKey
+      && !thread?.meta?.pendingPermission && !thread?.meta?.pendingCard && !thread?.meta?.blockedOnOwner
+      && (thread.error?.kind === "model-limit" || thread.error?.kind === "provider-auth")
+      && /^API Error:\s*(?:400\s+unknown provider for model\s+[\w./:-]+|503\s+auth_(?:unavailable|not_found)\b[^\n?]*)$/i.test(String(thread?.lastAgentFull || thread?.lastAgentText || "").trim());
+  }
   const text = [
     question.title,
     question.body,
@@ -3989,6 +4030,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     });
   }
 
+  // Presentation only. A shared PR or the first of several assignments
+  // isn't evidence that its goal belongs on this particular question.
+  decisionGoal(key, prRef) {
+    if (!key) return null;
+    const tracked = this.activeWork.findActiveGoalForThread(key, prRef);
+    if (tracked?.owner?.threadKey === key) {
+      const matches = this.activeWork.state.items.filter((item) => item.owner?.threadKey === key
+        && !item.outcomeVerified && item.state !== "done"
+        && (!prRef || !item.prRef || item.prRef.toLowerCase() === prRef.toLowerCase()));
+      if (matches.length !== 1 || isServiceTurn(matches[0].goal)) return null;
+      return matches[0];
+    }
+    const contract = this.goalContracts.get(key);
+    if (!contract || contract.missingOwnerGoal || isServiceTurn(contract.goal)
+      || (contract.prRef && prRef && contract.prRef.toLowerCase() !== prRef.toLowerCase())) return null;
+    return { goal: contract.goal, doneCriteria: contract.doneCriteria };
+  }
+
   getState() {
     const store = this.store;
     const now = this.now();
@@ -4142,7 +4201,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       threadAssignments,
       knownRepos: this.knownRepoSlugs(),
       activeGoalResolver: (tKey, prRef) => {
-        try { return this.activeWork.findActiveGoalForThread(tKey, prRef); }
+        try { return this.decisionGoal(tKey, prRef); }
         catch (error) { degrade("active-goal", error, tKey); return null; }
       },
       onCardError: (question, error) => degrade("card", error, question?.id)
@@ -9996,6 +10055,27 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // thread is not an orphan either.
     const nowMs = this.now();
     const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
+    // Reuse the deck's presentation rules, not getState() (which can
+    // refresh model health and wake questions). A collapsed duplicate or
+    // context hold must not reappear in Projects as a new owner decision.
+    if (openQuestions.length) {
+      const failed = new Set();
+      try {
+        const eligible = openQuestions.filter((q) => !heldIds.has(q.id));
+        const deck = buildSupervisorDeck({ snapshot: mergedSnapshot, questions: eligible, organization }, {
+          preferences: this.store.preferences(), now: nowMs,
+          threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
+          prsByKey: this.lastPrs, knownRows: this.knownRows,
+          projectAliases: this.store.projectAliases?.(),
+          activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
+          onCardError: (q) => failed.add(q.id)
+        });
+        const actionable = new Set(deck.cards.filter((c) => c.needsYou !== false).map((c) => c.questionId));
+        for (const q of eligible) {
+          if (!failed.has(q.id) && !actionable.has(q.id)) heldIds.add(q.id);
+        }
+      } catch { /* Preserve all potential decisions if deck construction fails. */ }
+    }
     const terminalPrs = typeof this.store?.terminalPrs === "function"
       ? this.store.terminalPrs()
       : (this.store?.state?.terminalPrs ?? null);
@@ -10409,7 +10489,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const indexedSession = !existingContract ? resolveIndexedSession(thread.key) : null;
+      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isServiceTurn(existingContract.goal)
+        ? resolveIndexedSession(thread.key) : null;
       const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {
         try { return this.activeWork.findActiveGoalForThread(thread.key, fallbackPrRef); }
@@ -10430,8 +10511,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
       const hasNonGenericSend = decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action) && d.playbook !== "goal-continuation");
       if (hasNonGenericSend) continue;
-      const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
-      if (hasRealAsk) continue;
+      const liveAsks = asks.filter((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
+      const localCheck = liveAsks.length === 1 && requestedLocalCheck(liveAsks[0].question, thread, activeGoal, contract)
+        && this.activeWork.state.items.filter((g) => g.owner?.threadKey === thread.key && g.state !== "done").length === 1
+        && !store.openQuestions().some((q) => (q.threadKey === thread.key || q.threadKeys?.includes(thread.key))
+          && (q.dedupeKey !== liveAsks[0].question.dedupeKey || isQuestionSnoozed(q, started)));
+      if (liveAsks.length && !localCheck) continue;
 
       // Honor linked ActiveWork item nudge permissions, snooze, and completion state
       // (including recently owner-verified completed items that findActiveGoalForThread filters out).
@@ -10553,7 +10638,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
 
       const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !effectivePr));
-      const verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
+      let verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
+      if (localCheck) {
+        if (prUnreadable || verdict.scopeRestricted || verdict.staleReport || verdict.peerWait
+          || !["waiting", "continue_goal"].includes(verdict.verdict) || activeGoal.awaitingFollowup
+          || !goalAcceptsAutoContinuation(activeGoal, started)) continue;
+        const check = thread.lastAgentText?.match(/unit tests|typecheck|lint checks/i)?.[0];
+        if (!check) continue;
+        verdict = {
+          verdict: "continue_goal", nextStage: "implement_and_verify",
+          reason: "owner already requested local verification",
+          continuationMessage: SUPERVISOR_PREFIX + " Run the requested local " + check + " once, in the existing isolated workspace. Report the result and evidence. Do not change permissions, install dependencies, modify shared data, spend, publish, merge, deploy, or send external messages. If blocked, give the exact missing prerequisite."
+        };
+      }
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
         resolveOpenDeployApprovalGates(thread.key, "goal verified complete");
@@ -10655,6 +10752,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (repeatsLastSend(thread, ledger, messageHash) || recentSameGoalNudges.length >= 2) {
           continue;
         }
+        if (localCheck) asks.splice(asks.indexOf(liveAsks[0]), 1);
         decisions.push({
           threadKey: thread.key,
           state: classified.state,
@@ -10842,8 +10940,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               : verdict.ownerGate === "store_submit"
                 ? `Submit for store review? ${label}`
                 : `Owner unblock needed: ${label}`;
-        const progressSummary = clampText(redactSecrets(thread.lastAgentText || thread.lastAgentFull || ""), 100);
-        const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 140);
+        const progressSummary = clampText(redactSecrets(thread.lastAgentFull || thread.lastAgentText || ""), 480);
+        const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 250);
         const body = clampText(
           redactSecrets(
             `Blocked on: ${blockerSummary}`
@@ -10874,10 +10972,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ),
             agentAskedAt: thread.lastAgentAt ?? null,
             reviewBrief: {
-              context: clampText(redactSecrets(contract.goal || label), 220) || null,
+              context: clampText(redactSecrets("Goal: " + (contract.goal || label)), 240),
               whatChanged: progressSummary || blockerSummary || null,
               decision: blockerSummary || null,
-              recommendation: options[0] ? `Review blocker and choose "${options[0]}" or reply directly.` : null,
+              recommendation: contract.checkpoint === "review_first"
+                ? "You asked to review this step first. Check the result before allowing it to proceed."
+                : "Check the evidence against the goal. Only authorize the named step if it is in scope.",
               suggestedReplies: options.slice(0, 3),
               deterministic: true
             },
@@ -15855,7 +15955,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (idxStore) {
         try { await idxStore.ready; } catch { /* best effort */ }
         for (const { thread } of items) {
-          if (!thread?.key || this.goalContracts.get(thread.key)) continue;
+          if (!thread?.key) continue;
+          const existing = this.goalContracts.get(thread.key);
+          if (existing && !existing.missingOwnerGoal && !isServiceTurn(existing.goal)) continue;
           try {
             const rec = typeof idxStore.getSessionSync === "function"
               ? idxStore.getSessionSync(thread.key)

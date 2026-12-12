@@ -444,10 +444,23 @@ struct ChatConversationView: View {
         }
     }
 
+    // A first exchange can arrive while the Duo keyboard and decision deck
+    // are both resizing. A lazy container can render that exchange without
+    // ever exposing the rows to VoiceOver. Materialize short histories;
+    // keep older conversations virtualized.
+    @ViewBuilder
+    private func transcriptRows<Rows: View>(@ViewBuilder content: () -> Rows) -> some View {
+        if messages.count <= 8 {
+            VStack(alignment: .leading, spacing: 0, content: content)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 0, content: content)
+        }
+    }
+
     private var messageScroll: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                transcriptRows {
                     if conversation.nextBefore != nil {
                         VStack(spacing: 8) {
                             Button("Load earlier messages") {
@@ -473,10 +486,6 @@ struct ChatConversationView: View {
                     }
                     ForEach(MessageGrouping.displayItems(for: messages), id: \.message.id) { item in
                         messageItemView(item)
-                        if let root = item.message.threadRootId {
-                            Button("View reply thread") { replyScope = ReplyScope(id: root) }
-                                .font(.caption)
-                        }
                     }
                     ForEach(raisedApprovals) { action in
                         ChatApprovalCard(action: action, onReview: { reviewingApproval = action },
@@ -677,6 +686,12 @@ struct ChatConversationView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             MessageBubbleRow(message: item.message, showsActions: isLatestReply)
+            // Keep a single, stable child per lazy row as the keyboard
+            // closes and the Supervisor deck reclaims vertical space.
+            if let root = item.message.threadRootId {
+                Button("View reply thread") { replyScope = ReplyScope(id: root) }
+                    .font(.caption)
+            }
             if conversation.thread == .supervisor,
                item.message.role == .assistant,
                let agents = item.message.dispatchedAgents,

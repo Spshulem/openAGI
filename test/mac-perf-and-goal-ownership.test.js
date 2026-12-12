@@ -5,11 +5,26 @@ import { buildChiefOfStaffBriefPrompt } from "../src/fleet/brief.js";
 import { DEFAULT_SUPERVISOR_SKILLS } from "../src/supervisor-skills.js";
 import { AbiRuntime } from "../src/abi-runtime.js";
 import { classifyThread } from "../src/fleet/classify.js";
+import { isTransientModelErrorStuckQuestion } from "../src/fleet/supervisor.js";
 import { listCodingFleetThreads } from "../src/fleet/sources/coding.js";
 import { CodingStore } from "../src/coding/store.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+test("only pure routing failures replace legacy generic unblock cards", () => {
+  const chat = { chatId: "b", executionState: "direct_owned", status: "idle", metadata: {} };
+  const ev = { seq: 7, type: "message", role: "assistant", text: "API Error: 400 unknown provider for model claude-opus-5-5", ts: "2026-12-12T20:01:00Z" };
+  const read = () => listCodingFleetThreads({ listAllChats: () => [chat], readEvents: () => ({ events: [ev] }) })[0];
+  const card = { threadKey: "coding:b", kind: "stuck", playbook: "unblock-snag", meta: { ownerBlocker: "true", blockerKind: "env-or-tool-snag" } };
+  assert.equal(classifyThread(read()).infraKind, "model-limit");
+  assert.equal(isTransientModelErrorStuckQuestion(card, read()), true);
+  ev.text = "API Error: 503 auth_unavailable: no auth available (providers=claude)";
+  assert.equal(isTransientModelErrorStuckQuestion(card, read()), true);
+  assert.equal(isTransientModelErrorStuckQuestion({ ...card, mergeAsk:true }, read()), false);
+  ev.text += "\nShould I grant access?";
+  assert.equal(isTransientModelErrorStuckQuestion(card, read()), false);
+});
 
 test("Claude API failure enters infrastructure recovery but does not follow the chat onto Codex", () => {
   const text = "API Error: 503 auth_unavailable: no auth available (providers=claude)";

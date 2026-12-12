@@ -49,6 +49,33 @@ function fixture(t) {
 
 // The live mix that inflated the count on 2026-12-02 (shapes as the
 // Supervisor makes them; text shortened).
+test("Projects and Needs You keep a separate decision but do not count a matching review notice twice", t => {
+  const { supervisor } = fixture(t);
+  const row = { threadKey: "coding:alpha", prRef: "org/app#31" };
+  const add = (kind, title, options, extra) => supervisor.store.upsertQuestion({
+    ...row, dedupeKey: kind + title, kind, title, options, ...extra
+  });
+  const review = add("agent-ask", "Approve the merge?", ["approve", "hold"], { mergeAsk: true });
+  const notice = add("completed", "Ready", ["Got it"], { body: "Blocked on an independent approving review." });
+  const choice = add("agent-card", "Which region?", ["East", "West"], { meta: { cardId: "region" } });
+  const ids = supervisor.getPortfolio().projects.flatMap((p) => p.openQuestions.map(q => q.id));
+  assert.ok(ids.includes(review.id));
+  assert.ok(ids.includes(choice.id));
+  assert.ok(!ids.includes(notice.id));
+  assert.deepEqual(new Set(ids), new Set(supervisor.getState().cards.filter(c => c.needsYou).map(c => c.questionId)));
+});
+
+test("decision context does not borrow a neighboring assignment or the first of several goals", t => {
+  const { supervisor } = fixture(t);
+  const key = "coding:alpha";
+  const entry = { owner: { threadKey:key }, state:"active", goal:"Verify the app on a device", prRef:"org/app#23" };
+  supervisor.activeWork.state.items = [entry, { ...entry, goal:"Publish the release notes", prRef:"org/app#42" }];
+  assert.equal(supervisor.decisionGoal(key, null), null);
+  assert.equal(supervisor.decisionGoal(key, "org/app#42").goal, "Publish the release notes");
+  assert.equal(supervisor.decisionGoal("coding:other", "org/app#42"), null);
+  assert.equal(supervisor.decisionGoal(key, "org/app#25"), null);
+});
+
 function seed(store) {
   const ask = store.upsertQuestion({ dedupeKey: "ask:codex:a1:1", kind: "agent-ask", threadKey: "codex:a1", title: "buildbetter #9832: enable staging prereleases?", body: "Should I turn pre-releases back on?", options: ["turn it on", "leave it off"] });
   const goalStalled = store.upsertQuestion({ dedupeKey: "goal-stalled:tw_1:ev:0", kind: "stuck", threadKey: "codex:a2", title: "Bob unified chat: goal continuation sent 2× with no progress", body: "Sent 2×; still unverified.", options: ["keep going", "stop"], meta: { goalId: "tw_1" } });

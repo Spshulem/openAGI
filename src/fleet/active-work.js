@@ -23,6 +23,7 @@ import { readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import {
   THREAD_KEY_PATTERN,
   VERIFY_DISPATCH_OUTCOME,
+  blockedDispatchNextStep,
   clampTail,
   clampText,
   parsePaseoThreadKey,
@@ -807,7 +808,11 @@ export class ActiveWorkManager {
       for (const item of raw.items) {
         if (!item || item.outcomeVerified || item.state === "done") continue;
         for (const field of ["nextAction", "nextMilestone"]) {
-          if (item[field] === "Owner evidence received and verified") item[field] = VERIFY_DISPATCH_OUTCOME;
+          if (["Owner evidence received and verified", "Replacement owner evidence received and verified"].includes(item[field])) item[field] = VERIFY_DISPATCH_OUTCOME;
+        }
+        if (item.nextAction === "Retry delivery to the existing owner" && item.blocker?.startsWith?.("Dispatch delivery blocked:")) {
+          item.nextAction = blockedDispatchNextStep(item.blocker);
+          if (item.currentStep === "Dispatch recorded, but the owner did not receive it") item.currentStep = "Dispatch recorded; delivery not confirmed";
         }
       }
     }
@@ -3602,7 +3607,7 @@ export class ActiveWorkManager {
         };
       }
       const existingSession = sessionsByKey.get(targetKey) ?? null;
-      if (existingSession?.archived || item.archivedAt) {
+      if (existingSession?.archived || existingSession?.state === "archived" || existingSession?.archivedAt || item.archivedAt) {
         return {
           ok: false,
           op,

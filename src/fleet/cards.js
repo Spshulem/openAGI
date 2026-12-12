@@ -20,7 +20,8 @@ import {
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
   isNonDeployGoalGate,
-  isNonDeployPrTitle
+  isNonDeployPrTitle,
+  isServiceTurn
 } from "./goal-contract.js";
 
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
@@ -823,7 +824,7 @@ const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|
 
 function extractSubstantiveGoalMessage(messages = []) {
   const userMsgs = messages
-    .filter((m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim())
+    .filter((m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim() && !isServiceTurn(m.text))
     .map((m) => cleanBriefProse(m.text))
     .filter((txt) => txt && !/^The previous turn stopped because of a temporary provider/i.test(txt) && !TRIVIAL_CONTINUATION_USER_MSG_RE.test(txt.trim()));
   if (!userMsgs.length) return null;
@@ -2725,8 +2726,18 @@ export function buildSupervisorDeck(
   }
 
   const questionById = new Map(questions.filter((q) => q?.id).map((q) => [q.id, q]));
+  // A "Got it" completion often repeats the identical PR review the
+  // owning chat just asked for. Keep both records, count only the choice.
+  const reviewKeys = new Set(questions.filter((q) =>
+    q?.status === "open" && q.threadKey && q.prRef && (q.kind === "ready" || q.mergeAsk)
+    && needsOwnerDecision(q) && !q.suppressed
+  ).map((q) => q.threadKey + "|" + q.prRef.toLowerCase()));
   const allQuestionCards = questions
     .filter((q) => {
+      if (q.kind === "completed" && q.threadKey && q.prRef && q.options?.length === 1 && q.options[0] === "Got it"
+        && reviewKeys.has(q.threadKey + "|" + q.prRef.toLowerCase())
+        && /\b(?:approving review|review required|approval to merge)\b/i.test(q.body)
+        && !q.meta?.ownerGate && !q.meta?.wall && !hasFollowupChoice(q)) return false;
       const row = q.threadKey ? rowsByKey.get(q.threadKey) : null;
       const thread = q.threadKey ? threadsByKey.get(q.threadKey) : null;
       const fallbackRepo = row?.repo ?? thread?.repo ?? q.contextSnapshot?.repo ?? parsePrRef(q.prRef ?? row?.pr?.ref)?.repo ?? null;
