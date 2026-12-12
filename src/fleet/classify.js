@@ -2,6 +2,7 @@
 // No I/O. Agent text is only matched against patterns here; nothing from it
 // is copied into anything another agent will read.
 
+import { followupChoice } from "./terminal-prs.js";
 import { isSelfThread, CARD_EXCLUSIONS, DEFAULTS, ERROR_KINDS, SUPERVISOR_PREFIX, clampTailLines, clampText, liveCardItems, msSince, shortHash } from "./contracts.js";
 import { diagnoseAgentBlocker } from "./watchdog.js";
 
@@ -580,7 +581,7 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   // Codex request_user_input: the real question is structured, not in the text.
   // A card of acknowledgements ("Okay") only asks nothing.
   const cardOpen = thread.meta?.pendingCard?.items?.length > 0;
-  if (thread.meta?.pendingQuestion && !cardOpen && !prSettledAfter(pr, Date.parse(thread.meta.pendingQuestion.at ?? ""), structuredAskAt(thread))) {
+  if (thread.meta?.pendingQuestion && !cardOpen && (followupChoice({ body: thread.meta.pendingQuestion.text }) || !prSettledAfter(pr, Date.parse(thread.meta.pendingQuestion.at ?? ""), structuredAskAt(thread)))) {
     const pending = thread.meta.pendingQuestion;
     return result("needs-human", "agent asks: structured question", { ask: { topic: "decision", structured: true, text: pending.text ?? String(pending), options: pending.options?.length ? pending.options : ["open thread"], key: pending.key ?? null } });
   }
@@ -645,7 +646,14 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
     });
   }
 
+  const choice = followupChoice({ body: text });
   let ask = settled ? null : detectAsk(askText);
+  if (choice) {
+    const named = /next step:\s*(.+)$/i.exec(choice)?.[1];
+    const options = named?.split(/,\s*(?:or\s+)?|\s+or\s+/i).map(s => s.trim()).filter(Boolean);
+    ask = { kind: "needs-human", topic: "decision", text: PR_DONE.has(pr?.state) ? choice : text,
+      options: PR_DONE.has(pr?.state) && options?.length >= 2 ? options : ["open thread"] };
+  }
   const proceedCall = !settled && Boolean(text) && (
     thread.meta?.hasPlanArtifact === true
     || /\b(?:hit|click|tap)\s+(?:\*\*)?proceed(?:\*\*)?\b/i.test(full)
@@ -671,7 +679,7 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
     pr?.state === "OPEN"
     && readiness.blockers.some((blocker) => AGENT_FIXABLE_PR_BLOCKER_RE.test(blocker))
   );
-  if (hasAgentFixablePrBlocker && (blocked?.owner.length || ask?.kind === "needs-human") && isPrMergeOrApprovalAsk(ask, blocked, askText)) {
+  if (!choice && hasAgentFixablePrBlocker && (blocked?.owner.length || ask?.kind === "needs-human") && isPrMergeOrApprovalAsk(ask, blocked, askText)) {
     return result("pr-not-ready", readiness.blockers.join("; "), { blockers: readiness.blockers });
   }
   // "Blocked on: your decision": the owner's, whatever else the list holds.

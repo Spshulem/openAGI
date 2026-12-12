@@ -4258,6 +4258,7 @@ export async function batchActCards(supervisor, {
     else halted += 1;
     results.push({
       cardId: card.id,
+      threadKey: card.threadKey ?? null,
       headline: clampText(card.headline ?? card.id, 100),
       prRef: card.prRef ?? null,
       ok: itemOk,
