@@ -399,6 +399,15 @@ export function listCodingFleetThreads(
     try {
       const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
       for (const ev of tail) {
+        // A provider handoff keeps the original transcript. Never charge the
+        // new provider with a previous runner's terminal error or nudge on it.
+        if (Number.isSafeInteger(ev?.seq) && ev.seq <= (chat.metadata?.failoverThroughSeq ?? -1)
+            && (ev.type === "error" || (ev.role === "assistant" && isWorkerFailure(ev.text)))) {
+          terminalError = null;
+          lastAgentText = lastAgentFull = "";
+          lastAgentAt = null;
+          continue;
+        }
         if (ev?.type === "error" && ev.text) {
           terminalError = { text: ev.text, at: ev.ts ?? ev.at };
           continue;
@@ -425,7 +434,7 @@ export function listCodingFleetThreads(
       }
     } catch { /* non-fatal */ }
 
-    if (!lastAgentText && !lastUserText && chat.lastMessagePreview) {
+    if (!lastAgentText && !lastUserText && chat.lastMessagePreview && !isWorkerFailure(chat.lastMessagePreview)) {
       const cleanPreview = isSystemPreambleUserMessage(chat.lastMessagePreview)
         ? ""
         : cleanTranscriptMessageText(chat.lastMessagePreview);

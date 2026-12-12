@@ -11,6 +11,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+test("Claude API failure enters infrastructure recovery but does not follow the chat onto Codex", () => {
+  const text = "API Error: 503 auth_unavailable: no auth available (providers=claude)";
+  const chat = { chatId: "a", executionState: "direct_owned", status: "idle", lastMessagePreview: text, metadata: {} };
+  const ev = { seq: 9, type: "message", role: "assistant", text, ts: "2026-12-12T20:01:00Z" };
+  const read = () => listCodingFleetThreads({ listAllChats: () => [chat], readEvents: () => ({ events: [ev] }) })[0];
+  assert.equal(classifyThread(read()).infraKind, "provider-auth");
+  assert.equal(classifyThread({ ...read(), archived: true }).reason, "archived");
+  chat.metadata.failoverThroughSeq = ev.seq;
+  assert.equal(read().error, undefined);
+  assert.equal(classifyThread(read()).reason, "no-repo");
+  assert.equal(read().lastAgentText, "");
+  ev.seq++;
+  assert.equal(read().error.kind, "provider-auth");
+});
+
 test("only the latest terminal native failure enters fleet recovery, never the active runner", () => {
   const events = [{ type: "message", role: "assistant", text: "I'll check.", ts: "2026-12-11T20:00:00Z" }];
   const store = {

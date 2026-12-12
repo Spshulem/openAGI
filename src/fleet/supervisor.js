@@ -11196,7 +11196,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         provider: "codex", model, status: "idle",
         executionBinding: { ...binding, provider: "codex", model, nativeSessionId: null, externalRef: id, resumeCommand: null, handoffBrief: brief },
         metadata: { ...chat.metadata, provider: "codex", model, nativeHandle: null, nativeSessionId: null, resumeCommand: null,
-          failoverFromProvider: provider, failoverFromModel: chat.model, lastStatus: "idle" }
+          failoverFromProvider: provider, failoverFromModel: chat.model, failoverThroughSeq: chat.lastSeq ?? 0, lastStatus: "idle" }
       });
       if (updated?.executionBinding?.provider !== "codex") return { ok: false, status: "unconfirmed", detail: "Could not confirm the Codex binding." };
       return { ok: true, status: "prepared", inPlace: true, newKey: cleanKey, provider: "codex", model, detail: "Same chat, Codex on the next turn. No prompt sent." };

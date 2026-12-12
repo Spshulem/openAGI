@@ -760,6 +760,11 @@ function exclusionReason(thread, { pr, localGit, config }) {
   if (thread.archived) return "archived";
   if (isSelfThread(thread, config)) return "self";
   if (thread.kind === "paseo") return null; // Existing Paseo chats include non-repository work.
+  // A directly owned chat can be a research or publishing workspace. It
+  // still needs provider recovery, even without a Git remote. This does not
+  // enroll unrelated idle non-repository work in coding nudges.
+  if (thread.kind === "coding" && thread.meta?.chatId && thread.agentStatus === "error"
+      && thread.error?.kind === "provider-auth") return null;
   const hasRepo = thread.repo || localGit?.remote || pr?.repo;
   if (!hasRepo && !thread.branch && !thread.prRefs?.length) return "no-repo";
   return null;
