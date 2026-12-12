@@ -10,6 +10,7 @@ import {
   CodexCliProvider,
   claudeCliStatus,
   codexCliStatus,
+  verifyCodexCliStatus,
   findCliBinary
 } from "../src/cli-subscription-providers.js";
 import { createModelProvider, DeterministicModelProvider } from "../src/model-provider.js";
@@ -149,7 +150,7 @@ test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user
   assert.equal(codexPathSeen.split(path.delimiter)[0], path.dirname(nvmCodexBin));
 });
 
-test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions and expose installed/signedIn/bin", (t) => {
+test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions and expose installed/signedIn/bin", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-keychain-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -214,8 +215,19 @@ test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions a
   fs.mkdirSync(path.join(codexHome, ".codex", "sessions", "2026"), { recursive: true });
   assert.equal(codexCliStatus({ env: { PATH: "/usr/bin:/bin" }, homeDir: codexHome }).available, false);
   fs.writeFileSync(path.join(codexHome, ".codex", "config.toml"), 'cli_auth_credentials_store = "keyring"');
-  fs.writeFileSync(codexBin, '#!/bin/sh\n[ "$*" = "login status" ] && echo "Logged in using ChatGPT" >&2\n');
-  xSt = codexCliStatus({ env: { PATH: "/usr/bin:/bin" }, homeDir: codexHome });
+  fs.writeFileSync(codexBin, '#!/bin/sh\necho check >> "$HOME/probes"\n[ "$*" = "login status" ] && echo "Logged in using ChatGPT" >&2\n');
+  const opts = { env: { PATH: "/usr/bin:/bin", HOME: codexHome }, homeDir: codexHome };
+  // Sync health reads return before the subprocess can deliver its result.
+  for (let i = 0; i < 4; i++) assert.equal(codexCliStatus(opts).available, false);
+  xSt = await verifyCodexCliStatus(opts);
+  assert.equal(codexCliStatus(opts).available, true);
+  assert.equal(fs.readFileSync(path.join(codexHome, "probes"), "utf8"), "check\n");
+  fs.writeFileSync(codexBin, '#!/bin/sh\necho "Logged in using an API key" >&2\n');
+  let attempts = 0;
+  const provider = new CodexCliProvider({ ...opts, bin: codexBin, run: () => { attempts++; } });
+  await assert.rejects(provider.generate({}), { code: "codex-login-required" });
+  assert.equal(attempts, 0);
+  assert.equal(codexCliStatus(opts).available, false);
   assert.equal(xSt.installed, true);
   assert.equal(xSt.bin, codexBin);
   assert.equal(xSt.signedIn, true);

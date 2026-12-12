@@ -88,6 +88,12 @@ export function readExistingEnv(dataDir) {
   }
 }
 
+export function shouldResetFallback(previous, next) {
+  const from = String(previous ?? "auto").trim().toLowerCase();
+  const to = String(next ?? "").trim().toLowerCase();
+  return Boolean(to && from !== to && [from, to].some(p => ["codex-cli", "chatgpt"].includes(p)));
+}
+
 export function saveEnv({ dataDir, values, clear = [] }) {
   const file = envFilePath(dataDir);
   ensureDir(path.dirname(file));
@@ -112,8 +118,7 @@ export function saveEnv({ dataDir, values, clear = [] }) {
 
   // A paid fallback is consent for the selected plan, not the next primary.
   const previous = process.env.OPENAGI_PROVIDER ?? existing.OPENAGI_PROVIDER ?? "auto";
-  if (incoming.OPENAGI_PROVIDER && incoming.OPENAGI_PROVIDER !== previous
-      && [previous, incoming.OPENAGI_PROVIDER].some(p => ["codex-cli", "chatgpt"].includes(p))
+  if (shouldResetFallback(previous, incoming.OPENAGI_PROVIDER)
       && !incoming.OPENAGI_FALLBACK_PROVIDERS) incoming.OPENAGI_FALLBACK_PROVIDERS = "none";
   const merged = { ...existing, ...incoming };
   for (const key of clear) {

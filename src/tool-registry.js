@@ -1872,7 +1872,11 @@ export function registerCoreTools(registry, runtime) {
       additionalProperties: false
     },
     handler: async (args = {}, context = {}) => {
-      const { claudeCliStatus, codexCliStatus } = await import("./cli-subscription-providers.js");
+      const { claudeCliStatus, codexCliStatus, verifyCodexCliStatus } = await import("./cli-subscription-providers.js");
+      const { saveEnv, shouldResetFallback } = await import("./setup-wizard.js");
+      if (typeof args.preference === "string" && args.preference.trim().toLowerCase() === "codex-cli") {
+        await verifyCodexCliStatus();
+      }
       const { isPlanUsable } = await import("./chatgpt-auth.js");
       const resolvedDataDir = runtime?.dataDir ?? resolveDataDir();
       const safeCliAvailable = (fn) => {
@@ -2039,6 +2043,7 @@ export function registerCoreTools(registry, runtime) {
       // without leaking unsupported settings into process.env or .env.
       const prevEnvSnapshot = {
         OPENAGI_PROVIDER: process.env.OPENAGI_PROVIDER,
+        OPENAGI_FALLBACK_PROVIDERS: process.env.OPENAGI_FALLBACK_PROVIDERS,
         OPENAI_REASONING_EFFORT_TASK_CHAT: process.env.OPENAI_REASONING_EFFORT_TASK_CHAT,
         ...(modelEnvKey ? { [modelEnvKey]: process.env[modelEnvKey] } : {}),
         ...(taskChatPinKey ? { [taskChatPinKey]: process.env[taskChatPinKey] } : {})
@@ -2051,6 +2056,10 @@ export function registerCoreTools(registry, runtime) {
       };
 
       if (inferredPref) {
+        if (shouldResetFallback(prevEnvSnapshot.OPENAGI_PROVIDER, inferredPref)) {
+          process.env.OPENAGI_FALLBACK_PROVIDERS = "none";
+          envUpdates.OPENAGI_FALLBACK_PROVIDERS = "none";
+        }
         process.env.OPENAGI_PROVIDER = inferredPref;
         envUpdates.OPENAGI_PROVIDER = inferredPref;
       }
@@ -2112,7 +2121,6 @@ export function registerCoreTools(registry, runtime) {
       // verified rather than silently dropped.
       if (Object.keys(envUpdates).length > 0 || envClears.length > 0) {
         try {
-          const { saveEnv } = await import("./setup-wizard.js");
           saveEnv({ dataDir: runtime?.dataDir, values: envUpdates, clear: envClears });
         } catch (err) {
           restoreEnvSnapshot();

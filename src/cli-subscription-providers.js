@@ -5,7 +5,7 @@
 // letting the OpenAGI ToolRegistry remain the sole authority and executor for
 // OpenAGI tools (including owner confirmation / `/v1/decisions` gates).
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -256,29 +256,60 @@ function codexCredentialStore(codexHome, fsImpl) {
   }
 }
 
-export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, binary } = {}) {
+// Health and model pickers are synchronous. Keep their last observation separate
+// from admission: an actual turn or an explicit login check awaits a fresh probe.
+const keyringChecks = new Map();
+function checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh) {
+  const key = JSON.stringify([bin, homeDir, codexHome, store]);
+  let entry = keyringChecks.get(key);
+  if (!entry) {
+    entry = { signedIn: false, expires: 0 };
+    keyringChecks.set(key, entry);
+  }
+  if (!entry.pending && (fresh || Date.now() >= entry.expires)) {
+    entry.pending = defaultRunCli(bin, ["login", "status"], {
+      cwd: os.tmpdir(), timeoutMs: 1500,
+      env: buildCliChildEnv({ env, homeDir, kind: "codex", binPath: bin })
+    }).then(result => result.code === 0 && /^Logged in using ChatGPT\b/im.test(`${result.stdout}\n${result.stderr}`))
+      .catch(() => false)
+      .then(signedIn => {
+        entry.signedIn = signedIn;
+        entry.expires = Date.now() + (signedIn ? 30000 : 3000);
+        entry.pending = null;
+        if (keyringChecks.size > 64) keyringChecks.delete(keyringChecks.keys().next().value);
+        return signedIn;
+      });
+  }
+  return entry;
+}
+
+function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, binary } = {}, fresh) {
   const bin = binary ?? findCliBinary("codex", { env, homeDir, fs: fsImpl });
   const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");
   const store = codexCredentialStore(codexHome, fsImpl);
-  let hasAuth = false;
-  if (store === "file") {
-    const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
-    hasAuth = (!auth?.auth_mode || auth.auth_mode === "chatgpt") && !auth?.OPENAI_API_KEY
-      && Boolean(typeof auth?.tokens?.access_token === "string" && auth.tokens.access_token.trim());
-  } else if (bin) {
-    const result = spawnSync(bin, ["login", "status"], {
-      cwd: os.tmpdir(), encoding: "utf8", timeout: 1500, maxBuffer: 8192,
-      env: buildCliChildEnv({ env, homeDir, kind: "codex", binPath: bin })
-    });
-    hasAuth = result.status === 0 && /^Logged in using ChatGPT\b/im.test(`${result.stdout}\n${result.stderr}`);
-  }
-  return {
-    available: Boolean(bin && hasAuth),
+  const status = signedIn => ({
+    available: Boolean(bin && signedIn),
     installed: Boolean(bin),
     bin: bin ?? null,
-    signedIn: Boolean(hasAuth),
+    signedIn,
     model: String(env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL
-  };
+  });
+  if (store === "file") {
+    const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
+    return status(Boolean((!auth?.auth_mode || auth.auth_mode === "chatgpt") && !auth?.OPENAI_API_KEY
+      && typeof auth?.tokens?.access_token === "string" && auth.tokens.access_token.trim()));
+  }
+  if (!bin) return status(false);
+  const entry = checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh);
+  return fresh ? entry.pending.then(status) : status(entry.signedIn);
+}
+
+export function codexCliStatus(options) {
+  return readCodexStatus(options, false);
+}
+
+export async function verifyCodexCliStatus(options) {
+  return readCodexStatus(options, true);
 }
 
 export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIMEOUT_MS, input = "", signal } = {}) {
@@ -1092,7 +1123,7 @@ export class CodexCliProvider {
 
   async generate(args = {}) {
     const bin = this.resolveBinary();
-    if (!bin || !this.isConfigured()) {
+    if (!bin || !(await verifyCodexCliStatus({ env: this.env, homeDir: this.homeDir, binary: bin })).available) {
       throw Object.assign(new Error("Install Codex and run 'codex login' with ChatGPT on the OpenAGI hub."), {
         code: "codex-login-required", provider: this.name
       });

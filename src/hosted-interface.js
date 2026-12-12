@@ -63,7 +63,7 @@ import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
 import { OWNER_RULE_TAG } from "./owner-guidance.js";
 import { handleChatGPTAuthRoute, isPlanUsable, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
-import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
+import { claudeCliStatus, codexCliStatus, verifyCodexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
@@ -183,8 +183,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // Sign-out (or a refused token refresh) must drop the ChatGPT provider,
   // or every turn keeps failing with "sign-in needed".
   const stopSignedOutListener = onChatGPTSignedOut(() => { rebuildModelProvider().catch(() => {}); });
-  const subscriptionError = (choice) => {
-    if (choice === "codex-cli" && !codexCliStatus().available) {
+  const subscriptionError = async (choice) => {
+    if (choice === "codex-cli" && !(await verifyCodexCliStatus()).available) {
       return "Codex is not connected on the OpenAGI hub. Install Codex there and run 'codex login' with ChatGPT.";
     }
     if (choice === "chatgpt" && !isPlanUsable(dataDir)) {
@@ -1768,7 +1768,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname === "/setup/save") {
         const body = await readJson(req);
-        const unavailable = subscriptionError(body.OPENAGI_PROVIDER?.toLowerCase?.());
+        const unavailable = await subscriptionError(body.OPENAGI_PROVIDER?.toLowerCase?.());
         if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
         if (body.setupModel === true) {
           const choice = body.OPENAGI_PROVIDER;
@@ -4084,7 +4084,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             }
             return sendJson(res, 200, saved);
           }
-          const unavailable = subscriptionError(preference);
+          const unavailable = await subscriptionError(preference);
           if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
           const values = {};
           const take = (field, key, max) => {
@@ -4189,7 +4189,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local"].includes(choice)) {
           return sendJson(res, 400, { error: "preference must be one of: auto, anthropic, claude-cli, openai, chatgpt, codex-cli, local" });
         }
-        const unavailable = subscriptionError(choice);
+        const unavailable = await subscriptionError(choice);
         if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
         const { saveEnv } = await import("./setup-wizard.js");
         saveEnv({ dataDir, values: { OPENAGI_PROVIDER: choice } });
