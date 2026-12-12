@@ -110,7 +110,7 @@ function extractEntriesFromToolCall(call, { fleetSupervisor, fallbackAt }) {
 
   const res = call.result?.result;
   if (!res || typeof res !== "object") return [];
-  if (res.ok === false) return [];
+  if (res.ok === false && !(name === "fleet_batch_cards" && Array.isArray(res.results))) return [];
 
   const args = call.arguments && typeof call.arguments === "object" ? call.arguments : {};
 
@@ -128,7 +128,7 @@ function extractEntriesFromToolCall(call, { fleetSupervisor, fallbackAt }) {
 
   const extracted = [];
   for (const item of candidateItems) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || item.ok === false) continue;
     const threadKey = clip(
       item.threadKey
         ?? item.key

@@ -3,6 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
+import { followupChoice, hasFollowupChoice } from "./terminal-prs.js";
 import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse, isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction } from "./decision-view.js";
 import { extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
@@ -479,6 +480,7 @@ const DRAFT_STATUS_OPTION = /^(?:mark\s+(?:as\s+)?(?:ready|draft)|ready\s+for\s+
 const UNKNOWN_DRAFT_PR_STATE = /\b(?:still|currently)\s+(?:in\s+|a\s+)?draft\b|\bdraft\s+(?:pr|pull\s+request)\b|\b(?:pr|pull\s+request)(?:\s+#?\d+)?\s+is\s+(?:still\s+)?(?:in\s+|a\s+)?draft\b/i;
 
 function isMergeReadyQuestion(question, row, prRef, prMeta = null) {
+  if (hasFollowupChoice(question)) return false;
   if (!prRef || !parsePrRef(prRef)) return false;
   const rowMatchesPr = Boolean(row?.pr && (!row.pr.ref || row.pr.ref === prRef));
   const knownIsDraft = typeof prMeta?.isDraft === "boolean"
@@ -1583,6 +1585,10 @@ export function buildSupervisorCard(
   const rowPr = matchesPrRef(row?.pr) ? row.pr : null;
   const snapPr = matchesPrRef(snap?.pr) ? snap.pr : null;
   const prState = livePr?.state ?? rowPr?.state ?? snapPr?.state ?? null;
+  const remainingChoice = SETTLED_PR.has(prState) ? followupChoice(question) : null;
+  if (remainingChoice) {
+    question = { ...question, mergeAsk: false, title: `Choose the next step: ${remainingChoice.replace(/^.*?next step:\s*/i, "")}`, body: `${candidatePrRef} is ${prState.toLowerCase()}. The next step still needs a choice.`, options: question.options?.filter(opt => !/\bmerge\b/i.test(String(opt))) };
+  }
   const hideSettledPr = Boolean(prState && SETTLED_PR.has(prState) && question.kind !== "ready" && !question.mergeAsk);
   const prRef = hideSettledPr ? null : candidatePrRef;
   const parsedPr = parsePrRef(prRef);
