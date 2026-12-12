@@ -8709,6 +8709,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     const nowMs = this.now();
     const waitingOfflineKeys = new Set((this.handoffs?.waiting?.() ?? []).map((entry) => entry.threadKey));
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    // A native command pauses a real turn. Its own live handoff card owns
+    // the decision; don't enqueue a stall nudge or treat it as progress.
+    const waitingCommands = new Set((runner?.approvalStore?.liveCodexCommands?.() ?? []).map(card => "coding:" + card.chatId));
     const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
     const transferredRefs = this.lastTransferredRefs ?? (codingStore ? getTransferredPaseoRefs(codingStore) : null);
     const allCandidateThreads = [];
@@ -8786,6 +8790,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const watch of active) {
       const thread = resolveWatchedThread(watch.threadKey);
       const targetKey = thread?.key || watch.threadKey;
+      if (waitingCommands.has(targetKey) || waitingCommands.has(watch.threadKey)) continue;
       if (waitingOfflineKeys.has(watch.threadKey) && waitingOfflineKeys.has(targetKey)) continue;
       const project = this.resolveProjectForThread(targetKey, thread);
       const decision = evaluateHandoffWatch({ watch, thread, project, ownerName, now: nowMs });

@@ -72,6 +72,18 @@ function fixture() {
   return { supervisor, outreach, advance(seconds) { now += seconds * 1000; } };
 }
 
+test("a reachable native chat only counts as running during an actual turn", () => {
+  const { supervisor } = fixture();
+  const threadKey = "coding:chat_inbox";
+  const thread = { key: threadKey, kind: "coding", id: "chat_inbox", title: "Release", live: true, agentStatus: "idle" };
+  supervisor.lastThreads.set(threadKey, thread);
+  supervisor.trackWork({ project: "News", threadKey, goal: "Verify release", doneCriteria: "App is live" });
+  for (const status of ["idle", "running", "error"]) {
+    thread.agentStatus = status;
+    assert.equal(supervisor.getActiveWork().items[0].owner.sessionStatus, status);
+  }
+});
+
 test("Active Work accepts a valid one-shot recheck, rejects conflicting timing, and dedupes after restart", () => {
   const { supervisor } = fixture();
   const tracked = supervisor.trackWork({ project: "bb-recorder", theme: "Release", goal: "Verify the release follow-through", doneCriteria: "Release feed and update are verified" });

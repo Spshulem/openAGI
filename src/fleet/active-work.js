@@ -500,7 +500,9 @@ export function normalizePermittedNudges(input) {
 function isSessionLiveRunning(session) {
   return Boolean(
     session?.agentStatus === "running"
-    || session?.live === true
+    // Native chat discovery sets live=true for every non-archived chat;
+    // reachability alone is not evidence of a turn.
+    || (session?.live === true && session.kind !== "coding" && !session.key?.startsWith("coding:"))
     || session?.live?.status === "busy"
     || session?.live?.status === "running"
   );

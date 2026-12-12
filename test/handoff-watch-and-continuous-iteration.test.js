@@ -65,6 +65,27 @@ test("handoff waits through capacity errors and planned checks, then accepts an 
   assert.equal(decide("Verified build 10. The earlier [System Error] is resolved.", 35), "report_outcome");
 });
 
+test("a live native permission callback prevents stall delivery until resolved", async () => {
+  const start = Date.parse("2026-12-12T12:00:00Z");
+  const pending = [{ chatId: "chat_one" }];
+  const sup = new FleetSupervisor({
+    dataDir: makeTempDir(),
+    runtime: { codingDirectRunner: { approvalStore: { liveCodexCommands: () => pending } } },
+    deps: { now: () => start + 60 * 60_000 }
+  });
+  const threadKey = "coding:chat_one";
+  sup.handoffWatches.register({ threadKey, ownerGoal: "Check the release", now: start });
+  sup.lastThreads.set(threadKey, { key: threadKey, kind: "coding", agentStatus: "running" });
+  let sends = 0;
+  sup.sendOwnerMessage = async () => { sends++; return { delivery: { status: "queued" } }; };
+  await sup.reconcileHandoffWatches();
+  assert.equal(sends, 0);
+  assert.equal(sup.handoffWatches.listActive().length, 1);
+  pending.pop();
+  await sup.reconcileHandoffWatches();
+  assert.equal(sends, 1);
+});
+
 const BB_RECORDER_CHARTER = {
   mode: "milestone_ship",
   objective: "Ship BB Recorder iOS build through TestFlight and App Store submission",
