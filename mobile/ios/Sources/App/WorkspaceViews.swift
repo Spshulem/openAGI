@@ -93,6 +93,8 @@ struct ModelSettingsView: View {
     @AppStorage(WordOfModelPreference.defaultsKey) private var wordOfModelEnabled = WordOfModelPreference.defaultValue
     @State private var settings: ModelSettings?
     @State private var isLoading = false
+    @State private var confirmFallback = false
+    @State private var pendingFallback: ModelSettingsUpdate?
     @State private var showingDirectChat = false
     @State private var anthropicKey = ""
     @State private var openaiKey = ""
@@ -131,6 +133,24 @@ struct ModelSettingsView: View {
                         .accessibilityIdentifier("model-active")
                     if settings.active.usesCodexPlan, let fallbacks = settings.active.fallbacks {
                         LabeledContent("Fallback", value: fallbacks.isEmpty ? "Off" : fallbacks.joined(separator: ", "))
+                        if settings.preference == settings.active.provider {
+                            Menu("Change API fallback") {
+                                Button("Off") { Task { await save(ModelSettingsUpdate(preference: settings.preference, apiFallback: "none")) } }
+                                ForEach(["openai", "anthropic"], id: \.self) { provider in
+                                    Button(provider == "openai" ? "OpenAI API" : "Claude API") {
+                                        pendingFallback = ModelSettingsUpdate(preference: settings.preference, apiFallback: provider)
+                                        confirmFallback = true
+                                    }
+                                    .disabled(!(provider == "openai" ? settings.providers.openai.configured : settings.providers.anthropic.configured))
+                                }
+                            }
+                            .alert("Allow paid API fallback?", isPresented: $confirmFallback, presenting: pendingFallback) { update in
+                                Button("Allow paid fallback") { Task { await save(update) } }
+                                Button("Cancel", role: .cancel) {}
+                            } message: { update in
+                                Text("If your plan can’t answer, the hub may send the request to the \(update.apiFallback == "openai" ? "OpenAI" : "Claude") API and charge your API account. You can turn this off here.")
+                            }
+                        }
                     }
                     if !model.isOnPhone, settings.providers.codexCli?.available != true {
                         Text("To use your Codex subscription, install Codex on the OpenAGI hub and run ‘codex login’ with ChatGPT there.")
@@ -349,6 +369,10 @@ struct ModelSettingsView: View {
             settings = saved
             if let choice = update.preference, choice != "auto", saved.active.provider != choice {
                 status = ("The hub couldn’t switch providers. Still using \(activeLabel(saved)).", true)
+                return false
+            }
+            if let fallback = update.apiFallback, saved.active.fallbacks != (fallback == "none" ? [] : [fallback]) {
+                status = ("The hub did not confirm the fallback change.", true)
                 return false
             }
             status = ("Saved.", false)

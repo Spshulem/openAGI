@@ -7,7 +7,7 @@ import { _resetDataDirCache } from "../src/data-dir.js";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
 
-const ENV_KEYS = ["OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
+const ENV_KEYS = ["CODEX_CLI_BIN", "CODEX_HOME", "OPENAGI_FALLBACK_PROVIDERS", "OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
 
 async function withApp(t) {
   const saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -62,6 +62,30 @@ test("model settings: keys are saved to .env, applied live, and never returned",
   // Native on-device models are supported by Mac and phone apps.
   assert.equal((await call("POST", "/settings/models", { preference: "on-device" })).status, process.platform === "darwin" ? 200 : 400);
   assert.equal((await call("POST", "/settings/models", { openaiKey: "has space" })).status, 400);
+});
+
+test("plan fallback requires explicit consent for the current primary and survives readback", async t => {
+  const { dir, call } = await withApp(t);
+  process.env.CODEX_HOME = dir;
+  process.env.CODEX_CLI_BIN = path.join(dir, "codex");
+  fs.writeFileSync(process.env.CODEX_CLI_BIN, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const update = body => call("POST", "/settings/models", body);
+  const read = () => call("GET", "/settings/models");
+  const preference = "codex-cli";
+  assert.deepEqual((await update({ preference, openaiKey: "test-key" })).body.active.fallbacks, []);
+  assert.equal((await update({ preference, apiFallback: "anthropic" })).status, 400);
+  assert.equal((await update({ preference: "chatgpt", apiFallback: "openai" })).status, 409);
+  assert.deepEqual((await read()).body.active.fallbacks, []);
+  for (const choice of ["openai", "none", "openai"]) {
+    const expected = choice === "none" ? [] : [choice];
+    assert.deepEqual((await update({ preference, apiFallback: choice })).body.active.fallbacks, expected);
+    assert.deepEqual((await read()).body.active.fallbacks, expected);
+    assert.match(fs.readFileSync(path.join(dir, ".env"), "utf8"), new RegExp("OPENAGI_FALLBACK_PROVIDERS=" + choice));
+  }
+  await update({ preference: "openai" });
+  assert.equal((await update({ preference, apiFallback: "openai" })).status, 409);
+  assert.deepEqual((await update({ preference })).body.active.fallbacks, []);
 });
 
 test("a missing Codex login cannot save a paid route as a subscription", async (t) => {

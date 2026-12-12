@@ -88,13 +88,14 @@ public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
     public var openaiModel: String?
     public var claudeCliModel: String?
     public var codexCliModel: String?
+    public var apiFallback: String?
     public var wordOfModel: Bool?
     public var clear: [String]?
 
     public init(preference: String? = nil, anthropicKey: String? = nil, openaiKey: String? = nil,
                 anthropicModel: String? = nil, openaiModel: String? = nil,
                 claudeCliModel: String? = nil, codexCliModel: String? = nil,
-                wordOfModel: Bool? = nil, clear: [String]? = nil) {
+                apiFallback: String? = nil, wordOfModel: Bool? = nil, clear: [String]? = nil) {
         self.preference = preference
         self.anthropicKey = anthropicKey
         self.openaiKey = openaiKey
@@ -102,6 +103,7 @@ public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
         self.openaiModel = openaiModel
         self.claudeCliModel = claudeCliModel
         self.codexCliModel = codexCliModel
+        self.apiFallback = apiFallback
         self.wordOfModel = wordOfModel
         self.clear = clear
     }
