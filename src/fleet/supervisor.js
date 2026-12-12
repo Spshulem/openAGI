@@ -4842,6 +4842,9 @@ export class FleetSupervisor {
   // (live same-provider model switch or clean cross-provider handoff).
   async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null, forceCrossProvider = false } = {}) {
     const keyStr = String(threadKey ?? "").trim();
+    if (keyStr.startsWith("coding:") && (this.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1") {
+      return { ok: false, detail: "Automatic proxy failover is disabled for ChatGPT-only coding." };
+    }
     const proxyHealth = await probeProxyAvailableProviders({
       env: this.deps?.env ?? process.env,
       fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch

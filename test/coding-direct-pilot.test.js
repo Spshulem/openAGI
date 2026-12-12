@@ -60,7 +60,61 @@ function initTempGitRepo(rootDir) {
   return repoDir;
 }
 
-function createFakeCodexTransportFactory({ onTurnWriteFile = null, approvalLog = [] } = {}) {
+test("ChatGPT-only direct Codex rejects API billing before resuming or submitting a turn", async () => {
+  const calls = [];
+  const driver = new CodexDirectDriver({
+    env: { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1", OPENAI_API_KEY: "unused", CODEX_LB_API_KEY: "unused", OPENAI_BASE_URL: "http://example.invalid" },
+    transportFactory: async ({ env, subscriptionOnly }) => {
+      assert.equal(subscriptionOnly, true);
+      assert.deepEqual(env, {});
+      let emit;
+      return {
+        onMessage: fn => { emit = fn; },
+        onExit() {}, onError() {}, close() {},
+        send(msg) {
+          calls.push(msg.method);
+          if (msg.id != null) queueMicrotask(() => emit({ id: msg.id, result: { account: { type: "apiKey" } } }));
+        }
+      };
+    }
+  });
+  await assert.rejects(() => driver.runTurn({ chatId: "test", threadId: "previous", text: "private prompt" }), /ChatGPT sign-in/);
+  assert.deepEqual(calls, ["initialize", "initialized", "account/read"]);
+});
+
+test("a proxy thread rejected on ChatGPT resume carries context to one new handle, without replay", async () => {
+  const calls = [], handles = [];
+  const driver = new CodexDirectDriver({
+    env: { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1" },
+    transportFactory: async () => {
+      let emit;
+      return {
+        onMessage: fn => { emit = fn; }, close() {},
+        send({ id, method, params }) {
+          if (id == null) return;
+          calls.push({ method, params });
+          const result = {
+            initialize: {}, "account/read": { account: { type: "chatgpt" } },
+            "thread/start": { thread: { id: "new" } }, "turn/start": { turn: { id: "first" } }
+          }[method];
+          queueMicrotask(() => {
+            if (method === "thread/resume") emit({ id, error: { message: "Cannot change this thread's model provider from `codex-lb` to `openai` on resume." } });
+            else emit({ id, result });
+            if (method === "turn/start") emit({ method: "turn/completed", params: { turn: { status: "completed" } } });
+          });
+        }
+      };
+    }
+  });
+  await driver.runTurn({ chatId: "same", threadId: "old", text: "Verify only", recoveryBrief: () => "PR already filed", onSession: id => handles.push(id) });
+  assert.deepEqual(handles, ["new"]);
+  assert.deepEqual(calls.map(c => c.method), ["initialize", "account/read", "thread/resume", "thread/start", "turn/start"]);
+  assert.equal(calls[3].params.modelProvider, "openai");
+  assert.equal(calls[4].params.threadId, "new");
+  assert.match(calls[4].params.input[0].text, /PR already filed[\s\S]*Verify only/);
+});
+
+function createFakeCodexTransportFactory({ onTurnWriteFile = null, approvalLog = [], turnParams = [] } = {}) {
   let turnCounter = 0;
   return async ({ cwd, env, threadId }) => {
     // Assert host secrets never leaked into child env
@@ -88,6 +142,7 @@ function createFakeCodexTransportFactory({ onTurnWriteFile = null, approvalLog =
           return;
         }
         if (msg.method === "turn/start") {
+          turnParams.push(msg.params);
           turnCounter += 1;
           const myTurn = turnCounter;
           const prompt = msg.params?.input?.[0]?.text ?? "";
@@ -164,9 +219,11 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   const sseEvents = [];
 
   // Remote pilot node capabilities (`coding-direct` + `coding-diff`)
+  const turnParams = [];
   const codexDriver = new CodexDirectDriver({
     env: { ...process.env, OPENAGI_INTERNAL_SECRET: "must-never-leak" },
     transportFactory: createFakeCodexTransportFactory({
+      turnParams,
       approvalLog,
       onTurnWriteFile: (cwd) => {
         fs.writeFileSync(path.join(cwd, "app.js"), "export const version = 2;\n// updated by direct pilot\n", "utf8");
@@ -386,6 +443,10 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   assert.ok(sseEvents.some((e) => e.ev === "coding-event" && e.payload?.op === "delta" && e.payload?.chatId === directChatId));
 
   // 5. iPhone toggles offline -> queues follow-up receipt -> reconnects online -> drains cleanly
+  store.updateChat(directChatId, { executionBinding: {
+    ...store.getChat(directChatId).executionBinding,
+    model: "gpt-6.2-astra", effort: "xhigh", serviceTier: "ultrafast"
+  } });
   hostOnline = false;
   const offlineRes = await route(
     "POST",
@@ -404,6 +465,9 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   await chatQueue.drain(directChatId);
   const doneItem2 = chatQueue.list(directChatId).find((i) => i.requestId === "req_iphone_turn_2");
   assert.equal(doneItem2.status, "completed");
+  assert.equal(turnParams[1].model, "gpt-6.2-astra");
+  assert.equal(turnParams[1].effort, "xhigh");
+  assert.equal(turnParams[1].serviceTier, "ultrafast");
 
   // 6. iPhone inspects worktree B read-only diff via remote node `coding-diff`
   const diffRes = await route(

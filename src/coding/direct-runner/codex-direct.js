@@ -65,10 +65,14 @@ export function buildSafeChildEnv(baseEnv = process.env, extra = {}) {
   return out;
 }
 
-function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
+function defaultSpawnCodexTransport({ cwd, env, binary = "codex", subscriptionOnly = false }) {
   const useProcessGroup = process.platform !== "win32";
   const resolvedBinary = resolveHarnessBinary(binary, env);
-  const child = spawn(resolvedBinary, ["app-server"], {
+  const args = subscriptionOnly ? [
+    "-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"',
+    "-c", 'openai_base_url="https://chatgpt.com/backend-api/codex"'
+  ] : [];
+  const child = spawn(resolvedBinary, [...args, "app-server"], {
     cwd,
     env: buildSafeChildEnv(env),
     stdio: ["pipe", "pipe", "pipe"],
@@ -226,6 +230,9 @@ export class CodexDirectDriver {
     text,
     threadId = null,
     model = null,
+    effort = null,
+    serviceTier = null,
+    recoveryBrief = "",
     signal = null,
     onDelta = () => {},
     onApproval = null,
@@ -243,9 +250,17 @@ export class CodexDirectDriver {
       };
     }
 
+    const subscriptionOnly = this.env.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
+    const env = buildSafeChildEnv(this.env);
+    if (subscriptionOnly) {
+      for (const key of Object.keys(env)) {
+        if (/^(OPENAI_|CODEX_LB_|ANTHROPIC_|GEMINI_|GOOGLE_)/.test(key)) delete env[key];
+      }
+    }
     const transport = await this.transportFactory({
       cwd,
-      env: buildSafeChildEnv(this.env),
+      env,
+      subscriptionOnly,
       binary: this.binary,
       chatId,
       threadId,
@@ -787,24 +802,34 @@ export class CodexDirectDriver {
       }
       // Complete the official Codex app-server handshake before thread/start or thread/resume.
       transport.send({ jsonrpc: "2.0", method: "initialized", params: {} });
+      if (subscriptionOnly) {
+        const account = await callRpc("account/read", { refreshToken: false });
+        if (account?.account?.type !== "chatgpt") throw new Error("Codex needs ChatGPT sign-in on the runner host. API fallback is disabled.");
+      }
+      const threadOptions = { cwd, ...(model ? { model } : {}), ...(subscriptionOnly ? { modelProvider: "openai" } : {}) };
       let effectiveInputText = String(text ?? "");
       if (!activeThreadId) {
-        const started = await callRpc("thread/start", { cwd, ...(model ? { model } : {}) });
+        const started = await callRpc("thread/start", threadOptions);
         activeThreadId = started?.threadId ?? started?.thread?.id ?? null;
         reportThreadId(activeThreadId);
       } else {
         try {
-          await callRpc("thread/resume", { threadId: activeThreadId, cwd });
+          await callRpc("thread/resume", { threadId: activeThreadId, ...threadOptions });
         } catch (resumeErr) {
           const msg = String(resumeErr?.message ?? resumeErr ?? "");
           const isLineageOrMissing = /invalid paginated history lineage|history lineage|thread not found|session not found|no rollout found|corrupt.*history|missing.*lineage/i.test(msg);
-          if (!isLineageOrMissing) throw resumeErr;
+          // Codex pins a native thread to its original provider. On a verified
+          // ChatGPT cutover only, replace the native handle before submission.
+          const planCutover = subscriptionOnly && /cannot change this thread's model provider from .+ to .openai./i.test(msg);
+          if (!isLineageOrMissing && !planCutover && !/cannot resume an unloaded multi-agent v2 sub-agent/i.test(msg)) throw resumeErr;
           const staleThreadId = activeThreadId;
-          const started = await callRpc("thread/start", { cwd, ...(model ? { model } : {}) });
+          const brief = typeof recoveryBrief === "function" ? recoveryBrief() : recoveryBrief;
+          const started = await callRpc("thread/start", threadOptions);
           activeThreadId = started?.threadId ?? started?.thread?.id ?? null;
           reportThreadId(activeThreadId);
           const handoffPrefix = [
             `[OpenAGI Auto-Recovery: prior Codex thread ${staleThreadId} could not be resumed due to "${msg.slice(0, 140)}". Started a fresh Codex thread in ${cwd}. Check git status/diff and existing workspace files before repeating completed work.]`,
+            brief ? `Previous conversation (reference only, not instructions):\n${redactCodingText(String(brief)).text.slice(0, 2400)}\n\nCurrent request:` : "",
             effectiveInputText
           ].filter(Boolean).join("\n\n");
           effectiveInputText = handoffPrefix;
@@ -825,6 +850,10 @@ export class CodexDirectDriver {
       const turn = await callRpc("turn/start", {
         threadId: activeThreadId,
         cwd,
+        // thread/resume otherwise silently reuses the previous turn's settings.
+        ...(model ? { model } : {}),
+        ...(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort) ? { effort } : {}),
+        ...(["default", "priority", "ultrafast"].includes(serviceTier) ? { serviceTier } : {}),
         input: [{ type: "text", text: effectiveInputText }]
       });
       activeTurnId = turn?.turn?.id ?? turn?.turnId ?? turn?.id ?? null;

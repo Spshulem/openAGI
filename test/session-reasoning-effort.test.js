@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 // The owner can ask the chat agent (Peri) to change ITS OWN reasoning effort
 // from the current chat: "set your reasoning effort to extra high". The
 // change is scoped to that one chat session, applies from the next message,
@@ -161,6 +162,7 @@ test("ChatGPT plan, phone offline wrapper, and Codex CLI expose and honor the pe
 
   const runs = [];
   const codex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/usr/bin/codex",
     env: {},
     run: async (bin, args, opts) => {
