@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { FleetStore } from "../src/fleet/store.js";
+import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-checkin-dedupe-"));
@@ -408,6 +409,12 @@ test("quiet owner gets one urgent project decision with its source message; lowe
     sup.store.assignThread(ads.key, {project:"Paid Ads"});
     sup.store.assignThread(docs.key, {project:"Docs"});
     sup.store.savePreferences({...sup.store.preferences(), cadence:"quiet_until_ready"});
+    runtime.hubProactiveGuard = createHubProactiveGuard({
+      getPreferences: () => sup.store.preferences(),
+      getRecentMessages: () => runtime.getSupervisorMessages(),
+      judgeProactiveUpdate: async () => ({ send: true }),
+      now: () => now
+    });
     sup.store.recordProactiveChatAt(now - 5000);
     await sup._tick("timer");
     const state = sup.getState();

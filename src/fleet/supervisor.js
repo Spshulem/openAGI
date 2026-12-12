@@ -9097,9 +9097,12 @@ export class FleetSupervisor {
         deltaCount: shownDeltas.length,
         decisionKeys: shownDeltas.map((d) => d.decisionKey),
         decisionTokens: shownDeltas.map((d) => `${d.decisionKey}:${d.materialHash || ""}`),
-        decisionKinds: shownDeltas.map((d) => (d.question?.mergeAsk || d.question?.kind === "ready"
-          ? "ready"
-          : (d.question?.risky ? "risky" : String(d.question?.kind ?? "agent-ask"))))
+        decisionKinds: shownDeltas.map(({ question }) => {
+          if (question.mergeAsk || question.kind === "ready") return "ready";
+          if (question.risky) return "risky";
+          if (urgentIds.has(question.id)) return "urgent-project";
+          return question.kind ?? "agent-ask";
+        })
       }
     });
     // Only what was shown, and only once it reached the owner's copy (or was
