@@ -1224,6 +1224,7 @@ struct SupervisorWorkspaceView: View {
       }
       if case let .agentChat(key) = nextChannel {
         recentSessionKeysRaw = SidebarRecentSessionsHelper.recordVisit(key, into: recentSessionKeysRaw, limit: 8)
+        syncPinnedDetailKeys()
       }
       if oldChannel == .projects {
         switch nextChannel {
@@ -1374,6 +1375,7 @@ struct SupervisorWorkspaceView: View {
 
   private func syncPinnedDetailKeys() {
     var protected = pinnedAgentKeys
+    protected.formUnion(SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw))
     if case let .agentChat(key) = activeChannel {
       protected.insert(key)
     }

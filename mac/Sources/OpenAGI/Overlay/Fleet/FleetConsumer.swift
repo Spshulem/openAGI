@@ -427,6 +427,8 @@ final class FleetConsumer: ObservableObject {
           lastOwnerRequestsFetchedAt = Date()
           Task { await self.fetchOwnerRequests() }
         }
+      case 503 where !details.isEmpty:
+        setRefreshError("Hub is unavailable. Showing cached conversations.")
       case 404, 503:
         // No supervisor on this daemon (or a daemon too old to have one).
         clearState()
