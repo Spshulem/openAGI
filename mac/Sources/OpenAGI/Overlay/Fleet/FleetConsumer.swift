@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import Foundation
 
@@ -11,7 +12,7 @@ import Foundation
 /// flight, until the daemon says what happened.
 @MainActor
 final class FleetConsumer: ObservableObject {
-  static let shared = FleetConsumer()
+  static let shared = FleetConsumer(recentDefaults: .standard)
 
   @Published private(set) var questions: [FleetQuestion] = []
   @Published private(set) var openQuestionIDs: Set<String> = []
@@ -159,6 +160,33 @@ final class FleetConsumer: ObservableObject {
   private let sendReplyTransport: (URLRequest) async throws -> (Data, URLResponse)
   /// State GETs; defaults to URLSession.shared, injectable so tests never hit a live daemon.
   private let fetchState: (URLRequest) async throws -> (Data, URLResponse)
+  private let recentDefaults: UserDefaults?
+
+  private func recentCacheKey() -> String {
+    let identity = AppState.shared.baseURL.absoluteString + "\n" + (AppState.shared.authToken() ?? "")
+    let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    return "workspace.recentTranscript." + digest
+  }
+
+  func restoreRecentDetails(_ keys: [String]) {
+    guard let pages = recentDefaults?.dictionary(forKey: recentCacheKey()) else { return }
+    for key in keys.prefix(8) where details[key] == nil {
+      guard let data = pages[key] as? Data, let detail = FleetThreadDetail.decodeResponse(data),
+            detail.key == key else { continue }
+      storeDetail(detail, for: key)
+    }
+  }
+
+  private func saveRecentDetail(_ data: Data, key: String, scope: String?) {
+    guard let defaults = recentDefaults, let scope, scope == recentCacheKey(), data.count <= 512 * 1024 else { return }
+    let keys = SidebarRecentSessionsHelper.parseKeys(defaults.string(forKey: "workspace.recentSessionKeys") ?? "")
+    guard keys.contains(key) else { return }
+    var pages = (defaults.dictionary(forKey: scope) ?? [:]).filter { keys.contains($0.key) }
+    guard pages[key] as? Data != data else { return }
+    pages[key] = data
+    defaults.set(pages, forKey: scope)
+  }
+
   private let itemDraftStore: FleetQuestionItemDraftStore
 
   private nonisolated static let replyURLSession: URLSession = {
@@ -172,7 +200,9 @@ final class FleetConsumer: ObservableObject {
        send: ((URLRequest) async throws -> (Data, URLResponse))? = nil,
        fetchState: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
        itemDraftDefaults: UserDefaults = .standard,
+       recentDefaults: UserDefaults? = nil,
        maxCachedDetails: Int = FleetConsumer.defaultMaxCachedDetails) {
+    self.recentDefaults = recentDefaults
     self.fetchDetail = fetchDetail
     self.send = send ?? { try await URLSession.shared.data(for: $0) }
     self.sendReplyTransport = send ?? { try await FleetConsumer.replyURLSession.data(for: $0) }
@@ -397,6 +427,8 @@ final class FleetConsumer: ObservableObject {
           lastOwnerRequestsFetchedAt = Date()
           Task { await self.fetchOwnerRequests() }
         }
+      case 503 where !details.isEmpty:
+        setRefreshError("Hub is unavailable. Showing cached conversations.")
       case 404, 503:
         // No supervisor on this daemon (or a daemon too old to have one).
         clearState()
@@ -1625,7 +1657,7 @@ final class FleetConsumer: ObservableObject {
       return
     }
     let hasLoadedMessages = !(details[key]?.conversation?.messages.isEmpty ?? true)
-    let showLoadingIndicator = !silent || !hasLoadedMessages
+    let showLoadingIndicator = !hasLoadedMessages
     if detailErrors[key] != nil {
       detailErrors[key] = nil
     }
@@ -1641,7 +1673,7 @@ final class FleetConsumer: ObservableObject {
     }
     repeat {
       pendingDetails.remove(key)
-      await readDetail(key, silent: silent)
+      await readDetail(key, silent: silent || hasLoadedMessages)
     } while pendingDetails.contains(key)
   }
 
@@ -1655,6 +1687,7 @@ final class FleetConsumer: ObservableObject {
   }
 
   private func readDetail(_ key: String, silent: Bool = false) async {
+    let cacheScope = recentDefaults == nil ? nil : recentCacheKey()
     let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
     for attempt in 0...1 {
       let canRetry = attempt == 0
@@ -1671,6 +1704,9 @@ final class FleetConsumer: ObservableObject {
             if detailErrors[key] != nil {
               detailErrors[key] = nil
             }
+            if !(detail.conversation?.messages.isEmpty ?? true) {
+              saveRecentDetail(data, key: key, scope: cacheScope)
+            } else if silent && hasExistingMessages { return }
             storeDetail(detail, for: key)
           } else if !silent || !hasExistingMessages {
             detailErrors[key] = "Couldn't read transcript response from the hub."

@@ -225,6 +225,8 @@ struct ChatConversationView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var isPreparingImages = false
     @State private var attachmentError: String?
+    private struct ReplyScope: Identifiable { let id: String }
+    @State private var replyScope: ReplyScope?
     @State private var selectedAttachment: ChatAttachment?
     @State private var reviewingApproval: PendingAction?
     @State private var showingBudgetSheet = false
@@ -277,6 +279,22 @@ struct ChatConversationView: View {
         }
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
             Task { await importFiles(result) }
+        }
+        .sheet(item: $replyScope) { scope in
+            NavigationStack {
+                List(messages.filter { $0.serverID == scope.id || $0.threadRootId == scope.id }) { line in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(line.role == .user ? "You" : "Supervisor").font(.caption)
+                        Text(line.text).textSelection(.enabled)
+                    }
+                }
+                .navigationTitle("Replies")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Back to conversation") { replyScope = nil }
+                    }
+                }
+            }
         }
         .sheet(item: $selectedAttachment) { attachment in
             NavigationStack {
@@ -454,6 +472,10 @@ struct ChatConversationView: View {
                     }
                     ForEach(MessageGrouping.displayItems(for: messages), id: \.message.id) { item in
                         messageItemView(item)
+                        if let root = item.message.threadRootId {
+                            Button("View reply thread") { replyScope = ReplyScope(id: root) }
+                                .font(.caption)
+                        }
                     }
                     ForEach(raisedApprovals) { action in
                         ChatApprovalCard(action: action, onReview: { reviewingApproval = action },

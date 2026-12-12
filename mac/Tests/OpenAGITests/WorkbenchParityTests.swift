@@ -222,7 +222,6 @@ final class WorkbenchParityTests: XCTestCase {
     }
     await client.refreshMessages()
     XCTAssertTrue(client.isBusy)
-    XCTAssertTrue(client.parallelDefault, "Parallel mode defaults to true")
 
     let ok = await client.sendMessage("Side question", parallel: true)
     XCTAssertTrue(ok)

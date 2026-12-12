@@ -1702,10 +1702,7 @@ final class SharedSupervisorClient: ObservableObject {
   private var uploadRetryDelay: UInt64 = 2
   /// Where the "while a reply is running" preference is kept (tray menu).
   private let preferences: UserDefaults
-  static let parallelDefaultKey = "supervisor.parallelDefault"
-  var parallelDefault: Bool {
-    preferences.object(forKey: Self.parallelDefaultKey) as? Bool ?? true
-  }
+
   var busySendBehavior: BusySendBehavior { BusySendBehavior.stored(in: preferences) }
   var isBusy: Bool { isSending || !queue.isEmpty || hubRunning != nil || !outstandingRequestIds.isEmpty }
   /// Turns main is still running whose reply stream this Mac lost (it
@@ -1972,11 +1969,13 @@ final class SharedSupervisorClient: ObservableObject {
     uploadTask = Task { [weak self] in
       await self?.removeAfterUploads()
       while let self, let next = self.queue.nextUpload {
-        var body: [String: Any] = ["text": next.text, "requestId": next.requestID, "from": "mac-supervisor"]
+        var body: [String: Any] = ["text": next.text, "requestId": next.requestID, "from": "mac-supervisor", "parallel": false]
         if let card = next.payload.focusedCardId, card.range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil {
           body["focusedCardId"] = card
         }
         if !next.payload.attachments.isEmpty { body["attachments"] = next.payload.attachments.map(\.agentHostPayload) }
+        if let parent = next.payload.replyToMessageId { body["replyToMessageId"] = parent }
+        if let root = next.payload.threadRootId { body["threadRootId"] = root }
         if next.origin?.sendNext == true { body["next"] = true }
         self.uploadingRequestID = next.requestID
         // An earlier try that got no answer stays uncertain until the hub
@@ -3451,6 +3450,7 @@ final class SharedSupervisorClient: ObservableObject {
             attachments: attachments,
             includeThread: attempt.includeThread,
             includeFocusedCard: attempt.includeFocusedCard,
+            parallel: attempt.includeRequestId ? false : nil,
             replyToMessageId: replyToMessageId,
             threadRootId: threadRootId,
             includeReplyMeta: attempt.includeReplyMeta

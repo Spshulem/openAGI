@@ -84,7 +84,25 @@ struct WorkspaceCache: Sendable {
         try JSONEncoder().encode(snapshot).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
+    private var recentFile: URL { file.deletingPathExtension().appendingPathExtension("recents.json") }
+
+    struct RecentChat: Codable {
+        var key: String
+        var conversation: FleetConversation?
+    }
+
+    func loadRecents() -> [RecentChat] {
+        guard let data = try? Data(contentsOf: recentFile) else { return [] }
+        return (try? JSONDecoder().decode([RecentChat].self, from: data)) ?? []
+    }
+
+    func saveRecents(_ chats: [RecentChat]) throws {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(chats).write(to: recentFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
     func delete() {
+        try? FileManager.default.removeItem(at: recentFile)
         try? FileManager.default.removeItem(at: file)
     }
 }
