@@ -13,6 +13,50 @@ const capability = () => [{
   checkedAt: new Date().toISOString()
 }];
 
+test("oversized and stalled result uploads do not strand later replies or repeat work", { timeout: 5000 }, async t => {
+  const ids = ["stalled", "too-big", "proxy-limit", "later"];
+  const runs = [];
+  const delivered = new Map();
+  const allDelivered = Promise.withResolvers();
+  const laterStarted = Promise.withResolvers();
+  let attempt = 0;
+  const worker = createNodeControlWorker({
+    remote: "https://main.example.test", token: "scoped", nodeId: "node-a",
+    capabilities: async () => [], retryMs: 1,
+    execute: async ({ id }) => {
+      runs.push(id);
+      if (id === "later") laterStarted.resolve();
+      return id === "too-big" ? "x".repeat(12 * 1024 * 1024 - 8) : id;
+    },
+    fetchImpl: async (url, { signal, body }) => {
+      if (url.endsWith("/poll")) {
+        if (!ids.length) return new Promise((_, reject) => signal.addEventListener("abort", reject));
+        return Response.json({ command: {
+          id: ids.shift(), nodeId: "node-a", operation: "request",
+          expiresAt: new Date(Date.now() + 30000).toISOString()
+        } });
+      }
+      const envelope = JSON.parse(body);
+      if (envelope.commandId === "stalled" && ++attempt === 1) {
+        await laterStarted.promise;
+        throw new Error("upload stalled");
+      }
+      if (envelope.commandId === "proxy-limit" && !envelope.error) return new Response(null, { status: 413 });
+      delivered.set(envelope.commandId, envelope.error ?? envelope.result);
+      if (delivered.size === 4) allDelivered.resolve();
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(() => worker.stop());
+  worker.start();
+  await allDelivered.promise;
+  assert.deepEqual(runs, ["stalled", "too-big", "proxy-limit", "later"]);
+  assert.deepEqual([...delivered], [
+    ["too-big", "node-result-too-large"], ["proxy-limit", "node-result-too-large"],
+    ["later", "later"], ["stalled", "stalled"]
+  ]);
+});
+
 test("capability advertisements discard endpoint, token, and executable fields", () => {
   const out = sanitizeNodeCapabilities([{
     ...capability()[0],

@@ -60,7 +60,61 @@ function initTempGitRepo(rootDir) {
   return repoDir;
 }
 
-function createFakeCodexTransportFactory({ onTurnWriteFile = null, approvalLog = [] } = {}) {
+test("ChatGPT-only direct Codex rejects API billing before resuming or submitting a turn", async () => {
+  const calls = [];
+  const driver = new CodexDirectDriver({
+    env: { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1", OPENAI_API_KEY: "unused", CODEX_LB_API_KEY: "unused", OPENAI_BASE_URL: "http://example.invalid" },
+    transportFactory: async ({ env, subscriptionOnly }) => {
+      assert.equal(subscriptionOnly, true);
+      assert.deepEqual(env, {});
+      let emit;
+      return {
+        onMessage: fn => { emit = fn; },
+        onExit() {}, onError() {}, close() {},
+        send(msg) {
+          calls.push(msg.method);
+          if (msg.id != null) queueMicrotask(() => emit({ id: msg.id, result: { account: { type: "apiKey" } } }));
+        }
+      };
+    }
+  });
+  await assert.rejects(() => driver.runTurn({ chatId: "test", threadId: "previous", text: "private prompt" }), /ChatGPT sign-in/);
+  assert.deepEqual(calls, ["initialize", "initialized", "account/read"]);
+});
+
+test("a proxy thread rejected on ChatGPT resume carries context to one new handle, without replay", async () => {
+  const calls = [], handles = [];
+  const driver = new CodexDirectDriver({
+    env: { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1" },
+    transportFactory: async () => {
+      let emit;
+      return {
+        onMessage: fn => { emit = fn; }, close() {},
+        send({ id, method, params }) {
+          if (id == null) return;
+          calls.push({ method, params });
+          const result = {
+            initialize: {}, "account/read": { account: { type: "chatgpt" } },
+            "thread/start": { thread: { id: "new" } }, "turn/start": { turn: { id: "first" } }
+          }[method];
+          queueMicrotask(() => {
+            if (method === "thread/resume") emit({ id, error: { message: "Cannot change this thread's model provider from `codex-lb` to `openai` on resume." } });
+            else emit({ id, result });
+            if (method === "turn/start") emit({ method: "turn/completed", params: { turn: { status: "completed" } } });
+          });
+        }
+      };
+    }
+  });
+  await driver.runTurn({ chatId: "same", threadId: "old", text: "Verify only", recoveryBrief: () => "PR already filed", onSession: id => handles.push(id) });
+  assert.deepEqual(handles, ["new"]);
+  assert.deepEqual(calls.map(c => c.method), ["initialize", "account/read", "thread/resume", "thread/start", "turn/start"]);
+  assert.equal(calls[3].params.modelProvider, "openai");
+  assert.equal(calls[4].params.threadId, "new");
+  assert.match(calls[4].params.input[0].text, /PR already filed[\s\S]*Verify only/);
+});
+
+function createFakeCodexTransportFactory({ onTurnWriteFile = null, approvalLog = [], turnParams = [] } = {}) {
   let turnCounter = 0;
   return async ({ cwd, env, threadId }) => {
     // Assert host secrets never leaked into child env
@@ -88,6 +142,7 @@ function createFakeCodexTransportFactory({ onTurnWriteFile = null, approvalLog =
           return;
         }
         if (msg.method === "turn/start") {
+          turnParams.push(msg.params);
           turnCounter += 1;
           const myTurn = turnCounter;
           const prompt = msg.params?.input?.[0]?.text ?? "";
@@ -164,9 +219,11 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   const sseEvents = [];
 
   // Remote pilot node capabilities (`coding-direct` + `coding-diff`)
+  const turnParams = [];
   const codexDriver = new CodexDirectDriver({
     env: { ...process.env, OPENAGI_INTERNAL_SECRET: "must-never-leak" },
     transportFactory: createFakeCodexTransportFactory({
+      turnParams,
       approvalLog,
       onTurnWriteFile: (cwd) => {
         fs.writeFileSync(path.join(cwd, "app.js"), "export const version = 2;\n// updated by direct pilot\n", "utf8");
@@ -386,6 +443,10 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   assert.ok(sseEvents.some((e) => e.ev === "coding-event" && e.payload?.op === "delta" && e.payload?.chatId === directChatId));
 
   // 5. iPhone toggles offline -> queues follow-up receipt -> reconnects online -> drains cleanly
+  store.updateChat(directChatId, { executionBinding: {
+    ...store.getChat(directChatId).executionBinding,
+    model: "gpt-6.2-astra", effort: "xhigh", serviceTier: "ultrafast"
+  } });
   hostOnline = false;
   const offlineRes = await route(
     "POST",
@@ -404,6 +465,9 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   await chatQueue.drain(directChatId);
   const doneItem2 = chatQueue.list(directChatId).find((i) => i.requestId === "req_iphone_turn_2");
   assert.equal(doneItem2.status, "completed");
+  assert.equal(turnParams[1].model, "gpt-6.2-astra");
+  assert.equal(turnParams[1].effort, "xhigh");
+  assert.equal(turnParams[1].serviceTier, "ultrafast");
 
   // 6. iPhone inspects worktree B read-only diff via remote node `coding-diff`
   const diffRes = await route(
@@ -452,6 +516,83 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   const exported = exportCodingBundle({ store, outDir: path.join(tmp, "export-after-rollback") });
   assert.ok(exported.manifest.counts.chats >= 2);
   assert.equal(store.readEvents(directChatId).events.length, 4);
+});
+
+test("Codex child events cannot finish or rebind a coordinator turn", async () => {
+  const sessions = [];
+  const deltas = [];
+  const driver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let emit;
+      return {
+        onMessage(fn) { emit = fn; return () => {}; },
+        close() {},
+        send(msg) {
+          if (msg.id == null) return;
+          queueMicrotask(() => {
+            emit({ id: msg.id, result: msg.method === "turn/start" ? { turnId: "main-turn" } : {} });
+            if (msg.method !== "turn/start") return;
+            queueMicrotask(() => {
+              emit({ method: "turn/started", params: { threadId: "worker", turn: { id: "child" } } });
+              emit({ method: "item/agentMessage/delta", params: { threadId: "worker", delta: "worker progress" } });
+              emit({ method: "item/completed", params: { threadId: "worker", item: { type: "agentMessage", id: "partial", text: "partial" } } });
+              emit({ method: "turn/completed", params: { threadId: "worker", turn: { id: "child", status: "completed" } } });
+              emit({ method: "error", params: { threadId: "another-worker", message: "child error" } });
+              emit({ method: "turn/completed", params: { threadId: "parent", turn: { id: "previous", status: "failed" } } });
+              emit({ method: "turn/completed", params: { threadId: "parent", text: "Coordinator finished", turn: { id: "main-turn", status: "completed" } } });
+            });
+          });
+        }
+      };
+    }
+  });
+  const result = await driver.runTurn({
+    chatId: "qa", threadId: "parent", cwd: process.cwd(), text: "review",
+    onSession: (id) => sessions.push(id), onDelta: ({delta}) => deltas.push(delta)
+  });
+  assert.equal(result.nativeSessionId, "parent");
+  assert.equal(result.text, "Coordinator finished");
+  assert.equal(deltas.join(""), "Coordinator finished");
+  assert.ok(!sessions.includes("worker"));
+  assert.deepEqual(result.assistantMessages.map(m => m.text), ["Coordinator finished"]);
+});
+
+test("startup repairs an accidentally adopted child only with same-chat parent evidence", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "coding-parent-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const codexHome = path.join(dataDir, "codex");
+  const sessions = path.join(codexHome, "sessions");
+  fs.mkdirSync(sessions, { recursive: true });
+  const parent = "01a2686a-4444-7777-8888-000000000001";
+  const child = "01a2686a-4444-7777-8888-000000000002";
+  const chatId = "chat_01a2686a-4444-7777-8888-000000000003";
+  const file = path.join(dataDir, "coding", "chats", chatId, "meta.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const link = (id, source, cwd) => {
+    const sourcePath = path.join(sessions, "rollout-test-" + id + ".jsonl");
+    fs.writeFileSync(sourcePath, JSON.stringify({ type: "session_meta", payload: { id, source, cwd } }));
+    return { sourceKind: "codex", role: "transcript_backfill", hostNodeId: "local", externalId: id, sourcePath };
+  };
+  const provenance = [
+    link(parent, "vscode", "/other"),
+    link(child, { subagent: { thread_spawn: { depth: 1, parent_thread_id: parent } } }, "/project")
+  ];
+  fs.writeFileSync(file, JSON.stringify({
+    chatId, provenance, executionState: "direct_owned", hostNodeId: "local",
+    executionBinding: { runner: "direct", provider: "codex", hostNodeId: "local", nativeSessionId: child },
+    metadata: { nativeSessionId: child }
+  }));
+  const read = async () => {
+    const store = new CodingStore({ dataDir, codexHome });
+    await store.ready;
+    try { return store.getChat(chatId).executionBinding.nativeSessionId; }
+    finally { await store.close(); }
+  };
+  assert.equal(await read(), child);
+  link(parent, "vscode", "/project");
+  assert.equal(await read(), parent);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).metadata.resumeCommand, "codex resume " + parent);
+  assert.equal(await read(), parent);
 });
 
 test("ClaudeDirectDriver bridges can_use_tool approvals, streams deltas, and captures claude --resume handle", async (t) => {
@@ -793,7 +934,7 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
       const emit = (m) => { for (const fn of listeners) fn(m); };
       return {
         send(msg) {
-          if (msg.id != null && !msg.method && msg.result) {
+          if (msg.id != null && !msg.method && (msg.result || msg.error)) {
             v2Responses.push(msg);
             return;
           }
@@ -814,7 +955,8 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
                 method: "item/fileChange/requestApproval",
                 params: { reason: "Edit app.js", changes: [{ path: "app.js", diff: "+export const v = 2;" }] }
               });
-              for (let i = 0; i < 20 && v2Responses.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+              emit({ jsonrpc: "2.0", id: 703, method: "unknown/request" });
+              for (let i = 0; i < 20 && v2Responses.length < 3; i++) await new Promise((r) => setTimeout(r, 10));
               emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_v2", turn: { status: "completed" } } });
             });
           }
@@ -837,6 +979,7 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
   assert.deepEqual(seenKinds, ["command", "file_change"]);
   assert.deepEqual(v2Responses.find((r) => r.id === 701)?.result, { decision: "accept" });
   assert.deepEqual(v2Responses.find((r) => r.id === 702)?.result, { decision: "decline" });
+  assert.equal(v2Responses.find((r) => r.id === 703)?.error.code, -32601);
 
   // 6. Codex v2 `error` notification AND `turn/completed` with `turn.status === "failed"` reject
   const failNotifCodex = new CodexDirectDriver({

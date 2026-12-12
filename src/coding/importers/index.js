@@ -24,6 +24,14 @@ export { importCursorSessions, scanCursorSource } from "./cursor.js";
 
 export const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"]);
 
+// A paired display reads the main's coding store. Walking local histories on
+// its HTTP thread builds an unused second store and can starve even /health.
+// Keep imports on standalone installations and on actual coding/fleet hosts.
+export function shouldAutoImportHistory({ paired, codingNode, fleetHost, enabled, disabled }) {
+  if (disabled || enabled === false) return false;
+  return enabled === true || !paired || codingNode || fleetHost;
+}
+
 export const IMPORTERS = Object.freeze({
   paseo: scanPaseoSource,
   codex: scanCodexSource,

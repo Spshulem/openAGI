@@ -31,6 +31,7 @@ struct SupervisorView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var navPath = NavigationPath()
+    @State private var completedDecisionID: String?
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
@@ -126,7 +127,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, search, requests
+        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
         var id: String { rawValue }
     }
 
@@ -498,6 +499,7 @@ struct SupervisorView: View {
                     card: card,
                     isBusy: inFlightCardIDs.contains(route.cardID),
                     showsTitle: true,
+                    actionCompleted: completedDecisionID == route.cardID,
                     onAct: { target, action in handleOrConfirmCardAction(target, action: action) },
                     onReplyInChat: { target in
                         focusCard(target.id)
@@ -740,6 +742,11 @@ struct SupervisorView: View {
             case .hosts:
                 ServerDiscoverySheet(server: model.credentials.server) { _ in
                     activeSheet = nil
+                }
+            case .morningBrief:
+                NavigationStack {
+                    MorningBriefSheet(client: model.client)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
                 }
             case .schedules:
                 NavigationStack {
@@ -1420,6 +1427,8 @@ struct SupervisorView: View {
             }
             .accessibilityIdentifier("supervisor-hosts-button")
 
+            Button("Morning Brief", systemImage: "sunrise") { activeSheet = .morningBrief }
+                .accessibilityIdentifier("supervisor-morning-brief-button")
             Button("Schedules", systemImage: "calendar.badge.clock") {
                 activeSheet = .schedules
             }
@@ -1533,7 +1542,7 @@ struct SupervisorView: View {
         var list: [TopBanner] = []
         let unreachable = loadError.map { state == nil || SupervisorFormat.isUnavailable($0) } ?? false
         if unreachable { list.append(.unreachable) }
-        if budgetStatus?.isExceeded == true { list.append(.budget) }
+        if budgetStatus?.isExceeded == true, modelSettings?.active.usesCodexPlan != true { list.append(.budget) }
         if let statusNote { list.append(statusNote.isAlert ? .statusAlert : .statusNote) }
         if !unreachable, let state {
             if SupervisorFormat.warning(state) != nil { list.append(.warning) }
@@ -1611,7 +1620,7 @@ struct SupervisorView: View {
                     }
                 }
             }
-            if showsBanner(.budget), let budget = budgetStatus, budget.isExceeded {
+            if showsBanner(.budget), modelSettings?.active.usesCodexPlan != true, let budget = budgetStatus, budget.isExceeded {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Image(systemName: "dollarsign.circle.fill")
@@ -1953,15 +1962,14 @@ struct SupervisorView: View {
         }
     }
 
-    @ViewBuilder
     private var modelActiveLabel: String {
         if isSwitchingModel { return "Switching…" }
-            switch modelSettings?.active.provider {
-            case "claude-cli": return "Claude CLI"
-            case "codex-cli": return "Codex CLI"
-            case "chatgpt": return "ChatGPT Plan"
-            case "anthropic": return modelSettings?.active.model ?? "Claude"
-            case "openai": return modelSettings?.active.model ?? "OpenAI"
+        switch modelSettings?.active.provider {
+        case "claude-cli": return "Claude CLI"
+        case "codex-cli": return modelSettings?.providers.codexCli?.available == true ? "Codex plan" : "Codex · Sign in on hub"
+        case "chatgpt": return "ChatGPT plan"
+        case "anthropic": return "Claude API"
+        case "openai": return "OpenAI API"
         default: return modelSettings?.active.model ?? "Model"
         }
     }
@@ -1978,9 +1986,9 @@ struct SupervisorView: View {
             }
             if modelSettings?.providers.codexCli?.available == true {
                 Button {
-                    Task { await selectModelPreference(preference: "codex-cli", codexCliModel: "gpt-6.2-sol") }
+                    Task { await selectModelPreference(preference: "codex-cli") }
                 } label: {
-                    modelMenuRow("Codex Account (Pass-Through)", selected: modelSettings?.active.provider == "codex-cli")
+                    modelMenuRow("Codex subscription", selected: modelSettings?.active.provider == "codex-cli")
                 }
             }
             if modelSettings?.providers.chatgpt?.signedIn == true {
@@ -2645,10 +2653,15 @@ struct SupervisorView: View {
             codexCliModel: codexCliModel
         )
         do {
-            modelSettings = try await model.client.updateModelSettings(update)
+            let saved = try await model.client.updateModelSettings(update)
+            modelSettings = saved
+            guard preference == "auto" || saved.active.provider == preference else {
+                showToast("The hub couldn’t switch providers. Check Model settings.", isError: true)
+                return
+            }
             statusNote = nil
             await model.refreshSupervisorReasoningEffort()
-            showToast("Switched model to \(modelSettings?.active.model ?? preference)")
+            showToast("Switched to \(saved.active.provider ?? preference) · \(saved.active.model ?? "Default")")
         } catch let error as DaemonError {
             statusNote = SupervisorFormat.failureNote(error)
             showToast(SupervisorFormat.failureNote(error).text, isError: true)
@@ -2762,7 +2775,7 @@ struct SupervisorView: View {
             return "Marked done"
         }
         if lowerOp == "reply" || lowerOp == "answer" {
-            return "Sent reply"
+            return "Sending reply…"
         }
         return "\(action.label)…"
     }
@@ -2773,6 +2786,7 @@ struct SupervisorView: View {
         // "Review N questions" is a local walkthrough, never a POST; item
         // answers go through fleetAnswerCardItems.
         guard !DecisionContract.walkthroughOps.contains(action.op.lowercased()) else { return false }
+        if completedDecisionID == card.id { completedDecisionID = nil }
         inFlightCardIDs.insert(card.id)
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
         withAnimation(.spring(duration: 0.22)) {
@@ -2814,6 +2828,7 @@ struct SupervisorView: View {
                 statusNote = note
                 showToast(note.text, isError: true)
             } else {
+                completedDecisionID = card.id
                 let undoKey = (result.status == "archived_session") ? (card.threadKey ?? card.threadKeys.first) : nil
                 showToast(note.text, isError: false, undoThreadKey: undoKey)
             }
@@ -2843,6 +2858,7 @@ struct SupervisorView: View {
                         optimisticallyDismissedCardIDs.remove(card.id)
                     }
                 }
+                if ok { completedDecisionID = card.id }
                 return ok
             }
             model.rollbackCardActed(rollback)
@@ -4073,7 +4089,9 @@ private struct ActiveSessionsSheet: View {
     }
 
     private var threads: [FleetThread] {
-        SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        let sorted = SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        let visits = Dictionary(uniqueKeysWithValues: model.recentThreadKeys.enumerated().map { ($1, $0) })
+        return sorted.sorted { (visits[$0.key] ?? Int.max) < (visits[$1.key] ?? Int.max) }
     }
 
     private var activeProject: FleetProjectGroup? {
@@ -6546,5 +6564,45 @@ private struct ChipButtonStyle: ButtonStyle {
             .padding(.vertical, 9)
             .contentShape(.rect)
             .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+private struct MorningBriefSheet: View {
+    let client: DaemonClient
+    @State private var brief: DaemonClient.DeliveredBrief?
+    @State private var loading = true
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        Group {
+            if loading { ProgressView("Loading morning brief…") }
+            else if failed {
+                VStack {
+                    Text("Couldn’t load Supervisor history.")
+                    Button("Try again") { attempt += 1 }
+                }
+            } else if let brief {
+                let date = Date(timeIntervalSince1970: brief.deliveredAt)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(Calendar.current.isDateInToday(date) ? "Delivered today" : "Latest available brief")
+                            .font(.headline)
+                        Text(date.formatted(date: .complete, time: .shortened)).foregroundStyle(.secondary)
+                        MarkdownContent(blocks: MarkdownParser.parse(brief.text)).textSelection(.enabled)
+                    }.padding()
+                }
+            } else {
+                Text("No delivered morning brief found in Supervisor history.").padding()
+            }
+        }
+        .navigationTitle("Morning Brief")
+        .task(id: attempt) {
+            loading = true
+            failed = false
+            do { brief = try await client.latestMorningBrief() }
+            catch { failed = true }
+            loading = false
+        }
     }
 }

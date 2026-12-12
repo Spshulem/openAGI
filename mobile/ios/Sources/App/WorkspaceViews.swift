@@ -93,6 +93,8 @@ struct ModelSettingsView: View {
     @AppStorage(WordOfModelPreference.defaultsKey) private var wordOfModelEnabled = WordOfModelPreference.defaultValue
     @State private var settings: ModelSettings?
     @State private var isLoading = false
+    @State private var confirmFallback = false
+    @State private var pendingFallback: ModelSettingsUpdate?
     @State private var showingDirectChat = false
     @State private var anthropicKey = ""
     @State private var openaiKey = ""
@@ -102,13 +104,13 @@ struct ModelSettingsView: View {
     @State private var status: (text: String, isError: Bool)?
 
     private var choices: [(id: String, label: String)] {
-        var list = [("auto", "Automatic"), ("anthropic", "Claude"), ("openai", "OpenAI"), ("chatgpt", "ChatGPT")]
+        var list = [("auto", "Automatic"), ("anthropic", "Claude API"), ("openai", "OpenAI API"), ("chatgpt", "ChatGPT plan")]
         if !model.isOnPhone {
             if settings?.providers.claudeCli?.available == true {
                 list.append(("claude-cli", "Claude Account (Pass-Through)"))
             }
             if settings?.providers.codexCli?.available == true {
-                list.append(("codex-cli", "Codex Account (Pass-Through)"))
+                list.append(("codex-cli", "Codex subscription"))
             }
         }
         if model.isOnPhone { list.append(("on-device", "Apple Intelligence")) }
@@ -129,6 +131,31 @@ struct ModelSettingsView: View {
                     .accessibilityIdentifier("model-provider")
                     LabeledContent("Now answering", value: activeLabel(settings))
                         .accessibilityIdentifier("model-active")
+                    if settings.active.usesCodexPlan, let fallbacks = settings.active.fallbacks {
+                        LabeledContent("Fallback", value: fallbacks.isEmpty ? "Off" : fallbacks.joined(separator: ", "))
+                        if settings.preference == settings.active.provider {
+                            Menu("Change API fallback") {
+                                Button("Off") { Task { await save(ModelSettingsUpdate(preference: settings.preference, apiFallback: "none")) } }
+                                ForEach(["openai", "anthropic"], id: \.self) { provider in
+                                    Button(provider == "openai" ? "OpenAI API" : "Claude API") {
+                                        pendingFallback = ModelSettingsUpdate(preference: settings.preference, apiFallback: provider)
+                                        confirmFallback = true
+                                    }
+                                    .disabled(!(provider == "openai" ? settings.providers.openai.configured : settings.providers.anthropic.configured))
+                                }
+                            }
+                            .alert("Allow paid API fallback?", isPresented: $confirmFallback, presenting: pendingFallback) { update in
+                                Button("Allow paid fallback") { Task { await save(update) } }
+                                Button("Cancel", role: .cancel) {}
+                            } message: { update in
+                                Text("If your plan can’t answer, the hub may send the request to the \(update.apiFallback == "openai" ? "OpenAI" : "Claude") API and charge your API account. You can turn this off here.")
+                            }
+                        }
+                    }
+                    if !model.isOnPhone, settings.providers.codexCli?.available != true {
+                        Text("To use your Codex subscription, install Codex on the OpenAGI hub and run ‘codex login’ with ChatGPT there.")
+                            .font(Theme.Typography.caption)
+                    }
                     NavigationLink {
                         BudgetSettingsView()
                     } label: {
@@ -220,7 +247,7 @@ struct ModelSettingsView: View {
                         }
                         if let codexCli = settings.providers.codexCli, codexCli.available {
                             LabeledContent("Codex Account", value: codexCli.model ?? "gpt-6.2-sol")
-                            Button("Use Codex Account (Pass-Through)") {
+                            Button("Use Codex subscription") {
                                 Task { await save(ModelSettingsUpdate(preference: "codex-cli")) }
                             }
                         }
@@ -307,11 +334,11 @@ struct ModelSettingsView: View {
     private func activeLabel(_ settings: ModelSettings) -> String {
         let name: String
         switch settings.active.provider {
-        case "anthropic": name = "Claude"
+        case "anthropic": name = "Claude API"
         case "claude-cli": name = "Claude Account"
-        case "openai": name = "OpenAI"
-        case "codex-cli": name = "Codex Account"
-        case "chatgpt": name = "ChatGPT"
+        case "openai": name = "OpenAI API"
+        case "codex-cli": name = settings.hasUsableCloudModel ? "Codex subscription" : "Codex · Sign in on hub"
+        case "chatgpt": name = "ChatGPT plan"
         case "on-device": return "This iPhone's model"
         case "none", nil: return "No model set up"
         default: name = settings.active.provider ?? "Model"
@@ -338,7 +365,16 @@ struct ModelSettingsView: View {
         isWorking = true
         defer { isWorking = false }
         do {
-            settings = try await model.client.updateModelSettings(update)
+            let saved = try await model.client.updateModelSettings(update)
+            settings = saved
+            if let choice = update.preference, choice != "auto", saved.active.provider != choice {
+                status = ("The hub couldn’t switch providers. Still using \(activeLabel(saved)).", true)
+                return false
+            }
+            if let fallback = update.apiFallback, saved.active.fallbacks != (fallback == "none" ? [] : [fallback]) {
+                status = ("The hub did not confirm the fallback change.", true)
+                return false
+            }
             status = ("Saved.", false)
             return true
         } catch {
@@ -354,7 +390,7 @@ struct ModelSettingsView: View {
         do {
             let result = try await model.client.testModel()
             status = result.ok
-                ? ("Works. \(result.model ?? "The model") answered.", false)
+                ? ("\(result.provider ?? "Model") · \(result.model ?? "Default") answered.", false)
                 : (result.message ?? "The model didn't answer.", true)
         } catch {
             status = (ModelSettingsErrorCopy.message(for: error), true)
@@ -366,6 +402,7 @@ enum ModelSettingsErrorCopy {
     static func message(for error: Error) -> String {
         guard let error = error as? DaemonError else { return "Couldn't reach your agent. Check its connection, then retry." }
         switch error {
+        case .server(400, let message?): return message
         case .notFound:
             return "Your server needs an OpenAGI update to load and select models here. Update the main server, then retry. Your pairing is saved."
         case .mainConnection(let issue): return issue.message

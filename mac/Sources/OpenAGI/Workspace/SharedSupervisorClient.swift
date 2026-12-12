@@ -1413,6 +1413,7 @@ private struct ModelSettingsResponse: Decodable {
   struct Active: Decodable {
     let provider: String?
     let model: String?
+    let fallbacks: [String]?
   }
   struct KeyProvider: Decodable {
     let configured: Bool
@@ -1634,7 +1635,15 @@ struct MacBudgetStatus: Decodable, Equatable, Sendable {
 final class SharedSupervisorClient: ObservableObject {
   static let shared = SharedSupervisorClient()
 
-  @Published private(set) var messages: [SyncedSupervisorMessage] = []
+  @Published private(set) var messages: [SyncedSupervisorMessage] = [] {
+    didSet {
+      cachedThreadIndex = SupervisorThreadIndex(messages: messages)
+    }
+  }
+  private(set) var cachedThreadIndex: SupervisorThreadIndex = SupervisorThreadIndex(messages: [])
+  var threadIndex: SupervisorThreadIndex { cachedThreadIndex }
+  private var streamPendingText: String? = nil
+  private var streamFlushTask: Task<Void, Never>? = nil
   @Published private(set) var hasMoreMessages = false
   @Published private(set) var loadingEarlierMessages = false
   private var messageFetchLimit = 30
@@ -1693,10 +1702,7 @@ final class SharedSupervisorClient: ObservableObject {
   private var uploadRetryDelay: UInt64 = 2
   /// Where the "while a reply is running" preference is kept (tray menu).
   private let preferences: UserDefaults
-  static let parallelDefaultKey = "supervisor.parallelDefault"
-  var parallelDefault: Bool {
-    preferences.object(forKey: Self.parallelDefaultKey) as? Bool ?? true
-  }
+
   var busySendBehavior: BusySendBehavior { BusySendBehavior.stored(in: preferences) }
   var isBusy: Bool { isSending || !queue.isEmpty || hubRunning != nil || !outstandingRequestIds.isEmpty }
   /// Turns main is still running whose reply stream this Mac lost (it
@@ -1710,6 +1716,7 @@ final class SharedSupervisorClient: ObservableObject {
   /// newest history page: the per-turn status reads them whichever device
   /// sent the turn and whether or not this Mac is streaming it.
   @Published private(set) var hubTurns: [HubTurnProgress] = []
+  @Published private var localRelayRefused = false
   /// Whether main answered the last history read.
   @Published private(set) var hubLink: HubLink = .reachable(lastSync: nil)
   private var turnPoll: Task<Void, Never>?
@@ -1728,6 +1735,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var liveTurnSteps: [SupervisorLiveStep] = []
   @Published private(set) var activeModelId: String? = nil
   @Published private(set) var activeProvider: String? = nil
+  @Published private(set) var modelFallbacks: [String]? = nil
   @Published private(set) var modelPreference: String = "auto"
   @Published private(set) var claudeCliAvailable = false
   @Published private(set) var claudeCliInstalled = false
@@ -1752,13 +1760,22 @@ final class SharedSupervisorClient: ObservableObject {
   private var lastBudgetRefreshAt: Date? = nil
   @Published private(set) var lastError: String? = nil
 
+  var usesCodexPlan: Bool {
+    activeProvider == "codex-cli" || activeProvider == "chatgpt"
+  }
+
   var activeModelLabel: String {
     let base = MacModelOption.displayName(for: activeModelId)
     switch activeProvider {
     case "claude-cli":
       return activeModelId == nil ? "Claude Code CLI" : "Claude CLI · \(base)"
     case "codex-cli":
-      return activeModelId == nil ? "Codex CLI" : "Codex CLI · \(base)"
+      guard codexCliAvailable else { return "Codex · Sign in on hub" }
+      return activeModelId == nil ? "Codex plan" : "Codex plan · \(base)"
+    case "openai":
+      return "OpenAI API · \(base)"
+    case "anthropic":
+      return "Claude API · \(base)"
     case "chatgpt":
       return activeModelId == nil ? "ChatGPT Plan" : "ChatGPT · \(base)"
     case "local":
@@ -1933,8 +1950,8 @@ final class SharedSupervisorClient: ObservableObject {
       }
       hubQueueAvailable = true
     }
-    hubRunning = snapshot.running
-    hubParallelRunning = snapshot.parallelRunning
+    if hubRunning != snapshot.running { hubRunning = snapshot.running }
+    if hubParallelRunning != snapshot.parallelRunning { hubParallelRunning = snapshot.parallelRunning }
     // Every waiting message keeps its controls here, including this Mac's
     // own streamed send that the hub queued behind another turn.
     queue.mirror(snapshot, payload: { _ in SupervisorQueuedPayload(focusedCardId: nil, attachments: []) }, skip: removeAfterUpload)
@@ -1953,11 +1970,13 @@ final class SharedSupervisorClient: ObservableObject {
     uploadTask = Task { [weak self] in
       await self?.removeAfterUploads()
       while let self, let next = self.queue.nextUpload {
-        var body: [String: Any] = ["text": next.text, "requestId": next.requestID, "from": "mac-supervisor"]
+        var body: [String: Any] = ["text": next.text, "requestId": next.requestID, "from": "mac-supervisor", "parallel": false]
         if let card = next.payload.focusedCardId, card.range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil {
           body["focusedCardId"] = card
         }
         if !next.payload.attachments.isEmpty { body["attachments"] = next.payload.attachments.map(\.agentHostPayload) }
+        if let parent = next.payload.replyToMessageId { body["replyToMessageId"] = parent }
+        if let root = next.payload.threadRootId { body["threadRootId"] = root }
         if next.origin?.sendNext == true { body["next"] = true }
         self.uploadingRequestID = next.requestID
         // An earlier try that got no answer stays uncertain until the hub
@@ -2256,7 +2275,7 @@ final class SharedSupervisorClient: ObservableObject {
     Task {
       defer {
         isSending = false
-        streamingReplyText = nil
+        clearCoalescedStreamText()
         progressStage = nil
         liveTurnSteps = []
       }
@@ -2466,6 +2485,7 @@ final class SharedSupervisorClient: ObservableObject {
   private func applyModelSettings(_ decoded: ModelSettingsResponse) {
     modelPreference = decoded.preference ?? "auto"
     activeProvider = decoded.active?.provider
+    modelFallbacks = decoded.active?.fallbacks
     activeModelId = decoded.active?.model
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
     claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
@@ -2506,8 +2526,10 @@ final class SharedSupervisorClient: ObservableObject {
       try AppState.ensureOK(response, data)
       let decoded = try JSONDecoder().decode(ModelSettingsResponse.self, from: data)
       applyModelSettings(decoded)
-      if activeProvider == nil { activeProvider = preference }
-      if activeModelId == nil, let modelId { activeModelId = modelId }
+      guard preference == "auto" || activeProvider == preference else {
+        lastError = "The hub couldn’t switch providers. Still using \(activeModelLabel)."
+        return
+      }
       lastError = nil
       await refreshReasoningEffort()
     } catch {
@@ -2829,11 +2851,140 @@ final class SharedSupervisorClient: ObservableObject {
   /// Client/validation 4xx responses prove the hub answered and must never
   /// mark the Supervisor unreachable.
   nonisolated static func shouldMarkHubUnreachable(for error: Error) -> Bool {
+    if error is CancellationError || error is DecodingError { return false }
     let nsError = error as NSError
+    if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return false }
     if nsError.domain == "OpenAGI", (400..<500).contains(nsError.code) {
       return false
     }
     return true
+  }
+
+  nonisolated static func isLocalRelayRefusal(_ error: Error, baseURL: URL) -> Bool {
+    let failure = error as NSError
+    return baseURL.host == "127.0.0.1" && failure.domain == NSURLErrorDomain
+      && failure.code == NSURLErrorCannotConnectToHost
+  }
+
+  private func historyReadFailed(_ error: Error) {
+    guard Self.shouldMarkHubUnreachable(for: error) else { return }
+    let refused = Self.isLocalRelayRefusal(error, baseURL: baseURL)
+    if localRelayRefused != refused { localRelayRefused = refused }
+    if case let .reachable(lastSync) = hubLink {
+      hubLink = .unreachable(since: Date(), lastSync: lastSync)
+    }
+    pollWhileTurnsRun()
+  }
+
+  private func markHubReachable() {
+    if localRelayRefused { localRelayRefused = false }
+    if case .reachable(let lastSync) = hubLink, lastSync != nil {
+      return
+    }
+    hubLink = .reachable(lastSync: Date())
+  }
+
+  /// Batch-loads earlier transcript pages off the UI render path until a message
+  /// matching `messageId` is found (or `maxPages` reached), publishing to
+  /// `messages` ONCE instead of firing up to 8 full-window SwiftUI re-renders.
+  func loadMessagesUntil(matching messageId: String, maxPages: Int = 8) async -> SyncedSupervisorMessage? {
+    let target = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !target.isEmpty else { return nil }
+    func matchIn(_ list: [SyncedSupervisorMessage]) -> SyncedSupervisorMessage? {
+      if let exact = list.first(where: { $0.id == target }) { return exact }
+      return list.first(where: { $0.requestId == target })
+    }
+    if let existing = matchIn(messages) { return existing }
+    while loadingEarlierMessages {
+      do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return nil }
+    }
+    if let existing = matchIn(messages) { return existing }
+    guard hasMoreMessages, !Task.isCancelled else { return nil }
+    loadingEarlierMessages = true
+    defer { loadingEarlierMessages = false }
+
+    var accumulated: [SyncedSupervisorMessage] = []
+    var seenIds = Set(messages.map(\.id))
+    var cursor = olderCursor ?? messages.first?.id
+    var pages = 0
+    var found: SyncedSupervisorMessage? = nil
+
+    while pages < maxPages, let currentCursor = cursor, !currentCursor.isEmpty {
+      let encodedCursor = currentCursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? currentCursor
+      var req = URLRequest(url: AppState.buildURL(
+        base: baseURL,
+        path: "/conversations/supervisor/messages?before=\(encodedCursor)&limit=50"))
+      authed(&req)
+      req.timeoutInterval = 12
+      do {
+        let (data, response) = try await session.data(for: req)
+        try AppState.ensureOK(response, data)
+        let decoded = try await Task.detached(priority: .userInitiated) {
+          let parsed = try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+          // Pre-warm Markdown AST cache off the main thread before publishing.
+          for m in parsed.messages where m.role != "user" {
+            _ = WorkspaceMarkdownParser.parse(m.text)
+          }
+          return parsed
+        }.value
+        markHubReachable()
+        let fresh = decoded.messages.filter { seenIds.insert($0.id).inserted }
+        if !fresh.isEmpty {
+          accumulated = fresh + accumulated
+        }
+        cursor = decoded.nextBefore
+        pages += 1
+        if let hit = matchIn(fresh) {
+          found = hit
+          break
+        }
+        if fresh.isEmpty { break }
+      } catch {
+        if !Task.isCancelled { historyReadFailed(error) }
+        break
+      }
+    }
+
+    if !accumulated.isEmpty {
+      messages = accumulated + messages
+      hasLoadedOlderPages = true
+    }
+    olderCursor = cursor
+    let nextHasMore = (cursor != nil)
+    if hasMoreMessages != nextHasMore { hasMoreMessages = nextHasMore }
+    return found ?? matchIn(messages)
+  }
+
+  private func scheduleCoalescedStreamPublish(_ nextText: String) {
+    streamPendingText = nextText
+    if streamFlushTask != nil { return }
+    streamFlushTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 80_000_000)
+      guard let self else { return }
+      self.streamFlushTask = nil
+      if let pending = self.streamPendingText, self.streamingReplyText != pending {
+        self.streamingReplyText = pending
+      }
+    }
+  }
+
+  private func flushCoalescedStreamText(_ finalText: String? = nil) {
+    streamFlushTask?.cancel()
+    streamFlushTask = nil
+    if let finalText {
+      streamPendingText = finalText
+      if streamingReplyText != finalText { streamingReplyText = finalText }
+    } else if let pending = streamPendingText, streamingReplyText != pending {
+      streamingReplyText = pending
+    }
+    streamPendingText = nil
+  }
+
+  private func clearCoalescedStreamText() {
+    streamFlushTask?.cancel()
+    streamFlushTask = nil
+    streamPendingText = nil
+    if streamingReplyText != nil { streamingReplyText = nil }
   }
 
   func loadEarlierMessages() async {
@@ -2854,7 +3005,11 @@ final class SharedSupervisorClient: ObservableObject {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       let decoded = try await Task.detached(priority: .userInitiated) {
-        try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+        let parsed = try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
+        for m in parsed.messages where m.role != "user" {
+          _ = WorkspaceMarkdownParser.parse(m.text)
+        }
+        return parsed
       }.value
       let existingIds = Set(messages.map(\.id))
       let older = decoded.messages.filter { !existingIds.contains($0.id) }
@@ -2863,14 +3018,12 @@ final class SharedSupervisorClient: ObservableObject {
         hasLoadedOlderPages = true
       }
       olderCursor = decoded.nextBefore
-      hasMoreMessages = (decoded.nextBefore != nil)
-      hubLink = .reachable(lastSync: Date())
+      let nextHasMore = (decoded.nextBefore != nil)
+      if hasMoreMessages != nextHasMore { hasMoreMessages = nextHasMore }
+      markHubReachable()
       if lastError != nil { lastError = nil }
     } catch {
-      if Self.shouldMarkHubUnreachable(for: error) {
-        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-        pollWhileTurnsRun()
-      }
+      historyReadFailed(error)
     }
   }
 
@@ -2915,7 +3068,7 @@ final class SharedSupervisorClient: ObservableObject {
       if hubTurns != nextTurns {
         hubTurns = nextTurns
       }
-      hubLink = .reachable(lastSync: Date())
+      markHubReachable()
       settleOutstanding(decoded)
       pollWhileTurnsRun()
       // A main without a hub queue: messages restored after a relaunch (or
@@ -2925,12 +3078,7 @@ final class SharedSupervisorClient: ObservableObject {
     } catch {
       // Keep cached transcript cleanly when daemon is restarting, and say
       // main is out of reach only on transport / 5xx failures (never 4xx).
-      if Self.shouldMarkHubUnreachable(for: error) {
-        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-        // Retry while main is out of reach, idle conversation included: the
-        // poller's own guard covers "unreachable", so "retrying" is true.
-        pollWhileTurnsRun()
-      }
+      historyReadFailed(error)
     }
   }
 
@@ -2989,7 +3137,11 @@ final class SharedSupervisorClient: ObservableObject {
 
   /// The line under the conversation: where the current turn stands.
   func turnStatus(now: Date = Date()) -> SupervisorTurnStatus {
-    SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+    var status = SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+    if hubUnreachable && localRelayRefused {
+      status.headline = "Reconnecting to OpenAGI on this Mac…"
+    }
+    return status
   }
 
   /// What the queued messages wait behind, for the queue's header.
@@ -3101,7 +3253,7 @@ final class SharedSupervisorClient: ObservableObject {
     isSending = true
     defer {
       isSending = false
-      streamingReplyText = nil
+      clearCoalescedStreamText()
       progressStage = nil
     }
     let ok = await sendKeepingPending(
@@ -3259,7 +3411,7 @@ final class SharedSupervisorClient: ObservableObject {
     let previousAssistantIds = Set(messages.filter { $0.role == "assistant" }.map(\.id))
     replyBaselineIds = previousAssistantIds
     lastError = nil
-    streamingReplyText = nil
+    clearCoalescedStreamText()
     progressStage = "queued"
     liveTurnSteps = []
 
@@ -3311,6 +3463,7 @@ final class SharedSupervisorClient: ObservableObject {
             attachments: attachments,
             includeThread: attempt.includeThread,
             includeFocusedCard: attempt.includeFocusedCard,
+            parallel: attempt.includeRequestId ? false : nil,
             replyToMessageId: replyToMessageId,
             threadRootId: threadRootId,
             includeReplyMeta: attempt.includeReplyMeta
@@ -3503,19 +3656,23 @@ final class SharedSupervisorClient: ObservableObject {
         }
       case "delta":
         if hubUnreachable {
-          hubLink = .reachable(lastSync: Date())
+          markHubReachable()
         }
         if let delta = try? JSONDecoder().decode(SupervisorStreamDelta.self, from: data),
            !delta.text.isEmpty {
-          streamingReplyText = delta.reset == true ? delta.text : (streamingReplyText ?? "") + delta.text
+          let base = streamPendingText ?? streamingReplyText ?? ""
+          let next = delta.reset == true ? delta.text : base + delta.text
+          scheduleCoalescedStreamPublish(next)
         }
       case "final":
         if hubUnreachable {
-          hubLink = .reachable(lastSync: Date())
+          markHubReachable()
         }
         let decoded = try? JSONDecoder().decode(AppState.MessageReply.self, from: data)
         if let reply = decoded?.reply, !reply.isEmpty {
-          streamingReplyText = reply
+          flushCoalescedStreamText(reply)
+        } else {
+          flushCoalescedStreamText(nil)
         }
         return decoded?.reply ?? streamingReplyText
       case "failure":

@@ -30,7 +30,6 @@ struct SupervisorQueueTray: View {
     let autoCollapse = Self.shouldDefaultCollapsed(queuedCount: items.count)
     let isEditing = supervisor.queue.editingID != nil
     let isCollapsed = !isEditing && (userExpandedOverride.map { !$0 } ?? autoCollapse)
-    let hasRunnableParallel = supervisor.hubQueueAvailable && items.contains { supervisor.canRunQueuedInParallel(id: $0.id) }
 
     VStack(alignment: .leading, spacing: 6) {
       if !parallelItems.isEmpty {
@@ -38,7 +37,7 @@ struct SupervisorQueueTray: View {
       }
       if !items.isEmpty {
         if autoCollapse && isCollapsed {
-          collapsedSummaryBar(items: items, hasRunnableParallel: hasRunnableParallel)
+          collapsedSummaryBar(items: items)
         } else {
           HStack(spacing: 8) {
             Text(supervisor.queue.isWaitingOnEdit ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
@@ -46,14 +45,6 @@ struct SupervisorQueueTray: View {
               .foregroundStyle(appearance.muted)
               .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
-            if autoCollapse && hasRunnableParallel {
-              Button("Run all parallel") {
-                Task { await supervisor.runAllQueuedInParallel() }
-              }
-              .buttonStyle(.borderless)
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(appearance.accent)
-            }
             if autoCollapse && !isEditing {
               Button {
                 withAnimation(.easeInOut(duration: 0.15)) {
@@ -126,7 +117,7 @@ struct SupervisorQueueTray: View {
     }
   }
 
-  private func collapsedSummaryBar(items: [QueuedSupervisorTurn], hasRunnableParallel: Bool) -> some View {
+  private func collapsedSummaryBar(items: [QueuedSupervisorTurn]) -> some View {
     let nextPreview = items.first?.text
       .replacingOccurrences(of: "\n", with: " ")
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -146,19 +137,6 @@ struct SupervisorQueueTray: View {
           .truncationMode(.tail)
       }
       Spacer(minLength: 4)
-      if hasRunnableParallel {
-        Button {
-          Task { await supervisor.runAllQueuedInParallel() }
-        } label: {
-          Text("Run all parallel")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(appearance.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(appearance.accentSoft, in: Capsule())
-        }
-        .buttonStyle(.plain)
-      }
       Button {
         withAnimation(.easeInOut(duration: 0.15)) {
           userExpandedOverride = true
@@ -297,19 +275,6 @@ struct SupervisorQueueTray: View {
           .foregroundStyle(WorkspaceTheme.live)
           .disabled(supervisor.queue.editingID != nil || item.origin?.heldBy != nil)
           .help("Edit this queued message. Saving doesn't send it.")
-        if supervisor.hubQueueAvailable {
-          Button {
-            Task { await supervisor.runQueuedInParallel(id: item.id) }
-          } label: {
-            Label("Parallel", systemImage: "arrow.triangle.branch")
-              .labelStyle(.titleAndIcon)
-              .font(.caption2.weight(.medium))
-          }
-          .buttonStyle(.borderless)
-          .foregroundStyle(supervisor.canRunQueuedInParallel(id: item.id) ? WorkspaceTheme.live : WorkspaceTheme.muted)
-          .disabled(!supervisor.canRunQueuedInParallel(id: item.id))
-          .help("Start this message in a parallel background lane without interrupting the current reply.")
-        }
         sendNowButton(item, enabled: canSendNow, isFirst: isFirst)
         Button { supervisor.removeQueued(id: item.id) } label: {
           Image(systemName: "xmark")

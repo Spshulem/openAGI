@@ -149,9 +149,31 @@ final class AppState: ObservableObject {
 
   // MARK: — Auth
 
+  // Cached .env token keyed by file modification date so SwiftUI body passes
+  // (e.g. mediaAuthContext) never execute synchronous mkdir + file reads on
+  // every render frame.
+  private var cachedEnvToken: String? = nil
+  private var cachedEnvTokenModDate: Date? = nil
+  private var cachedEnvTokenCheckedAt: Date? = nil
+
   func authToken() -> String? {
     if let env = ProcessInfo.processInfo.environment["OPENAGI_AUTH_TOKEN"], !env.isEmpty { return env }
-    return Self.readEnvFile()["OPENAGI_AUTH_TOKEN"]
+    let now = Date()
+    if let checkedAt = cachedEnvTokenCheckedAt, now.timeIntervalSince(checkedAt) < 2.0 {
+      return cachedEnvToken
+    }
+    cachedEnvTokenCheckedAt = now
+    let envURL = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".openagi", isDirectory: true)
+      .appendingPathComponent(".env")
+    let modDate = (try? FileManager.default.attributesOfItem(atPath: envURL.path)[.modificationDate]) as? Date
+    if modDate != nil && modDate == cachedEnvTokenModDate {
+      return cachedEnvToken
+    }
+    let token = Self.readEnvFile()["OPENAGI_AUTH_TOKEN"]
+    cachedEnvToken = token
+    cachedEnvTokenModDate = modDate
+    return token
   }
 
   func voiceConnection() throws -> VoiceConnection {
@@ -218,7 +240,15 @@ final class AppState: ObservableObject {
     return !defaults.bool(forKey: WorkspaceOnboardingViewModel.completedDefaultsKey)
   }
 
-  private func pollOnce() async {
+  private var checkingHealth = false
+  private var refreshingDetails = false
+
+  private func pollHealth() async -> Bool {
+    // Both SSE and the timer ask for a refresh. One slow request must count
+    // as one failure, even if multiple events arrive while it is outstanding.
+    guard !checkingHealth else { return false }
+    checkingHealth = true
+    defer { checkingHealth = false }
     // Always probe /health on its own so we can distinguish "daemon is dead"
     // from "daemon is up but /audit is throwing".
     do {
@@ -232,10 +262,13 @@ final class AppState: ObservableObject {
       // interval, so a wedge shows up on the next tick; local /health answers
       // in ~0.3s, so the headroom is ~13x.
       let h: HealthResponse = try await get("/health", timeout: 4)
+      guard h.ok == true else { throw URLError(.badServerResponse) }
       let recoveredFromOutage = consecutiveFailures > 0
-      status = computeStatus(h)
-      reachability = .serving
-      daemonManagedExternally = await DaemonController.shared.listenerOwnership() == .external
+      let nextStatus = computeStatus(h)
+      if status != nextStatus { status = nextStatus }
+      if reachability != .serving { reachability = .serving }
+      let nextExternal = await DaemonController.shared.listenerOwnership() == .external
+      if daemonManagedExternally != nextExternal { daemonManagedExternally = nextExternal }
       // The native model is optional and stays behind the owner-authenticated
       // loopback bridge already used by the iPhone app.
       if let token = authToken(), !token.isEmpty {
@@ -243,12 +276,19 @@ final class AppState: ObservableObject {
         await DeviceModelBridge.shared.connect(port: 43210, ownerToken: token,
           backend: OnDeviceModelStatus.backend(), availability: availability.availabilityName)
       }
-      providerName = h.status?.agentHost?.provider ?? "—"
-      providerConfigured = h.status?.agentHost?.providerConfigured
-      memoryShort = h.status?.memory?.short ?? 0
-      memoryMedium = h.status?.memory?.medium ?? 0
-      memoryLong = h.status?.memory?.long ?? 0
-      lastError = nil
+      let nextProviderName = h.status?.agentHost?.provider ?? "—"
+      if providerName != nextProviderName { providerName = nextProviderName }
+      let nextProviderConfigured = h.status?.agentHost?.providerConfigured
+      if providerConfigured != nextProviderConfigured {
+        providerConfigured = h.status?.agentHost?.providerConfigured
+      }
+      let nextShort = h.status?.memory?.short ?? 0
+      if memoryShort != nextShort { memoryShort = nextShort }
+      let nextMedium = h.status?.memory?.medium ?? 0
+      if memoryMedium != nextMedium { memoryMedium = nextMedium }
+      let nextLong = h.status?.memory?.long ?? 0
+      if memoryLong != nextLong { memoryLong = nextLong }
+      if lastError != nil { lastError = nil }
       consecutiveFailures = 0
       // First successful /health of the launch — now, and not before, the
       // daemon is definitely up and serving. The collapsed pill's badge counts
@@ -277,9 +317,19 @@ final class AppState: ObservableObject {
         offeredSetupThisLaunch = true
         notify(title: "Connect a model to OpenAGI", body: "Continue with ChatGPT, use an API key, or choose Apple Intelligence or a local model.", path: "/setup")
       }
+      return true
     } catch {
-      status = .down
+      // Authenticated status includes the session inventory. An overloaded
+      // inventory or a decoding error is not evidence of a dead HTTP server.
+      let alive = await DaemonController.shared.probeHealth()
       lastError = "/health: \(error.localizedDescription)"
+      if alive {
+        consecutiveFailures = 0
+        status = .degraded
+        reachability = .serving
+        return false
+      }
+      status = .down
       consecutiveFailures += 1
       // Alive and holding the port, or actually gone? See DaemonReachability —
       // the tray says different things and offers different actions for each.
@@ -297,8 +347,7 @@ final class AppState: ObservableObject {
       if consecutiveFailures == 3 {
         notify(title: "OpenAGI offline", body: lastError ?? "Daemon stopped responding.", path: "/")
       }
-      // Auto-recover: once /health has failed 3+ consecutive polls (~15s at the
-      // 5s poll interval) the daemon is not coming back on its own. Restart it,
+      // Auto-recover after 3 consecutive failed status AND liveness checks,
       // at most once a minute so a fundamentally broken daemon (port conflict,
       // missing entitlement) doesn't get respawned in a tight loop.
       //
@@ -322,8 +371,16 @@ final class AppState: ObservableObject {
         // still refuses to terminate externally managed listeners.
         DaemonController.shared.restart(force: true)
       }
-      return
+      return false
     }
+  }
+
+  private func pollOnce() async {
+    // A slow /audit should neither block health checks nor pile up more
+    // dashboard requests behind the one already in progress.
+    guard await pollHealth(), !refreshingDetails else { return }
+    refreshingDetails = true
+    defer { refreshingDetails = false }
 
     // Sub-fetches: any of these can fail (e.g. dashboard render bug, FTS db
     // contention) without meaning the daemon is offline. Capture the error
@@ -1087,7 +1144,8 @@ final class AppState: ObservableObject {
     var req = URLRequest(url: Self.buildURL(base: baseURL, path: path))
     if let timeout { req.timeoutInterval = timeout }
     if let token = authToken() { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let session = path == "/health" ? DaemonController.healthSession : URLSession.shared
+    let (data, resp) = try await session.data(for: req)
     try Self.ensureOK(resp, data)
     return try JSONDecoder().decode(T.self, from: data)
   }

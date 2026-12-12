@@ -295,6 +295,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     }
 
     public let id: String
+    public let threadRootId: String?
     public let role: Role
     public let text: String
     public let at: Date
@@ -323,10 +324,11 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         return text.localizedCaseInsensitiveContains("daily budget")
     }
 
-    public init(id: String, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
+    public init(id: String, threadRootId: String? = nil, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
                 attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
                 errorCode: String? = nil, tools: [ConversationTool]? = nil,
                 dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil) {
+        self.threadRootId = threadRootId
         self.id = id
         self.role = role
         self.text = text
@@ -343,11 +345,12 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
+        case id, threadRootId, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        threadRootId = try? c.decodeIfPresent(String.self, forKey: .threadRootId)
         id = try c.decode(String.self, forKey: .id)
         role = try c.decode(Role.self, forKey: .role)
         text = try c.decode(String.self, forKey: .text)

@@ -59,6 +59,31 @@ test("coding:* sessions support native GET/POST session settings without Paseo e
   assert.equal(stored.executionBinding.model, "claude-opus-5-5");
   assert.equal(stored.executionBinding.effort, "high");
   assert.equal(stored.executionBinding.modeId, "full-access");
+  const speed = { serviceTier: "ultrafast", confirmed: true, reasoningEffort: "xhigh" };
+  assert.equal((await sup.updatePaseoSessionSettings(key, speed)).status, "unsupported");
+  assert.equal(codingStore.getChat(chat.chatId).executionBinding.effort, "high");
+  await codingStore.appendEvent(chat.chatId, { type: "message", role: "user", text: "Keep the Sales QA context" });
+  const move = () => sup.switchPaseoProvider(key, { preferredProviders: ["codex"] });
+  assert.equal((await sup.switchPaseoProvider(key)).ok, false);
+  sup.runtime.codingChatQueue = { list: () => [{ status: "dispatching" }] };
+  assert.equal((await move()).status, "busy");
+  sup.runtime.codingChatQueue = { list: () => [] };
+  assert.equal((await move()).status, "prepared");
+  const moved = codingStore.getChat(chat.chatId);
+  assert.equal(moved.provider, "codex");
+  assert.equal(moved.executionBinding.nativeSessionId, null);
+  assert.equal(moved.executionBinding.modeId, stored.executionBinding.modeId);
+  assert.match(moved.executionBinding.handoffBrief, /Sales QA context/);
+  assert.equal((await move()).status, "unchanged");
+  const { targetFingerprint } = (await sup.paseoSessionSettings(key)).settings;
+  const applied = await sup.updatePaseoSessionSettings(key, { ...speed, targetFingerprint });
+  assert.equal(applied.settings.current.serviceTier, "ultrafast");
+  assert.equal(applied.settings.current.reasoningEffort, "xhigh");
+  assert.equal((await sup.updatePaseoSessionSettings(key, { ...speed, serviceTier: "priority", targetFingerprint })).status, "stale-target");
+  sup.runtime.codingDirectRunner = { status: () => ({ activeTurnChatIds: [chat.chatId] }) };
+  assert.equal((await sup.updatePaseoSessionSettings(key, speed)).status, "busy");
+  sup.runtime.codingDirectRunner.approvalStore = { list: () => [{ chatId: chat.chatId }] };
+  assert.equal((await sup.updatePaseoSessionSettings(key, speed)).status, "pending");
 });
 
 test("readThreadConversation walks past dense tool events to fill progressive page limit", async (t) => {

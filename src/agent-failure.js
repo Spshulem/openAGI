@@ -59,7 +59,9 @@ export function classifyAgentFailure(error) {
 
   if (code === "INPUT_CONTEXT_TOO_LARGE") return { code: "input-limit", message: PUBLIC_FAILURES["input-limit"] };
   // ChatGPT plan errors carry their own stable codes (chatgpt-provider.js).
-  if (code === "chatgpt-signed-out" || code === "chatgpt-not-eligible") return { code: "provider-auth", message: PUBLIC_FAILURES["provider-auth"] };
+  if (code === "codex-login-required") return { code: "provider-auth", message: "Install Codex and run 'codex login' with ChatGPT on the OpenAGI hub." };
+  if (code === "codex-plan-limit") return { code: "provider-rate-limit", message: "Codex subscription limit reached. Retry when your plan resets." };
+  if (code === "chatgpt-signed-out" || code === "chatgpt-not-eligible") return { code: "provider-auth", message: "Sign in with ChatGPT on the OpenAGI hub and check your plan access." };
   if (code === "chatgpt-plan-limit") return { code: "provider-rate-limit", message: withDiagnosticHint(PUBLIC_FAILURES["provider-rate-limit"], error) };
   if (code === "PROVIDER_CONFIG_MISMATCH") return { code: "provider-config", message: PUBLIC_FAILURES["provider-config"] };
   if (/unsupported_country_region_territory|country,? region,? or territory not supported|(?:country|region|territory).{0,40}(?:not supported|unsupported)/i.test(detail)) {
@@ -110,6 +112,7 @@ const NON_RETRYABLE_QUOTA_TEXT = /insufficient_quota|billing_hard_limit|quota_ex
 // (the turn has already waited its full timeout; a retry would double it).
 export function isTransientProviderError(error) {
   if (!error || typeof error !== "object") return false;
+  if (["BUDGET_EXCEEDED", "codex-plan-limit", "codex-login-required"].includes(error.code)) return false;
   if (error.name === "AbortError" || error.code === "OWNER_INTERRUPTED") return false;
   if (error.code === "chatgpt-plan-limit" || error.code === "chatgpt-signed-out" || error.code === "chatgpt-not-eligible") return false;
   if (error.code === "chatgpt-unavailable") return true;

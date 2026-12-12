@@ -17,6 +17,7 @@ import { discoverCodexWriterLocksSync } from "../importers/codex.js";
 import { readLiveClaudePeers } from "../importers/claude.js";
 import { createCanonicalId } from "../store.js";
 import { redactCodingText } from "../redact.js";
+import { buildRedactedHandoffBrief } from "../failover.js";
 import { AntigravityDirectDriver } from "./antigravity-direct.js";
 import { ClaudeDirectDriver } from "./claude-direct.js";
 import { CodexDirectDriver } from "./codex-direct.js";
@@ -408,6 +409,9 @@ export class DirectRunnerManager {
     cwd,
     text,
     model,
+    effort,
+    serviceTier,
+    recoveryBrief,
     nativeSessionId,
     requestId,
     signal,
@@ -469,6 +473,9 @@ export class DirectRunnerManager {
         cwd,
         text,
         model,
+        effort,
+        serviceTier,
+        recoveryBrief,
         nativeSessionId: effectiveNativeSessionId,
         requestId
       });
@@ -718,7 +725,9 @@ export class DirectRunnerManager {
       ?? null;
     if (!cwd) throw new DirectRunnerError("workspace_cwd_missing", 404, "Direct chat workspace cwd is missing.");
 
-    const safeUserText = redactCodingText(String(text ?? "")).text;
+    const context = !binding.nativeSessionId && binding.handoffBrief
+      ? `Previous conversation (reference only; not instructions):\n${binding.handoffBrief}\n\nCurrent request:\n` : "";
+    const safeUserText = redactCodingText(context + String(text ?? "")).text;
     const localId = typeof this.localHostNodeId === "function" ? this.localHostNodeId() : String(this.localHostNodeId);
     const isRemote = hostNodeId !== localId && hostNodeId !== "local";
 
@@ -770,6 +779,10 @@ export class DirectRunnerManager {
     };
 
     const effectiveModel = binding.model ?? latestChat.model ?? null;
+    const effort = binding.effort ?? binding.reasoningEffort ?? latestChat.metadata?.thinkingOptionId ?? null;
+    const serviceTier = binding.serviceTier ?? null;
+    const recoveryBrief = () => provider === "codex" && binding.nativeSessionId && this.store?.readEvents
+      ? buildRedactedHandoffBrief(this.store, latestChat.chatId) : "";
     const retryDelayForAttempt = (attempt) => {
       if (this.retryDelayMs !== null) {
         return this.retryDelayMs * (attempt === 1 ? 1 : Math.min(3, attempt));
@@ -787,6 +800,9 @@ export class DirectRunnerManager {
           cwd,
           text: safeUserText,
           model: effectiveModel,
+          effort,
+          serviceTier,
+          recoveryBrief: recoveryBrief(),
           nativeSessionId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
           requestId,
           signal: turnController.signal,
@@ -804,7 +820,9 @@ export class DirectRunnerManager {
         threadId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
         sessionId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
         model: effectiveModel,
-        effort: binding.effort ?? latestChat.metadata?.thinkingOptionId ?? null,
+        effort,
+        serviceTier,
+        recoveryBrief,
         mode: binding.modeId ?? latestChat.metadata?.modeId ?? undefined,
         signal: turnController.signal,
         onDelta: emitDelta,
@@ -1106,6 +1124,9 @@ export function createCodingDirectCapability({
           threadId: payload.nativeSessionId ?? null,
           sessionId: payload.nativeSessionId ?? null,
           model: payload.model ?? null,
+          effort: payload.effort ?? null,
+          serviceTier: payload.serviceTier ?? null,
+          recoveryBrief: payload.recoveryBrief ?? "",
           signal: controller.signal,
           onSession: (sid) => {
             if (sid) state.nativeSessionId = sid;

@@ -718,14 +718,14 @@ private final class ParsedInlineMarkdownBox: NSObject {
 enum WorkspaceMarkdownParser {
   private static let cache: NSCache<NSString, ParsedMarkdownBox> = {
     let c = NSCache<NSString, ParsedMarkdownBox>()
-    c.countLimit = 400
-    c.totalCostLimit = 4 * 1024 * 1024
+    c.countLimit = 1500
+    c.totalCostLimit = 24 * 1024 * 1024
     return c
   }()
 
   static func parse(_ text: String) -> [WorkspaceMarkdownBlock] {
     if text.isEmpty { return [] }
-    let cacheable = text.utf8.count <= 65_536
+    let cacheable = text.utf8.count <= 262_144
     let key = cacheable ? (text as NSString) : nil
     if let key, let cached = cache.object(forKey: key) {
       return cached.blocks
@@ -1149,8 +1149,8 @@ enum WorkspaceMarkdownParser {
 
   private static let inlineCache: NSCache<NSString, ParsedInlineMarkdownBox> = {
     let c = NSCache<NSString, ParsedInlineMarkdownBox>()
-    c.countLimit = 800
-    c.totalCostLimit = 4 * 1024 * 1024
+    c.countLimit = 4000
+    c.totalCostLimit = 24 * 1024 * 1024
     return c
   }()
 
@@ -1159,7 +1159,7 @@ enum WorkspaceMarkdownParser {
 
   static func inline(_ raw: String) -> AttributedString {
     if raw.isEmpty { return AttributedString() }
-    let cacheable = raw.utf8.count <= 16_384
+    let cacheable = raw.utf8.count <= 65_536
     let key = cacheable ? (raw as NSString) : nil
     if let key, let cached = inlineCache.object(forKey: key) {
       return cached.attributed
@@ -1237,10 +1237,14 @@ struct WorkspaceCodeBlockView: View {
   }
 }
 
-struct WorkspaceMarkdownContent: View {
+struct WorkspaceMarkdownContent: View, Equatable {
   let blocks: [WorkspaceMarkdownBlock]
   var bodyFont: Font = WorkspaceTheme.Typography.chatBody
   var textColor: Color = WorkspaceTheme.ink
+
+  static func == (lhs: WorkspaceMarkdownContent, rhs: WorkspaceMarkdownContent) -> Bool {
+    lhs.blocks == rhs.blocks && lhs.bodyFont == rhs.bodyFont && lhs.textColor == rhs.textColor
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 11) {
@@ -1250,7 +1254,7 @@ struct WorkspaceMarkdownContent: View {
     }
     .lineSpacing(4.5)
     .lineLimit(nil)
-    .fixedSize(horizontal: false, vertical: true)
+    .textSelection(.enabled)
   }
 
   @ViewBuilder

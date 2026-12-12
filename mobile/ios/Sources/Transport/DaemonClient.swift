@@ -372,6 +372,7 @@ public actor DaemonClient {
         if let thread, !sharedThreadsUnsupported {
             var threaded = body
             threaded["thread"] = thread.rawValue
+            if thread == .supervisor { threaded["parallel"] = false }
             if let focusedCardId, !focusedCardId.isEmpty, !focusedCardUnsupported {
                 threaded["focusedCardId"] = focusedCardId
             } else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported, !focusedCardUnsupported {
@@ -694,7 +695,7 @@ public actor DaemonClient {
     /// `acknowledged`: the hub's answer names this request id. Anything else
     /// (empty, HTML, unrelated JSON) proves nothing about the message.
     public func enqueueQueuedMessage(thread: ConversationThread, text: String, requestId: String) async throws -> (acknowledged: Bool, duplicate: Bool, outcome: String?) {
-        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: ["text": text, "requestId": requestId])
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: ["text": text, "requestId": requestId, "parallel": false])
         let decoded = try? ProtocolDecoder.json.decode(EnqueueOutcome.self, from: data)
         return (decoded?.requestId == requestId, decoded?.duplicate == true, decoded?.outcome)
     }
@@ -703,7 +704,7 @@ public actor DaemonClient {
                                focusedCardId: String? = nil, focusedThreadKey: String? = nil,
                                requestId: String, conversationId: String = "main",
                                next: Bool = false) async throws -> (HubQueueSnapshot?, TurnInterruptOutcome?) {
-        var body: [String: Any] = ["text": text, "requestId": requestId]
+        var body: [String: Any] = ["text": text, "requestId": requestId, "parallel": false]
         if next { body["next"] = true }
         if !attachments.isEmpty {
             try await requireImageSupport()
@@ -1247,6 +1248,18 @@ public actor DaemonClient {
         request.timeoutInterval = 60
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(DayOneBootstrapResult.self, from: data)
+    }
+
+    public struct DeliveredBrief: Decodable, Sendable {
+        public let text: String
+        public let deliveredAt: TimeInterval
+    }
+
+    public func latestMorningBrief() async throws -> DeliveredBrief? {
+        struct Response: Decodable { let brief: DeliveredBrief? }
+        let request = try authorizedRequest(path: "/fleet/api/morning-brief", method: "GET")
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(Response.self, from: data).brief
     }
 
     public func fetchBriefSchedule() async throws -> BriefScheduleConfig {

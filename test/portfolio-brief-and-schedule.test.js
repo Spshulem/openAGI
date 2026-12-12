@@ -502,7 +502,7 @@ test("FleetSupervisor.postSupervisorChatUpdate supports up to 24,000 chars + med
   const nowMs = Date.parse("2026-12-10T18:00:00.000Z");
   const supervisor = new FleetSupervisor({
     dataDir: dir,
-    now: () => nowMs,
+    deps: { now: () => nowMs },
     runtime: {
       agentHost: { store: agentStore },
       events: { emit() {} }
@@ -546,4 +546,32 @@ test("FleetSupervisor.postSupervisorChatUpdate supports up to 24,000 chars + med
   assert.match(briefingSkill.instructions, /Evidence gap/i);
   assert.match(briefingSkill.instructions, /\/api\/media\//);
   assert.match(briefingSkill.instructions, /fleet_screen/);
+});
+
+test("morning brief reads archived request provenance, prefers the scheduled brief, and never triggers a run", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morning-read-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const user = (requestId, scheduledJobId) => ({ role: "user", metadata: { requestId, scheduledJobId } });
+  const answer = (requestId, text, createdAt, extra = {}) => ({
+    role: "assistant", metadata: { requestId, ...extra }, content: text, createdAt
+  });
+  const archive = [user("scheduled", "portfolio-brief-morning")];
+  const messages = [
+    answer("scheduled", "Only partial portfolio data was available.", "2026-12-11T16:42:00Z"),
+    user("legacy", "job_2dd042106e9843bf"),
+    answer("legacy", "Worker copy", "2026-12-11T17:02:00Z"),
+    answer("manual", "Morning Portfolio Brief", "2026-12-12T17:10:00Z"),
+    user("failed", "portfolio-brief-morning"),
+    answer("failed", "Provider failure", "2026-12-12T17:20:00Z", { stoppedAtProviderFailure: "timeout" })
+  ];
+  const store = { getSession: () => ({ messages }), archivedMessages: () => archive };
+  const runtime = { agentHost: { store } };
+  const route = createFleetRoute({ supervisor: { dataDir: dir, runtime }, dataDir: dir });
+  const read = (method = "GET") => route(method, "/fleet/api/morning-brief", new URL("http://localhost/fleet/api/morning-brief"));
+  assert.deepEqual((await read()).body.brief, { text: messages[0].content, deliveredAt: Date.parse(messages[0].createdAt) / 1000 });
+  assert.equal((await read("POST")).status, 405);
+  messages.splice(0);
+  assert.deepEqual((await read()).body, { brief: null });
+  delete runtime.agentHost;
+  assert.equal((await read()).status, 503);
 });

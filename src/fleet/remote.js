@@ -21,7 +21,7 @@ import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize)|hooks\/turn-settled)$/;
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -402,7 +402,7 @@ export class RemoteFleetSupervisor {
   // A merge card or question about a PR verified merged is left out.
   withoutMergedCards(state) {
     const blocked = (item) => Boolean(item?.prRef) && Boolean(
-      mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
+      mergeCardBlocked(this.terminalPrs, { ...item, prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
       || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
     );
     // A card goes with its question: a merge question shown as "CI failed"
@@ -1089,49 +1089,61 @@ export class RemoteFleetSupervisor {
     };
     let primaryRes = null;
     let primaryError = null;
-    try {
-      primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions);
-    } catch (error) {
-      if (error.unsupportedRoute || error.status === 404) {
-        if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
-        if (this.questionsAuthoritative) this.state.lastError = null;
-        primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
-      } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
-        throw error;
-      } else {
-        primaryError = error;
+    const primaryPromise = (async () => {
+      try {
+        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs: 8000 });
+      } catch (error) {
+        if (error.unsupportedRoute || error.status === 404) {
+          if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
+          if (this.questionsAuthoritative) this.state.lastError = null;
+          primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
+        } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
+          throw error;
+        } else {
+          primaryError = error;
+        }
       }
-    }
+    })();
 
     if (peerNodes.length === 0) {
+      await primaryPromise;
       return {
         ...primaryRes,
         results: (primaryRes?.results ?? []).slice(0, limit)
       };
     }
 
+    // Fan out to peer nodes IN PARALLEL with the primary hub search using a
+    // bounded 3.5s budget so one slow/offline peer can never stall Command-K
+    // Deep Search for 28+ seconds.
     let peerResponded = false;
-    const peerLists = await Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
+    const peerPromise = Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
       try {
         const res = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/search', body: fetchOptions },
-          { timeoutMs: 28000 }
+          { timeoutMs: 3500 }
         );
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
           return res.response.body.scoredResults ?? res.response.body.results;
         }
-      } catch { /* fall through to state search for older node versions */ }
+        if (res?.response?.status !== 404 && !res?.unsupportedRoute) return [];
+      } catch (err) {
+        // Only fall back to /fleet/api/state for legacy nodes that don't expose
+        // /fleet/api/search — never burn another timeout when a peer already timed out.
+        const msg = String(err?.message ?? '');
+        if (/timeout|timed out|abort/i.test(msg)) return [];
+      }
       try {
         const stateRes = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/state' },
-          { timeoutMs: 6000 }
+          { timeoutMs: 2500 }
         );
         if (stateRes?.state) {
           peerResponded = true;
@@ -1141,6 +1153,8 @@ export class RemoteFleetSupervisor {
       } catch { /* peer offline or unreachable */ }
       return [];
     }));
+
+    const [, peerLists] = await Promise.all([primaryPromise, peerPromise]);
 
     if (primaryError && !peerResponded) {
       throw primaryError;

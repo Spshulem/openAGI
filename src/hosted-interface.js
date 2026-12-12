@@ -39,7 +39,7 @@ import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
 import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
 import { readLiveClaudePeers } from "./coding/importers/claude.js";
-import { runImport as runCodingImport } from "./coding/importers/index.js";
+import { runImport as runCodingImport, shouldAutoImportHistory } from "./coding/importers/index.js";
 import { batchPaseoTakeover } from "./coding/takeover.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
@@ -62,7 +62,7 @@ import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js"
 import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
 import { OWNER_RULE_TAG } from "./owner-guidance.js";
-import { handleChatGPTAuthRoute, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
+import { handleChatGPTAuthRoute, isPlanUsable, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
 import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -103,7 +103,7 @@ import { logAgentFailure, publicAgentFailure, redactFailureDiagnostic } from "./
 import { logOperationalEvent, validRequestId } from "./operational-log.js";
 import { CLIENT_TURN_ID, LiveTurns, storedTurn, replayedResult, replayedFailure, interruptTurn, STOPPED_TEXT, turnStates } from "./message-turns.js";
 import { ConversationQueue, QueueError, submissionDigest } from "./conversation-queue.js";
-import { NodeControlBroker, createNodeControlWorker, matchNodeSelector, sanitizeNodeCapabilities, pinnedRemoteOrigin } from "./node-control.js";
+import { NodeControlBroker, createNodeControlWorker, matchNodeSelector, sanitizeNodeCapabilities, pinnedRemoteOrigin, MAX_NODE_RESULT_BYTES } from "./node-control.js";
 import { createConfiguredComputerExecutor } from "./integrations/cua-computer-executor.js";
 import {
   createImessageBridgeRuntime,
@@ -183,6 +183,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // Sign-out (or a refused token refresh) must drop the ChatGPT provider,
   // or every turn keeps failing with "sign-in needed".
   const stopSignedOutListener = onChatGPTSignedOut(() => { rebuildModelProvider().catch(() => {}); });
+  const subscriptionError = (choice) => {
+    if (choice === "codex-cli" && !codexCliStatus().available) {
+      return "Codex is not connected on the OpenAGI hub. Install Codex there and run 'codex login' with ChatGPT.";
+    }
+    if (choice === "chatgpt" && !isPlanUsable(dataDir)) {
+      return "Sign in with ChatGPT on the OpenAGI hub and allow plan access.";
+    }
+    return null;
+  };
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
     const inner = unwrapProvider(active);
@@ -190,6 +199,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
       active: {
         provider: providerKind(inner),
+        configured: Boolean(inner?.isConfigured?.()),
+        fallbacks: (active?.fallbacks ?? active?.primary?.fallbacks ?? []).map(providerKind),
         model: inner?.model ?? null,
         offlineFallback: active?.constructor?.name === "OfflineFallbackProvider"
       },
@@ -216,6 +227,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     supervisor: runtime.fleetSupervisor,
     pendingActions: runtime.pendingActions,
     dataDir,
+    runtime,
     getSupervisorChatMessages
   });
   let codingStore = options.codingStore ?? null;
@@ -835,7 +847,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const unobserveSharedThreads = [...new Set([runtime.agentHost?.store, channels?.agentHost?.store, channels?.g2?.agentHost?.store].filter(Boolean))]
     .map(store => observeSharedThreads(store, data => events.emit("conversation.updated", data)));
   // Messages that were waiting when the hub last stopped run now.
-  try { conversationQueue.restore(); } catch (error) { console.error(`[openagi] conversation queue restore failed: ${error?.message ?? error}`); }
+  try {
+    conversationQueue.restore({
+      onInterrupted(sessionId, requestId) {
+        if (!sharedThreadForSession(sessionId) || !CLIENT_TURN_ID.test(requestId ?? "")) return;
+        const store = runtime.agentHost?.store ?? channels?.agentHost?.store;
+        // A completed reply may already be durable even though the queue
+        // entry was not removed. Do not add an error beside that reply.
+        try {
+          if (storedTurn(store, sessionId, requestId)?.status !== "interrupted") return;
+          const user = store.getSession(sessionId).messages.find(
+            m => m.role === "user" && m.metadata?.requestId === requestId);
+          store.appendMessage(sessionId, {
+            role: "assistant", agentId: user.agentId ?? "main", channel: user.channel, from: "openagi",
+            content: "OpenAGI restarted before saving a reply. Some work may have finished. Check progress before retrying.",
+            metadata: {
+              requestId, status: "failed", code: "interrupted", replyToMessageId: user.id,
+              ...(user.metadata.threadRootId ? { threadRootId: user.metadata.threadRootId } : {})
+            }
+          });
+        } catch {
+          console.warn("[openagi] could not record interrupted reply during queue recovery");
+        }
+      }
+    });
+  } catch (error) { console.error(`[openagi] conversation queue restore failed: ${error?.message ?? error}`); }
 
   // Expose the bus to runtime subsystems (pattern miner, session miner) so
   // they can emit "skill-candidate" without holding a reference to this
@@ -1225,13 +1261,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // one (the main can then list, start and reply to coding sessions here);
   // OPENAGI_CODING_NODE=0 or 1 overrides. With no workspaces chosen it lists
   // nothing and starts nothing.
-  const codingNodeEnabledHere = () => {
+  const configuredCodingNode = () => {
     if (typeof options.codingNodeEnabled === "boolean") return options.codingNodeEnabled;
     const value = String(getServiceEnv().OPENAGI_CODING_NODE ?? "").trim().toLowerCase();
     if (["0", "false", "no", "off"].includes(value)) return false;
     if (["1", "true", "yes", "on"].includes(value)) return true;
-    return Boolean(readNodeConfig(dataDir)?.remote);
+    return undefined;
   };
+  const codingNodeEnabledHere = () => configuredCodingNode() ?? Boolean(readNodeConfig(dataDir)?.remote);
   const codingNodeProvider = () => {
     // This Mac's own supervisor when it is local (the store its Integrations
     // page configures); a separate one only when this Mac itself dispatches
@@ -1452,16 +1489,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     if (pairing.nodeToken && pairing.nodeEnrollmentConfirmed === true) return pairing.nodeToken;
     const nodeToken = pairing.nodeToken ?? randomBytes(32).toString("base64url");
     const ownerProxyToken = pairing.ownerProxyToken ?? randomBytes(32).toString("base64url");
-    pairing.nodeToken = nodeToken;
-    pairing.ownerProxyToken = ownerProxyToken;
-    pairing.nodeEnrollmentConfirmed = false;
-    writeNodeConfig({
-      remote: pairing.remote,
-      token: pairing.token,
-      nodeToken,
-      ownerProxyToken,
-      nodeEnrollmentConfirmed: false
-    }, dataDir);
+    if (pairing.nodeToken !== nodeToken || pairing.ownerProxyToken !== ownerProxyToken
+        || pairing.nodeEnrollmentConfirmed !== false) {
+      writeNodeConfig({ remote: pairing.remote, token: pairing.token,
+        nodeToken, ownerProxyToken, nodeEnrollmentConfirmed: false }, dataDir);
+    }
     const enrollmentController = new AbortController();
     const enrollmentTimeoutMs = Math.max(1_000, Math.min(30_000,
       Number(options.nodeEnrollmentTimeoutMs) || 15_000));
@@ -1483,8 +1515,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     if (!response.ok) {
       throw new Error(body.error || `node enrollment rejected: ${response.status}`);
     }
-    pairing.nodeEnrollmentConfirmed = true;
-    pairing.token = null;
+    // A CLI repair may finish while the old enrollment request is on the
+    // wire. Never overwrite the repaired pairing with that late response.
+    const current = readNodeConfig(dataDir);
+    if (current?.remote !== pairing.remote || current.nodeToken !== nodeToken
+        || current.ownerProxyToken !== ownerProxyToken || current.token !== pairing.token) {
+      throw new Error("pairing changed during enrollment");
+    }
     writeNodeConfig({
       remote: pairing.remote,
       token: null,
@@ -1731,6 +1768,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname === "/setup/save") {
         const body = await readJson(req);
+        const unavailable = subscriptionError(body.OPENAGI_PROVIDER?.toLowerCase?.());
+        if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
         if (body.setupModel === true) {
           const choice = body.OPENAGI_PROVIDER;
           if (!["anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local", "on-device"].includes(choice)) {
@@ -2471,7 +2510,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 200, { command });
       }
       if (method === "POST" && pathname === "/nodes/control/result") {
-        const body = await readJsonLimited(req, 12 * 1024 * 1024);
+        const body = await readJsonLimited(req, MAX_NODE_RESULT_BYTES);
         if (typeof body.nodeId !== "string" || typeof body.commandId !== "string") {
           return sendJson(res, 400, { error: "nodeId and commandId are required" });
         }
@@ -3614,8 +3653,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (kind === "progress") hooks.onProgress?.(data);
                 else hooks.onTextDelta?.(data);
               });
-              // Durably queued on the hub: accepted, even before it runs.
-              hooks.onProgress?.({ stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
+              // A session frame tells reconnecting clients that history
+              // contains the message. An immediately dispatched primary
+              // still has to pass routing before AgentHost persists it.
+              hooks.onProgress?.(submitted.item.state === "running" && !launchedParallel
+                ? { stage: "queued", sessionId }
+                : { stage: launchedParallel ? "parallel" : "queued", session: { id: sessionId } });
               return turn.promise
                 .then((result) => (launchedParallel && result && typeof result === "object"
                   ? { ...result, parallel: true, lane: "parallel", requestId: clientTurnId, queue: conversationQueue.snapshot(sessionId, actorKey) }
@@ -3643,7 +3686,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (kind === "progress") hooks.onProgress?.(data);
                 else if (fromStart) hooks.onTextDelta?.(data);
               });
-              hooks.onProgress?.({ stage: live.stage, session: { id: sessionId } });
+              hooks.onProgress?.(queued?.lane === "primary" && !storedTurn(turnStore, sessionId, clientTurnId)
+                ? { stage: live.stage, sessionId }
+                : { stage: live.stage, session: { id: sessionId } });
               return live.promise.finally(off);
             };
           } else if (stored) {
@@ -3720,11 +3765,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 202, { accepted: true });
       }
 
+      const pairedChatBudget = (status) => {
+        if (!status || (!requestNodeId && req.headers["x-openagi-main-hop"] !== "1")) return status;
+        const provider = unwrapProvider(runtime.agentHost?.modelProvider);
+        const plan = ["codex-cli", "chatgpt"].includes(provider?.name);
+        return { ...status, apiBudgetExceeded: status.exceeded, appliesToChat: !plan, exceeded: !plan && status.exceeded };
+      };
       if (method === "GET" && pathname === "/budget") {
         if (typeof req.headers["x-openagi-timezone"] === "string") {
           runtime.budget?.adoptClientTimeZone?.(req.headers["x-openagi-timezone"]);
         }
-        return sendJson(res, 200, runtime.budget?.status?.() ?? { error: "no-budget" });
+        return sendJson(res, 200, pairedChatBudget(runtime.budget?.status?.()) ?? { error: "no-budget" });
       }
       if (method === "POST" && pathname === "/budget") {
         if (!runtime.budget) return sendJson(res, 503, { error: "no-budget" });
@@ -3789,8 +3840,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (hasBonus) {
             runtime.budget.addBonusToday(Number(body.addUsdToday));
           }
-          const updated = runtime.budget.status();
-          runtime.events?.emit?.("budget-updated", updated);
+          const ledgerStatus = runtime.budget.status();
+          runtime.events?.emit?.("budget-updated", ledgerStatus);
+          const updated = pairedChatBudget(ledgerStatus);
           if (notPersisted.length > 0) {
             return sendJson(res, 200, {
               ...updated,
@@ -4009,6 +4061,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (preference !== undefined && !MODEL_PREFERENCES.includes(preference)) {
             return sendJson(res, 400, { error: "invalid_preference", allowed: MODEL_PREFERENCES });
           }
+          const fallback = body.apiFallback;
+          if (fallback !== undefined) {
+            if (!["none", "openai", "anthropic"].includes(fallback) ||
+                Object.keys(body).some(k => !["apiFallback", "preference"].includes(k))) {
+              return sendJson(res, 400, { error: "invalid_fallback" });
+            }
+            const current = modelSettings();
+            if (!["codex-cli", "chatgpt"].includes(preference) || current.preference !== preference ||
+                current.active.provider !== preference) return sendJson(res, 409, { error: "plan_changed" });
+            if (fallback !== "none" && !current.providers[fallback].configured) {
+              return sendJson(res, 400, { error: "fallback_unconfigured", message: "Configure the API key first." });
+            }
+            saveEnv({ dataDir, values: { OPENAGI_FALLBACK_PROVIDERS: fallback } });
+            await rebuildModelProvider();
+            const saved = modelSettings();
+            const expected = fallback === "none" ? [] : [fallback];
+            if (saved.active.provider !== preference || JSON.stringify(saved.active.fallbacks) !== JSON.stringify(expected)) {
+              saveEnv({ dataDir, values: { OPENAGI_FALLBACK_PROVIDERS: "none" } });
+              await rebuildModelProvider();
+              return sendJson(res, 409, { error: "fallback_not_applied" });
+            }
+            return sendJson(res, 200, saved);
+          }
+          const unavailable = subscriptionError(preference);
+          if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
           const values = {};
           const take = (field, key, max) => {
             if (typeof body[field] !== "string") return;
@@ -4050,17 +4127,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // A one-line round trip through the active model, so the settings
       // screen can say "works" or show why not.
       if (method === "POST" && pathname === "/settings/models/test") {
-        const provider = runtime.agentHost?.modelProvider;
-        if (!provider || providerKind(provider.primary ?? provider) === "none") return sendJson(res, 503, { ok: false, error: "no_model" });
+        const provider = unwrapProvider(runtime.agentHost?.modelProvider);
+        const kind = providerKind(provider);
+        if (!provider || kind === "none") return sendJson(res, 503, { ok: false, error: "no_model" });
+        const preference = (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase();
+        if (preference !== "auto" && preference !== kind) {
+          return sendJson(res, 200, { ok: false, error: "provider_mismatch", message: "The selected provider is not active on the hub." });
+        }
         const started = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30_000);
         try {
-          const result = await Promise.race([
-            provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" } }),
-            new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error("The model took too long to answer."), { code: "timeout" })), 30_000))
-          ]);
-          return sendJson(res, 200, { ok: true, model: result?.model ?? provider.model ?? null, text: String(result?.text ?? "").slice(0, 200), ms: Date.now() - started });
+          const result = await provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" }, context: { signal: controller.signal } });
+          const text = String(result?.text ?? "").trim();
+          if (!text || result.provider !== kind || result.stoppedAtProviderFailure) {
+            return sendJson(res, 200, { ok: false, error: "verification_failed", message: "The selected provider did not answer." });
+          }
+          return sendJson(res, 200, { ok: true, provider: kind, model: result.model ?? provider.model ?? null, text: text.slice(0, 200), ms: Date.now() - started });
         } catch (error) {
-          return sendJson(res, 200, { ok: false, error: error.code ?? "error", message: String(error.message ?? error).slice(0, 300) });
+          const failure = publicAgentFailure(error);
+          return sendJson(res, 200, { ok: false, error: failure.code, message: failure.error });
+        } finally {
+          clearTimeout(timer);
         }
       }
       if (method === "GET" && pathname === "/admin/provider") {
@@ -4101,18 +4189,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local"].includes(choice)) {
           return sendJson(res, 400, { error: "preference must be one of: auto, anthropic, claude-cli, openai, chatgpt, codex-cli, local" });
         }
-        process.env.OPENAGI_PROVIDER = choice;
-        try {
-          const { createModelProvider } = await import("./model-provider.js");
-          if (runtime.agentHost) {
-            runtime.agentHost.modelProvider = createModelProvider({ dataDir, budgetGuard: runtime.budget });
-          }
-        } catch { /* swallow */ }
-        // Also persist to .env so it survives restart.
-        try {
-          const { saveEnv } = await import("./setup-wizard.js");
-          saveEnv({ values: { OPENAGI_PROVIDER: choice } });
-        } catch { /* fall back to runtime-only */ }
+        const unavailable = subscriptionError(choice);
+        if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
+        const { saveEnv } = await import("./setup-wizard.js");
+        saveEnv({ dataDir, values: { OPENAGI_PROVIDER: choice } });
+        await rebuildModelProvider();
         return sendJson(res, 200, {
           preference: choice,
           current: unwrapProvider(runtime.agentHost?.modelProvider)?.constructor?.name ?? null,
@@ -5831,11 +5912,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
             const heartbeatBuild = resolveBuildInfo({ packageVersion: PACKAGE_VERSION });
             let heartbeatFailStreak = 0;
+            let heartbeatPending = false;
             const sendHeartbeat = async () => {
-              if (closing) return;
+              if (closing || heartbeatPending) return;
+              heartbeatPending = true;
               try {
+                // A failed enrollment must not keep re-saving stale tokens
+                // over a repair. Never switch the running worker to a new hub.
+                const saved = readNodeConfig(dataDir);
+                if (saved?.remote !== pairing.remote) return;
                 const identity = readOrCreateIdentity(dataDir);
-                const scopedToken = await ensureScopedNodeToken(pairing, identity);
+                const scopedToken = await ensureScopedNodeToken(saved, identity);
                 if (closing) return;
                 const ctrl = new AbortController();
                 const heartbeatTimeoutMs = Math.max(1_000, Math.min(30_000,
@@ -5880,6 +5967,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (heartbeatFailStreak === 1) {
                   console.warn(`[openagi] heartbeat to main failing (${error.message}) - will keep retrying`);
                 }
+              } finally {
+                heartbeatPending = false;
               }
             };
             // Check in as soon as the listener is ready. Waiting one full
@@ -5904,9 +5993,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           // Periodic lightweight coding delta-sync across Paseo and standalone local
           // harnesses (Claude Code, Codex, Conductor, Antigravity), keeping active
           // sessions fresh in CodingStore without manual re-import.
-          const paseoDeltaSyncEnabled = options.codingPaseoDeltaSync !== false
-            && process.env.NODE_ENV !== "test"
-            && process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC !== "1";
+          const paseoDeltaSyncEnabled = process.env.NODE_ENV !== "test" && shouldAutoImportHistory({
+            paired: Boolean(pairing?.remote),
+            codingNode: configuredCodingNode() === true,
+            fleetHost: getServiceEnv().OPENAGI_FLEET_SUPERVISOR === "1" && !getServiceEnv().OPENAGI_FLEET_NODE,
+            enabled: options.codingPaseoDeltaSync,
+            disabled: process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC === "1"
+          });
           if (paseoDeltaSyncEnabled) {
             const homeDir = os.homedir();
             const paseoHomeDir = process.env.PASEO_HOME || path.join(homeDir, ".paseo");

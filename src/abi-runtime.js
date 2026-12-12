@@ -13,7 +13,7 @@ import { FileBackedMemorySystem } from "./file-backed-memory-system.js";
 import { FileBackedPropagationController } from "./file-backed-propagation-controller.js";
 import { createAbiIntegration, IntegrationRegistry } from "./integration-registry.js";
 import { fileURLToPath } from "node:url";
-import { BudgetGuard } from "./budget-guard.js";
+import { BudgetGuard, chatBudget } from "./budget-guard.js";
 import { registerRizeIntegration } from "./integrations/rize.js";
 import { registerLinearTaskSource } from "./integrations/linear-tasks.js";
 import { registerInboxWatcher } from "./integrations/inbox-watcher.js";
@@ -1549,7 +1549,7 @@ export class AbiRuntime {
       return { skipped: true, reason: "no queued agent work" };
     }
     try {
-      this.budget.check();
+      chatBudget(this)?.check();
     } catch (error) {
       return { skipped: true, reason: error.message };
     }
@@ -1599,7 +1599,7 @@ export class AbiRuntime {
         agentId: input.agentId ?? "main",
         sessionId: input.sessionId,
         text: `${header}\n\n${input.prompt ?? "(empty scheduled prompt)"}`,
-        metadata: { scheduledJobId: job.id, scheduledJobName: job.name },
+        metadata: { scheduledJobId: job.id, scheduledJobName: job.name, requestId: createId("req") },
         origin: "cron"
       }, {
         // Set only from the stored job, which only an owner turn can mark
@@ -1683,12 +1683,27 @@ export class AbiRuntime {
     if (!result.delivered) this.noticeScheduledRun(job, result.reply);
     // Also surface Supervisor-originated scheduled runs (e.g. weekly SEO review,
     // daily blog check, video performance digest) into the Supervisor chat feed
-    // when available so the owner sees them directly in OpenAGI.
+    // when available — UNLESS the exact assistant reply was already persisted
+    // into `devices:supervisor:main` by agentHost (preventing duplicate
+    // back-to-back "**Scheduled check — ...**" copies in Supervisor chat).
     const fleet = this.fleet ?? this.fleetSupervisor;
+    const trimmedReply = String(result?.reply ?? "").trim();
+    const alreadyInSupervisorChat = (() => {
+      if (input.sessionId !== "devices:supervisor:main" || !trimmedReply) return false;
+      try {
+        const sess = this.agentHost?.store?.getSession?.("devices:supervisor:main");
+        const recent = Array.isArray(sess?.messages) ? sess.messages.slice(-4) : [];
+        return recent.some(
+          (m) => m?.role === "assistant" && String(m?.content ?? "").trim() === trimmedReply
+        );
+      } catch {
+        return false;
+      }
+    })();
     if (
       !result.delivered
       && typeof fleet?.postSupervisorChatUpdate === "function"
-      && String(result?.reply ?? "").trim()
+      && trimmedReply
       && (input.sessionId === "devices:supervisor:main" || Boolean(input.project) || isPortfolioBriefJob(job))
     ) {
       try {
@@ -1701,6 +1716,7 @@ export class AbiRuntime {
           ? result.media
           : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
         await fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, maxChars)}`, {
+          alreadyPersistedLocally: alreadyInSupervisorChat,
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
           minGapMs: 60_000,
           proactive: false,
@@ -1708,6 +1724,7 @@ export class AbiRuntime {
           ...(replyMedia ? { media: replyMedia } : {}),
           metadata: {
             kind: isBrief ? "portfolio_brief" : "scheduled_routine",
+            ...(result.stoppedAtProviderFailure ? { stoppedAtProviderFailure: result.stoppedAtProviderFailure } : {}),
             scheduledJobId: job.id,
             project: input.project ?? null,
             ...(replyMedia ? { media: replyMedia } : {})

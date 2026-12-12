@@ -441,3 +441,16 @@ test("PR #426 round-2 regressions: rebuildIndex >500, async Codex state_5.sqlite
   assert.ok(chunk2.items.length >= 1, "expected chunk2 from cached capability session");
   assert.notDeepEqual(chunk2.items, chunk1.items);
 });
+
+test("metadata search finds a chat by its project name or repository even without matching messages", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-search-project-"));
+  const store = new CodingStore({ dataDir });
+  t.after(() => { store.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  const project = store.upsertProject({ name: "Orchid", repoSlug: "example/iris" });
+  const chat = store.createChat({ projectId: project.projectId, title: "General discussion" });
+  const other = store.upsertProject({ name: "Other" });
+  store.createChat({ projectId: other.projectId, title: "General discussion" });
+  for (const query of ["orchid discussion", "iris"]) {
+    assert.deepEqual((await store.search(query)).map(({ eventId }) => eventId), [`meta:${chat.chatId}`]);
+  }
+});
