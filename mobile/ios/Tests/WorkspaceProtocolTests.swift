@@ -2,9 +2,19 @@ import XCTest
 @testable import OpenAGI
 
 final class WorkspaceProtocolTests: XCTestCase {
+    func testFallbackUpdatesDistinguishNoChangeFromExplicitOff() throws {
+        let choices: [String?] = [nil, "none", "openai", "anthropic"]
+        for choice in choices {
+            let data = try JSONEncoder().encode(ModelSettingsUpdate(preference: "codex-cli", apiFallback: choice))
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+            XCTAssertEqual(fields["apiFallback"], choice)
+            XCTAssertEqual(fields["preference"], "codex-cli")
+        }
+    }
+
     func testModelSettingsDecodesWhatTheDaemonSends() throws {
         let json = """
-        {"preference":"auto","active":{"provider":"anthropic","model":"claude-sonnet-4-6","offlineFallback":true},
+        {"preference":"auto","active":{"provider":"anthropic","model":"claude-sonnet-4-6","offlineFallback":true,"fallbacks":["openai"]},
          "providers":{"anthropic":{"configured":true,"model":null},"openai":{"configured":false,"model":"gpt-5"},
                       "onDevice":{"available":true,"connected":false},
                       "claudeCli":{"available":true,"model":"claude-sonnet-4-6"},
@@ -12,6 +22,7 @@ final class WorkspaceProtocolTests: XCTestCase {
         """
         let settings = try ProtocolDecoder.json.decode(ModelSettings.self, from: Data(json.utf8))
         XCTAssertEqual(settings.active.provider, "anthropic")
+        XCTAssertEqual(settings.active.fallbacks, ["openai"])
         XCTAssertEqual(settings.active.offlineFallback, true)
         XCTAssertTrue(settings.providers.anthropic.configured)
         XCTAssertEqual(settings.providers.claudeCli?.available, true)

@@ -4060,6 +4060,29 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (preference !== undefined && !MODEL_PREFERENCES.includes(preference)) {
             return sendJson(res, 400, { error: "invalid_preference", allowed: MODEL_PREFERENCES });
           }
+          const fallback = body.apiFallback;
+          if (fallback !== undefined) {
+            if (!["none", "openai", "anthropic"].includes(fallback) ||
+                Object.keys(body).some(k => !["apiFallback", "preference"].includes(k))) {
+              return sendJson(res, 400, { error: "invalid_fallback" });
+            }
+            const current = modelSettings();
+            if (!["codex-cli", "chatgpt"].includes(preference) || current.preference !== preference ||
+                current.active.provider !== preference) return sendJson(res, 409, { error: "plan_changed" });
+            if (fallback !== "none" && !current.providers[fallback].configured) {
+              return sendJson(res, 400, { error: "fallback_unconfigured", message: "Configure the API key first." });
+            }
+            saveEnv({ dataDir, values: { OPENAGI_FALLBACK_PROVIDERS: fallback } });
+            await rebuildModelProvider();
+            const saved = modelSettings();
+            const expected = fallback === "none" ? [] : [fallback];
+            if (saved.active.provider !== preference || JSON.stringify(saved.active.fallbacks) !== JSON.stringify(expected)) {
+              saveEnv({ dataDir, values: { OPENAGI_FALLBACK_PROVIDERS: "none" } });
+              await rebuildModelProvider();
+              return sendJson(res, 409, { error: "fallback_not_applied" });
+            }
+            return sendJson(res, 200, saved);
+          }
           const unavailable = subscriptionError(preference);
           if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
           const values = {};
