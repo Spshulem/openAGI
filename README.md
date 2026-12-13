@@ -161,7 +161,7 @@ claim universal hardware support.
 
 - [Install, downloads, updates, and troubleshooting](docs/INSTALL.md)
 - [Guided first-use flows](docs/GETTING_STARTED.md)
-- [Coding Agents](docs/setup/coding-supervisor.md) and [Fleet supervisor](docs/setup/fleet-supervisor.md)
+- [Coding Agents](docs/setup/coding-supervisor.md), [Fleet supervisor](docs/setup/fleet-supervisor.md), and [dashboard plugins](docs/dashboard-plugins.md)
 - [Computer Use readiness](docs/setup/computer-use-readiness.md) and [optional backend](docs/setup/open-computer-use.md)
 - [Mobile setup](mobile/README.md) and [mobile feature surface](mobile/FEATURES.md)
 - [Recover a paired Mac node](docs/setup/node-reconnect.md)

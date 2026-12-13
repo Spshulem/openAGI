@@ -8,7 +8,7 @@ import { navigationLinks, shellStyles } from "../app-shell.js";
 import { codingSessionUi } from "../coding-session-ui.js";
 import { DEFAULTS } from "./contracts.js";
 
-export const fleetPage = String.raw`<!doctype html>
+const fleetPageTemplate = String.raw`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0e1411">
@@ -1605,7 +1605,12 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 </script>
 </body></html>`
   .replace("/* SHARED_SHELL_STYLES */", shellStyles)
-  .replace("<!-- SHARED_NAVIGATION -->", navigationLinks("supervisor"))
   .replace("/* SHARED_CODING_CONTROLS */", codingSessionUi)
   .replace("FLEET_FULL_SLOW_SEC", String(DEFAULTS.fullRunSlowMs / 1000))
   .replace("FLEET_QUICK_SLOW_SEC", String(DEFAULTS.quickVerifyEscalateMs / 1000));
+
+
+export function renderFleetPage(enabledPlugins = []) {
+  return fleetPageTemplate.replace("<!-- SHARED_NAVIGATION -->", navigationLinks("supervisor", enabledPlugins));
+}
+export const fleetPage = renderFleetPage();
