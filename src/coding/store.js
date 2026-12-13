@@ -1814,13 +1814,17 @@ export class CodingStore {
   }
 
   readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
-    const file = this._chatEventsPath(chatId);
+    return CodingStore.readEventPage(this._chatEventsPath(chatId), { beforeSeq, afterSeq, limit });
+  }
+
+  // Read-only history workers must not open a second writable store or its indexes.
+  static readEventPage(file, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
     const cap = Math.max(1, Math.min(500, Number(limit) || 100));
 
     // Fast tail-first chunked reader for the common latest-messages load path:
     // reads from the end of events.jsonl in doubling chunks (starting at 256KB)
     // until cap + 1 valid JSONL events are parsed or start-of-file is reached.
-    if (beforeSeq == null && afterSeq == null) {
+    if (afterSeq == null) {
       let fd = null;
       try {
         fd = fs.openSync(file, "r");
@@ -1866,7 +1870,10 @@ export class CodingStore {
           const blockEvents = [];
           for (const line of completeBuf.toString("utf8").split("\n")) {
             if (!line.trim()) continue;
-            try { blockEvents.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+            try {
+              const event = JSON.parse(line);
+              if (!Number.isInteger(beforeSeq) || event.seq < beforeSeq) blockEvents.push(event);
+            } catch { /* skip corrupt */ }
           }
           if (blockEvents.length > 0) {
             blocks.push(blockEvents);

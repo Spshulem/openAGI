@@ -1969,6 +1969,19 @@ export class RemoteFleetSupervisor {
     if (options?.limit !== undefined && options.limit !== null) queryBody.limit = options.limit;
     if (typeof options?.before === 'string' && options.before.trim()) queryBody.before = options.before.trim();
     const hasQuery = Object.keys(queryBody).length > 0;
+    // The selected worker can answer an explicit conversation page without
+    // blocking on a full supervisor scan. Never route writes or decisions here.
+    const nodes = this.runtime?.nodeCapabilities;
+    if (threadKey.startsWith("coding:") && hasQuery && nodes?.readHistory) {
+      try {
+        const page = await nodes.readHistory(this.nodeId, { key: threadKey, ...queryBody });
+        if (page?.key === threadKey && page.conversation?.messages?.length) {
+          const row = this.state.snapshot?.threads?.find(t => t.key === threadKey);
+          const questions = (this.state.questions ?? []).filter(q => q.threadKey === threadKey || q.threadKeys?.includes(threadKey));
+          return { ...row, ...page, questions, scannedAt: this.state.snapshot?.at ?? null };
+        }
+      } catch { /* pre-upgrade worker or read outage: use the regular route */ }
+    }
     try {
       return (await (hasQuery ? this.request('GET', reqPath, queryBody) : this.request('GET', reqPath))).thread ?? null;
     } catch (error) {

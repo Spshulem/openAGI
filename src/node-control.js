@@ -399,6 +399,7 @@ export class NodeControlBroker {
 
 export function createNodeControlWorker({
   remote,
+  historyOnly = false,
   token,
   nodeId,
   capabilities,
@@ -579,7 +580,7 @@ export function createNodeControlWorker({
         // never create a fresh long-poll once shutdown has begun.
         if (stopped) break;
         const pollStartedAt = Date.now();
-        const body = await post("/nodes/control/poll", {
+        const body = await post(historyOnly ? "/nodes/history/poll" : "/nodes/control/poll", {
           nodeId,
           capabilities: advertised,
           timeoutMs: effectivePollMs,
@@ -614,7 +615,7 @@ export function createNodeControlWorker({
       }
       const envelope = resultQueue[0];
       try {
-        const { accepted, status } = await post("/nodes/control/result", envelope, 10_000, async (delivered) => {
+        const { accepted, status } = await post(historyOnly ? "/nodes/history/result" : "/nodes/control/result", envelope, 10_000, async (delivered) => {
           const outcome = { accepted: delivered.ok, status: delivered.status };
           try { await delivered.body?.cancel?.(); } catch { /* the ACK body is intentionally ignored */ }
           return outcome;
