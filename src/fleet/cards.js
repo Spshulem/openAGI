@@ -125,9 +125,13 @@ export function prOnlyInRecoveryContext(question, ref) {
   if (!number) return false;
   const body = String(question.body ?? "").slice(0, 600);
   const own = prEvidenceBody(question);
-  if (own === body) return false;
   const marker = new RegExp("#" + number + "\\b");
-  return marker.test(body.slice(own.length)) && !marker.test([question.title, own].join(" "));
+  if (marker.test([question.title, own].join(" "))) return false;
+  if (marker.test(body.slice(own.length))) return true;
+  // A provider failure may inherit an old PR from the thread itself. Its
+  // recovery belongs to the provider path, not the PR completion sweep.
+  return question.meta?.blockerKind === "env-or-tool-snag"
+    && classifyErrorText(question.contextSnapshot?.agentSummary ?? "")?.kind === "provider-auth";
 }
 
 export function hasConflictingNamedRepoPr(question, prRef) {

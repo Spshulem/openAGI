@@ -39,6 +39,23 @@ test("a recovery keeps its own PR, never the PR in a sibling or past rule", () =
   assert.equal(ask("Offline. Past rule: approve org/other#80").prRef, null);
 });
 
+test("a thread PR cannot settle a later provider authentication failure", t => {
+  const sup = new FleetSupervisor({ dataDir: makeTempDir(t) });
+  const ref = "org/project#98";
+  const question = {
+    kind: "stuck", threadKey: "coding:offline", playbook: "unblock-snag",
+    dedupeKey: "provider-offline", title: "Tool failed", body: "No response after two attempts",
+    options: ["keep going", "stop"], meta: { blockerKind: "env-or-tool-snag" },
+    contextSnapshot: { agentSummary: "API Error: 503 auth_unavailable: no auth available (providers=claude)" }
+  };
+  const byKey = new Map([[question.threadKey, { repo: "org/project", prRefs: [ref] }]]);
+  const [fresh] = groupQuestions([{ question, threadKey: question.threadKey, playbook: question.playbook }], byKey);
+  assert.equal(fresh.prRef, null);
+  const saved = sup.store.upsertQuestion({ ...question, prRef: ref });
+  sup.reapGhostQuestions({ prs: new Map([[ref, { ref, state: "MERGED" }]]), byKey });
+  assert.ok(sup.store.openQuestions().some(q => q.id === saved.id));
+});
+
 test("a merged PR cited only in an enrichment cannot reap a stored snag", t => {
   const sup = new FleetSupervisor({ dataDir: makeTempDir(t) });
   const ref = "org/project#325";
