@@ -109,6 +109,45 @@ async function hub(t, { dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi
 
 const texts = (snapshot) => snapshot.items.map((item) => item.text);
 
+test("Supervisor records a paired phone hold while a slow Mac reply owns the only slot", async t => {
+  const h = await hub(t);
+  const first = frames(await h.message("mac", { text: "[slow] running turn", requestId: "mac-slow-0001" }));
+  await until(() => h.calls.length === 1);
+  const body = { text: "Do not act on coding:chat_example.", requestId: "phone-hold-001", parallel: false };
+  const result = await h.enqueue("phone", body);
+  assert.equal(result.status, 202);
+  const policy = () => h.runtime.fleetSupervisor.directiveDeliveryHold({ thread: { key: "coding:chat_example" } });
+  assert.ok(policy());
+  assert.equal(h.calls.length, 1);
+  assert.equal((await h.enqueue("phone", { ...body, text: "Reopen coding:chat_example." })).status, 409);
+  assert.ok(policy(), "a conflicting resend cannot change policy");
+  const later = await h.enqueue("phone", { ...body, text: "Reopen coding:chat_example.", requestId: "phone-open-001" });
+  assert.equal(later.status, 202);
+  assert.equal(policy(), null);
+  assert.equal((await h.enqueue("phone", body)).body.duplicate, true);
+  assert.equal(policy(), null);
+  h.slow.open();
+  await first;
+  await until(() => h.stored().length === 6);
+  assert.equal(policy(), null);
+  assert.equal(h.calls.length, 1, "neither control goes to the model");
+});
+
+test("editing a waiting Supervisor message captures the new control at Save", async t => {
+  const h = await hub(t);
+  const first = frames(await h.message("mac", { text: "[slow] running turn", requestId: "mac-edit-0001" }));
+  await until(() => h.calls.length === 1);
+  const requestId = "phone-edit-001";
+  await h.enqueue("phone", { requestId, text: "Draft", parallel: false });
+  const result = await h.edit("mac", requestId, { baseRevision: 1, text: "Do not act on coding:chat_edited." });
+  assert.equal(result.status, 200);
+  assert.ok(h.runtime.fleetSupervisor.directiveDeliveryHold({ thread: { key: "coding:chat_edited" } }));
+  h.slow.open();
+  await first;
+  await until(() => h.stored().length === 4);
+  assert.equal(h.calls.length, 1);
+});
+
 test("an iPhone and a Mac sending at once while a turn runs see one queue, in one order, and nothing runs early", async (t) => {
   const h = await hub(t);
   const running = frames(await h.message("phone", { text: "[slow] long running turn", requestId: "ios-running-0001" }));

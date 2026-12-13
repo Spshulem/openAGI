@@ -180,6 +180,23 @@ test("goal contract requires evidence for explicit acceptance and retains later 
   assert.equal(edited.scopeAmendments.at(-1).text, corrected.lastUserText);
 });
 
+test("short acceptance identifiers require positive evidence for the exact subject", () => {
+  for (const [criterion, subject] of [["API working", "API"], ["Verify CSV", "CSV"], ["UI working", "UI"]]) {
+    const thread = {
+      key: "paseo:host.exact", agentStatus: "idle", lastUserText: "Repair the totals returned by the export.",
+      lastUserAt: at(-5), lastAgentAt: at(-4), lastAgentText: "All requirements are met. All checks passed."
+    };
+    const activeGoal = { goal: thread.lastUserText, acceptanceCriteriaExplicit: true, acceptanceCriteria: criterion };
+    const contract = deriveGoalContract(thread, { activeGoal, now });
+    const verdict = evidence => evaluateGoalCompletion(contract, {
+      ...thread, lastAgentAt: at(-3), lastAgentText: "All requirements are met. " + evidence
+    }).verdict;
+    assert.equal(verdict("Verified the " + subject.toLowerCase() + "."), "verified_done");
+    assert.notEqual(verdict("Unrelated checks passed."), "verified_done");
+    assert.notEqual(verdict(subject + " not working."), "verified_done");
+  }
+});
+
 test("old closure heuristics cannot hide unresolved work after source rotation", (t) => {
   const dir = directory(t);
   const store = new RequestsLedgerStore({ dataDir: dir });

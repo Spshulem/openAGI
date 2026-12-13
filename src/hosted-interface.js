@@ -794,7 +794,21 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // The hub's queue for each shared device conversation (conversation-queue.js).
   // Every named turn a phone or the owner's Mac sends to a shared thread runs
   // through it, in order, with the sender's authority.
+  const directiveIntakes = new WeakMap();
   const conversationQueue = new ConversationQueue({
+    // Called after conflict checks and durable submission, before waiting
+    // for a slot. A new edit gets a distinct source; a restart does not.
+    onIntake: (item) => {
+      if (item.thread !== "supervisor" || !item.principal) return;
+      const principal = mintQueuedPrincipal(item.principal);
+      const source = "queued:" + createHash("sha256").update(JSON.stringify([
+        item.sessionId, item.requestId, item.revision, item.text
+      ])).digest("hex");
+      const intake = runtime.agentHost?.beginOwnerDirective?.(item.body, principal, {
+        source, at: Date.parse(item.editedAt ?? item.createdAt)
+      });
+      if (intake) directiveIntakes.set(item.body, intake);
+    },
     dir: path.join(dataDir, "conversation-queues"),
     liveTurns,
     ...(Number.isFinite(options.queueHoldMs) ? { holdMs: options.queueHoldMs } : {}),
@@ -819,7 +833,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return principal;
       };
       try { authorize(); } catch (error) { return Promise.reject(error); }
-      return channels.handleLocalMessage(item.body, { ...hooks, authorize, parallel: hooks?.parallel === true });
+      return channels.handleLocalMessage(item.body, { ...hooks, authorize, directiveIntake: directiveIntakes.get(item.body), parallel: hooks?.parallel === true });
     },
     mintPrincipal: (spec) => mintQueuedPrincipal(spec),
     onChange: ({ sessionId, revision }) => {
@@ -3247,6 +3261,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             }
             const sessionId = sharedSessionId(queueRoute.thread, body.conversationId ?? conversationId);
             const item = conversationQueue.update(sessionId, queueRoute.requestId, actor, body);
+            const saved = conversationQueue.find(sessionId, queueRoute.requestId);
+            const intake = body.text !== undefined && saved && directiveIntakes.get(saved.body);
+            if (intake && (await intake).failed) {
+              return sendJson(res, 503, { error: "directive_unconfirmed", message: "Edit saved; Supervisor did not confirm the control." });
+            }
             return sendJson(res, 200, { item, queue: conversationQueue.snapshot(sessionId, actorKey) });
           }
           if (method === "DELETE" && !queueRoute.sendNow && !queueRoute.runParallel) {
@@ -3761,6 +3780,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             } catch (error) {
               if (error instanceof QueueError) return sendJson(res, error.status, { error: error.code, message: error.message });
               throw error;
+            }
+            const intake = directiveIntakes.get(submitted.item.body);
+            if (intake && (await intake).failed) {
+              return sendJson(res, 503, { error: "directive_unconfirmed", requestId: clientTurnId, message: "Message queued; Supervisor did not confirm the control." });
             }
             const launchedParallel = submitted.parallel === true;
             if (enqueueRoute) {

@@ -3217,12 +3217,13 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
 }
 
 const ACCEPTANCE_FILLER = new Set(["acceptance", "actual", "after", "before", "complete", "confirm", "done", "each", "evidence", "must", "only", "passed", "passes", "report", "required", "show", "that", "their", "then", "when", "with", "working", "verify", "verified"]);
+const ACCEPTANCE_SHORT_FILLER = new Set(["a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "for", "has", "in", "is", "it", "no", "not", "of", "on", "or", "our", "out", "run", "see", "the", "to", "was", "we", "you"]);
 const ACCEPTANCE_RESULT_RE = /\b(?:verified|validated|confirmed|passed|passing|observed|measured|recorded|returned|responded|delivered|received|installed|deployed|submitted|published|working|succeeded|correctly|matches|status\s+2\d{2}|http\s+2\d{2})\b/i;
 const ACCEPTANCE_NEGATIVE_RE = /\b(?:not|never|fail(?:ed|ing|s)?|pending|unable|untested|unknown|skipped|didn['’]t|couldn['’]t|wasn['’]t|would|will|should|to be)\b/i;
 
 function reportSupportsExplicitAcceptance(criteria, report) {
   const tokens = text => [...new Set((String(text).toLowerCase().match(/[a-z0-9_-]+/g) ?? [])
-    .filter(word => (word.length > 3 || /\d/.test(word)) && !ACCEPTANCE_FILLER.has(word)))];
+    .filter(word => (word.length >= 2 && /[a-z]/.test(word) || /\d/.test(word)) && !ACCEPTANCE_SHORT_FILLER.has(word) && !ACCEPTANCE_FILLER.has(word)))];
   const results = String(report).split(/\r?\n|(?<=[.!?])\s+|;\s*/)
     .filter(line => ACCEPTANCE_RESULT_RE.test(line) && !ACCEPTANCE_NEGATIVE_RE.test(line))
     .map(line => ({ words: new Set(tokens(line)), absence: /\b(?:no|none|zero|without|0)\b/i.test(line) }));
