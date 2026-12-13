@@ -93,6 +93,7 @@ class FakeElement {
 }
 
 const STATIC_IDS = [
+  "requestHistory", "findRequest", "refreshRequests", "requestStatus", "accountabilitySummary", "requestList",
   "scan", "scanned", "timer", "modeHint", "status", "lastError", "needsList", "needsCount", "doingList", "doingCount",
   "codingList", "codingDetail", "codingStatus", "infraStrip", "fleetList", "fleetCount", "mode-observe", "mode-propose", "mode-auto", "reviewedBox", "reviewedCount", "reviewedList"
 ];
@@ -1075,4 +1076,31 @@ test("Admin Merge: offered only on a review-held PR from the real snapshot field
   await poll();
   await settle();
   assert.equal(page.el("needsList").textContent.includes("Waives only:"), false);
+});
+
+test("Requests searches original scope and corrections, excludes closed controls and keeps stale state explicit", async () => {
+  const ui = boot();
+  await flush();
+  assert.equal(ui.requests.some(r => r.path.includes("/requests?")), false);
+  ui.responses.push({status: 200, body: {status:"report_stale", report: {status:"healthy"}}},
+    {status: 200, body: {at:new Date().toISOString(),items:[
+      {summary:"Send weekly report", ownerDirective:"quiet"},
+      {summary:"Other work", status:"active"},
+      {summary:"QA the new build", scopeTurns:[{text:"Check the cart"}, {text:"Also test offline"}],
+       statusReason:"Awaiting verification", deliveryUncertain:true, lastReply:"<script>untrusted</script>"}
+    ]}});
+  await ui.el("refreshRequests").click();
+  assert.match(ui.el("accountabilitySummary").textContent, /unknown/);
+  assert.doesNotMatch(ui.el("requestList").textContent, /weekly report/);
+  const input = ui.el("findRequest");
+  input.value = "offline cart";
+  for (const handler of input.listeners.input) handler();
+  assert.match(ui.el("requestList").textContent, /Delivery unconfirmed/);
+  assert.doesNotMatch(ui.el("requestList").textContent, /Other work/);
+  assert.match(ui.el("requestList").textContent, /<script>untrusted/);
+  ui.responses.push({status: 503}, {status: 503});
+  await ui.el("refreshRequests").click();
+  assert.match(ui.el("requestStatus").textContent, /Refresh failed/);
+  assert.match(ui.el("requestList").textContent, /test offline/);
+  assert.ok(ui.requests.every(r => r.method === "GET"));
 });

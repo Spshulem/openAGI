@@ -655,9 +655,15 @@ export class VoiceSession {
       this.io.send({ type: "transcript", role: "owner", text });
       let directive = null;
       try {
-        directive = await this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
+        directive = this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
           text, source: `voice:${this.sessionId}:${itemId}`.slice(-200), at: Date.parse(this.lastOwnerAt)
         }, this.principal);
+        if (directive?.then) {
+          // Realtime events are not serialized. Gate only the corresponding
+          // reply on persistence of this transcript, not a spoken confirmation.
+          turn.directive = directive;
+          directive = await directive;
+        }
       } catch {
         this.note("The fleet computer did not confirm the owner controls. Tell the owner they were not confirmed; do not carry out the controlled actions.");
       }
@@ -707,6 +713,11 @@ export class VoiceSession {
     else if (this.responseReservation) this.spend.release(this.responseReservation);
     this.responseReservation = null;
     if (this.closed) return;
+    const directive = this.turns.get(itemId)?.directive;
+    if (directive) {
+      try { await directive; } catch { /* onTranscript records the error */ }
+      if (this.closed) return;
+    }
     const said = (response.output ?? []).flatMap((item) => (item?.type === "message" ? item.content ?? [] : []))
       .map((part) => part?.transcript ?? part?.text ?? "").filter(Boolean).join(" ").trim() || this.replyText.trim();
     this.replyText = "";
