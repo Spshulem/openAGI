@@ -75,9 +75,38 @@ async function boot(t) {
 test("the push routes are on the phone allowlist, other methods are not", () => {
   assert.equal(isMobileRouteAllowed("POST", "/mobile/push"), true);
   assert.equal(isMobileRouteAllowed("DELETE", "/mobile/push"), true);
+  assert.equal(isMobileRouteAllowed("GET", "/mobile/push/status"), true);
   assert.equal(isMobileRouteAllowed("GET", "/mobile/push"), false);
   assert.equal(isMobileRouteAllowed("PUT", "/mobile/push"), false);
   assert.equal(isMobileRouteAllowed("POST", "/mobile/push/x"), false);
+});
+
+test("a paired phone can read delivery status without receiving secrets", async (t) => {
+  const { pair, records } = await boot(t);
+  const phone = await pair();
+  const missing = await phone.call("/mobile/push/status");
+  assert.equal(missing.status, 200);
+  assert.deepEqual(await missing.json(), { registered: false });
+
+  await phone.call("/mobile/push", { method: "POST", body: REGISTRATION });
+  const status = await phone.call("/mobile/push/status");
+  assert.equal(status.status, 200);
+  const body = await status.json();
+  assert.deepEqual(body, {
+    registered: true,
+    updatedAt: body.updatedAt,
+    alerts: true,
+    approvals: false,
+    outcomes: false,
+    activities: true,
+    previews: "private",
+    renew: false,
+    noLiveActivity: false,
+    activityRunning: false
+  });
+  assert.equal("pass" in body, false);
+  assert.equal("key" in body, false);
+  assert.equal(records().length, 1);
 });
 
 test("a paired phone stores, replaces and deletes its own registration (0600)", async (t) => {

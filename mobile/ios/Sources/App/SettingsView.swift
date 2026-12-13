@@ -26,6 +26,12 @@ struct SettingsView: View {
                     } label: {
                         Label("Appearance", systemImage: "paintpalette")
                     }
+                    NavigationLink {
+                        NotificationSettingsView()
+                    } label: {
+                        Label("Notifications & Live updates", systemImage: "bell.badge")
+                    }
+                    .accessibilityIdentifier("settings-notifications")
                 }
                 Section {
                     LabeledContent("Runs on", value: model.isOnPhone ? "This iPhone" : "Server")

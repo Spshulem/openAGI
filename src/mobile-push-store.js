@@ -99,6 +99,25 @@ export class MobilePushStore {
     return record ? copy(record) : null;
   }
 
+  // Safe readback for the paired phone. Never expose the relay pass or the
+  // envelope key: this endpoint only explains whether delivery is wired.
+  status(nodeId) {
+    const record = this.records.get(nodeId);
+    if (!record) return { registered: false };
+    return {
+      registered: true,
+      updatedAt: record.updatedAt,
+      alerts: record.alerts !== false,
+      approvals: record.approvals === true,
+      outcomes: record.outcomes === true,
+      activities: record.activities !== false,
+      previews: record.previews === "full" ? "full" : "private",
+      renew: record.renew === true,
+      noLiveActivity: record.noLiveActivity === true,
+      activityRunning: Boolean(record.activity?.startedAt)
+    };
+  }
+
   /// Replace this node's registration. The phone re-POSTs on every refresh:
   /// the same pass keeps its activity state, a new pass is a new push-to-start
   /// token whose activity is not ours to update. The notified ids carry over

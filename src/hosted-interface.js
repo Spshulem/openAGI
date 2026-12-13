@@ -2934,6 +2934,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // renew: the relay refused this same pass; the phone should mint a new one.
         return sendJson(res, 200, { ok: true, renew: record.renew === true });
       }
+      if (method === "GET" && pathname === "/mobile/push/status") {
+        if (requestEnrollment?.platform !== MOBILE_PLATFORM || !nodeScopedAuth) {
+          return sendJson(res, 403, { error: "push status is for paired phones" });
+        }
+        return sendJson(res, 200, mobilePushStore.status(requestNodeId));
+      }
       if (method === "GET" && pathname === "/mobile/capabilities") {
         res.setHeader("Cache-Control", "no-store");
         // catchUp: GET /fleet/api/catch-up; cardActGuards: card acts take an
