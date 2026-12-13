@@ -174,3 +174,18 @@ test("a pure authenticated Supervisor control is recorded and acknowledged witho
   assert.equal(sup.ownerDirective({ threadKey: a }, "act")?.kind, "hold");
   assert.equal(sent.length, 0);
 });
+
+test("the embedded daemon can load directive scopes without ICU and keep multilingual projects distinct", () => {
+  // Node Mobile fails at parse time on Unicode property literals, before
+  // a catch block or feature check could run.
+  const source = fs.readFileSync(new URL("../src/fleet/owner-directives.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /(?<!\\)\\[pP]\{/);
+  const projects = ["Café 2", "Cafe 2", "東京", "東京３", "𐐀 Tools"];
+  for (const [name, key] of [["Café 2", "café2"], ["東京３", "東京３"], ["𐐀 Tools", "𐐨tools"]]) {
+    const { directives } = parseOwnerDirectives("Do not act on project " + name, { projects });
+    assert.deepEqual(directives, [{ kind: "hold", scope: { type: "project", key } }]);
+  }
+  for (const name of ["Café/2", "東京★", "東京🔔", "Cafe+2"]) {
+    assert.deepEqual(parseOwnerDirectives("Reopen project " + name, { projects }).directives, []);
+  }
+});
