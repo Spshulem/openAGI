@@ -63,6 +63,7 @@ export class CodingChatQueue {
     holdMs = CODING_EDIT_HOLD_MS,
     hostRetryMs = CODING_HOST_RETRY_MS,
     authorizeSender = null,
+    captureControl = null,
     beforeDispatch = null,
     onChange = () => {}
   } = {}) {
@@ -75,6 +76,10 @@ export class CodingChatQueue {
     this.holdMs = holdMs;
     this.hostRetryMs = Math.max(25, Number(hostRetryMs) || CODING_HOST_RETRY_MS);
     this.authorizeSender = typeof authorizeSender === "function" ? authorizeSender : null;
+    this.captureControl = captureControl;
+    this.checkedControls = new WeakMap();
+    this.controlWrites = new Map();
+    this.lastControl = new Map();
     this.beforeDispatch = beforeDispatch;
     this.onChange = onChange;
     this.queues = new Map();
@@ -372,6 +377,62 @@ export class CodingChatQueue {
     });
   }
 
+  // Persist and deduplicate first. A control must reach the policy store even
+  // behind an edit lease, a sleeping writer or a turn already in progress.
+  async submit(chatId, input) {
+    const result = this.enqueue(chatId, input);
+    await this._captureSubmission(chatId, input.requestId);
+    result.receipt = this.list(chatId).find(i => i.requestId === input.requestId) ?? result.receipt;
+    return result;
+  }
+
+  async revise(chatId, requestId, input) {
+    const result = this.edit(chatId, requestId, input);
+    await this._captureSubmission(chatId, requestId);
+    return this.list(chatId).find(i => i.requestId === requestId) ?? result;
+  }
+
+  async _captureSubmission(chatId, requestId) {
+    try { await this.captureControls(chatId); }
+    catch {
+      const item = this._items(chatId).find(i => i.requestId === requestId);
+      if (item && WAITING_STATUSES.has(item.status) && item.status !== "editing") this._waitForPolicy(chatId, item);
+      throw new CodingQueueError("policy_unavailable", 503, "Message held. Supervisor has not confirmed the instruction.");
+    }
+  }
+
+  async captureControls(chatId) {
+    if (!this.captureControl) return;
+    while (!this.closed) {
+      const prior = this.controlWrites.get(chatId);
+      if (prior) { await prior; continue; }
+      const item = this._items(chatId).find(i => WAITING_STATUSES.has(i.status) && i.ownerInstruction &&
+        i.senderPrincipal && this.checkedControls.get(i) !== i.digest &&
+        (!this.authorizeSender || this.authorizeSender(i.senderPrincipal)));
+      if (!item) return;
+      const snapshot = { ...item };
+      const write = Promise.resolve().then(() => this.captureControl(snapshot));
+      this.controlWrites.set(chatId, write);
+      this.lastControl.set(chatId, write);
+      try {
+        const control = await write;
+        if (item.digest !== snapshot.digest || !WAITING_STATUSES.has(item.status)) continue;
+        if (control?.controlOnly) {
+          const prev = { ...item };
+          item.status = "cancelled";
+          item.error = "Owner instruction recorded in Supervisor.";
+          item.revision += 1;
+          item.updatedAt = new Date(this.now()).toISOString();
+          try { this._save(chatId); } catch (err) { Object.assign(item, prev); throw err; }
+          this._emit(chatId);
+        }
+        this.checkedControls.set(item, item.digest);
+      } finally {
+        this.controlWrites.delete(chatId);
+      }
+    }
+  }
+
   enqueue(chatId, { requestId, text, senderDevice = "mac", senderPrincipal = null, ownerInstruction = false, sendNow = false } = {}) {
     if (!requestId || typeof requestId !== "string") {
       throw new CodingQueueError("invalid_request_id", 400, "requestId is required.");
@@ -499,6 +560,7 @@ export class CodingChatQueue {
     item.text = cleanText;
     item.digest = digestFor(cleanText);
     item.ownerInstruction = ownerInstruction === true;
+    this.checkedControls.delete(item);
     if (senderPrincipal && typeof senderPrincipal === "object") {
       item.senderPrincipal = { via: String(senderPrincipal.via ?? ""), nodeId: senderPrincipal.nodeId ?? null };
     }
@@ -617,6 +679,14 @@ export class CodingChatQueue {
     return this._publicItem(item);
   }
 
+  _waitForPolicy(chatId, item) {
+    item.status = "waiting_for_host";
+    item.error = "Waiting for Supervisor to verify delivery instructions. Nothing sent.";
+    this._save(chatId);
+    this._emit(chatId);
+    this._scheduleHostRetry(chatId, Math.max(30000, this.hostRetryMs));
+  }
+
   drain(chatId) {
     if (this.closed) return Promise.resolve();
     const existing = this.draining.get(chatId);
@@ -641,6 +711,16 @@ export class CodingChatQueue {
               this._emit(chatId);
             }
             break;
+          }
+          // Recover controls from durable submissions after a restart. Never
+          // dispatch the older head while a newer instruction is outstanding.
+          if (this.captureControl) {
+            try { await this.captureControls(chatId); }
+            catch {
+              const pending = this._items(chatId).find(i => WAITING_STATUSES.has(i.status) && i.status !== "editing");
+              if (pending && !this.closed) this._waitForPolicy(chatId, pending);
+              break;
+            }
           }
           const items = this._items(chatId);
           // Release expired edit holds before checking head of queue.
@@ -683,13 +763,18 @@ export class CodingChatQueue {
 
           if (this.beforeDispatch && (next.ownerInstruction || next.senderDevice === "fleet")) {
             const revision = next.revision;
+            const control = this.lastControl.get(chatId);
+            if (this.controlWrites.has(chatId)) continue;
             let disposition;
             try {
               disposition = await this.beforeDispatch({ ...next });
             } catch {
-              disposition = { detail: "Could not confirm the owner instruction with Supervisor. The message was not sent." };
+              if (next.revision !== revision || this.lastControl.get(chatId) !== control) continue;
+              if (!this.closed) this._waitForPolicy(chatId, next);
+              break;
             }
-            if (next.revision !== revision || !this._items(chatId).includes(next)) continue;
+            if (this.closed) break;
+            if (this.lastControl.get(chatId) !== control || next.revision !== revision || !this._items(chatId).includes(next)) continue;
             if (disposition) {
               next.status = disposition.status ?? "cancelled";
               next.error = disposition.detail;

@@ -243,6 +243,63 @@ public sealed class SupervisorChatViewModel : ObservableObject
         finally { if (ReferenceEquals(client, _client())) QueueBusy = false; }
     }
 
+    // Bind the full editor lifetime to the original connection and revision.
+    // A renewal must finish before Save or Cancel so a late response cannot
+    // re-acquire a lease that was already released.
+    public async Task<QueueEditor?> OpenEditorAsync(SupervisorQueueItem item)
+    {
+        if (!item.CanEdit || QueueBusy || _client() is not { } client) return null;
+        var editor = new QueueEditor(this, client, item);
+        if (await editor.RenewAsync()) return editor;
+        await editor.DisposeAsync();
+        return null;
+    }
+
+    public sealed class QueueEditor(SupervisorChatViewModel vm, IHubClient client, SupervisorQueueItem item) : IAsyncDisposable
+    {
+        private readonly SemaphoreSlim _gate = new(1, 1);
+        private bool _closed, _held;
+
+        public Task<bool> RenewAsync() => ApplyAsync(SupervisorQueueAction.Hold);
+        public Task<bool> SaveAsync(string text) => string.IsNullOrWhiteSpace(text)
+            ? Task.FromResult(false) : ApplyAsync(SupervisorQueueAction.Edit, text.Trim());
+
+        private async Task<bool> ApplyAsync(SupervisorQueueAction action, string? text = null)
+        {
+            await _gate.WaitAsync();
+            try
+            {
+                if (_closed || (action != SupervisorQueueAction.Release && !ReferenceEquals(client, vm._client()))) return false;
+                if (action == SupervisorQueueAction.Release && !_held) return false;
+                var result = await client.UpdateSupervisorQueueAsync(item, action, text);
+                var current = result.Queue?.Items.FirstOrDefault(i => i.RequestId == item.RequestId);
+                _held = current is { State: "held", HeldByMe: true };
+                if (action != SupervisorQueueAction.Hold) _closed = true;
+                if (!ReferenceEquals(client, vm._client())) return false;
+                vm.ApplyQueue(result.Queue);
+                if (action == SupervisorQueueAction.Hold && (!_held || current?.Revision != item.Revision))
+                {
+                    vm.QueueError = "The Hub did not confirm the edit hold for this revision. Refresh the queue.";
+                    return false;
+                }
+                if (action != SupervisorQueueAction.Release) vm.QueueError = null;
+                return true;
+            }
+            catch (HubException e)
+            {
+                if (ReferenceEquals(client, vm._client())) vm.QueueError = e.Message;
+                return false;
+            }
+            finally { _gate.Release(); }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await ApplyAsync(SupervisorQueueAction.Release);
+            _closed = true;
+        }
+    }
+
     public async Task<bool> UpdateQueueAsync(SupervisorQueueItem item, SupervisorQueueAction action, string? text = null)
     {
         if (_client() is not { } client || QueueBusy || !item.CanEdit || (action == SupervisorQueueAction.Edit && string.IsNullOrWhiteSpace(text))) return false;

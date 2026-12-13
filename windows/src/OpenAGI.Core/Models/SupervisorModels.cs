@@ -55,7 +55,7 @@ public sealed record SupervisorHistory(IReadOnlyList<SupervisorMessage> Messages
 }
 
 public sealed record SupervisorQueueItem(string RequestId, string Text, string State, int Revision, string? SourceName,
-    string? Lane, string? HeldBy, string? WaitReason)
+    string? Lane, string? HeldBy, string? WaitReason, bool HeldByMe = false)
 {
     public bool CanEdit => State == "queued";
     public bool IsRunning => State == "running";
@@ -66,7 +66,7 @@ public sealed record SupervisorQueueItem(string RequestId, string Text, string S
     internal static SupervisorQueueItem? From(JsonNode? n) =>
         n.NonEmpty("requestId") is { } id && n.Int("revision") is { } revision && n.NonEmpty("state") is { } state
             ? new(id, n.Str("text") ?? "", state, revision, n.Obj("source").NonEmpty("name"),
-                n.NonEmpty("lane"), n.NonEmpty("heldBy"), n.NonEmpty("waitReason"))
+                n.NonEmpty("lane"), n.NonEmpty("heldBy"), n.NonEmpty("waitReason"), n.Bool("heldByMe"))
             : null;
 }
 
@@ -82,7 +82,7 @@ public sealed record SupervisorQueueResult(SupervisorQueueSnapshot? Queue, strin
         n.NonEmpty("status"), n.NonEmpty("tool"));
 }
 
-public enum SupervisorQueueAction { Edit, Remove, SendNow, RunInParallel }
+public enum SupervisorQueueAction { Hold, Release, Edit, Remove, SendNow, RunInParallel }
 
 /// Live frames from POST /message with Accept: text/event-stream
 /// (see the "Stream lifecycle" comment in src/hosted-interface.js).

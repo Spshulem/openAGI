@@ -17,6 +17,7 @@ import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/
 import { clusterRuleFires } from "./propagation-controller.js";
 import { effectiveSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
+import { hasOwnerDirectiveLanguage } from "./fleet/owner-directives.js";
 import { isThreadKey } from "./fleet/contracts.js";
 import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 import { scrubSecretsFromText } from "./fleet/secret-handoff.js";
@@ -140,7 +141,41 @@ export class AgentHost {
     this.sessionTurnTails = new Map();
   }
 
+  // Start restrictive controls on authenticated intake, not after the model
+  // slot becomes free. Never derive authority from request metadata.
+  beginOwnerDirective(input, principal, { source, at } = {}) {
+    if (input?.metadata?.thread !== "supervisor" || input.ephemeral || input.origin === "cron" ||
+        !isOwnerPrincipal(principal) || !hasOwnerDirectiveLanguage(input.text ?? input.message)) return null;
+    const metadata = input.metadata;
+    const reply = validMessageId(metadata.replyToMessageId);
+    let parent = null;
+    if (reply && input.sessionId) {
+      const session = this.store.getSession(input.sessionId);
+      parent = session?.messages?.find(m => m?.id === reply) ?? session?.archivedMessages?.find(m => m?.id === reply);
+      if (!parent) {
+        try { parent = this.store.archivedMessages?.(input.sessionId)?.find(m => m?.id === reply); } catch { /* no invented scope */ }
+      }
+    }
+    const requestId = parent?.role === "user" ? parent.id :
+      parent?.role === "assistant" ? validMessageId(parent.metadata?.threadRootId) : null;
+    const record = async () => {
+      const receipt = await this.runtime.fleetSupervisor.recordOwnerDirectiveTurn({
+        text: dedupeExactDoubledDictation(String(input.text ?? input.message).trim()),
+        source: source ?? `supervisor:${createId("msg")}`, at,
+        focusedCardId: boundedText(metadata.focusedCardId, 120),
+        focusedThreadKey: isThreadKey(metadata.focusedThreadKey) ? metadata.focusedThreadKey : "",
+        requestId
+      }, principal);
+      return { receipt };
+    };
+    return record().catch(() => ({ failed: true }));
+  }
+
   async handleMessage(input, options = {}) {
+    if (!options.directiveIntake && !options.signal?.aborted && !options.isolatedContext && !options.authorize) {
+      const directiveIntake = this.beginOwnerDirective(input, options.principal);
+      if (directiveIntake) options = { ...options, directiveIntake };
+    }
     if (options.parallel === true) {
       return this.handleMessageNow(input, options);
     }
@@ -332,16 +367,10 @@ export class AgentHost {
     let directiveReceipt = null;
     let directiveRecordingError = false;
     if (!ephemeral && !isolatedContext && principal && input.origin !== "cron" && metadata.thread === "supervisor") {
-      const parentRequestId = parentMsg?.role === "user" ? parentMsg.id : (parentMsg?.role === "assistant" ? parentThreadRootId : null);
-      try {
-        directiveReceipt = await this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
-          text, source: `supervisor:${preassignedUserMsgId}`,
-          focusedCardId,
-          focusedThreadKey, requestId: parentRequestId
-        }, principal);
-      } catch {
-        directiveRecordingError = true;
-      }
+      const recorded = await (options.directiveIntake ?? this.beginOwnerDirective(
+        { ...input, text, sessionId, metadata: input.metadata }, principal, { source: `supervisor:${preassignedUserMsgId}` }));
+      directiveReceipt = recorded?.receipt;
+      directiveRecordingError = recorded?.failed === true;
       if (directiveReceipt?.controlOnly) userMessageRecord.metadata.ownerDirectiveControl = true;
     }
     let persistedUserMsgId = preassignedUserMsgId;

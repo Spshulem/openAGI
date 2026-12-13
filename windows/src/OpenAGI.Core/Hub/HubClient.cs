@@ -246,6 +246,8 @@ public sealed class HubClient : IHubClient, IDisposable
         var path = $"{SupervisorQueueRoute}/{Seg(item.RequestId)}";
         var (method, route, body) = action switch
         {
+            SupervisorQueueAction.Hold or SupervisorQueueAction.Release =>
+                (HttpMethod.Patch, path, (object?)new { hold = action == SupervisorQueueAction.Hold, baseRevision = item.Revision }),
             SupervisorQueueAction.Edit => (HttpMethod.Patch, path, (object?)new { text, baseRevision = item.Revision }),
             SupervisorQueueAction.Remove => (HttpMethod.Delete, path + FormattableString.Invariant($"?baseRevision={item.Revision}"), null),
             SupervisorQueueAction.SendNow => (HttpMethod.Post, path + "/send-now", null),

@@ -214,6 +214,8 @@ public sealed partial class MainPage : Page
     private async void OnEditQueue(object sender, RoutedEventArgs e)
     {
         if (ViewModel?.Supervisor is not { } vm || sender is not Button { Tag: SupervisorQueueItem item }) return;
+        await using var editor = await vm.OpenEditorAsync(item);
+        if (editor is null) return;
         var box = new TextBox { Text = item.Text, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 200, Header = "Queued message" };
         var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
         var panel = new StackPanel { Spacing = 8 };
@@ -224,17 +226,29 @@ public sealed partial class MainPage : Page
             XamlRoot = XamlRoot, Title = "Edit queued message", Content = panel,
             PrimaryButtonText = "Save", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
         };
+        var renewal = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        renewal.Tick += async (_, _) =>
+        {
+            if (!await editor.RenewAsync())
+            {
+                renewal.Stop();
+                error.Text = vm.QueueError ?? "Edit hold lost. Copy your draft and check the queue.";
+                dialog.IsPrimaryButtonEnabled = false;
+            }
+        };
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             var deferral = args.GetDeferral();
             try
             {
-                args.Cancel = !await vm.UpdateQueueAsync(item, SupervisorQueueAction.Edit, box.Text);
+                args.Cancel = !await editor.SaveAsync(box.Text);
                 if (args.Cancel) error.Text = vm.QueueError ?? "Enter a message before saving.";
             }
             finally { deferral.Complete(); }
         };
-        await dialog.ShowAsync();
+        renewal.Start();
+        try { await dialog.ShowAsync(); }
+        finally { renewal.Stop(); }
     }
 
     private async void OnSendQueueNow(object sender, RoutedEventArgs e) => await ActOnQueueAsync(sender, SupervisorQueueAction.SendNow);

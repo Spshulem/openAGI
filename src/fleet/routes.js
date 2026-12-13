@@ -1894,6 +1894,18 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, String(error?.message ?? "Bad file chunk.").slice(0, 220));
         }
       }
+      if (parts.length === 1 && parts[0] === "delivery-hold") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (resolvedActor !== "owner") return fail(403, "Owner authorization required.");
+        const { threadKey, queuedAt } = await readObject(readBody) ?? {};
+        if (typeof threadKey !== "string" || !THREAD_KEY.test(threadKey) ||
+            typeof queuedAt !== "string" || !Number.isFinite(Date.parse(queuedAt))) {
+          return fail(400, "Pass a valid thread and queue timestamp.");
+        }
+        const hold = await supervisor.directiveDeliveryHold?.({ thread: { key: threadKey }, queuedAt });
+        if (hold !== null && !(typeof hold === "string" && hold.trim())) return fail(503, "Delivery policy unavailable.");
+        return ok({ hold });
+      }
       if (parts.length === 1 && parts[0] === "owner-directive") {
         if (method !== "POST") return fail(405, "Use POST.");
         if (resolvedActor !== "owner") return fail(403, "Only the authenticated owner can record an instruction.");

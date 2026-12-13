@@ -49,6 +49,7 @@ import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/
 import { WriterLeaseManager } from "./coding/leases.js";
 import { CodingApprovalStore, readStoredCodexCommandCallbacks } from "./coding/approvals.js";
 import { CodingWriteRouter } from "./coding/write-router.js";
+import { hasOwnerDirectiveLanguage } from "./fleet/owner-directives.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
 import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
@@ -393,18 +394,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         dir: path.join(getCodingStore().dir, "queues"),
         writeRouter: getCodingWriteRouter(),
         authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        captureControl: (item) => {
+          if (!hasOwnerDirectiveLanguage(item.text)) return null;
+          const principal = mintQueuedPrincipal(item.senderPrincipal);
+          if (!principal) throw new Error("Sender no longer authorized");
+          const threadKey = `coding:${item.chatId}`;
+          const edit = item.digest !== item.submissionDigest ? ":" + item.digest : "";
+          return runtime.fleetSupervisor.recordOwnerDirectiveTurn({
+            text: item.text, source: `${threadKey}:${item.requestId}${edit}`.slice(-200),
+            threadKey, at: Date.parse(item.updatedAt ?? item.createdAt)
+          }, principal);
+        },
         beforeDispatch: async (item) => {
           const fleet = runtime?.fleetSupervisor;
-          const threadKey = `coding:${item.chatId}`;
-          if (item.ownerInstruction && item.senderPrincipal) {
-            const principal = mintQueuedPrincipal(item.senderPrincipal);
-            const control = await fleet?.recordOwnerDirectiveTurn?.({
-              text: item.text, source: `coding:${item.chatId}:${item.requestId}`.slice(-200),
-              threadKey, at: Date.parse(item.updatedAt ?? item.createdAt)
-            }, principal);
-            if (control?.controlOnly) return { detail: "Owner instruction recorded in Supervisor." };
-          }
-          const hold = fleet?.directiveDeliveryHold?.({ thread: { key: threadKey }, queuedAt: item.createdAt });
+          if (!fleet) return null; // Standalone host without a fleet.
+          const hold = await fleet.directiveDeliveryHold({ thread: { key: `coding:${item.chatId}` }, queuedAt: item.createdAt });
+          if (hold !== null && !(typeof hold === "string" && hold.trim())) throw new Error("Unverified delivery policy");
           return hold ? { detail: hold } : null;
         },
         onChange: (payload) => events.emit("coding-queue", payload)
@@ -534,8 +539,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     chatQueue: {
       list: (...a) => getCodingChatQueue().list(...a),
       enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      submit: (...a) => getCodingChatQueue().submit(...a),
       holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
-      edit: (...a) => getCodingChatQueue().edit(...a),
+      revise: (...a) => getCodingChatQueue().revise(...a),
       remove: (...a) => getCodingChatQueue().remove(...a),
       sendNow: (...a) => getCodingChatQueue().sendNow(...a),
       drain: (...a) => getCodingChatQueue().drain(...a)
@@ -788,7 +794,21 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // The hub's queue for each shared device conversation (conversation-queue.js).
   // Every named turn a phone or the owner's Mac sends to a shared thread runs
   // through it, in order, with the sender's authority.
+  const directiveIntakes = new WeakMap();
   const conversationQueue = new ConversationQueue({
+    // Called after conflict checks and durable submission, before waiting
+    // for a slot. A new edit gets a distinct source; a restart does not.
+    onIntake: (item) => {
+      if (item.thread !== "supervisor" || !item.principal) return;
+      const principal = mintQueuedPrincipal(item.principal);
+      const source = "queued:" + createHash("sha256").update(JSON.stringify([
+        item.sessionId, item.requestId, item.revision, item.text
+      ])).digest("hex");
+      const intake = runtime.agentHost?.beginOwnerDirective?.(item.body, principal, {
+        source, at: Date.parse(item.editedAt ?? item.createdAt)
+      });
+      if (intake) directiveIntakes.set(item.body, intake);
+    },
     dir: path.join(dataDir, "conversation-queues"),
     liveTurns,
     ...(Number.isFinite(options.queueHoldMs) ? { holdMs: options.queueHoldMs } : {}),
@@ -813,7 +833,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return principal;
       };
       try { authorize(); } catch (error) { return Promise.reject(error); }
-      return channels.handleLocalMessage(item.body, { ...hooks, authorize, parallel: hooks?.parallel === true });
+      return channels.handleLocalMessage(item.body, { ...hooks, authorize, directiveIntake: directiveIntakes.get(item.body), parallel: hooks?.parallel === true });
     },
     mintPrincipal: (spec) => mintQueuedPrincipal(spec),
     onChange: ({ sessionId, revision }) => {
@@ -3241,6 +3261,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             }
             const sessionId = sharedSessionId(queueRoute.thread, body.conversationId ?? conversationId);
             const item = conversationQueue.update(sessionId, queueRoute.requestId, actor, body);
+            const saved = conversationQueue.find(sessionId, queueRoute.requestId);
+            const intake = body.text !== undefined && saved && directiveIntakes.get(saved.body);
+            if (intake && (await intake).failed) {
+              return sendJson(res, 503, { error: "directive_unconfirmed", message: "Edit saved; Supervisor did not confirm the control." });
+            }
             return sendJson(res, 200, { item, queue: conversationQueue.snapshot(sessionId, actorKey) });
           }
           if (method === "DELETE" && !queueRoute.sendNow && !queueRoute.runParallel) {
@@ -3755,6 +3780,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             } catch (error) {
               if (error instanceof QueueError) return sendJson(res, error.status, { error: error.code, message: error.message });
               throw error;
+            }
+            const intake = directiveIntakes.get(submitted.item.body);
+            if (intake && (await intake).failed) {
+              return sendJson(res, 503, { error: "directive_unconfirmed", requestId: clientTurnId, message: "Message queued; Supervisor did not confirm the control." });
             }
             const launchedParallel = submitted.parallel === true;
             if (enqueueRoute) {

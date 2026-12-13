@@ -58,6 +58,7 @@ export class ChannelManager {
       // Minted by the transport after its auth (owner-authority.js); a body
       // field can never become one.
       principal: options.principal ?? null,
+      directiveIntake: options.directiveIntake ?? null,
       // Re-mints the principal when the turn actually starts, after any wait
       // behind another turn in the session (a queued device message).
       ...(typeof options.authorize === "function" ? { authorize: options.authorize } : {}),
