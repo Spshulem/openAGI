@@ -77,12 +77,9 @@ test("compose images an unattended `docker compose pull` re-pulls are pinned, ne
     `docker-compose.example.yml must pin an immutable version tag, got ${openagiImage[1]}`
   );
 
-  // install.sh writes the compose file update.sh later pulls; its default tag
-  // must be a version, not a floating one.
+  // The installer resolves a release tag before writing the Compose file.
+  // test/install-lifecycle.test.js exercises that path with mocked downloads.
   const install = read("scripts/install.sh");
-  const defaultTag = /OPENAGI_IMAGE_TAG:-(v\d+\.\d+\.\d+)\}/.exec(install)
-    || /DEFAULT_IMAGE_TAG="(v\d+\.\d+\.\d+)"/.exec(install);
-  assert.ok(defaultTag, "scripts/install.sh must default to a concrete vX.Y.Z image tag");
   assert.doesNotMatch(
     install,
     /image:\s*\S+:latest/,

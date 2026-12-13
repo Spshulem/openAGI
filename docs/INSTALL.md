@@ -28,8 +28,10 @@ Double-click `Start-OpenAGI.cmd` on Windows, or run `./start-openagi.sh` on Linu
 Open **http://127.0.0.1:43210/** after the server starts. Keep the terminal open;
 Ctrl+C stops it. No administrator access, Git, Node install, or npm command is
 needed for these bundles. After saving setup, relaunch if the page asks you to.
-Check a downloaded file with `Get-FileHash <file> -Algorithm SHA256` in
-PowerShell or `sha256sum <file>` on Linux against its accompanying checksum.
+Before extracting, check the ZIP with `Get-FileHash <file> -Algorithm SHA256`
+in PowerShell and compare it with its `.sha256` file. On Linux, put the
+archive and its `.sha256` file in the same folder and run
+`sha256sum -c OpenAGI-Linux-x64.tar.gz.sha256` (use `arm64` on a 64-bit Pi).
 
 The links above open GitHub Releases, the all-platform download index, while
 `https://openagi.sh/download` is a convenience redirect that currently points
@@ -53,8 +55,8 @@ Gatekeeper or remove quarantine as a default installation step. See
 ## Windows from source (PowerShell)
 
 Install [Node.js 22 or newer](https://nodejs.org/en/download), reopen PowerShell,
-and check `node --version`. Download and extract the ZIP above, open its
-`openAGI-main` folder in PowerShell, then run:
+and check `node --version`. Download and extract **Source code (zip)** from
+the release page, open the extracted source folder in PowerShell, then run:
 
 ```powershell
 npm.cmd ci --ignore-scripts
@@ -73,25 +75,40 @@ Windows runs the web/CLI agent. The Swift menu bar app and its native capture
 and input adapters are macOS features. A Windows node does not gain those
 capabilities merely by pairing with a Mac.
 
-## Linux and Raspberry Pi
+## Shell installer: Linux and macOS
 
-For a supported Debian/Ubuntu/Raspberry Pi OS installation, download and inspect
-the installer before running it:
+Download and inspect the installer. Run it as the OS user who owns your coding
+projects and CLI sign-ins:
 
 ```sh
-curl -fL https://openagi.sh/install.sh -o install-openagi.sh
+curl -q -fsSL --proto '=https' https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh -o install-openagi.sh
 less install-openagi.sh
-sh install-openagi.sh
+sh install-openagi.sh --dry-run
 ```
 
-The same script is available from the source tree at
-`https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh`.
+| What you want | Run |
+| --- | --- |
+| Linux: install and start the daemon in this terminal | `sh install-openagi.sh install --mode portable --launch web` |
+| Linux: install and start a service in your systemd user session | `sh install-openagi.sh install --mode portable --launch service` |
+| Apple Silicon Mac: install and open the signed native app | `sh install-openagi.sh install --mode mac --launch desktop` |
+| Install now and start later | `sh install-openagi.sh install` |
 
-The installer chooses an existing Docker installation or a native Node/systemd
-path and prints the setup address. It may request sudo to install a system
-service or missing prerequisites. Choose the portable archive or source route
-if you want to run without system changes. The supported Docker targets are
-Linux x64 and arm64; a Raspberry Pi needs a compatible 64-bit OS for arm64.
+On Linux the installer verifies the release checksum and installs the bundled
+Node runtime under `${XDG_DATA_HOME:-$HOME/.local/share}/openagi`. It needs
+`curl`, GNU `tar`, `realpath`, `sha256sum`, and a compatible 64-bit Linux
+x64 or arm64 OS.
+It does not install packages or use sudo. A systemd user service starts at
+login. If your user service manager is unavailable, use the terminal launch.
+On macOS the installer checks the DMG and app with Gatekeeper. It defaults
+to `~/Applications` and reuses an existing `/Applications/OpenAGI.app` if
+present. You need write access to the app's folder to upgrade it.
+
+If your daemon is already running, open **http://127.0.0.1:43210/fleet**.
+The default setup page is **http://127.0.0.1:43210/setup**. Use the port your
+existing daemon is configured to serve. Installation alone does not start
+a process, move state, set up provider credentials, or import history.
+
+## Linux and Raspberry Pi
 
 For a source installation on macOS or Linux, install Node.js 22+ first, then:
 
@@ -109,6 +126,30 @@ Open **http://127.0.0.1:43210/**. To run at login/boot from a source install:
 npm run install-launchd              # macOS
 ./scripts/install-systemd.sh user     # Linux user service
 ```
+
+## Use the coding sessions you already have
+
+On the computer that runs the daemon, open **http://127.0.0.1:43210/fleet**.
+Choose **Observe** and use **Scan now** to see supported recent sessions in
+place. Keep using your coding tools and their existing sessions. Background
+scans and sending actions have their own settings; see the [Fleet guide](setup/fleet-supervisor.md).
+
+For a searchable copy of history in OpenAGI, run the CLI on the same computer.
+From a current source checkout (or a bundle that includes these commands):
+
+```sh
+node bin/openagi.js supervise                  # show the local Fleet URL
+node bin/openagi.js coding import --dry-run    # preview counts for all supported tools
+node bin/openagi.js coding import --sources codex,claude --dry-run
+node bin/openagi.js coding import --sources codex,claude --apply
+```
+
+Use the bundled Node executable when running from a portable release. The Mac
+app also has **Import history** in its coding workspace. Import reads the
+selected source files and writes an indexed copy to OpenAGI's local store. It
+does not move those files, restart a coding tool, or grant authority to resume
+a session. When using a custom state directory, set `OPENAGI_DATA_DIR` for the
+CLI to match the running daemon so it can read the existing login locally.
 
 ## Connect a model
 
@@ -154,8 +195,7 @@ integration and channel settings remain under **Advanced settings**.
 
 If you use Claude Code or Codex, it can walk you through the rest of setup.
 The versioned skill lives in [`skills/openagi-setup`](../skills/openagi-setup/SKILL.md).
-At the end of a run, `install.sh` offers to install it. You can also run it
-any time from an OpenAGI checkout or portable folder:
+Run it from an OpenAGI checkout or portable folder when you want help:
 
 ```sh
 sh scripts/setup-agent.sh                      # asks what to do
@@ -185,9 +225,8 @@ API keys, ChatGPT sign-in and local models stay in the browser at `/setup`. The
 skill never asks for a key or token.
 
 Without a terminal (CI, provisioning), nothing is installed and the manual
-steps are printed. Installer controls: `OPENAGI_AGENT_SETUP=skip`,
-`OPENAGI_AGENT=claude|codex|manual` and `OPENAGI_NONINTERACTIVE=1`. Run as your
-normal user; as root it only prints the command to run.
+steps are printed. Run as your normal user; as root it only prints the
+command to run.
 
 A CLI sign-in only works for the OS user the daemon runs as. A system service
 running as `openagi`, or a Docker container, cannot use your personal Claude
@@ -202,9 +241,10 @@ Binding the published port to loopback keeps setup on this computer.
 
 ```sh
 OPENAGI_AUTH_TOKEN="$(openssl rand -hex 32)"
+export OPENAGI_AUTH_TOKEN
 docker run -d --name openagi --restart unless-stopped \
   -p 127.0.0.1:43210:43210 -v openagi-data:/data \
-  -e OPENAGI_AUTH_TOKEN="$OPENAGI_AUTH_TOKEN" \
+  -e OPENAGI_AUTH_TOKEN \
   ghcr.io/spshulem/openagi:<version>
 ```
 
@@ -243,12 +283,24 @@ See the [first-use guide](GETTING_STARTED.md) for the six flows.
 
 ## Updates and data
 
-The Mac app checks its signed update feed; user preferences control automatic
-installation. Source installs can use `npm run update`; keep local source
-changes backed up and review the chosen update first. Replace a portable folder
-with a newer extracted release while the old process is stopped. Keep your
-separate state directory. Docker users replace the container with their chosen
-version and retain the data volume.
+For a shell install, stop the old daemon (Ctrl+C in its terminal or
+`systemctl --user stop openagi.service`), or quit the Mac app. Reuse the
+same launch and path options, including any custom state directory:
+
+```sh
+sh install-openagi.sh upgrade --mode portable --launch service  # Linux service
+sh install-openagi.sh upgrade --mode portable --launch web      # Linux terminal
+sh install-openagi.sh upgrade --mode mac --launch desktop       # native Mac app
+```
+
+The installer selects the latest stable GitHub release. Add `--version vX.Y.Z`
+to choose a specific published release. It verifies new files before switching
+the Linux launcher or replacing the Mac app. Use the same install directory
+for an upgrade. The Mac app also has its signed update feed. Windows portable
+users should stop the launcher and extract the new verified ZIP into a new
+folder. Source installs can use `npm run update`; review the update and back
+up local source changes first. Docker users update the image pin in their
+Compose file and keep the same data volume.
 
 State defaults to `~/.openagi` (`%USERPROFILE%\.openagi` on Windows).
 `OPENAGI_DATA_DIR` selects another directory. Back it up privately; it contains
