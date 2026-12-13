@@ -1036,7 +1036,7 @@ export class FailoverModelProvider {
 
     for (let index = 0; index < this.providers.length; index += 1) {
       const candidate = this.providers[index];
-      if (!candidate || (index === 0 ? candidate.isConfigured?.() === false : !canAttemptFallback(candidate))) continue;
+      if (!candidate || !canAttemptFallback(candidate)) continue;
       if (budgetOnly && !isZeroApiCostProvider(candidate)) continue;
 
       let invokedTool = false;

@@ -17,6 +17,28 @@ import { createModelProvider, DeterministicModelProvider } from "../src/model-pr
 import { createDefaultRuntime, createHostedInterface } from "../src/index.js";
 import { _resetDataDirCache } from "../src/data-dir.js";
 
+test("cold Codex primary awaits the login probe before an opted-in API fallback", async t => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-primary-probe-"));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const bin = makeExec(path.join(homeDir, "bin", "codex"));
+  fs.mkdirSync(path.join(homeDir, ".codex"));
+  fs.writeFileSync(path.join(homeDir, ".codex", "config.toml"), 'cli_auth_credentials_store = "auto"');
+  fs.writeFileSync(bin, '#!/bin/sh\necho "Logged in using ChatGPT" >&2\n');
+  let apiCalls = 0;
+  const chain = createModelProvider({
+    homeDir, env: { HOME: homeDir, PATH: "/usr/bin:/bin", OPENAI_API_KEY: "mock" },
+    preferred: "codex-cli", fallbackProviders: ["openai"], mobile: false,
+    codexCli: { bin, run: async (_, args) => {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({ reply: "from plan", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    } }
+  });
+  chain.fallbacks[0].generate = async () => { apiCalls++; return { text: "paid" }; };
+  assert.equal(chain.primary.isConfigured(), false);
+  assert.equal((await chain.generate({ input: "ping", messages: [] })).text, "from plan");
+  assert.equal(apiCalls, 0);
+});
+
 function makeExec(filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, "#!/bin/sh\necho ok\n", { mode: 0o755 });
