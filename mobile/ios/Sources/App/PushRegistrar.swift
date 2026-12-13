@@ -275,8 +275,11 @@ final class PushRegistrar {
             minted = true
         }
 
-        // Re-read every sync: turning notifications on later flips it.
-        let alerts = preferences.alerts && Self.alertsAllowed(await authorizationStatus())
+        // Re-read every sync: turning notification settings on later flips them.
+        // `alerts` is the OS-level delivery permission. `questions` is the
+        // independent Needs You preference; approvals and verified outcomes
+        // must remain deliverable when only Needs You is muted.
+        let alerts = Self.alertsAllowed(await authorizationStatus())
         guard stillCurrent(), let key = try? PushKeyStore.loadOrCreate() else { return }
         let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token, session: session)
         // Activities on the lock screen now belong to the pass being retired;
@@ -291,6 +294,7 @@ final class PushRegistrar {
         // A failure here is retried on the next sync with the same pass.
         guard let result = try? await client.registerPush(pass: current.pass, key: key.base64URLEncodedString(),
                                                          env: Self.env, activities: startToken != nil, alerts: alerts,
+                                                         questions: preferences.alerts,
                                                          approvals: preferences.approvals, outcomes: preferences.outcomes,
                                                          previews: preferences.previews),
               stillCurrent()

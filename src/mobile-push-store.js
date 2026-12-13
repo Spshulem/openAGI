@@ -14,7 +14,9 @@ import { decodePushKey } from "./mobile-push-envelope.js";
 // on the phone, persisted for the same reason: after a restart the next change
 // updates it instead of starting a second one. `activities: false` means the
 // phone takes alerts only (no Live Activity token, or the relay said so);
-// `alerts: false` that its notification permission is off. `renew: true`
+// `alerts: false` that its notification permission is off; `questions: false`
+// that Needs You alerts are muted while approvals/outcomes can remain on.
+// `renew: true`
 // means the relay refused the pass itself, so nothing is sent with it until
 // the phone posts a new one (POST /mobile/push answers it renew: true).
 // `approvals: true` means the phone's app can show and act on an approval
@@ -33,7 +35,7 @@ const FILE_VERSION = 1;
 /// { ok: false, error }, never throws.
 export function validatePushRegistration(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "body must be an object" };
-  const { pass, key, env, activities, alerts, approvals, outcomes, previews } = body;
+  const { pass, key, env, activities, alerts, questions, approvals, outcomes, previews } = body;
   if (typeof pass !== "string" || !pass.startsWith("p1.") || pass.length > PUSH_PASS_MAX) {
     return { ok: false, error: `pass must start with "p1." and be at most ${PUSH_PASS_MAX} chars` };
   }
@@ -41,12 +43,13 @@ export function validatePushRegistration(body) {
   if (!PUSH_ENVS.includes(env)) return { ok: false, error: `env must be one of ${PUSH_ENVS.join(", ")}` };
   if (activities !== undefined && typeof activities !== "boolean") return { ok: false, error: "activities must be a boolean" };
   if (alerts !== undefined && typeof alerts !== "boolean") return { ok: false, error: "alerts must be a boolean" };
+  if (questions !== undefined && typeof questions !== "boolean") return { ok: false, error: "questions must be a boolean" };
   if (approvals !== undefined && typeof approvals !== "boolean") return { ok: false, error: "approvals must be a boolean" };
   if (outcomes !== undefined && typeof outcomes !== "boolean") return { ok: false, error: "outcomes must be a boolean" };
   if (previews !== undefined && !["private", "full"].includes(previews)) return { ok: false, error: 'previews must be "private" or "full"' };
   // Lock-screen privacy: card text, options and approval summaries leave the
   // main only when the owner chose full previews on that phone.
-  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "full" ? "full" : "private" } };
+  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, questions: questions !== false, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "full" ? "full" : "private" } };
 }
 
 const copy = (record) => ({
@@ -75,6 +78,7 @@ export class MobilePushStore {
         notified: Array.isArray(record.notified) ? record.notified.filter((id) => typeof id === "string") : [],
         activities: record.activities !== false,
         alerts: record.alerts !== false,
+        questions: record.questions !== false,
         approvals: record.approvals === true,
         previews: record.previews === "full" ? "full" : "private",
         approvalsNotified: Array.isArray(record.approvalsNotified) ? record.approvalsNotified.filter((id) => typeof id === "string") : [],
@@ -108,6 +112,7 @@ export class MobilePushStore {
       registered: true,
       updatedAt: record.updatedAt,
       alerts: record.alerts !== false,
+      questions: record.questions !== false,
       approvals: record.approvals === true,
       outcomes: record.outcomes === true,
       activities: record.activities !== false,
@@ -122,7 +127,7 @@ export class MobilePushStore {
   /// the same pass keeps its activity state, a new pass is a new push-to-start
   /// token whose activity is not ours to update. The notified ids carry over
   /// either way: it is the same phone, which already saw those alerts.
-  put(nodeId, { pass, key, env, activities = true, alerts = true, approvals = false, outcomes = false, previews = "private" }) {
+  put(nodeId, { pass, key, env, activities = true, alerts = true, questions = true, approvals = false, outcomes = false, previews = "private" }) {
     const prior = this.records.get(nodeId);
     const samePass = prior?.pass === pass;
     const record = {
@@ -138,6 +143,7 @@ export class MobilePushStore {
       outcomesThroughId: outcomes === true ? (prior?.outcomesThroughId ?? "") : "",
       activities: activities !== false,
       alerts: alerts !== false,
+      questions: questions !== false,
       approvals: approvals === true,
       previews: previews === "full" ? "full" : "private",
       // The relay's verdicts belong to the pass, not the request.

@@ -24,13 +24,13 @@ const chatCard = (extra = {}) => ({
   summary: "Email Alex the notes", mode: "chat", announce: false, ...extra
 });
 
-function harness(t, { supervisor = null, approvals = true, alerts = true } = {}) {
+function harness(t, { supervisor = null, approvals = true, alerts = true, questions = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-push-approvals-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let now = T0;
   const pendingActions = new PendingActionStore({ dir: path.join(dir, "pending"), now: () => now });
   const store = new MobilePushStore({ dir });
-  store.put(NODE, { pass: "p1.pass-one", key: KEY, env: "sandbox", approvals, alerts, previews: "full" });
+  store.put(NODE, { pass: "p1.pass-one", key: KEY, env: "sandbox", approvals, alerts, questions, previews: "full" });
   const events = new EventEmitter();
   pendingActions.bindEvents(events);
 
@@ -171,6 +171,13 @@ test("owner-mode records, phones without the opt-in, and phones with alerts off 
   muted.store.put(NODE, { pass: "p1.pass-one", key: KEY, env: "sandbox", approvals: true, alerts: true });
   await muted.push.flush();
   assert.deepEqual(muted.sent.map((s) => s.collapseId), [card.id]);
+});
+
+test("muting Needs You does not mute approval quick actions", async (t) => {
+  const h = harness(t, { questions: false });
+  const card = h.pendingActions.enqueue(chatCard());
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), [card.id]);
 });
 
 test("an unreadable supervisor costs its own alerts, never the approvals", async (t) => {

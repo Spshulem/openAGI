@@ -96,6 +96,7 @@ test("a paired phone can read delivery status without receiving secrets", async 
     registered: true,
     updatedAt: body.updatedAt,
     alerts: true,
+    questions: true,
     approvals: false,
     outcomes: false,
     activities: true,
@@ -162,6 +163,7 @@ test("bad bodies are refused with 400 and nothing is stored", async (t) => {
     { ...REGISTRATION, env: "staging" },
     { ...REGISTRATION, activities: "no" },
     { ...REGISTRATION, alerts: 1 },
+    { ...REGISTRATION, questions: "no" },
     [],
     "not json"
   ];

@@ -304,10 +304,11 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(sent["env"] as? String, "production")
         XCTAssertEqual(sent["activities"] as? Bool, false)
         XCTAssertEqual(sent["alerts"] as? Bool, false)
+        XCTAssertEqual(sent["questions"] as? Bool, true, "Needs You is independently enabled")
         XCTAssertEqual(sent["approvals"] as? Bool, true, "this build acts on approval alerts")
         XCTAssertEqual(sent["outcomes"] as? Bool, true, "this build shows verified-outcome alerts")
         XCTAssertEqual(sent["previews"] as? String, "private")
-        XCTAssertEqual(sent.count, 8)
+        XCTAssertEqual(sent.count, 9)
 
         respond(200, #"{"ok":true,"renew":true}"#)
         let renew = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true)
@@ -325,10 +326,11 @@ final class SupervisorPushRequestTests: XCTestCase {
     }
 
     func testPushStatusReadbackDoesNotNeedTheRelayPass() async throws {
-        respond(200, #"{"registered":true,"updatedAt":"2026-12-13T21:00:00Z","alerts":true,"approvals":true,"outcomes":true,"activities":true,"previews":"private","renew":false,"noLiveActivity":false,"activityRunning":false}"#)
+        respond(200, #"{"registered":true,"updatedAt":"2026-12-13T21:00:00Z","alerts":true,"questions":true,"approvals":true,"outcomes":true,"activities":true,"previews":"private","renew":false,"noLiveActivity":false,"activityRunning":false}"#)
         let status = try await makeClient().pushRegistrationStatus()
         XCTAssertTrue(status.registered)
         XCTAssertTrue(status.alerts)
+        XCTAssertTrue(status.questions)
         XCTAssertTrue(status.approvals)
         XCTAssertTrue(status.outcomes)
         XCTAssertEqual(status.previews, "private")

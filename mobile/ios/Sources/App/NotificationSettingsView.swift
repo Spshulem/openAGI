@@ -123,6 +123,7 @@ struct NotificationSettingsView: View {
         guard let registration else { return "The server has not confirmed a push registration for this phone." }
         if registration.renew { return "The server rejected the current push channel. Refresh registration to create a replacement." }
         let parts = [
+            registration.questions ? "Needs You" : nil,
             registration.approvals ? "approvals" : nil,
             registration.outcomes ? "verified outcomes" : nil,
             registration.activities && !registration.noLiveActivity ? "Live Activity" : "alerts only"
