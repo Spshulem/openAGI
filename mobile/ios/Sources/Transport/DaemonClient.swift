@@ -668,6 +668,13 @@ public actor DaemonClient {
         request.timeoutInterval = 20
         let (data, response) = try await Self.networkCall(request, session: session)
         guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        if http.statusCode == 404, path.hasSuffix("/run-parallel") {
+            let refusal = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data)
+            if refusal?.error == "queue_item_not_found" {
+                throw HubQueueRefused(code: "queue_item_not_found", message: refusal?.message)
+            }
+            throw HubQueueRefused(code: "parallel_hub_outdated", message: "Update your OpenAGI hub to run queued messages in parallel.")
+        }
         if [400, 409, 413, 429].contains(http.statusCode) {
             let refusal = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data)
             if let message = Self.legacyFourImageOutdatedMessage(code: refusal?.error, message: refusal?.message) {
@@ -756,6 +763,16 @@ public actor DaemonClient {
         let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)/send-now", method: "POST", query: query)
         let answer = try Self.decodeJSON(SendNowAnswer.self, from: data)
         return (TurnInterruptOutcome.fromServer(status: answer.status, tool: answer.tool), answer.queue)
+    }
+
+    /// Launch one queued message without interrupting the primary reply.
+    public func runQueuedInParallel(thread: ConversationThread, requestId: String, conversationId: String) async throws -> HubQueueSnapshot {
+        let query = conversationId == "main" ? [] : [URLQueryItem(name: "conversationId", value: conversationId)]
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)/run-parallel", method: "POST", query: query)
+        guard let snapshot = try Self.decodeJSON(QueueEnvelope.self, from: data).queue else {
+            throw DaemonError.malformedResponse
+        }
+        return snapshot
     }
 
     public func conversations() async throws -> [ConversationSummary] {

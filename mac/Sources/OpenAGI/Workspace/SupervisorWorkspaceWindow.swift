@@ -150,19 +150,9 @@ enum SidebarRecentSessionsHelper {
   static func resolveRecents(
     mruKeys: [String],
     briefs: [SupervisorSessionBrief],
-    limit: Int = 6
+    limit: Int = CodingSessionRecents.visibleLimit
   ) -> [SupervisorSessionBrief] {
-    guard limit > 0, !briefs.isEmpty else { return [] }
-    let byId = Dictionary(briefs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    var seen = Set<String>()
-    var out: [SupervisorSessionBrief] = []
-
-    for key in mruKeys {
-      guard out.count < limit, let brief = byId[key], seen.insert(brief.id).inserted else { continue }
-      out.append(brief)
-    }
-
-    return out
+    CodingSessionRecents.resolve(keys: mruKeys, rows: briefs, key: \.id, limit: limit)
   }
 }
 
@@ -424,6 +414,7 @@ struct SupervisorWorkspaceView: View {
   @FocusState private var focusedThreadSlot: String?
   @State private var focusedThreadRootID: String? = nil
   @State private var threadOverlayComposerText: String = ""
+  @State private var focusedThreadDrafts: [String: String] = [:]
   @FocusState private var threadOverlayComposerFocused: Bool
 
   @State private var showNewSessionCreator = false
@@ -1345,7 +1336,7 @@ struct SupervisorWorkspaceView: View {
       }
       if !sidebarRecentsCollapsed,
          SidebarRecentSessionsHelper.resolveRecents(
-           mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
+           mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw) + fleet.migratedRecents,
            briefs: sessionBriefs,
            limit: 6
          ).contains(where: { $0.id == threadKey }) {
@@ -1427,15 +1418,14 @@ struct SupervisorWorkspaceView: View {
         openQuestionThreadKeys: cachedOpenKeys,
         limit: 8
       )
-      let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw)
+      let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw) + fleet.migratedRecents
       let offlineBriefs = recentKeys.compactMap { key -> SupervisorSessionBrief? in
         guard let detail = fleet.details[key] else { return nil }
         return SupervisorSessionBrief(id: key, project: detail.workspace ?? "General", title: detail.title ?? key)
       }
       let cachedRecentSessions = SidebarRecentSessionsHelper.resolveRecents(
-        mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
-        briefs: cachedBriefs + offlineBriefs,
-        limit: 6
+        mruKeys: recentKeys,
+        briefs: cachedBriefs + offlineBriefs
       )
 
       ScrollView(.vertical, showsIndicators: false) {
@@ -6420,6 +6410,9 @@ struct SupervisorWorkspaceView: View {
 
         let isDictatingHere = dictation.activeSlotKey == slotKey
         Button {
+          if !isDictatingHere && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
+            SupervisorOnCall.shared.pause("Paused while dictating to chat.")
+          }
           dictation.toggle(slotKey: slotKey, currentText: { threadReplyText[slotKey] ?? "" }) { updated in
             threadReplyText[slotKey] = updated
           }
@@ -6456,7 +6449,7 @@ struct SupervisorWorkspaceView: View {
           }
         }
         .buttonStyle(.plain)
-        .disabled(!hasTextOrPhoto)
+        .disabled(!hasTextOrPhoto || (isDictatingHere && dictation.isFinishing))
         .help(isBusy ? "Queue next reply" : "Send reply")
       }
       .padding(.horizontal, 10)
@@ -6485,7 +6478,10 @@ struct SupervisorWorkspaceView: View {
     slotKey: String,
     onSubmitReply: @escaping (String, [[String: Any]]) async -> FleetNote
   ) {
-    if dictation.activeSlotKey == slotKey { dictation.stop() }
+    if dictation.activeSlotKey == slotKey {
+      guard !dictation.isFinishing else { return }
+      dictation.stop()
+    }
     var rawText = threadReplyText[slotKey] ?? ""
     var imgs = threadReplyImages[slotKey] ?? []
     let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
@@ -6698,17 +6694,28 @@ struct SupervisorWorkspaceView: View {
     Color.clear.frame(height: 20)
   }
 
+  private func focusedThreadDictationSlot(_ rootID: String) -> String { "supervisor-thread:\(rootID)" }
+
+  private func saveFocusedThreadDraft() {
+    guard let rootID = focusedThreadRootID else { return }
+    if dictation.activeSlotKey == focusedThreadDictationSlot(rootID) { dictation.stop() }
+    focusedThreadDrafts[rootID] = threadOverlayComposerText.isEmpty ? nil : threadOverlayComposerText
+  }
+
   private func openFocusedThread(rootId: String) {
+    guard focusedThreadRootID != rootId else { return }
+    saveFocusedThreadDraft()
     withAnimation(.spring(duration: 0.22)) {
       focusedThreadRootID = rootId
     }
-    threadOverlayComposerText = ""
+    threadOverlayComposerText = focusedThreadDrafts[rootId] ?? ""
     Task { @MainActor in
       threadOverlayComposerFocused = true
     }
   }
 
   private func closeFocusedThread() {
+    saveFocusedThreadDraft()
     withAnimation(.easeOut(duration: 0.16)) {
       focusedThreadRootID = nil
     }
@@ -7282,7 +7289,16 @@ struct SupervisorWorkspaceView: View {
             .frame(height: 0.5)
 
           // Docked inline reply composer sending directly into `threadRootId`
+          let slot = focusedThreadDictationSlot(rootId)
+          let isDictatingHere = dictation.activeSlotKey == slot
           let canSend = !threadOverlayComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !(isDictatingHere && dictation.isFinishing)
+          if let error = dictation.statusError {
+            Text(error)
+              .font(.caption)
+              .foregroundStyle(appearance.caution)
+              .padding(.horizontal, 12)
+          }
           HStack(alignment: .bottom, spacing: 8) {
             TextField("Reply in thread…", text: $threadOverlayComposerText, axis: .vertical)
               .textFieldStyle(.plain)
@@ -7292,6 +7308,25 @@ struct SupervisorWorkspaceView: View {
               .onSubmit {
                 sendFocusedThreadReply(replyToId: lastThreadMsgId, rootId: rootId)
               }
+
+            Button {
+              if !isDictatingHere && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
+                SupervisorOnCall.shared.pause("Paused while dictating to chat.")
+              }
+              dictation.toggle(slotKey: slot, currentText: { threadOverlayComposerText }) { text in
+                threadOverlayComposerText = text
+              }
+            } label: {
+              Image(systemName: isDictatingHere ? "stop.fill" : "mic")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isDictatingHere ? WorkspaceTheme.alert : appearance.inkSecondary)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isDictatingHere && dictation.isFinishing)
+            .help(isDictatingHere ? "Stop dictation" : "Dictate reply")
+            .accessibilityLabel(isDictatingHere ? "Stop dictation" : "Dictate reply")
 
             Button {
               sendFocusedThreadReply(replyToId: lastThreadMsgId, rootId: rootId)
@@ -7336,9 +7371,14 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func sendFocusedThreadReply(replyToId: String, rootId: String) {
+    if dictation.activeSlotKey == focusedThreadDictationSlot(rootId) {
+      guard !dictation.isFinishing else { return }
+      dictation.stop()
+    }
     let trimmed = threadOverlayComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     let draftToRestore = threadOverlayComposerText
+    focusedThreadDrafts[rootId] = nil
     threadOverlayComposerText = ""
     Task {
       let ok = await supervisor.sendMessage(
@@ -7349,9 +7389,13 @@ struct SupervisorWorkspaceView: View {
         replyToMessageId: replyToId,
         threadRootId: rootId
       )
-      if !ok && threadOverlayComposerText.isEmpty {
-        threadOverlayComposerText = draftToRestore
-      } else if ok {
+      if !ok {
+        if focusedThreadRootID == rootId, threadOverlayComposerText.isEmpty {
+          threadOverlayComposerText = draftToRestore
+        } else if focusedThreadRootID != rootId, focusedThreadDrafts[rootId] == nil {
+          focusedThreadDrafts[rootId] = draftToRestore
+        }
+      } else {
         await fleet.fetchOwnerRequests()
       }
     }
@@ -8378,14 +8422,9 @@ struct SupervisorWorkspaceView: View {
             inlineChatOpen.toggle()
           }
         } label: {
-          HStack(spacing: 4) {
-            Image(systemName: "bubble.left.and.bubble.right")
-              .font(.caption.weight(.semibold))
-            Text("\(supervisor.messages.count)")
-              .font(.caption2.weight(.semibold))
-          }
-          .padding(.horizontal, 9)
-          .padding(.vertical, 6)
+          Image(systemName: "bubble.left.and.bubble.right")
+            .font(.caption.weight(.semibold))
+            .frame(width: 30, height: 30)
           .background(
             (inlineChatOpen ? WorkspaceTheme.live : WorkspaceTheme.muted).opacity(0.14),
             in: Capsule()
@@ -8394,6 +8433,8 @@ struct SupervisorWorkspaceView: View {
         }
         .buttonStyle(.plain)
         .help(inlineChatOpen ? "Minimize Supervisor chat drawer" : "Show Supervisor chat history")
+        .accessibilityLabel(inlineChatOpen ? "Minimize Supervisor chat drawer" : "Show Supervisor chat history")
+        .accessibilityValue("\(supervisor.messages.count) messages")
       }
 
       let isDictatingSupervisor = dictation.activeSlotKey == "supervisor-composer"
@@ -8444,7 +8485,7 @@ struct SupervisorWorkspaceView: View {
         )
       }
       .buttonStyle(.plain)
-      .disabled(!canSend)
+      .disabled(!canSend || (isDictatingSupervisor && dictation.isFinishing))
       .help(supervisor.isBusy
         ? "\(supervisor.busySendBehavior.busyLabel) (⌥↩: \(supervisor.busySendBehavior.other == .sendNow ? "Send anyway" : "Queue instead"))"
         : "Send to Supervisor")
@@ -8591,7 +8632,7 @@ struct SupervisorWorkspaceView: View {
           }
         }
 
-        if !pulse.workingAgents.isEmpty {
+        if !pulse.dispatchedAgents.isEmpty {
           let count = pulse.workingAgents.count
           Button {
             showPulseAgentsPopover.toggle()
@@ -8600,7 +8641,7 @@ struct SupervisorWorkspaceView: View {
               Image(systemName: "record.circle")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(appearance.accent)
-              Text(count == 1 ? "This chat: 1 working" : "This chat: \(count) working")
+              Text(count > 0 ? "Agents · \(count) working" : "Agents in this chat")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(appearance.ink)
             }
@@ -8611,7 +8652,7 @@ struct SupervisorWorkspaceView: View {
           }
           .buttonStyle(.plain)
           .popover(isPresented: $showPulseAgentsPopover, arrowEdge: .top) {
-            chatPulseWorkingAgentsPopover(pulse.workingAgents)
+            chatPulseAgentsPopover(pulse.dispatchedAgents)
           }
         }
 
@@ -8713,7 +8754,7 @@ struct SupervisorWorkspaceView: View {
     .background(appearance.elevated)
   }
 
-  private func chatPulseWorkingAgentsPopover(_ entries: [WorkingChatAgentEntry]) -> some View {
+  private func chatPulseAgentsPopover(_ entries: [WorkingChatAgentEntry]) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Agents dispatched from this chat (\(entries.count))")
         .font(.system(size: 12.5, weight: .semibold))
@@ -8915,6 +8956,7 @@ struct SupervisorWorkspaceView: View {
   /// running" preference ("Send anyway" / "Queue instead"; also ⌥↩).
   private func sendFromWorkspace(override: BusySendBehavior? = nil) {
     if dictation.activeSlotKey == "supervisor-composer" {
+      guard !dictation.isFinishing else { return }
       dictation.stop()
     }
     var rawDraft = composerText

@@ -868,6 +868,9 @@ struct CodingImportSheet: View {
 
     var body: some View {
         Form {
+            Section {
+                Text("Import copies existing coding history from your hub. Use Supervisor → Sessions to watch live work, with or without importing.")
+            }
             Section("Sources (Read-Only, Secrets Stripped)") {
                 Toggle("Paseo", isOn: $includePaseo)
                 Toggle("Conductor", isOn: $includeConductor)

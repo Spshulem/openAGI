@@ -458,7 +458,7 @@ struct SupervisorView: View {
                 // Board, Model and Settings in More; channels in the chips;
                 // tasks in the Tasks tab.
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if !isUITesting {
+                    if !isUITesting && horizontalSizeClass != .compact {
                         Button("Search", systemImage: "magnifyingglass") {
                             activeSheet = .search
                         }
@@ -1376,12 +1376,14 @@ struct SupervisorView: View {
                     .fill(lastLoadFailed ? Theme.alert : (isLive ? Color.green : Theme.muted))
                     .frame(width: 7, height: 7)
                 // It opens Sessions, so it reads as navigation, not status.
-                Text("Sessions · \(label)")
-                    .font(Theme.Typography.caption.weight(.medium))
-                    .lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
+                if horizontalSizeClass == .compact {
+                    Image(systemName: "terminal")
+                        .font(.system(size: Theme.iconSize, weight: .medium))
+                } else {
+                    Text("Sessions · \(label)")
+                        .font(Theme.Typography.caption.weight(.medium))
+                        .lineLimit(1)
+                }
             }
             .frame(minHeight: 44)
             .contentShape(.rect)
@@ -1410,6 +1412,11 @@ struct SupervisorView: View {
 
     private var overflowMenu: some View {
         Menu {
+            if !isUITesting && horizontalSizeClass == .compact {
+                Button("Search", systemImage: "magnifyingglass") { activeSheet = .search }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .accessibilityIdentifier("open-mobile-search")
+            }
             let isScanning = scanning || state?.running == true
             Button(isScanning ? "Scanning…" : "Scan now", systemImage: "arrow.clockwise") {
                 Task { await scan() }
@@ -4056,6 +4063,7 @@ private struct ActiveSessionsSheet: View {
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
     @Environment(\.themeAccentPalette) private var accentPalette
     @State private var browseMode: BoardBrowseMode
+    @AppStorage("supervisor.recentsExpanded") private var recentsExpanded = true
     @State private var query = ""
     @State private var searchHits: [FleetSearchHit] = []
     @State private var codingEventIDsByKey: [String: String] = [:]
@@ -4107,10 +4115,16 @@ private struct ActiveSessionsSheet: View {
     }
 
     private var threads: [FleetThread] {
-        let sorted = SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+    }
+
+    private var recentThreads: [FleetThread] {
         let keys = model.recentThreadKeys + (state?.snapshot?.migratedRecents ?? [])
-        let visits = Dictionary(keys.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-        return sorted.sorted { (visits[$0.key] ?? Int.max) < (visits[$1.key] ?? Int.max) }
+        let cached = model.recentThreadKeys.compactMap { key -> FleetThread? in
+            guard let detail = model.cachedThreadDetails[key] else { return nil }
+            return FleetThread(key: key, lastAgentText: detail.lastAgentMessage?.text)
+        }
+        return CodingSessionRecents.resolve(keys: keys, rows: threads + cached, key: \.key)
     }
 
     private var activeProject: FleetProjectGroup? {
@@ -4451,6 +4465,16 @@ private struct ActiveSessionsSheet: View {
                 case .themes:
                     themesContent(isWide: isWide)
                 case .sessions:
+                    if !recentThreads.isEmpty {
+                        Section("Recents") {
+                            DisclosureGroup("Recently opened (\(recentThreads.count))", isExpanded: $recentsExpanded) {
+                                ForEach(recentThreads) { thread in
+                                    sessionRow(thread, isWide: isWide)
+                                }
+                            }
+                            .accessibilityIdentifier("coding-session-recents")
+                        }
+                    }
                     Section(threads.isEmpty ? "Sessions" : SupervisorFormat.summary(threads)) {
                         if state?.snapshot == nil {
                             Text("No scan yet. Tap Scan now.")
@@ -4465,40 +4489,8 @@ private struct ActiveSessionsSheet: View {
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
                         } else {
-                            let proposing = state?.mode == FleetMode.propose.rawValue
                             ForEach(threads) { thread in
-                                let isSelected = isWide && inspectedThread?.key == thread.key
-                                HStack(spacing: 6) {
-                                    Button {
-                                        selectThread(thread, isWide: isWide)
-                                    } label: {
-                                        ThreadRow(
-                                            thread: thread,
-                                            hasProposal: proposing && !SupervisorFormat.proposed(for: thread, in: state?.actions ?? []).isEmpty,
-                                            isSelected: isSelected
-                                        )
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(.rect)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    if !isWide && onOpenConversation != nil {
-                                        Button {
-                                            onSelectThread(thread)
-                                        } label: {
-                                            Image(systemName: "info.circle")
-                                                .font(.system(size: Theme.iconSize, weight: .regular))
-                                                .foregroundStyle(Theme.muted)
-                                                .frame(width: 40, height: 40)
-                                                .contentShape(.rect)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Session details")
-                                    }
-                                }
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+                                sessionRow(thread, isWide: isWide)
                             }
                         }
                     }
@@ -4513,6 +4505,39 @@ private struct ActiveSessionsSheet: View {
         .listSectionSpacing(10)
         .scrollContentBackground(.hidden)
         .background(isWide ? Theme.sidebar : Theme.canvas)
+    }
+
+    private func sessionRow(_ thread: FleetThread, isWide: Bool) -> some View {
+        let isSelected = isWide && inspectedThread?.key == thread.key
+        let hasProposal = state?.mode == FleetMode.propose.rawValue
+            && !SupervisorFormat.proposed(for: thread, in: state?.actions ?? []).isEmpty
+        return HStack(spacing: 6) {
+            Button {
+                selectThread(thread, isWide: isWide)
+            } label: {
+                ThreadRow(thread: thread, hasProposal: hasProposal, isSelected: isSelected)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+
+            if !isWide && onOpenConversation != nil {
+                Button {
+                    onSelectThread(thread)
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: Theme.iconSize, weight: .regular))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 40, height: 40)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Session details")
+            }
+        }
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
     }
 
     @ViewBuilder

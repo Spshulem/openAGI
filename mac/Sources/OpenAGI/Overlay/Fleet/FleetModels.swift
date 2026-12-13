@@ -712,11 +712,12 @@ struct FleetState: Decodable, Equatable {
   var cards: [FleetCardBrief] = []
   var preferences: FleetPreferences? = nil
   var freshnessBanner: FleetFreshnessBanner? = nil
+  var migratedRecents: [String] = []
 
   enum CodingKeys: String, CodingKey {
     case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards, preferences, freshness
   }
-  private enum SnapshotKeys: String, CodingKey { case threads }
+  private enum SnapshotKeys: String, CodingKey { case threads, migratedRecents }
   private enum FreshnessKeys: String, CodingKey { case banner }
 
   var status: FleetStatus {
@@ -756,6 +757,7 @@ extension FleetState {
     let snapshot = try? c.nestedContainer(keyedBy: SnapshotKeys.self, forKey: .snapshot)
     let rawThreads = (try? snapshot?.decodeIfPresent([Lossy<FleetThread>].self, forKey: .threads)) ?? nil
     threads = (rawThreads ?? []).compactMap { $0.value }
+    migratedRecents = (try? snapshot?.decodeIfPresent([String].self, forKey: .migratedRecents)) ?? []
     activityEvents = ((try? c.decodeIfPresent([Lossy<FleetActivityEvent>].self, forKey: .activityEvents)) ?? []).compactMap { $0.value }
     cards = ((try? c.decodeIfPresent([Lossy<FleetCardBrief>].self, forKey: .cards)) ?? []).compactMap { $0.value }
     preferences = try? c.decodeIfPresent(FleetPreferences.self, forKey: .preferences)

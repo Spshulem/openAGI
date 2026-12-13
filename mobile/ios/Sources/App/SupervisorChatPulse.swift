@@ -617,6 +617,11 @@ struct SupervisorChatPulseBar: View {
 
     let waitingCount: Int
     let workingAgentsCount: Int
+    let dispatchedAgentCount: Int
+    private var showsAgents: Bool { dispatchedAgentCount > 0 || workingAgentsCount > 0 }
+    private var agentLabel: String {
+        workingAgentsCount > 0 ? "\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working" : "Agents in this chat"
+    }
     let onTapWaiting: () -> Void
     let onTapAgents: () -> Void
 
@@ -629,9 +634,10 @@ struct SupervisorChatPulseBar: View {
                     .accessibilityLabel("\(waitingCount) approvals waiting for you")
                     .accessibilityIdentifier("supervisor-pulse-approvals")
             }
-            if workingAgentsCount > 0 {
-                compactCount(workingAgentsCount, icon: "person.2.fill", tint: Theme.live, action: onTapAgents)
-                    .accessibilityLabel("\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working")
+            if showsAgents {
+                compactCount(workingAgentsCount > 0 ? workingAgentsCount : dispatchedAgentCount, icon: "person.2.fill",
+                             tint: workingAgentsCount > 0 ? Theme.live : Theme.muted, action: onTapAgents)
+                    .accessibilityLabel(agentLabel)
                     .accessibilityIdentifier("supervisor-pulse-agents")
             }
         }
@@ -660,7 +666,7 @@ struct SupervisorChatPulseBar: View {
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
-        if waitingCount > 0 || workingAgentsCount > 0 {
+        if waitingCount > 0 || showsAgents {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if waitingCount > 0 {
@@ -685,13 +691,13 @@ struct SupervisorChatPulseBar: View {
                         .accessibilityIdentifier("supervisor-pulse-approvals")
                     }
 
-                    if workingAgentsCount > 0 {
+                    if showsAgents {
                         Button(action: onTapAgents) {
                             HStack(spacing: 6) {
                                 Image(systemName: "record.circle")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Theme.live)
-                                Text("\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working")
+                                    .foregroundStyle(workingAgentsCount > 0 ? Theme.live : Theme.muted)
+                                Text(agentLabel)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(Theme.ink)
                                     .lineLimit(1)
@@ -703,7 +709,7 @@ struct SupervisorChatPulseBar: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working")
+                        .accessibilityLabel(agentLabel)
                         .accessibilityIdentifier("supervisor-pulse-agents")
                     }
                 }
