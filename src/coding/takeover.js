@@ -342,6 +342,7 @@ export function batchPaseoTakeover({
   let queuesMigrated = 0;
   const skippedReasons = {};
   const promotedChatIds = [];
+  const sources = new Map(readPaseoDiskInventory(paseoHome).activeRecords.map(record => [record.agentId, record]));
 
   for (const chat of allChats) {
     const isPaseo = isPaseoOriginatedChat(chat);
@@ -351,6 +352,13 @@ export function batchPaseoTakeover({
 
     if (chat.executionState === "direct_owned") {
       alreadyDirect += 1;
+      continue;
+    }
+
+    const source = sources.get(chat.metadata?.paseoAgentId);
+    if (isPaseo && (source?.busy || ["running", "initializing", "busy"].includes(chat.status))) {
+      skipped += 1;
+      skippedReasons.source_busy = (skippedReasons.source_busy ?? 0) + 1;
       continue;
     }
 
@@ -456,6 +464,8 @@ function readPaseoDiskInventory(paseoHome) {
           }
           activeRecords.push({
             agentId: String(raw.id),
+            busy: ["running", "initializing", "busy"].includes(st),
+            nativeId: cleanNativeHandle(raw.persistence?.sessionId ?? raw.runtimeInfo?.sessionId, provider),
             title: redactCodingText(String(raw.title ?? `Paseo ${raw.id}`)).text.slice(0, 140),
             provider,
             cwd: raw.cwd ?? null
@@ -475,6 +485,7 @@ function readPaseoDiskInventory(paseoHome) {
     archivedAgents,
     byProvider,
     schedulesCount: schedScan.schedules.length,
+    activeSchedules: schedScan.schedules.filter(s => s.enabled).length,
     activeRecords
   };
 }
@@ -540,11 +551,21 @@ export function buildMigrationAudit({
 
   const untransferredSample = [];
   const seenSampleIds = new Set();
+  const handoffChecks = {};
   for (const rec of disk.activeRecords) {
-    if (untransferredSample.length >= 25) break;
-    if (refs.agentIds.has(rec.agentId)) continue;
     const chat = chatByPaseoAgentId.get(rec.agentId) ?? null;
-    if (chat?.executionState === "direct_owned") continue;
+    let reason = chat ? "not_yet_promoted" : "not_yet_imported";
+    if (chat?.executionState === "direct_owned") {
+      const binding = chat.executionBinding;
+      if (chat.archivedAt) reason = "archived_copy";
+      else if (rec.busy) reason = "source_busy";
+      else if (!rec.nativeId || !binding?.nativeSessionId) reason = "handle_unverified";
+      else if (normalizeDirectProvider(rec.provider) !== normalizeDirectProvider(binding.provider)
+        || rec.nativeId !== cleanNativeHandle(binding.nativeSessionId, binding.provider)) reason = "verify_handoff";
+      else continue;
+    }
+    handoffChecks[reason] = (handoffChecks[reason] ?? 0) + 1;
+    if (untransferredSample.length >= 25) continue;
     seenSampleIds.add(rec.agentId);
     untransferredSample.push({
       agentId: rec.agentId,
@@ -553,7 +574,7 @@ export function buildMigrationAudit({
       cwd: rec.cwd,
       chatId: chat?.chatId ?? null,
       executionState: chat?.executionState ?? null,
-      reason: chat ? "not_yet_promoted" : "not_yet_imported"
+      reason
     });
   }
   for (const chat of allChats) {
@@ -583,6 +604,8 @@ export function buildMigrationAudit({
       totalAgents: disk.totalAgents,
       activeAgents: disk.activeAgents,
       runningAgents: disk.runningAgents,
+      activeSchedules: disk.activeSchedules,
+      handoffChecks,
       archivedAgents: disk.archivedAgents,
       byProvider: disk.byProvider,
       schedulesCount: disk.schedulesCount
