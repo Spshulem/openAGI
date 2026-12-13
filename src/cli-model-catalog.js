@@ -29,10 +29,10 @@ function codexConfigModel(file, fsImpl) {
   return null;
 }
 
-export function codexDefaultModel({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
+export function codexConfiguredModel({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
   const dir = env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");
   const pinned = env.CODEX_CLI_MODEL?.trim() || codexConfigModel(path.join(dir, "config.toml"), fsImpl);
-  return pinned && idPattern.test(pinned) ? pinned : "auto";
+  return pinned && idPattern.test(pinned) ? pinned : null;
 }
 
 export function cliModelCatalog(provider, { env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, includeOpenAGIPin = true } = {}) {

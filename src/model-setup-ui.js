@@ -92,23 +92,39 @@ function detectSubscriptionProviders({ existingEnv = {}, dataDir = null, detecte
 export function renderModelSetup({ proposedToken, existingEnv = {}, existingFleet = null, dataDir = null, detectedProviders = null }) {
   const value = (key, fallback = "") => escape(existingEnv[key] ?? fallback);
   const saved = key => existingEnv[key] ? '<span class="saved">Saved key · leave blank to keep</span>' : '';
+  const plans = ['claude-cli', 'codex-cli', 'chatgpt'];
+  const providers = [...plans, 'anthropic', 'openai', 'local', 'on-device'];
+  const { claudeReady, claudeInstalled, codexReady, codexInstalled, chatgptReady } = detectSubscriptionProviders({ existingEnv, dataDir, detectedProviders });
+  const selected = providers.includes(existingEnv.OPENAGI_PROVIDER) ? existingEnv.OPENAGI_PROVIDER
+    : existingEnv.ANTHROPIC_API_KEY ? 'anthropic'
+    : existingEnv.OPENAI_API_KEY ? 'openai'
+    : existingEnv.OPENAGI_LOCAL_MODEL ? 'local'
+    : claudeReady ? 'claude-cli' : codexReady ? 'codex-cli' : chatgptReady ? 'chatgpt' : 'anthropic';
+  const planDefault = !providers.includes(existingEnv.OPENAGI_PROVIDER)
+    && !existingEnv.ANTHROPIC_API_KEY && !existingEnv.OPENAI_API_KEY && !existingEnv.OPENAGI_LOCAL_MODEL;
+  const guidesNewInstall = planDefault && !existingFleet && ![
+    'OPENAGI_FLEET_MODE', 'OPENAGI_SUPERVISOR_AUTO_APPROVE', 'OPENAGI_SUPERVISOR_AUTO_SLICES',
+    'OPENAGI_SUPERVISOR_CADENCE', 'OPENAGI_SUPERVISOR_NUDGES', 'OPENAGI_VOICE'
+  ].some(key => String(existingEnv[key] ?? '').trim());
+  const usePlanPreset = planDefault && plans.includes(selected);
   const hasExistingInstall = Boolean((existingEnv.OPENAGI_AUTH_TOKEN ?? '').trim() || existingFleet);
   const savedPrefs = existingFleet?.preferences ?? null;
   const savedMode = typeof existingFleet?.mode === 'string' && ['observe', 'propose', 'auto'].includes(existingFleet.mode) ? existingFleet.mode : null;
   const envFleetMode = ['observe', 'propose', 'auto'].includes(String(existingEnv.OPENAGI_FLEET_MODE ?? '').trim().toLowerCase())
     ? String(existingEnv.OPENAGI_FLEET_MODE).trim().toLowerCase() : null;
-  const initialFleetMode = savedMode ?? envFleetMode ?? 'propose';
+  const initialFleetMode = savedMode ?? envFleetMode ?? (usePlanPreset ? 'propose' : 'auto');
   const rawAutoApprove = String(existingEnv.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? '').trim().toLowerCase();
   const initialAutoApprove = typeof savedPrefs?.autoApprove === 'boolean'
     ? (savedPrefs.autoApprove ? 'true' : 'false')
-    : (['true', '1', 'yes', 'on'].includes(rawAutoApprove) ? 'true' : 'false');
+    : String(['true', '1', 'yes', 'on'].includes(rawAutoApprove)
+      || (!usePlanPreset && !['false', '0', 'no', 'off', 'ask'].includes(rawAutoApprove)));
   const sliceMap = savedPrefs?.autoSlices && typeof savedPrefs.autoSlices === 'object'
     ? savedPrefs.autoSlices
     : parseAutoSlicesEnv(existingEnv.OPENAGI_SUPERVISOR_AUTO_SLICES);
   const sliceKeys = ['in_scope_test_fix', 'pr_review_followup', 'lockfile_rebase'];
   const enabledSlices = sliceMap
     ? sliceKeys.filter(k => sliceMap[k] === 'auto')
-    : [];
+    : (usePlanPreset || hasExistingInstall ? [] : sliceKeys);
   const initialAutoSlices = enabledSlices.length === sliceKeys.length
     ? 'all'
     : (enabledSlices.length === 0 ? 'none' : enabledSlices.join(','));
@@ -121,18 +137,12 @@ export function renderModelSetup({ proposedToken, existingEnv = {}, existingFlee
     ? savedPrefs.defaultPermittedNudges : null;
   const envNudges = ['none', 'propose_only', 'resume_owner'].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? '').trim().toLowerCase())
     ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase() : null;
-  const initialNudges = savedNudges ?? envNudges ?? 'propose_only';
+  const initialNudges = savedNudges ?? envNudges ?? (usePlanPreset || hasExistingInstall ? 'propose_only' : 'resume_owner');
   const rawVoice = String(existingEnv.OPENAGI_VOICE ?? '').trim().toLowerCase();
   const initialVoice = rawVoice === ''
-    ? '0'
+    ? (usePlanPreset || hasExistingInstall ? '0' : '1')
     : (['1', 'true', 'on', 'yes'].includes(rawVoice) ? '1' : '0');
   const isConservative = initialFleetMode !== 'auto' && initialAutoApprove === 'false' && initialAutoSlices === 'none';
-  // claude-cli / codex-cli: a subscription signed in through the local CLI
-  // (`claude auth login`, `codex login`), e.g. by `openagi provider use`. Keep
-  // it selected so saving the dashboard login never asks for another model.
-  // When no API key or explicit provider is configured yet, auto-detect ready
-  // local CLI / ChatGPT subscriptions ($0 API key) and pre-select the first ready one.
-  const { claudeReady, claudeInstalled, codexReady, codexInstalled, chatgptReady } = detectSubscriptionProviders({ existingEnv, dataDir, detectedProviders });
   const claudeBadge = claudeReady ? 'Ready ($0 API key)' : claudeInstalled ? 'Installed · sign in' : 'Subscription ($0 API)';
   const codexBadge = codexReady ? 'Ready ($0 API key)' : codexInstalled ? 'Installed · sign in' : 'Subscription ($0 API)';
   const claudeConnectNote = claudeReady
@@ -171,21 +181,6 @@ export function renderModelSetup({ proposedToken, existingEnv = {}, existingFlee
       prompt: "Give me a first Supervisor check-in: which coding conversations are active, which need my decision, and what should I look at next? Read only. Ask before making changes or contacting an agent."
     }
   ];
-  const selected = ['anthropic','openai','local','on-device','chatgpt','claude-cli','codex-cli'].includes(existingEnv.OPENAGI_PROVIDER)
-    ? existingEnv.OPENAGI_PROVIDER
-    : existingEnv.ANTHROPIC_API_KEY
-      ? 'anthropic'
-      : existingEnv.OPENAI_API_KEY
-        ? 'openai'
-        : claudeReady
-          ? 'claude-cli'
-          : codexReady
-            ? 'codex-cli'
-            : chatgptReady
-              ? 'chatgpt'
-              : existingEnv.OPENAGI_LOCAL_MODEL ? 'local' : 'anthropic';
-  const planDefault = !['anthropic','openai','local','on-device','chatgpt','claude-cli','codex-cli'].includes(existingEnv.OPENAGI_PROVIDER)
-    && !existingEnv.ANTHROPIC_API_KEY && !existingEnv.OPENAI_API_KEY && !existingEnv.OPENAGI_LOCAL_MODEL;
   const cliModelOptions = (provider, models, chosen) => {
     const claude = provider === 'claude';
     const id = claude ? 'claudeCliModel' : 'codexCliModel';
@@ -259,7 +254,7 @@ button:disabled { opacity:.55; cursor:wait; } .actions .back { border:0; padding
 <header class="setup-top"><a href="https://github.com/Spshulem/openAGI/blob/main/docs/INSTALL.md" target="_blank" rel="noopener noreferrer">Setup guide ↗</a></header>
 <main class="setup-layout"><aside class="setup-context"><p class="eyebrow">A little setup. A lot of possibility.</p><h1>Your agent.<br>Your choice of model.</h1><p>Start with a model that works for you. Then we’ll help you put it to work, one conversation at a time.</p>
 <ol class="setup-steps" aria-label="Setup progress"><li aria-current="step"><span>1</span>Choose</li><li><span>2</span>Connect</li><li><span>3</span>Start</li></ol><p class="hint">Keys stay on your agent’s host. Requests go to the model you choose.</p></aside>
-<div><form class="setup-card" id="form" data-selected="${selected}" data-new-plan="${planDefault}" data-has-auth="${Boolean(existingEnv.OPENAGI_AUTH_TOKEN)}"><input type="hidden" name="OPENAGI_AUTH_TOKEN" id="tokenInput" value="${escape(proposedToken)}">
+<div><form class="setup-card" id="form" data-selected="${selected}" data-new-plan="${planDefault}" data-guide-preset="${guidesNewInstall}" data-has-auth="${Boolean(existingEnv.OPENAGI_AUTH_TOKEN)}"><input type="hidden" name="OPENAGI_AUTH_TOKEN" id="tokenInput" value="${escape(proposedToken)}">
 <section data-step="0"><h2>Choose your model</h2><p class="subtext">Use a subscription already signed in on your OpenAGI hub, an API key, or a local model.</p><div class="model-options">
 ${choice('claude-cli','Claude Code',claudeReady ? 'Signed in on your hub · uses your Claude plan' : 'Sign in to the Claude CLI on your hub',claudeBadge,claudeReady)}${choice('codex-cli','Codex',codexReady ? 'Signed in on your hub · uses your ChatGPT plan' : 'Sign in to the Codex CLI on your hub',codexBadge,codexReady)}${choice('chatgpt','ChatGPT plan','Connect an eligible ChatGPT account',chatgptReady ? 'Ready ($0 API key)' : 'Sign in',chatgptReady)}${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('openai','OpenAI','GPT with your API key','Cloud')}${choice('local','Local model','Ollama, LM Studio, or a compatible server','Your computer')}${choice('on-device','Apple Intelligence','Built-in model on a compatible Mac or iPhone','No API key')}
 </div>${planDefault && (claudeReady || codexReady || chatgptReady) ? '<p class="hint">A signed-in plan is selected. No paid API fallback is enabled.</p>' : ''}<div class="actions"><span class="hint">You can change this later.</span><button class="primary" type="button" id="chooseNext">Continue →</button></div></section>
@@ -326,6 +321,7 @@ function setupClient() {
     const p = provider();
     const access = document.getElementById('bootstrapAccess');
     if (access) access.hidden = !['on-device','chatgpt'].includes(p);
+    if (form.dataset.guidePreset === 'true' && !autonomyCustomized) applyPreset(['claude-cli','codex-cli','chatgpt'].includes(p), true);
     const names = { anthropic:'Anthropic', openai:'OpenAI', local:'your local model', 'on-device':'Apple Intelligence', chatgpt:'your ChatGPT plan', 'claude-cli':'Claude Code', 'codex-cli':'Codex' };
     document.getElementById('connectTitle').textContent = 'Connect ' + names[p];
     form.querySelectorAll('[data-provider]').forEach(el => { el.hidden = el.dataset.provider !== p; el.disabled = el.hidden; });
@@ -344,18 +340,22 @@ function setupClient() {
   document.getElementById('connectBack').onclick = () => { if (!busy) show(0); };
   document.getElementById('readyBack').onclick = () => show(0);
   const setupPreset = document.getElementById('setupPreset');
-  if (setupPreset) {
-    setupPreset.onchange = () => {
-      const rec = setupPreset.value !== 'conservative';
-      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-      setVal('setupFleetMode', rec ? 'auto' : 'propose');
-      setVal('setupAutoApprove', rec ? 'true' : 'false');
-      setVal('setupAutoSlices', rec ? 'all' : 'none');
-      setVal('setupNudges', rec ? 'resume_owner' : 'propose_only');
-      setVal('setupCadence', rec ? 'quiet_until_ready' : 'balanced');
-      setVal('setupHubVoice', rec ? '1' : '0');
-    };
-  }
+  const autonomyFields = ['setupFleetMode', 'setupAutoApprove', 'setupAutoSlices', 'setupNudges', 'setupCadence', 'setupHubVoice'];
+  let autonomyCustomized = false;
+  const applyPreset = (planOnly, automatic = false) => {
+    setupPreset.value = planOnly ? 'conservative' : 'recommended';
+    const values = planOnly
+      ? ['propose', 'false', 'none', 'propose_only', automatic ? 'quiet_until_ready' : 'balanced', '0']
+      : ['auto', 'true', 'all', 'resume_owner', 'quiet_until_ready', '1'];
+    autonomyFields.forEach((id, index) => { document.getElementById(id).value = values[index]; });
+  };
+  setupPreset.onchange = () => {
+    autonomyCustomized = true;
+    applyPreset(setupPreset.value === 'conservative');
+  };
+  autonomyFields.forEach(id => {
+    document.getElementById(id).onchange = () => { autonomyCustomized = true; };
+  });
   form.querySelectorAll('h2').forEach(el => { el.tabIndex = -1; });
   form.onsubmit = async event => {
     event.preventDefault(); if (busy) return;
