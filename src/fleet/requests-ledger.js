@@ -1685,8 +1685,9 @@ export function buildOwnerRequestsLedger({
     const saved = captured?.[id];
     const retainedReceipt = saved?.matchQuality === "receipt" && saved.threadKey
       && normalizeForDedup(saved.text) === normalizeForDedup(clampText(redactSecrets(entry.text), 4000)) ? saved.threadKey : null;
-    const sourceThreadKey = sentTargets.length === 1 ? sentTargets[0] : (sentTargets.length === 0 ? retainedReceipt : null);
-    const threadMatch = sourceThreadKey
+    const deliveryThreads = [...new Set([...(saved?.deliveryThreads ?? []), ...sentTargets])];
+    const sourceThreadKey = deliveryThreads.length === 1 ? deliveryThreads[0] : (deliveryThreads.length === 0 ? retainedReceipt : null);
+    const threadMatch = deliveryThreads.length > 1 ? { thread: null, quality: null } : sourceThreadKey
       ? { thread: threadsByKey.get(sourceThreadKey) ?? { key: sourceThreadKey }, quality: "receipt" }
       : findMatchedThread({
       text: entry.text,
@@ -1788,6 +1789,7 @@ export function buildOwnerRequestsLedger({
     return {
       id,
       rootMessageId: entry.sourceMessageId,
+      deliveryThreads,
       messageId: entry.messageId,
       createdAt: entry.createdAt,
       updatedAt: override?.updatedAt && (toMs(override.updatedAt) ?? 0) > (toMs(entry.updatedAt) ?? 0)
@@ -1877,7 +1879,7 @@ export function buildOwnerRequestsLedger({
       && [cap.rootMessageId, cap.messageId].includes(watch.originMessageId)
       && (!cap.isSplit || watch.threadKey === cap.threadKey
         || normalizeForDedup(watch.directiveSummary) === normalizeForDedup(cap.text)));
-    const receiptKeys = new Set(currentWatch.map(watch => watch.threadKey));
+    const receiptKeys = new Set([...(cap.deliveryThreads ?? []), ...currentWatch.map(watch => watch.threadKey)]);
     const sourceThreadKey = receiptKeys.size === 1 ? [...receiptKeys][0] : (cap.matchQuality === "receipt" ? cap.threadKey : null);
     const questionId = openQuestions.find(q => q.id === cap.questionId
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
@@ -1893,7 +1895,7 @@ export function buildOwnerRequestsLedger({
       deliveryReceipt: Boolean(sourceThreadKey)
     }) : cap;
     recoveryRows.push({
-      ...cap, ...lifecycle, scopeTurns, questionId,
+      ...cap, ...lifecycle, scopeTurns, questionId, deliveryThreads: [...receiptKeys],
       text: cap.text ?? cap.summary ?? "",
       rootMessageId: cap.rootMessageId ?? cap.messageId ?? null,
       latestSummary: cap.latestSummary ?? cap.summary,
@@ -1942,6 +1944,7 @@ export function buildOwnerRequestsLedger({
     // Fold B into living thread A
     targetA._directiveTargets?.push(...itemB._directiveTargets);
     targetA._mergedIds.push(...itemB._mergedIds);
+    targetA.deliveryThreads = [...new Set([...(targetA.deliveryThreads ?? []), ...itemB.deliveryThreads])];
     targetA.mergedIds = [...targetA._mergedIds];
     targetA.messageId = itemB.messageId;
     targetA.turnCount += 1;
@@ -2065,7 +2068,22 @@ export function buildOwnerRequestsLedger({
     // covered. An explicitly replied-to request is evaluated per turn.
     const control = controls.length && controls.every(r => r?.kind === controls[0]?.kind) ? controls[0] : item._retainedDirective ?? null;
     const closed = control?.kind === "hold" || control?.kind === "handled";
-    const checkSource = item.recoveredFromSource && !item.handoffConfirmed && !item.closedBy;
+    // Losing one watch to rotation cannot confer ownership on the last
+    // surviving destination or on an unrelated thread named in prose.
+    const multiple = item.deliveryThreads?.length > 1;
+    if (multiple) {
+      item.threadKey = null;
+      item.threadTitle = null;
+      item._matchQuality = null;
+      if (!control && !item.ownerOverride && !item.questionId && item.closedBy !== "auto_active_work") {
+        Object.assign(item, {
+          stage: "moving_forward", status: "unblocking", readyToVerify: false,
+          deliveryUncertain: true, closedBy: null, acceptanceEvidence: null,
+          statusReason: "Multiple destinations. Check each result against the original request."
+        });
+      }
+    }
+    const checkSource = !multiple && item.recoveredFromSource && !item.handoffConfirmed && !item.closedBy;
     const suggestedActions = control ? [] : buildSuggestedActions({
       stage: item.stage,
       status: item.status,
@@ -2081,6 +2099,7 @@ export function buildOwnerRequestsLedger({
     const out = {
       id: item.id,
       ...(checkSource ? { recoveredFromSource: true } : {}),
+      ...(item.deliveryThreads?.length ? { deliveryThreads: item.deliveryThreads } : {}),
       rootMessageId: item.rootMessageId,
       messageId: item.messageId,
       createdAt: item.createdAt,

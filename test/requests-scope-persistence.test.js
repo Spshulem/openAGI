@@ -327,3 +327,20 @@ test("all retry identities stay captured and subsequent credential cleanup reach
   assert.equal(item.attempts,3);
   assert.equal(item.scopeTurns.length,1);
 });
+
+test("two actual destinations cannot fall through to an unrelated guessed owner or a single completion", () => {
+  const store = new RequestsLedgerStore();
+  const first = owner("shared", "Check team activity and verify desktop handoffs.", -20);
+  const answer = reply("shared","I will follow up in paseo:host.unrelated.", -18);
+  const followThroughWatches = ["desktop","team"].map(name => ({
+    originMessageId: "shared", threadKey: "coding:" + name, sentAt: at(-19)
+  }));
+  const current = store.reconcile({messages:[first,answer],followThroughWatches,now}).items[0];
+  const rotated = store.reconcile({messages:[],followThroughWatches:followThroughWatches.slice(0,1),now}).items[0];
+  for (const row of [current,rotated]) {
+    assert.equal(row.threadKey,null);
+    assert.deepEqual(row.deliveryThreads,["coding:desktop","coding:team"]);
+    assert.notEqual(row.stage,"done");
+    assert.ok(row.suggestedActions.every(a => a.kind !== "retry"));
+  }
+});

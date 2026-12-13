@@ -231,11 +231,12 @@ test("hub watchdog flags an aging unassigned owner request without exposing the 
     missing: { ...item, id: "req_missing" },
     held: { ...item, id: "req_held", ownerDirective: "quiet" },
     fresh: { ...item, id: "req_fresh", createdAt: age(MIN) },
-    assigned: { ...item, id: "req_sent", handoffConfirmed: true },
+    assigned: { ...item, id: "req_sent", handoffConfirmed: true, matchQuality: "receipt", threadKey: "coding:verified" },
+    promise: { ...item, id: "req_promise", handoffConfirmed: true },
     completed: { ...item, id: "req_done", stage: "done" }
   } });
   const {report} = collectAccountability(dir, {scope:"hub", now});
-  assert.deepEqual(report.queues.unassignedRequests.sample.map(row => row.id), ["req_missing"]);
+  assert.deepEqual(report.queues.unassignedRequests.sample.map(row => row.id), ["req_missing","req_promise"]);
   assert.ok(report.findings.includes("unassignedRequests"));
   assert.doesNotMatch(JSON.stringify(report), /private contents/);
 });

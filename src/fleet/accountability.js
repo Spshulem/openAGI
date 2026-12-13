@@ -253,7 +253,8 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
   // worker scan does not establish that a handoff or a check exists.
   queues.unassignedRequests = sample(Object.values(requests.value?.captured ?? {})
     .filter(row => row?.stage === "moving_forward" && !row.ownerDirective
-      && !row.handoffConfirmed && !row.nextCheckAt && !row.questionId
+      && !(row.matchQuality === "receipt" && row.threadKey) && !row.deliveryThreads?.length
+      && !Number.isFinite(ms(row.nextCheckAt)) && !row.questionId
       && olderThan(row.scopeUpdatedAt ?? row.createdAt, now, 30 * MIN))
     .map(row => ({ id: id(row.id), createdAt: timestamp(row.createdAt) })));
   const today = new Date(now);
