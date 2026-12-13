@@ -111,7 +111,8 @@ export function createNotifier({
   log = console.warn,
   // Supplies the decision-ready context for a question (goal, assignment,
   // progress, decision). Without it the raw question text is shown.
-  contextFor = null
+  contextFor = null,
+  suppress = null
 } = {}) {
   const limits = { ...DEFAULTS, ...(config?.limits ?? {}) };
   const current = () => {
@@ -245,6 +246,7 @@ export function createNotifier({
     // The stored copy knows what earlier ticks already sent.
     const latest = store?.question?.(question.id) ?? question;
     if (latest.status && latest.status !== "open") return { outreachId: null, pushed: false, skipped: "closed" };
+    if (suppress?.(latest)) return { outreachId: latest.outreachId ?? null, pushed: false, skipped: "owner-directive" };
     if (isSuppressedByQuietCadence(latest, store?.preferences?.())) {
       return { outreachId: null, pushed: false, skipped: "quiet-cadence" };
     }

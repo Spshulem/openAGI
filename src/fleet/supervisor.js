@@ -52,6 +52,8 @@ import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
+import { OwnerDirectiveStore, directiveFor, directiveReason, directiveTimestamp, parseOwnerDirectives } from "./owner-directives.js";
+import { isOwnerPrincipal } from "../owner-authority.js";
 import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
@@ -1624,6 +1626,123 @@ export class FleetSupervisor {
     return this._handoffs;
   }
 
+  get ownerDirectives() {
+    this._ownerDirectives ??= new OwnerDirectiveStore({ dir: path.join(this.dataDir, "fleet") });
+    return this._ownerDirectives;
+  }
+
+  directiveThread(key) {
+    return this.lastThreads.get(key) ?? this.allDiscoveredThreads?.get(key) ?? this.knownThreads.get(key) ?? null;
+  }
+
+  directiveAliases(key, target = null) {
+    const keys = new Set([key, ...(target?.meta?.aliases ?? []), target?.meta?.claudeKey].filter(Boolean));
+    // Only explicit equivalence/continuation links, never repo/title overlap.
+    const provenance = this.lastTransferredRefs?.externalRefs;
+    const transfers = this.lastTransferredRefs?.byPaseoRef;
+    const failovers = Object.entries(this.store.state?.providerFailovers ?? {});
+    let size;
+    do {
+      size = keys.size;
+      for (const current of keys) {
+        const t = this.directiveThread(current);
+        for (const alias of [...(t?.meta?.aliases ?? []), t?.meta?.claudeKey]) if (alias) keys.add(alias);
+        const replacement = this.store.providerFailoverFor?.(current)?.newKey;
+        if (replacement) keys.add(replacement);
+      }
+      for (const [from, to] of failovers) if (keys.has(to?.newKey)) keys.add(from);
+      for (const ref of provenance ?? []) {
+        // A bare agent id is not globally unique across Paseo hosts.
+        if (!ref.includes(".")) continue;
+        const paseoKey = "paseo:" + ref.replace(/^paseo:/, "");
+        const id = transfers?.get(ref);
+        if (!id) continue;
+        const codingKey = "coding:" + id;
+        if (keys.has(codingKey) || keys.has(paseoKey)) { keys.add(paseoKey); keys.add(codingKey); }
+      }
+      for (const map of [this.lastThreads, this.allDiscoveredThreads, this.knownThreads]) {
+        for (const t of map?.values() ?? []) {
+          if (keys.has(t?.key) || (!keys.has(t?.meta?.claudeKey) && !t?.meta?.aliases?.some(k => keys.has(k)))) continue;
+          keys.add(t.key);
+        }
+      }
+    } while (keys.size > size);
+    keys.delete(key);
+    return [...keys];
+  }
+
+  ownerDirective(target, purpose = "remind", { exact = false } = {}) {
+    if (!target || !this.ownerDirectives.rows.size) return null;
+    const key = target.threadKey ?? target.key ?? target.owner?.threadKey ?? null;
+    const cached = key ? this.directiveThread(key) : null;
+    const scope = { ...cached, ...target };
+    if (exact && !target.prRef && !target.pr?.ref) {
+      // A nearby PR is not the scope of a standalone ask or request.
+      delete scope.pr;
+      delete scope.prRefs;
+    }
+    return directiveFor(this.ownerDirectives.matching(scope, {
+      aliases: key ? this.directiveAliases(key, scope) : [],
+      organization: this.store.state?.organization
+    }), purpose);
+  }
+
+  questionDirective(question, purpose = "remind") {
+    const keys = [...new Set([question?.threadKey, ...(question?.threadKeys ?? [])].filter(Boolean))];
+    const questionId = question?.id;
+    const shared = { questionId, prRef: question?.prRef, contextSnapshot: question?.contextSnapshot };
+    if (keys.length <= 1) return this.ownerDirective({ ...shared, threadKey: keys[0], project: question?.project }, purpose, { exact: true });
+    // One quiet member must not hide or block an unrelated grouped decision.
+    const hits = keys.map(threadKey => this.ownerDirective({ questionId, threadKey }, purpose, { exact: true }));
+    return hits.every(Boolean) ? hits[0] : null;
+  }
+
+  directiveContext(input = {}) {
+    const card = input.focusedCardId && this.store.question(input.focusedCardId);
+    const key = card?.threadKey ?? input.threadKey ?? input.focusedThreadKey;
+    const t = input.thread ?? (key ? this.directiveThread(key) : null);
+    const knownKey = input.threadKey ?? (t ? key : null);
+    const org = this.store.state?.organization;
+    const project = org?.threadAssignments?.[key]?.project ?? t?.project ?? t?.repo?.split("/").at(-1);
+    return {
+      threadKey: knownKey,
+      questionId: card?.id,
+      requestId: input.requestId,
+      prRef: card?.prRef ?? t?.pr?.ref,
+      prRefs: t?.prRefs,
+      repo: t?.repo,
+      project,
+      projects: [...(org?.projects ?? []).map(p => p.name), ...(this.lastPortfolioProjectNames ?? []),
+        ...[...this.lastThreads.values()].map(t => org?.threadAssignments?.[t.key]?.project ?? t.project ?? t.repo?.split("/").at(-1))],
+      projectAliases: org?.projectAliases
+    };
+  }
+
+  // The branded chat principal cannot be supplied by a model/tool argument.
+  recordOwnerDirectiveTurn(input, principal) {
+    if (!isOwnerPrincipal(principal)) return null;
+    return this.captureOwnerDirectiveTurn(input);
+  }
+
+  // Called only by owner-authenticated transports and local source adapters.
+  captureOwnerDirectiveTurn(input) {
+    const at = directiveTimestamp(input.at ?? this.now(), this.now());
+    if (!at || !input.source) return null;
+    if (!/\b(?:myself|remind|notify|ping|do not|don[’']t|never|reopen|stop|hold)\b/i.test(input.text ?? "")) return null;
+    const parsed = parseOwnerDirectives(input.text, this.directiveContext(input));
+    if (!parsed.directives.length) return null;
+    const recorded = this.ownerDirectives.record(parsed.directives.map(event => ({ ...event, at, source: input.source })));
+    if (recorded.length) {
+      // Keep card evidence but clear its existing outreach copy. Reopening a
+      // directive is not a task approval, answer, or verification.
+      for (const q of this.store.openQuestions()) {
+        if (q.outreachId && this.questionDirective(q)) this.resolveOutreach(q, "owner-directive", "dismissed");
+      }
+      this.emitFleet("owner-directives-updated");
+    }
+    return { controlOnly: parsed.controlOnly, directives: parsed.directives };
+  }
+
   // The GitHub GraphQL cooldown every caller here shares (pollers, repo
   // status, pre-send checks, the owner's Merge), kept with the fleet data.
   get githubThrottle() {
@@ -1731,6 +1850,10 @@ export class FleetSupervisor {
       Object.defineProperty(wrapped, "deliver", {
         enumerable: true, writable: true,
         value: async (args) => {
+          const origin = args?.originThreadKey && args.originThreadKey !== args?.thread?.key
+            ? this.ownerDirective({ threadKey: args.originThreadKey, prRef: args.prRef }, "act") : null;
+          const held = origin ?? this.ownerDirective({ ...args?.thread, prRef: args?.prRef ?? args?.thread?.prRef }, "act");
+          if (held) return { status: "blocked", route: args?.route ?? null, detail: directiveReason(held.kind) };
           const result = await executor.deliver(args);
           if (isPresenceBlock(result) && args?.playbook !== "owner-message") this.idleWorkAt = this.now();
           return result;
@@ -2146,7 +2269,7 @@ export class FleetSupervisor {
     if (this.deps.notifier) return this.deps.notifier;
     // The notifier shares the supervisor's clock, so quiet hours and push
     // caps are judged at the same time the scan runs (and are testable).
-    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question) });
+    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question), suppress: (question) => Boolean(this.questionDirective(question)) });
     return this._notifier;
   }
 
@@ -4056,7 +4179,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   getState() {
     const store = this.store;
     const now = this.now();
-    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()];
+    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()].filter(q => !this.questionDirective(q));
     // Snoozed (the owner's Later): off the questions, cards and every count
     // built from them below, and back on the first read after the snooze.
     const open = allOpen.filter((question) => {
@@ -4070,7 +4193,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // while no tick runs.
     // Deduplicate overlapping open session-error cards (keep newest per thread)
     // and duplicate open stuck cards for the exact same PR + head SHA.
-    const openNow = store.openQuestions();
+    const openNow = store.openQuestions().filter(q => !this.questionDirective(q));
     const sortNewestFirst = (list) => [...list].reverse().sort((a, b) =>
       (Date.parse(b.createdAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.createdAt ?? a.updatedAt ?? "") || 0)
     );
@@ -4812,7 +4935,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this._snoozeWoken ??= new Set();
     let prefs = null;
     for (const question of openQuestions) {
-      if (!question.snoozedUntil || !question.outreachId || isQuestionSnoozed(question, now) || this._snoozeWoken.has(question.id)) continue;
+      if (this.questionDirective(question) || !question.snoozedUntil || !question.outreachId || isQuestionSnoozed(question, now) || this._snoozeWoken.has(question.id)) continue;
       this._snoozeWoken.add(question.id);
       // A quiet cadence keeps its copy down; leaving the cadence puts it back.
       prefs ??= this.store.preferences();
@@ -4939,6 +5062,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // same-chatId model switch or cross-provider failover) AND `paseo:*`
   // (live same-provider model switch or clean cross-provider handoff).
   async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null, forceCrossProvider = false } = {}) {
+    const held = this.ownerDirective({ ...thread, threadKey }, "act");
+    if (held) return { ok: false, status: "blocked", detail: directiveReason(held.kind) };
     const keyStr = String(threadKey ?? "").trim();
     if (keyStr.startsWith("coding:") && (this.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1") {
       return { ok: false, detail: "Automatic proxy failover is disabled for ChatGPT-only coding." };
@@ -7427,6 +7552,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null } = {}) {
+    const held = (questionId ? this.questionDirective(this.store.question(questionId), "act") : null) ?? this.ownerDirective({ threadKey }, "act");
+    if (held) return { delivery: { status: "blocked", route: null, detail: directiveReason(held.kind) } };
     const blockDurableText = noDurableHold === true || sensitive === true;
     const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : text;
     const startedAt = Date.now();
@@ -7441,6 +7568,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // writer lock on a transferred session (e.g. Brex or an active Paseo agent),
     // bridge seamlessly through that live Paseo session instead of refusing the send.
     if (effectiveKey.startsWith("coding:")) {
+      const nativeHold = this.ownerDirective({ threadKey: effectiveKey, questionId }, "act");
+      if (nativeHold) return { delivery: { status: "blocked", route: null, detail: directiveReason(nativeHold.kind) } };
       const chatId = effectiveKey.slice("coding:".length).trim();
       const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
       const chat = codingStore?.getChat?.(chatId) ?? null;
@@ -8201,6 +8330,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const entry of queued) {
       // Redirect queued messages to a recorded live failover continuation when
       // the original session failed over while messages were waiting to drain.
+      if (this.ownerDirective({ threadKey: entry.threadKey, questionId: entry.questionId }, "act")) continue;
       let effectiveKey = entry.threadKey;
       let replacedBy = null;
       const failover = this.store.providerFailoverFor?.(effectiveKey) ?? null;
@@ -8666,6 +8796,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const sentMs = Date.parse(watch.sentAt ?? "") || started;
       const elapsedMs = Math.max(0, started - sentMs);
       const thread = byKey.get(watch.threadKey) ?? null;
+      if (this.ownerDirective({ ...thread, threadKey: watch.threadKey, prRef: watch.prRef })) continue;
       if (!thread) {
         // A row kept from a source that failed this scan is not a current
         // observation: its pre-send idle state must not settle the watch.
@@ -8864,6 +8995,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (waitingOfflineKeys.has(watch.threadKey) && waitingOfflineKeys.has(targetKey)) continue;
       const project = this.resolveProjectForThread(targetKey, thread);
       const decision = evaluateHandoffWatch({ watch, thread, project, ownerName, now: nowMs });
+      if (this.ownerDirective({ ...thread, threadKey: targetKey }, ["stall_nudge", "push_iteration"].includes(decision?.action) ? "act" : "remind")) continue;
       if (!decision || decision.action === "wait") continue;
 
       if (decision.action === "close_archived") {
@@ -9099,7 +9231,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const openQs = this.store.openQuestions();
     // FYIs and session errors are never part of a check-in.
     const openActionable = openQs.filter((q) => {
-      if (!q || q.status !== "open" || classifyAsk(q) !== "decision") return false;
+      if (!q || q.status !== "open" || classifyAsk(q) !== "decision" || this.questionDirective(q)) return false;
       // The owner chose Later on it (snoozed now, or back from a snooze): it is
       // no news for a check-in; when it comes back it simply reappears.
       if (q.snoozedAt) return false;
@@ -10067,7 +10199,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Held like a question awaiting review: not a needs-you count, and its
     // thread is not an orphan either.
     const nowMs = this.now();
-    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
+    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs) || this.questionDirective(q)).map((q) => q.id)]);
     const decisionCards = new Map();
     // Reuse the deck's presentation rules, not getState() (which can
     // refresh model health and wake questions). A collapsed duplicate or
@@ -10108,6 +10240,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }),
       allQuestions,
       dismissedAgentTurns: this.store?.state?.dismissedAgentTurns,
+      ownerDirective: (target) => this.ownerDirective(target),
       awaitingReviewIds: heldIds,
       followupReminderHours,
       activeWorkItems,
@@ -10118,6 +10251,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       projectFilter: options.project ?? null,
       limit: options.limit ?? 60
     });
+    this.lastPortfolioProjectNames = (portfolio.projects ?? []).map(p => p.name);
     // The same freshness the state shows: a portfolio read from old
     // evidence says so (no model or API call; cached state only).
     try {
@@ -10136,7 +10270,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // question whose initial push was held (quiet hours, hourly cap, or error).
       const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
       for (const q of allOpen) {
-        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
+        if (!q || q.status !== "open" || this.questionDirective(q) || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
         const isRecovered = recoveredIds.has(q.id)
           || q.playbook === "portfolio-reconcile"
           || String(q.dedupeKey ?? "").startsWith("reconcile:");
@@ -10153,7 +10287,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         for (const q of this.store?.openQuestions?.() ?? []) {
           if (reminded.length >= maxRemindersPerTick) break;
           // Never a reminder for one the owner snoozed (Later), now or after.
-          if (!q || q.status !== "open" || q.followupRemindedAt || q.snoozedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
+          if (!q || q.status !== "open" || q.followupRemindedAt || q.snoozedAt || this.questionDirective(q) || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
           if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
           const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
           if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
@@ -10193,6 +10327,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       portfolio,
       activeWork,
       overrides: this.requestsLedger.getOverrides(),
+      ownerDirective: (target, purpose) => this.ownerDirective(target, purpose, { exact: true }),
+      isDirectiveTurn: (msg, text) => Boolean(msg?.metadata?.ownerDirectiveControl) || (msg?.metadata?.authority?.kind === "owner" && parseOwnerDirectives(text, this.directiveContext({ focusedThreadKey: msg.metadata.focusedThreadKey, focusedCardId: msg.metadata.focusedCardId, requestId: msg.metadata.replyToMessageId })).controlOnly),
       limit,
       statusFilter: status,
       windowDays,
@@ -11294,6 +11430,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "codex", "antigravity"], reason = null, linked = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    const held = this.ownerDirective({ threadKey: cleanKey }, "act");
+    if (held) return { ok: false, status: "blocked", detail: directiveReason(held.kind) };
     if (cleanKey.startsWith("coding:")) {
       if (preferredProviders?.length !== 1 || preferredProviders[0] !== "codex") {
         return { ok: false, status: "unsupported", detail: "Select Codex explicitly for a native handoff." };
@@ -13514,6 +13652,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Auto-link unassigned explicit ActiveWork goals to matching live coding sessions
     // so `resume_owner` goals do not sit stranded with `owner.threadKey: null`.
     try { this.activeWork.autoBindUnassignedGoals(threads); } catch { /* best-effort */ }
+    for (const t of threads) {
+      if (t.watchOnly || t.excluded === "self") continue;
+      for (const event of t.ownerDirectiveTurns ?? []) {
+        this.captureOwnerDirectiveTurn({ ...event, threadKey: t.key, thread: t });
+      }
+    }
     const manager = paseoOnly ? null : (d.findManagerSession ?? conductor.findManagerSession)(config, threads) ?? null;
     const hasCard = (thread) => thread.meta?.pendingCard?.items?.length > 0;
     const ranked = threads
@@ -14472,13 +14616,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const alerts = [];
     for (const proj of pinnedProjects) {
       const name = String(proj.name ?? "").trim();
-      if (!name) continue;
+      if (!name || this.ownerDirective({ project: name })) continue;
       const nameLower = name.toLowerCase();
       const repoLower = String(proj.repo ?? "").trim().toLowerCase();
       const matchers = Array.isArray(proj.matchers)
         ? proj.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
         : [];
       const matchingThreads = threads.filter((t) => {
+        if (this.ownerDirective(t)) return false;
         const hay = `${t.project ?? ""} ${t.repo ?? ""} ${t.title ?? ""} ${t.workspace ?? ""}`.toLowerCase();
         return (repoLower && String(t.repo ?? "").toLowerCase() === repoLower)
           || (nameLower.length >= 3 && hay.includes(nameLower))
@@ -14491,7 +14636,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       );
       const failingPrs = [];
       for (const [ref, pr] of this.lastPrReads ?? []) {
-        if (!pr || pr.state !== "OPEN") continue;
+        if (!pr || pr.state !== "OPEN" || this.ownerDirective({ prRef: ref })) continue;
         const ci = String(pr.ci?.state ?? "").toUpperCase();
         if (!["FAILURE", "ERROR"].includes(ci)) continue;
         const hay = `${ref} ${pr.title ?? ""} ${pr.headRef ?? ""}`.toLowerCase();
@@ -15110,7 +15255,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (itemPr && ["MERGED", "CLOSED"].includes(String(itemPr.state ?? "").toUpperCase())) continue;
         // Remote Paseo hosts owned by an active peer supervisor stay hands-off.
         if (!allowsAutonomousPaseoAction(thread, config, this.runtime)) continue;
-        if (store.mutedUntil(thread.key)) continue;
+        if (store.mutedUntil(thread.key) || this.ownerDirective({ ...thread, prRef: itemPr?.ref }, "act")) continue;
         if (classified?.state !== "infra-blocked") continue;
         const infraKind = String(classified?.infraKind ?? "");
         const errTextForOverload = String(thread.error?.text ?? classified?.reason ?? "");
@@ -16222,6 +16367,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // each chat's own ledger: the question's prose is shortened when it is
       // stored, and a member's reason can fall outside it.
       const fields = grouped.kind === "deliver" ? withDeliveryCertainty(grouped, store) : grouped;
+      if (this.questionDirective(fields, "act")) continue;
       // Rebuilt without a failed source's threads, a group would drop them,
       // or shrink to one thread and ask it twice; the open group stays as it
       // is until that source reads again.
@@ -16902,6 +17048,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       // A blip closed it: its own outreach copy comes back, not a new one.
       if (reopened) this.reopenOutreach(question);
+      if (this.questionDirective(question)) continue;
       try { await this.notifier.notifyQuestion(question); } catch { /* notification is best-effort */ }
     }
 
@@ -16940,6 +17087,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const judgeOn = (Boolean(this.nudgeJudge?.enabled) && typeof this.nudgeJudge?.judge === "function")
       || (Boolean(this.decisionsGate?.enabled) && typeof this.decisionsGate?.evaluateBatch === "function");
     for (const decision of sendOrder) {
+      if (this.ownerDirective({ ...byKey.get(decision.threadKey), threadKey: decision.threadKey, prRef: decision.prRef ?? items.find(item => item.thread.key === decision.threadKey)?.pr?.ref }, "act")) continue;
       if (!SENDING.has(decision.action) || !decision.message) continue;
       if (decision.notBefore && Date.parse(decision.notBefore) > started) continue;
       if (answeredNow.threads.has(decision.threadKey)) continue;
@@ -17192,7 +17340,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick) break;
         if (String(openQ.dedupeKey ?? "").startsWith("held:")) continue;
         if (hasFollowupChoice(openQ)) continue;
-        if (!(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
+        if (this.questionDirective(openQ, "act") || !(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
         if (!openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true" || openQ.meta?.ownerBlocker === true) continue;
         if (attempted.has(openQ.threadKey) || this.pushing.has(openQ.threadKey)) continue;
@@ -17672,7 +17820,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const decisionFor = effectiveDecisions(decisions);
     // Only questions the owner can see (getState hides ones held for review
     // or snoozed).
-    const askedAt = askTimes(this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished)));
+    const askedAt = askTimes(this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished) && !this.questionDirective(q)));
     const seen = new Set();
     const recentActions = this.store.actions(200);
     const lastActionByThread = new Map();
