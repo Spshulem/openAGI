@@ -151,7 +151,7 @@ struct NotificationSettingsView: View {
             error = nil
         } catch {
             registration = nil
-            error = "The connected OpenAGI server does not expose notification status yet. Refresh the server, then try again."
+            self.error = "The connected OpenAGI server does not expose notification status yet. Refresh the server, then try again."
         }
     }
 
