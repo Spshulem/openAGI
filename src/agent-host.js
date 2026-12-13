@@ -239,6 +239,7 @@ export class AgentHost {
     // the stored copy is an audit record the server always overwrites, so a
     // client-supplied metadata.authority never survives.
     const principal = isOwnerPrincipal(options.principal) ? options.principal : null;
+    delete metadata.ownerDirectiveControl;
     const authority = authorityRecord(principal);
     if (authority) metadata.authority = authority;
     else delete metadata.authority;
@@ -328,6 +329,17 @@ export class AgentHost {
         ...(implicitCapture ? {} : { noCapture: true })
       }
     };
+    let directiveReceipt = null;
+    if (!ephemeral && !isolatedContext && principal && input.origin !== "cron" && metadata.thread === "supervisor") {
+      const parentRequestId = parentMsg?.role === "user" ? parentMsg.id : (parentMsg?.role === "assistant" ? parentThreadRootId : null);
+      const focus = briefContext?.kind === "fleet" && briefContext.resolvedFromStore ? briefContext : null;
+      directiveReceipt = await this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
+        text, source: `supervisor:${preassignedUserMsgId}`,
+        focusedCardId: focus?.entityRef?.kind === "fleet" ? focus.entityRef.id : null,
+        focusedThreadKey, requestId: parentRequestId
+      }, principal);
+      if (directiveReceipt?.controlOnly) userMessageRecord.metadata.ownerDirectiveControl = true;
+    }
     let persistedUserMsgId = preassignedUserMsgId;
     let parallelUserPersisted = !isParallelLane;
     const persistParallelUserOnce = () => {
@@ -823,7 +835,7 @@ export class AgentHost {
       memoryHits: modelMemoryHits,
       messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, directiveReceipt?.directives?.length ? "The server recorded the scoped owner controls in this turn. Acknowledge them. Reopening a hold is not approval to send, merge, deploy, or perform any other gated action." : "", isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {

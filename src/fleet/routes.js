@@ -1,3 +1,4 @@
+import { shortHash } from "./contracts.js";
 // JSON API behind the /fleet mini app. Called only after the hosted
 // interface's shared authentication/Origin gate. Never touches res: returns
 // { status, body }, or null for paths it does not own.
@@ -1863,6 +1864,22 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, String(error?.message ?? "Bad file chunk.").slice(0, 220));
         }
       }
+      if (parts.length === 1 && parts[0] === "owner-directive") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (resolvedActor !== "owner") return fail(403, "Only the authenticated owner can record an instruction.");
+        const body = await readObject(readBody);
+        if (!body || typeof body.text !== "string" || body.text.length > 8000 || typeof body.source !== "string" || !/^[\w.:-]{1,200}$/.test(body.source)) {
+          return fail(400, "Pass the original owner text and its source id.");
+        }
+        const input = {
+          text: body.text, source: body.source,
+          focusedThreadKey: THREAD_KEY.test(body.focusedThreadKey ?? "") ? body.focusedThreadKey : null,
+          focusedCardId: typeof body.focusedCardId === "string" && body.focusedCardId.length <= 160 ? body.focusedCardId : null,
+          requestId: typeof body.requestId === "string" && body.requestId.length <= 200 ? body.requestId : null,
+          at: typeof body.at === "number" ? body.at : null
+        };
+        return ok({ receipt: await supervisor.captureOwnerDirectiveTurn?.(input) ?? null });
+      }
       if (parts.length === 1 && parts[0] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");
         const body = await readObject(readBody);
@@ -1910,6 +1927,12 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           // refused rather than redirected after a provider failover.
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
+        if (resolvedActor === "owner") {
+          const capture = await supervisor.captureOwnerDirectiveTurn?.({
+            text: rawMessage, threadKey, source: `fleet-send:${idempotencyKey ?? shortHash(`${threadKey}:${rawMessage}`)}`
+          });
+          if (capture?.controlOnly) return ok({ delivery: { status: "recorded", route: null, detail: "Owner instruction recorded." }, ownerDirective: capture });
+        }
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
         const deliveryStatus = result?.delivery?.status;
         // Offline-host HandoffQueue holds (`handoffKey` without `paseo-queue`)

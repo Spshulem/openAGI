@@ -13,6 +13,7 @@ import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { clampText, parsePrRef, prUrlForRef, redactSecrets, shortHash } from "./contracts.js";
 import { DEFAULT_PROJECT_ALIASES, normalizeProjectAlias } from "./project-normalize.js";
 import { inferSessionTheme } from "./themes.js";
+import { directiveReason } from "./owner-directives.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -1347,7 +1348,9 @@ export function buildOwnerRequestsLedger({
   statusFilter = null,
   projectFilter = null,
   windowDays = 14,
-  now = Date.now()
+  now = Date.now(),
+  ownerDirective = null,
+  isDirectiveTurn = null
 } = {}) {
   const nowMs = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
   const days = Math.max(1, Math.min(90, Number(windowDays) || 14));
@@ -1414,7 +1417,7 @@ export function buildOwnerRequestsLedger({
     const tsIso = messageTimestampIso(msg);
     const tsMs = toMs(tsIso);
     if (tsMs !== null && tsMs < cutoffMs) continue;
-    if (!isSubstantiveOwnerRequest(msg, cleaned)) continue;
+    if (isDirectiveTurn?.(msg, cleaned) || !isSubstantiveOwnerRequest(msg, cleaned)) continue;
 
     const msgId = msg.id ?? null;
     const { replyText, replyAt } = findAssistantReplyForUserIdx(rawList, idx, usedReplyIndices);
@@ -1664,6 +1667,14 @@ export function buildOwnerRequestsLedger({
       lastReply,
       ...(override ? { ownerOverride: { status: override.status, updatedAt: override.updatedAt ?? null, note: override.note ?? null } } : {}),
       // Internal consolidation metadata (stripped before returning)
+      // Suppression uses explicit identities, not the softer linking
+      // heuristic used to suggest a related project or session.
+      _directiveTargets: ownerDirective ? [{
+        requestIds: [id, entry.messageId],
+        threadKey: matchQuality === "explicit" ? threadKey : null,
+        prRef: prFromReq.fromFallback ? null : prFromReq.prRef,
+        project: findBestProjectInText(entry.text, projects, { maxDistinctProjects: 1 })?.name
+      }] : null,
       _rawText: entry.text,
       _entry: entry,
       _matchedThread: matchedThread,
@@ -1688,6 +1699,7 @@ export function buildOwnerRequestsLedger({
     }
 
     // Fold B into living thread A
+    targetA._directiveTargets?.push(...itemB._directiveTargets);
     targetA._mergedIds.push(itemB.id);
     targetA.mergedIds = [...targetA._mergedIds];
     targetA.messageId = itemB.messageId;
@@ -1852,7 +1864,12 @@ export function buildOwnerRequestsLedger({
 
   // Strip internal fields and build final suggestedActions
   const derived = living.map((item) => {
-    const suggestedActions = buildSuggestedActions({
+    const controls = item._directiveTargets?.map(target => ownerDirective(target, "remind")) ?? [];
+    // Don't close a merged item when only one of its substantive turns is
+    // covered. An explicitly replied-to request is evaluated per turn.
+    const control = controls.length && controls.every(r => r?.kind === controls[0]?.kind) ? controls[0] : null;
+    const closed = control?.kind === "hold" || control?.kind === "handled";
+    const suggestedActions = control ? [] : buildSuggestedActions({
       stage: item.stage,
       status: item.status,
       questionId: item.questionId,
@@ -1879,16 +1896,17 @@ export function buildOwnerRequestsLedger({
       threadTitle: item.threadTitle,
       questionId: item.questionId,
       handoffConfirmed: item.handoffConfirmed,
-      readyToVerify: item.readyToVerify,
+      readyToVerify: closed ? false : item.readyToVerify,
       ...(item.ownerConfirmedAfter ? { ownerConfirmedAfter: true } : {}),
       attempts: item.attempts,
       turnCount: item.turnCount,
       mergedIds: item.mergedIds,
       turns: item.turns,
-      stage: item.stage,
-      status: item.status,
-      closedBy: item.closedBy ?? null,
-      statusReason: item.statusReason,
+      stage: closed ? "done" : item.stage,
+      status: closed ? (control.kind === "hold" ? "dismissed" : "done") : item.status,
+      closedBy: closed ? `owner_${control.kind}` : (item.closedBy ?? null),
+      statusReason: control ? directiveReason(control.kind) : item.statusReason,
+      ...(control ? { ownerDirective: control.kind } : {}),
       suggestedActions,
       lastReply: item.lastReply,
       ...(item.ownerOverride ? { ownerOverride: item.ownerOverride } : {})

@@ -1204,6 +1204,7 @@ export function buildCanonicalPortfolio({
   openQuestions = [],
   allQuestions = null,
   dismissedAgentTurns = null,
+  ownerDirective = null,
   awaitingReviewIds = null,
   followupReminderHours = null,
   activeWorkItems = [],
@@ -1325,6 +1326,7 @@ export function buildCanonicalPortfolio({
     const canonicalRef = ref ?? (repo && number ? `${repo}#${number}` : null);
     if (!canonicalRef || !number) return;
     const key = canonicalRef.toLowerCase();
+    if (ownerDirective?.({ prRef: canonicalRef, project: buckets.get(bucketId)?.name })) return;
     const map = openPrsByBucket.get(bucketId);
     if (!map) return;
     const ci = prObj.ci?.state ?? (typeof prObj.ci === "string" ? prObj.ci : null) ?? prObj.ciState ?? null;
@@ -1375,7 +1377,7 @@ export function buildCanonicalPortfolio({
   const awGoalByThread = new Map();
   const awGoalByPrRef = new Map();
   for (const item of awItems) {
-    if (!item || item.state === "done" || item.state === "archived") continue;
+    if (!item || item.state === "done" || item.state === "archived" || ownerDirective?.(item)) continue;
     const g = typeof item.goal === "string" && item.goal.trim() ? item.goal.trim() : null;
     if (!g) continue;
     if (item.owner?.threadKey && !awGoalByThread.has(item.owner.threadKey)) {
@@ -1591,10 +1593,12 @@ export function buildCanonicalPortfolio({
       bucket.openQuestions.push(formatPortfolioQuestion(q, { bucket, thread: t, prRef: q.prRef ?? t.pr?.ref ?? null }));
     }
 
+    const directive = ownerDirective?.({ ...t, project: bucket.name });
     const threadMuted = isMutedThread(muted, t.key, now);
     const threadPrRef = t.pr?.ref ?? t.prRefs?.[0] ?? null;
     const threadPrUrl = (typeof t.pr?.url === "string" && t.pr.url.trim() ? t.pr.url.trim() : null) ?? (threadPrRef ? prUrlForRef(threadPrRef) : null);
-    if (t.state === "running") bucket.counts.running += 1;
+    if (directive) { /* Keep facts on the thread without elevating it as work to follow up. */ }
+    else if (t.state === "running") bucket.counts.running += 1;
     else if (t.state === "waiting-ci") {
       bucket.counts.waitingCi += 1;
       const rawCi = t.pr?.ci?.state ?? (typeof t.pr?.ci === "string" ? t.pr.ci : null) ?? t.pr?.ciState ?? "PENDING";
@@ -1722,6 +1726,7 @@ export function buildCanonicalPortfolio({
       prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
       hasOpenQuestion: qList.length > 0,
       muted: threadMuted,
+      ...(directive ? { ownerDirective: directive.kind } : {}),
       lastActivityAt: actAt
     });
   }
@@ -2037,7 +2042,7 @@ export function buildCanonicalPortfolio({
     .slice(0, 30)
     .map((p) => p.name);
   const overduePinnedGoals = matchingProjects
-    .filter((p) => p.pinned === true && p.needsFollowUp === true)
+    .filter((p) => p.pinned === true && p.needsFollowUp === true && !ownerDirective?.({ project: p.name }))
     .map((p) => ({
       name: p.name,
       priority: p.priority ?? "normal",
@@ -2116,7 +2121,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
       if (!linkMs || !ownerMs || ownerMs <= linkMs) continue;
     }
     if (!needsHumanThread(thread)) continue;
-    if (isMutedThread(muted, thread.key, now)) continue;
+    if (isMutedThread(muted, thread.key, now) || supervisor.ownerDirective?.(thread)) continue;
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 

@@ -793,6 +793,16 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
     // unknown). Unlike lastActivityAt (Paseo's updatedAt), it does not move
     // while an open turn produces nothing.
     ...(lastProgressAt ? { lastProgressAt } : {}),
+    // Raw first-party timeline messages only: do not mine normalized excerpts,
+    // tool output, worker/parent handoffs, or Supervisor-injected user turns.
+    ownerDirectiveTurns: isBackgroundSubagent ? [] : users.slice(-30)
+      .filter(e => {
+        const text = String(e.item.text ?? "").trim();
+        return e.timestamp && !e.item.senderAgentId && !e.item.sourceAgentId
+          && /\b(?:handled|myself|remind|notify|ping|do not|don't|never|reopen|stop|hold)\b/i.test(text)
+          && !/^(?:\[|<|>)/.test(text);
+      })
+      .map(e => ({ text: e.item.text, at: e.timestamp, source: `paseo:${serverId}.${agent.id}:${e.timestamp}` })),
     lastUserAt: owner?.timestamp ?? agent.lastUserMessageAt ?? null,
     lastUserText: stripAgentInternalMarkup(redactSecrets(owner?.item.text ?? "")).slice(-8000), lastAgentAt: assistant?.timestamp ?? null,
     lastAgentText: clampTailLines(text, 900), lastAgentTail: text, lastAgentFull: text,
