@@ -92,6 +92,7 @@ import {
   hasAffirmativeDeployAuthorization,
   inspectPrVerificationStatus,
   isAlreadyDeployedAndVerified,
+  contradictsDeployMerge,
   isDeployApprovalGoalGate,
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
@@ -4059,6 +4060,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // built from them below, and back on the first read after the snooze.
     const open = allOpen.filter((question) => {
       if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
       const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
       return !keys.length || keys.some((key) => !store.mutedUntil(key));
     });
@@ -5731,6 +5733,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return true;
     }
     if (isDeployGateQuestion) {
+      if (contradictsDeployMerge(question, prInfo)) return true;
       if (prInfo.state === "CLOSED") return true;
       if (prInfo.state === "MERGED" && isNonDeployPrTitle(prInfo.title)) return true;
       const fallbackReply = primaryThread?.lastAgentFull || primaryThread?.lastAgentText || question.askContext || "";
@@ -5756,6 +5759,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
       }
       if (currentContract) {
+        // The goal wording may stay identical as a QA thread changes targets.
+        // An approval for the previous PR must never authorize its replacement.
+        if (isDeployGateQuestion && question.prRef && currentContract.prRef
+          && mergeAttemptKey(question.prRef) !== mergeAttemptKey(currentContract.prRef)) return true;
         if (isDeployGateQuestion && goalExcludesSeparateDeploy(currentContract.rawGoal || currentContract.goal)) {
           return true;
         }
@@ -5925,7 +5932,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6504,7 +6511,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6779,7 +6786,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6877,7 +6884,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this.isStaleGoalGateQuestion(question)) {
       this.resolveOutreach(question, "dismiss", "superseded");
       const dismissed = this.dismissQuestion(id);
-      const detail = "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent.";
+      const detail = "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent.";
       return {
         ok: false,
         status: "blocked",
@@ -8231,7 +8238,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (entry.questionId) {
         const linkedQ = this.store.question(entry.questionId);
         if (linkedQ && this.isStaleGoalGateQuestion(linkedQ, effectiveKey)) {
-          const detail = "Stale goal-gate question: the session's goal changed before the queued approval drained; nothing was sent.";
+          const detail = "Stale goal-gate question: the goal or PR changed while the approval was queued; nothing was sent.";
           this.store.removeQueuedOwnerMessage(entry.id);
           this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-answer", questionId: entry.questionId, status: "blocked", route: "paseo-queue", detail });
           results.push({ id: entry.id, threadKey: entry.threadKey, status: "dropped-stale-goal" });

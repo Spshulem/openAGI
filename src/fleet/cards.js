@@ -19,6 +19,7 @@ import {
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 import {
   isAlreadyDeployedAndVerified,
+  contradictsDeployMerge,
   isDeployApprovalGoalGate,
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
@@ -628,6 +629,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
       return false;
     }
     if (isDeployApprovalGoalGate(question)) {
+      if (contradictsDeployMerge(question, effectivePr)) return false;
       const replyText = row?.lastAgentFull || row?.lastAgentText || question.askContext || "";
       if (isAlreadyDeployedAndVerified(replyText)) return false;
       if (prState === "CLOSED") return false;
