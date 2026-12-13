@@ -182,6 +182,8 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
       };
     },
     getActiveWork: () => ({ items: [] }),
+    threadDetail: (key) => ({ key, kind: "coding" }),
+    threadConversation: (_key, page) => ({ messages: [{ id: page.before ?? "latest" }], limit: page.limit }),
     getHierarchy: async () => {
       hierarchyCalls += 1;
       return { ok: true, projects: [{ name: "BuildBetter" }], call: hierarchyCalls };
@@ -228,6 +230,12 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
   assert.equal(stateCalls, 0, "lightweight call must never serialize supervisor.getState()");
 
   const threadKey = "coding:chat_settings";
+  for (const before of [undefined, "seq:10"]) {
+    const { conversation } = await remote.threadDetail(threadKey, { limit: 8, before });
+    assert.equal(conversation.limit, 8);
+    assert.equal(conversation.messages[0].id, before ?? "latest");
+    assert.equal(stateCalls, 0, "paging a chat must not ship the entire fleet");
+  }
   const read = await remote.paseoSessionSettings(threadKey);
   const updated = await remote.updatePaseoSessionSettings(threadKey, { confirmed: true, model: "after" });
   assert.deepEqual(read.settings, { threadKey, model: "before" });

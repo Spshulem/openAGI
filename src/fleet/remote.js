@@ -576,7 +576,10 @@ export class RemoteFleetSupervisor {
     let responseBody = null;
     try {
       const effectiveTimeoutMs = resolveFleetRequestTimeoutMs(method, path, body, timeoutMs);
-      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path);
+      // The thread already carries its questions and conversation. Serializing the
+      // entire fleet on every chat poll can exhaust the node result budget.
+      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path)
+        || (method === 'GET' && /^\/fleet\/api\/threads\/[^/]+$/.test(path));
       const payload = {
         method,
         path,
@@ -1969,7 +1972,7 @@ export class RemoteFleetSupervisor {
           peer.nodeId,
           'fleet-supervisor',
           'request',
-          { method: 'GET', path: reqPath, ...(hasQuery ? { body: queryBody } : {}) },
+          { method: 'GET', path: reqPath, lightweight: true, ...(hasQuery ? { body: queryBody } : {}) },
           { timeoutMs: 15000 }
         );
         if (res?.response?.status === 200 && res.response.body?.thread) {
