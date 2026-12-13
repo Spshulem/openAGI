@@ -1,3 +1,5 @@
+import { isOwnerPrincipal } from "../owner-authority.js";
+import { hasOwnerDirectiveLanguage } from "./owner-directives.js";
 // Fleet stays on the coding computer. Main reaches it over the existing
 // enrolled-node control channel; no owner token, shell, or arbitrary URL crosses it.
 import path from "node:path";
@@ -20,8 +22,8 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -939,6 +941,29 @@ export class RemoteFleetSupervisor {
   // and never sent twice. Every attempt is in the result.
   async putHandoffFileChunk(input = {}) {
     return (await this.request('POST', '/fleet/api/handoff-files', input))?.file ?? null;
+  }
+
+  async directiveDeliveryHold({ thread, queuedAt }) {
+    // POST stays on the authoritative node; GET can fail over to a peer
+    // whose directive ledger is different. Never accept a cached snapshot.
+    const result = await this.request('POST', '/fleet/api/delivery-hold',
+      { threadKey: thread.key, queuedAt }, { actor: 'owner' });
+    if (result?.hold !== null && !(typeof result?.hold === 'string' && result.hold.trim())) {
+      throw new Error('Fleet did not verify the delivery policy.');
+    }
+    return result.hold;
+  }
+
+  async recordOwnerDirectiveTurn(input, principal) {
+    if (!isOwnerPrincipal(principal)) return null;
+    return this.captureOwnerDirectiveTurn(input);
+  }
+
+  async captureOwnerDirectiveTurn(input) {
+    if (!hasOwnerDirectiveLanguage(input?.text)) return null;
+    const { threadKey, ...sourceInput } = input;
+    const body = { ...sourceInput, focusedThreadKey: sourceInput.focusedThreadKey ?? threadKey, at: sourceInput.at ?? Date.now() };
+    return (await this.request('POST', '/fleet/api/owner-directive', body, { actor: 'owner' }))?.receipt ?? null;
   }
 
   async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false } = {}) {

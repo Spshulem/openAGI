@@ -18,6 +18,7 @@ import { nowIso } from "../utils.js";
 import { clampText, openChatFor, parsePaseoThreadKey, redactSecrets } from "./contracts.js";
 import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
+import { isTrivialFollowup } from "./goal-contract.js";
 
 const TRANSCRIPT_WINDOW_BYTES = 2 * 1024 * 1024; // Bounded tail window like Paseo deep search
 const MAX_TRANSCRIPT_MESSAGES = 48;
@@ -225,13 +226,14 @@ function extractDeliverables(thread, { cards = [], transcriptExcerpt = "" } = {}
 }
 
 function firstOwnerPrompt(thread, preservedInitialPrompt = "") {
-  if (preservedInitialPrompt) return cleanLine(preservedInitialPrompt, 240);
-  if (thread?.meta?.initialOwnerPrompt) return cleanLine(thread.meta.initialOwnerPrompt, 240);
+  const anchor = [thread?.meta?.initialOwnerPrompt, preservedInitialPrompt].find(t => !isTrivialFollowup(t));
+  if (anchor) return cleanLine(anchor, 240);
+  if (thread?.meta?.ownerHistoryTruncated) return "";
   const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
-  const firstUser = convo.find((m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && m.text.trim());
+  const firstUser = convo.find((m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && !isTrivialFollowup(m.text));
   if (firstUser) return cleanLine(firstUser.text, 240);
-  if (thread?.lastUserText) return cleanLine(thread.lastUserText, 240);
-  if (thread?.lastOwnerText) return cleanLine(thread.lastOwnerText, 240);
+  if (!isTrivialFollowup(thread?.lastUserText)) return cleanLine(thread.lastUserText, 240);
+  if (!isTrivialFollowup(thread?.lastOwnerText)) return cleanLine(thread.lastOwnerText, 240);
   return "";
 }
 
@@ -348,7 +350,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     : [];
   const primaryPrRef = thread?.pr?.ref || prRefs[0] || null;
   const primaryPrState = thread?.pr?.state ? String(thread.pr.state).trim().toUpperCase() : null;
-  const initialOwnerPrompt = cleanLine(preservedInitialPrompt || thread?.meta?.initialOwnerPrompt || "", 240);
+  const initialOwnerPrompt = cleanLine([thread?.meta?.initialOwnerPrompt, preservedInitialPrompt].find(t => !isTrivialFollowup(t)) || "", 240);
   const meta = {
     source: thread?.source ?? thread?.meta?.source ?? kind,
     host: thread?.host ?? thread?.meta?.host ?? null,
@@ -435,7 +437,7 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
       const clean = redactSecrets(String(rawText).slice(start, end).trim()).slice(0, 2000);
       if (clean && entries.at(-1)?.text !== clean) entries.push({ role, text: clean });
     }
-    const initialUserPrompt = entries.find((e) => e.role === "user")?.text ?? entries[0]?.text ?? "";
+    const initialUserPrompt = entries.find((e) => e.role === "user" && !isTrivialFollowup(e.text))?.text ?? "";
     const lastAssistantMessage = entries.findLast((e) => e.role === "assistant")?.text ?? "";
     const recent = entries.slice(-MAX_TRANSCRIPT_MESSAGES).map((e) => e.text);
     return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "", lastAssistantMessage };
@@ -515,7 +517,7 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
     const clean = redactSecrets(text).slice(0, 2000);
     if (entries.at(-1)?.text !== clean) entries.push({ role: role ?? "assistant", text: clean });
   }
-  const initialUserPrompt = entries.find((e) => e.role === "user")?.text ?? entries[0]?.text ?? "";
+  const initialUserPrompt = entries.find((e) => e.role === "user" && !isTrivialFollowup(e.text))?.text ?? "";
   const lastAssistantMessage = entries.findLast((e) => e.role === "assistant")?.text ?? "";
   const recent = entries.slice(-MAX_TRANSCRIPT_MESSAGES).map((e) => e.text);
   return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "", lastAssistantMessage };
@@ -1182,9 +1184,7 @@ export class FleetSessionIndex {
       const thread = list[i];
       if (!thread?.key) continue;
       const existing = readRow(thread.key);
-      const preservedInitialPrompt = existing?.meta?.initialOwnerPrompt
-        || (existing?.transcriptPath ? existing.jobToBeDone : "")
-        || "";
+      const preservedInitialPrompt = existing?.meta?.initialOwnerPrompt || "";
       const mergedThread = existing?.meta?.aliases?.length && !thread?.meta?.aliases?.length
         ? { ...thread, meta: { ...(thread.meta ?? {}), aliases: existing.meta.aliases } }
         : thread;
@@ -1389,13 +1389,13 @@ export class FleetSessionIndex {
       const { initialUserPrompt, messages, lastAssistantMessage } = extractTranscriptParts(sample.text);
       if (messages.length === 0 && !initialUserPrompt) continue;
       const oldRow = siblingOldRows[0] ?? null;
-      const existingInitialPrompt = prevRow?.meta?.initialOwnerPrompt || oldRow?.meta?.initialOwnerPrompt || "";
+      const existingInitialPrompt = [prevRow?.meta?.initialOwnerPrompt, oldRow?.meta?.initialOwnerPrompt].find(t => !isTrivialFollowup(t)) || "";
       const headUserPrompt = sample.truncated && sample.headText
         ? extractTranscriptParts(sample.headText).initialUserPrompt
         : "";
       const firstMsg = (sample.truncated
-        ? (existingInitialPrompt || headUserPrompt || initialUserPrompt)
-        : (initialUserPrompt || existingInitialPrompt)) || messages[0] || "";
+        ? (headUserPrompt || existingInitialPrompt)
+        : (initialUserPrompt || existingInitialPrompt)) || "";
       const lastAgentMsg = lastAssistantMessage || "";
       const recentJoined = messages.join("\n");
       let excerpt;

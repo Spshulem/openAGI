@@ -24,6 +24,83 @@ import { clampText, parsePrRef, redactSecrets } from "./contracts.js";
 // lost because an agent never answered.
 export const CONTEXT_REQUEST_WAIT_MS = 2 * 60 * 60 * 1000;
 
+// Generated reports are delivery copies, never a source that can make a
+// new decision or supply missing evidence for an existing one.
+export function isDecisionRecap(text) {
+  return /^\s*(?:[*#]+\s*)?(?:(?:scheduled check\s*[—-]\s*)?(?:\w+\s+)?portfolio brief|supervisor check-in)\b/i.test(String(text ?? ""));
+}
+
+const CLOSED_OR_NO_ACTION_RE = /\b(?:the\s+goal\s+is\s+already\s+closed|goal\s+is\s+(?:already\s+)?closed|did\s+no\s+new\s+work\s+this\s+turn|no\s+new\s+work\s+this\s+turn|no\s+owner\s+action\s+(?:is\s+)?required|nothing\s+left\s+to\s+do|already\s+shipped\s+and\s+verified)\b/i;
+const ALREADY_MERGED_RE = /\balready\s+merged\s+into\s+(?:main|master)\b/i;
+const MERGE_DECISION_RE = /\b(?:merge|land)\b/i;
+const POST_MERGE_ACTION_RE = /\b(?:deploy|release|roll\s*out|publish|ship\s+to\s+prod|production|staging|restart|upgrade|verify\s+live|submit\s+for\s+review)\b/i;
+
+// Filters out contradictory zombie asks where the owning session's latest
+// message explicitly states the goal is already closed/done/merged while an
+// old question still asks for a decision. Preserves legitimate post-merge
+// follow-up decisions (e.g. "PR is already merged into main. May I deploy to prod?").
+export function isClosedOrContradictoryDecision(question, thread = null, ctx = null) {
+  if (!question || question.kind === "ready" || question.mergeAsk) return false;
+  // A newer report can describe another assignment in the same chat.
+  // A bound ask must be settled by its own evidence or lifecycle.
+  if (question.originalMessage && question.agentAskedAt && thread?.lastAgentAt && thread.lastAgentAt !== question.agentAskedAt) return false;
+  const recentAssistant = Array.isArray(thread?.meta?.conversation)
+    ? thread.meta.conversation.findLast((m) => m?.role === "assistant")?.text ?? ""
+    : "";
+  const probe = [
+    thread?.lastAgentText,
+    recentAssistant,
+    ctx?.status
+  ].filter((text) => text && !isDecisionRecap(text)).join("\n");
+  if (!probe) return false;
+  if (CLOSED_OR_NO_ACTION_RE.test(probe)) {
+    // Closing an earlier job in a mixed progress report doesn't answer a
+    // separately sourced approval. Match the ask to this report, not a
+    // stale question from the same thread or a generated status.
+    const latest = thread?.lastAgentFull || thread?.lastAgentText || recentAssistant;
+    if (question.kind === "agent-ask" && latest && !isDecisionRecap(latest)) {
+      const sentences = latest.match(/[^.!?\n]+[.!?]?/g) ?? [];
+      const pending = sentences.some(s => !CLOSED_OR_NO_ACTION_RE.test(s) &&
+        (/\b(?:should|shall|may|can|could|would|will|do|are|which|what|how)\b[^?]*\?/i.test(s) ||
+          /\b(?:please (?:approve|confirm|choose)|(?:need|requires?|waiting (?:on|for)) your (?:approval|decision|confirmation))\b/i.test(s)) &&
+        [question.originalMessage, question.body, question.title].some(t => t &&
+          (sourceLine(t).includes(sourceLine(s)) || sameAskEvidence(s, t))));
+      if (pending) return false;
+    }
+    return true;
+  }
+  if (ALREADY_MERGED_RE.test(probe)) {
+    const decisionText = [question.title, question.body, ctx?.decision].filter(Boolean).join(" ");
+    if (MERGE_DECISION_RE.test(decisionText) && !POST_MERGE_ACTION_RE.test(decisionText)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sourceLine(text) {
+  return typeof text === "string" ? text.replace(/^…/, "").replace(/\s+/g, " ").trim().toLowerCase() : "";
+}
+
+function sameAskEvidence(text, ...anchors) {
+  const candidate = sourceLine(text);
+  return anchors.some(anchor => {
+    const key = sourceLine(anchor);
+    return key.length >= 10 && candidate.includes(key);
+  });
+}
+
+function savedAskSummary(question) {
+  const snapshot = question?.contextSnapshot;
+  const summary = snapshot?.agentSummary;
+  if (!summary || isDecisionRecap(summary)) return null;
+  const askedAt = question.agentAskedAt;
+  if (askedAt && snapshot.lastAgentAt) return snapshot.lastAgentAt === askedAt ? summary : null;
+  // Older records did not stamp their transcript. The stored ask tail
+  // identifies a fuller saved copy without trusting the last live turn.
+  return sameAskEvidence(summary, question.originalMessage, question.askContext) ? summary : null;
+}
+
 // Bind evidence to the question, not the last turn we happened to scan.
 // Older stores kept only a tail; never label it as a complete message.
 export function decisionSource(question, thread = null, max = 12000) {
@@ -36,21 +113,58 @@ export function decisionSource(question, thread = null, max = 12000) {
     const matchedThread = at && thread?.key === question.threadKey ? thread : null;
     const sameTurn = matchedThread && matchedThread.lastAgentAt === at;
     const exact = sameTurn && !thread.lastAgentPreviewOnly && thread.lastAgentFull?.trim();
-    const saved = at && snapshot?.lastAgentAt === at && snapshot.agentSummary;
+    const saved = savedAskSummary(question);
     const turns = [matchedThread?.meta?.conversation, snapshot?.recentMessages]
       .filter(Array.isArray).flat().filter(m => at && m?.role === "assistant" && m.at === at);
     const fragments = [value, question.askContext, saved, sameTurn && thread.lastAgentText, ...turns.map(m => m.text)]
-      .filter((s) => typeof s === "string" && s.trim());
+      .filter((s) => typeof s === "string" && s.trim() && !isDecisionRecap(s));
     value = exact || fragments.sort((a, b) => b.length - a.length)[0];
     excerpt = !exact;
   }
-  if (typeof value !== "string" || !value.trim()) return null;
+  if (typeof value !== "string" || !value.trim() || isDecisionRecap(value)) return null;
   const clean = redactSecrets(value).trim();
   if (clean.length > max) {
     const head = Math.floor(max * 0.6);
     return { originalMessage: clean.slice(0, head) + "\n[…]\n" + clean.slice(-(max - head - 5)), originalMessageTruncated: true };
   }
   return { originalMessage: clean, originalMessageTruncated: excerpt };
+}
+
+// Keep the text that made the ask. A reply to a delivered context request
+// may fill gaps, but later updates and recaps must not change its subject.
+export function decisionTranscript(question, thread, origin, messages = []) {
+  const clean = messages.filter((m) => !isDecisionRecap(m?.text) && !m?.proactive && !m?.metadata?.proactive);
+  const rawLatest = thread?.key === question?.threadKey ? thread?.lastAgentFull ?? thread?.lastAgentText ?? null : null;
+  const latest = rawLatest && !isDecisionRecap(rawLatest) ? rawLatest : null;
+  const snapshot = question?.contextSnapshot;
+  const snapshotText = snapshot?.agentSummary && !isDecisionRecap(snapshot.agentSummary) ? snapshot.agentSummary : null;
+  const askedAt = Date.parse(question?.agentAskedAt ?? "");
+  const latestAt = Date.parse(thread?.lastAgentAt ?? "");
+  const hasBinding = Number.isFinite(askedAt) || Boolean(question?.originalMessage);
+  const sameTurn = Number.isFinite(askedAt) && askedAt === latestAt;
+  const currentFacts = sameTurn || (!hasBinding && (!origin || sameAskEvidence(latest, question.title, question.body, question.askContext)))
+    ? latest : null;
+  const savedSource = savedAskSummary(question);
+  const savedFacts = hasBinding ? savedSource : snapshotText;
+  const requestAt = Date.parse(question?.contextRequest?.at ?? "");
+  const requestSent = question?.contextRequest?.sent === true && requestAt >= askedAt && latestAt > requestAt;
+  const laterOwnerTurn = clean.some((m) => m?.role === "user" && Date.parse(m.at ?? "") >= requestAt
+    && !SUPERVISOR_MSG_RE.test(m.text ?? ""));
+  const supplement = requestSent && !laterOwnerTurn && parseAgentSuppliedContext(latest) ? latest : null;
+  const summary = origin?.originalMessage ?? savedSource ?? (!hasBinding ? currentFacts ?? snapshotText : null);
+  const bound = hasBinding || origin ? clean.filter((m) =>
+    m?.role === "user" && (!Number.isFinite(askedAt) || Date.parse(m.at ?? "") <= askedAt || !m.at)
+  ) : clean;
+  if (summary && (hasBinding || origin)) bound.push({ role: "assistant", at: question.agentAskedAt, text: summary });
+  return {
+    messages: bound,
+    summary,
+    supplement,
+    // Preserve defaults and choices from the ask; subsequently confirmed
+    // progress is a separate input to the status panel.
+    statusTexts: [savedFacts, origin?.originalMessage ?? question?.askContext, supplement, currentFacts],
+    itemTexts: [origin?.originalMessage, savedSource, sameTurn && latest, question?.askContext, question?.body]
+  };
 }
 
 // A workspace's last PR is not evidence for a different task. Never turn
@@ -814,6 +928,7 @@ export function buildDecisionContext({
   prMeta = null,
   recentMessages = [],
   agentSummary = null,
+  contextSupplement = null,
   activeGoal = null,
   openChat = null,
   currentState = null,
@@ -825,7 +940,11 @@ export function buildDecisionContext({
   now = Date.now()
 } = {}) {
   const askType = followUp ? "decision" : classifyAsk(question);
-  const supplied = latestAgentContext(recentMessages, agentSummary);
+  const originalContext = latestAgentContext(recentMessages, agentSummary);
+  const supplement = parseAgentSuppliedContext(contextSupplement);
+  const supplied = supplement ? Object.fromEntries(Object.entries(supplement).map(([key, value]) => [
+    key, (key === "options" ? originalContext?.[key]?.length : originalContext?.[key]) ? originalContext[key] : value
+  ])) : originalContext;
   const req = sourceRequest(recentMessages);
   const prRef = prMeta?.ref ?? question?.prRef ?? followUp?.prRef ?? null;
   const prName = prLabel(prRef);
@@ -986,7 +1105,9 @@ export function buildDecisionContext({
     contextText: [question?.body, agentSummary, ...(recentMessages ?? []).map((m) => m?.text ?? "")].filter(Boolean).join("\n")
   };
   let options;
-  if (supplied?.options?.length) {
+  const originalOptions = question?.originalMessage && !originalContext?.options?.length
+    ? realDecisionOptions(question.options).filter((o) => !/^(?:approve|hold|yes|no|proceed|stop|answer question|got it)$/i.test(o)) : [];
+  if (supplied?.options?.length && !originalOptions.length) {
     options = supplied.options.map((opt) => ({ label: opt.label, consequence: opt.consequence ?? optionConsequence(opt.label, consequenceCtx) }));
   } else if (followUp?.choices?.length) {
     options = followUp.choices.map((c) => ({ label: c.label, consequence: optionConsequence(c.label, consequenceCtx) }));
@@ -997,10 +1118,10 @@ export function buildDecisionContext({
       const text = String(opt).replace(/^\d+[.)]\s*/, "");
       const parts = /^(.{1,80}?)\s+(?:—|–|:|→)\s+(.+)$/.exec(text);
       const label = humanOption(parts ? parts[1] : text);
-      return { label: prose(label, 80), consequence: parts ? prose(parts[2], 220) : optionConsequence(label, consequenceCtx) };
+      return { label: prose(label, 80), consequence: parts ? prose(parts[2], 220) : (supplied?.options?.find((o) => o.label.toLowerCase() === label.toLowerCase())?.consequence ?? optionConsequence(label, consequenceCtx)) };
     });
   }
-  options = options.filter((o) => o.label).slice(0, 5);
+  options = options.filter((o) => o.label);
   const groups = options.length ? groupedDecisions(agentSummary, recentMessages, options) : null;
   if (!options.length && decision && /^Do this yourself:/.test(decision)) {
     options = [
@@ -1008,7 +1129,9 @@ export function buildDecisionContext({
       { label: "Not now", consequence: "It stays blocked; nothing changes." }
     ];
   }
-  const rec = supplied?.recommendation
+  const sourceRecommendation = question?.originalMessage?.match(/^\s*(?:[-*]\s*)?\**(?:my )?recommendation\**[: —-]+\s*(.+)$/im)?.[1];
+  const recordedRecommendation = originalContext?.recommendation || prose(sourceRecommendation, 600) || supplied?.recommendation;
+  const rec = recordedRecommendation
     || prose(recommendation, 600)
     || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation
       ? prose(String(reviewBrief.recommendation).replace(/Inspect the error details or retry in Paseo\.?/i, "Retry the session or inspect the error details in chat."), 600)
@@ -1062,6 +1185,7 @@ export function buildDecisionContext({
     decision,
     options,
     recommendation: rec,
+    recommendationSource: recordedRecommendation ? "agent" : rec ? "supervisor" : null,
     sources,
     missing,
     complete: askType !== "decision" || missing.length === 0,
@@ -1227,6 +1351,7 @@ export function decisionContextFromQuestion(question, { activeGoal = null, threa
     : (Array.isArray(snap.recentMessages) && snap.recentMessages.length
         ? snap.recentMessages
         : (snap.lastUserText ? [{ role: "user", text: snap.lastUserText }] : []));
+  const transcript = decisionTranscript(question, thread, origin, messages);
   const openChat = question?.openChat?.url ? question.openChat : null;
   const perm = thread?.meta?.pendingPermission;
   const permCmd = perm?.input?.command ?? perm?.command ?? null;
@@ -1237,8 +1362,9 @@ export function decisionContextFromQuestion(question, { activeGoal = null, threa
     project: question?.project ?? null,
     sessionTitle: thread?.title ?? snap.threadTitle ?? snap.workspace ?? null,
     prMeta: pr ? { ...pr, rawBody: pr.bodySummary, failingChecks: pr.failingChecks ?? [] } : (question?.prRef ? { ref: question.prRef } : null),
-    recentMessages: messages,
-    agentSummary: thread?.lastAgentFull ?? origin?.originalMessage ?? snap.agentSummary ?? null,
+    recentMessages: transcript.messages,
+    agentSummary: transcript.summary,
+    contextSupplement: transcript.supplement,
     activeGoal,
     openChat,
     recommendation,

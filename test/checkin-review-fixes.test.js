@@ -74,7 +74,7 @@ test("check-in shows only what fits and marks only shown decisions surfaced", as
   for (let i = 0; i < 5; i += 1) {
     const reply = `DECISION CONTEXT\nGoal: Goal ${i} ${long}\nAssigned: Task ${i} ${long}\nVerified: Checked ${i} ${long}\nBlocked: Needs owner ${i} ${long}\nDecision: Pick ${i}?\nOptions:\n- go — ships ${long}\n- hold — waits\nRecommendation: go`;
     sup.store.upsertQuestion({
-      dedupeKey: `ask:${i}`, kind: "agent-ask", threadKey: `paseo:s.${i}`, title: `Decision ${i}: pick a path`, body: `Pick ${i}?`, options: ["go", "hold"],
+      dedupeKey: `ask:${i}`, kind: "agent-ask", meta: { priority: "P1" }, threadKey: `paseo:s.${i}`, title: `Decision ${i}: pick a path`, body: `Pick ${i}?`, options: ["go", "hold"],
       contextSnapshot: { threadTitle: `Workstream ${i}`, recentMessages: [{ role: "user", text: `Please handle workstream ${i} end to end` }, { role: "assistant", text: reply }], agentSummary: reply }
     });
   }
@@ -101,7 +101,7 @@ test("on a paired node, a hub failure keeps decisions pending and the hub is ret
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
     deps: { now: () => nowMs, supervisorChatFetch: async (url) => { hubCalls.push(url); return { ok: hubUp, status: hubUp ? 200 : 503 }; } }
   });
-  sup.store.upsertQuestion({ dedupeKey: "ask:hub", kind: "agent-ask", threadKey: "paseo:s.h", title: "Publish the release notes?", options: ["publish", "hold"],
+  sup.store.upsertQuestion({ dedupeKey: "ask:hub", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.h", title: "Publish the release notes?", options: ["publish", "hold"],
     contextSnapshot: { threadTitle: "Release notes", recentMessages: [{ role: "user", text: "Draft the v0.0.85 release notes for the blog" }, { role: "assistant", text: "Notes drafted and reviewed. Publishing needs your approval. Publish them, or hold?" }] } });
   const first = await sup.maybePostProactiveSupervisorDigest({ started: nowMs });
   assert.equal(first.deliveredRemote, false);
@@ -133,7 +133,7 @@ test("check-in: at most four verified decisions, merges first, nothing else", as
   const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => nowMs } });
   const ctx = (i, text) => ({ threadTitle: `Workstream ${i}`, recentMessages: [{ role: "user", text: `Please finish workstream ${i} end to end` }, { role: "assistant", text }] });
   for (let i = 0; i < 5; i += 1) {
-    sup.store.upsertQuestion({ dedupeKey: `ask:${i}`, kind: "agent-ask", threadKey: `paseo:s.${i}`, title: `Workstream ${i}: pick a path?`, options: ["go", "hold"],
+    sup.store.upsertQuestion({ dedupeKey: `ask:${i}`, kind: "agent-ask", meta: { priority: "P1" }, threadKey: `paseo:s.${i}`, title: `Workstream ${i}: pick a path?`, options: ["go", "hold"],
       contextSnapshot: ctx(i, `Built and tested step ${i}. Shipping needs your approval. Go, or hold?`) });
   }
   sup.store.upsertQuestion({ dedupeKey: "ask:merge", kind: "agent-ask", mergeAsk: true, prRef: "acme/app#77", askedHead: "abc1234", threadKey: "paseo:s.m", title: "acme #77: merge?", options: ["merge", "wait"],
@@ -151,7 +151,7 @@ test("check-in: at most four verified decisions, merges first, nothing else", as
   assert.equal(shown.length, 4, "never more than four");
   assert.match(shown[0], /Merge train/, "the merge decision comes first");
   assert.match(text, /^\*\*Supervisor check-in: 4 decisions need you\.\*\*\n_Picked because/);
-  assert.doesNotMatch(text, /\bfq_[0-9a-f]{6,}|Decisions waiting|Sessions running|tracked goals|more new|Docs refresh|hit an error|Nudges can't get through|Proceed\?/);
+  assert.doesNotMatch(text.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /\bfq_[0-9a-f]{6,}|Decisions waiting|Sessions running|tracked goals|more new|Docs refresh|hit an error|Nudges can't get through|Proceed\?/);
 
   // The two not shown are announced next; nothing shown is repeated.
   nowMs += 60_000;
@@ -205,7 +205,7 @@ test("check-in replay: grouped sub-decisions, no duplicate generic ask, no sessi
   const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
   const agent = "…eady say the email is only used to match accounts.\n\n**Decisions I need from you:**\n1. **The video:** will you record the narrated walkthrough and give me a public link? Or should I put screenshots in a public folder? If so, tell me where.\n2. **App Home:** should I add the welcome message so reviewers see it? Or leave the warning?\n\nOnce I have both answers, I'll update the video field and get the submission ready.";
   const snap = { threadTitle: "Marketplace submission", recentMessages: [{ role: "user", text: "Fix the marketplace submission and get it ready to resubmit" }, { role: "assistant", text: agent }], agentSummary: agent };
-  sup.store.upsertQuestion({ dedupeKey: "ask:rich", kind: "agent-ask", threadKey: "paseo:s.mkt", title: "Marketplace: choose video and App Home", body: agent, options: ["record narrated video", "use public screenshots", "add welcome message", "leave warning"], contextSnapshot: snap });
+  sup.store.upsertQuestion({ dedupeKey: "ask:rich", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.mkt", title: "Marketplace: choose video and App Home", body: agent, options: ["record narrated video", "use public screenshots", "add welcome message", "leave warning"], contextSnapshot: snap });
   sup.store.upsertQuestion({ dedupeKey: "ask:generic", kind: "agent-ask", threadKey: "paseo:s.mkt2", title: "Marketplace submission: needs your call. Answer?", options: ["yes", "no"], contextSnapshot: { threadTitle: "Marketplace submission" } });
   sup.store.upsertQuestion({ dedupeKey: "err:zs", kind: "session-error", threadKey: "paseo:s.zs", title: "Iteration review: session hit an error", options: ["Got it"] });
   await sup.maybePostProactiveSupervisorDigest({ started: NOW });
@@ -214,7 +214,7 @@ test("check-in replay: grouped sub-decisions, no duplicate generic ask, no sessi
   assert.equal((text.match(/\*\*New: /g) ?? []).length, 1, "only the real decision");
   assert.match(text, /\(1\) The video: Record narrated video or Use public screenshots \(2\) App Home: Add welcome message or Leave warning/);
   assert.match(text, /Where it stands:\*\* Once I have both answers, I'll update the video field/);
-  assert.doesNotMatch(text, /…eady|Decisions I need from you|needs your call|session hit an error|Got it|waiting on you|\bfq_/);
+  assert.doesNotMatch(text.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /…eady|Decisions I need from you|needs your call|session hit an error|Got it|waiting on you|\bfq_/);
 });
 
 // #366 review P2 (2nd round): "No owner action required" is not a decision.
@@ -272,7 +272,7 @@ test("a five-option decision with long tradeoffs keeps every option, or is defer
   const why = "because this changes how every regional cluster is rolled and who gets paged overnight during the change window";
   const reply = ["DECISION CONTEXT", "Goal: Roll out the new storage engine to every region", "Assigned: Plan and run the rollout", "Verified: Canary in one region is healthy for 48h", "Blocked: The rollout order needs Spencer's call", "Decision: Which rollout plan should we use?", "Options:",
     ...["Option one all regions at once", "Option two east first", "Option three west first", "Option four canary per region", "Option five final staged weekly"].map((o) => `- ${o} — ${why}`), "Recommendation: Option four canary per region"].join("\n");
-  sup.store.upsertQuestion({ dedupeKey: "ask:rollout", kind: "agent-ask", threadKey: "paseo:s.ro", title: "Storage rollout: which plan?", options: ["Option one all regions at once", "Option two east first", "Option three west first", "Option four canary per region", "Option five final staged weekly"],
+  sup.store.upsertQuestion({ dedupeKey: "ask:rollout", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.ro", title: "Storage rollout: which plan?", options: ["Option one all regions at once", "Option two east first", "Option three west first", "Option four canary per region", "Option five final staged weekly"],
     contextSnapshot: { threadTitle: "Storage rollout", recentMessages: [{ role: "user", text: "Roll out the new storage engine everywhere" }, { role: "assistant", text: reply }], agentSummary: reply } });
   const res = await sup.maybePostProactiveSupervisorDigest({ started: NOW });
   if (res.posted) {
@@ -304,7 +304,7 @@ test("on a paired node, a check-in the hub did not confirm is never written to t
       }
     }
   });
-  sup.store.upsertQuestion({ dedupeKey: "ask:hub2", kind: "agent-ask", threadKey: "paseo:s.h2", title: "Publish the release notes?", options: ["publish", "hold"],
+  sup.store.upsertQuestion({ dedupeKey: "ask:hub2", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.h2", title: "Publish the release notes?", options: ["publish", "hold"],
     contextSnapshot: { threadTitle: "Release notes", recentMessages: [{ role: "user", text: "Draft the v0.0.85 release notes for the blog" }, { role: "assistant", text: "Notes drafted and reviewed. Publishing needs your approval. Publish them, or hold?" }] } });
   for (const state of ["timeout", "down"]) {
     hub = state;

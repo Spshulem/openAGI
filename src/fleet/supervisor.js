@@ -36,14 +36,14 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
-import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
+import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
 import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
@@ -52,7 +52,9 @@ import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
-import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
+import { OwnerDirectiveStore, directiveFor, directiveReason, directiveTimestamp, parseOwnerDirectives } from "./owner-directives.js";
+import { isOwnerPrincipal } from "../owner-authority.js";
+import { RequestsLedgerStore } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
 import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
@@ -61,14 +63,16 @@ import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
-import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, sanitizeConversationMessages } from "./sources/coding.js";
+import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
+import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
 import { getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
+import { cliModelCatalog } from "../cli-model-catalog.js";
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
 import { OwnerPrecedentStore, checkHardRedLine } from "./precedent-memory.js";
@@ -87,6 +91,7 @@ import {
   APPROVAL_DEPENDENT_SUFFIX_RE,
   GoalContractStore,
   isServiceTurn,
+  isTrivialFollowup,
   evaluateGoalCompletion,
   goalDigestForText,
   goalExcludesSeparateDeploy,
@@ -1454,6 +1459,7 @@ function pickFallbackPaseoModel(supportedModels, failedModel, provider = null) {
 }
 
 function buildModelRecoveryResumeMessage(switched) {
+  if (switched.resumeScope) return switched.resumeScope;
   const fromLabel = switched?.failedProvider && switched?.sameProvider === false
     ? `${switched.failedProvider}/${switched.failedModel || "unavailable model"}`
     : (switched?.failedModel || "unavailable model");
@@ -1624,6 +1630,162 @@ export class FleetSupervisor {
     return this._handoffs;
   }
 
+  get ownerDirectives() {
+    this._ownerDirectives ??= new OwnerDirectiveStore({ dir: path.join(this.dataDir, "fleet") });
+    return this._ownerDirectives;
+  }
+
+  directiveThread(key) {
+    return this.lastThreads.get(key) ?? this.allDiscoveredThreads?.get(key) ?? this.knownThreads.get(key) ?? null;
+  }
+
+  directiveAliases(key, target = null) {
+    const keys = new Set([key, ...(target?.meta?.aliases ?? []), target?.meta?.claudeKey].filter(Boolean));
+    // Only explicit equivalence/continuation links, never repo/title overlap.
+    const provenance = this.lastTransferredRefs?.externalRefs;
+    const transfers = this.lastTransferredRefs?.byPaseoRef;
+    const failovers = Object.entries(this.store.state?.providerFailovers ?? {});
+    if (key?.startsWith("coding:") && !provenance) {
+      const coding = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const binding = coding?.getChat?.(key.slice("coding:".length))?.executionBinding;
+      if (binding?.transferredFrom === "paseo" && /^[\w-]+\.[\w.-]+$/.test(binding.transferredExternalRef ?? "")) {
+        keys.add("paseo:" + binding.transferredExternalRef);
+      }
+    }
+    let size;
+    do {
+      size = keys.size;
+      for (const current of keys) {
+        const t = this.directiveThread(current);
+        for (const alias of [...(t?.meta?.aliases ?? []), t?.meta?.claudeKey]) if (alias) keys.add(alias);
+        const replacement = this.store.providerFailoverFor?.(current)?.newKey;
+        if (replacement) keys.add(replacement);
+      }
+      for (const [from, to] of failovers) if (keys.has(to?.newKey)) keys.add(from);
+      for (const ref of provenance ?? []) {
+        // A bare agent id is not globally unique across Paseo hosts.
+        if (!ref.includes(".")) continue;
+        const paseoKey = "paseo:" + ref.replace(/^paseo:/, "");
+        const id = transfers?.get(ref);
+        if (!id) continue;
+        const codingKey = "coding:" + id;
+        if (keys.has(codingKey) || keys.has(paseoKey)) { keys.add(paseoKey); keys.add(codingKey); }
+      }
+      for (const map of [this.lastThreads, this.allDiscoveredThreads, this.knownThreads]) {
+        for (const t of map?.values() ?? []) {
+          if (keys.has(t?.key) || (!keys.has(t?.meta?.claudeKey) && !t?.meta?.aliases?.some(k => keys.has(k)))) continue;
+          keys.add(t.key);
+        }
+      }
+    } while (keys.size > size);
+    keys.delete(key);
+    return [...keys];
+  }
+
+  ownerDirective(target, purpose = "remind", { exact = false, queuedAt = null } = {}) {
+    if (!target || !this.ownerDirectives.rows.size) return null;
+    const key = target.threadKey ?? target.key ?? target.owner?.threadKey ?? null;
+    const cached = key ? this.directiveThread(key) : null;
+    const scope = { ...cached, ...target };
+    if (exact && !target.prRef && !target.pr?.ref) {
+      // A nearby PR is not the scope of a standalone ask or request.
+      delete scope.pr;
+      delete scope.prRefs;
+    }
+    return directiveFor(this.ownerDirectives.matching(scope, {
+      aliases: key ? this.directiveAliases(key, scope) : [],
+      organization: this.store.state?.organization, queuedAt
+    }), purpose);
+  }
+
+  directiveQuestionIdentity(q, key) {
+    if (!q?.kind || (!q.body && !q.title)) return null;
+    return "qsrc:" + shortHash(JSON.stringify([key ?? null, q.kind, q.prRef?.toLowerCase(), q.body || q.title]));
+  }
+
+  questionDirective(question, purpose = "remind") {
+    if (!question || !this.ownerDirectives.rows.size) return null;
+    const keys = [...new Set([question.threadKey, ...(question.threadKeys ?? [])].filter(Boolean))];
+    const questionId = question?.id;
+    const questionKeys = keys.length <= 1
+      ? [keys[0], ...this.directiveAliases(keys[0])].map(key => this.directiveQuestionIdentity(question, key))
+      : [this.directiveQuestionIdentity(question, [...keys].sort())];
+    const shared = { questionId, questionKeys, prRef: question?.prRef, contextSnapshot: question?.contextSnapshot };
+    if (keys.length <= 1) return this.ownerDirective({ ...shared, threadKey: keys[0], project: question?.project }, purpose, { exact: true });
+    // One quiet member must not hide or block an unrelated grouped decision.
+    const hits = keys.map(threadKey => this.ownerDirective({ questionId, questionKeys, threadKey }, purpose, { exact: true }));
+    return hits.every(Boolean) ? hits[0] : null;
+  }
+
+  questionForOwner(question) {
+    if (!question || this.questionDirective(question)) return null;
+    if (question.threadKey || (question.threadKeys?.length ?? 0) <= 1 || !this.ownerDirectives.rows.size) return question;
+    const threadKeys = question.threadKeys.filter(threadKey => !this.ownerDirective({ threadKey }, "remind", { exact: true }));
+    if (threadKeys.length === question.threadKeys.length) return question;
+    if (!threadKeys.length) return null;
+    // A group body enumerates its original members. Rebuild it from the
+    // visible members so a quiet chat does not leak through another's card.
+    const spec = GROUPED_KINDS[question.kind];
+    const labels = threadKeys.map(key => threadLabel(this.directiveThread(key) ?? { key, title: key })).join(", ");
+    const { originalMessage, askContext, contextSnapshot, reviewBrief, decisionView, evidence, ...fields } = question;
+    return { ...fields, threadKeys,
+      title: spec?.title(threadKeys.length, "time unavailable") ?? "Sessions need attention",
+      body: spec?.body(labels) ?? `Open these sessions for details: ${labels}`
+    };
+  }
+
+  directiveContext(input = {}) {
+    const focusId = input.focusedCardId;
+    const card = focusId && (this.store.question(focusId)
+      ?? this.store.question(String(focusId).replace(/^card:/, "")));
+    const key = card?.threadKey ?? input.threadKey ?? input.focusedThreadKey;
+    const t = key ? this.directiveThread(key) : null;
+    const knownKey = input.threadKey ?? ((t || card?.threadKey || this.store.state?.snapshot?.threads?.some(row => row.key === key)) ? key : null);
+    const org = this.store.state?.organization;
+    const project = org?.threadAssignments?.[key]?.project ?? t?.project ?? t?.repo?.split("/").at(-1);
+    return {
+      threadKey: knownKey,
+      questionId: card?.id,
+      questionKey: card ? this.directiveQuestionIdentity(card, card.threadKey ?? (card.threadKeys?.length > 1 ? [...card.threadKeys].sort() : card.threadKeys?.[0])) : null,
+      requestId: input.requestId,
+      prRef: card?.prRef ?? t?.pr?.ref,
+      prRefs: t?.prRefs,
+      repo: t?.repo,
+      project,
+      projects: [...(org?.projects ?? []).map(p => p.name), ...(this.lastPortfolioProjectNames ?? []),
+        ...[...this.lastThreads.values()].map(t => org?.threadAssignments?.[t.key]?.project ?? t.project ?? t.repo?.split("/").at(-1))],
+      projectAliases: org?.projectAliases
+    };
+  }
+
+  // The branded chat principal cannot be supplied by a model/tool argument.
+  recordOwnerDirectiveTurn(input, principal) {
+    if (!isOwnerPrincipal(principal)) return null;
+    return this.captureOwnerDirectiveTurn(input);
+  }
+
+  // Called only by owner-authenticated transports, never transcript readers.
+  captureOwnerDirectiveTurn(input) {
+    const at = directiveTimestamp(input.at ?? this.now(), this.now());
+    if (!at || !input.source) return null;
+    if (!/\b(?:myself|remind|notify|ping|do not|don[’']t|never|reopen|stop|hold|leave)\b/i.test(input.text ?? "")) return null;
+    const parsed = parseOwnerDirectives(input.text, this.directiveContext(input));
+    if (!parsed.directives.length) return null;
+    const recorded = this.ownerDirectives.record(parsed.directives.map(event => ({
+      ...event, at, source: input.source,
+      scope: event.scope.type === "thread" ? { ...event.scope, aliases: this.directiveAliases(event.scope.key) } : event.scope
+    })));
+    if (recorded.length) {
+      // Keep card evidence but clear its existing outreach copy. Reopening a
+      // directive is not a task approval, answer, or verification.
+      for (const q of this.store.openQuestions()) {
+        if (q.outreachId && this.questionForOwner(q) !== q) this.resolveOutreach(q, "owner-directive", "dismissed");
+      }
+      this.emitFleet("owner-directives-updated");
+    }
+    return { controlOnly: parsed.controlOnly, directives: parsed.directives, replayed: recorded.length === 0 };
+  }
+
   // The GitHub GraphQL cooldown every caller here shares (pollers, repo
   // status, pre-send checks, the owner's Merge), kept with the fleet data.
   get githubThrottle() {
@@ -1710,10 +1872,18 @@ export class FleetSupervisor {
     return this.handoffBlobs.putChunk(input);
   }
 
+  directiveDeliveryHold(args) {
+    const origin = args?.originThreadKey && args.originThreadKey !== args?.thread?.key
+      ? this.ownerDirective({ threadKey: args.originThreadKey, prRef: args.prRef }, "act") : null;
+    const held = origin ?? this.ownerDirective({ ...args?.thread, prRef: args?.prRef ?? args?.thread?.prRef }, "act", { queuedAt: args?.queuedAt });
+    return held ? directiveReason(held.kind) : null;
+  }
+
   get executor() {
     if (!this._executor) {
       const executor = this.deps.executor ?? createExecutor({
         config: this.config, run: this.deps.run, store: this.store, handoffBlobs: this.handoffBlobs, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
+        actionHold: (args) => this.directiveDeliveryHold(args),
         workbenchDelivery: this.deps.workbenchDelivery ?? ((opts) => deliverWorkbench({ ...opts, client: this.runtime?.workbench ?? null })),
         codingDelivery: this.deps.codingDelivery ?? ((opts) => this._deliverCodingThread(opts)),
         refreshThread: (thread) => this.refreshThread(thread),
@@ -1731,6 +1901,8 @@ export class FleetSupervisor {
       Object.defineProperty(wrapped, "deliver", {
         enumerable: true, writable: true,
         value: async (args) => {
+          const hold = this.directiveDeliveryHold(args);
+          if (hold) return { status: "blocked", route: args?.route ?? null, detail: hold };
           const result = await executor.deliver(args);
           if (isPresenceBlock(result) && args?.playbook !== "owner-message") this.idleWorkAt = this.now();
           return result;
@@ -2146,7 +2318,7 @@ export class FleetSupervisor {
     if (this.deps.notifier) return this.deps.notifier;
     // The notifier shares the supervisor's clock, so quiet hours and push
     // caps are judged at the same time the scan runs (and are testable).
-    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question) });
+    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question), projectQuestion: (question) => this.questionForOwner(question) });
     return this._notifier;
   }
 
@@ -2232,6 +2404,36 @@ export class FleetSupervisor {
     const latest = this.store.question(question.id) ?? question;
     const latestCtx = this.decisionContextFor(latest);
     return { hold: isDirectWall ? false : shouldHoldForContext(latest, latestCtx, this.now()), sent, ctx: latestCtx };
+  }
+
+  async routeReviewerWork(question, thread, { started, fromFailedSource } = {}) {
+    const key = thread?.key;
+    if (this.mode !== "auto" || !key || !isReviewerWork(question) || question.kind === "completed"
+      || question.status !== "open" || thread.archived || thread.excluded || thread.watchOnly || thread.meta?.watchOnly
+      || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.agentStatus === "running"
+      || isQuestionSnoozed(question, started) || this.store.mutedUntil(key)
+      || this.ownerAnswerThreads(started).has(key) || fromFailedSource?.([key])
+      || !allowsAutonomousPaseoAction(thread, this.config, this.runtime)) return false;
+    const route = chooseRoute(thread, "auto", this.lastDelivery);
+    if (!["paseo-send", "antigravity-send", "peer-relay", "workbench-send", "coding-send"].includes(route)) return false;
+    this.reviewerRoutingAt ??= new Map();
+    if (started < (this.reviewerRoutingAt.get(key) ?? -Infinity) + 30 * MIN) return false;
+    if (this.reviewerRoutingAt.size >= 300) this.reviewerRoutingAt.delete(this.reviewerRoutingAt.keys().next().value);
+    this.reviewerRoutingAt.set(key, started);
+    const delivery = await this.executor.deliver({
+      thread, route, playbook: "reviewer-routing",
+      message: "[OpenAGI supervisor] Keep review coordination with the project team. Use the already authorized internal review path if available, and keep checking the change. Report verification and any separate decision only the owner can make. This message grants no permission to merge, deploy, change access or credentials, or waive any review."
+    });
+    this.store.recordAction({
+      kind: "nudge", playbook: "reviewer-routing", threadKey: key, questionId: question.id, route,
+      status: delivery?.status === "sent" ? "sent" : "failed",
+      reason: "Routed reviewer coordination to the owning session"
+    });
+    if (delivery?.status === "sent" && this.store.question(question.id)?.status === "open") {
+      this.store.resolveQuestion(question.id, "routed internally: reviewer coordination");
+      this.resolveOutreach(question, "routed internally", "dismissed");
+    }
+    return true;
   }
 
   // Routes a safe, reversible operational blocker (such as low disk space,
@@ -4056,7 +4258,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   getState() {
     const store = this.store;
     const now = this.now();
-    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()];
+    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()].map(q => this.questionForOwner(q)).filter(Boolean);
     // Snoozed (the owner's Later): off the questions, cards and every count
     // built from them below, and back on the first read after the snooze.
     const open = allOpen.filter((question) => {
@@ -4070,7 +4272,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // while no tick runs.
     // Deduplicate overlapping open session-error cards (keep newest per thread)
     // and duplicate open stuck cards for the exact same PR + head SHA.
-    const openNow = store.openQuestions();
+    const openNow = store.openQuestions().filter(q => !this.questionDirective(q));
     const sortNewestFirst = (list) => [...list].reverse().sort((a, b) =>
       (Date.parse(b.createdAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.createdAt ?? a.updatedAt ?? "") || 0)
     );
@@ -4812,7 +5014,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this._snoozeWoken ??= new Set();
     let prefs = null;
     for (const question of openQuestions) {
-      if (!question.snoozedUntil || !question.outreachId || isQuestionSnoozed(question, now) || this._snoozeWoken.has(question.id)) continue;
+      if (this.questionDirective(question) || !question.snoozedUntil || !question.outreachId || isQuestionSnoozed(question, now) || this._snoozeWoken.has(question.id)) continue;
       this._snoozeWoken.add(question.id);
       // A quiet cadence keeps its copy down; leaving the cadence puts it back.
       prefs ??= this.store.preferences();
@@ -4935,10 +5137,72 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return this.recoverUnavailableModelSession(threadKey, failedModel);
   }
 
+  // The proxy and local ChatGPT login are independent. Only a fresh native
+  // rejection, with an unambiguous assignment, can move a local writer.
+  async preparePlanRecovery(thread) {
+    const key = thread.key;
+    const id = thread.id;
+    const held = { ok: false, detail: "Recovery held. Verify the original assignment, pending work and the local ChatGPT login." };
+    const env = this.deps?.env ?? process.env;
+    if (env.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1" || this.mode !== "auto"
+      || !id || key !== `coding:${id}` || thread.kind !== "coding" || thread.agentStatus !== "error"
+      || thread.meta?.provider !== "claude" || thread.error?.kind !== "provider-auth"
+      || !Number.isSafeInteger(thread.error.rejectedSeq)
+      || thread.archived || thread.excluded || thread.watchOnly || thread.meta.watchOnly
+      || thread.meta.parentAgentId || thread.meta.isSubagent || thread.meta.blockedOnOwner) return held;
+    const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+    const router = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.();
+    const queue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.();
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    if (!store || !router?.preflight || !router.leaseManager?.get || !queue?.list
+      || !runner?.approvalStore?.list || !runner.status) return held;
+    const chat = store.getChat(id);
+    if (!chat || chat.executionState !== "direct_owned" || chat.executionBinding?.runner !== "direct"
+      || (chat.executionBinding.hostNodeId ?? chat.hostNodeId) !== "local"
+      || chat.provider !== "claude" || chat.executionBinding.provider !== "claude"
+      || chat.archivedAt || !["idle","error"].includes(chat.status)
+      || chat.lastSeq !== thread.error.rejectedSeq) return held;
+    const auth = await (this.deps.verifyCodexCliStatus ?? verifyCodexCliStatus)({ env });
+    if (!auth?.available || !auth.signedIn) return { ok: false, detail: "ChatGPT sign-in is unavailable on the writer host." };
+    await router.preflight(chat);
+    const current = store.getChat(id);
+    if (!current || current.lastSeq !== chat.lastSeq || current.updatedAt !== chat.updatedAt
+      || current.workspaceId !== chat.workspaceId || current.provider !== chat.provider
+      || current.status !== chat.status || current.archivedAt || this.mode !== "auto"
+      || this.pushing.has(key) || this.ownerAnswerThreads(this.now()).has(key)
+      || JSON.stringify(current.executionBinding) !== JSON.stringify(chat.executionBinding)
+      || router.leaseManager.get(id) || runner.approvalStore.list({ chatId: id, status: "pending" }).length
+      || this.store.mutedUntil(key) || this.store.openQuestions().some(q => q.threadKey === key || q.threadKeys?.includes(key))) return held;
+    const [request, event] = store.readEvents(id, { limit: 2 }).events;
+    if (request?.role !== "user" || request.type !== "message" || !request.sourceEventKey?.endsWith(":user")
+      || event?.sourceEventKey !== request.sourceEventKey.replace(/:user$/, ":auth-rejected")
+      || event?.seq !== chat.lastSeq || event.type !== "error" || event.executedBy !== "openagi:direct-auth"
+      || event.text !== thread.error.text || event.ts !== thread.error.at
+      || !(Math.abs(this.now() - Date.parse(event.ts)) < AUTO_FAILOVER_MAX_AGE_MS)) return held;
+    const goals = this.activeWork.state.items.filter(g => g.owner?.threadKey === key && !g.outcomeVerified && g.state !== "done");
+    const goal = goals[0];
+    const contract = this.goalContracts.get(key);
+    if (goals.length !== 1 || goal.state !== "active" || goal.archivedAt || goal.permittedNudges !== "resume_owner"
+      || !goalAcceptsAutoContinuation(goal, this.now()) || isTrivialFollowup(goal.goal)
+      || contract?.threadKey !== key || contract.status !== "active" || !contract.autoContinue
+      || contract.missingOwnerGoal || contract.ownerHistoryUnverified || contract.ownerStoppedContinuation || contract.reportOnly
+      || contract.checkpoint !== "finish_in_scope" || contract.continuationCount > 0
+      || goal.goal.length > 4000 || goalDigestForText(goal.goal) !== goalDigestForText(contract.rawGoal || contract.goal)
+      || isTrivialFollowup(thread.lastUserText) || goalDigestForText(thread.lastUserText) !== goalDigestForText(goal.goal)
+      || request.text.trim() !== goal.goal.trim()
+      || checkHardRedLine({ body: goal.goal }).blocked) return held;
+    const result = await this.switchPaseoProvider(key, { preferredProviders: ["codex"] });
+    if (!result.ok || result.status !== "prepared") return held;
+    return { ...result, failedProvider: "claude", failedModel: chat.model, sameProvider: false,
+      resumeScope: `${SUPERVISOR_PREFIX} The previous provider rejected the turn. Check existing results and later owner corrections first. Continue only unfinished work on this assignment: ${redactSecrets(goal.goal)}\nPreserve stops, permission and review gates. Do not repeat external actions or publish. Verify the result on the requested target.${contract.localOnly ? " Keep all changes local." : ""}${contract.skipTests ? " Do not run tests." : ""}` };
+  }
+
   // Proxy-aware recovery for unavailable models on BOTH `coding:*` (in-place
   // same-chatId model switch or cross-provider failover) AND `paseo:*`
   // (live same-provider model switch or clean cross-provider handoff).
   async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null, forceCrossProvider = false } = {}) {
+    const held = this.ownerDirective({ ...thread, threadKey }, "act");
+    if (held) return { ok: false, status: "blocked", detail: directiveReason(held.kind) };
     const keyStr = String(threadKey ?? "").trim();
     if (keyStr.startsWith("coding:") && (this.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1") {
       return { ok: false, detail: "Automatic proxy failover is disabled for ChatGPT-only coding." };
@@ -5537,6 +5801,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // Clicks one button of the thread's permission card (or its one Resume
   // button) by exact label; stateId pins the card the owner saw.
   async clickThread(threadKey, label, { stateId = null, deadlineAt = null, thread = null, auto = false } = {}) {
+    const hold = this.ownerDirective({ ...thread, threadKey }, "act");
+    if (hold) return { delivery: { status: "blocked", route: null, detail: directiveReason(hold.kind) }, prompt: null };
     const found = this.uiThread(threadKey, thread);
     if (found.error) return { delivery: { status: "blocked", route: null, detail: found.error }, prompt: null };
     if (typeof found.driver.clickLabel !== "function") return { delivery: { status: "blocked", route: null, detail: "clicking unavailable on this Mac" }, prompt: null };
@@ -5893,6 +6159,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this.answering.has(id)) return null;
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
+    const hold = this.questionDirective(question, "act");
+    if (hold && String(answer ?? "").toLowerCase() !== "dismiss") {
+      return { question, delivery: { status: "blocked", route: null, detail: directiveReason(hold.kind) } };
+    }
     try {
       this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
     } catch { /* non-fatal */ }
@@ -6779,6 +7049,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (!text || text.length > REPLY_MAX || this.answering.has(id)) return null;
     const question = this.store.question(id);
     if (!question || question.status !== "open" || !canReplyTo(question)) return null;
+    const hold = this.questionDirective(question, "act");
+    if (hold) return { question, delivery: { status: "blocked", route: null, detail: directiveReason(hold.kind) } };
     if (this.isStaleGoalGateQuestion(question)) {
       this.resolveOutreach(question, "dismiss", "superseded");
       const dismissed = this.dismissQuestion(id);
@@ -7338,6 +7610,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async _deliverCodingThread({ thread, text, queue = false } = {}) {
+    const hold = this.ownerDirective(thread, "act");
+    if (hold) return { status: "blocked", detail: directiveReason(hold.kind) };
     const rawKey = String(thread?.key ?? "").trim();
     const chatId = String(thread?.id ?? (rawKey.startsWith("coding:") ? rawKey.slice("coding:".length) : "")).trim();
     if (!chatId) {
@@ -7427,6 +7701,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null } = {}) {
+    const held = (questionId ? this.questionDirective(this.store.question(questionId), "act") : null) ?? this.ownerDirective({ threadKey }, "act");
+    if (held) return { delivery: { status: "blocked", route: null, detail: directiveReason(held.kind) } };
     const blockDurableText = noDurableHold === true || sensitive === true;
     const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : text;
     const startedAt = Date.now();
@@ -7441,6 +7717,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // writer lock on a transferred session (e.g. Brex or an active Paseo agent),
     // bridge seamlessly through that live Paseo session instead of refusing the send.
     if (effectiveKey.startsWith("coding:")) {
+      const nativeHold = this.ownerDirective({ threadKey: effectiveKey, questionId }, "act");
+      if (nativeHold) return { delivery: { status: "blocked", route: null, detail: directiveReason(nativeHold.kind) } };
       const chatId = effectiveKey.slice("coding:".length).trim();
       const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
       const chat = codingStore?.getChat?.(chatId) ?? null;
@@ -7494,7 +7772,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             await Promise.race([drainPromise, new Promise((r) => setTimeout(r, 450))]);
             if (!immediateErr && typeof chatQueue.list === "function") {
               const item = (chatQueue.list(chatId) ?? []).find((i) => i.requestId === (enq?.receipt?.requestId ?? requestId));
-              if (item && ["failed_recoverable", "failed_terminal"].includes(item.status) && item.error) {
+              if (item && ["failed_recoverable", "failed_terminal", "cancelled"].includes(item.status) && item.error) {
                 immediateErr = new Error(item.error);
               }
             }
@@ -8019,6 +8297,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         // A newer approval may have replaced it while an earlier entry in
         // this pass was sending.
         if (this.handoffs.get(entry.key)?.status !== "waiting") continue;
+        const held = this.ownerDirective({ threadKey: entry.threadKey }, "act", { queuedAt: entry.createdAt });
+        if (held) {
+          this.handoffs.update(entry.key, { status: "stale", detail: directiveReason(held.kind) });
+          continue;
+        }
         const attempts = (entry.attempts ?? 0) + 1;
         this.handoffs.update(entry.key, { dispatchingAt: new Date(this.now()).toISOString() });
         let delivery;
@@ -8201,6 +8484,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const entry of queued) {
       // Redirect queued messages to a recorded live failover continuation when
       // the original session failed over while messages were waiting to drain.
+      const hold = this.ownerDirective({ threadKey: entry.threadKey, questionId: entry.questionId }, "act", { queuedAt: entry.createdAt ?? entry.queuedAt });
+      if (hold) {
+        const detail = directiveReason(hold.kind);
+        const approvalKeys = [...new Set([entry.idempotencyKey, ...(entry.idempotencyKeys ?? [])].filter(Boolean))];
+        for (const key of approvalKeys) this.handoffs.update(key, { status: "stale", detail });
+        this.store.removeQueuedOwnerMessage(entry.id);
+        this.reopenUndeliveredReply(entry, "failed", detail);
+        this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail });
+        results.push({ threadKey: entry.threadKey, status: "blocked", detail });
+        continue;
+      }
       let effectiveKey = entry.threadKey;
       let replacedBy = null;
       const failover = this.store.providerFailoverFor?.(effectiveKey) ?? null;
@@ -8469,6 +8763,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(resolvedReplyToMessageId ? { replyToMessageId: resolvedReplyToMessageId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
         ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
+        ...(!proactive && metadata?.kind === "portfolio_brief" ? {
+          portfolioBrief: {
+            scheduledJobId: metadata.scheduledJobId,
+            scheduledJobName: metadata.scheduledJobName,
+            stoppedAtProviderFailure: metadata.stoppedAtProviderFailure
+          }
+        } : {}),
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
@@ -8666,6 +8967,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const sentMs = Date.parse(watch.sentAt ?? "") || started;
       const elapsedMs = Math.max(0, started - sentMs);
       const thread = byKey.get(watch.threadKey) ?? null;
+      if (this.ownerDirective({ ...thread, threadKey: watch.threadKey, prRef: watch.prRef })) continue;
       if (!thread) {
         // A row kept from a source that failed this scan is not a current
         // observation: its pre-send idle state must not settle the watch.
@@ -8864,6 +9166,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (waitingOfflineKeys.has(watch.threadKey) && waitingOfflineKeys.has(targetKey)) continue;
       const project = this.resolveProjectForThread(targetKey, thread);
       const decision = evaluateHandoffWatch({ watch, thread, project, ownerName, now: nowMs });
+      if (this.ownerDirective({ ...thread, threadKey: targetKey }, ["stall_nudge", "push_iteration"].includes(decision?.action) ? "act" : "remind")) continue;
       if (!decision || decision.action === "wait") continue;
 
       if (decision.action === "close_archived") {
@@ -8977,44 +9280,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return outcomes;
   }
 
-  async reconcileUrgentDeadlines({ started = this.now() } = {}) {
-    const notifyPrefs = this.store.preferences();
-    if (notifyPrefs.cadence === "off") return [];
-    const quiet = this.proactiveQuietHours ?? this.config?.notify?.quietHours ?? this.config?.limits?.quietHours ?? DEFAULTS.quietHours;
-    const tz = this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config);
-    const inQuietHours = this.proactiveRespectQuietHours !== false
-      && String(process.env.OPENAGI_PROACTIVE_QUIET_HOURS ?? "").trim().toLowerCase() !== "off"
-      && isQuietHour(new Date(started), quiet, tz);
-    const due = this.activeWork?.evaluateUrgentEscalations?.({
-      nowMs: started,
-      quietHours: inQuietHours,
-      maxPerPass: 2
-    }) ?? [];
-    if (!due.length) return [];
-    const emitted = [];
-    for (const { item, decision } of due) {
-      const postRes = await this.postSupervisorChatUpdate(decision.message, {
-        dedupeKey: decision.dedupeKey,
-        minGapMs: 10 * MIN,
-        proactive: true,
-        metadata: {
-          kind: `urgency_${decision.action}`,
-          goalId: item.id,
-          project: item.project,
-          customer: item.customer ?? null,
-          urgency: item.urgency ?? "normal",
-          deadlineAt: item.deadlineAt ?? null
-        }
-      });
-      if (postRes?.deferred === true) continue;
-      if (postRes?.posted === true || postRes?.suppressed === true) {
-        this.activeWork.commitEscalationState(item.id, decision.nextEscalation);
-        emitted.push({ itemId: item.id, action: decision.action, posted: postRes?.posted === true });
-      }
-    }
-    return emitted;
-  }
-
   // Sessions this machine's own scan saw running; null when it has no scan.
   runningSessionCount(snapshot) {
     const raw = snapshot?.counts?.byState?.running ?? snapshot?.counts?.byWatch?.working ?? snapshot?.counts?.running;
@@ -9033,7 +9298,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       items = null;
     }
     if (!Array.isArray(items)) return { count: null, source: "unknown", text: "Unverified tracked goals: unknown (Active Work could not be read)" };
-    const unverified = items.filter((it) => !it.outcomeVerified && it.state !== "done" && it.state !== "snoozed");
+    const unverified = items.filter((it) => !it.outcomeVerified && it.state !== "done" && it.state !== "snoozed" && !this.ownerDirective(it));
     let pairedToMain = false;
     try { pairedToMain = Boolean(this.dataDir && readNodeConfig(this.dataDir)?.remote); } catch { pairedToMain = false; }
     if (pairedToMain && items.length === 0) {
@@ -9093,25 +9358,26 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     const organization = this.store.organization();
-    const pinnedProjects = organization.projects.filter((p) => p.pinned || ["asap", "high"].includes(p.priority));
     const urgentIds = new Set();
     const contexts = new Map();
-    const openQs = this.store.openQuestions();
-    // FYIs and session errors are never part of a check-in.
+    const openQs = this.store.openQuestions().map(q => this.questionForOwner(q)).filter(Boolean).filter((q) => !this.awaitingReview.has(q.id) && !q.snoozedAt
+      && !(isDeployApprovalGoalGate(q) && this.isStaleGoalGateQuestion(q)));
+    if (!openQs.length) return { posted: false, reason: "no-delta" };
+    // Reuse the card projection, including live PR state, context holds,
+    // canonical deduplication, and the same owner-only classification.
+    const deck = this.ownerDecisionDeck(openQs, snapshot ?? this.store.state.snapshot, { onCardError: () => {} });
+    const ownerCards = new Map(deck.cards.filter((card) => card.needsYou === true).map((card) => [card.questionId, card]));
     const openActionable = openQs.filter((q) => {
-      if (!q || q.status !== "open" || classifyAsk(q) !== "decision") return false;
-      // The owner chose Later on it (snoozed now, or back from a snooze): it is
-      // no news for a check-in; when it comes back it simply reappears.
-      if (q.snoozedAt) return false;
+      const card = ownerCards.get(q.id);
+      if (!card || this.questionDirective(q)) return false;
       const ownerThread = q.threadKey ? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) : null;
       const project = this.ownerDecisionProject(q, ownerThread, organization);
       const priority = project?.priority ?? q.meta?.projectPriority;
-      const urgent = priority === "asap" || priority === "high";
-      if (urgent) urgentIds.add(q.id);
-      if (this.awaitingReview.has(q.id) && !urgent) return false;
-      if (cooling && !urgent) return false;
+      const tier = ownerInterruptionTier(q, { priority, kind: card.kind });
+      if (!tier || (cooling && tier !== "P0")) return false;
+      if (tier === "P0") urgentIds.add(q.id);
       if (notifyPrefs.cadence === "quiet_until_ready" && ["normal", "low"].includes(priority)) return false;
-      const effectiveQ = project ? { ...q, priority, pinnedProject: urgent } : q;
+      const effectiveQ = { ...q, priority, pinnedProject: true };
       if (isSuppressedFromProactiveChat(effectiveQ, notifyPrefs)) return false;
       const keys = q.threadKeys ?? (q.threadKey ? [q.threadKey] : []);
       if (keys.length && keys.every((key) => this.store.mutedUntil(key))) return false;
@@ -9123,14 +9389,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const thread = this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
         if (thread && thread.kind === "paseo" && this.config?.paseo?.manageRemoteHosts !== true && thread.meta?.isLocalHost === false) return false;
       }
-      const ctx = this.decisionContextFor(q);
+      const ctx = card.decisionContext;
       contexts.set(q.id, ctx);
-      // Drop contradictory closed-goal zombies (e.g. "goal is already closed,
-      // no new work this turn" paired with a stale blocker ask).
-      const thread = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
-      if (isClosedOrContradictoryDecision(q, thread, ctx)) return false;
-      // Still waiting on its owning agent for context: not surfaced yet.
-      if (!urgent && shouldHoldForContext(q, ctx, nowMs)) return false;
       return true;
     });
 
@@ -9148,10 +9408,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const { deltas: rawDeltas } = this.store.diffSurfacedDecisions(verified, { now: started });
     if (!rawDeltas.length) {
       if (cooling) return { posted: false, reason: "cooldown" };
-      if (notifyPrefs.cadence !== "off" && pinnedProjects.length > 0) {
-        const alertRes = await this.emitPinnedProjectWatchAlert(pinnedProjects, { nowMs });
-        if (alertRes?.posted) return alertRes;
-      }
       return { posted: false, reason: "no-delta" };
     }
 
@@ -9183,7 +9439,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // every option never are (shown whole, or deferred by the size check).
       const body = renderDecisionContext(ctx, { markdown: true, compact: true, maxChars: PER_DECISION, preserveDecision: true })
         ?? renderDecisionContext(ctx, { markdown: true, compact: true });
-      return ["", `**${badge}: ${clampText(name, 140)}**`, body];
+      return ["", `**${badge}: ${clampText(name, 140)}**`, body,
+        `[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`];
     };
     let shownDeltas = deltas.slice(0, MAX_DECISIONS);
     let lines;
@@ -9215,8 +9472,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         decisionKinds: shownDeltas.map(({ question }) => {
           if (question.mergeAsk || question.kind === "ready") return "ready";
           if (question.risky) return "risky";
-          if (urgentIds.has(question.id)) return "urgent-project";
-          return question.kind ?? "agent-ask";
+          return "urgent-project";
         })
       }
     });
@@ -9682,7 +9938,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const tier = directCodex ? binding.serviceTier ?? "default" : null;
     const curPerms = String(binding.modeId ?? binding.permissions ?? (isClaude ? "bypassPermissions" : "full-access")).trim();
 
-    const defaultModels = isAntigravity
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const hostId = binding.hostNodeId ?? chat.hostNodeId ?? "local";
+    const localRunnerHost = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+    const localCLI = binding.runner === "direct" && (hostId === "local" || hostId === localRunnerHost)
+      ? (isClaude ? "claude-cli" : directCodex ? "codex-cli" : null)
+      : null;
+    const localCatalog = localCLI
+      ? cliModelCatalog(localCLI, { includeOpenAGIPin: false }).models.filter(({ id }) => id !== "auto")
+      : null;
+    const defaultModels = localCatalog ?? (isAntigravity
       ? [
           { id: "gemini-4-neon", label: "Gemini 4 Neon" },
           { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)" },
@@ -9700,7 +9965,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
             { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
             { id: "gpt-6-luna", label: "GPT-6 Luna" }
-          ];
+          ]);
     const modelChoices = defaultModels.map((m) => ({ ...m, selectable: true }));
     if (curModel && !modelChoices.some((m) => m.id === curModel)) {
       modelChoices.unshift({ id: curModel, label: curModel, selectable: true });
@@ -9728,7 +9993,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (curPerms && !permissionChoices.some((p) => p.id === curPerms)) {
       permissionChoices.unshift({ id: curPerms, label: curPerms, selectable: true });
     }
-    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
     const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending", requireDirectHandler: true })?.length ?? 0;
     const sourceBusy = sourceTurn(chat)?.fresh === true;
     const busy = sourceBusy || String(chat.status ?? "").toLowerCase() === "running"
@@ -9866,14 +10130,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async startSession(options = {}) {
+    const hold = this.ownerDirective({ project: options.project, prRef: options.prRef }, "act");
+    if (hold) return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
     return startSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
   async startNativeCodingSession(options = {}) {
+    const hold = this.ownerDirective({ project: options.project, prRef: options.prRef }, "act");
+    if (hold) return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
     return startNativeCodingSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
   async startPaseoSession(options = {}) {
+    const hold = this.ownerDirective({ project: options.project, prRef: options.prRef }, "act");
+    if (hold) return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
     return startPaseoSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
@@ -10003,6 +10273,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
+  ownerDecisionDeck(questions, snapshot, { onCardError } = {}) {
+    const organization = this.store.organization();
+    return buildSupervisorDeck({ snapshot, questions, organization }, {
+      preferences: this.store.preferences(),
+      now: this.now(),
+      threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
+      prsByKey: this.lastPrs,
+      knownRows: this.knownRows,
+      projectAliases: this.store.projectAliases?.(),
+      organizationProjects: organization.projects,
+      threadAssignments: organization.threadAssignments,
+      knownRepos: this.knownRepoSlugs(),
+      activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
+      onCardError
+    });
+  }
+
   getPortfolio(options = {}) {
     const snap = this.store?.state?.snapshot ?? null;
     const snapThreads = Array.isArray(snap?.threads) ? snap.threads : [];
@@ -10067,7 +10354,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Held like a question awaiting review: not a needs-you count, and its
     // thread is not an orphan either.
     const nowMs = this.now();
-    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
+    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs) || this.questionDirective(q)).map((q) => q.id)]);
     const decisionCards = new Map();
     // Reuse the deck's presentation rules, not getState() (which can
     // refresh model health and wake questions). A collapsed duplicate or
@@ -10075,15 +10362,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (openQuestions.length) {
       const failed = new Set();
       try {
-        const eligible = openQuestions.filter((q) => !heldIds.has(q.id));
-        const deck = buildSupervisorDeck({ snapshot: mergedSnapshot, questions: eligible, organization }, {
-          preferences: this.store.preferences(), now: nowMs,
-          threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
-          prsByKey: this.lastPrs, knownRows: this.knownRows,
-          projectAliases: this.store.projectAliases?.(),
-          activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
-          onCardError: (q) => failed.add(q.id)
-        });
+        const eligible = openQuestions.filter((q) => !heldIds.has(q.id)).map(q => this.questionForOwner(q)).filter(Boolean);
+        const deck = this.ownerDecisionDeck(eligible, mergedSnapshot, { onCardError: (q) => failed.add(q.id) });
         const actionable = new Map(deck.cards.filter((c) => c.needsYou !== false).map((c) => [c.questionId, c]));
         for (const q of eligible) {
           if (!failed.has(q.id) && !actionable.has(q.id)) heldIds.add(q.id);
@@ -10097,16 +10377,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : (this.store?.state?.terminalPrs ?? null);
     const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
-      openQuestions: openQuestions.map(q => {
+      openQuestions: openQuestions.map(raw => {
+        const q = this.questionForOwner(raw) ?? raw;
         const card = decisionCards.get(q.id);
         if (!card) return q;
         // Use the same source and decision as the app without mutating stored questions.
         return { ...q, decisionView: card.decisionView, boundPrRef: card.prRef,
           checked: card.decisionContext?.verified,
-          title: card.headline, originalMessage: card.originalMessage,
+          title: card.headline, recommendationSource: card.decisionContext?.recommendationSource, originalMessage: card.originalMessage,
           originalMessageTruncated: card.originalMessageTruncated, questionItems: card.questionItems };
       }),
       allQuestions,
+      dismissedAgentTurns: this.store?.state?.dismissedAgentTurns,
+      ownerDirective: (target) => this.ownerDirective(target),
       awaitingReviewIds: heldIds,
       followupReminderHours,
       activeWorkItems,
@@ -10117,6 +10400,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       projectFilter: options.project ?? null,
       limit: options.limit ?? 60
     });
+    this.lastPortfolioProjectNames = (portfolio.projects ?? []).map(p => p.name);
     // The same freshness the state shows: a portfolio read from old
     // evidence says so (no model or API call; cached state only).
     try {
@@ -10135,14 +10419,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // question whose initial push was held (quiet hours, hourly cap, or error).
       const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
       for (const q of allOpen) {
-        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
+        if (!q || q.status !== "open" || this.questionDirective(q) || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
         const isRecovered = recoveredIds.has(q.id)
           || q.playbook === "portfolio-reconcile"
           || String(q.dedupeKey ?? "").startsWith("reconcile:");
         if (!isRecovered || q.pushedAt) continue;
         if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
         if (q.threadKey && this.store?.mutedUntil?.(q.threadKey)) continue;
-        try { await this.notifier?.notifyQuestion?.(q); } catch { /* notification is best-effort */ }
+        try { await this.notifier?.notifyQuestion?.(this.questionForOwner(q)); } catch { /* notification is best-effort */ }
       }
       // Bounded once-per-question follow-up reminder when owner opted into followupReminderHours.
       const reminderHours = Number(notifyPrefs.followupReminderHours);
@@ -10152,14 +10436,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         for (const q of this.store?.openQuestions?.() ?? []) {
           if (reminded.length >= maxRemindersPerTick) break;
           // Never a reminder for one the owner snoozed (Later), now or after.
-          if (!q || q.status !== "open" || q.followupRemindedAt || q.snoozedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
+          if (!q || q.status !== "open" || q.followupRemindedAt || q.snoozedAt || this.questionDirective(q) || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
           if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
           const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
           if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
           const baseMs = Date.parse(String(q.pushedAt ?? q.createdAt ?? ""));
           if (!Number.isFinite(baseMs) || (now - baseMs) < reminderMs) continue;
           try {
-            const res = await this.notifier?.notifyQuestion?.(q, { allowPush: true, isFollowupReminder: true });
+            const res = await this.notifier?.notifyQuestion?.(this.questionForOwner(q), { allowPush: true, isFollowupReminder: true });
             if (res?.pushed) {
               reminded.push({ questionId: q.id, threadKey: q.threadKey ?? null });
             }
@@ -10182,23 +10466,29 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
   }
 
+  requestDirectiveOptions() {
+    return {
+      ownerDirective: (target, purpose) => this.ownerDirective(target, purpose, { exact: true }),
+      isDirectiveTurn: (msg) => msg?.metadata?.ownerDirectiveControl === true && msg.metadata?.authority?.kind === "owner",
+    };
+  }
+
   getRequests({ limit = 250, status = null, windowDays = 14, messages = null } = {}) {
     const msgs = Array.isArray(messages) ? messages : this.getSupervisorChatMessages();
     const portfolio = this.getPortfolio();
-    const activeWork = typeof this.getActiveWork === "function" ? this.getActiveWork({ includeDone: true, limit: 200 }) : null;
-    const ledger = buildOwnerRequestsLedger({
+    const activeWork = this.activeWork.projectAllItems();
+    return this.requestsLedger.reconcile({
       messages: msgs,
       state: this.getState(),
       portfolio,
       activeWork,
-      overrides: this.requestsLedger.getOverrides(),
+      ...this.requestDirectiveOptions(),
+      followThroughWatches: this.store.state.followThroughWatches,
       limit,
       statusFilter: status,
       windowDays,
       now: this.now()
     });
-    this.requestsLedger.recordCaptured(ledger.items);
-    return ledger;
   }
 
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
@@ -10342,6 +10632,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async dispatchGoal(options = {}) {
+    const hold = this.ownerDirective({ project: options.project, prRef: options.prRef }, "act");
+    if (hold) return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
     return dispatchManagerGoal(this, {
       ...options,
       factory: options.factory ?? this.deps.paseoFactory,
@@ -11293,6 +11585,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "codex", "antigravity"], reason = null, linked = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    const held = this.ownerDirective({ threadKey: cleanKey }, "act");
+    if (held) return { ok: false, status: "blocked", detail: directiveReason(held.kind) };
     if (cleanKey.startsWith("coding:")) {
       if (preferredProviders?.length !== 1 || preferredProviders[0] !== "codex") {
         return { ok: false, status: "unsupported", detail: "Select Codex explicitly for a native handoff." };
@@ -12194,6 +12488,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.noteClosedCardClick(cardId, "pr-admin-merge");
       return null;
     }
+    const hold = this.questionDirective(target.question, "act")
+      ?? this.ownerDirective({ prRef: target.prRef }, "act");
+    if (hold) return { ok: false, kind: "admin_merge", status: "blocked", detail: directiveReason(hold.kind) };
     // A second confirm, or a confirm on a duplicate card for the same PR,
     // while one runs: it joins that attempt and gets its outcome.
     const running = target.prRef ? this.mergeAttempts.running(target.prRef) : null;
@@ -12373,6 +12670,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     const normalizedOp = String(op ?? "primary").toLowerCase();
+    const hold = this.questionDirective(question, "act");
+    if (hold && !["dismiss", "defer", "open", "open_thread", "open_chat"].includes(normalizedOp)) {
+      return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
+    }
     const resolvedAction = normalizedOp === "secondary"
       ? card?.secondaryAction
       : normalizedOp === "primary"
@@ -12482,6 +12783,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     if (effectiveOp === "merge" || effectiveOp === "ship" || effectiveOp === "merge_and_deploy") {
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
+      const heldPr = this.ownerDirective({ threadKey: question.threadKey, prRef }, "act", { exact: true });
+      if (heldPr) return { ok: false, kind: effectiveOp, status: "blocked", detail: directiveReason(heldPr.kind) };
       // One merge per PR at a time, whichever card was clicked: a second
       // click (or the duplicate card's) joins it and gets its outcome.
       const { attempt, outcome: mergeResult, joined } = await this.mergeAttempts.run(prRef, {
@@ -13778,6 +14081,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       } catch { /* metering never breaks a scan */ }
     };
     store.recordSnapshot(snapshot);
+    // Capture current owner commitments even when nobody opens Requests.
+    // Recovery reads the source receipts and never invokes a dispatch path.
+    if (this.timer || reason === "interval") {
+      try {
+        const messages = this.getSupervisorChatMessages();
+        if (messages.length) this.requestsLedger.reconcile({
+          ...this.requestDirectiveOptions(), messages, state: store.state, activeWork: this.activeWork.state.items,
+          followThroughWatches: store.state.followThroughWatches, now: finished, limit: 1
+        });
+      } catch { /* ledger persistence must not break the fleet scan */ }
+    }
     this.lastTickAt = snapshot.at;
     if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
       try {
@@ -13793,7 +14107,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           await this.reconcileHandoffWatches(byKey);
         } catch { /* handoff watch reconciliation never breaks a tick */ }
       }
-      await this.reconcileUrgentDeadlines({ started });
       await this.maybePostProactiveSupervisorDigest({
         snapshot,
         started,
@@ -14465,64 +14778,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return results;
   }
 
-  async emitPinnedProjectWatchAlert(pinnedProjects, { nowMs = this.now() } = {}) {
-    if (!Array.isArray(pinnedProjects) || !pinnedProjects.length) return { posted: false, reason: "no-pinned" };
-    const threads = [...(this.lastThreads instanceof Map ? this.lastThreads.values() : [])].filter((t) => t && !t.archived && !t.excluded);
-    const alerts = [];
-    for (const proj of pinnedProjects) {
-      const name = String(proj.name ?? "").trim();
-      if (!name) continue;
-      const nameLower = name.toLowerCase();
-      const repoLower = String(proj.repo ?? "").trim().toLowerCase();
-      const matchers = Array.isArray(proj.matchers)
-        ? proj.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
-        : [];
-      const matchingThreads = threads.filter((t) => {
-        const hay = `${t.project ?? ""} ${t.repo ?? ""} ${t.title ?? ""} ${t.workspace ?? ""}`.toLowerCase();
-        return (repoLower && String(t.repo ?? "").toLowerCase() === repoLower)
-          || (nameLower.length >= 3 && hay.includes(nameLower))
-          || matchers.some((m) => hay.includes(m));
-      });
-      const running = matchingThreads.some((t) => t.agentStatus === "running");
-      const errored = matchingThreads.find((t) =>
-        t.agentStatus === "error"
-        || /\b(?:selected model is at capacity|rate limit|capacity limit|invalid paginated history lineage)\b/i.test(String(t.lastAgentText ?? t.error?.text ?? ""))
-      );
-      const failingPrs = [];
-      for (const [ref, pr] of this.lastPrReads ?? []) {
-        if (!pr || pr.state !== "OPEN") continue;
-        const ci = String(pr.ci?.state ?? "").toUpperCase();
-        if (!["FAILURE", "ERROR"].includes(ci)) continue;
-        const hay = `${ref} ${pr.title ?? ""} ${pr.headRef ?? ""}`.toLowerCase();
-        if ((repoLower && ref.toLowerCase().startsWith(`${repoLower}#`)) || (nameLower.length >= 3 && hay.includes(nameLower)) || matchers.some((m) => hay.includes(m))) {
-          failingPrs.push(ref);
-        }
-      }
-      if (!running && (errored || failingPrs.length > 0)) {
-        const detail = errored
-          ? `errored (${clampText(errored.title || errored.key, 60)}: ${clampText(errored.error?.text || errored.lastAgentText || "stopped on error", 90)})`
-          : `CI failing on ${failingPrs.slice(0, 2).join(", ")} with no active session`;
-        alerts.push({ name, detail, sig: `${nameLower}:${errored?.key ?? ""}:${failingPrs.slice(0, 2).join(",")}` });
-      }
-    }
-    if (!alerts.length) return { posted: false, reason: "healthy" };
-    const top = alerts.slice(0, 5);
-    const sig = shortHash(top.map((a) => a.sig).sort().join("|"));
-    const body = [
-      `**Pinned project watchdog (${top.length} need attention):**`,
-      ...top.map((a) => `- **${a.name}**: ${a.detail}`)
-    ].join("\n");
-    return this.postSupervisorChatUpdate(body, {
-      dedupeKey: `pinned-watch:${sig}`,
-      minGapMs: 6 * 60 * MIN,
-      maxChars: 2400,
-      metadata: {
-        kind: "pinned_project_watchdog",
-        projects: top.map((a) => a.name)
-      }
-    });
-  }
-
   // Periodically lists live open PRs across tracked GitHub repos (10m TTL per
   // repo) and links matching branch PRs onto threads so native coding:* chats
   // and the Projects view never go blind to live open PRs.
@@ -15109,7 +15364,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (itemPr && ["MERGED", "CLOSED"].includes(String(itemPr.state ?? "").toUpperCase())) continue;
         // Remote Paseo hosts owned by an active peer supervisor stay hands-off.
         if (!allowsAutonomousPaseoAction(thread, config, this.runtime)) continue;
-        if (store.mutedUntil(thread.key)) continue;
+        if (store.mutedUntil(thread.key) || this.ownerDirective({ ...thread, prRef: itemPr?.ref }, "act")) continue;
         if (classified?.state !== "infra-blocked") continue;
         const infraKind = String(classified?.infraKind ?? "");
         const errTextForOverload = String(thread.error?.text ?? classified?.reason ?? "");
@@ -15118,6 +15373,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
         const curProv = rawProv.split("/")[0] || inferProviderFamilyFromModel(thread.meta?.model) || null;
         const curMod = String(thread.meta?.model ?? "").trim() || rawProv.split("/").slice(1).join("/").trim() || null;
+        const planOnly = thread.kind === "coding" && (this.deps.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
+        if (planOnly && !(infraKind === "provider-auth" && thread.error?.rejectedSeq)) continue;
 
         // Record fresh 503/overload/capacity/auth failures into proxy-health sliding-window telemetry.
         const explicitCapacityRejection = infraKind === "overloaded"
@@ -15170,8 +15427,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           && thread.kind === "paseo"
           && serviceTier === "ultrafast"
           && (curProv === "codex" || /\bproviders?=codex\b/i.test(errTextForOverload));
-        let canAutoFailoverProviderAuth = false;
-        if (infraKind === "provider-auth" && !isCodexUltrafastAuth) {
+        let canAutoFailoverProviderAuth = planOnly;
+        if (!planOnly && infraKind === "provider-auth" && !isCodexUltrafastAuth) {
           const ph = await getProxyHealthOnce();
           if (ph?.checked) {
             const alt = pickHealthyProviderAndModel({
@@ -15213,6 +15470,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
 
         if (failoversThisTick >= 2) {
+          if (planOnly) continue;
           this._lastTickRemediation.set(thread.key, {
             status: "switching_model",
             queued: true,
@@ -15291,9 +15549,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           const codingFailoverKey = `${thread.key}|${sig}`;
           if ((this._autoModelFailoverCooldown.get(codingFailoverKey) ?? 0) > started) continue;
           this._autoModelFailoverCooldown.set(codingFailoverKey, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
-          const switched = await this.recoverUnavailableModelSession(thread.key, curMod, {
-            thread,
-            forceCrossProvider: infraKind === "provider-auth" || infraKind === "logged-out"
+          const switched = planOnly
+            ? await this.preparePlanRecovery(thread).catch(() => ({ ok: false, detail: "Could not verify exclusive access to this chat." }))
+            : await this.recoverUnavailableModelSession(thread.key, curMod, {
+              thread,
+              forceCrossProvider: infraKind === "provider-auth" || infraKind === "logged-out"
+            });
+          if (planOnly) this._lastTickRemediation.set(thread.key, {
+            status: "held", at,
+            summary: switched.ok ? "Codex prepared. Delivery not confirmed; verify the queue before retrying." : switched.detail
           });
           if (switched?.ok) {
             const resumeMsg = buildModelRecoveryResumeMessage(switched);
@@ -15318,7 +15582,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                 fromModel: switched.failedModel || curMod || null,
                 toProvider: switched.provider || null,
                 toModel: switched.model || null,
-                summary: `Switched ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "model"} -> ${switched.provider}/${switched.model} and resumed`,
+                summary: `Switched ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "model"} -> ${switched.provider}/${switched.model}; continuation ${sent.status}`,
                 at
               });
               store.recordAction({
@@ -15990,6 +16254,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           } catch { /* best effort */ }
         }
       }
+      // Resolve gaps in small batches away from the hot transcript path.
+      const scopeStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      if (scopeStore?.readScopeHistory) {
+        let remaining = 3;
+        this._scopeAttempts ??= new Map();
+        for (const { thread } of items) {
+          if (thread?.kind !== "coding" || thread.excluded || thread.archived || thread.watchOnly
+            || thread.agentStatus === "running" || !thread.meta?.ownerHistoryTruncated
+            || !thread.meta?.initialOwnerPrompt || this._scopeAttempts.get(thread.key) === thread.meta.scopeThroughSeq) continue;
+          const old = this.goalContracts.get(thread.key);
+          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isServiceTurn(old.rawGoal || old.goal)) continue;
+          this._scopeAttempts.set(thread.key, thread.meta.scopeThroughSeq);
+          if (this._scopeAttempts.size > 5000) this._scopeAttempts.delete(this._scopeAttempts.keys().next().value);
+          await recoverOwnerHistory(scopeStore, thread);
+          if (--remaining === 0) break;
+        }
+      }
       this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });
       await this.attachOpenEndedMinedHabits({ items, decisions, asks, prs, started, config });
     } catch { /* goal-contract verification never blocks tick */ }
@@ -16221,6 +16502,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // each chat's own ledger: the question's prose is shortened when it is
       // stored, and a member's reason can fall outside it.
       const fields = grouped.kind === "deliver" ? withDeliveryCertainty(grouped, store) : grouped;
+      if (this.questionDirective(fields, "act")) {
+        // Keep the evidence behind a directive on its natural dedupe key so
+        // stale cleanup does not manufacture a new ask on explicit reopen.
+        asked.add(fields.dedupeKey);
+        continue;
+      }
       // Rebuilt without a failed source's threads, a group would drop them,
       // or shrink to one thread and ask it twice; the open group stays as it
       // is until that source reads again.
@@ -16304,6 +16591,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       asked.add(question.dedupeKey);
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
+      if (isReviewerWork(question)) {
+        if (sends < config.limits.maxSendsPerTick && !attempted.has(fields.threadKey)) {
+          try {
+            if (await this.routeReviewerWork(question, byKey.get(fields.threadKey), { started, fromFailedSource })) {
+              sends += 1;
+              attempted.add(fields.threadKey);
+            }
+          } catch { /* An unreachable reviewer route stays in internal work. */ }
+        }
+        continue;
+      }
       // Progressive preference slices: ONLY when the owner explicitly made a
       // safe routine slice automatic (never merges, risky asks, remote-owned
       // Paseo hosts when manageRemoteHosts is off, or Hard Red Lines) and mode is auto.
@@ -16420,6 +16718,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && !this.githubThrottle.blocking({ background: true, now: started })
         && askPrRef
         && askPr
+        && !this.ownerDirective({ threadKey: fields.threadKey, prRef: askPrRef }, "act")
+        && !this.questionDirective(question, "act")
         && autoExpectedHeadSha
         && autoMergeAttemptKey
         && started >= autoCooldownUntil
@@ -16686,8 +16986,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       );
       for (const openQ of orderedOpen) {
         if (this.mode !== "auto" || existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
-        if (asked.has(openQ.dedupeKey)) continue;
+        if (asked.has(openQ.dedupeKey) || this.questionDirective(openQ, "act")) continue;
         if (unknown(openQ.threadKeys ?? [openQ.threadKey])) continue;
+        if (isReviewerWork(openQ)) {
+          if (!attempted.has(openQ.threadKey)) {
+            try {
+              if (await this.routeReviewerWork(openQ, byKey.get(openQ.threadKey), { started, fromFailedSource })) {
+                sends += 1;
+                attempted.add(openQ.threadKey);
+              }
+            } catch { /* Retry on a later scan. */ }
+          }
+          continue;
+        }
         if (!["prompt", "agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
         if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
@@ -16892,7 +17203,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // blocker, or options waits while its owning agent fills them in.
       // Goal-Contract owner gates/blockers already carry structured Goal + Progress +
       // Blocker context and must alert the owner immediately without re-prompting the agent.
-      if (!(question.meta?.goalContractId && question.meta?.ownerBlocker === "true")) {
+      if (needsOwnerDecision(question) && !(question.meta?.goalContractId && question.meta?.ownerBlocker === "true")) {
         try {
           const gate = await this.gateDecisionContext(question, { byKey, budgetLeft: config.limits.maxSendsPerTick - sends, started });
           if (gate.sent) sends += 1;
@@ -16901,7 +17212,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       // A blip closed it: its own outreach copy comes back, not a new one.
       if (reopened) this.reopenOutreach(question);
-      try { await this.notifier.notifyQuestion(question); } catch { /* notification is best-effort */ }
+      if (this.questionDirective(question)) continue;
+      try { await this.notifier.notifyQuestion(this.questionForOwner(question)); } catch { /* notification is best-effort */ }
     }
 
     // How long an idle-watcher scan takes to reach its sends: the watcher
@@ -16939,6 +17251,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const judgeOn = (Boolean(this.nudgeJudge?.enabled) && typeof this.nudgeJudge?.judge === "function")
       || (Boolean(this.decisionsGate?.enabled) && typeof this.decisionsGate?.evaluateBatch === "function");
     for (const decision of sendOrder) {
+      if (this.ownerDirective({ ...byKey.get(decision.threadKey), threadKey: decision.threadKey, prRef: decision.prRef ?? items.find(item => item.thread.key === decision.threadKey)?.pr?.ref }, "act")) continue;
       if (!SENDING.has(decision.action) || !decision.message) continue;
       if (decision.notBefore && Date.parse(decision.notBefore) > started) continue;
       if (answeredNow.threads.has(decision.threadKey)) continue;
@@ -17045,6 +17358,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             && (mergedPrCiFailing || /verification|failing|unsatisfied|ci\s+checks|required\s+checks/i.test(String(decision.reason ?? "")))
           )
         );
+      if (decision.action === "nudge" && this._lastTickRemediation.get(decision.threadKey)?.status === "held") continue;
       if (decision.action === "nudge" && !postMergeGoalContinue) {
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {
@@ -17139,7 +17453,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const sentAt = new Date(this.now()).toISOString();
       this.pushing.add(decision.threadKey);
       try {
-        const delivery = await this.executor.deliver({ thread: target, message: decision.message, route: decision.route, playbook: decision.playbook, actionId: existing?.id ?? null });
+        const delivery = await this.executor.deliver({ thread: target, originThreadKey: decision.threadKey, prRef: decision.prRef ?? item?.pr?.ref, message: decision.message, route: decision.route, playbook: decision.playbook, actionId: existing?.id ?? null });
         if ((delivery.route ?? decision.route) === "computer-use") this.noteUiResult(target, delivery);
         if (delivery.status !== "blocked") sends += 1;
         if (["sent", "queued"].includes(String(delivery.status ?? "")) && !this._lastTickRemediation.has(decision.threadKey)) {
@@ -17191,7 +17505,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick) break;
         if (String(openQ.dedupeKey ?? "").startsWith("held:")) continue;
         if (hasFollowupChoice(openQ)) continue;
-        if (!(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
+        if (this.questionDirective(openQ, "act") || !(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
         if (!openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true" || openQ.meta?.ownerBlocker === true) continue;
         if (attempted.has(openQ.threadKey) || this.pushing.has(openQ.threadKey)) continue;
@@ -17459,7 +17773,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // The supervisor's own findings (it can't reach a thread, nudges made no
     // progress) are facts, not guesses about an agent: the review never
     // clears those.
-    const open = store.openQuestions().filter((question) => (asked.has(question.dedupeKey) || standing(question)) && !bypassesBackgroundReview(question));
+    const open = store.openQuestions().filter((question) => !this.questionDirective(question) && (asked.has(question.dedupeKey) || standing(question)) && !bypassesBackgroundReview(question));
     if (!open.length) return unsettled;
     if (this.lastReview.failedAt && now - this.lastReview.failedAt < REVIEW_RETRY_MS) return unsettled;
     // OpenAGI's model budget is spent: no review call until it resets. New
@@ -17671,7 +17985,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const decisionFor = effectiveDecisions(decisions);
     // Only questions the owner can see (getState hides ones held for review
     // or snoozed).
-    const askedAt = askTimes(this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished)));
+    const askedAt = askTimes(this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished) && !this.questionDirective(q)));
     const seen = new Set();
     const recentActions = this.store.actions(200);
     const lastActionByThread = new Map();
@@ -17705,7 +18019,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const lastActionSummary = rawLastActionSummary ? clampText(redactSecrets(rawLastActionSummary), 180) : null;
       const rawFirstUser = thread.firstUserText ?? thread.meta?.firstUserText ?? null;
       const firstUserText = rawFirstUser ? clampText(redactSecrets(String(rawFirstUser)), 180) : null;
-      const activeRem = this._lastTickRemediation?.get?.(thread.key) ?? null;
+      const planBlocked = thread.kind === "coding" && (this.deps.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1"
+        && ["provider-auth", "logged-out", "usage-limit", "session-limit", "model-limit"].includes(thread.error?.kind);
+      const activeRem = this._lastTickRemediation?.get?.(thread.key) ?? (planBlocked
+        ? { status: "held", summary: "ChatGPT-only routing. No model switch or retry confirmed." } : null);
       const remediation = (activeRem || chainInfo.recentHops > 0 || failoverLink || attemptsWithoutProgress > 0)
         ? {
             ...(activeRem ?? {}),
@@ -17842,7 +18159,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         byState,
         byWatch,
         // Only genuine owner decisions count toward Needs You (excludes completion "Got it" receipts).
-        needsYou: this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished) && needsOwnerDecision(q)).length,
+        needsYou: this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished) && !this.questionDirective(q) && needsOwnerDecision(q)).length,
         actions: decisions.filter((decision) => SENDING.has(decision.action)).length
       },
       manager: manager ? { key: manager.key, title: clampText(manager.title, 80), live: Boolean(manager.live), agentStatus: manager.agentStatus, error: manager.error?.kind ?? null } : null,

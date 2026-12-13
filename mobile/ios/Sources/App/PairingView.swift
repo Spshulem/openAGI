@@ -202,8 +202,8 @@ struct PairingView: View {
 
                     readyHighlightRow(
                         icon: "binoculars",
-                        title: "Supervisor & Needs You",
-                        detail: "Swipeable decision cards, reasoning Effort picker, Catch-Up & Voice Mode."
+                        title: "Watch live coding sessions",
+                        detail: "Open Sessions for live progress and Needs You for decisions. To bring in older conversations, choose Import / Migrate in the Supervisor menu."
                     )
                     readyHighlightRow(
                         icon: "folder.badge.gearshape",

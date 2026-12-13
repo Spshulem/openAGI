@@ -17,6 +17,7 @@ import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/
 import { clusterRuleFires } from "./propagation-controller.js";
 import { effectiveSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
+import { hasOwnerDirectiveLanguage } from "./fleet/owner-directives.js";
 import { isThreadKey } from "./fleet/contracts.js";
 import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 import { scrubSecretsFromText } from "./fleet/secret-handoff.js";
@@ -140,7 +141,41 @@ export class AgentHost {
     this.sessionTurnTails = new Map();
   }
 
+  // Start restrictive controls on authenticated intake, not after the model
+  // slot becomes free. Never derive authority from request metadata.
+  beginOwnerDirective(input, principal, { source, at } = {}) {
+    if (input?.metadata?.thread !== "supervisor" || input.ephemeral || input.origin === "cron" ||
+        !isOwnerPrincipal(principal) || !hasOwnerDirectiveLanguage(input.text ?? input.message)) return null;
+    const metadata = input.metadata;
+    const reply = validMessageId(metadata.replyToMessageId);
+    let parent = null;
+    if (reply && input.sessionId) {
+      const session = this.store.getSession(input.sessionId);
+      parent = session?.messages?.find(m => m?.id === reply) ?? session?.archivedMessages?.find(m => m?.id === reply);
+      if (!parent) {
+        try { parent = this.store.archivedMessages?.(input.sessionId)?.find(m => m?.id === reply); } catch { /* no invented scope */ }
+      }
+    }
+    const requestId = parent?.role === "user" ? parent.id :
+      parent?.role === "assistant" ? validMessageId(parent.metadata?.threadRootId) : null;
+    const record = async () => {
+      const receipt = await this.runtime.fleetSupervisor.recordOwnerDirectiveTurn({
+        text: dedupeExactDoubledDictation(String(input.text ?? input.message).trim()),
+        source: source ?? `supervisor:${createId("msg")}`, at,
+        focusedCardId: boundedText(metadata.focusedCardId, 120),
+        focusedThreadKey: isThreadKey(metadata.focusedThreadKey) ? metadata.focusedThreadKey : "",
+        requestId
+      }, principal);
+      return { receipt };
+    };
+    return record().catch(() => ({ failed: true }));
+  }
+
   async handleMessage(input, options = {}) {
+    if (!options.directiveIntake && !options.signal?.aborted && !options.isolatedContext && !options.authorize) {
+      const directiveIntake = this.beginOwnerDirective(input, options.principal);
+      if (directiveIntake) options = { ...options, directiveIntake };
+    }
     if (options.parallel === true) {
       return this.handleMessageNow(input, options);
     }
@@ -239,6 +274,7 @@ export class AgentHost {
     // the stored copy is an audit record the server always overwrites, so a
     // client-supplied metadata.authority never survives.
     const principal = isOwnerPrincipal(options.principal) ? options.principal : null;
+    delete metadata.ownerDirectiveControl;
     const authority = authorityRecord(principal);
     if (authority) metadata.authority = authority;
     else delete metadata.authority;
@@ -328,6 +364,15 @@ export class AgentHost {
         ...(implicitCapture ? {} : { noCapture: true })
       }
     };
+    let directiveReceipt = null;
+    let directiveRecordingError = false;
+    if (!ephemeral && !isolatedContext && principal && input.origin !== "cron" && metadata.thread === "supervisor") {
+      const recorded = await (options.directiveIntake ?? this.beginOwnerDirective(
+        { ...input, text, sessionId, metadata: input.metadata }, principal, { source: `supervisor:${preassignedUserMsgId}` }));
+      directiveReceipt = recorded?.receipt;
+      directiveRecordingError = recorded?.failed === true;
+      if (directiveReceipt?.controlOnly) userMessageRecord.metadata.ownerDirectiveControl = true;
+    }
     let persistedUserMsgId = preassignedUserMsgId;
     let parallelUserPersisted = !isParallelLane;
     const persistParallelUserOnce = () => {
@@ -377,6 +422,33 @@ export class AgentHost {
     let preConfirmed = null;
     const preConfirmScrubSecrets = [];
     try {
+    if (directiveReceipt?.controlOnly) {
+      const kinds = new Set(directiveReceipt.directives.map(event => event.kind));
+      const replyText = directiveReceipt.replayed ? "I already recorded this instruction."
+        : kinds.size !== 1 ? "I recorded your instructions for the items you named."
+        : ({
+          handled: "I’ve marked this as handled by you.",
+          hold: "I’ve put this on hold. It will stay on hold until you reopen it.",
+          quiet: "I won’t remind you about this again unless you reopen it.",
+          reopen: "I’ve cleared the hold. Any action still needs its usual approval."
+        })[[...kinds][0]];
+      persistParallelUserOnce();
+      const sessionAfter = this.store.appendMessage(sessionId, {
+        role: "assistant", content: replyText, agentId, channel, from: "openagi",
+        metadata: { provider: "internal", model: "owner-directive",
+          ...(requestId ? { requestId } : {}), ...assistantReplyThreading(), ownerTurn: { untrusted: false } }
+      });
+      assistantPersisted = true;
+      reportTextDelta(replyText);
+      reportProgress("complete", {
+        session: { id: sessionAfter.id, messageCount: sessionAfter.messages.length }, sessionId: sessionAfter.id
+      });
+      return {
+        id: createId("turn"), createdAt: nowIso(), agent,
+        session: { id: sessionAfter.id, messageCount: sessionAfter.messages.length },
+        reply: replyText, model: { provider: "internal", model: "owner-directive", configured: true }, output: null
+      };
+    }
     // Allow the authenticated owner to approve/deny a pending budget card or
     // run a direct budget top-up/limit command even while the daily budget is
     // currently exhausted (0 LLM tokens required).
@@ -823,7 +895,7 @@ export class AgentHost {
       memoryHits: modelMemoryHits,
       messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, directiveReceipt?.directives?.length ? "The server recorded the scoped owner controls in this turn. Acknowledge them. Reopening a hold is not approval to send, merge, deploy, or perform any other gated action." : (directiveRecordingError ? "The fleet computer did not confirm the owner controls in this turn. Tell the owner they were not confirmed. Do not try to carry out the controlled actions." : ""), isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {

@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
-import { renderAdvancedWizard, renderWizard, SETUP_FIELDS } from "../src/setup-wizard.js";
+import { renderAdvancedWizard, renderWizard, saveEnv, SETUP_FIELDS } from "../src/setup-wizard.js";
 import { applyPreferencePatch, defaultPreferences, parseAutoSlicesEnv } from "../src/fleet/preferences.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { VOICE_PROTOCOL } from "../src/voice/relay.js";
@@ -105,6 +106,83 @@ test("setup wizard exposes clear recommended defaults and presets for autonomy, 
   assert.match(customHtml, /<option value="balanced" selected>/);
   assert.match(customHtml, /<option value="propose_only" selected>/);
   assert.match(customHtml, /<option value="0" selected>/);
+});
+
+test("the signed-in plan defaults to proposals without changing saved autonomy or fallback choices", t => {
+  const detectedProviders = { codexCli: true, claudeCli: false, chatgpt: false };
+  const select = (html, id) => html.match(new RegExp(`<select id="${id}"[^>]*>(.*?)</select>`, "s"))?.[1];
+  const firstRun = renderWizard({ detectedProviders });
+  assert.match(firstRun, /value="codex-cli" checked/);
+  assert.match(select(firstRun, "setupPreset"), /value="conservative" selected/);
+  assert.match(select(firstRun, "setupFleetMode"), /value="propose" selected/);
+  assert.match(select(firstRun, "setupAutoApprove"), /value="false" selected/);
+  assert.match(select(firstRun, "setupAutoSlices"), /value="none" selected/);
+  assert.match(select(firstRun, "setupNudges"), /value="propose_only" selected/);
+  assert.match(select(firstRun, "setupHubVoice"), /value="0" selected/);
+
+  const existingEnv = {
+    OPENAGI_PROVIDER: "codex-cli",
+    OPENAGI_AUTH_TOKEN: "fixture-token",
+    OPENAGI_FLEET_MODE: "auto",
+    OPENAGI_SUPERVISOR_AUTO_APPROVE: "true",
+    OPENAGI_SUPERVISOR_AUTO_SLICES: "all"
+  };
+  const setupAgain = renderWizard({ existingEnv, detectedProviders });
+  assert.match(select(setupAgain, "setupFleetMode"), /value="auto" selected/);
+  assert.match(select(setupAgain, "setupAutoApprove"), /value="true" selected/);
+  assert.match(select(setupAgain, "setupAutoSlices"), /value="all" selected/);
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-setup-fallback-"));
+  const keys = ["OPENAGI_PROVIDER", "OPENAGI_FALLBACK_PROVIDERS", "CODEX_CLI_MODEL"];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  saveEnv({ dataDir, values: { OPENAGI_PROVIDER: "codex-cli", OPENAGI_FALLBACK_PROVIDERS: "openai" } });
+  saveEnv({ dataDir, values: { OPENAGI_PROVIDER: "codex-cli", CODEX_CLI_MODEL: "gpt-6.2-sol" } });
+  const read = () => fs.readFileSync(path.join(dataDir, ".env"), "utf8");
+  assert.match(read(), /^OPENAGI_FALLBACK_PROVIDERS=openai$/m, "adjusting the plan's model preserves opt-in");
+  saveEnv({ dataDir, values: { OPENAGI_PROVIDER: "claude-cli" } });
+  assert.match(read(), /^OPENAGI_FALLBACK_PROVIDERS=none$/m, "switching plans doesn't carry paid consent across");
+});
+
+test("the first-run form follows the provider until the owner customizes the preset", async () => {
+  const html = renderWizard({ detectedProviders: { codexCli: false, claudeCli: false, chatgpt: false } });
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, { focus() {} });
+    return elements.get(id);
+  };
+  let provider = "codex-cli";
+  Object.assign(element("form"), {
+    dataset: { guidePreset: html.match(/data-guide-preset="([^"]+)"/)[1] },
+    querySelector: selector => selector.endsWith(":checked") ? { value: provider } : element(selector),
+    querySelectorAll: () => []
+  });
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
+    document: { getElementById: element, querySelectorAll: () => [] },
+    window: { location: { search: "" } },
+    URLSearchParams
+  });
+  await element("chooseNext").onclick();
+  assert.equal(element("setupPreset").value, "conservative");
+  assert.equal(element("setupFleetMode").value, "propose");
+
+  provider = "openai";
+  await element("chooseNext").onclick();
+  assert.equal(element("setupPreset").value, "recommended");
+  assert.equal(element("setupFleetMode").value, "auto");
+  element("setupAutoSlices").value = "none";
+  element("setupAutoSlices").onchange();
+
+  provider = "codex-cli";
+  await element("chooseNext").onclick();
+  assert.equal(element("setupFleetMode").value, "auto");
+  assert.equal(element("setupAutoSlices").value, "none", "a provider change preserves a manual choice");
 });
 
 test("/setup/save persists and applies autoSlices, cadence, nudges, and OPENAGI_VOICE live", async (t) => {

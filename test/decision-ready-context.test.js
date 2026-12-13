@@ -265,6 +265,7 @@ test("a context-poor new card is held while its owning agent supplies context, t
     "",
     ask
   ].join("\n");
+  sup.store.upsertProject({ name: "Billing", priority: "high", matchers: ["Spshulem/billing"] });
   threads = [thread(reply, [
     { role: "assistant", text: ask, at: new Date(nowMs - 120_000).toISOString() },
     { role: "user", text: "[OpenAGI Supervisor] Before your question goes to Spencer…", at: new Date(nowMs - 90_000).toISOString() },
@@ -291,7 +292,7 @@ test("a context-poor new card is held while its owning agent supplies context, t
   // No status or backlog counts in a check-in; only the decisions and why.
   assert.doesNotMatch(chat[0], /Decisions waiting on you|Sessions running|tracked goals|more new or changed/);
   assert.match(chat[0], /Picked because each is new or changed since the last check-in/);
-  assert.doesNotMatch(chat[0], INTERNAL_ID_RE, "check-ins use names, not ids");
+  assert.doesNotMatch(chat[0].replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), INTERNAL_ID_RE, "visible check-in prose uses names, not ids");
 
   // Unchanged afterwards: nothing repeats.
   for (let i = 0; i < 2; i += 1) {

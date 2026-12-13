@@ -151,6 +151,7 @@ function emptyState() {
     lastProactiveChatAt: null,
     lastOwnerAckAt: null,
     surfacedDecisions: {},
+    dismissedAgentTurns: {},
     providerFailovers: {},
     failoverIntents: {},
     failoverHoldRounds: {},
@@ -541,6 +542,28 @@ function iso(ms) {
 // createdAt), or closed if that came later.
 function lastAskMs(question) {
   return Math.max(toMs(question.lastAskedAt ?? question.createdAt, 0), toMs(question.answeredAt, 0));
+}
+
+// A question ID belongs to a short-lived presentation. A dismissal belongs
+// to the originating agent turn, even if a later scan uses another card ID.
+// Never reuse that dismissal for a permission, PR gate, or group.
+function dismissalKey(q) {
+  return q?.kind === "agent-ask" && q.threadKey && !q.threadKeys?.length && !q.mergeAsk
+    && !q.meta?.ownerGate && !q.meta?.cardId && !q.askedHead && !q.prRef
+    && !String(q.dedupeKey ?? "").startsWith("goal-gate:") ? q.threadKey : null;
+}
+
+function rememberDismissal(turns, q) {
+  const key = dismissalKey(q);
+  const at = toMs(q?.agentAskedAt, null);
+  if (q?.status !== "dismissed" || !key || !at || at > toMs(q.answeredAt, 0)) return;
+  if (at >= (turns[key]?.at ?? 0)) turns[key] = { at, body: shortHash(q.askedAs?.body ?? q.body ?? "") };
+}
+
+function restoredDismissals(raw) {
+  const turns = isObject(raw.dismissedAgentTurns) ? { ...raw.dismissedAgentTurns } : {};
+  for (const q of Array.isArray(raw.questions) ? raw.questions : []) rememberDismissal(turns, q);
+  return turns;
 }
 
 // The supervisor's review closed it (stale, junk, a duplicate).
@@ -962,6 +985,11 @@ export class FleetStore {
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
       return { ...closed, suppressed: true };
+    }
+    const scope = dismissalKey({ ...fields, dedupeKey: key, askedHead: head });
+    const dismissed = scope && this.state.dismissedAgentTurns?.[scope];
+    if (dismissed && dismissed.at === toMs(origin.agentAskedAt, null) && dismissed.body === shortHash(fields.body)) {
+      return { id: null, dedupeKey: key, ...fields, status: "dismissed", suppressed: true };
     }
     // It expired while still asked: quiet for a TTL, then asked anew.
     const expired = this._expiredHold(key, now, fields);
@@ -2028,6 +2056,7 @@ export class FleetStore {
     question.answeredAt = iso(now);
     question.updatedAt = iso(now);
     Object.assign(question, extra);
+    if (status === "dismissed") rememberDismissal(this.state.dismissedAgentTurns ??= {}, question);
     // The owner closed it: no Later left over, so an answer put back after a
     // failed delivery is shown (and alerted) like any reopened question. A
     // supervisor close keeps it: the same ask reopened on a blip stays snoozed.
@@ -2096,6 +2125,7 @@ export class FleetStore {
       snapshot: raw.snapshot ?? null,
       ledger: isObject(raw.ledger) ? raw.ledger : {},
       questions: Array.isArray(raw.questions) ? raw.questions.filter(isObject) : [],
+      dismissedAgentTurns: restoredDismissals(raw),
       actions: Array.isArray(raw.actions) ? raw.actions.filter(isObject) : [],
       escalations: isObject(raw.escalations) ? raw.escalations : {},
       infraDown: isObject(raw.infraDown) ? raw.infraDown : {},

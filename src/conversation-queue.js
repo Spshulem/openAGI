@@ -63,13 +63,14 @@ export class ConversationQueue {
   // the sender's authority and returns its promise. mintPrincipal(spec)
   // rebuilds that authority, or returns null when the sender is no longer
   // allowed (checked again at restore, and by startTurn when it runs).
-  constructor({ dir, liveTurns, startTurn, mintPrincipal = () => null, onChange = () => {}, now = () => Date.now(), holdMs = HOLD_MS, saveRetryMs = 1_000, maxParallel = 1, isParallelSession = null, classifyParallel = null }) {
+  constructor({ dir, liveTurns, startTurn, onIntake = null, mintPrincipal = () => null, onChange = () => {}, now = () => Date.now(), holdMs = HOLD_MS, saveRetryMs = 1_000, maxParallel = 1, isParallelSession = null, classifyParallel = null }) {
     this.holdMs = holdMs;
     this.saveRetryMs = saveRetryMs;
     this.saveRetries = new Map();
     this.dir = dir;
     this.liveTurns = liveTurns;
     this.startTurn = startTurn;
+    this.onIntake = onIntake;
     this.mintPrincipal = mintPrincipal;
     this.onChange = onChange;
     this.now = now;
@@ -206,6 +207,7 @@ export class ConversationQueue {
   // Registers the item's turn. It waits for its slot, then runs the item's
   // current text; interrupting it while it waits ends it without running.
   track(sessionId, entry) {
+    this.onIntake?.(entry);
     const turn = this.liveTurns.run(sessionId, entry.requestId, async (hooks) => {
       await this.slot(sessionId, entry.requestId, hooks.signal);
       const current = this.find(sessionId, entry.requestId) ?? entry;
@@ -412,12 +414,14 @@ export class ConversationQueue {
       const effective = trimmed || "Please describe the attached images.";
       item.text = effective;
       item.body = { ...item.body, text: effective };
+      item.editedAt = new Date(this.now()).toISOString();
       item.revision += 1;
     }
     if (hold === true) item.hold = { key: actor.key, name: actor.name, until: this.now() + this.holdMs };
     else if (hold === false || text !== undefined) item.hold = null;
     item.updatedAt = new Date(this.now()).toISOString();
     this.changed(sessionId);
+    if (text !== undefined) this.onIntake?.(item);
     this.dispatch(sessionId);
     return this.project(sessionId, item);
   }

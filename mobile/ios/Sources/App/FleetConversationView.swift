@@ -404,7 +404,7 @@ struct FleetConversationView: View {
             if focused { dictation.stop() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { dictation.stop() }
+            if phase == .background || (phase == .inactive && dictation.isListening) { dictation.stop() }
         }
         .onDisappear {
             dictation.stop()
@@ -875,7 +875,7 @@ struct FleetConversationView: View {
     private func bottomReplyBar(proxy: ScrollViewProxy) -> some View {
         if showsReplyBar && !activeThread.key.hasPrefix("fleet:") {
             let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let canSend = (!trimmed.isEmpty || !draftAttachments.isEmpty) && !sendingReply && !isPreparingImages
+            let canSend = (!trimmed.isEmpty || !draftAttachments.isEmpty) && !sendingReply && !isPreparingImages && !dictation.isFinishing
             VStack(alignment: .leading, spacing: 6) {
                 Rectangle()
                     .fill(Theme.edge)
@@ -963,11 +963,11 @@ struct FleetConversationView: View {
 
                     Button {
                         if dictation.isListening || dictation.isStarting {
-                            dictation.stop()
+                            dictation.finish()
                         } else {
                             composerFocused = false
                             Task {
-                                await dictation.start(draft: replyText) { updated in
+                                await dictation.start(draft: replyText, currentDraft: { replyText }) { updated in
                                     replyText = updated
                                 }
                             }
@@ -985,7 +985,8 @@ struct FleetConversationView: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(sendingReply)
+                    .disabled(sendingReply || dictation.isFinishing)
+                    .accessibilityValue(dictation.isFinishing ? "Finishing" : dictation.isListening ? "Listening" : "")
                     .accessibilityLabel(dictation.isListening || dictation.isStarting ? "Stop dictation" : "Dictate message")
                     .accessibilityIdentifier("conversation-dictation-button")
 

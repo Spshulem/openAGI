@@ -242,6 +242,15 @@ export function appendSharedThreadMessages(
           ...(item.proactiveMeta.agentReviewed === true ? { agentReviewed: true } : {})
         }
       : null;
+    const brief = item.portfolioBrief;
+    const portfolioBrief = thread === "supervisor" && role === "assistant" && !proactive
+      && typeof brief?.scheduledJobId === "string" && MESSAGE_ID.test(brief.scheduledJobId)
+      ? {
+          kind: "portfolio_brief",
+          scheduledJobId: brief.scheduledJobId,
+          ...(typeof brief.scheduledJobName === "string" ? { scheduledJobName: brief.scheduledJobName.slice(0, 120) } : {}),
+          ...(brief.stoppedAtProviderFailure ? { stoppedAtProviderFailure: true } : {})
+        } : null;
     const dispatchedAgents = role === "assistant" ? sanitizeDispatchedAgents(item.dispatchedAgents) : [];
     const media = role === "assistant" ? normalizeVisualMedia(item.media) : [];
     const replyToMessageId = typeof item.replyToMessageId === "string" && MESSAGE_ID.test(item.replyToMessageId.trim())
@@ -253,7 +262,7 @@ export function appendSharedThreadMessages(
     const replyToText = typeof item.replyToText === "string" && item.replyToText.trim()
       ? item.replyToText.trim().replace(/\s+/g, " ").slice(0, 160)
       : null;
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, dispatchedAgents, media, replyToMessageId, threadRootId, replyToText });
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, replyToMessageId, threadRootId, replyToText });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -273,6 +282,7 @@ export function appendSharedThreadMessages(
       metadata: {
         thread,
         ...(entry.proactive ? { proactive: true, ...(entry.proactiveMeta ? { proactiveMeta: entry.proactiveMeta } : {}) } : {}),
+        ...(entry.portfolioBrief ?? {}),
         ...(entry.role === "assistant" && entry.dispatchedAgents?.length ? { dispatchedAgents: entry.dispatchedAgents } : {}),
         ...(entry.role === "assistant" && entry.media?.length ? { media: entry.media } : {}),
         ...(entry.replyToMessageId ? { replyToMessageId: entry.replyToMessageId } : {}),

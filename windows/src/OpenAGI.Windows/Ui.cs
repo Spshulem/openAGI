@@ -18,19 +18,12 @@ public static class Ui
     public static Thickness Indent(int depth) => new(12 + depth * 14, 2, 8, 2);
     public static double Opacity(bool pending) => pending ? 0.6 : 1.0;
 
-    public static Brush BubbleBrush(bool mine) => mine
-        ? (Brush)Application.Current.Resources["MineBubbleBrush"]
-        : (Brush)Application.Current.Resources["CardBackgroundFillColorDefaultBrush"];
-
-    public static Brush BubbleForeground(bool mine) => mine
-        ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
-        : (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
-
     public static string StatusText(ConnectionStatus s, string hub) => s switch
     {
         ConnectionStatus.Connected => $"Connected · {hub}",
         ConnectionStatus.Connecting => "Connecting…",
         ConnectionStatus.Unreachable => $"Can't reach {hub} — retrying",
+        ConnectionStatus.SetupRequired => "Model setup required",
         ConnectionStatus.Unauthorized => "Not authorised — pair again",
         _ => "Not connected",
     };

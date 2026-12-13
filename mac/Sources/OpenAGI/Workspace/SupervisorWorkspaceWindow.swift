@@ -150,19 +150,9 @@ enum SidebarRecentSessionsHelper {
   static func resolveRecents(
     mruKeys: [String],
     briefs: [SupervisorSessionBrief],
-    limit: Int = 6
+    limit: Int = CodingSessionRecents.visibleLimit
   ) -> [SupervisorSessionBrief] {
-    guard limit > 0, !briefs.isEmpty else { return [] }
-    let byId = Dictionary(briefs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    var seen = Set<String>()
-    var out: [SupervisorSessionBrief] = []
-
-    for key in mruKeys {
-      guard out.count < limit, let brief = byId[key], seen.insert(brief.id).inserted else { continue }
-      out.append(brief)
-    }
-
-    return out
+    CodingSessionRecents.resolve(keys: mruKeys, rows: briefs, key: \.id, limit: limit)
   }
 }
 
@@ -306,26 +296,6 @@ enum MacLaunchModelCatalog {
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]
 
-  static func codexAccountMenuLabel(
-    activeProvider: String?,
-    activeModelId: String?,
-    configuredCodexModel: String?
-  ) -> String {
-    let resolvedId: String = {
-      if activeProvider == "codex-cli",
-         let active = activeModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
-         !active.isEmpty {
-        return active
-      }
-      if let configured = configuredCodexModel?.trimmingCharacters(in: .whitespacesAndNewlines),
-         !configured.isEmpty {
-        return configured
-      }
-      return "gpt-6.2-sol"
-    }()
-    return "Codex Account · \(MacModelOption.displayName(for: resolvedId))"
-  }
-
   static func resolveLaunchModels(
     sessionSettings: [FleetSessionSettings],
     hierarchyProjects: [FleetHierarchyProject],
@@ -444,6 +414,7 @@ struct SupervisorWorkspaceView: View {
   @FocusState private var focusedThreadSlot: String?
   @State private var focusedThreadRootID: String? = nil
   @State private var threadOverlayComposerText: String = ""
+  @State private var focusedThreadDrafts: [String: String] = [:]
   @FocusState private var threadOverlayComposerFocused: Bool
 
   @State private var showNewSessionCreator = false
@@ -1297,7 +1268,8 @@ struct SupervisorWorkspaceView: View {
         },
         onLaunchStarter: { starter in
           launchZeroToOneStarter(starter)
-        }
+        },
+        onWatchInPlace: { nav.selectedChannel = .sessions }
       )
     }
     .sheet(isPresented: $showImportMigrationSheet) {
@@ -1364,7 +1336,7 @@ struct SupervisorWorkspaceView: View {
       }
       if !sidebarRecentsCollapsed,
          SidebarRecentSessionsHelper.resolveRecents(
-           mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
+           mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw) + fleet.migratedRecents,
            briefs: sessionBriefs,
            limit: 6
          ).contains(where: { $0.id == threadKey }) {
@@ -1446,15 +1418,14 @@ struct SupervisorWorkspaceView: View {
         openQuestionThreadKeys: cachedOpenKeys,
         limit: 8
       )
-      let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw)
+      let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw) + fleet.migratedRecents
       let offlineBriefs = recentKeys.compactMap { key -> SupervisorSessionBrief? in
         guard let detail = fleet.details[key] else { return nil }
         return SupervisorSessionBrief(id: key, project: detail.workspace ?? "General", title: detail.title ?? key)
       }
       let cachedRecentSessions = SidebarRecentSessionsHelper.resolveRecents(
-        mruKeys: SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw),
-        briefs: cachedBriefs + offlineBriefs,
-        limit: 6
+        mruKeys: recentKeys,
+        briefs: cachedBriefs + offlineBriefs
       )
 
       ScrollView(.vertical, showsIndicators: false) {
@@ -3264,31 +3235,10 @@ struct SupervisorWorkspaceView: View {
     sendDirectMessageToSupervisor(scoped)
   }
 
-  private var hasConfiguredSupervisorModel: Bool {
-    let active = supervisor.activeProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !active.isEmpty && active != "deterministic" {
-      return true
-    }
-    if app.providerConfigured == true {
-      return true
-    }
-    return supervisor.claudeCliAvailable
-      || supervisor.codexCliAvailable
-      || supervisor.chatgptSignedIn
-      || supervisor.anthropicConfigured
-  }
-
   private func launchZeroToOneStarter(_ starter: ZeroToOneOnboardingStarter) {
     nav.selectedChannel = .general
-    Task { @MainActor in
-      await supervisor.refreshModelSettings()
-      if hasConfiguredSupervisorModel {
-        sendDirectMessageToSupervisor(starter.prompt)
-      } else {
-        composerText = starter.prompt
-        composerFocused = true
-      }
-    }
+    composerText = starter.prompt
+    composerFocused = true
   }
 
   private func sendDirectMessageToSupervisor(_ text: String) {
@@ -3457,62 +3407,38 @@ struct SupervisorWorkspaceView: View {
   }
 
   @ViewBuilder
+  private func cliModelChoices(
+    _ provider: String, title: String, field: String, choices: [CLIModelChoice], fallbackModel: String
+  ) -> some View {
+    let preferred = supervisor.activeProvider == provider ? supervisor.activeModelId ?? fallbackModel : fallbackModel
+    let options = choices.contains { $0.id == preferred } ? choices
+      : [CLIModelChoice(id: preferred, label: ["default", "auto"].contains(preferred) ? "CLI default" : preferred)] + choices
+    ForEach(options) { option in
+      Button {
+        Task { await supervisor.selectModelPreference(preference: provider, modelField: field, modelId: option.id) }
+      } label: {
+        let label = "\(title) · \(option.label)"
+        if supervisor.activeProvider == provider && supervisor.activeModelId == option.id {
+          Label(label, systemImage: "checkmark")
+        } else {
+          Text(label)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
   private var supervisorModelMenuContent: some View {
     Section("Subscriptions & CLI ($0 API)") {
       if supervisor.claudeCliAvailable {
-        ForEach(MacModelOption.curatedClaude) { option in
-          Button {
-            Task {
-              await supervisor.selectModelPreference(
-                preference: "claude-cli",
-                modelField: "claudeCliModel",
-                modelId: option.id
-              )
-            }
-          } label: {
-            if supervisor.activeProvider == "claude-cli" && supervisor.activeModelId == option.id {
-              Label("Claude Code CLI ($0 API) · \(option.label)", systemImage: "checkmark")
-            } else {
-              Text("Claude Code CLI ($0 API) · \(option.label)")
-            }
-          }
-        }
+        cliModelChoices("claude-cli", title: "Claude Code", field: "claudeCliModel",
+                        choices: supervisor.claudeCliModels, fallbackModel: supervisor.claudeCliModel ?? "default")
       } else {
-        Button {
-          Task { await supervisor.selectModelPreference(preference: "claude-cli") }
-        } label: {
-          if supervisor.activeProvider == "claude-cli" {
-            Label("Claude Code CLI ($0 API)", systemImage: "checkmark")
-          } else {
-            Text("Claude Code CLI ($0 API)")
-          }
-        }
+        Text(supervisor.claudeCliInstalled ? "Claude Code · Sign in on the hub" : "Claude Code · Install on the hub")
       }
-
-      let codexModelId = (supervisor.activeProvider == "codex-cli" ? supervisor.activeModelId : nil)
-        ?? supervisor.codexCliModel
-        ?? "gpt-6.2-sol"
-      let codexLabel = MacLaunchModelCatalog.codexAccountMenuLabel(
-        activeProvider: supervisor.activeProvider,
-        activeModelId: supervisor.activeModelId,
-        configuredCodexModel: supervisor.codexCliModel
-      )
       if supervisor.codexCliAvailable {
-        Button {
-          Task {
-            await supervisor.selectModelPreference(
-              preference: "codex-cli",
-              modelField: "codexCliModel",
-              modelId: codexModelId
-            )
-          }
-        } label: {
-          if supervisor.activeProvider == "codex-cli" {
-            Label(codexLabel, systemImage: "checkmark")
-          } else {
-            Text(codexLabel)
-          }
-        }
+        cliModelChoices("codex-cli", title: "Codex", field: "codexCliModel",
+                        choices: supervisor.codexCliModels, fallbackModel: supervisor.codexCliModel ?? "auto")
       } else {
         Text(supervisor.codexCliInstalled ? "Codex · Sign in on the hub" : "Codex · Install on the hub")
       }
@@ -6482,13 +6408,16 @@ struct SupervisorWorkspaceView: View {
           .help("Reload thread transcript")
         }
 
-        let isDictatingHere = dictation.isListening && dictation.activeSlotKey == slotKey
+        let isDictatingHere = dictation.activeSlotKey == slotKey
         Button {
-          dictation.toggle(slotKey: slotKey, currentText: threadReplyText[slotKey] ?? "") { updated in
+          if !isDictatingHere && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
+            SupervisorOnCall.shared.pause("Paused while dictating to chat.")
+          }
+          dictation.toggle(slotKey: slotKey, currentText: { threadReplyText[slotKey] ?? "" }) { updated in
             threadReplyText[slotKey] = updated
           }
         } label: {
-          Image(systemName: isDictatingHere ? "mic.fill" : "mic")
+          Image(systemName: isDictatingHere ? "stop.fill" : "mic")
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(isDictatingHere ? WorkspaceTheme.alert : WorkspaceTheme.muted)
             .frame(width: 24, height: 24)
@@ -6498,10 +6427,11 @@ struct SupervisorWorkspaceView: View {
             )
         }
         .buttonStyle(.plain)
-        .help(isDictatingHere ? "Stop dictation" : "Dictate message")
+        .disabled(isDictatingHere && dictation.isFinishing)
+        .help(isDictatingHere ? (dictation.isFinishing ? "Finishing dictation…" : "Stop dictation") : "Dictate message")
+        .accessibilityLabel(isDictatingHere ? "Stop dictation" : "Dictate message")
 
         Button {
-          if isDictatingHere { dictation.stop() }
           sendDirectReply(slotKey: slotKey, onSubmitReply: onSubmitReply)
         } label: {
           if isBusy && !hasTextOrPhoto {
@@ -6519,7 +6449,7 @@ struct SupervisorWorkspaceView: View {
           }
         }
         .buttonStyle(.plain)
-        .disabled(!hasTextOrPhoto)
+        .disabled(!hasTextOrPhoto || (isDictatingHere && dictation.isFinishing))
         .help(isBusy ? "Queue next reply" : "Send reply")
       }
       .padding(.horizontal, 10)
@@ -6548,6 +6478,10 @@ struct SupervisorWorkspaceView: View {
     slotKey: String,
     onSubmitReply: @escaping (String, [[String: Any]]) async -> FleetNote
   ) {
+    if dictation.activeSlotKey == slotKey {
+      guard !dictation.isFinishing else { return }
+      dictation.stop()
+    }
     var rawText = threadReplyText[slotKey] ?? ""
     var imgs = threadReplyImages[slotKey] ?? []
     let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
@@ -6760,17 +6694,28 @@ struct SupervisorWorkspaceView: View {
     Color.clear.frame(height: 20)
   }
 
+  private func focusedThreadDictationSlot(_ rootID: String) -> String { "supervisor-thread:\(rootID)" }
+
+  private func saveFocusedThreadDraft() {
+    guard let rootID = focusedThreadRootID else { return }
+    if dictation.activeSlotKey == focusedThreadDictationSlot(rootID) { dictation.stop() }
+    focusedThreadDrafts[rootID] = threadOverlayComposerText.isEmpty ? nil : threadOverlayComposerText
+  }
+
   private func openFocusedThread(rootId: String) {
+    guard focusedThreadRootID != rootId else { return }
+    saveFocusedThreadDraft()
     withAnimation(.spring(duration: 0.22)) {
       focusedThreadRootID = rootId
     }
-    threadOverlayComposerText = ""
+    threadOverlayComposerText = focusedThreadDrafts[rootId] ?? ""
     Task { @MainActor in
       threadOverlayComposerFocused = true
     }
   }
 
   private func closeFocusedThread() {
+    saveFocusedThreadDraft()
     withAnimation(.easeOut(duration: 0.16)) {
       focusedThreadRootID = nil
     }
@@ -7344,7 +7289,16 @@ struct SupervisorWorkspaceView: View {
             .frame(height: 0.5)
 
           // Docked inline reply composer sending directly into `threadRootId`
+          let slot = focusedThreadDictationSlot(rootId)
+          let isDictatingHere = dictation.activeSlotKey == slot
           let canSend = !threadOverlayComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !(isDictatingHere && dictation.isFinishing)
+          if let error = dictation.statusError {
+            Text(error)
+              .font(.caption)
+              .foregroundStyle(appearance.caution)
+              .padding(.horizontal, 12)
+          }
           HStack(alignment: .bottom, spacing: 8) {
             TextField("Reply in thread…", text: $threadOverlayComposerText, axis: .vertical)
               .textFieldStyle(.plain)
@@ -7354,6 +7308,25 @@ struct SupervisorWorkspaceView: View {
               .onSubmit {
                 sendFocusedThreadReply(replyToId: lastThreadMsgId, rootId: rootId)
               }
+
+            Button {
+              if !isDictatingHere && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
+                SupervisorOnCall.shared.pause("Paused while dictating to chat.")
+              }
+              dictation.toggle(slotKey: slot, currentText: { threadOverlayComposerText }) { text in
+                threadOverlayComposerText = text
+              }
+            } label: {
+              Image(systemName: isDictatingHere ? "stop.fill" : "mic")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isDictatingHere ? WorkspaceTheme.alert : appearance.inkSecondary)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isDictatingHere && dictation.isFinishing)
+            .help(isDictatingHere ? "Stop dictation" : "Dictate reply")
+            .accessibilityLabel(isDictatingHere ? "Stop dictation" : "Dictate reply")
 
             Button {
               sendFocusedThreadReply(replyToId: lastThreadMsgId, rootId: rootId)
@@ -7398,9 +7371,14 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func sendFocusedThreadReply(replyToId: String, rootId: String) {
+    if dictation.activeSlotKey == focusedThreadDictationSlot(rootId) {
+      guard !dictation.isFinishing else { return }
+      dictation.stop()
+    }
     let trimmed = threadOverlayComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     let draftToRestore = threadOverlayComposerText
+    focusedThreadDrafts[rootId] = nil
     threadOverlayComposerText = ""
     Task {
       let ok = await supervisor.sendMessage(
@@ -7411,9 +7389,13 @@ struct SupervisorWorkspaceView: View {
         replyToMessageId: replyToId,
         threadRootId: rootId
       )
-      if !ok && threadOverlayComposerText.isEmpty {
-        threadOverlayComposerText = draftToRestore
-      } else if ok {
+      if !ok {
+        if focusedThreadRootID == rootId, threadOverlayComposerText.isEmpty {
+          threadOverlayComposerText = draftToRestore
+        } else if focusedThreadRootID != rootId, focusedThreadDrafts[rootId] == nil {
+          focusedThreadDrafts[rootId] = draftToRestore
+        }
+      } else {
         await fleet.fetchOwnerRequests()
       }
     }
@@ -8440,14 +8422,9 @@ struct SupervisorWorkspaceView: View {
             inlineChatOpen.toggle()
           }
         } label: {
-          HStack(spacing: 4) {
-            Image(systemName: "bubble.left.and.bubble.right")
-              .font(.caption.weight(.semibold))
-            Text("\(supervisor.messages.count)")
-              .font(.caption2.weight(.semibold))
-          }
-          .padding(.horizontal, 9)
-          .padding(.vertical, 6)
+          Image(systemName: "bubble.left.and.bubble.right")
+            .font(.caption.weight(.semibold))
+            .frame(width: 30, height: 30)
           .background(
             (inlineChatOpen ? WorkspaceTheme.live : WorkspaceTheme.muted).opacity(0.14),
             in: Capsule()
@@ -8456,18 +8433,20 @@ struct SupervisorWorkspaceView: View {
         }
         .buttonStyle(.plain)
         .help(inlineChatOpen ? "Minimize Supervisor chat drawer" : "Show Supervisor chat history")
+        .accessibilityLabel(inlineChatOpen ? "Minimize Supervisor chat drawer" : "Show Supervisor chat history")
+        .accessibilityValue("\(supervisor.messages.count) messages")
       }
 
-      let isDictatingSupervisor = dictation.isListening && dictation.activeSlotKey == "supervisor-composer"
+      let isDictatingSupervisor = dictation.activeSlotKey == "supervisor-composer"
       Button {
         if !isDictatingSupervisor && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
           SupervisorOnCall.shared.pause("Paused while dictating to chat.")
         }
-        dictation.toggle(slotKey: "supervisor-composer", currentText: composerText) { updated in
+        dictation.toggle(slotKey: "supervisor-composer", currentText: { composerText }) { updated in
           composerText = updated
         }
       } label: {
-        Image(systemName: isDictatingSupervisor ? "mic.fill" : "mic")
+        Image(systemName: isDictatingSupervisor ? "stop.fill" : "mic")
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(isDictatingSupervisor ? WorkspaceTheme.alert : appearance.inkSecondary)
           .frame(width: 30, height: 30)
@@ -8478,11 +8457,12 @@ struct SupervisorWorkspaceView: View {
           .contentShape(Circle())
       }
       .buttonStyle(.plain)
-      .help(isDictatingSupervisor ? "Stop voice dictation" : "Dictate straight to Supervisor")
+      .disabled(isDictatingSupervisor && dictation.isFinishing)
+      .help(isDictatingSupervisor ? (dictation.isFinishing ? "Finishing dictation…" : "Stop dictation") : "Dictate straight to Supervisor")
       .accessibilityLabel(isDictatingSupervisor ? "Stop dictation" : "Dictate message")
 
       SupervisorOnCallComposerButton {
-        if dictation.isListening { dictation.stop() }
+        if dictation.activeSlotKey != nil { dictation.stop() }
       }
 
       Button {
@@ -8505,7 +8485,7 @@ struct SupervisorWorkspaceView: View {
         )
       }
       .buttonStyle(.plain)
-      .disabled(!canSend)
+      .disabled(!canSend || (isDictatingSupervisor && dictation.isFinishing))
       .help(supervisor.isBusy
         ? "\(supervisor.busySendBehavior.busyLabel) (⌥↩: \(supervisor.busySendBehavior.other == .sendNow ? "Send anyway" : "Queue instead"))"
         : "Send to Supervisor")
@@ -8652,7 +8632,7 @@ struct SupervisorWorkspaceView: View {
           }
         }
 
-        if !pulse.workingAgents.isEmpty {
+        if !pulse.dispatchedAgents.isEmpty {
           let count = pulse.workingAgents.count
           Button {
             showPulseAgentsPopover.toggle()
@@ -8661,7 +8641,7 @@ struct SupervisorWorkspaceView: View {
               Image(systemName: "record.circle")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(appearance.accent)
-              Text(count == 1 ? "This chat: 1 working" : "This chat: \(count) working")
+              Text(count > 0 ? "Agents · \(count) working" : "Agents in this chat")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(appearance.ink)
             }
@@ -8672,7 +8652,7 @@ struct SupervisorWorkspaceView: View {
           }
           .buttonStyle(.plain)
           .popover(isPresented: $showPulseAgentsPopover, arrowEdge: .top) {
-            chatPulseWorkingAgentsPopover(pulse.workingAgents)
+            chatPulseAgentsPopover(pulse.dispatchedAgents)
           }
         }
 
@@ -8774,7 +8754,7 @@ struct SupervisorWorkspaceView: View {
     .background(appearance.elevated)
   }
 
-  private func chatPulseWorkingAgentsPopover(_ entries: [WorkingChatAgentEntry]) -> some View {
+  private func chatPulseAgentsPopover(_ entries: [WorkingChatAgentEntry]) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Agents dispatched from this chat (\(entries.count))")
         .font(.system(size: 12.5, weight: .semibold))
@@ -8975,7 +8955,8 @@ struct SupervisorWorkspaceView: View {
   /// `override`: the one-message choice against the "while a reply is
   /// running" preference ("Send anyway" / "Queue instead"; also ⌥↩).
   private func sendFromWorkspace(override: BusySendBehavior? = nil) {
-    if dictation.isListening && dictation.activeSlotKey == "supervisor-composer" {
+    if dictation.activeSlotKey == "supervisor-composer" {
+      guard !dictation.isFinishing else { return }
       dictation.stop()
     }
     var rawDraft = composerText

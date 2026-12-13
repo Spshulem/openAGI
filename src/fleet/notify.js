@@ -7,6 +7,7 @@ import { DEFAULTS, clampText } from "./contracts.js";
 import { isSuppressedByQuietCadence } from "./preferences.js";
 import { classifyAsk, decisionSummary, isGenericAsk, stripInternalIds } from "./decision-context.js";
 import { resolveBudgetTimeZone } from "../budget-guard.js";
+import { needsOwnerDecision } from "./cards.js";
 import { isQuestionSnoozed } from "./store.js";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -111,7 +112,8 @@ export function createNotifier({
   log = console.warn,
   // Supplies the decision-ready context for a question (goal, assignment,
   // progress, decision). Without it the raw question text is shown.
-  contextFor = null
+  contextFor = null,
+  projectQuestion = null
 } = {}) {
   const limits = { ...DEFAULTS, ...(config?.limits ?? {}) };
   const current = () => {
@@ -164,7 +166,7 @@ export function createNotifier({
         type: "fleet-question",
         sourceRef: { kind: "fleet", id: question.id },
         ...shown(question),
-        needsDecision: classifyAsk(question) === "decision",
+        needsDecision: needsOwnerDecision(question) && classifyAsk(question) === "decision",
         dedupeOpen: true
       });
       return item?.id ?? null;
@@ -184,7 +186,7 @@ export function createNotifier({
     // merge ask whose CI went red does not) is the Supervisor's state's to
     // say (getState syncs it), so this never raises the flag.
     const patch = shown(question);
-    if (classifyAsk(question) !== "decision") patch.needsDecision = false;
+    if (!needsOwnerDecision(question) || classifyAsk(question) !== "decision") patch.needsDecision = false;
     try { outreach.update(outreachId, patch); } catch { /* best-effort */ }
   };
 
@@ -243,8 +245,10 @@ export function createNotifier({
   async function notifyQuestion(question, { allowPush = true, isFollowupReminder = false } = {}) {
     if (!question?.id) return { outreachId: null, pushed: false, skipped: "no-question" };
     // The stored copy knows what earlier ticks already sent.
-    const latest = store?.question?.(question.id) ?? question;
-    if (latest.status && latest.status !== "open") return { outreachId: null, pushed: false, skipped: "closed" };
+    const stored = store?.question?.(question.id) ?? question;
+    if (stored.status && stored.status !== "open") return { outreachId: null, pushed: false, skipped: "closed" };
+    const latest = projectQuestion ? projectQuestion(stored) : stored;
+    if (!latest) return { outreachId: stored.outreachId ?? null, pushed: false, skipped: "owner-directive" };
     if (isSuppressedByQuietCadence(latest, store?.preferences?.())) {
       return { outreachId: null, pushed: false, skipped: "quiet-cadence" };
     }
@@ -254,7 +258,7 @@ export function createNotifier({
     if (isQuestionSnoozed(latest, at.getTime())) return { outreachId: latest.outreachId ?? null, pushed: false, skipped: "snoozed" };
     // FYIs and session errors are visible in Fleet but are not decisions:
     // they never ping the phone.
-    const isDecision = classifyAsk(latest) === "decision";
+    const isDecision = needsOwnerDecision(latest) && classifyAsk(latest) === "decision";
     const outreachId = latest.outreachId ?? postOutreach(latest);
     if (outreachId) {
       if (latest.outreachId) {

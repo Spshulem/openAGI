@@ -8,14 +8,11 @@
 import { clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { effectiveCheckinCooldownMs } from "./preferences.js";
 import { isQuietHour } from "./notify.js";
+export { isClosedOrContradictoryDecision } from "./decision-context.js";
 
 const LEGACY_PROACTIVE_PREFIX_RE = /^\s*\*\*(?:Supervisor check-in|Post-send verification)\b/i;
 const FOLLOW_THROUGH_PREFIX_RE = /^\s*\*\*Post-send verification\b/i;
 const CRITICAL_DECISION_KINDS = new Set(["ready", "merge", "risky", "prompt", "infra", "storage", "self-fix", "urgent-project"]);
-const CLOSED_OR_NO_ACTION_RE = /\b(?:the\s+goal\s+is\s+already\s+closed|goal\s+is\s+(?:already\s+)?closed|did\s+no\s+new\s+work\s+this\s+turn|no\s+new\s+work\s+this\s+turn|no\s+owner\s+action\s+(?:is\s+)?required|nothing\s+left\s+to\s+do|already\s+shipped\s+and\s+verified)\b/i;
-const ALREADY_MERGED_RE = /\balready\s+merged\s+into\s+(?:main|master)\b/i;
-const MERGE_DECISION_RE = /\b(?:merge|land)\b/i;
-const POST_MERGE_ACTION_RE = /\b(?:deploy|release|roll\s*out|publish|ship\s+to\s+prod|production|staging|restart|upgrade|verify\s+live|submit\s+for\s+review)\b/i;
 const HUB_DEDUPE_TTL_MS = 4 * 60 * 60_000;
 const REVIEW_ERROR_BACKOFF_MS = 5 * 60_000;
 const MAX_TRACKED_KEYS = 400;
@@ -109,31 +106,6 @@ function normalizeIdentityText(raw) {
     .trim();
 }
 
-// Filters out contradictory zombie asks where the owning session's latest
-// message explicitly states the goal is already closed/done/merged while an
-// old question still asks for a decision. Preserves legitimate post-merge
-// follow-up decisions (e.g. "PR is already merged into main. May I deploy to prod?").
-export function isClosedOrContradictoryDecision(question, thread = null, ctx = null) {
-  if (!question || question.kind === "ready" || question.mergeAsk) return false;
-  const recentAssistant = Array.isArray(thread?.meta?.conversation)
-    ? thread.meta.conversation.findLast((m) => m?.role === "assistant")?.text ?? ""
-    : "";
-  const probe = [
-    thread?.lastAgentText,
-    recentAssistant,
-    ctx?.status
-  ].filter(Boolean).join("\n");
-  if (!probe) return false;
-  if (CLOSED_OR_NO_ACTION_RE.test(probe)) return true;
-  if (ALREADY_MERGED_RE.test(probe)) {
-    const decisionText = [question.title, question.body, ctx?.decision].filter(Boolean).join(" ");
-    if (MERGE_DECISION_RE.test(decisionText) && !POST_MERGE_ACTION_RE.test(decisionText)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Collapses duplicate open decisions within a single digest (e.g. two failed-over
 // or cloned sessions with the exact same project title or PR ref) so the owner
 // never receives back-to-back copies of the same item in one message.
@@ -221,6 +193,7 @@ export async function reviewProactiveUpdateWithAgent({
   const cleanCandidate = String(candidateText ?? "").trim();
   if (!cleanCandidate) return { send: false, reason: "empty", agentReviewed: false };
   const isFollowThrough = kind === "follow_through_verification";
+  const preserveDecision = kind === "proactive_supervisor_delta" && decisionKeys.length > 0;
   const strictFailClosed = Boolean(failClosed) && !isFollowThrough;
 
   if (typeof judgeFn === "function") {
@@ -230,7 +203,7 @@ export async function reviewProactiveUpdateWithAgent({
         candidateText: cleanCandidate,
         kind,
         decisionKeys,
-        recentMessages,
+        recentMessages: preserveDecision ? recentMessages.filter((m) => !isProactiveSupervisorMessage(m)) : recentMessages,
         preferences
       });
     } catch {
@@ -251,7 +224,7 @@ export async function reviewProactiveUpdateWithAgent({
         agentReviewed: true
       };
     }
-    const composed = typeof verdict.message === "string" && verdict.message.trim()
+    const composed = !preserveDecision && typeof verdict.message === "string" && verdict.message.trim()
       ? clampTextLines(redactSecrets(verdict.message.trim()), 6000)
       : cleanCandidate;
     return {
@@ -276,7 +249,7 @@ export async function reviewProactiveUpdateWithAgent({
   const owner = String(ownerName ?? "").trim() || "the owner";
   const ownerPossessive = owner === "the owner" ? "the owner's" : `${owner}'s`;
   const assistant = String(assistantName ?? "").trim() || "OpenAGI Supervisor";
-  const recentHistory = formatRecentConversationForReview(recentMessages, 10, 4800, {
+  const recentHistory = formatRecentConversationForReview(preserveDecision ? recentMessages.filter((m) => !isProactiveSupervisorMessage(m)) : recentMessages, 10, 4800, {
     ownerName: owner === "the owner" ? "Owner" : owner,
     assistantName: assistant
   });
@@ -293,7 +266,9 @@ export async function reviewProactiveUpdateWithAgent({
     cadence === "quiet_until_ready"
       ? "Cadence is quiet_until_ready: include ONLY merge-ready PRs, tool permission prompts, or hard infra/storage blockers — drop routine check-ins, and suppress if nothing critical remains."
       : null,
-    formatPref
+    preserveDecision
+      ? "Judge only whether to send this exact decision record. The application will preserve its wording, evidence, options and recommendation."
+      : formatPref
       ? `When sending, strictly follow ${ownerPossessive} saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
       : "When sending, write a crisp, context-aware Markdown update using real line breaks and blank lines between headings, sections, and numbered items (remove any duplicate items, keep every real option and recommendation intact, include Goal, Where it stands, and exact Decision needed; never collapse multiple items onto one line or dump raw mechanical boilerplate).",
     "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message with real \\n newlines when send is true\"}."
@@ -336,7 +311,7 @@ export async function reviewProactiveUpdateWithAgent({
         modelCalled: true
       };
     }
-    const composed = typeof parsed.message === "string" && parsed.message.trim().length >= 20
+    const composed = !preserveDecision && typeof parsed.message === "string" && parsed.message.trim().length >= 20
       ? clampTextLines(redactSecrets(parsed.message.trim()), 6000)
       : cleanCandidate;
     return {

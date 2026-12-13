@@ -181,6 +181,10 @@ test("ChatGPT plan, phone offline wrapper, and Codex CLI expose and honor the pe
   assert.equal(runs[1].includes("-c"), false, "no override keeps the CLI default");
   await codex.generate({ input: "hi", reasoningEffort: "none" });
   assert.equal(runs[2].includes("-c"), false, "values Codex does not accept are not sent");
+  assert.equal(runs[0].includes("-m"), false, "setting effort leaves automatic model selection in place");
+  await codex.generate({ input: "hi", model: "gpt-5", reasoningEffort: "xhigh" });
+  assert.equal(runs[3][runs[3].indexOf("-m") + 1], "gpt-5");
+  assert.equal(runs[3].includes("-c"), false, "model-specific effort rules still apply to explicit pins");
 });
 
 test("supported efforts come from the resolved model, so an override it would reject is refused or suppressed", async () => {

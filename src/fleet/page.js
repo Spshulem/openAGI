@@ -8,7 +8,7 @@ import { navigationLinks, shellStyles } from "../app-shell.js";
 import { codingSessionUi } from "../coding-session-ui.js";
 import { DEFAULTS } from "./contracts.js";
 
-export const fleetPage = String.raw`<!doctype html>
+const fleetPageTemplate = String.raw`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0e1411">
@@ -143,6 +143,16 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   <a id="reconnect" href="/?tab=nodes" target="_blank" rel="noopener noreferrer" hidden>Connection settings</a>
 </section>
 <main>
+  <details id="requestHistory" class="group">
+    <summary><strong>What happened to my request?</strong></summary>
+    <div class="more">
+      <p id="accountabilitySummary" role="status"></p>
+      <label for="findRequest">Search recent requests, projects and corrections</label>
+      <input id="findRequest" type="search" class="reply" style="width:100%;min-height:44px;background:var(--surface);color:var(--text);border:1px solid var(--line);padding:10px;border-radius:10px">
+      <div class="top"><p id="requestStatus" role="status"></p><button id="refreshRequests" type="button" class="btn">Refresh</button></div>
+      <div id="requestList" class="list"></div>
+    </div>
+  </details>
   <section aria-labelledby="managedH"><div class="top"><h2 id="managedH">Managed sessions</h2><a class="btn" href="/?tab=coding-agents">Coding setup →</a></div>
     <p class="hint">Sessions you start through OpenAGI. Inspect a reply, or watch for the next response.</p>
     <p id="codingStatus" role="status">Loading managed sessions…</p><div id="codingList"></div><section id="codingDetail" aria-label="Selected session"></section>
@@ -418,6 +428,82 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     }
     return data;
   }
+
+  // Keep the heavier reads out of initial render and out of the polling loop.
+  function setupHistory() {
+    var panel = $('requestHistory');
+    if (!panel) return;
+    var input = $('findRequest'), note = $('requestStatus'), list = $('requestList');
+    var watch = $('accountabilitySummary'), refresh = $('refreshRequests');
+    var rows = [], sampled = '', loading = false;
+    function draw(limit) {
+      var words = String(input.value || '').toLowerCase().split(/\s+/).filter(Boolean);
+      var matches = rows.filter(function (row) {
+        var all = [row.text, row.project, row.threadTitle, row.prRef, row.summary, row.lastReply]
+          .concat((row.scopeTurns || []).map(function (t) { return t.text; })).join(' ').toLowerCase();
+        return words.every(function (word) { return all.includes(word); });
+      });
+      note.textContent = matches.length + ' of ' + rows.length + ' recent requests · ' + sampled;
+      list.replaceChildren();
+      matches.slice(0, limit).forEach(function (row) {
+        var item = el('details', 'group item', '', list);
+        var summary = el('summary', '', '', item);
+        var title = el('div', 't', row.summary || row.text, summary);
+        var state = row.deliveryUncertain ? 'Delivery unconfirmed' : row.stage === 'waiting_on_you'
+          ? 'Needs you' : row.stage === 'done' ? 'Closed' : 'In progress';
+        el('div', 'sub', [row.project, state].filter(Boolean).join(' · '), title);
+        var turns = row.scopeTurns && row.scopeTurns.length ? row.scopeTurns : [{text:row.text}];
+        turns.forEach(function (turn, i) {
+          el('div', 'sub', i ? 'Correction or follow-up' : 'Original request', item);
+          el('p', 'quote', turn.text, item);
+        });
+        el('p', 'why', row.statusReason, item);
+        el('p', 'why', row.threadTitle ? 'Session: ' + row.threadTitle : row.threadKey ? 'Session linked' : 'No linked session', item);
+        if (row.acceptanceCriteria) el('p', 'why', 'Success: ' + row.acceptanceCriteria, item);
+        if (row.nextCheckAt) el('p', 'why', 'Next check: ' + new Date(row.nextCheckAt).toLocaleString(), item);
+        if (row.lastReply) el('p', 'quote', row.lastReply, item);
+        var evidence = row.acceptanceEvidence;
+        if (evidence) el('p', 'why', evidence.kind === 'pr_merge' ? 'Merged: ' + evidence.ref :
+          evidence.kind === 'verified_goal' ? 'Goal verified' : 'Agent reported: ' + evidence.summary, item);
+        if (row.prUrl && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(row.prUrl)) {
+          var link = el('a', 'btn', 'Open pull request', item);
+          link.href = row.prUrl; link.target = '_blank'; link.rel = 'noopener noreferrer';
+        }
+      });
+      if (matches.length > limit) button('Show more', 'btn', list, function () { draw(limit + 20); });
+    }
+    async function read() {
+      if (loading) return;
+      loading = refresh.disabled = true;
+      note.textContent = 'Checking the last 90 days…';
+      watch.textContent = 'Checking Supervisor…';
+      var status = api('/fleet/api/accountability').then(function (result) {
+        if (!result.report || !['healthy','attention'].includes(result.status)) {
+          watch.textContent = 'No recent independent check. Supervisor health is unknown.'; return;
+        }
+        var report = result.report;
+        watch.textContent = 'Independent check · ' + report.scope + ' · ' + ago(report.observedAt) + ' · '
+          + (result.status === 'healthy' ? 'No issues detected' : report.findings.map(function (s) {
+            return s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').replace(/:/g, ': ');
+          }).join(' · '));
+      }).catch(function () { watch.textContent = 'Independent check unavailable.'; });
+      try {
+        var data = await api('/fleet/api/requests?windowDays=90&limit=400');
+        rows = data.items.filter(function (r) { return !r.ownerDirective && r.status !== 'dismissed'; });
+        sampled = new Date(data.at).toLocaleString();
+        draw(20);
+      } catch (_) {
+        note.textContent = sampled ? 'Refresh failed. Showing the last snapshot from ' + sampled : 'Requests unavailable. Try refreshing.';
+      } finally {
+        await status;
+        loading = refresh.disabled = false;
+      }
+    }
+    panel.addEventListener('toggle', function () { if (panel.open) return read(); });
+    refresh.addEventListener('click', read);
+    input.addEventListener('input', function () { if (sampled) draw(20); });
+  }
+  setupHistory();
 
   function deliveryNote(delivery, fallback) {
     var status = delivery && delivery.status;
@@ -1605,7 +1691,12 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 </script>
 </body></html>`
   .replace("/* SHARED_SHELL_STYLES */", shellStyles)
-  .replace("<!-- SHARED_NAVIGATION -->", navigationLinks("supervisor"))
   .replace("/* SHARED_CODING_CONTROLS */", codingSessionUi)
   .replace("FLEET_FULL_SLOW_SEC", String(DEFAULTS.fullRunSlowMs / 1000))
   .replace("FLEET_QUICK_SLOW_SEC", String(DEFAULTS.quickVerifyEscalateMs / 1000));
+
+
+export function renderFleetPage(enabledPlugins = []) {
+  return fleetPageTemplate.replace("<!-- SHARED_NAVIGATION -->", navigationLinks("supervisor", enabledPlugins));
+}
+export const fleetPage = renderFleetPage();

@@ -3,6 +3,7 @@ import { CronScheduler } from "./cron-scheduler.js";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "./file-utils.js";
 import { nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
+import { isPortfolioBriefJob } from "./fleet/brief.js";
 
 export class FileBackedCronScheduler extends CronScheduler {
   constructor(options = {}) {
@@ -67,6 +68,29 @@ export class FileBackedCronScheduler extends CronScheduler {
     const results = await super.runDue(handler, now, options);
     if (results.length > 0) this.save();
     return results;
+  }
+
+  async _executeJob(handler, job, options) {
+    const scheduledAt = options?.source === "cron" && job.task === "prompt" && isPortfolioBriefJob(job)
+      ? job.nextRunAt : null;
+    const execution = await super._executeJob(handler, job, options);
+    if (scheduledAt) {
+      // Attach proof to the exact automatic occurrence, before the next job
+      // can start. Normal scheduler saves persist it along with nextRunAt.
+      const { run, result } = execution;
+      const hasReply = typeof result?.reply === "string" && Boolean(result.reply.trim());
+      const status = run.status !== "ok" ? run.status
+        : result?.failed || result?.skipped || result?.stoppedAtProviderFailure ? "failed" : "ok";
+      job.accountabilityRuns = [
+        ...(Array.isArray(job.accountabilityRuns) ? job.accountabilityRuns : []).filter((row) => row?.scheduledAt !== scheduledAt).slice(-7),
+        {
+          scheduledAt, runId: run.runId, startedAt: run.startedAt, finishedAt: run.finishedAt, status,
+          transportConfirmed: status === "ok" && hasReply && Boolean(result?.delivered),
+          outreachId: status === "ok" && hasReply ? result?.accountabilityOutreachId ?? null : null
+        }
+      ];
+    }
+    return execution;
   }
 
   // runDue() hooks (see CronScheduler.runDue): persist the mid-run marker

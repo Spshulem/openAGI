@@ -58,9 +58,13 @@ test("Projects and Needs You keep a separate decision but do not count a matchin
   const review = add("agent-ask", "Approve the merge?", ["approve", "hold"], { mergeAsk: true });
   const notice = add("completed", "Ready", ["Got it"], { body: "Blocked on an independent approving review." });
   const choice = add("agent-card", "Which region?", ["East", "West"], { meta: { cardId: "region" } });
+  const release = add("agent-ask", "Which customers enter the preview first?", ["Design partners", "All customers"], {
+    threadKey: "coding:release", body: "The preview is verified. Which customers should enter the preview first?"
+  });
   const ids = supervisor.getPortfolio().projects.flatMap((p) => p.openQuestions.map(q => q.id));
   assert.ok(ids.includes(review.id));
   assert.ok(ids.includes(choice.id));
+  assert.ok(ids.includes(release.id), "a separate choice on the same PR survives");
   assert.ok(!ids.includes(notice.id));
   assert.deepEqual(new Set(ids), new Set(supervisor.getState().cards.filter(c => c.needsYou).map(c => c.questionId)));
 });
@@ -217,4 +221,79 @@ test("clearing finished notices never dismisses a decision held while its agent 
   await supervisor.batchActCards({ op: "dismiss", filter: "finished" });
   assert.equal(supervisor.store.question(ask.id).status, "open", "the held decision is still open");
   assert.notEqual(supervisor.store.question(done.id).status, "open", "the finished notice was cleared");
+});
+
+test("only current P0/P1 owner decisions interrupt main; routine review and recaps cannot return through Projects", async (t) => {
+  const { supervisor } = fixture(t);
+  supervisor.proactiveSupervisorChat = true;
+  const posted = [];
+  supervisor.postSupervisorChatUpdate = async (text) => { posted.push(text); return { posted: true }; };
+
+  const ask = (key, priority, title, body, options, meta = {}) => supervisor.store.upsertQuestion({
+    kind: "agent-ask", dedupeKey: key, threadKey: `coding:${key}`, title, body, options,
+    meta: { priority, ...meta }, originalMessage: body, agentAskedAt: new Date(NOW - 60_000).toISOString(),
+    contextSnapshot: { threadTitle: key, recentMessages: [{ role: "user", text: "Keep the reporting rollout moving." }] }
+  });
+  const important = ask("reporting", "P1", "Reporting: choose the data retention period",
+    "The export is verified; it is blocked until you choose. Should we retain audit exports for 30 days or 90 days?",
+    ["30 days", "90 days"]);
+  const normal = ask("normal", "quiet", "Pick a default CSV delimiter?",
+    "The build is complete and waiting on your choice. Pick comma or tab?", ["Comma", "Tab"]);
+  const review = ask("review", "P0", "Review: assign an independent reviewer?",
+    "CI passed; blocked on an independent approving review. Can you assign a reviewer?", ["Assign reviewer", "Hold"]);
+  const recap = ask("recap", "P0", "Portfolio decision recap",
+    "**Supervisor check-in: one decision needs you.**\nApprove a deployment?", ["Approve", "Hold"]);
+  // A review-only row with no durable card must not be recreated as an owner ask.
+  supervisor.store.recordSnapshot({
+    at: new Date(NOW).toISOString(), counts: { needsYou: 0 },
+    threads: [{ key: "coding:review-orphan", title: "Review queue", state: "needs-human",
+      lastAgentText: "Can you assign an independent reviewer?" }],
+    infra: {}, sourceErrors: {}
+  });
+  const visible = supervisor.getState().cards.filter(c => c.needsYou).map(c => c.questionId);
+  assert.deepEqual(new Set(visible), new Set([important.id, normal.id]));
+  const portfolio = supervisor.getPortfolio();
+  assert.deepEqual(new Set(portfolio.projects.flatMap(p => p.openQuestions.map(q => q.id))), new Set([important.id, normal.id]));
+  assert.equal(portfolio.summary.needsHumanDecisionCount, 2);
+  assert.equal(portfolio.orphanedDecisions.length, 0);
+  assert.equal(supervisor.store.question(review.id).status, "open");
+  assert.equal(supervisor.store.question(recap.id).status, "open");
+
+  const first = await supervisor.maybePostProactiveSupervisorDigest({ started: NOW });
+  assert.equal(first.posted, true);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], /30 days.*90 days/i);
+  assert.match(posted[0], /Open decision and original source/);
+  assert.doesNotMatch(posted[0], /assign|delimiter|deployment/i);
+  const second = await supervisor.maybePostProactiveSupervisorDigest({ started: NOW + 60_000 });
+  assert.equal(second.posted, false);
+  assert.equal(posted.length, 1);
+  assert.equal(supervisor.store.question(important.id).status, "open");
+});
+
+test("reviewer work goes to the owning session without recording an owner answer", async (t) => {
+  const { supervisor } = fixture(t);
+  supervisor.setMode("auto", { syncAutoApprove: false });
+  const thread = { key: "coding:review", kind: "coding", agentStatus: "idle" };
+  const routed = [];
+  supervisor.deps.executor.deliver = async (args) => { routed.push(args); return { status: "sent", route: args.route }; };
+  const review = supervisor.store.upsertQuestion({
+    kind: "agent-ask", dedupeKey: "reviewer-only", threadKey: thread.key,
+    title: "Can you assign a reviewer?", body: "All tests ran. We still need an independent reviewer.",
+    options: ["Assign reviewer", "Hold"]
+  });
+  const release = supervisor.store.upsertQuestion({
+    kind: "agent-ask", dedupeKey: "review-and-release", threadKey: thread.key,
+    title: "Assign a reviewer and authorize the release?",
+    body: "Should we release after review?", options: ["Authorize release", "Hold"]
+  });
+  assert.equal(needsOwnerDecision(review), false);
+  assert.equal(needsOwnerDecision(release), true);
+  assert.equal(await supervisor.routeReviewerWork(review, thread, { started: NOW }), true);
+  assert.equal(await supervisor.routeReviewerWork(release, thread, { started: NOW }), false);
+  assert.equal(routed.length, 1);
+  assert.match(routed[0].message, /grants no permission to merge/);
+  assert.equal(supervisor.store.question(review.id).status, "resolved");
+  assert.equal(supervisor.store.question(review.id).answer, null);
+  assert.equal(supervisor.store.question(release.id).status, "open");
 });

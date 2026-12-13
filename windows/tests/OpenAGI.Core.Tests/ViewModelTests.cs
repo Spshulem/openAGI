@@ -47,6 +47,7 @@ public class ViewModelTests
             [new CardAction("dismiss", "Close", null, true, false, false)], []);
         vm.Apply(new FleetState(null, true, true, [], [card], [], null));
         Assert.False(await vm.ChooseAsync(vm.Items[0], vm.Items[0].Choices[0]));
+        Assert.False(await vm.DismissAsync(vm.Items[0]));
         Assert.Empty(fake.Requests);
         vm.Confirm = (_, _) => Task.FromResult(true);
         Assert.True(await vm.ChooseAsync(vm.Items[0], vm.Items[0].Choices[0]));
@@ -119,6 +120,48 @@ public class ViewModelTests
         await vm.StartAsync();
         Assert.Equal(ConnectionStatus.Unauthorized, vm.Status);
         Assert.True(vm.NeedsSetup);
+    }
+
+    [Fact]
+    public async Task LocalFirstRunWaitsForSetupAndReReadsOwnerToken()
+    {
+        var fake = new FakeHub().On("GET /health", """{"ok":true,"firstRun":true}""");
+        HubConnection? local = null;
+        await using var vm = new MainViewModel(new InMemoryConnectionStore(), c => new HubClient(c, fake), local: () => local);
+        Assert.False(await vm.StartAsync());
+        Assert.Equal(ConnectionStatus.SetupRequired, vm.Status);
+        Assert.True(vm.NeedsSetup);
+        Assert.All(fake.Requests, r =>
+        {
+            Assert.Equal("/health", r.PathAndQuery);
+            Assert.False(r.Headers.ContainsKey("Authorization"));
+        });
+
+        fake.On("GET /health", """{"ok":true,"firstRun":false}""")
+            .On("GET /fleet/api/state", "{}")
+            .On("GET /conversations/supervisor/messages", """{"messages":[{"id":"one","role":"assistant","text":"Welcome"}]}""");
+        local = Owner with { Token = "fixture-new-owner" };
+        await vm.ConnectLocalCommand.ExecuteAsync();
+        Assert.Equal(ConnectionStatus.Connected, vm.Status);
+        Assert.False(vm.NeedsSetup);
+        Assert.Equal("Welcome", Assert.Single(vm.Supervisor.Messages).Text);
+        Assert.Equal("Bearer fixture-new-owner", fake.Requests.First(r => r.PathAndQuery == "/fleet/api/state").Headers["Authorization"]);
+    }
+
+    [Fact]
+    public async Task PublicHealthDoesNotMakeAnExpiredPairedCredentialConnected()
+    {
+        var fake = new FakeHub()
+            .On("GET /health", """{"ok":true}""")
+            .On("GET /fleet/api/state", """{"error":"unauthorized"}""", System.Net.HttpStatusCode.Unauthorized);
+        var store = new InMemoryConnectionStore();
+        await using var vm = new MainViewModel(store, c => new HubClient(c, fake),
+            (link, _) => Task.FromResult(new HubConnection(link.ServerUrl, "expired", HubAuthMode.PairedNode)));
+        vm.PairingInput = "openagi://pair?url=https%3A%2F%2Fhub.invalid&code=654321";
+        await vm.PairCommand.ExecuteAsync();
+        Assert.Equal(ConnectionStatus.Unauthorized, vm.Status);
+        Assert.True(vm.NeedsSetup);
+        Assert.Null(store.Load());
     }
 
     [Theory]

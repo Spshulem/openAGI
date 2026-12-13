@@ -17,6 +17,11 @@
 // Target resolution: --remote flag > OPENAGI_REMOTE env > saved pairing > local.
 
 import readline from "node:readline";
+import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { resolveDataDir } from "../src/data-dir.js";
 import {
   resolveTarget, resolveUpdateTarget, CliClient, runDoctor, writeNodeConfig, normalizeBase,
@@ -29,6 +34,8 @@ import { buildPairingUrl, assertPhoneReachable } from "../src/pair-phone.js";
 const RESET = "\x1b[0m", DIM = "\x1b[2m", BOLD = "\x1b[1m", GREEN = "\x1b[32m", RED = "\x1b[31m", YELLOW = "\x1b[33m";
 const tty = process.stdout.isTTY;
 const c = (code, s) => (tty ? code + s + RESET : s);
+const runtimeRoot = fileURLToPath(new URL("../", import.meta.url));
+const importSources = ["paseo", "codex", "claude", "conductor", "antigravity", "opencode", "cursor"];
 
 function parseArgs(argv) {
   const flags = {};
@@ -39,7 +46,7 @@ function parseArgs(argv) {
     else if (a === "--remote") flags.remote = argv[++i];
     else if (a === "--token") flags.token = argv[++i];
     else if (a === "--host") flags.host = argv[++i];
-    else if (a === "--port") flags.port = argv[++i];
+    else if (a === "--port") flags.port = argv[++i] ?? "";
     else if (a === "--platform") flags.platform = argv[++i];
     else if (a === "--url") flags.url = argv[++i];
     else if (a === "--allow") flags.allow = argv[++i];
@@ -48,6 +55,9 @@ function parseArgs(argv) {
     else if (a === "--no-archived") flags["no-archived"] = true;
     else if (a === "--from") flags.from = argv[++i];
     else if (a === "--dry-run") flags.dryRun = true;
+    else if (a === "--open") flags.open = true;
+    else if (a === "--apply") flags.apply = true;
+    else if (a === "--sources") flags.sources = argv[++i] ?? "";
     else if (a === "--force") flags.force = true;
     else if (a === "--replace") flags.replace = true;
     else if (a === "--respond") flags.respond = argv[++i];
@@ -67,7 +77,7 @@ function makeClient(flags) {
   return { client: new CliClient(target), target };
 }
 
-async function cmdServe(flags) {
+async function cmdServe(flags, onReady) {
   const { startServer } = await import("../src/boot.js");
   const { address, host } = await startServer({ host: flags.host, port: flags.port });
   console.log(c(GREEN, `OpenAGI main listening at ${address.url}`));
@@ -76,7 +86,95 @@ async function cmdServe(flags) {
   } else {
     console.log(c(YELLOW, "Non-loopback HTTP must stay behind an authenticated HTTPS reverse proxy or encrypted tunnel before pairing nodes."));
   }
+  onReady?.();
   // Keep the process alive; the server holds the event loop open.
+}
+
+function cmdInstall(action, args) {
+  if (process.platform === "win32") {
+    console.error("Use the Windows ZIP at https://github.com/Spshulem/openAGI/releases/latest. Stop the old launcher before replacing the runtime folder.");
+    return 1;
+  }
+  const result = spawnSync("sh", [path.join(runtimeRoot, "scripts/install.sh"), action, ...args], { stdio: "inherit" });
+  if (result.error) throw result.error;
+  return result.status ?? (result.signal === "SIGINT" ? 130 : 1);
+}
+
+// These commands visit the local instance even on a paired machine. Read
+// only the port from the state file; never load unrelated credentials or a
+// checkout's .env to build a URL.
+function lifecyclePort(flags) {
+  let configured;
+  if (flags.port === undefined && process.env.PORT === undefined) {
+    try {
+      const line = readFileSync(path.join(resolveDataDir(), ".env"), "utf8")
+        .split(/\r?\n/).find(raw => /^\s*PORT\s*=/.test(raw));
+      configured = line?.slice(line.indexOf("=") + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw new Error("Could not read the local state configuration.");
+    }
+  }
+  const raw = flags.port ?? process.env.PORT ?? configured ?? "43210";
+  if (!/^\d{1,5}$/.test(raw) || Number(raw) < 1 || Number(raw) > 65535) {
+    throw new Error("Port must be a number from 1 to 65535.");
+  }
+  return String(Number(raw));
+}
+
+async function assertLocalPortFree(port) {
+  await new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", () => reject(new Error(
+      `Could not use local port ${port}. Open http://127.0.0.1:${port}/fleet or stop the service that owns the port.`
+    )));
+    probe.listen({ host: "127.0.0.1", port: Number(port), exclusive: true }, () => probe.close(resolve));
+  });
+}
+
+async function openSupervisor(url) {
+  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open";
+  const browser = spawn(command, [url], { stdio: "ignore", windowsHide: true });
+  return await new Promise(resolve => {
+    browser.once("spawn", () => { browser.unref(); resolve(0); });
+    browser.once("error", () => {
+      console.error(`Could not open the browser. Visit ${url}.`);
+      resolve(1);
+    });
+  });
+}
+
+async function cmdLaunch(positional, flags) {
+  if (positional.length !== 1 || !["web", "desktop"].includes(positional[0]) ||
+      Object.keys(flags).some(key => !["port", "open"].includes(key))) {
+    throw new Error("Usage: openagi launch web [--port PORT] [--open] | openagi launch desktop");
+  }
+  if (positional[0] === "desktop") {
+    if (process.platform !== "darwin") throw new Error("The native desktop app is available on macOS. Use openagi launch web here.");
+    if (flags.port !== undefined || flags.open) throw new Error("The Mac app uses its own settings and port 43210.");
+    await assertLocalPortFree("43210");
+    const result = spawnSync("open", ["-b", "app.openagi.daemon"], { stdio: "inherit" });
+    if (result.error || result.status !== 0) throw new Error("Could not open the installed OpenAGI Mac app.");
+    console.log("Supervisor: http://127.0.0.1:43210/fleet");
+    return 0;
+  }
+  const port = lifecyclePort(flags);
+  await assertLocalPortFree(port);
+  process.env.OPENAGI_DATA_DIR = resolveDataDir();
+  process.chdir(runtimeRoot);
+  await cmdServe({ host: "127.0.0.1", port }, () => {
+    const url = `http://127.0.0.1:${port}/fleet`;
+    console.log(`Supervisor: ${url}`);
+    if (flags.open) void openSupervisor(url);
+  });
+}
+
+function cmdSupervise(positional, flags) {
+  if (positional.length || Object.keys(flags).some(key => !["port", "open"].includes(key))) {
+    throw new Error("Usage: openagi supervise [--port PORT] [--open]");
+  }
+  const url = `http://127.0.0.1:${lifecyclePort(flags)}/fleet`;
+  console.log(url);
+  return flags.open ? openSupervisor(url) : 0;
 }
 
 async function cmdChat(positional, flags) {
@@ -608,6 +706,11 @@ function printHelp() {
   console.log(`${c(BOLD, "openagi")} — proactive local agent · CLI
 
 ${c(BOLD, "Run the main (the brain — holds all integrations):")}
+  openagi install [--dry-run]  install a verified Linux bundle or Mac app
+  openagi upgrade [--dry-run]  replace this user's managed installation
+  openagi launch web [--open]  run the local daemon and optionally open /fleet
+  openagi launch desktop       open the installed native Mac app
+  openagi supervise [--open]   show or open /fleet on the local daemon
   openagi serve [--host HOST] [--port 43210]
 
 ${c(BOLD, "Use it (local, or a remote main):")}
@@ -624,6 +727,8 @@ ${c(BOLD, "Use it (local, or a remote main):")}
                               defaults to this device even when it is paired
   openagi migrate <openclaw|hermes> [--from D] [--dry-run]
                               import another agent's persona, memory + telegram
+  openagi coding import [--sources codex,claude] [--apply]
+                              preview local history; apply copies it to OpenAGI
   openagi purge-outcomes [--dry-run]
                               drop poisoned Jun 7-16 old-format outcome rows
                               from the snapshot (backs up first)
@@ -661,6 +766,38 @@ ${c(DIM, "Update exception: `openagi update` targets this device; pass --remote 
 
 async function cmdCoding(positional, flags) {
   const sub = positional[0];
+  if (sub === "import") {
+    if (positional.length !== 1 || (flags.apply && flags.dryRun) ||
+        Object.keys(flags).some(key => !["port", "json", "sources", "dryRun", "apply"].includes(key))) {
+      throw new Error("Usage: openagi coding import [--sources SOURCE,SOURCE] [--dry-run | --apply]");
+    }
+    const sources = flags.sources === undefined ? importSources : flags.sources.split(",").map(source => source.trim().toLowerCase());
+    if (sources.some(source => !importSources.includes(source))) {
+      throw new Error(`Select sources from: ${importSources.join(", ")}.`);
+    }
+    process.env.PORT = lifecyclePort(flags);
+    const target = resolveUpdateTarget();
+    const client = new CliClient(target, { timeoutMs: flags.apply ? 300_000 : 60_000 });
+    const result = await client.request("POST", "/coding/api/import/" + (flags.apply ? "run" : "preview"),
+      { sources: [...new Set(sources)], hostNodeId: "local" });
+    const report = flags.apply ? result.json?.job : result.json?.preview;
+    if (!result.ok || !report?.counts || (flags.apply && report.status !== "completed")) {
+      console.error(result.status === 401 ? "The local daemon requires its dashboard login; check OPENAGI_DATA_DIR."
+        : result.status === 0 ? "Could not reach the local daemon or the import timed out. Check the dashboard before retrying."
+          : `The local coding import did not complete (HTTP ${result.status}).`);
+      return 1;
+    }
+    // Avoid printing source paths, titles, IDs, or transcript snippets.
+    const keys = ["newChats", "updatedChats", "dedupedAliases", "historyOnly", "eventsAppended"];
+    const counts = Object.fromEntries(keys.filter(key => Number.isSafeInteger(report.counts[key]))
+      .map(key => [key, report.counts[key]]));
+    if (flags.json) console.log(JSON.stringify({ mode: flags.apply ? "import" : "preview", counts }));
+    else {
+      console.log(`${flags.apply ? "Imported" : "Preview"}: ${counts.newChats ?? 0} new and ${counts.updatedChats ?? 0} existing chat(s).`);
+      if (!flags.apply) console.log("To import the same selection, repeat with --apply.");
+    }
+    return 0;
+  }
   if (sub === "export") {
     const outDir = positional[1] || flags.out || flags.dir;
     if (!outDir) {
@@ -685,17 +822,23 @@ async function cmdCoding(positional, flags) {
       await store.close();
     }
   }
-  console.error(c(RED, "usage: openagi coding export <outDir>"));
+  console.error(c(RED, "usage: openagi coding export <outDir> | openagi coding import [--sources SOURCE,SOURCE] [--apply]"));
   return 1;
 }
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "install" || cmd === "upgrade") {
+    try { return cmdInstall(cmd, rest); }
+    catch (error) { console.error(c(RED, `error: ${error.message}`)); return 1; }
+  }
   const { flags, positional } = parseArgs(rest);
   if (!cmd || flags.help || cmd === "help") { printHelp(); return cmd ? 0 : 1; }
   try {
     switch (cmd) {
       case "serve": return await cmdServe(flags);
+      case "launch": return await cmdLaunch(positional, flags);
+      case "supervise": return cmdSupervise(positional, flags);
       case "chat": return await cmdChat(positional, flags);
       case "status": return await cmdStatus(flags);
       case "doctor": return await cmdDoctor(flags);

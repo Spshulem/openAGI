@@ -18,6 +18,7 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var openQuestionIDs: Set<String> = []
   /// The last scan's threads, for the Watching list under the questions.
   @Published private(set) var threads: [FleetThread] = []
+  @Published private(set) var migratedRecents: [String] = []
   /// The hub's decision brief for each open question, by question id.
   @Published private(set) var cardBriefs: [String: FleetCardBrief] = [:]
   @Published private(set) var activityEvents: [FleetActivityEvent] = []
@@ -2314,6 +2315,7 @@ final class FleetConsumer: ObservableObject {
     reconcileMergeWaits(state)
     reconcileQuestionItems(closed: oldQuestions.map(\.id).filter { !open.contains($0) })
     if threads != state.threads { threads = state.threads }
+    if migratedRecents != state.migratedRecents { migratedRecents = state.migratedRecents }
     if activityEvents != state.activityEvents { activityEvents = state.activityEvents }
     if nextTickAt != state.nextTickAt { nextTickAt = state.nextTickAt }
     if status != state.status { status = state.status }

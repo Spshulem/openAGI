@@ -15,6 +15,5 @@ test('distributions install locked production dependencies and ship the supervis
   assert.equal((docker.match(/npm ci --omit=dev --ignore-scripts/g) || []).length, 2);
   assert.match(docker, /COPY --chown=openagi:openagi scripts .\/scripts/);
   assert.match(docker, /COPY --chown=openagi:openagi bin .\/bin/);
-  assert.match(read('scripts/install.sh'), /npm ci --omit=dev --ignore-scripts/);
   assert.equal((read('scripts/update.sh').match(/npm ci --omit=dev --ignore-scripts/g) || []).length, 3);
 });

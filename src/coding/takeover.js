@@ -127,6 +127,30 @@ export function takeoverChat({
     };
   }
 
+  const workspace = chat.workspaceId
+    ? (store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null)
+    : null;
+  const { patch, provenance, nativeSessionId, resumeCommand } = planTakeoverBinding({ chat, workspace, isDirectory });
+  if (enableNode && directRunner && typeof directRunner.enableNode === "function") {
+    directRunner.enableNode(hostNodeId);
+  }
+  store.linkProvenance(chatId, provenance);
+  const updated = store.updateChat(chatId, patch);
+
+  return {
+    ok: true,
+    alreadyDirect: false,
+    chat: updated,
+    nativeSessionId,
+    resumeCommand
+  };
+}
+
+// Project the same binding for the live single-chat route and offline migration.
+// The caller must establish writer ownership before persisting the projection.
+export function planTakeoverBinding({ chat, workspace, isDirectory = DEFAULT_IS_DIRECTORY, transferredAt = nowIso() }) {
+  const { chatId } = chat;
+  const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
   if (chat.executionState !== "linked_live" && chat.executionState !== "verified_resumable") {
     throw new DirectRunnerError(
       "chat_not_eligible",
@@ -155,9 +179,6 @@ export function takeoverChat({
     );
   }
 
-  const workspace = chat.workspaceId
-    ? (store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null)
-    : null;
   const cwd = workspace?.cwd ?? chat.executionBinding?.cwd ?? chat.metadata?.cwd ?? null;
   const checkDir = typeof isDirectory === "function" ? isDirectory : DEFAULT_IS_DIRECTORY;
   if (!cwd || !checkDir(cwd)) {
@@ -166,10 +187,6 @@ export function takeoverChat({
       409,
       `Workspace directory does not exist on host: ${cwd ?? "(none)"}`
     );
-  }
-
-  if (enableNode && directRunner && typeof directRunner.enableNode === "function") {
-    directRunner.enableNode(hostNodeId);
   }
 
   const oldExternalRef = chat.executionBinding?.externalRef
@@ -185,14 +202,14 @@ export function takeoverChat({
   const modeId = chat.executionBinding?.modeId ?? chat.metadata?.modeId ?? null;
   const resumeCommand = resumeCommandFor(provider, nativeSessionId);
 
-  store.linkProvenance(chatId, {
+  const provenance = {
     sourceKind: provider,
     hostNodeId,
     externalId: nativeSessionId,
     role: "native_resume_handle"
-  });
+  };
 
-  const updated = store.updateChat(chatId, {
+  const patch = {
     executionState: "direct_owned",
     historyOnlyReason: null,
     provider,
@@ -210,22 +227,15 @@ export function takeoverChat({
       resumeCommand,
       transferredFrom,
       transferredExternalRef: oldExternalRef,
-      transferredAt: nowIso()
+      transferredAt
     },
     metadata: {
       ...(chat.metadata ?? {}),
       nativeSessionId,
       resumeCommand
     }
-  });
-
-  return {
-    ok: true,
-    alreadyDirect: false,
-    chat: updated,
-    nativeSessionId,
-    resumeCommand
   };
+  return { patch, provenance, nativeSessionId, resumeCommand };
 }
 
 function isPaseoOriginatedChat(chat) {

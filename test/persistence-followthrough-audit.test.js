@@ -487,7 +487,7 @@ test("FleetSupervisor post-delivery followThroughWatch posts verified blocker to
             excluded: null,
             lastActivityAt: currentAgentAt,
             lastUserAt: "2026-11-22T17:11:09Z",
-            lastUserText: "Submit BB Recorder 0.4.1 for review",
+            lastUserText: "Submit BB Recorder 0.4.1 for App Store Review",
             lastAgentAt: currentAgentAt,
             lastAgentText: currentAgentText,
             lastAgentFull: currentAgentText,

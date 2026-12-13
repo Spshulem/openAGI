@@ -5,6 +5,8 @@ import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
 import { parsePrRef, prRefKey, redactSecrets } from "../contracts.js";
 import { classifyErrorText, isWorkerFailure } from "../errors.js";
+import { isServiceTurn, isTrivialFollowup } from "../goal-contract.js";
+import { cleanCodexUserText, userInputKind } from "./codex.js";
 import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
 
 export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
@@ -331,6 +333,53 @@ export function isPaseoThreadTransferred(thread, refs) {
   return false;
 }
 
+function ownerText(raw, { includeReplies = false } = {}) {
+  let text = String(raw ?? "").trim();
+  if (text.startsWith("Context from earlier turns in this chat.")) {
+    const marker = "Current user message follows:";
+    const at = text.lastIndexOf(marker);
+    if (at < 0) return "";
+    text = text.slice(at + marker.length).trim();
+  }
+  // Desktop context can precede the owner's text. Strip only the leading
+  // context blocks before checking for service messages or card replies.
+  const contextBlock = /^<(environment_context|in-app-browser-context)\b[^>]*>[\s\S]*?<\/\1>\s*/i;
+  while (contextBlock.test(text)) text = text.replace(contextBlock, "");
+  if (isSystemPreambleUserMessage(text) || isServiceTurn(text)) return "";
+  const kind = userInputKind(text);
+  if (kind === "reply" && includeReplies) {
+    try {
+      const answers = JSON.parse(text.slice(text.indexOf(">") + 1, text.lastIndexOf("<")))
+        .map(row => row?.answer).filter(value => typeof value === "string" && value.trim());
+      return answers.length ? "Answers to your questions: " + redactSecrets(answers.join("\n")) : "";
+    } catch { return ""; }
+  }
+  if (kind !== "owner") return "";
+  const clean = cleanCodexUserText(text);
+  return isServiceTurn(clean) ? "" : clean;
+}
+
+function originalAssignment(event) {
+  const text = ownerText(event.text);
+  return isTrivialFollowup(text) ? "" : redactSecrets(text).slice(0, 4000);
+}
+
+export async function recoverOwnerHistory(store, thread) {
+  const events = await store.readScopeHistory(thread.id, thread.meta.scopeThroughSeq);
+  if (!events) return false;
+  const turns = [];
+  let initial = "";
+  for (const event of events) {
+    if (!initial) initial = originalAssignment(event);
+    const text = ownerText(event.text, { includeReplies: true });
+    if (text) turns.push({ role: "user", text: redactSecrets(text), at: event.ts ?? event.at });
+  }
+  if (!initial) return false;
+  Object.assign(thread.meta, { initialOwnerPrompt: initial, ownerHistoryTruncated: false,
+    ownerHistoryRecovered: true, ownerScopeTurns: turns });
+  return true;
+}
+
 export function listCodingFleetThreads(
   codingStore,
   { includeArchived = false, activeTurnChatIds = new Set() } = {}
@@ -396,9 +445,14 @@ export function listCodingFleetThreads(
     let terminalError = null;
     const recentTexts = [];
     const assistantTexts = [];
+    let ownerHistoryTruncated = false;
+    let serviceTurnSeen = false;
+    const ownerScopeTurns = [];
 
     try {
-      const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
+      const page = codingStore.readEvents?.(chat.chatId, { limit: 30 });
+      const tail = page?.events ?? [];
+      ownerHistoryTruncated = page?.hasMore === true;
       for (const ev of tail) {
         // A provider handoff keeps the original transcript. Never charge the
         // new provider with a previous runner's terminal error or nudge on it.
@@ -410,7 +464,8 @@ export function listCodingFleetThreads(
           continue;
         }
         if (ev?.type === "error" && ev.text) {
-          terminalError = { text: ev.text, at: ev.ts ?? ev.at };
+          terminalError = { text: ev.text, at: ev.ts ?? ev.at,
+            rejectedSeq: ev.executedBy === "openagi:direct-auth" ? ev.seq : null };
           continue;
         }
         if (!ev || ev.type !== "message" || !ev.text) continue;
@@ -418,8 +473,14 @@ export function listCodingFleetThreads(
           terminalError = ev.role === "assistant" && isWorkerFailure(ev.text)
             ? { text: ev.text, at: ev.ts ?? ev.at } : null;
         }
+        if (ev.role === "user" && isServiceTurn(ev.text)) serviceTurnSeen = true;
         if (ev.role === "user" && isSystemPreambleUserMessage(ev.text)) continue;
-        const cleanText = cleanTranscriptMessageText(ev.text);
+        // The display formatter unwraps agent notifications. Don't let it
+        // silently turn a notification without a title into an owner order.
+        const display = cleanTranscriptMessageText(ev.text);
+        const owner = ev.role === "user" ? ownerText(ev.text, { includeReplies: true }) : "";
+        if (owner) ownerScopeTurns.push({ role: "user", text: redactSecrets(owner), at: ev.ts ?? ev.at });
+        const cleanText = ev.role !== "user" ? display : owner || (isServiceTurn(display) ? display : "");
         if (!cleanText) continue;
         if (ev.role === "user" && isSystemPreambleUserMessage(cleanText)) continue;
         recentTexts.push(cleanText);
@@ -482,6 +543,7 @@ export function listCodingFleetThreads(
     // Surface the failure on the single owned chat, never the transferred copy.
     const error = !isRunning && !chat.archivedAt && chat.status !== "closed" && terminalError
       ? { ...(classifyErrorText(terminalError.text, new Date(terminalError.at)) ?? { kind: "other" }),
+          ...(terminalError.rejectedSeq ? { rejectedSeq: terminalError.rejectedSeq } : {}),
           at: terminalError.at, text: redactSecrets(terminalError.text).slice(0, 800) }
       : null;
 
@@ -509,6 +571,8 @@ export function listCodingFleetThreads(
       lastAgentAt,
       lastActivityAt,
       meta: {
+        ownerHistoryTruncated, serviceTurnSeen, ownerScopeTurns, scopeThroughSeq: chat.lastSeq,
+        initialOwnerPrompt: codingStore.firstOwnerPrompt?.(chat.chatId, originalAssignment) || undefined,
         transferredFrom: chat.executionBinding?.transferredFrom ?? null,
         transferredAt: chat.executionBinding?.transferredAt ?? null,
         chatId: chat.chatId,

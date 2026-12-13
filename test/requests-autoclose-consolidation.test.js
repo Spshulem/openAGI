@@ -116,7 +116,7 @@ test("Project inference uses organization.projectAliases + matchers + aliases wi
   assert.equal(ledger.byProject.at(-1).id, "general", "General sorts last in byProject");
 });
 
-test("Auto-closure covers terminalPrs, Active Work, direct shipped replies, completed threads, broadened info queries, polite-offer exclusion, resolved questions, stale/superseded, and manual reopen override", () => {
+test("Only in-scope evidence, an informational answer, or the owner closes a request", () => {
   const now = Date.parse("2026-12-10T18:00:00.000Z");
 
   const messages = [
@@ -130,13 +130,13 @@ test("Auto-closure covers terminalPrs, Active Work, direct shipped replies, comp
 
     // 3. Direct shipped/completed reply (non-running thread) -> auto_shipped
     { id: "u_shipped", role: "user", createdAt: "2026-12-09T12:00:00.000Z", content: "Close out the stale DNS CNAME entries on staging" },
-    { id: "a_shipped", role: "assistant", createdAt: "2026-12-09T12:01:00.000Z", metadata: { replyToMessageId: "u_shipped" }, content: "All set — updated and verified the staging DNS entries." },
+    { id: "a_shipped", role: "assistant", createdAt: "2026-12-09T12:01:00.000Z", metadata: { replyToMessageId: "u_shipped" }, content: "All set — updated and verified the staging DNS entries. DNS readback returned the new staging record and no stale aliases." },
 
     // 4. Negated completion reply ("not merged yet") -> MUST stay moving_forward!
     { id: "u_not_shipped", role: "user", createdAt: "2026-12-09T12:30:00.000Z", content: "Verify the webhook retry backoff rollout on production" },
     { id: "a_not_shipped", role: "assistant", createdAt: "2026-12-09T12:31:00.000Z", metadata: { replyToMessageId: "u_not_shipped" }, content: "Not merged yet — waiting on staging soak tests." },
 
-    // 5. Linked thread done/completed/archived -> auto_thread_done
+    // 5. A completed thread alone is not acceptance
     { id: "u_th_done", role: "user", createdAt: "2026-12-09T13:00:00.000Z", content: "Clean up sidebar icons in paseo:s1.icons_done" },
     { id: "a_th_done", role: "assistant", createdAt: "2026-12-09T13:01:00.000Z", metadata: { replyToMessageId: "u_th_done" }, content: "Tracked on paseo:s1.icons_done." },
 
@@ -158,15 +158,15 @@ test("Auto-closure covers terminalPrs, Active Work, direct shipped replies, comp
     { id: "u_res_q", role: "user", createdAt: "2026-12-09T16:00:00.000Z", content: "Push paseo:s1.resolved_q forward on the OAuth callback" },
     { id: "a_res_q", role: "assistant", createdAt: "2026-12-09T16:01:00.000Z", metadata: { replyToMessageId: "u_res_q" }, content: "Waiting on you to approve the OAuth redirect URI in paseo:s1.resolved_q." },
 
-    // 9. Stale readyToVerify (>72h old, idle thread, no open PR) -> auto_verified_stale
+    // 9. Idle work stays open until verified
     { id: "u_stale", role: "user", createdAt: "2026-12-05T10:00:00.000Z", content: "Tidy up legacy cron logs in paseo:s1.stale_idle" },
     { id: "a_stale", role: "assistant", createdAt: "2026-12-05T10:01:00.000Z", metadata: { replyToMessageId: "u_stale" }, content: "Sent to paseo:s1.stale_idle." },
 
-    // 10. Older moving_forward superseded by newer completed turn on same threadKey (>48h apart so not consolidated) -> auto_superseded
+    // 10. A later result in the same chat does not substitute for verifying a separate request
     { id: "u_sup_old", role: "user", createdAt: "2026-12-05T12:00:00.000Z", content: "Check the nightly backfill job in paseo:s1.sup_thread" },
     { id: "a_sup_old", role: "assistant", createdAt: "2026-12-05T12:01:00.000Z", metadata: { replyToMessageId: "u_sup_old" }, content: "Handed off to paseo:s1.sup_thread." },
     { id: "u_sup_new", role: "user", createdAt: "2026-12-09T17:00:00.000Z", content: "Finalize the nightly backfill job in paseo:s1.sup_thread" },
-    { id: "a_sup_new", role: "assistant", createdAt: "2026-12-09T17:01:00.000Z", metadata: { replyToMessageId: "u_sup_new" }, content: "All set — paseo:s1.sup_thread is updated and verified." }
+    { id: "a_sup_new", role: "assistant", createdAt: "2026-12-09T17:01:00.000Z", metadata: { replyToMessageId: "u_sup_new" }, content: "All set — verified the nightly backfill job by checking its output. The nightly backfill job returned no missing rows." }
   ];
 
   const state = {
@@ -226,11 +226,11 @@ test("Auto-closure covers terminalPrs, Active Work, direct shipped replies, comp
   assert.equal(byMsg("u_not_shipped").stage, "moving_forward");
   assert.equal(byMsg("u_not_shipped").closedBy, null);
 
-  assert.equal(byMsg("u_th_done").stage, "done");
-  assert.equal(byMsg("u_th_done").closedBy, "auto_thread_done");
+  assert.equal(byMsg("u_th_done").stage, "moving_forward");
+  assert.equal(byMsg("u_th_done").closedBy, null);
 
   assert.equal(byMsg("u_q1").stage, "done");
-  assert.equal(byMsg("u_q1").closedBy, "auto_shipped"); // "landed" confirms shipped!
+  assert.equal(byMsg("u_q1").closedBy, "auto_answered");
   assert.equal(byMsg("u_q2").stage, "done");
   assert.equal(byMsg("u_q2").closedBy, "auto_answered");
   assert.equal(byMsg("u_q3").stage, "done");
@@ -242,15 +242,15 @@ test("Auto-closure covers terminalPrs, Active Work, direct shipped replies, comp
   assert.equal(byMsg("u_res_q").stage, "moving_forward", "resolved #needs-you question clears waiting_on_you");
   assert.equal(byMsg("u_res_q").questionId, null);
 
-  assert.equal(byMsg("u_stale").stage, "done");
-  assert.equal(byMsg("u_stale").closedBy, "auto_verified_stale");
+  assert.equal(byMsg("u_stale").stage, "moving_forward");
+  assert.equal(byMsg("u_stale").closedBy, null);
 
-  assert.equal(byMsg("u_sup_old").stage, "done");
-  assert.equal(byMsg("u_sup_old").closedBy, "auto_superseded");
+  assert.equal(byMsg("u_sup_old").stage, "moving_forward");
+  assert.equal(byMsg("u_sup_old").closedBy, null);
   assert.equal(byMsg("u_sup_new").stage, "done");
   assert.equal(byMsg("u_sup_new").closedBy, "auto_shipped");
 
-  assert.ok(ledger.counts.autoClosed >= 9);
+  assert.equal(ledger.counts.autoClosed, 8);
 
   // Manual reopen override MUST beat every auto-closure rule!
   const termId = byMsg("u_term").id;
@@ -319,7 +319,7 @@ test("Back-to-back follow-up consolidation folds living request threads, resolve
     { id: "a_burst_1", role: "assistant", createdAt: "2026-12-10T15:01:00.000Z", metadata: { replyToMessageId: "u_burst_1" }, content: "Looking at dark mode contrast tokens now." },
 
     { id: "u_burst_2", role: "user", createdAt: "2026-12-10T15:25:00.000Z", content: "Also bump the openAGI card badge border opacity so it pops" },
-    { id: "a_burst_2", role: "assistant", createdAt: "2026-12-10T15:26:00.000Z", metadata: { replyToMessageId: "u_burst_2" }, content: "All set — updated and verified both dark mode contrast and badge borders." }
+    { id: "a_burst_2", role: "assistant", createdAt: "2026-12-10T15:26:00.000Z", metadata: { replyToMessageId: "u_burst_2" }, content: "All set — verified dark mode contrast and badge border opacity. The dark mode contrast and badge border opacity checks passed." }
   ];
 
   const ledger = buildOwnerRequestsLedger({ messages, state, now });
@@ -366,7 +366,7 @@ test("Back-to-back follow-up consolidation folds living request threads, resolve
   assert.equal(loopitAfter.statusReason, "Closed via child ID");
 });
 
-test("Routes share supervisor.requestsLedger, pass includeDone:true to getActiveWork, emit requests-updated, and Supervisor tools fleet_requests & fleet_update_request work end-to-end", async (t) => {
+test("Routes share supervisor.requestsLedger, find owners of completed work, emit requests-updated, and Supervisor tools fleet_requests & fleet_update_request work end-to-end", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-req-tools-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -394,13 +394,13 @@ test("Routes share supervisor.requestsLedger, pass includeDone:true to getActive
     return origEmit(evt, payload);
   };
 
-  let activeWorkOpts = null;
-  sup.getActiveWork = async (opts) => {
-    activeWorkOpts = opts;
-    return { items: [] };
-  };
-
-  // Route uses shared supervisor.requestsLedger, passes includeDone:true & limit:200, and emits requests-updated
+  // An owner must remain identifiable even after they finish the work.
+  const tracked = sup.activeWork.trackWork({
+    project: "Brex", kind: "standing", goal: messages[0].content, originalAsk: messages[0].content,
+    threadKey: "coding:export-worker"
+  });
+  await sup.activeWork.actOnWork(tracked.item.id, { op: "confirm_done" });
+  assert.equal(sup.getActiveWork().items.length, 0);
   const route = createFleetRoute({
     supervisor: sup,
     dataDir: dir,
@@ -408,7 +408,7 @@ test("Routes share supervisor.requestsLedger, pass includeDone:true to getActive
   });
   const getRes = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests?project=Brex"), async () => ({}));
   assert.equal(getRes.status, 200);
-  assert.deepEqual(activeWorkOpts, { includeDone: true, limit: 200 });
+  assert.equal(getRes.body.items[0].threadKey, "coding:export-worker");
   assert.equal(getRes.body.items.length, 1);
   assert.equal(getRes.body.items[0].project, "Brex");
 

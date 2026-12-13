@@ -1813,6 +1813,63 @@ export class CodingStore {
     return { name: safeName, path: target, bytes: Buffer.byteLength(payload, "utf8") };
   }
 
+  // A fleet scan normally reads just the latest events. Find the original
+  // assignment separately, without parsing a multi-megabyte transcript on
+  // every tick. Only cache a confirmed match in the append-only prefix.
+  firstOwnerPrompt(chatId, select) {
+    const file = this._chatEventsPath(chatId);
+    this.ownerPrompts ??= new Map();
+    let fd;
+    try {
+      const { ino, size, mtimeMs } = fs.statSync(file);
+      const cached = this.ownerPrompts.get(chatId);
+      if (cached?.ino === ino && cached.select === select &&
+          (cached.prompt && size > cached.size || size === cached.size && mtimeMs === cached.mtimeMs)) return cached.prompt;
+      fd = fs.openSync(file, "r");
+      const buf = Buffer.allocUnsafe(Math.min(size, 128 * 1024));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const lines = buf.subarray(0, n).toString("utf8").split("\n");
+      if (n < size) lines.pop();
+      let prompt = "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type !== "message" || event.role !== "user") continue;
+        prompt = select(event);
+        if (prompt) break;
+      }
+      if (this.ownerPrompts.size >= 5000) this.ownerPrompts.delete(this.ownerPrompts.keys().next().value);
+      this.ownerPrompts.set(chatId, { ino, size, mtimeMs, select, prompt });
+      return prompt;
+    } catch {
+      return "";
+    } finally {
+      if (fd != null) fs.closeSync(fd);
+    }
+  }
+
+  // Cold-path contract repair only. Never clear an owner hold from a
+  // partial, rewritten or concurrently growing history.
+  async readScopeHistory(chatId, lastSeq) {
+    const file = this._chatEventsPath(chatId);
+    try {
+      const before = await fs.promises.stat(file);
+      if (before.size > 12 * 1024 * 1024 || !Number.isSafeInteger(lastSeq)) return null;
+      const lines = (await fs.promises.readFile(file, "utf8")).trimEnd().split("\n");
+      if (lines.length !== lastSeq) return null;
+      const users = [];
+      for (let i = 0; i < lines.length; i++) {
+        const event = JSON.parse(lines[i]);
+        if (event.seq !== i + 1) return null;
+        if (event.type === "message" && event.role === "user") users.push(event);
+        if (i % 256 === 255) await new Promise(resolve => setImmediate(resolve));
+      }
+      const after = await fs.promises.stat(file);
+      return before.ino === after.ino && before.mtimeMs === after.mtimeMs && before.size === after.size
+        && this.getChat(chatId)?.lastSeq === lastSeq ? users : null;
+    } catch { return null; }
+  }
+
   readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
     return CodingStore.readEventPage(this._chatEventsPath(chatId), { beforeSeq, afterSeq, limit });
   }

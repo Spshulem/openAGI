@@ -249,6 +249,7 @@ struct ChatConversationView: View {
     // The queue tray: folded to one line, or open (and then capped, so it
     // never pushes the conversation and the composer off screen). Nil: the
     // default for its length (open for one or two, folded for more).
+    @State private var parallelQueueOpen = false
     @State private var queueOpen: Bool?
     @State private var queueContentHeight: CGFloat = 0
     @ScaledMetric(relativeTo: .footnote) private var queueMaxHeight: CGFloat = 200
@@ -381,7 +382,11 @@ struct ChatConversationView: View {
             onComposerFocusChanged(focused)
         }
         .task(id: conversation.identity) { await conversation.resume() }
-        .onDisappear { dictation.stop(); stopVoice() }
+        .onDisappear {
+            if dictation.isListening { conversation.saveComposerState() }
+            dictation.stop()
+            stopVoice()
+        }
         .onChange(of: conversation.identity) { _, _ in dictation.stop(); stopVoice() }
         // "This" means the card on screen now, not the one voice started on.
         .onChange(of: conversation.focusedCardID) { _, _ in voice?.setFocus(voiceFocus) }
@@ -398,7 +403,11 @@ struct ChatConversationView: View {
             // Catching up on return (and pausing while away) is app-wide, for
             // every open chat: see ConversationLibrary.resumeOpenChats.
             // Voice never listens in the background.
-            if phase != .active { dictation.stop(); stopVoice() }
+            if phase == .background || (phase == .inactive && dictation.isListening) {
+                if dictation.isListening { conversation.saveComposerState() }
+                dictation.stop()
+            }
+            if phase != .active { stopVoice() }
         }
     }
 
@@ -888,6 +897,7 @@ struct ChatConversationView: View {
                     )
                 }
             }
+            if !conversation.hubParallelRunning.isEmpty { parallelQueueTray }
             if !conversation.queuedSubmissions.isEmpty { queuedSubmissionsTray }
             if !conversation.draftAttachments.isEmpty { attachmentStrip }
             if isPreparingImages { ProgressView("Preparing images…").font(.caption) }
@@ -906,9 +916,11 @@ struct ChatConversationView: View {
     private var supervisorPulse: SupervisorChatPulseBar? {
         guard conversation.thread == .supervisor, !conversation.isReadOnly else { return nil }
         let waiting = pendingPulseApprovals.count
-        let working = workingDispatchedAgentsCount
-        guard waiting > 0 || working > 0 else { return nil }
+        let entries = dispatchedAgentEntries
+        let working = workingDispatchedAgentsCount(entries)
+        guard waiting > 0 || !entries.isEmpty else { return nil }
         return SupervisorChatPulseBar(waitingCount: waiting, workingAgentsCount: working,
+                                      dispatchedAgentCount: entries.count,
                                       onTapWaiting: { showingWaitingPulseSheet = true },
                                       onTapAgents: { showingAgentsPulseSheet = true })
     }
@@ -1021,15 +1033,22 @@ struct ChatConversationView: View {
 
     private var dictationButton: some View {
         Button {
-            if dictation.isListening || dictation.isStarting { dictation.stop() }
+            if dictation.isListening || dictation.isStarting { dictation.finish() }
             else {
                 composerFocused = false
                 stopVoice()
-                Task { await dictation.start(draft: conversation.draft) { text in conversation.draft = text } }
+                conversation.saveComposerState()
+                Task {
+                    await dictation.start(draft: conversation.draft, currentDraft: { conversation.draft },
+                                          checkpoint: { conversation.saveComposerState() }) { text in
+                        conversation.draft = text
+                    }
+                }
             }
         } label: { composerIcon(dictation.isListening ? "stop.fill" : "mic") }
         .accessibilityLabel(dictation.isListening || dictation.isStarting ? "Stop dictation" : "Dictate message")
-        .accessibilityValue(dictation.isListening ? "Listening" : "")
+        .disabled(dictation.isFinishing)
+        .accessibilityValue(dictation.isFinishing ? "Finishing" : dictation.isListening ? "Listening" : "")
         .accessibilityHint("Dictation appears in the message field. Review it before sending.")
         .accessibilityIdentifier("chat-dictation")
     }
@@ -1113,6 +1132,14 @@ struct ChatConversationView: View {
             .accessibilityHint(open ? "Folds the queue" : "Shows each queued message")
             .accessibilityIdentifier("chat-queue-toggle")
             if open {
+                if items.filter({ conversation.canRunQueuedInParallel(id: $0.id) }).count > 1 {
+                    Button("Run all in parallel", systemImage: "arrow.triangle.branch") {
+                        Task { await conversation.runAllQueuedInParallel() }
+                    }
+                    .font(.footnote)
+                    .disabled(!conversation.parallelRequests.isEmpty || editing)
+                    .accessibilityIdentifier("chat-queue-run-all-parallel")
+                }
                 if let running = conversation.hubRunning, running.mine != true {
                     Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
                         .font(.footnote)
@@ -1141,6 +1168,57 @@ struct ChatConversationView: View {
         .padding(.horizontal, 14)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-queue")
+    }
+
+    private var parallelQueueTray: some View {
+        DisclosureGroup(isExpanded: $parallelQueueOpen) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(conversation.hubParallelRunning) { item in
+                        let outcome = conversation.parallelStopOutcomes[item.requestId]
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.text)
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(3)
+                                if let outcome {
+                                    Text(parallelStopLabel(outcome))
+                                        .font(.caption)
+                                        .foregroundStyle(outcome.settlesNext ? Theme.muted : Theme.caution)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("Stop") {
+                                Task { await conversation.stopParallelTurn(requestID: item.requestId) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(conversation.parallelRequests.contains(item.requestId) || outcome?.settlesNext == true)
+                            .accessibilityLabel("Stop parallel reply")
+                            .accessibilityIdentifier("chat-parallel-stop")
+                        }
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: 112)
+        } label: {
+            Label("Running in parallel (\(conversation.hubParallelRunning.count))", systemImage: "arrow.triangle.branch")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Theme.live)
+                .frame(minHeight: 34)
+        }
+        .padding(.horizontal, 14)
+        .accessibilityIdentifier("chat-parallel-queue")
+    }
+
+    private func parallelStopLabel(_ outcome: TurnInterruptOutcome) -> String {
+        switch outcome {
+        case .stopping: return "Stopping after the current action"
+        case .finished, .nothingRunning: return "Already finished"
+        case .interrupted: return "Stopped"
+        case .notFound, .unsupported, .unreachable: return "Couldn't confirm stop"
+        }
     }
 
     private func queuedRow(_ item: QueuedChatSubmission, position: Int, of total: Int) -> some View {
@@ -1175,7 +1253,7 @@ struct ChatConversationView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(Theme.live)
                 .buttonStyle(.plain)
-                .disabled(conversation.editingQueuedID != nil || item.origin?.heldBy != nil)
+                .disabled(conversation.editingQueuedID != nil || item.origin?.heldBy != nil || conversation.parallelRequests.contains(item.requestID))
                 .accessibilityLabel("Edit queued message")
                 .accessibilityIdentifier("chat-queued-edit")
                 Button {
@@ -1199,7 +1277,7 @@ struct ChatConversationView: View {
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(item.origin?.heldBy != nil)
+                .disabled(item.origin?.heldBy != nil || conversation.parallelRequests.contains(item.requestID))
                 .accessibilityLabel("Remove queued message")
                 .accessibilityIdentifier("chat-queued-remove")
             }
@@ -1224,6 +1302,21 @@ struct ChatConversationView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("chat-queued-error")
                 }
+            }
+            if conversation.canRunQueuedInParallel(id: item.id) || conversation.parallelRequests.contains(item.requestID) {
+                Button {
+                    Task { await conversation.runQueuedInParallel(id: item.id) }
+                } label: {
+                    Label(conversation.parallelRequests.contains(item.requestID) ? "Starting…" : "Run in parallel",
+                          systemImage: "arrow.triangle.branch")
+                        .font(.footnote)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.live)
+                .disabled(!conversation.canRunQueuedInParallel(id: item.id))
+                .accessibilityHint("Keeps the primary reply running.")
+                .accessibilityIdentifier("chat-queued-parallel")
             }
             if let state = item.sendNow {
                 Text(state.label)
@@ -1456,7 +1549,7 @@ struct ChatConversationView: View {
     }
 
     private var canSend: Bool {
-        conversation.canSubmitDraft && !isPreparingImages
+        conversation.canSubmitDraft && !isPreparingImages && !dictation.isFinishing
     }
 
     // MARK: - Supervisor Chat Pulse & Dispatched Agents
@@ -1478,8 +1571,8 @@ struct ChatConversationView: View {
         return SupervisorChatPulseParser.dispatchedAgents(in: messages)
     }
 
-    private var workingDispatchedAgentsCount: Int {
-        dispatchedAgentEntries.reduce(0) { count, entry in
+    private func workingDispatchedAgentsCount(_ entries: [DispatchedAgentEntry]) -> Int {
+        entries.reduce(0) { count, entry in
             let presentation = DispatchedAgentPresentation.resolve(
                 ref: entry.ref,
                 threads: liveFleetThreads,

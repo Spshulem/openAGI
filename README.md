@@ -30,8 +30,7 @@ install paths, and labels shipped, historical, and planned behavior.
 The latest release publishes the Mac DMG, Windows x64 ZIP, and Linux x64/arm64
 bundles with Node included, plus SHA-256 checksums. See [download availability
 and launch instructions](docs/INSTALL.md#downloads) and the [release page](https://github.com/Spshulem/openAGI/releases/latest).
-Source ZIP/archive links above track `main`; each GitHub release also offers its
-exact source under **Assets → Source code**.
+Each GitHub release also offers its exact source under **Assets → Source code**.
 
 ## Your first five minutes
 
@@ -60,14 +59,18 @@ Windows PowerShell users can use `npm.cmd ci --ignore-scripts` and
 `npm.cmd run serve`. Source/portable users should relaunch after setup asks for
 a restart. See [all install paths, Docker, updates, and troubleshooting](docs/INSTALL.md).
 
-For Debian-family Linux or a compatible Raspberry Pi, inspect and run the
-shell installer:
+On Linux x64 or arm64 (including a 64-bit Raspberry Pi), install and run
+the verified release as your current user:
 
 ```sh
-curl -fL https://openagi.sh/install.sh -o install-openagi.sh
+curl -q -fsSL --proto '=https' https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh -o install-openagi.sh
 less install-openagi.sh
-sh install-openagi.sh
+sh install-openagi.sh install --mode portable --launch web
 ```
+
+For a Linux user service, use `--launch service`. On an Apple Silicon Mac,
+use `--mode mac --launch desktop` to verify and open the signed app.
+See [the shell installer and upgrade steps](docs/INSTALL.md#shell-installer-linux-and-macos).
 
 ## What you can do
 
@@ -93,6 +96,11 @@ Supervisor brings supported coding sessions into one view on the Mac, web
 dashboard and paired phones. See what is running, waiting on CI, blocked, or
 waiting for your decision, with the thread and PR behind each item. It reads
 verification evidence rather than treating an agent's "done" as a passing check.
+
+Open **http://127.0.0.1:43210/fleet** on the machine running OpenAGI. Use
+**Observe** and **Scan now** to supervise existing sessions. For searchable
+history, [preview and import it](docs/INSTALL.md#use-the-coding-sessions-you-already-have)
+into the local OpenAGI store.
 
 - **Keep approvals visible.** Review open questions, inspect the affected
   thread, and answer through a supported route or open the coding app.
@@ -161,7 +169,7 @@ claim universal hardware support.
 
 - [Install, downloads, updates, and troubleshooting](docs/INSTALL.md)
 - [Guided first-use flows](docs/GETTING_STARTED.md)
-- [Coding Agents](docs/setup/coding-supervisor.md) and [Fleet supervisor](docs/setup/fleet-supervisor.md)
+- [Coding Agents](docs/setup/coding-supervisor.md), [Fleet supervisor](docs/setup/fleet-supervisor.md), and [dashboard plugins](docs/dashboard-plugins.md)
 - [Computer Use readiness](docs/setup/computer-use-readiness.md) and [optional backend](docs/setup/open-computer-use.md)
 - [Mobile setup](mobile/README.md) and [mobile feature surface](mobile/FEATURES.md)
 - [Recover a paired Mac node](docs/setup/node-reconnect.md)

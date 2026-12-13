@@ -342,7 +342,7 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
 // Antigravity server ({ address } and its csrf token) agentapi talks to.
 // onModelCall({ stage, ok, model }): told of each model request a delivery
 // makes itself (the SendMessage relay's claude -p), for the usage meter.
-export function createExecutor({ config, run, paseoDelivery = deliverPaseo, workbenchDelivery = deliverWorkbench, codingDelivery = null, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
+export function createExecutor({ config, run, paseoDelivery = deliverPaseo, workbenchDelivery = deliverWorkbench, codingDelivery = null, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null, actionHold = null } = {}) {
   const runner = run ?? runCommand;
   // An injected run (tests, dry harnesses) also serves the background routes.
   const background = spawnBackground ?? (run ? run : spawnWithTail);
@@ -752,11 +752,13 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
 
   // typedOnly: a risky ask's owner answer, which only ever goes typed into
   // the app; a block there returns as is, never by a background route.
-  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null } = {}) {
+  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null, originThreadKey = null, prRef = null } = {}) {
     const blocked = (detail) => {
       if (actionId) journal(actionId, { status: "blocked", detail });
       return { status: "blocked", route: ROUTES.includes(route) ? route : null, detail, actionId };
     };
+    const hold = actionHold?.({ thread, originThreadKey, prRef });
+    if (hold) return blocked(hold);
     const reason = checkPreconditions(thread, route, message, config, Boolean(fallbackFrom), playbook);
     // Only the app can queue a message behind a Conductor chat's background
     // tasks: a relay or resume would deliver it now.
@@ -847,7 +849,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
       }
       if (!fallback) return result;
       const via = typeof fallback === "object" ? fallback : { route: fallback, live: thread.live };
-      return deliver({ thread: { ...thread, live: via.live }, message, route: via.route, actionId: result.actionId ?? actionId, playbook, spentMs, deadlineAt, fallbackFrom: result.detail });
+      return deliver({ thread: { ...thread, live: via.live }, message, route: via.route, actionId: result.actionId ?? actionId, playbook, spentMs, deadlineAt, fallbackFrom: result.detail, originThreadKey, prRef });
     }
     // A remote caller (deadlineAt) reports failure at its deadline: nothing
     // starts after it, and a relay gets only what is left, less the trip back

@@ -147,3 +147,55 @@ test("large portfolios deliver complete records without clipping, duplicates, or
   assert.equal((await read({ questionId: "q69" })).originalMessage, projects[69].openQuestions[0].originalMessage);
   assert.ok((await read({ questionId: "gone" })).error);
 });
+
+test("a newer, unrelated DECISION CONTEXT does not replace the original decision contract", () => {
+  const source = [
+    "DECISION CONTEXT", "Goal: Keep reporting available during imports.",
+    "Verified: The staging import finished twice.",
+    "Blocked: Waiting for the owner's window preference.",
+    "Decision: Which import window should we choose?",
+    "Options:", "- Monday — Billing stays open on Friday.", "- Friday — Reconciliation waits until Monday.",
+    "Recommendation: Monday, because it preserves Friday billing.",
+    "",
+    "Evidence: https://ops.example.test/reports/import-check"
+  ].join("\n");
+  const key = "coding:imports";
+  const q = {
+    id: "fq_imports", threadKey: key, kind: "agent-ask", status: "open",
+    title: "Import window", agentAskedAt: "2026-12-11T10:00:00Z",
+    originalMessage: source, body: "Which import window should we choose?", options: ["Monday", "Friday"]
+  };
+  const newer = {
+    key, title: "Imports", lastAgentAt: "2026-12-11T11:00:00Z",
+    lastAgentFull: "DECISION CONTEXT\nGoal: Replace notifications.\nDecision: Should we use SMS?\nOptions:\n- SMS\n- Email\nRecommendation: SMS"
+  };
+  const card = buildSupervisorCard(q, { threadsByKey: new Map([[key, newer]]) });
+  assert.equal(card.originalMessage, source);
+  assert.match(card.decisionView.decision.question, /import window/);
+  assert.deepEqual(card.decisionView.decision.options.map(o => o.label), ["Monday", "Friday"]);
+  assert.match(card.decisionContext.recommendation, /preserves Friday billing/);
+  assert.match(JSON.stringify(card.decisionView.evidence), /import-check/);
+  assert.doesNotMatch(JSON.stringify(card.decisionView), /SMS|notifications/);
+});
+
+test("brief source lookup returns the full options and evidence behind a preview", async () => {
+  const explanation = "Retains the data while the finance team validates its reporting. ".repeat(3);
+  const evidence = [1, 2, 3, 4].map(i => ({ url: `https://ops.example.test/reports/check-${i}` }));
+  const read = portfolioReader({ getPortfolio: () => ({ projects: [{
+    name: "Billing", openQuestions: [{
+      id: "fq_full", originalMessage: "Do we retain the data for 30 or 90 days?", evidence,
+      decisionView: {
+        decision: { question: "Do we retain the data for 30 or 90 days?", options: [
+          { label: "30 days", value: "30 days", consequence: explanation },
+          { label: "90 days", value: "90 days" }
+        ] },
+        recommendation: { label: "30 days", why: explanation }
+      }
+    }]
+  }] }) });
+  const detail = await read({ questionId: "fq_full", limit: 100 });
+  assert.equal(detail.source, "full");
+  assert.equal(detail.options[0].consequence, explanation);
+  assert.equal(detail.why, explanation);
+  assert.deepEqual(detail.evidence, evidence.map(e => e.url));
+});

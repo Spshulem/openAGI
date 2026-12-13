@@ -21,6 +21,7 @@ import {
 import { isTransientProviderError } from "./agent-failure.js";
 import { recordModelTransientFailure } from "./fleet/proxy-health.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
+import { codexConfiguredModel } from "./cli-model-catalog.js";
 import { providerFailureStop } from "./model-provider.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
@@ -37,7 +38,8 @@ const LIGHTWEIGHT_CLI_TASKS = Object.freeze(new Set([
 const DEFAULT_CLAUDE_CLI_FAST_MODEL = "haiku";
 const DISABLED_FAST_MODEL_VALUES = new Set(["none", "off", "false", "0", "base", "default"]);
 // What the CLI's config accepts AND the target model takes.
-const codexEffortsForModel = (model) => reasoningEffortsForModel(model).filter((e) => CODEX_CLI_EFFORTS.includes(e));
+const codexEffortsForModel = (model) => reasoningEffortsForModel(model === "auto" ? DEFAULT_OPENAI_MODEL : model)
+  .filter((e) => CODEX_CLI_EFFORTS.includes(e));
 const claudeEffortsForModel = (model) => {
   const id = String(model ?? "").trim().toLowerCase();
   if (!id) return [...CLAUDE_CLI_EFFORTS];
@@ -229,7 +231,8 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
     String(env?.ANTHROPIC_AUTH_TOKEN ?? "").trim()
     || String(env?.CLAUDE_CODE_OAUTH_TOKEN ?? "").trim()
   );
-  const hasAuth = hasEnvAuth
+  const hasAuth = claudePlanChecks.get(JSON.stringify([bin, homeDir, explicitConfigDir]))?.signedIn === true
+    || hasEnvAuth
     || hasCredentialFile(path.join(configDir, ".credentials.json"), fsImpl)
     || hasCredentialFile(path.join(configDir, "credentials.json"), fsImpl)
     || hasCredentialFile(path.join(configDir, "auth.json"), fsImpl)
@@ -245,6 +248,42 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
     signedIn: Boolean(hasAuth),
     model: String(env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL
   };
+}
+
+// Claude Code's onboarding markers are useful for legacy CLI providers, but
+// they do not prove a current subscription (in particular on macOS Keychain).
+const claudePlanChecks = new Map();
+export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.homedir(), fresh = false } = {}) {
+  const bin = findCliBinary("claude", { env, homeDir });
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim() || null;
+  const key = JSON.stringify([bin, homeDir, configDir]);
+  const status = signedIn => ({ installed: Boolean(bin), available: signedIn, signedIn });
+  const base = env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, "");
+  if (!bin || (base && !["https://api.anthropic.com", "https://api.anthropic.com/v1"].includes(base))
+    || env.ANTHROPIC_AUTH_TOKEN?.trim()) return status(false);
+  let entry = claudePlanChecks.get(key);
+  if (!entry) {
+    entry = { signedIn: false, expires: 0 };
+    claudePlanChecks.set(key, entry);
+  }
+  if (!entry.pending && (fresh || Date.now() >= entry.expires)) {
+    entry.pending = defaultRunCli(bin, ["auth", "status", "--json"], {
+      cwd: os.tmpdir(), timeoutMs: 2500,
+      env: buildCliChildEnv({ env, homeDir, kind: "claude", binPath: bin })
+    }).then(result => {
+      const auth = parseJsonCandidate(result.stdout);
+      return result.code === 0 && auth?.loggedIn === true &&
+        ["claude.ai", "oauth_token"].includes(auth.authMethod) &&
+        (!auth.apiProvider || auth.apiProvider === "firstParty");
+    }).catch(() => false).then(signedIn => {
+      entry.signedIn = signedIn;
+      entry.expires = Date.now() + (signedIn ? 30000 : 3000);
+      entry.pending = null;
+      if (claudePlanChecks.size > 64) claudePlanChecks.delete(claudePlanChecks.keys().next().value);
+      return signedIn;
+    });
+  }
+  return status(entry.pending ? await entry.pending : entry.signedIn);
 }
 
 function codexCredentialStore(codexHome, fsImpl) {
@@ -283,7 +322,7 @@ function checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh) {
   return entry;
 }
 
-function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, binary } = {}, fresh) {
+function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, binary } = {}, fresh, wait = fresh) {
   const bin = binary ?? findCliBinary("codex", { env, homeDir, fs: fsImpl });
   const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");
   const store = codexCredentialStore(codexHome, fsImpl);
@@ -292,7 +331,7 @@ function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl
     installed: Boolean(bin),
     bin: bin ?? null,
     signedIn,
-    model: String(env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL
+    model: codexConfiguredModel({ env, homeDir, fs: fsImpl }) ?? DEFAULT_OPENAI_MODEL
   });
   if (store === "file") {
     const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
@@ -301,7 +340,7 @@ function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl
   }
   if (!bin) return status(false);
   const entry = checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh);
-  return fresh ? entry.pending.then(status) : { ...status(entry.signedIn), checking: Boolean(entry.pending) };
+  return wait && entry.pending ? entry.pending.then(status) : { ...status(entry.signedIn), checking: Boolean(entry.pending) };
 }
 
 export function codexCliStatus(options) {
@@ -309,7 +348,7 @@ export function codexCliStatus(options) {
 }
 
 export async function verifyCodexCliStatus(options) {
-  return readCodexStatus(options, true);
+  return readCodexStatus(options, options?.fresh !== false, true);
 }
 
 export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIMEOUT_MS, input = "", signal } = {}) {
@@ -413,7 +452,7 @@ export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), ki
   ].filter(Boolean);
   allowed.PATH = [...new Set(enrichedPathEntries)].join(path.delimiter);
   if (kind === "claude") {
-    for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
+    for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
     }
   }
@@ -876,6 +915,7 @@ export class ClaudeCliProvider {
   constructor(options = {}) {
     this.name = "claude-cli";
     this.env = options.env ?? process.env;
+    this.planOnly = options.planOnly ?? this.env?.OPENAGI_CLAUDE_CLI_PLAN_ONLY === "1";
     this.homeDir = options.homeDir ?? os.homedir();
     this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
     this.fastModel = options.fastModel !== undefined
@@ -950,6 +990,11 @@ export class ClaudeCliProvider {
   async generate(args = {}) {
     const bin = this.resolveBinary();
     if (!bin) throw new Error("Claude Code CLI ('claude') was not found on this host.");
+    if (this.planOnly && !(await verifyClaudePlanStatus({ env: this.env, homeDir: this.homeDir, fresh: true })).available) {
+      throw Object.assign(new Error("Run 'claude auth login' with your Claude account on the OpenAGI hub."), {
+        code: "claude-login-required", provider: this.name
+      });
+    }
     const chosenModel = this.resolveModel(args);
     const requestedEffort = args.reasoningEffort !== undefined
       ? args.reasoningEffort
@@ -1055,7 +1100,7 @@ export class CodexCliProvider {
     this.name = "codex-cli";
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
-    this.model = options.model ?? (String(this.env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL);
+    this.modelOverride = options.model ?? codexConfiguredModel({ env: this.env, homeDir: this.homeDir });
     this.fastModel = options.fastModel !== undefined
       ? options.fastModel
       : (String(this.env?.CODEX_CLI_FAST_MODEL ?? "").trim() || null);
@@ -1068,6 +1113,12 @@ export class CodexCliProvider {
     this.run = options.run ?? defaultRunCli;
     this.bin = options.bin ?? null;
   }
+
+  // Keep the current OpenAGI recommendation for clients that read the model
+  // field, while allowing an unpinned CLI to use its own account default.
+  get model() { return this.modelOverride ?? DEFAULT_OPENAI_MODEL; }
+
+  set model(value) { this.modelOverride = value; }
 
   resolveBinary() {
     return this.bin ?? findCliBinary("codex", { env: this.env, homeDir: this.homeDir });
@@ -1097,7 +1148,7 @@ export class CodexCliProvider {
         }
       }
     }
-    return this.model;
+    return this.modelOverride ?? "auto";
   }
 
   _configuredEffort(model, task = "chat") {
@@ -1181,7 +1232,7 @@ export class CodexCliProvider {
             "--ephemeral",
             "--skip-git-repo-check",
             "-s", "read-only",
-            "-m", model,
+            ...(model === "auto" ? [] : ["-m", model]),
             ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
             "--config", "mcp_servers={}",
             "--config", 'approval_policy="never"',
