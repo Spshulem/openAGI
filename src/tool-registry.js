@@ -28,6 +28,7 @@ const sortByName = (tools) => [...tools].sort((a, b) => String(a.name).localeCom
 export class ToolRegistry {
   constructor() {
     this.tools = new Map();
+    this.monitoringTurns = new WeakMap();
   }
 
   register(tool) {
@@ -273,6 +274,16 @@ export class ToolRegistry {
         error: `Tool ${name} is blocked this turn: scrutiny verdict 'watch' permits read-only tools only.`
       };
     }
+    // Scope watches compare evidence only. Enforce this before preparing an
+    // approval; even a held send would put an unrelated decision in the inbox.
+    const watchId = this.monitoringTurns.get(context);
+    if (watchId && tool.sideEffects) {
+      const ownBlock = name === "move_task" && args?.id === watchId && args.status === "blocked"
+        && Object.keys(args).every(k => ["id", "status", "description", "waitForFleet"].includes(k));
+      if (!ownBlock) {
+        return { ok: false, error: "Monitoring only. Read evidence or record a block on the claimed task. No action or approval was created." };
+      }
+    }
     // Confirmation gate. When set, divert the call into the pending-action
     // queue UNLESS context.__confirmed is true (which the approve endpoint
     // sets after a human OKs the action). Scrutiny 'ask' turns extend this
@@ -363,6 +374,12 @@ export class ToolRegistry {
         ]);
       } finally {
         clearTimeout(timer);
+      }
+      // Bind to this turn's context (not the shared registry or session).
+      // Only the local queue claim can narrow tool scope; ordinary tool
+      // results cannot change permissions.
+      if (tool.name === "agent_pick_next" && result?.task?.id && result.task.tags?.includes("scope-watch")) {
+        this.monitoringTurns.set(context, result.task.id);
       }
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.

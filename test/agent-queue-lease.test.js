@@ -309,3 +309,25 @@ test("fleet recovery respects manual holds, budget, scope and newer edits", () =
   assert.equal(tasks.get(ordinary).status, "blocked");
   assert.equal(tasks.get(held).status, "blocked");
 });
+
+test("a scope check cannot propose a send or finish a project on behalf of its owner", async () => {
+  const { tasks, registry } = makeEnv();
+  const task = tasks.add({ title: "Verify portfolio", tags: ["scope-watch", "plan-action"] }, { queue: "agent" });
+  let approvals = 0;
+  let writes = 0;
+  registry.bindPendingActions({ enqueue() { approvals++; return { id: "held" }; } });
+  registry.register({ name: "send_test", needsConfirmation: true, handler: () => { writes++; } });
+  registry.register({ name: "get_test", sideEffects: false, handler: () => "ok" });
+  const turn = {};
+  await registry.invoke("agent_pick_next", {}, turn);
+  assert.equal((await registry.invoke("get_test", {}, turn)).ok, true);
+  assert.equal((await registry.invoke("send_test", {}, turn)).ok, false);
+  assert.equal((await registry.invoke("complete_task", { id: task.id }, turn)).ok, false);
+  assert.equal((await registry.invoke("move_task", { id: task.id, status: "blocked", tags: [] }, turn)).ok, false);
+  assert.equal(writes, 0);
+  assert.equal(approvals, 0);
+  await registry.invoke("move_task", { id: task.id, status: "blocked", description: "No preview" }, turn);
+  assert.equal(tasks.get(task.id).status, "blocked");
+  await registry.invoke("send_test", {}, {});
+  assert.equal(approvals, 1, "independent turns retain their existing approval policy");
+});
