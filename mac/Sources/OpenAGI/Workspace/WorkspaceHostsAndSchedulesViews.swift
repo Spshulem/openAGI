@@ -1757,7 +1757,7 @@ struct WorkspaceImportMigrationSheet: View {
               .font(WorkspaceTheme.Typography.secondary.weight(.medium))
               .foregroundStyle(appearance.ink)
 
-            Toggle("Import Paseo schedules", isOn: $importPaseoSchedules)
+            Toggle("Copy Paseo schedules for review", isOn: $importPaseoSchedules)
               .font(WorkspaceTheme.Typography.secondary)
               .foregroundStyle(takeoverPaseoNatively ? appearance.inkSecondary : appearance.muted)
               .disabled(!takeoverPaseoNatively)
@@ -1883,7 +1883,7 @@ struct WorkspaceImportMigrationSheet: View {
               if let res, res.ok {
                 let schedImported = res.schedules?.imported ?? 0
                 let deduped = res.suppressedPaseoRefs ?? 0
-                statusBanner = "Cutover complete: \(res.promoted) promoted · \(res.alreadyDirect) native · \(schedImported) schedules · \(deduped) duplicates hidden."
+                statusBanner = "Imported: \(res.promoted) promoted · \(res.alreadyDirect) native · \(schedImported) schedules copied · \(deduped) duplicates hidden. Check active sessions and schedules before stopping Paseo."
               } else {
                 statusBanner = "Import completed. Review audit details below."
               }

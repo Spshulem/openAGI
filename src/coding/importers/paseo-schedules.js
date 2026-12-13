@@ -182,7 +182,10 @@ export function scanPaseoSchedules(paseoHome = process.env.PASEO_HOME || path.jo
       cadence,
       nextRunAt: typeof sanitized.nextRunAt === "string" && sanitized.nextRunAt.trim() ? sanitized.nextRunAt.trim() : null,
       maxRuns,
-      enabled: sanitized.enabled !== false && sanitized.paused !== true && !sanitized.archivedAt,
+      enabled: (!sanitized.status || sanitized.status === "active")
+        && sanitized.enabled !== false && sanitized.paused !== true && !sanitized.archivedAt
+        && (!sanitized.expiresAt || Date.parse(sanitized.expiresAt) > Date.now())
+        && (!maxRuns || (sanitized.runs?.length ?? 0) < maxRuns),
       targetAgentId: targetAgentId ? String(targetAgentId).trim() : null,
       serverId: String(serverId || "local").trim(),
       intervalMs: sanitized.intervalMs ?? null,
@@ -239,13 +242,13 @@ export function importPaseoSchedules({
       serverId: sched.serverId
     });
     const { intervalMs, dailyAt, days } = parseCadenceToCronFields(sched.cadence, sched);
-    const nextRunAt = sched.nextRunAt
-      ?? (intervalMs ? new Date(Date.now() + intervalMs).toISOString() : new Date(Date.now() + 3_600_000).toISOString());
 
     const job = {
       id: jobId,
       name: sched.name,
-      enabled: sched.enabled,
+      // Import is a copy, not a transfer of trigger ownership. Neither an
+      // unmapped spawn nor a heartbeat can run as a generic supervisor prompt.
+      enabled: false,
       task: chatId ? "coding-chat-prompt" : "paseo-schedule",
       prompt: sched.prompt,
       cadence: sched.cadence,
@@ -253,12 +256,14 @@ export function importPaseoSchedules({
       dailyAt,
       days,
       timeoutMs: null,
-      nextRunAt,
+      nextRunAt: null,
       maxRuns: sched.maxRuns,
       input: {
         prompt: sched.prompt,
         ...(chatId ? { chatId } : {}),
         paseoScheduleId: sched.id,
+        sourceEnabled: sched.enabled,
+        sourceNextRunAt: sched.nextRunAt,
         paseoAgentId: sched.targetAgentId,
         paseoServerId: sched.serverId,
         cadence: sched.cadence,
@@ -288,6 +293,7 @@ export function importPaseoSchedules({
 
   return {
     found: scan.schedules.length,
+    activeAtSource: scan.schedules.filter(s => s.enabled).length,
     imported,
     skipped,
     jobs: resultJobs
