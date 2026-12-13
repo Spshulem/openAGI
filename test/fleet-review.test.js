@@ -469,6 +469,9 @@ test("ChatGPT-only reviews ignore the old provider, prevent tool use and never a
   const auth = path.join(config.paths.codexHome, "auth.json");
   const request = { system: "review", prompt: "Decision?", schema: {} };
   const mock = reviewRun({ codexOut: { reviews: [] } });
+  const home = fs.mkdtempSync(path.join(config.paths.home, "alternate-"));
+  fs.writeFileSync(path.join(home, "config.toml"), 'model = "gpt-custom-plan"\n');
+  assert.equal(createReviewRunner({ config, env: { ...env, CODEX_HOME: home, CODEX_CLI_MODEL: "" } }).model, "gpt-custom-plan");
   const run = createReviewRunner({ config, env, run: mock.run });
   for (const login of [{}, { auth_mode: "apikey", OPENAI_API_KEY: "fake" }]) {
     fs.writeFileSync(auth, JSON.stringify(login));

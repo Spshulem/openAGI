@@ -10,10 +10,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureDir } from "../file-utils.js";
-import { DEFAULT_OPENAI_MODEL } from "../model-router.js";
 import { DEFAULTS, DEFAULT_REVIEW_CODEX_MODEL, DEFAULT_REVIEW_CODEX_TIMEOUT_MS, DEFAULT_REVIEW_MODEL, DEFAULT_REVIEW_TIMEOUT_MS, SUPERVISOR_PREFIX, clampTail, clampText, parsePrRef, redactSecrets, runCommand, shortHash } from "./contracts.js";
 import { fleetChildEnv, summariseRelayFailure } from "./executor.js";
-import { codexModelProvider, createLockedCodexExec, judgeCodexConfig } from "./judge.js";
+import { codexModelProvider, createLockedCodexExec, judgeCodexConfig, planReviewModel } from "./judge.js";
 import { ownerLabel } from "./policy.js";
 import { conflictsWithDecisionSource, decisionSource } from "./decision-context.js";
 
@@ -755,7 +754,7 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
   const planOnly = env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
   const provider = planOnly ? "codex" : reviewProvider(config, read);
   const claudeModel = (provider === "claude" ? review.model : review.fallbackModel) ?? DEFAULT_REVIEW_MODEL;
-  const codexModel = planOnly ? (env.CODEX_CLI_MODEL?.trim() || DEFAULT_OPENAI_MODEL)
+  const codexModel = planOnly ? planReviewModel(config, env)
     : provider === "codex" ? (review.model ?? DEFAULT_REVIEW_CODEX_MODEL) : null;
   const runClaude = createClaudeReview({ config, run, env, model: claudeModel });
   const codex = codexModel ? createLockedCodexExec({ config, run, env, now, tempPrefix: "openagi-review-" }) : null;

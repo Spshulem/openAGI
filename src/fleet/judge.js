@@ -14,6 +14,18 @@ import path from "node:path";
 import { DEFAULTS, clampTailLines, clampText, isMainHealthCheck, parseEnvText, redactSecrets, runCommand } from "./contracts.js";
 import { fleetChildEnv, summariseExecFailure } from "./executor.js";
 import { DEFAULT_OPENAI_MODEL } from "../model-router.js";
+import { codexConfiguredModel } from "../cli-model-catalog.js";
+
+function planHome(config, env) {
+  const homeDir = config?.paths?.home || env.HOME || os.homedir();
+  const home = env.CODEX_HOME?.trim() || config?.paths?.codexHome || path.join(homeDir, ".codex");
+  return { homeDir, home };
+}
+
+export function planReviewModel(config, env) {
+  const { homeDir, home } = planHome(config, env);
+  return codexConfiguredModel({ homeDir, env: { CODEX_HOME: home, CODEX_CLI_MODEL: env.CODEX_CLI_MODEL } }) ?? DEFAULT_OPENAI_MODEL;
+}
 
 export const JUDGE_ACTIONS = Object.freeze(["send", "wait", "ask-owner"]);
 // Automatic nudges the judge reads first: every playbook that goes to a
@@ -594,8 +606,7 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
       const flags = [];
       if (planOnly) {
         const { codexCredentialStore, verifyCodexCliStatus } = await import("../cli-subscription-providers.js");
-        const homeDir = config?.paths?.home || env.HOME || os.homedir();
-        const home = env.CODEX_HOME?.trim() || config?.paths?.codexHome || path.join(homeDir, ".codex");
+        const { homeDir, home } = planHome(config, env);
         options.env.CODEX_HOME = home;
         const login = await verifyCodexCliStatus({ env: options.env, homeDir, binary: resolveBin(options.env.PATH) });
         if (!login.available) throw new Error("OpenAGI review requires Codex signed in with ChatGPT");
@@ -638,7 +649,7 @@ export function createNudgeJudge({ config, run = runCommand, env = process.env, 
   schema = JUDGE_SCHEMA, promptFor = buildJudgePrompt, validate = validateVerdict } = {}) {
   const settings = config?.judge ?? {};
   const planOnly = env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
-  const model = planOnly ? (env.CODEX_CLI_MODEL?.trim() || DEFAULT_OPENAI_MODEL) : String(settings.model ?? "").trim();
+  const model = planOnly ? planReviewModel(config, env) : String(settings.model ?? "").trim();
   const enabled = Boolean(settings.enabled) && Boolean(model);
   const timeoutMs = settings.timeoutMs ?? DEFAULT_JUDGE_TIMEOUT_MS;
   const limits = { ...DEFAULTS, ...(config?.limits ?? {}) };
