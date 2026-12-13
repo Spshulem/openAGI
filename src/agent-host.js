@@ -381,6 +381,15 @@ export class AgentHost {
       };
     };
 
+    // Record scope before a budget, provider or tool failure. Parallel
+    // lanes have a reserved ID even before their transcript is flushed.
+    if (principal && !ephemeral && !isolatedContext && implicitCapture && input.origin !== "cron"
+      && sessionId === "devices:supervisor:main" && metadata.thread === "supervisor") {
+      try {
+        this.runtime?.fleetSupervisor?.captureOwnerRequests?.([sessionBefore.messages.at(-1)]);
+      } catch { /* ordinary fleet reconciliation retries from stored history */ }
+    }
+
     // This is the first durable milestone. Streaming clients receive the real
     // session identity here, before embeddings, model calls or tools can take
     // longer than a normal HTTP client's idle timeout.

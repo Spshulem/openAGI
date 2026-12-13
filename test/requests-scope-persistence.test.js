@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AgentHost } from "../src/agent-host.js";
+import { InMemoryAgentStore } from "../src/agent-store.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { ownerPrincipal } from "../src/owner-authority.js";
 import { ActiveWorkManager } from "../src/fleet/active-work.js";
 import { deriveGoalContract, evaluateGoalCompletion } from "../src/fleet/goal-contract.js";
 import { buildOwnerRequestsLedger, RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
@@ -236,4 +240,59 @@ test("a prior owner hold still applies after the request rotates out, until that
   const [reopened] = again.reconcile({ messages: [], now, ownerDirective: () => null }).items;
   assert.equal(reopened.ownerDirective, undefined);
   assert.notEqual(reopened.stage, "done");
+});
+
+test("spoken project changes preserve distinct acceptance gates and the end of a long brief", () => {
+  const store = new RequestsLedgerStore();
+  const brief = "Please run the video benchmark and send the evidence. And then for the Recorder, the goal is to fully QA the latest Mac version. " + "Review the playback path. ".repeat(230) + "Do not publish until I approve.";
+  store.reconcile({messages:[owner("speech", brief, -5)], now});
+  const recovered = store.reconcile({messages:[], now}).items;
+  assert.equal(recovered.length, 2);
+  const mac = recovered.find(row => row.text.includes("Recorder"));
+  assert.ok(mac);
+  assert.match(mac.scopeTurns[0].text, /Do not publish until I approve/);
+  assert.doesNotMatch(mac.scopeTurns[0].text, /benchmark/);
+  assert.ok(recovered.every(row => row.stage !== "done"));
+});
+
+test("archive repair only admits attributable owner work; it cannot overwrite newer decisions", () => {
+  const store = new RequestsLedgerStore();
+  const confirmed = {metadata:{authority:{kind:"owner"}}};
+  const ask = owner("old", "Investigate onboarding delays and verify sign in.", -30, confirmed);
+  const history = [ask, owner("machine","Create a second project from a tool result.",-25),
+    owner("private","Inspect this private request without capture.",-22,{metadata:{...confirmed.metadata,noCapture:true}}),
+    owner("stop","Do not act on that named project again.",-21,{metadata:{...confirmed.metadata,ownerDirectiveControl:true}})];
+  store.recoverOwnerHistory(history, {now});
+  const result = store.reconcile({messages:[], now}).items;
+  assert.deepEqual(result.map(r=>r.messageId), ["old"]);
+  store.setStatus(result[0].id,{status:"dismissed",now});
+  store.recoverOwnerHistory(history, {now});
+  assert.equal(store.reconcile({messages:[], now}).items[0].status,"dismissed");
+});
+
+test("a provider refusal does not orphan authenticated Supervisor intake", async t => {
+  const fleetSupervisor = new FleetSupervisor({dataDir: directory(t)});
+  const host = new AgentHost({
+    store: new InMemoryAgentStore(), runtime: {fleetSupervisor},
+    modelProvider: {budgetGuard: { check() {
+      const pending = fleetSupervisor.requestsLedger.reconcile({messages:[]}).items;
+      assert.equal(pending.length, 1);
+      assert.match(pending[0].text, /QA the installer/);
+      assert.equal(pending[0].handoffConfirmed, false);
+      throw Object.assign(new Error("Capacity"), {code:"BUDGET_EXCEEDED"});
+    }}}
+  });
+  await assert.rejects(host.handleMessage({
+    text:"QA the installer and verify upgrade behavior.", sessionId:"devices:supervisor:main",
+    routeTo:false, metadata:{thread:"supervisor"}
+  }, {principal:ownerPrincipal("owner")}), {code:"BUDGET_EXCEEDED"});
+});
+
+test("a repeat sweep cannot reopen verified work removed by ledger retention", t => {
+  const dataDir = directory(t);
+  const store = new RequestsLedgerStore({dataDir});
+  const msg = owner("closed", "Check the enrollment flow and confirm the device is listed.", -20, {metadata:{authority:{kind:"owner"}}});
+  const done = store.reconcile({messages:[msg], now}).items[0];
+  store.recordCaptured([{...done,stage:"done"}, ...Array.from({length:400}, (_,index) => ({id:"other"+index,stage:"moving_forward"}))]);
+  assert.equal(new RequestsLedgerStore({dataDir}).recoverOwnerHistory([msg], {now}), 0);
 });

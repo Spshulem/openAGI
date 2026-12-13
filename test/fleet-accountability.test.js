@@ -223,3 +223,19 @@ test("portal accountability endpoint is authenticated and displays the stored wa
     assert.equal((await fetch(address, { ...options, method: "POST" })).status, 405);
   } finally { await app.close(); }
 });
+
+test("hub watchdog flags an aging unassigned owner request without exposing the message or reviving holds", t => {
+  const dir = fixture(t);
+  const item = { stage: "moving_forward", createdAt: age(HOUR), text: "private contents" };
+  write(dir, "fleet/requests-ledger.json", { captured: {
+    missing: { ...item, id: "req_missing" },
+    held: { ...item, id: "req_held", ownerDirective: "quiet" },
+    fresh: { ...item, id: "req_fresh", createdAt: age(MIN) },
+    assigned: { ...item, id: "req_sent", handoffConfirmed: true },
+    completed: { ...item, id: "req_done", stage: "done" }
+  } });
+  const {report} = collectAccountability(dir, {scope:"hub", now});
+  assert.deepEqual(report.queues.unassignedRequests.sample.map(row => row.id), ["req_missing"]);
+  assert.ok(report.findings.includes("unassignedRequests"));
+  assert.doesNotMatch(JSON.stringify(report), /private contents/);
+});

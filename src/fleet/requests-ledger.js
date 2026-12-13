@@ -145,6 +145,7 @@ function normalizeForDedup(text) {
 
 export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (!msg || msg.role !== "user") return false;
+  if (msg.metadata?.noCapture === true) return false;
   if (msg.metadata?.scheduled === true || msg.metadata?.proactive === true) return false;
   const origin = String(msg.metadata?.origin ?? "").toLowerCase();
   if (origin === "cron" || origin === "autopilot" || origin === "scheduled" || origin === "system") return false;
@@ -616,11 +617,14 @@ function splitOwnerRequests(text, projects) {
       && !/^(?:(?:please|also)\s+)*(?:run|check|verify|confirm|merge|deploy|ship|open (?:a|the) pr)\b/i.test(ask)
       && scopeWords(current).length >= 2 && scopeWords(ask).length >= 2
       && overlapCount(scopeWords(current), scopeWords(ask)) === 0;
-    const separate = /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
+    // Spoken dictation often switches products without a list or a
+    // second imperative: "And then for X, the goal is to ...".
+    const spokenGoal = /^(?:and\s+)?(?:then\s+)?for\s+(?:the\s+)?[^,.\n]{2,65},\s*(?:i think\s+)?(?:the goal (?:here )?is (?:to )?|(?:let['’]s|we (?:should|need to))\s+)\S/i.test(ask);
+    const separate = spokenGoal || /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
       || independentListPair
       || ["project", "ref", "thread"].some((key) => a[key] && b[key] && a[key].toLowerCase() !== b[key].toLowerCase());
-    if (current && result.length < 15 && isAsk(ask)
-      && (isAsk(current) || /[?:—–]/.test(current)) && separate) {
+    if (current && result.length < 15 && (spokenGoal || isAsk(ask))
+      && (isAsk(current) || /[?:—–]/.test(current) || (spokenGoal && /\b(?:allow|please|run|send|build|fix|verify|audit)\b/i.test(current))) && separate) {
       result.push(current);
       current = ask.replace(/^(?:and\s+)?(?:separately|independently|also)[:,]?\s+/i, "");
       currentWasListItem = listItem;
@@ -1785,7 +1789,7 @@ export function buildOwnerRequestsLedger({
         ? override.updatedAt
         : entry.updatedAt,
       text: clampText(redactSecrets(entry.text), 4000),
-      scopeTurns: [{ id, text: clampText(redactSecrets(entry.text), 4000), at: entry.createdAt }],
+      scopeTurns: [{ id, text: redactSecrets(entry.text), at: entry.createdAt }],
       scopeUpdatedAt: entry.createdAt,
       summary,
       latestSummary: summary,
@@ -2056,6 +2060,7 @@ export function buildOwnerRequestsLedger({
     // covered. An explicitly replied-to request is evaluated per turn.
     const control = controls.length && controls.every(r => r?.kind === controls[0]?.kind) ? controls[0] : item._retainedDirective ?? null;
     const closed = control?.kind === "hold" || control?.kind === "handled";
+    const checkSource = item.recoveredFromSource && !item.handoffConfirmed && !item.closedBy;
     const suggestedActions = control ? [] : buildSuggestedActions({
       stage: item.stage,
       status: item.status,
@@ -2065,11 +2070,12 @@ export function buildOwnerRequestsLedger({
       project: item.project,
       prRef: item.prRef,
       threadKey: item.threadKey,
-      deliveryUncertain: item.deliveryUncertain,
+      deliveryUncertain: Boolean(checkSource || item.deliveryUncertain),
       dispatchKnown: Boolean(item._sourceThreadKey)
     });
     const out = {
       id: item.id,
+      ...(checkSource ? { recoveredFromSource: true } : {}),
       rootMessageId: item.rootMessageId,
       messageId: item.messageId,
       createdAt: item.createdAt,
@@ -2100,7 +2106,8 @@ export function buildOwnerRequestsLedger({
       stage: closed ? "done" : item.stage,
       status: closed ? (control.kind === "hold" ? "dismissed" : "done") : item.status,
       closedBy: closed ? `owner_${control.kind}` : (item.closedBy ?? null),
-      statusReason: control ? directiveReason(control.kind) : item.statusReason,
+      statusReason: control ? directiveReason(control.kind) : checkSource
+        ? "Request recorded. Verify existing work before any retry." : item.statusReason,
       ...(control ? { ownerDirective: control.kind } : {}),
       acceptanceEvidence: closed ? null : item.acceptanceEvidence ?? null,
       ...(item.stage !== "done" && !control && item._matchedActiveWork
@@ -2248,6 +2255,7 @@ export class RequestsLedgerStore {
     }
     return {
       version: 1,
+      retired: Array.isArray(raw.retired) ? raw.retired : [],
       overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? { ...raw.overrides } : {},
       captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? { ...raw.captured } : {}
     };
@@ -2258,6 +2266,36 @@ export class RequestsLedgerStore {
     if (!this.filePath) return;
     ensureDir(path.dirname(this.filePath));
     writeJsonAtomic(this.filePath, doc);
+  }
+
+  // Fill only missing receipts. No dispatch, approvals or outcome inference
+  // from old assistant prose. Never resurrect a dismissed or merged child.
+  recoverOwnerHistory(messages, { now = Date.now(), ownerDirective = null } = {}) {
+    const { captured, overrides, retired = [] } = this._read();
+    const known = new Set([...Object.keys(overrides), ...retired]);
+    const sources = new Set();
+    for (const row of Object.values(captured)) {
+      known.add(row.id);
+      for (const id of row.mergedIds ?? []) known.add(id);
+      for (const id of [row.rootMessageId, row.messageId, ...(row.turns ?? []).map(t => t.messageId)]) sources.add(id);
+    }
+    const missing = [];
+    for (const msg of messages) {
+      if (!msg?.id || sources.has(msg.id) || msg.metadata?.authority?.kind !== "owner"
+        || msg.metadata?.ownerDirectiveControl || !isSubstantiveOwnerRequest(msg)
+        || known.has('req_' + shortHash(msg.id))) continue;
+      // These turns must stay in the original protected conversation.
+      if (/\b(?:password|passcode|verification code|one.time code|private key|api key)\s*(?:is|:|=)/i.test(messageText(msg))) continue;
+      sources.add(msg.id);
+      const { items } = buildOwnerRequestsLedger({ messages: [msg], now, ownerDirective, windowDays: 30 });
+      for (const item of items) {
+        if (known.has(item.id) || item.ownerDirective) continue;
+        known.add(item.id);
+        missing.push({ ...item, recoveredFromSource: true, deliveryUncertain: true });
+      }
+    }
+    if (missing.length) this.recordCaptured(missing);
+    return missing.length;
   }
 
   getOverrides() {
@@ -2349,7 +2387,18 @@ export class RequestsLedgerStore {
           && !["reopen", "open", "waiting_on_you", "moving_forward"].includes(doc.overrides[key]?.status))
         .sort((a, b) => String(doc.captured[a]?.updatedAt ?? "").localeCompare(String(doc.captured[b]?.updatedAt ?? "")))
         .slice(0, keys.length - CAPTURED_MAX)
-        .forEach((k) => delete doc.captured[k]);
+        .forEach((k) => {
+          // Keep compact identities, not closed request bodies. A later
+          // archive sweep must not turn a verified outcome back into work.
+          doc.retired ??= [];
+          const row = doc.captured[k];
+          doc.retired.push(k, ...(row.mergedIds ?? []));
+          for (const source of [row.rootMessageId, row.messageId]) {
+            if (source) doc.retired.push("req_" + shortHash(source));
+          }
+          delete doc.captured[k];
+        });
+      if (doc.retired) doc.retired = [...new Set(doc.retired)].slice(-10000);
     }
     try { this._write(doc); } catch { /* persistence of captured metadata is best-effort */ }
   }

@@ -10466,6 +10466,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
   }
 
+  captureOwnerRequests(messages) {
+    return this.requestsLedger.recoverOwnerHistory(messages, {
+      ...this.requestDirectiveOptions(), now: this.now()
+    });
+  }
+
   requestDirectiveOptions() {
     return {
       ownerDirective: (target, purpose) => this.ownerDirective(target, purpose, { exact: true }),
@@ -14090,6 +14096,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           ...this.requestDirectiveOptions(), messages, state: store.state, activeWork: this.activeWork.state.items,
           followThroughWatches: store.state.followThroughWatches, now: finished, limit: 1
         });
+        if (!this._recoveredOwnerArchive && this.runtime?.agentHost?.store?.archivedMessages) {
+          const archive = this.runtime.agentHost.store.archivedMessages("devices:supervisor:main");
+          this.captureOwnerRequests(archive);
+          this._recoveredOwnerArchive = true;
+        }
       } catch { /* ledger persistence must not break the fleet scan */ }
     }
     this.lastTickAt = snapshot.at;

@@ -241,6 +241,7 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
     v?.version === 1 && Number.isFinite(ms(v.observedAt)) && Number.isFinite(ms(v.startedAt)), 4096) : {};
   const handoffs = fleetSide ? read(["fleet", "handoffs.json"], withArray("entries")) : {};
   const activeWork = fleetSide ? read(["fleet", "active-work.json"], withArray("rechecks")) : {};
+  const requests = read(["fleet", "requests-ledger.json"], v => validRecord(v?.captured));
   const tasks = hubSide ? read(["tasks", "snapshot.json"], withArray("tasks")) : {};
   const cron = hubSide ? read(["cron", "jobs.json"], withArray("jobs")) : {};
   const outreach = hubSide && list(cron.value?.jobs).some((job) => list(job?.accountabilityRuns).some((r) => r?.outreachId))
@@ -248,10 +249,17 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
   const scan = fleetSide ? scanCheck(fleet, pulse, now) : null;
   const followUps = fleetSide ? followUpCheck(fleet.value, activeWork.value, now, Math.max(10 * MIN, scan.supervisor.staleAfterMs)) : null;
   const queues = queueCheck(fleet.value, handoffs.value, tasks.value, now);
+  // The hub can hold the only copy of an owner's request. A healthy
+  // worker scan does not establish that a handoff or a check exists.
+  queues.unassignedRequests = sample(Object.values(requests.value?.captured ?? {})
+    .filter(row => row?.stage === "moving_forward" && !row.ownerDirective
+      && !row.handoffConfirmed && !row.nextCheckAt && !row.questionId
+      && olderThan(row.scopeUpdatedAt ?? row.createdAt, now, 30 * MIN))
+    .map(row => ({ id: id(row.id), createdAt: timestamp(row.createdAt) })));
   const today = new Date(now);
   const dailyDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
   const briefs = hubSide ? briefCheck(cron, outreach, today, now) : null;
-  const evidenceProblems = Object.entries({ fleet, pulse, handoffs, activeWork, tasks, cron, outreach })
+  const evidenceProblems = Object.entries({ fleet, pulse, handoffs, activeWork, requests, tasks, cron, outreach })
     .filter(([, r]) => ["invalid", "unreadable"].includes(r.state)).map(([name, r]) => ({ name, status: r.state }));
   if (tasks.state === "missing" && fs.existsSync(path.join(dataDir, "tasks", "agent.jsonl"))) evidenceProblems.push({ name: "tasks", status: "snapshot_missing" });
   const findings = [
