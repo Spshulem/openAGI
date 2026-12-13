@@ -9,14 +9,14 @@ import { isMobileRouteAllowed } from "../src/mobile-node.js";
 
 const ENV_KEYS = ["CODEX_CLI_BIN", "CODEX_HOME", "OPENAGI_FALLBACK_PROVIDERS", "OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
 
-async function withApp(t) {
+async function withApp(t, options = {}) {
   const saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   for (const key of ENV_KEYS) delete process.env[key];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-ws-"));
   process.env.OPENAGI_DATA_DIR = dir;
   _resetDataDirCache();
   const runtime = createDurableRuntime({ dataDir: dir });
-  const app = createHostedInterface(runtime, { host: "127.0.0.1", port: 0, tickerMs: 0, dataDir: dir, authToken: "owner" });
+  const app = createHostedInterface(runtime, { host: "127.0.0.1", port: 0, tickerMs: 0, dataDir: dir, authToken: "owner", ...options });
   const listened = await app.listen();
   t.after(async () => {
     await app.close();
@@ -118,6 +118,20 @@ test("model verification tests only the primary and reports the answering provid
   const result = await call("POST", "/settings/models/test", {});
   assert.equal(result.body.ok, true);
   assert.equal(result.body.provider, "codex-cli");
+});
+
+test("a provider that ignores cancellation cannot hang the model test", { timeout: 4000 }, async (t) => {
+  const { runtime, call } = await withApp(t, { modelProbeTimeoutMs: 20 });
+  const { CodexCliProvider } = await import("../src/model-provider.js");
+  const primary = new CodexCliProvider({ bin: "/stub/codex" });
+  let signal;
+  primary.generate = ({ context }) => {
+    signal = context.signal;
+    return new Promise(() => {});
+  };
+  runtime.agentHost.modelProvider = primary;
+  assert.equal((await call("POST", "/settings/models/test", {})).body.ok, false);
+  assert.equal(signal.aborted, true);
 });
 
 test("workspace: persona read and replace", async (t) => {

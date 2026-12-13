@@ -4136,9 +4136,18 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         }
         const started = Date.now();
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30_000);
+        let timer;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("Model verification timed out."));
+            controller.abort();
+          }, options.modelProbeTimeoutMs ?? 30_000);
+        });
         try {
-          const result = await provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" }, context: { signal: controller.signal } });
+          const result = await Promise.race([
+            provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" }, context: { signal: controller.signal } }),
+            deadline
+          ]);
           const text = String(result?.text ?? "").trim();
           if (!text || result.provider !== kind || result.stoppedAtProviderFailure) {
             return sendJson(res, 200, { ok: false, error: "verification_failed", message: "The selected provider did not answer." });

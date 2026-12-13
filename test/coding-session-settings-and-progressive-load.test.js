@@ -84,6 +84,17 @@ test("coding:* sessions support native GET/POST session settings without Paseo e
   assert.equal((await sup.updatePaseoSessionSettings(key, speed)).status, "busy");
   sup.runtime.codingDirectRunner.approvalStore = { list: () => [{ chatId: chat.chatId }] };
   assert.equal((await sup.updatePaseoSessionSettings(key, speed)).status, "pending");
+  const { CodingApprovalStore } = await import("../src/coding/approvals.js");
+  const dir = path.join(dataDir, "approval-restart");
+  const live = new CodingApprovalStore({ dir });
+  live.raise({ chatId: chat.chatId, sourceKind: "direct:codex", kind: "command", onResolve: async () => {} });
+  sup.runtime.codingDirectRunner = { approvalStore: live, status: () => ({ activeTurnChatIds: [] }) };
+  assert.equal((await sup.paseoSessionSettings(key)).settings.status, "pending");
+  const restored = new CodingApprovalStore({ dir });
+  sup.runtime.codingDirectRunner.approvalStore = restored;
+  assert.equal(restored.list({ status: "pending" }).length, 1);
+  assert.equal((await sup.paseoSessionSettings(key)).settings.pendingPermissionCount, 0);
+  assert.equal((await sup.updatePaseoSessionSettings(key, { ...speed, serviceTier: "priority" })).ok, true);
 });
 
 test("readThreadConversation walks past dense tool events to fill progressive page limit", async (t) => {

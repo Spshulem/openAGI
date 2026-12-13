@@ -9718,7 +9718,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       permissionChoices.unshift({ id: curPerms, label: curPerms, selectable: true });
     }
     const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
-    const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending" })?.length ?? 0;
+    const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending", requireDirectHandler: true })?.length ?? 0;
     const busy = String(chat.status ?? "").toLowerCase() === "running"
       || runner?.status?.()?.activeTurnChatIds?.includes(cid) === true;
     return {
