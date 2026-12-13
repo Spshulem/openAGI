@@ -2048,7 +2048,25 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 ? supervisor.threadDetail(threadKey, convOptions)
                 : supervisor.threadDetail(threadKey))) ?? initialThread
             : initialThread;
-          return ok({ thread: conversation ? { ...thread, conversation } : thread });
+          const detail = conversation ? { ...thread, conversation } : thread;
+          // Older workers append every failed/queued send after the latest
+          // answer. Place receipts by time without reordering real events or
+          // moving the pagination cursor onto a synthetic message.
+          const messages = detail.conversation?.messages;
+          if (threadKey.startsWith("coding:") && Array.isArray(messages)) {
+            const receipt = m => /^(?:coding-queue|queued):/.test(m?.id ?? "");
+            const queued = messages.filter(receipt);
+            if (queued.length) {
+              const ordered = messages.filter(m => !receipt(m));
+              for (const item of queued) {
+                const index = ordered.findIndex(m => Date.parse(m.at) > Date.parse(item.at));
+                if (index < 0) ordered.push(item);
+                else ordered.splice(index, 0, item);
+              }
+              return ok({ thread: { ...detail, conversation: { ...detail.conversation, messages: ordered } } });
+            }
+          }
+          return ok({ thread: detail });
         }
         if (parts[2] === "settings") {
           if (method === "GET") {
