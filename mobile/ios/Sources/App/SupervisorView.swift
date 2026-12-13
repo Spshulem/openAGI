@@ -12,6 +12,13 @@ fileprivate enum BoardBrowseMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+// Render each region in its own SwiftUI body. A Group or an eager builder
+// still constructs the large banner and Sessions trees on the same stack.
+private struct SupervisorRegion<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
 // mobile/FEATURES.md's Supervisor tab: one fluid conversation with the fleet
 // supervisor ("supervisor" shared thread) paired with a pinned, swipeable
 // Decision Card deck above the composer (Claude Duet style), a compact active
@@ -56,7 +63,6 @@ struct SupervisorView: View {
     @State private var selectedProjectChannel: String? = nil
     @State private var selectedSubchannel: String? = nil
     @State private var activeLabelFilters: Set<String> = []
-    @State private var initialBrowseMode: BoardBrowseMode = .themes
     @State private var selectedMessage: UUID?
     @State private var browserThread: ConversationThread = .supervisor
     // UI tests and fleet store captures start expanded so decision cards are
@@ -126,7 +132,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, chatSettings, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
+        case board, chatSettings, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
         var id: String { rawValue }
     }
 
@@ -674,10 +680,10 @@ struct SupervisorView: View {
                     }
                 )
                 .environment(model)
-            case .board, .sessions:
+            case .board:
                 ActiveSessionsSheet(
                     state: state,
-                    initialMode: initialBrowseMode,
+                    initialMode: .themes,
                     scanning: scanning || state?.running == true,
                     isLoadingState: state == nil && loadError == nil,
                     loadErrorMessage: loadError.map { SupervisorFormat.errorCopy($0).headline },
@@ -702,6 +708,8 @@ struct SupervisorView: View {
                 )
             case .chatSettings:
                 chatSettingsSheet
+                    .presentationDetents([.height(510), .large])
+                    .presentationDragIndicator(.visible)
             case .preferences:
                 SupervisorPreferencesSheet(
                     preferences: state?.preferences ?? SupervisorPreferences(),
@@ -877,8 +885,9 @@ struct SupervisorView: View {
                 topAccessory: { focused, pane in
                     AnyView(topBannerStack(composerFocused: focused, shortAndWide: pane.width >= 580 && pane.height < 460))
                 },
-                hostShowsUnreachable: activeBanners.contains(.unreachable),
+                hostShowsUnreachable: hostUnreachable,
                 composerAccessory: { focused, pulse in AnyView(deckAccessory(composerFocused: focused, pulse: pulse)) },
+                modelButton: composerModelButton,
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
                     onExternalScrollConsumed()
@@ -1364,12 +1373,7 @@ struct SupervisorView: View {
         let label = state.map(SupervisorFormat.activePill) ?? (loadError != nil ? "Offline" : "Loading…")
         let isLive = (state?.running == true) || scanning || (state?.activeSummary?.running ?? 0) > 0
         return Button {
-            if isUITesting {
-                initialBrowseMode = .sessions
-                activeSheet = .sessions
-            } else {
-                model.workspaceChannel = (model.workspaceChannel == .sessions) ? .general : .sessions
-            }
+            model.workspaceChannel = (model.workspaceChannel == .sessions) ? .general : .sessions
         } label: {
             HStack(spacing: 6) {
                 Circle()
@@ -1465,7 +1469,6 @@ struct SupervisorView: View {
             .accessibilityIdentifier("supervisor-schedules-button")
 
             Button("Board", systemImage: "square.grid.2x2") {
-                initialBrowseMode = .themes
                 activeSheet = .board
             }
             .accessibilityIdentifier("supervisor-board-button")
@@ -1554,9 +1557,13 @@ struct SupervisorView: View {
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
     }
 
+    private var hostUnreachable: Bool {
+        loadError.map { state == nil || SupervisorFormat.isUnavailable($0) } ?? false
+    }
+
     private var activeBanners: [TopBanner] {
         var list: [TopBanner] = []
-        let unreachable = loadError.map { state == nil || SupervisorFormat.isUnavailable($0) } ?? false
+        let unreachable = hostUnreachable
         if unreachable { list.append(.unreachable) }
         if budgetStatus?.isExceeded == true, modelSettings?.active.usesCodexPlan != true { list.append(.budget) }
         if let statusNote { list.append(statusNote.isAlert ? .statusAlert : .statusNote) }
@@ -1574,10 +1581,6 @@ struct SupervisorView: View {
         return list.sorted()
     }
 
-    private func showsBanner(_ banner: TopBanner) -> Bool {
-        showsAllBanners || activeBanners.first == banner
-    }
-
     private func dismissCatchUp(_ item: SupervisorCatchUp) {
         let token = item.seenToken
         dismissedCatchUpAt = token.at
@@ -1589,361 +1592,396 @@ struct SupervisorView: View {
         }
     }
 
-    @ViewBuilder
     private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false, shortAndWide: Bool = false) -> some View {
+        SupervisorRegion {
+            bannerContent(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, shortAndWide: shortAndWide)
+        }
+    }
+
+    private func bannerContent(composerFocused: Bool, compactForNeedsYou: Bool, shortAndWide: Bool) -> some View {
+        let banners = activeBanners
+        let visible = showsAllBanners ? banners[...] : banners.prefix(1)
         // On a short landscape or tabletop pane, put routine status beside
         // the channels. Urgent banners and expanded details keep the full width.
         let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
-        let sharedRail = shortAndWide && showsHorizontalChannelRail && !showsAllBanners && activeBanners.first == .autonomy
-        VStack(alignment: .leading, spacing: showsAllBanners ? 6 : 0) {
-            if !composerFocused, !compactForNeedsYou, showsBanner(.catchUp), let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt {
-                HStack(spacing: 6) {
-                    Button { showingCatchUp = true } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles.rectangle.stack")
-                                .font(.caption)
-                                .foregroundStyle(Theme.live)
-                            Text("Since you last looked · \(catchUp.summary)")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Theme.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Theme.muted)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Theme.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                        .contentShape(.rect)
+        let sharedRail = shortAndWide && showsHorizontalChannelRail && !showsAllBanners && banners.first == .autonomy
+        return VStack(alignment: .leading, spacing: showsAllBanners ? 6 : 0) {
+            SupervisorRegion {
+                catchUpAndBudget(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, visible: visible)
+            }
+            SupervisorRegion {
+                walkthroughBanner(visible: visible)
+            }
+            SupervisorRegion {
+                statusBanners(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, sharedRail: sharedRail, banners: banners, visible: visible)
+            }
+            SupervisorRegion {
+                channelRail(composerFocused: composerFocused, showsHorizontalChannelRail: showsHorizontalChannelRail, sharedRail: sharedRail, bannerCount: banners.count)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func catchUpAndBudget(composerFocused: Bool, compactForNeedsYou: Bool, visible: ArraySlice<TopBanner>) -> some View {
+        if !composerFocused, !compactForNeedsYou, visible.contains(.catchUp), let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt {
+            HStack(spacing: 6) {
+                Button { showingCatchUp = true } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.caption)
+                            .foregroundStyle(Theme.live)
+                        Text("Since you last looked · \(catchUp.summary)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
                     }
-                    .buttonStyle(.plain)
-                    Button { dismissCatchUp(catchUp) } label: {
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                Button { dismissCatchUp(catchUp) } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss catch-up")
+                .accessibilityIdentifier("supervisor-catch-up-dismiss")
+            }
+            .padding(.horizontal, Theme.gutter)
+            .accessibilityIdentifier("supervisor-catch-up-banner")
+            .sheet(isPresented: $showingCatchUp, onDismiss: {
+                if let active = self.catchUp { dismissCatchUp(active) }
+            }) {
+                SupervisorCatchUpView(catchUp: catchUp) {
+                    dismissCatchUp(catchUp)
+                }
+            }
+        }
+        if visible.contains(.budget), modelSettings?.active.usesCodexPlan != true, let budget = budgetStatus, budget.isExceeded {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "dollarsign.circle.fill")
+                        .foregroundStyle(Theme.alert)
+                        .font(.footnote.weight(.semibold))
+                    Text(String(format: "Daily budget reached ($%.2f / $%.2f)", budget.spentUsd, budget.effectiveLimit))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    Spacer(minLength: 4)
+                }
+                HStack(spacing: 8) {
+                    Button("+$10") { Task { await quickTopUpBudget(amount: 10) } }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(budgetBusy)
+                        .accessibilityIdentifier("supervisor-budget-add-10")
+                    Button("+$25") { Task { await quickTopUpBudget(amount: 25) } }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(budgetBusy)
+                        .accessibilityIdentifier("supervisor-budget-add-25")
+                    Button("+$$$…") { showingCustomBudgetPrompt = true }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(budgetBusy)
+                        .accessibilityIdentifier("supervisor-budget-add-custom")
+                    Button("Settings") { activeSheet = .budget }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(budgetBusy)
+                        .accessibilityIdentifier("supervisor-budget-open")
+                }
+            }
+            .padding(.horizontal, Theme.gutter)
+            .padding(.vertical, 8)
+            .background(Theme.alert.opacity(0.08))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("supervisor-budget-exceeded-banner")
+        }
+    }
+
+    @ViewBuilder
+    private func walkthroughBanner(visible: ArraySlice<TopBanner>) -> some View {
+        if visible.contains(.walkthrough), let walkthrough, walkthrough.active, let current = walkthrough.current {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: walkthrough.paused ? "pause.circle" : "rectangle.stack")
+                    .foregroundStyle(Theme.live)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Needs You · \(max(1, (walkthrough.items.firstIndex(where: { $0.id == current.id }) ?? 0) + 1))/\(max(1, walkthrough.total))")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(Theme.ink)
+                    Text(current.title).font(.caption.weight(.medium)).foregroundStyle(Theme.ink).lineLimit(1)
+                    Text(walkthrough.paused ? "Paused · the same card is ready on G2." : current.summary)
+                        .font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 0) {
+                    Button("Back") { Task { await moveWalkthrough("back") } }
+                        .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                    Button(walkthrough.paused ? "Resume" : "Pause") { Task { await moveWalkthrough(walkthrough.paused ? "resume" : "pause") } }
+                        .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                    Button("Next") { Task { await moveWalkthrough("next") } }
+                        .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                }
+                .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, Theme.gutter)
+            .padding(.vertical, 8)
+            .background(Theme.surface)
+            .accessibilityIdentifier("supervisor-walkthrough-bar")
+        }
+    }
+
+    @ViewBuilder
+    private func statusBanners(composerFocused: Bool, compactForNeedsYou: Bool, sharedRail: Bool, banners: [TopBanner], visible: ArraySlice<TopBanner>) -> some View {
+        if visible.contains(.unreachable), let loadError, state == nil || SupervisorFormat.isUnavailable(loadError) {
+            let copy = SupervisorFormat.errorCopy(loadError)
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.caution)
+                    .font(.footnote)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(copy.headline).font(.footnote.weight(.semibold)).foregroundStyle(Theme.ink)
+                    Text(copy.detail).font(.caption).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 4)
+                Button("Retry", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+            }
+            // A card inside the content margins, never a full-width band:
+            // on the Duo cover a band ran under the system status column,
+            // which covered its end ("cut in half").
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, Theme.gutter - 4)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("supervisor-unreachable-banner")
+        } else if let state {
+            if visible.contains(.warning), let warning = SupervisorFormat.warning(state) {
+                Text(warning)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(Theme.alert)
+                    .lineLimit(6)
+                    .accessibilityIdentifier("supervisor-freshness-warning")
+                    .padding(.horizontal, Theme.gutter)
+                    .padding(.top, 6)
+            }
+            if !composerFocused, !compactForNeedsYou, !sharedRail, visible.contains(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
+                autonomyBanner(line: autonomyLine, autonomy: state.autonomy, bannerCount: banners.count)
+            }
+            if !composerFocused, !compactForNeedsYou, visible.contains(.catchUpSummary), let catchUp = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !catchUp.isEmpty, catchUp != dismissedCatchUpSummary, cards.count > 1 {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.caption)
+                        .foregroundStyle(Theme.live)
+                    Text(catchUp)
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        dismissedCatchUpSummary = catchUp
+                    } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Theme.muted)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 32, height: 32)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss catch-up")
-                    .accessibilityIdentifier("supervisor-catch-up-dismiss")
+                    .accessibilityLabel("Dismiss summary")
                 }
                 .padding(.horizontal, Theme.gutter)
-                .accessibilityIdentifier("supervisor-catch-up-banner")
-                .sheet(isPresented: $showingCatchUp, onDismiss: {
-                    if let active = self.catchUp { dismissCatchUp(active) }
-                }) {
-                    SupervisorCatchUpView(catchUp: catchUp) {
-                        dismissCatchUp(catchUp)
-                    }
-                }
+                .padding(.vertical, 2)
             }
-            if showsBanner(.budget), modelSettings?.active.usesCodexPlan != true, let budget = budgetStatus, budget.isExceeded {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "dollarsign.circle.fill")
-                            .foregroundStyle(Theme.alert)
-                            .font(.footnote.weight(.semibold))
-                        Text(String(format: "Daily budget reached ($%.2f / $%.2f)", budget.spentUsd, budget.effectiveLimit))
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                        Spacer(minLength: 4)
-                    }
-                    HStack(spacing: 8) {
-                        Button("+$10") { Task { await quickTopUpBudget(amount: 10) } }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(budgetBusy)
-                            .accessibilityIdentifier("supervisor-budget-add-10")
-                        Button("+$25") { Task { await quickTopUpBudget(amount: 25) } }
-                            .font(.caption.weight(.medium))
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(budgetBusy)
-                            .accessibilityIdentifier("supervisor-budget-add-25")
-                        Button("+$$$…") { showingCustomBudgetPrompt = true }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(budgetBusy)
-                            .accessibilityIdentifier("supervisor-budget-add-custom")
-                        Button("Settings") { activeSheet = .budget }
-                            .font(.caption.weight(.medium))
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(budgetBusy)
-                            .accessibilityIdentifier("supervisor-budget-open")
-                    }
-                }
-                .padding(.horizontal, Theme.gutter)
-                .padding(.vertical, 8)
-                .background(Theme.alert.opacity(0.08))
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("supervisor-budget-exceeded-banner")
-            }
-            if showsBanner(.walkthrough), let walkthrough, walkthrough.active, let current = walkthrough.current {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: walkthrough.paused ? "pause.circle" : "rectangle.stack")
-                        .foregroundStyle(Theme.live)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Needs You · \(max(1, (walkthrough.items.firstIndex(where: { $0.id == current.id }) ?? 0) + 1))/\(max(1, walkthrough.total))")
-                            .font(.footnote.weight(.semibold)).foregroundStyle(Theme.ink)
-                        Text(current.title).font(.caption.weight(.medium)).foregroundStyle(Theme.ink).lineLimit(1)
-                        Text(walkthrough.paused ? "Paused · the same card is ready on G2." : current.summary)
-                            .font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
-                    }
-                    Spacer(minLength: 4)
-                    HStack(spacing: 0) {
-                        Button("Back") { Task { await moveWalkthrough("back") } }
-                            .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-                        Button(walkthrough.paused ? "Resume" : "Pause") { Task { await moveWalkthrough(walkthrough.paused ? "resume" : "pause") } }
-                            .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-                        Button("Next") { Task { await moveWalkthrough("next") } }
-                            .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-                    }
-                    .font(.footnote.weight(.semibold))
-                }
-                .padding(.horizontal, Theme.gutter)
-                .padding(.vertical, 8)
-                .background(Theme.surface)
-                .accessibilityIdentifier("supervisor-walkthrough-bar")
-            }
-            if showsBanner(.unreachable), let loadError, state == nil || SupervisorFormat.isUnavailable(loadError) {
-                let copy = SupervisorFormat.errorCopy(loadError)
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.caution)
+        }
+        if !composerFocused, let statusNote, visible.contains(statusNote.isAlert ? .statusAlert : .statusNote) {
+            HStack {
+                NoteLine(note: statusNote)
+                Spacer(minLength: 8)
+                Button {
+                    self.statusNote = nil
+                } label: {
+                    Image(systemName: "xmark")
                         .font(.footnote)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(copy.headline).font(.footnote.weight(.semibold)).foregroundStyle(Theme.ink)
-                        Text(copy.detail).font(.caption).foregroundStyle(Theme.muted)
-                    }
-                    Spacer(minLength: 4)
-                    Button("Retry", systemImage: "arrow.clockwise") { Task { await refresh() } }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Theme.live)
-                        .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
                 }
-                // A card inside the content margins, never a full-width band:
-                // on the Duo cover a band ran under the system status column,
-                // which covered its end ("cut in half").
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .padding(.horizontal, Theme.gutter - 4)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("supervisor-unreachable-banner")
-            } else if let state {
-                if showsBanner(.warning), let warning = SupervisorFormat.warning(state) {
-                    Text(warning)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.alert)
-                        .lineLimit(6)
-                        .accessibilityIdentifier("supervisor-freshness-warning")
-                        .padding(.horizontal, Theme.gutter)
-                        .padding(.top, 6)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close message")
+            }
+            .padding(.horizontal, Theme.gutter)
+            .padding(.vertical, 4)
+        }
+        if !composerFocused, !compactForNeedsYou, banners.count > 1,
+           showsAllBanners || banners.first != .autonomy {
+            bannerDetailsButton(count: banners.count).padding(.horizontal, Theme.gutter)
+        }
+    }
+
+    @ViewBuilder
+    private func channelRail(composerFocused: Bool, showsHorizontalChannelRail: Bool, sharedRail: Bool, bannerCount: Int) -> some View {
+        // On regular-width iPad split views, the Workspace sidebar already shows all
+        // channels and projects, so hide the duplicate horizontal chip rail to keep
+        // the Supervisor chat uncluttered.
+        if !composerFocused, showsHorizontalChannelRail, (state != nil || modelSettings != nil) {
+            VStack(alignment: .leading, spacing: 4) {
+                SafeAreaChipRow {
+                if sharedRail, let line = SupervisorFormat.autonomyLine(state?.autonomy) {
+                    autonomyBanner(line: line, autonomy: state?.autonomy, bannerCount: bannerCount).frame(width: 348)
                 }
-                if !composerFocused, !compactForNeedsYou, !sharedRail, showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
-                    autonomyBanner(line: autonomyLine, autonomy: state.autonomy)
-                }
-                if !composerFocused, !compactForNeedsYou, showsBanner(.catchUpSummary), let catchUp = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !catchUp.isEmpty, catchUp != dismissedCatchUpSummary, cards.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.caption)
-                            .foregroundStyle(Theme.live)
-                        Text(catchUp)
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Button {
-                            dismissedCatchUpSummary = catchUp
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Theme.muted)
-                                .frame(width: 32, height: 32)
-                                .contentShape(.rect)
+                        if let checkLabel = SupervisorQuietCheckFormatter.badge(nextCheckDate: state?.nextTickAt) {
+                            BoardQuietCheckPill(label: checkLabel.replacingOccurrences(of: "Next quiet check in ", with: ""))
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(checkLabel)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss summary")
+
+                        let isGeneral = model.workspaceChannel == .general
+                        Button {
+                            model.workspaceChannel = .general
+                        } label: {
+                            Text("#general")
+                                .font(Theme.Typography.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(isGeneral ? Theme.ink : Theme.surface, in: Capsule())
+                                .foregroundStyle(isGeneral ? Theme.canvas : Theme.ink)
+                        }
+                        .buttonStyle(ChipButtonStyle())
+
+                        let isNeedsYou = model.workspaceChannel == .needsYou
+                        Button {
+                            model.workspaceChannel = .needsYou
+                        } label: {
+                            Text(activeCards.isEmpty ? "#needs-you" : "#needs-you · \(activeCards.count)")
+                                .font(Theme.Typography.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isNeedsYou
+                                        ? Theme.ink
+                                        : (activeCards.isEmpty ? Theme.surface : Theme.caution.opacity(0.16)),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(
+                                    isNeedsYou
+                                        ? Theme.canvas
+                                        : (activeCards.isEmpty ? Theme.ink : Theme.caution)
+                                )
+                        }
+                        .buttonStyle(ChipButtonStyle())
+                        .accessibilityIdentifier("supervisor-channel-needs-you")
+
+                        // Tasks have one home, the Tasks tab.
+
+                        let isSessions = model.workspaceChannel == .sessions
+                        let sessionsTotal = state?.activeSummary?.total ?? state?.snapshot?.threads.count ?? 0
+                        if sessionsTotal > 0 || isSessions {
+                            Button {
+                                model.workspaceChannel = .sessions
+                            } label: {
+                                Text(sessionsTotal > 0 ? "#sessions · \(sessionsTotal)" : "#sessions")
+                                    .font(Theme.Typography.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(isSessions ? Theme.ink : Theme.surface, in: Capsule())
+                                    .foregroundStyle(isSessions ? Theme.canvas : Theme.ink)
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                        }
+
+                        let isActivity = model.workspaceChannel == .activity
+                        Button {
+                            model.workspaceChannel = .activity
+                        } label: {
+                            let count = state?.activityEvents.count ?? 0
+                            Text(count > 0 ? "#activity · \(count)" : "#activity")
+                                .font(Theme.Typography.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(isActivity ? Theme.ink : Theme.surface, in: Capsule())
+                                .foregroundStyle(isActivity ? Theme.canvas : Theme.ink)
+                        }
+                        .buttonStyle(ChipButtonStyle())
+
+                        if case .general = model.workspaceChannel {
+                            Button {
+                                withAnimation(.spring(duration: 0.2)) {
+                                    showingQuickTaskBar.toggle()
+                                }
+                            } label: {
+                                Label("Task", systemImage: "plus")
+                                    .font(Theme.Typography.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(showingQuickTaskBar ? Theme.live.opacity(0.2) : Theme.surface, in: Capsule())
+                                    .foregroundStyle(showingQuickTaskBar ? Theme.live : Theme.ink)
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                        }
+
+
+                        ForEach(channelSummaries) { ch in
+                            let projName: String = {
+                                if case let .project(name) = ch.kind { return name }
+                                return ch.displayName
+                            }()
+                            let isSelected: Bool = {
+                                switch model.workspaceChannel {
+                                case .project(let active), .subchannel(let active, _):
+                                    return active.caseInsensitiveCompare(projName) == .orderedSame
+                                default:
+                                    return false
+                                }
+                            }()
+                            Button {
+                                model.workspaceChannel = isSelected ? .general : .project(projName)
+                            } label: {
+                                Text(ch.waitingCount > 0 ? "#\(projName) · \(ch.waitingCount)" : "#\(projName)")
+                                    .font(Theme.Typography.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(isSelected ? Theme.ink : Theme.surface, in: Capsule())
+                                    .foregroundStyle(isSelected ? Theme.canvas : Theme.ink)
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                        }
                     }
                     .padding(.horizontal, Theme.gutter)
-                    .padding(.vertical, 2)
                 }
-            }
-            if !composerFocused, let statusNote, showsBanner(statusNote.isAlert ? .statusAlert : .statusNote) {
-                HStack {
-                    NoteLine(note: statusNote)
-                    Spacer(minLength: 8)
-                    Button {
-                        self.statusNote = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                            .frame(width: 44, height: 44)
-                            .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Close message")
+                .accessibilityIdentifier("supervisor-project-channels")
                 }
-                .padding(.horizontal, Theme.gutter)
-                .padding(.vertical, 4)
-            }
-            if !composerFocused, !compactForNeedsYou, activeBanners.count > 1,
-               showsAllBanners || activeBanners.first != .autonomy {
-                bannerDetailsButton.padding(.horizontal, Theme.gutter)
-            }
-            // On regular-width iPad split views, the Workspace sidebar already shows all
-            // channels and projects, so hide the duplicate horizontal chip rail to keep
-            // the Supervisor chat uncluttered.
-            if !composerFocused, showsHorizontalChannelRail, (state != nil || modelSettings != nil) {
-                VStack(alignment: .leading, spacing: 4) {
-                    SafeAreaChipRow {
-                    if sharedRail, let line = SupervisorFormat.autonomyLine(state?.autonomy) {
-                        autonomyBanner(line: line, autonomy: state?.autonomy).frame(width: 348)
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            if let checkLabel = SupervisorQuietCheckFormatter.badge(nextCheckDate: state?.nextTickAt) {
-                                BoardQuietCheckPill(label: checkLabel.replacingOccurrences(of: "Next quiet check in ", with: ""))
-                                    .accessibilityElement(children: .ignore)
-                                    .accessibilityLabel(checkLabel)
-                            }
 
-                            let isGeneral = model.workspaceChannel == .general
-                            Button {
-                                model.workspaceChannel = .general
-                            } label: {
-                                Text("#general")
-                                    .font(Theme.Typography.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(isGeneral ? Theme.ink : Theme.surface, in: Capsule())
-                                    .foregroundStyle(isGeneral ? Theme.canvas : Theme.ink)
-                            }
-                            .buttonStyle(ChipButtonStyle())
+                if case .project = model.workspaceChannel, !subchannelSummaries.isEmpty {
+                    subchannelStrip
+                } else if case .subchannel = model.workspaceChannel, !subchannelSummaries.isEmpty {
+                    subchannelStrip
+                }
 
-                            let isNeedsYou = model.workspaceChannel == .needsYou
-                            Button {
-                                model.workspaceChannel = .needsYou
-                            } label: {
-                                Text(activeCards.isEmpty ? "#needs-you" : "#needs-you · \(activeCards.count)")
-                                    .font(Theme.Typography.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        isNeedsYou
-                                            ? Theme.ink
-                                            : (activeCards.isEmpty ? Theme.surface : Theme.caution.opacity(0.16)),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(
-                                        isNeedsYou
-                                            ? Theme.canvas
-                                            : (activeCards.isEmpty ? Theme.ink : Theme.caution)
-                                    )
-                            }
-                            .buttonStyle(ChipButtonStyle())
-                            .accessibilityIdentifier("supervisor-channel-needs-you")
-
-                            // Tasks have one home, the Tasks tab.
-
-                            let isSessions = model.workspaceChannel == .sessions
-                            let sessionsTotal = state?.activeSummary?.total ?? state?.snapshot?.threads.count ?? 0
-                            if sessionsTotal > 0 || isSessions {
-                                Button {
-                                    model.workspaceChannel = .sessions
-                                } label: {
-                                    Text(sessionsTotal > 0 ? "#sessions · \(sessionsTotal)" : "#sessions")
-                                        .font(Theme.Typography.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(isSessions ? Theme.ink : Theme.surface, in: Capsule())
-                                        .foregroundStyle(isSessions ? Theme.canvas : Theme.ink)
-                                }
-                                .buttonStyle(ChipButtonStyle())
-                            }
-
-                            let isActivity = model.workspaceChannel == .activity
-                            Button {
-                                model.workspaceChannel = .activity
-                            } label: {
-                                let count = state?.activityEvents.count ?? 0
-                                Text(count > 0 ? "#activity · \(count)" : "#activity")
-                                    .font(Theme.Typography.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(isActivity ? Theme.ink : Theme.surface, in: Capsule())
-                                    .foregroundStyle(isActivity ? Theme.canvas : Theme.ink)
-                            }
-                            .buttonStyle(ChipButtonStyle())
-
-                            if case .general = model.workspaceChannel {
-                                Button {
-                                    withAnimation(.spring(duration: 0.2)) {
-                                        showingQuickTaskBar.toggle()
-                                    }
-                                } label: {
-                                    Label("Task", systemImage: "plus")
-                                        .font(Theme.Typography.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(showingQuickTaskBar ? Theme.live.opacity(0.2) : Theme.surface, in: Capsule())
-                                        .foregroundStyle(showingQuickTaskBar ? Theme.live : Theme.ink)
-                                }
-                                .buttonStyle(ChipButtonStyle())
-                            }
-
-
-                            ForEach(channelSummaries) { ch in
-                                let projName: String = {
-                                    if case let .project(name) = ch.kind { return name }
-                                    return ch.displayName
-                                }()
-                                let isSelected: Bool = {
-                                    switch model.workspaceChannel {
-                                    case .project(let active), .subchannel(let active, _):
-                                        return active.caseInsensitiveCompare(projName) == .orderedSame
-                                    default:
-                                        return false
-                                    }
-                                }()
-                                Button {
-                                    model.workspaceChannel = isSelected ? .general : .project(projName)
-                                } label: {
-                                    Text(ch.waitingCount > 0 ? "#\(projName) · \(ch.waitingCount)" : "#\(projName)")
-                                        .font(Theme.Typography.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(isSelected ? Theme.ink : Theme.surface, in: Capsule())
-                                        .foregroundStyle(isSelected ? Theme.canvas : Theme.ink)
-                                }
-                                .buttonStyle(ChipButtonStyle())
-                            }
-                        }
+                if !availableLabels.isEmpty,
+                   (model.workspaceChannel == .needsYou || isDeckExpanded) {
+                    BoardLabelChipsRow(labels: availableLabels, activeFilters: $activeLabelFilters)
                         .padding(.horizontal, Theme.gutter)
-                    }
-                    .accessibilityIdentifier("supervisor-project-channels")
-                    }
-
-                    if case .project = model.workspaceChannel, !subchannelSummaries.isEmpty {
-                        subchannelStrip
-                    } else if case .subchannel = model.workspaceChannel, !subchannelSummaries.isEmpty {
-                        subchannelStrip
-                    }
-
-                    if !availableLabels.isEmpty,
-                       (model.workspaceChannel == .needsYou || isDeckExpanded) {
-                        BoardLabelChipsRow(labels: availableLabels, activeFilters: $activeLabelFilters)
-                            .padding(.horizontal, Theme.gutter)
-                            .padding(.bottom, 4)
-                    }
+                        .padding(.bottom, 4)
                 }
             }
         }
@@ -1971,6 +2009,25 @@ struct SupervisorView: View {
             }
             .padding(.horizontal, Theme.gutter)
         }
+    }
+
+    private var composerModelButton: ComposerModelButton {
+        let active = modelSettings?.active
+        let short: String
+        switch active?.provider {
+        case "codex-cli": short = "Codex"
+        case "claude-cli", "anthropic": short = "Claude"
+        case "chatgpt": short = "ChatGPT"
+        case "openai": short = "OpenAI"
+        default: short = "Model"
+        }
+        let name = FleetSessionSettingsFormat.shortModelLabel(active?.model)
+        return ComposerModelButton(
+            name: name == "Model" ? short : name.replacingOccurrences(of: "gpt-", with: "GPT-"),
+            compactName: short,
+            effort: model.supervisorReasoningEffort?.displayLabel,
+            open: { activeSheet = .chatSettings }
+        )
     }
 
     private var modelActiveLabel: String {
@@ -2176,12 +2233,12 @@ struct SupervisorView: View {
         }
     }
 
-    private var bannerDetailsButton: some View {
+    private func bannerDetailsButton(count: Int) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
         } label: {
             HStack(spacing: 4) {
-                Text(showsAllBanners ? "Show less" : "\(activeBanners.count - 1) more")
+                Text(showsAllBanners ? "Show less" : "\(count - 1) more")
                 Image(systemName: showsAllBanners ? "chevron.up" : "chevron.down")
             }
             .font(.caption.weight(.semibold))
@@ -2191,13 +2248,13 @@ struct SupervisorView: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(showsAllBanners ? "Show less" : "Details: \(activeBanners.count - 1) more")
+        .accessibilityLabel(showsAllBanners ? "Show less" : "Details: \(count - 1) more")
         .accessibilityIdentifier("supervisor-banner-details")
     }
 
-    private func autonomyBanner(line: String, autonomy: SupervisorAutonomy?) -> some View {
+    private func autonomyBanner(line: String, autonomy: SupervisorAutonomy?, bannerCount: Int) -> some View {
         let latestVetoable = autonomy?.recentActions.first(where: { $0.canVeto && !$0.vetoed })
-        let inlineDetails = !showsAllBanners && activeBanners.count > 1
+        let inlineDetails = !showsAllBanners && bannerCount > 1
         return HStack(spacing: 6) {
             Image(systemName: "bolt.fill")
                 .font(.caption)
@@ -2223,7 +2280,7 @@ struct SupervisorView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("supervisor-autonomy-veto")
             }
-            if inlineDetails { bannerDetailsButton }
+            if inlineDetails { bannerDetailsButton(count: bannerCount) }
         }
         .padding(.horizontal, Theme.gutter)
         .frame(minHeight: 36)

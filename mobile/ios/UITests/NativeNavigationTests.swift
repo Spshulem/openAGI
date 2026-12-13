@@ -325,6 +325,28 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertTrue(element(app, "supervisor-question-context-context-fixture").waitForExistence(timeout: 5))
     }
 
+    func testTerminalOpensEmbeddedSessionsWithBannerDetails() {
+        let app = launch(["--ui-deck-collapsed", "--ui-compact-supervisor"])
+        tab(app, "Chat")
+        tap(app, "chat-conversations")
+        tap(app, "conversation-supervisor")
+        let terminal = app.buttons["supervisor-active-sessions-pill"].firstMatch
+        let details = app.buttons["supervisor-banner-details"].firstMatch
+        XCTAssertTrue(details.waitForExistence(timeout: 10))
+        for _ in 0..<2 {
+            terminal.tap()
+            XCTAssertTrue(app.buttons["Scan now"].firstMatch.waitForExistence(timeout: 6))
+            XCTAssertFalse(element(app, "chat-composer").exists)
+            details.tap()
+            let summary = app.staticTexts["Two other checks finished overnight."].firstMatch
+            XCTAssertTrue(summary.waitForExistence(timeout: 4))
+            details.tap()
+            XCTAssertTrue(summary.waitForNonExistence(timeout: 4))
+            terminal.tap()
+            XCTAssertTrue(element(app, "chat-composer").waitForExistence(timeout: 6))
+        }
+    }
+
     func testSupervisorCompactChatControls() {
         let app = launch(["--ui-deck-collapsed", "--ui-compact-supervisor"])
         tab(app, "Chat")
@@ -342,11 +364,11 @@ final class NativeNavigationTests: XCTestCase {
         }
         XCTAssertFalse(queue.exists || effortMenu.exists || modelMenu.exists)
         let sheet = app.navigationBars["Chat settings"]
+        let selector = app.buttons["supervisor-chat-model"].firstMatch
         func openSettings() {
-            tap(app, "supervisor-options-menu")
-            let settings = app.buttons["Chat settings"].firstMatch
-            XCTAssertTrue(settings.waitForExistence(timeout: 5))
-            settings.tap()
+            XCTAssertTrue(selector.waitForExistence(timeout: 5))
+            XCTAssertTrue(selector.isHittable)
+            selector.tap()
             XCTAssertTrue(sheet.waitForExistence(timeout: 5))
         }
         openSettings()
@@ -380,7 +402,10 @@ final class NativeNavigationTests: XCTestCase {
             let review = element(app, "supervisor-expand-deck")
             let agents = element(app, "supervisor-pulse-agents")
             XCTAssertFalse(effortMenu.exists || modelMenu.exists || queue.exists)
-            if app.frame.width >= 350 {
+            XCTAssertGreaterThanOrEqual(selector.frame.height, 44)
+            XCTAssertFalse(selector.frame.intersects(element(app, "chat-dictation").frame))
+            XCTAssertTrue(selector.isHittable)
+            if app.frame.width >= 370 {
                 XCTAssertEqual(element(app, "chat-composer").frame.midY, attach.frame.midY, accuracy: 2,
                                "The editor fits beside its controls without a settings row")
             }
