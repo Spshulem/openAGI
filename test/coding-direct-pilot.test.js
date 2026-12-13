@@ -2529,6 +2529,7 @@ while true; do sleep 0.05; done
   fs.writeFileSync(
     fakeCodex,
     `#!/usr/bin/env node
+if (process.argv[2] === "sandbox") process.exit(0);
 const readline = require("node:readline");
 const fs = require("node:fs");
 process.on("SIGINT", () => {});

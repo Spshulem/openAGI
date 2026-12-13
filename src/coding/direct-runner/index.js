@@ -237,6 +237,7 @@ export class DirectRunnerManager {
     return {
       enabled: allowlistedNodes.length > 0,
       allowlistedNodes,
+      codexSandbox: this.codexDriver.sandbox?.status() ?? null,
       activeTurnChatIds: [...this.activeTurns.keys()]
     };
   }
@@ -993,6 +994,11 @@ export class DirectRunnerManager {
         }
         const hostNodeId = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId ?? "local";
         this.assertNodeAllowed(hostNodeId);
+        const local = typeof this.localHostNodeId === "function" ? this.localHostNodeId() : this.localHostNodeId;
+        const provider = chat?.executionBinding?.provider ?? chat?.provider ?? "codex";
+        if (String(provider).toLowerCase() === "codex" && (hostNodeId === local || hostNodeId === "local" || !this.nodeDispatch)) {
+          return this.codexDriver.sandbox?.check();
+        }
       },
       sendTurn: (args) => this.sendTurn(args),
       interrupt: (chatId) => this.interrupt(chatId),
@@ -1035,6 +1041,7 @@ export function createCodingDirectCapability({
       for (const state of remoteTurns.values()) if (state.status === "running") count += 1;
       return count;
     },
+    sandboxStatus: () => codex.sandbox?.status() ?? null,
     commandCallbacks() {
       const rows = [];
       for (const state of remoteTurns.values()) {

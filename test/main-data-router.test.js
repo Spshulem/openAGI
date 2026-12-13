@@ -187,6 +187,7 @@ test("a paired worker's owner can inspect local Codex callbacks without forwardi
     codingDirectOptions: {
       getAllowedNodes: () => new Set(["*"]),
       codexDriver: {
+        sandbox: { status: () => ({ state: "ready", checkedAt: 1000 }) },
         runTurn: async ({ onApproval }) => {
           workerDecision = await onApproval({ kind: "command", command: "private worker command",
             isCallbackLive: () => workerCallbackLive });
@@ -234,6 +235,7 @@ test("a paired worker's owner can inspect local Codex callbacks without forwardi
 
   const dispatch = (operation, payload) => worker.runtime.nodeCapabilities.dispatch(hostNodeId, "coding-direct", operation, payload);
   const { turnId } = await dispatch("start_turn", { chatId: "worker-chat", provider: "codex" });
+  assert.deepEqual((await (await read()).json()).workerCodexSandbox, { state: "ready", checkedAt: 1000 });
   const store = worker.runtime.getCodingDirectRunner({ create: true }).approvalStore;
   let localDecision;
   const local = store.raise({ chatId: "local-chat", sourceKind: "direct:codex", kind: "command",

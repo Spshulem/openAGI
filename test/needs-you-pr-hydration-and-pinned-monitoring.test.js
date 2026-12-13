@@ -206,6 +206,9 @@ test("CodexDirectDriver auto-recovers from invalid paginated history lineage via
   fs.writeFileSync(
     fakeBin,
     `#!/usr/bin/env node
+if (process.argv[2] === "sandbox") {
+  process.exit(process.argv.slice(3).join(" ") === "-- /usr/bin/true" ? 0 : 1);
+}
 const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
