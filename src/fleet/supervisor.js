@@ -12,6 +12,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { readThreadConversation, unavailableConversation } from "./conversation.js";
+import { sourceTurn } from "../coding/source-turn.js";
 import { catchUpActionsAfter } from "./catch-up.js";
 import os from "node:os";
 import { SelfFixHub } from "./remote.js";
@@ -9719,7 +9720,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
     const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending", requireDirectHandler: true })?.length ?? 0;
-    const busy = String(chat.status ?? "").toLowerCase() === "running"
+    const sourceBusy = sourceTurn(chat)?.fresh === true;
+    const busy = sourceBusy || String(chat.status ?? "").toLowerCase() === "running"
       || runner?.status?.()?.activeTurnChatIds?.includes(cid) === true;
     return {
       ok: true,
@@ -9750,7 +9752,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         unavailable: directCodex ? {} : { serviceTier: "Speed is only available for native Codex sessions." },
         pendingPermissionCount: pending,
         activeTurn: null,
-        takesEffect: busy
+        takesEffect: sourceBusy ? "Paseo is still running this conversation. Wait for the current turn before switching."
+          : busy
           ? "Changes take effect on the next OpenAGI native turn."
           : "The next OpenAGI native turn uses the confirmed settings."
       }
