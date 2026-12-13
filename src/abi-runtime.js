@@ -1680,7 +1680,10 @@ export class AbiRuntime {
     }
     // Whatever could not be sent still reaches the owner's feed (Mac
     // notification, phone), instead of sitting unread in a session.
-    if (!result.delivered) this.noticeScheduledRun(job, result.reply);
+    if (!result.delivered) {
+      const notice = this.noticeScheduledRun(job, result.reply);
+      if (notice?.id && isPortfolioBriefJob(job)) result.accountabilityOutreachId = notice.id;
+    }
     // Also surface Supervisor-originated scheduled runs (e.g. weekly SEO review,
     // daily blog check, video performance digest) into the Supervisor chat feed
     // when available — UNLESS the exact assistant reply was already persisted
@@ -1736,7 +1739,7 @@ export class AbiRuntime {
 
   noticeScheduledRun(job, text) {
     try {
-      this.outreach?.append({
+      return this.outreach?.append({
         type: "scheduled-run",
         sourceRef: { kind: "cron", id: job.id },
         title: job.name ?? "Scheduled run",
