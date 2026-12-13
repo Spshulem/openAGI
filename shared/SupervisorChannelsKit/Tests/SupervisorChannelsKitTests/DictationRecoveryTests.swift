@@ -49,6 +49,29 @@ final class DictationRecoveryTests: XCTestCase {
                        "  Pasted draft\nFirst thought Second thought. Second thought.")
     }
 
+    func testChunkEndsAtAPauseOrAtTheHardLimit() {
+        var window = DictationChunkBoundary()
+        XCTAssertFalse(window.append(frames: 16_000, quiet: false, sampleRate: 1_000))
+        XCTAssertFalse(window.append(frames: 100, quiet: true, sampleRate: 1_000))
+        XCTAssertFalse(window.append(frames: 100, quiet: false, sampleRate: 1_000))
+        XCTAssertFalse(window.append(frames: 200, quiet: true, sampleRate: 1_000))
+        XCTAssertTrue(window.append(frames: 50, quiet: true, sampleRate: 1_000))
+
+        var continuousSpeech = DictationChunkBoundary()
+        XCTAssertFalse(continuousSpeech.append(frames: 23_999, quiet: false, sampleRate: 1_000))
+        XCTAssertTrue(continuousSpeech.append(frames: 1, quiet: false, sampleRate: 1_000))
+    }
+
+    func testTimedRepetitionIsKeptButCumulativeSuffixIsNotDuplicated() {
+        var transcript = DictationTranscript(base: "")
+        _ = transcript.receive("First thought.", isFinal: false, endsUtterance: true)
+        _ = transcript.receive("No.", isFinal: false, endsUtterance: true)
+        XCTAssertEqual(transcript.receive("No. Next", isFinal: false), "First thought. No. Next")
+        let timeAdvanced = DictationTranscript.isLaterSpeech(previousEnd: 2.0, segments: [(2.6, 2.8)])
+        XCTAssertEqual(transcript.receive("No.", isFinal: true, startsNewUtterance: true, followsPreviousSpeech: timeAdvanced),
+                       "First thought. No. Next No.")
+    }
+
     func testEmptyFinalDoesNotDiscardPartial() {
         var attempt = DictationTranscript(base: "Draft")
         _ = attempt.receive("last words", isFinal: false)

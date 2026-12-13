@@ -39,14 +39,21 @@ public struct DictationTranscript: Equatable {
             guard let sinceLastResult, sinceLastResult >= pauseGap else { return false }
             return restartsWithoutTiming(live: live, text: text)
         }
-        guard first.0 >= previousEnd + utteranceGap else { return false }
+        guard isLaterSpeech(previousEnd: previousEnd, segments: segments) else { return false }
         // Only text that extends everything already live is a continuation;
         // two utterances may share a first word ("I need milk", "I also need
         // bread"), and the timing above is what separates them.
         let normalize = { (value: String) in value.lowercased().filter { $0.isLetter || $0.isNumber || $0 == " " }
             .split(separator: " ").joined(separator: " ") }
         let liveText = normalize(live)
-        return liveText.isEmpty || !normalize(text).hasPrefix(liveText)
+        let next = normalize(text)
+        return liveText.isEmpty || next == liveText || !next.hasPrefix(liveText + " ")
+    }
+
+    static func isLaterSpeech(previousEnd: TimeInterval?, segments: [(TimeInterval, TimeInterval)]) -> Bool {
+        guard let previousEnd, previousEnd > 0, let first = segments.first,
+              first.0 > 0, first.1 > first.0 else { return false }
+        return first.0 >= previousEnd + utteranceGap
     }
 
     // On device, a pause often ends an utterance with neither isFinal nor
@@ -84,8 +91,8 @@ public struct DictationTranscript: Equatable {
     // endsUtterance: iOS marked this result as the end of an utterance
     // (speech metadata) without finishing the request; the next result
     // starts the next utterance.
-    public mutating func receive(_ text: String, isFinal: Bool, startsNewUtterance: Bool = false, endsUtterance: Bool = false) -> String {
-        let kept = requestCommitted.joined(separator: " ")
+    public mutating func receive(_ text: String, isFinal: Bool, startsNewUtterance: Bool = false,
+                                 endsUtterance: Bool = false, followsPreviousSpeech: Bool = false) -> String {
         // An inferred boundary can also be followed by a cumulative result.
         // Strip only text from this recognition request, never from a prior
         // audio chunk (the speaker may deliberately repeat it).
@@ -94,7 +101,7 @@ public struct DictationTranscript: Equatable {
             requestCommitted.append(live)
             live = ""
         }
-        let fresh = Self.droppingRepeat(of: startsNewUtterance ? requestCommitted.joined(separator: " ") : kept, from: text)
+        let fresh = followsPreviousSpeech ? text : droppingCommittedPrefix(from: text)
         if !fresh.isEmpty || !isFinal { live = fresh }
         if isFinal {
             finished.append(live); live = ""
@@ -103,6 +110,16 @@ public struct DictationTranscript: Equatable {
             finished.append(live); requestCommitted.append(live); live = ""
         }
         return draft
+    }
+
+    private func droppingCommittedPrefix(from text: String) -> String {
+        // A cumulative result may restart at a later committed utterance.
+        for index in requestCommitted.indices {
+            let kept = requestCommitted[index...].joined(separator: " ")
+            let tail = Self.droppingRepeat(of: kept, from: text)
+            if tail != text { return tail }
+        }
+        return text
     }
 
     // A result that repeats the utterance already kept ("Before the pause.

@@ -404,7 +404,7 @@ struct FleetConversationView: View {
             if focused { dictation.stop() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { dictation.stop() }
+            if phase == .background || (phase == .inactive && dictation.isListening) { dictation.stop() }
         }
         .onDisappear {
             dictation.stop()
@@ -875,7 +875,7 @@ struct FleetConversationView: View {
     private func bottomReplyBar(proxy: ScrollViewProxy) -> some View {
         if showsReplyBar && !activeThread.key.hasPrefix("fleet:") {
             let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let canSend = (!trimmed.isEmpty || !draftAttachments.isEmpty) && !sendingReply && !isPreparingImages
+            let canSend = (!trimmed.isEmpty || !draftAttachments.isEmpty) && !sendingReply && !isPreparingImages && !dictation.isFinishing
             VStack(alignment: .leading, spacing: 6) {
                 Rectangle()
                     .fill(Theme.edge)

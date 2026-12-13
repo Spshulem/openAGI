@@ -456,7 +456,8 @@ public struct HubQueueSnapshot: Codable, Equatable, Sendable {
         self.ended = ended
     }
     /// The primary message the hub is running now, if it came through the queue.
-    public var running: HubQueueItem? { items.first { $0.state == "running" && $0.lane != "parallel" } ?? items.first { $0.state == "running" } }
+    public var primaryRunning: HubQueueItem? { items.first { $0.state == "running" && $0.lane != "parallel" } }
+    public var running: HubQueueItem? { primaryRunning ?? runningItems.first }
     /// All currently running items across primary + parallel lanes.
     public var runningItems: [HubQueueItem] { items.filter { $0.state == "running" } }
     /// Additional items running concurrently in parallel lanes.

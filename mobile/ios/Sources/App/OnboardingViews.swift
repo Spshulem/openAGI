@@ -179,7 +179,12 @@ struct StepByStepWelcomeView: View {
                                 .background(Theme.surfaceFill, in: Capsule())
                         }
 
-                        Text("Supervisor Needs You decision deck & reasoning Effort picker, Projects Status Board & Strategic Charters, Requests Ledger, Cmd-K coding search across 6 harnesses, Load Balancer pools, Voice Mode, Live Activities, Watch & iPhone Duo.")
+                        Text("Watch live coding sessions through your hub. Open Sessions to check progress and Needs You to review decisions. You can also review decisions on Apple Watch.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("Want older conversations in OpenAGI? After connecting, choose Import / Migrate from the Supervisor menu. You can watch live sessions without importing history.")
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -828,9 +833,9 @@ private struct ZeroToOneStarterSummaryItem: Identifiable, Sendable {
         ),
         ZeroToOneStarterSummaryItem(
             id: "import-chats",
-            icon: "tray.and.arrow.down.fill",
-            title: "Import & monitor agent chats",
-            detail: "Read-only import across Claude Code, Codex, Cursor, Conductor, Antigravity & Paseo."
+            icon: "macbook.and.iphone",
+            title: "Watch coding sessions with a hub",
+            detail: "Connect a Mac or server for live sessions. Import older chats separately from the Supervisor menu."
         )
     ]
 }

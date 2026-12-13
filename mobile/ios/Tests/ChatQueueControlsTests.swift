@@ -14,6 +14,8 @@ final class HeldStreamProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var hold: Set<String> = []
     nonisolated(unsafe) static var sent: [Sent] = []
     nonisolated(unsafe) static var interrupts: [String] = []
+    nonisolated(unsafe) static var parallelRequestPaths: [String] = []
+    nonisolated(unsafe) static var parallelAnswer = "{}"
     // requestId of the turn to stop -> (status code, JSON body). Runs on the
     // loader thread; may call `release`.
     nonisolated(unsafe) static var answerInterrupt: (@Sendable (String) -> (Int, String))?
@@ -25,6 +27,7 @@ final class HeldStreamProtocol: URLProtocol, @unchecked Sendable {
         lock.withLock {
             held = [:]; hold = []; sent = []; interrupts = []
             answerInterrupt = nil; heartbeatStatus = 200; history = "{\"messages\":[]}"
+            parallelRequestPaths = []; parallelAnswer = "{}"
         }
     }
     static var sentTexts: [String] { lock.withLock { sent.map(\.text) } }
@@ -89,6 +92,15 @@ final class HeldStreamProtocol: URLProtocol, @unchecked Sendable {
             }
             return
         }
+        if path.hasSuffix("/run-parallel") && request.httpMethod == "POST" {
+            let answer = Self.lock.withLock {
+                let query = request.url?.query
+                Self.parallelRequestPaths.append(path + (query.map { "?" + $0 } ?? ""))
+                return Self.parallelAnswer
+            }
+            respond(200, answer)
+            return
+        }
         if path.hasSuffix("/interrupt") {
             let requestId = body()["requestId"] as? String ?? ""
             let answer = Self.lock.withLock { () -> (@Sendable (String) -> (Int, String))? in
@@ -125,13 +137,14 @@ final class ChatQueueControlsTests: XCTestCase {
     }
 
     @MainActor
-    private func conversation() -> ChatConversation {
+    private func conversation(conversationID: String = "main") -> ChatConversation {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HeldStreamProtocol.self]
         let client = DaemonClient(server: URL(string: "https://daemon.example.com")!, nodeID: "mobile:test",
                                   token: "synthetic-token", session: URLSession(configuration: config))
         return ChatConversation(thread: .supervisor, client: client,
-                                store: ChatHistoryStore(thread: "queue-\(UUID().uuidString)", directory: directory), nodeID: "mobile:test")
+                                store: ChatHistoryStore(thread: "queue-\(UUID().uuidString)", directory: directory),
+                                nodeID: "mobile:test", conversationID: conversationID)
     }
 
     @MainActor
@@ -155,6 +168,43 @@ final class ChatQueueControlsTests: XCTestCase {
         }
         try await waitFor("the running reply to reach main") { HeldStreamProtocol.isHeld(running) }
         XCTAssertEqual(chat.queuedSubmissions.map(\.text), queued)
+    }
+
+    @MainActor
+    func testParallelLaunchAndStopTargetTheNamedConversationAndOnlyItsWorker() async throws {
+        let chat = conversation(conversationID: "named-queue")
+        let primary = """
+        {"requestId":"primary-001","text":"Primary","state":"running","lane":"primary","revision":1}
+        """
+        let waiting = """
+        {"requestId":"parallel-001","text":"Worker","state":"queued","revision":1}
+        """
+        let running = """
+        {"requestId":"parallel-001","text":"Worker","state":"running","lane":"parallel","revision":2}
+        """
+        HeldStreamProtocol.lock.withLock {
+            HeldStreamProtocol.history = #"{ "messages": [], "queue": { "revision": 1, "items": [\#(primary), \#(waiting)] }}"#
+            HeldStreamProtocol.parallelAnswer = #"{ "queue": { "revision": 2, "items": [\#(primary), \#(running)] }}"#
+        }
+        await chat.refresh()
+        let item = try XCTUnwrap(chat.queuedSubmissions.first)
+        XCTAssertTrue(chat.canRunQueuedInParallel(id: item.id))
+
+        await chat.runQueuedInParallel(id: item.id)
+        XCTAssertEqual(HeldStreamProtocol.lock.withLock { HeldStreamProtocol.parallelRequestPaths },
+                       ["/conversations/supervisor/queue/parallel-001/run-parallel?conversationId=named-queue"])
+        XCTAssertEqual(chat.hubRunning?.requestId, "primary-001")
+        XCTAssertEqual(chat.hubParallelRunning.map(\.requestId), ["parallel-001"])
+        XCTAssertTrue(HeldStreamProtocol.interruptIDs.isEmpty)
+
+        HeldStreamProtocol.lock.withLock {
+            HeldStreamProtocol.history = #"{ "messages": [], "queue": { "revision": 3, "items": [\#(primary)] }}"#
+            HeldStreamProtocol.answerInterrupt = { _ in (200, #"{"status":"interrupted"}"#) }
+        }
+        await chat.stopParallelTurn(requestID: "parallel-001")
+        XCTAssertEqual(HeldStreamProtocol.interruptIDs, ["parallel-001"])
+        XCTAssertEqual(chat.hubRunning?.requestId, "primary-001")
+        XCTAssertTrue(chat.hubParallelRunning.isEmpty)
     }
 
     @MainActor

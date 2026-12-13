@@ -186,6 +186,7 @@ final class OnboardingAndChatPulseTests: XCTestCase {
     )
     let pulse = SupervisorChatPulseCalculator.compute(messages: messages, threads: threads)
     XCTAssertEqual(pulse.workingAgents.map(\.agent.threadKey), ["paseo:a", "codex:b"])
+    XCTAssertEqual(pulse.dispatchedAgents.map(\.agent.threadKey), ["paseo:a", "codex:b", "claude:c"])
   }
 
   // MARK: - 3. Scalable Queue Auto-Collapse Threshold

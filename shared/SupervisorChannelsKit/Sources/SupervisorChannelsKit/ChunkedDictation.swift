@@ -9,6 +9,7 @@ private final class DictationCapture: @unchecked Sendable {
     private let lock = NSLock()
     private var audio: DictationAudioBacklog<AVAudioPCMBuffer>
     private var overflowed = false
+    private var receivedFrames = 0
 
     init(capacity: Int) { audio = DictationAudioBacklog(capacity: capacity) }
 
@@ -26,13 +27,26 @@ private final class DictationCapture: @unchecked Sendable {
                 memcpy(target, bytes, Int(from.mDataByteSize))
             }
         }
+        let quiet = Self.isQuiet(input)
         lock.withLock {
-            if !audio.append(copy, frames: Int(copy.frameLength)) { overflowed = true }
+            let frames = Int(copy.frameLength)
+            receivedFrames += frames
+            if !audio.append(copy, frames: frames, quiet: quiet) { overflowed = true }
         }
     }
 
-    func read(from cursor: Int, upTo limit: Int) -> (buffers: ArraySlice<DictationAudioBacklog<AVAudioPCMBuffer>.Slice>, overflow: Bool) {
-        lock.withLock { (audio.unread(from: cursor, upTo: limit), overflowed) }
+    private static func isQuiet(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard !buffer.format.isInterleaved, let channels = buffer.floatChannelData else { return false }
+        for channel in 0..<Int(buffer.format.channelCount) {
+            for frame in stride(from: 0, to: Int(buffer.frameLength), by: 16) {
+                if abs(channels[channel][frame]) > 0.008 { return false }
+            }
+        }
+        return true
+    }
+
+    func read(from cursor: Int, upTo limit: Int) -> (buffers: [DictationAudioBacklog<AVAudioPCMBuffer>.Slice], overflow: Bool, receivedFrames: Int) {
+        lock.withLock { (Array(audio.unread(from: cursor, upTo: limit)), overflowed, receivedFrames) }
     }
 
     func acknowledge(_ count: Int) { lock.withLock { audio.acknowledge(count) } }
@@ -48,6 +62,7 @@ public final class ChunkedDictation {
     private var draft: DictationSessionDraft
     private let update: (String) -> Bool
     private let ended: (String?) -> Void
+    private let checkpoint: () -> Void
     private let engine = AVAudioEngine()
     private var capture: DictationCapture?
     private var hasTap = false
@@ -59,7 +74,7 @@ public final class ChunkedDictation {
     private var fallback = ""
     private var sampleRate: Double = 0
     private var fedFrames: [Int] = []
-    private var sentFrames = 0
+    private var boundary = DictationChunkBoundary()
     private var retryLimit: Int?
     private var retryCount = 0
     private var sawOnlySilence = true
@@ -67,18 +82,21 @@ public final class ChunkedDictation {
     private var drainDeadline: ContinuousClock.Instant?
     private var finishing = false
     private var running = false
+    private var lastReceivedFrames = 0
+    private var lastCaptureAt: ContinuousClock.Instant?
     private var lastResultAt: ContinuousClock.Instant?
     private var lastSpeechEnd: TimeInterval?
     private var latestSpeechEnd: TimeInterval?
     private let clock = ContinuousClock()
-    private let chunkSeconds = 18
     private let maximumRetries = 2
 
     public init(recognizer: SFSpeechRecognizer, draft: String,
-                update: @escaping (String) -> Bool, ended: @escaping (String?) -> Void) {
+                update: @escaping (String) -> Bool, checkpoint: @escaping () -> Void = {},
+                ended: @escaping (String?) -> Void) {
         self.recognizer = recognizer
         self.draft = DictationSessionDraft(base: draft)
         self.update = update
+        self.checkpoint = checkpoint
         self.ended = ended
     }
 
@@ -101,6 +119,7 @@ public final class ChunkedDictation {
             stop()
             throw error
         }
+        lastCaptureAt = clock.now
         running = true
         worker = Task { [weak self] in
             while !Task.isCancelled {
@@ -140,25 +159,37 @@ public final class ChunkedDictation {
             complete("The microphone was interrupted. Your draft is saved; tap the microphone to resume.")
             return
         }
-        if let deadline = drainDeadline {
-            if clock.now >= deadline { recover() }
-            return
-        }
-        if let resumeAt, clock.now < resumeAt { return }
-        let pending = capture.read(from: fedFrames.count, upTo: retryLimit ?? .max)
+        let now = clock.now
+        let ready = drainDeadline == nil && (resumeAt.map { now >= $0 } ?? true)
+        let pending = capture.read(from: fedFrames.count, upTo: ready ? (retryLimit ?? .max) : 0)
         guard !pending.overflow else {
             complete("Dictation fell behind. Your draft is saved; tap the microphone to resume.")
             return
         }
+        if !finishing {
+            if pending.receivedFrames != lastReceivedFrames {
+                lastReceivedFrames = pending.receivedFrames
+                lastCaptureAt = now
+            } else if let lastCaptureAt, lastCaptureAt.duration(to: now) > .seconds(3) {
+                complete("The microphone stopped sending audio. Your draft is saved; tap the microphone to resume.")
+                return
+            }
+        }
+        if let deadline = drainDeadline {
+            if now >= deadline { recover() }
+            return
+        }
+        guard ready else { return }
         if !pending.buffers.isEmpty, request == nil { beginRequest() }
         if let request {
+            var atBoundary = false
             for slice in pending.buffers {
                 request.append(slice.buffer)
                 fedFrames.append(slice.frames)
-                sentFrames += slice.frames
-                if sentFrames >= Int(sampleRate * Double(chunkSeconds)) { break }
+                atBoundary = boundary.append(frames: slice.frames, quiet: slice.quiet, sampleRate: sampleRate)
+                if atBoundary { break }
             }
-            if finishing || sentFrames >= Int(sampleRate * Double(chunkSeconds)) || fedFrames.count == retryLimit {
+            if finishing || atBoundary || fedFrames.count == retryLimit {
                 drainDeadline = clock.now.advanced(by: .seconds(4))
                 request.endAudio()
             }
@@ -200,12 +231,14 @@ public final class ChunkedDictation {
             }
             let fresh = DictationTranscript.startsNewUtterance(previousEnd: lastSpeechEnd, segments: segments,
                                                                live: transcript.live, text: text, sinceLastResult: gap)
+            let laterSpeech = DictationTranscript.isLaterSpeech(previousEnd: lastSpeechEnd, segments: segments)
             lastResultAt = now
             if let end = DictationTranscript.speechEnd(of: segments) {
                 lastSpeechEnd = end
                 latestSpeechEnd = max(latestSpeechEnd ?? 0, end)
             }
-            _ = transcript.receive(text, isFinal: final, startsNewUtterance: fresh, endsUtterance: utteranceEnded)
+            _ = transcript.receive(text, isFinal: final, startsNewUtterance: fresh, endsUtterance: utteranceEnded,
+                                   followsPreviousSpeech: laterSpeech)
             let visible = transcript.draft
             if !publish(retryCount > 0 && !final && visible.count < fallback.count ? fallback : visible) { return }
         }
@@ -215,7 +248,7 @@ public final class ChunkedDictation {
             // next request, starting at a PCM buffer boundary.
             var acknowledged = fedFrames.count
             if drainDeadline == nil, let latestSpeechEnd,
-               Double(sentFrames) / sampleRate - latestSpeechEnd > 0.3 {
+               Double(boundary.frames) / sampleRate - latestSpeechEnd > 0.3 {
                 let recognizedFrames = Int(latestSpeechEnd * sampleRate)
                 var frames = 0
                 acknowledged = 0
@@ -227,18 +260,19 @@ public final class ChunkedDictation {
             }
             accept(acknowledged)
         } else if failed {
-            if noSpeech && sawOnlySilence && retryCount > 0 && fallback.isEmpty && transcript.draft.isEmpty {
+            if noSpeech && sawOnlySilence && retryCount > 0 {
                 // Speech reported silence on the original audio and replay.
-                // Advance past it; a quiet pause must not stop the mic.
-                accept(fedFrames.count)
+                // Keep any earlier partial, then advance so a pause cannot stop the mic.
+                accept(fedFrames.count, preferBestPartial: true)
             } else {
                 recover(noSpeech: noSpeech)
             }
         }
     }
 
-    private func accept(_ acknowledged: Int) {
-        let heard = transcript.draft.isEmpty ? fallback : transcript.draft
+    private func accept(_ acknowledged: Int, preferBestPartial: Bool = false) {
+        let current = transcript.draft
+        let heard = current.isEmpty || (preferBestPartial && fallback.count > current.count) ? fallback : current
         draft.accept(heard)
         capture?.acknowledge(acknowledged)
         retireRequest()
@@ -248,7 +282,10 @@ public final class ChunkedDictation {
         sawOnlySilence = true
         retryLimit = nil
         resumeAt = nil
-        if publish("") { pump() }
+        if publish("") {
+            if !heard.isEmpty { checkpoint() }
+            pump()
+        }
     }
 
     private func recover(noSpeech: Bool = false) {
@@ -274,7 +311,7 @@ public final class ChunkedDictation {
         speechTask = nil
         request = nil
         fedFrames.removeAll(keepingCapacity: true)
-        sentFrames = 0
+        boundary = DictationChunkBoundary()
         drainDeadline = nil
         lastResultAt = nil
         lastSpeechEnd = nil

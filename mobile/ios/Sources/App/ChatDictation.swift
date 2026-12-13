@@ -20,7 +20,7 @@ final class ChatDictation {
     @ObservationIgnored private var updateDraft: ((String) -> Void)?
     #endif
 
-    func start(draft: String, currentDraft: (() -> String)? = nil,
+    func start(draft: String, currentDraft: (() -> String)? = nil, checkpoint: @escaping () -> Void = {},
                update: @escaping (String) -> Void) async {
         guard !isListening, !isStarting else { return }
         let generation = UUID()
@@ -101,7 +101,7 @@ final class ChatDictation {
         guard (currentDraft?() ?? draft) == draft else { return }
         do {
             let audio = AVAudioSession.sharedInstance()
-            try audio.setCategory(.record, mode: .measurement, options: .duckOthers)
+            try audio.setCategory(.record, mode: .measurement)
             try audio.setActive(true)
             ownsAudioSession = true
             var lastDraft = draft
@@ -112,9 +112,10 @@ final class ChatDictation {
                     update(text)
                 }
                 return true
-            }, ended: { [weak self] error in
+            }, checkpoint: checkpoint, ended: { [weak self] error in
                 self?.stop()
                 self?.error = error
+                checkpoint()
             })
             self.session = session
             try session.start()

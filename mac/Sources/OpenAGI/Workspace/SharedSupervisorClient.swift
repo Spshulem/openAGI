@@ -1191,7 +1191,7 @@ struct PendingChatApproval: Identifiable, Equatable, Sendable {
   }
 }
 
-/// One currently active/waiting agent dispatched from the Supervisor transcript.
+/// An agent dispatched from the Supervisor transcript and its latest dispatch.
 struct WorkingChatAgentEntry: Identifiable, Equatable, Sendable {
   let agent: ResolvedDispatchedAgent
   let messageId: String
@@ -1203,9 +1203,10 @@ struct WorkingChatAgentEntry: Identifiable, Equatable, Sendable {
 struct SupervisorChatPulseSnapshot: Equatable, Sendable {
   let pendingApprovals: [PendingChatApproval]
   let workingAgents: [WorkingChatAgentEntry]
+  var dispatchedAgents: [WorkingChatAgentEntry] = []
 
   var isEmpty: Bool {
-    pendingApprovals.isEmpty && workingAgents.isEmpty
+    pendingApprovals.isEmpty && dispatchedAgents.isEmpty && workingAgents.isEmpty
   }
 }
 
@@ -1267,7 +1268,7 @@ enum SupervisorChatPulseCalculator {
     let pendingApprovals = unrespondedApprovals(in: messages)
     let threadsByKey = SupervisorDispatchedAgentResolver.indexThreads(threads)
 
-    // Collect latest dispatch message per active/waiting thread key across visible transcript.
+    // Keep the latest dispatch for each thread, including completed agents.
     var latestByKey: [String: WorkingChatAgentEntry] = [:]
     var order: [String] = []
     for msg in messages where msg.role != "user" {
@@ -1277,7 +1278,7 @@ enum SupervisorChatPulseCalculator {
         threadsByKey: threadsByKey,
         now: now
       )
-      for agent in resolved where agent.status.isWorking {
+      for agent in resolved {
         let lower = agent.threadKey.lowercased()
         if latestByKey[lower] == nil {
           order.append(lower)
@@ -1285,8 +1286,11 @@ enum SupervisorChatPulseCalculator {
         latestByKey[lower] = WorkingChatAgentEntry(agent: agent, messageId: msg.id)
       }
     }
-    let workingAgents = order.compactMap { latestByKey[$0] }
-    return SupervisorChatPulseSnapshot(pendingApprovals: pendingApprovals, workingAgents: workingAgents)
+    let agents = order.compactMap { latestByKey[$0] }
+    let workingAgents = agents.filter { $0.agent.status.isWorking }
+    let inactiveAgents = agents.reversed().filter { !$0.agent.status.isWorking }
+    return SupervisorChatPulseSnapshot(pendingApprovals: pendingApprovals, workingAgents: workingAgents,
+                                       dispatchedAgents: workingAgents + inactiveAgents)
   }
 
   static func unrespondedApprovals(in messages: [SyncedSupervisorMessage]) -> [PendingChatApproval] {
@@ -1950,7 +1954,7 @@ final class SharedSupervisorClient: ObservableObject {
       }
       hubQueueAvailable = true
     }
-    if hubRunning != snapshot.running { hubRunning = snapshot.running }
+    if hubRunning != snapshot.primaryRunning { hubRunning = snapshot.primaryRunning }
     if hubParallelRunning != snapshot.parallelRunning { hubParallelRunning = snapshot.parallelRunning }
     // Every waiting message keeps its controls here, including this Mac's
     // own streamed send that the hub queued behind another turn.
