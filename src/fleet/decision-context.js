@@ -63,6 +63,29 @@ export function isClosedOrContradictoryDecision(question, thread = null, ctx = n
   return false;
 }
 
+function sourceLine(text) {
+  return typeof text === "string" ? text.replace(/^…/, "").replace(/\s+/g, " ").trim().toLowerCase() : "";
+}
+
+function sameAskEvidence(text, ...anchors) {
+  const candidate = sourceLine(text);
+  return anchors.some(anchor => {
+    const key = sourceLine(anchor);
+    return key.length >= 10 && candidate.includes(key);
+  });
+}
+
+function savedAskSummary(question) {
+  const snapshot = question?.contextSnapshot;
+  const summary = snapshot?.agentSummary;
+  if (!summary || isDecisionRecap(summary)) return null;
+  const askedAt = question.agentAskedAt;
+  if (askedAt && snapshot.lastAgentAt) return snapshot.lastAgentAt === askedAt ? summary : null;
+  // Older records did not stamp their transcript. The stored ask tail
+  // identifies a fuller saved copy without trusting the last live turn.
+  return sameAskEvidence(summary, question.originalMessage, question.askContext) ? summary : null;
+}
+
 // Bind evidence to the question, not the last turn we happened to scan.
 // Older stores kept only a tail; never label it as a complete message.
 export function decisionSource(question, thread = null, max = 12000) {
@@ -75,11 +98,11 @@ export function decisionSource(question, thread = null, max = 12000) {
     const matchedThread = at && thread?.key === question.threadKey ? thread : null;
     const sameTurn = matchedThread && matchedThread.lastAgentAt === at;
     const exact = sameTurn && !thread.lastAgentPreviewOnly && thread.lastAgentFull?.trim();
-    const saved = at && snapshot?.lastAgentAt === at && snapshot.agentSummary;
+    const saved = savedAskSummary(question);
     const turns = [matchedThread?.meta?.conversation, snapshot?.recentMessages]
       .filter(Array.isArray).flat().filter(m => at && m?.role === "assistant" && m.at === at);
     const fragments = [value, question.askContext, saved, sameTurn && thread.lastAgentText, ...turns.map(m => m.text)]
-      .filter((s) => typeof s === "string" && s.trim());
+      .filter((s) => typeof s === "string" && s.trim() && !isDecisionRecap(s));
     value = exact || fragments.sort((a, b) => b.length - a.length)[0];
     excerpt = !exact;
   }
@@ -96,19 +119,37 @@ export function decisionSource(question, thread = null, max = 12000) {
 // may fill gaps, but later updates and recaps must not change its subject.
 export function decisionTranscript(question, thread, origin, messages = []) {
   const clean = messages.filter((m) => !isDecisionRecap(m?.text) && !m?.proactive && !m?.metadata?.proactive);
-  const latest = thread?.lastAgentFull ?? thread?.lastAgentText ?? null;
-  const usableLatest = latest && !isDecisionRecap(latest) ? latest : null;
-  if (!origin) return { messages: clean, summary: usableLatest ?? (isDecisionRecap(question?.contextSnapshot?.agentSummary) ? null : question?.contextSnapshot?.agentSummary) ?? null, supplement: null };
-  const askedAt = Date.parse(question.agentAskedAt ?? "");
-  const requestAt = Date.parse(question.contextRequest?.at ?? "");
+  const rawLatest = thread?.key === question?.threadKey ? thread?.lastAgentFull ?? thread?.lastAgentText ?? null : null;
+  const latest = rawLatest && !isDecisionRecap(rawLatest) ? rawLatest : null;
+  const snapshot = question?.contextSnapshot;
+  const snapshotText = snapshot?.agentSummary && !isDecisionRecap(snapshot.agentSummary) ? snapshot.agentSummary : null;
+  const askedAt = Date.parse(question?.agentAskedAt ?? "");
   const latestAt = Date.parse(thread?.lastAgentAt ?? "");
-  const requestSent = question.contextRequest?.sent === true && requestAt >= askedAt && latestAt > requestAt;
+  const hasBinding = Number.isFinite(askedAt) || Boolean(question?.originalMessage);
+  const sameTurn = Number.isFinite(askedAt) && askedAt === latestAt;
+  const currentFacts = sameTurn || (!hasBinding && (!origin || sameAskEvidence(latest, question.title, question.body, question.askContext)))
+    ? latest : null;
+  const savedSource = savedAskSummary(question);
+  const savedFacts = hasBinding ? savedSource : snapshotText;
+  const requestAt = Date.parse(question?.contextRequest?.at ?? "");
+  const requestSent = question?.contextRequest?.sent === true && requestAt >= askedAt && latestAt > requestAt;
   const laterOwnerTurn = clean.some((m) => m?.role === "user" && Date.parse(m.at ?? "") >= requestAt
     && !SUPERVISOR_MSG_RE.test(m.text ?? ""));
-  const supplement = requestSent && !laterOwnerTurn && parseAgentSuppliedContext(usableLatest) ? usableLatest : null;
-  const bound = clean.filter((m) => m?.role === "user" && (!Number.isFinite(askedAt) || Date.parse(m.at ?? "") <= askedAt || !m.at));
-  bound.push({ role: "assistant", at: question.agentAskedAt, text: origin.originalMessage });
-  return { messages: bound, summary: origin.originalMessage, supplement };
+  const supplement = requestSent && !laterOwnerTurn && parseAgentSuppliedContext(latest) ? latest : null;
+  const summary = origin?.originalMessage ?? savedSource ?? (!hasBinding ? currentFacts ?? snapshotText : null);
+  const bound = hasBinding || origin ? clean.filter((m) =>
+    m?.role === "user" && (!Number.isFinite(askedAt) || Date.parse(m.at ?? "") <= askedAt || !m.at)
+  ) : clean;
+  if (summary && (hasBinding || origin)) bound.push({ role: "assistant", at: question.agentAskedAt, text: summary });
+  return {
+    messages: bound,
+    summary,
+    supplement,
+    // Preserve defaults and choices from the ask; subsequently confirmed
+    // progress is a separate input to the status panel.
+    statusTexts: [savedFacts, origin?.originalMessage ?? question?.askContext, supplement, currentFacts],
+    itemTexts: [origin?.originalMessage, savedSource, sameTurn && latest, question?.askContext, question?.body]
+  };
 }
 
 // A workspace's last PR is not evidence for a different task. Never turn

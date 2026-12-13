@@ -399,7 +399,7 @@ function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
   return items;
 }
 
-export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], itemName = null, knownPrRefs = [] } = {}) {
+export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], statusTexts = agentTexts, itemName = null, knownPrRefs = [] } = {}) {
   const unknowns = [];
 
   // 1. Goal.
@@ -439,12 +439,12 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   });
   // What is still unverified is often only in the agent's latest message.
   // Newest first (the live message, then the ask, then the saved summary).
-  const agentSentences = [...agentTexts].reverse()
+  const agentSentences = [...statusTexts].reverse()
     .flatMap((t) => splitSentences(cleanDecisionProse(t, { max: 4000 })))
     .filter((s) => !/\?\s*$/.test(s));
   
 
-  const prs = prFacts({ texts: agentTexts, prContext, prRef, knownPrRefs });
+  const prs = prFacts({ texts: statusTexts, prContext, prRef, knownPrRefs });
   // A PR's table row is shown once, as that PR's facts.
   const isPrRow = (s) => prs.some((p) => [p.ref, `#${p.ref.split("#")[1]}`].some((r) => s.startsWith(`${r} `) || s.startsWith(`${r}:`)) && /:\s/.test(s));
   const blockedList = uniq([

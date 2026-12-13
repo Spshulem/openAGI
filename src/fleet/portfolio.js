@@ -198,6 +198,15 @@ function needsHumanThread(thread) {
   return !isReviewerWork({ ...ask, kind: "agent-ask" }) && !isClosedOrContradictoryDecision(ask, thread);
 }
 
+// An open, non-owner issue can represent this turn (e.g. an ask routed
+// to a steward). Informational receipts and older issues cannot cover a
+// later decision from the same session.
+function isInternalAskForTurn(q, thread) {
+  const agentAt = toMs(thread?.lastAgentAt);
+  return ["agent-ask", "agent-card", "ready"].includes(q.kind)
+    && agentAt !== null && toMs(q.agentAskedAt) === agentAt;
+}
+
 function isQuestionAllMuted(q, muted, now) {
   const keys = [q?.threadKey, ...(Array.isArray(q?.threadKeys) ? q.threadKeys : [])].filter(Boolean);
   return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
@@ -1237,11 +1246,13 @@ export function buildCanonicalPortfolio({
 
   const openQuestionByThread = new Map();
   const heldThreadKeys = new Set();
+  const threadByKey = new Map(threads.filter(t => t?.key).map(t => [t.key, t]));
   for (const q of questions) {
     if (!q || q.status !== "open" || isQuestionAllMuted(q, muted, now)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
-    if (heldIds.has(q.id) || !needsOwnerDecision(q)) {
-      for (const k of keys) heldThreadKeys.add(k);
+    const ownerDecision = needsOwnerDecision(q);
+    if (heldIds.has(q.id) || !ownerDecision) {
+      for (const k of keys) if (ownerDecision || isInternalAskForTurn(q, threadByKey.get(k))) heldThreadKeys.add(k);
       continue;
     }
     for (const k of keys) {
@@ -2111,9 +2122,13 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   const allQuestions = Array.isArray(store.state?.questions) ? store.state.questions : [];
 
   const openThreadKeys = new Set();
+  const threadByKey = new Map(threads.filter(t => t?.key).map(t => [t.key, t]));
   for (const q of openQuestions) {
-    if (q?.threadKey) openThreadKeys.add(q.threadKey);
-    for (const k of q?.threadKeys ?? []) openThreadKeys.add(k);
+    const ownerDecision = needsOwnerDecision(q);
+    const keys = [q?.threadKey, ...(q?.threadKeys ?? [])].filter(Boolean);
+    for (const key of keys) {
+      if (ownerDecision || isInternalAskForTurn(q, threadByKey.get(key))) openThreadKeys.add(key);
+    }
   }
 
   const surfaced = [];

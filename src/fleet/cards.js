@@ -1891,7 +1891,7 @@ export function buildSupervisorCard(
     sessionTitle: groupedQuestion ? null : sessionTitle,
     prMeta: prMeta ? { ...prMeta, url: prUrl } : null,
     recentMessages: groupedQuestion ? [] : transcript.messages,
-    agentSummary: groupedQuestion ? null : transcript.summary ?? agentSummary,
+    agentSummary: groupedQuestion ? null : transcript.summary,
     contextSupplement: groupedQuestion ? null : transcript.supplement,
     activeGoal: groupedQuestion ? null : activeGoal,
     openChat,
@@ -1925,6 +1925,8 @@ export function buildSupervisorCard(
       transcript.supplement,
       origin?.originalMessage ?? question.askContext ?? transcript.summary
     ].filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))],
+    statusTexts: groupedQuestion ? [] : transcript.statusTexts
+      .filter((text) => typeof text === "string" && !isDecisionRecap(text)).map(redactSecrets),
     itemName: decisionContext.itemName ?? sessionTitle
   });
   redactStringsInPlace(decisionView);
@@ -1954,8 +1956,8 @@ export function buildSupervisorCard(
     : null;
   const parsedItems = savedDefs ?? (itemsEligible
     ? questionItemsFor((origin && !origin.originalMessageTruncated ? [origin.originalMessage]
-      : [origin?.originalMessage, transcript.summary, question.askContext, question.body])
-      .filter((t) => typeof t === "string").map((t) => redactSecrets(t)))
+      : transcript.itemTexts)
+      .filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))
     : []);
   let questionItems = null;
   if (itemsEligible && parsedItems.length >= 2) {
@@ -2891,6 +2893,9 @@ export function buildSupervisorDeck(
     return stripped ? `${kind}:${stripped.slice(0, 80)}` : null;
   };
 
+  const lifecycleRefs = new Set(allQuestionCards
+    .filter(card => card.needsYou !== false && ["merge_ready", "pr_ready"].includes(card.kind))
+    .map(card => card.prRef?.toLowerCase()).filter(Boolean));
   const seenLifecyclePrs = new Set();
   const seenPrDecisions = new Map();
   const actionableCardByPr = new Map(); // canonicalPr -> richer actionable card
@@ -2992,6 +2997,10 @@ export function buildSupervisorDeck(
         seenLifecyclePrs.add(canonicalPr);
         if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       } else {
+        const body = String(srcQ?.body ?? "").trim();
+        const genericPrContinuation = /^(?:should (?:i|we) |(?:may|can) (?:i|we) )?proceed (?:on|with) (?:the )?(?:pr|pull request)\s+#\d+[?.!]?$/i.test(body)
+          && (srcQ?.options ?? []).every(o => /^(?:proceed|continue|wait|hold|later|dismiss|open thread)$/i.test(o));
+        if (genericPrContinuation && lifecycleRefs.has(canonicalPr)) continue;
         // Sharing a PR does not make a deploy, rollout or product choice
         // interchangeable with another thread's decision.
         const source = srcQ?.askedAs?.title ?? srcQ?.title ?? card.decisionContext?.decision ?? "";
