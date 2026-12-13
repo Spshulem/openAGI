@@ -132,7 +132,13 @@ test("a due recheck proactively emits one verified outcome or one actionable blo
   assert.equal(pass.recheckNotification.type, "verified_outcome");
   assert.equal(outreach.filter((entry) => entry.type === "fleet-active-work-recheck").length, 1, "one bounded proactive notification per pass");
   assert.equal(supervisor.listActiveWorkRechecks({ status: "notified" }).length, 1);
-  assert.equal(supervisor.listActiveWorkRechecks({ status: "checked" }).length, 1);
+  assert.deepEqual(supervisor.listActiveWorkRechecks({ status: "pending" }).map(r => r.itemId), [blocked.item.id]);
+  const next = await supervisor.scanActiveWork({ pageSize: 10, maxRepoChecks: 0, maxPromptsPerPass: 0 });
+  assert.equal(next.recheckNotification.type, "actionable_blocker");
+  assert.equal(next.recheckNotification.itemId, blocked.item.id);
+  const last = await supervisor.scanActiveWork({ pageSize: 10, maxRepoChecks: 0, maxPromptsPerPass: 0 });
+  assert.equal(last.recheckNotification, null);
+  assert.equal(supervisor.listActiveWorkRechecks({ status: "notified" }).length, 2);
 });
 
 // Morning Brief #10604 (2026-11-29): the owner's staging-only authorization

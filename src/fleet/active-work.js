@@ -3248,7 +3248,7 @@ export class ActiveWorkManager {
       }
     }
 
-    // A due recheck is consumed by this pass. Emit at most one proactive
+    // Emit at most one proactive
     // result per pass, and only for a verified outcome or one deterministic
     // blocker. No owner turn or model call is needed.
     let recheckNotification = null;
@@ -3288,7 +3288,9 @@ export class ActiveWorkManager {
           recheckNotification = { type: verified ? "verified_outcome" : "actionable_blocker", outreachId: item?.id ?? null, itemId: recheck.itemId, title, summary, ...(reusedPrompt ? { reusedPrompt: true } : {}) };
           recheck.status = "notified"; recheck.result = recheckNotification;
         } else {
-          recheck.status = "checked"; recheck.result = { type: "notification_cap", itemId: recheck.itemId };
+          // A different goal used the delivery slot. Leave this one pending
+          // to re-evaluate against fresh evidence on the next pass.
+          continue;
         }
         recheck.completedAt = nowIso;
       } else {
