@@ -319,10 +319,10 @@ test("3. Accelerated 503/capacity failover (attempt >= 1 or immediate with healt
   clearProxyHealthCache();
 });
 
-test("4. Requests ledger live wiring: getRequests passes includeDone:true limit:200, and resolveQuestion / recordTerminalPr / verifyGoalProgress emit requests-updated", async (t) => {
+test("4. Requests ledger live wiring: getRequests finds the exact owner below 200 open items, and resolveQuestion / recordTerminalPr / verifyGoalProgress emit requests-updated", async (t) => {
   const dir = tmpDir(t, "openagi-requests-live-");
   const fleetEvents = [];
-  let activeWorkOptsSeen = null;
+
 
   const sup = new FleetSupervisor({
     dataDir: dir,
@@ -338,13 +338,20 @@ test("4. Requests ledger live wiring: getRequests passes includeDone:true limit:
   });
   t.after(() => sup.stop?.());
 
-  const origGetAw = sup.getActiveWork.bind(sup);
-  sup.getActiveWork = (opts) => {
-    activeWorkOptsSeen = opts;
-    return origGetAw(opts);
-  };
-  sup.getRequests({ messages: [] });
-  assert.deepEqual(activeWorkOptsSeen, { includeDone: true, limit: 200 });
+  const goal = "Reconcile the full December returns file with the invoices.";
+  const completed = sup.activeWork.trackWork({ project: "Returns", kind: "standing", goal,
+    originalAsk: goal, threadKey: "coding:returns" });
+  await sup.activeWork.actOnWork(completed.item.id, { op: "confirm_done" });
+  const retired = sup.activeWork.state.items.find(item => item.id === completed.item.id);
+  for (let i = 0; i < 201; i++) {
+    sup.activeWork.state.items.push({ ...retired, id: "other_" + i, owner: {}, goal: "Other record " + i,
+      originalAsk: null, state: "active", outcomeVerified: false, verifiedAt: null });
+  }
+  assert.ok(!sup.getActiveWork({ includeDone: true, limit: 200 }).items.some(item => item.id === retired.id));
+  const ledger = sup.getRequests({ messages: [
+    { id: "source", role: "user", content: goal, createdAt: new Date(NOW).toISOString() }
+  ] });
+  assert.equal(ledger.items.find(row => row.messageId === "source")?.threadKey, "coding:returns");
 
   // 4a. resolveQuestion emits requests-updated
   fleetEvents.length = 0;
