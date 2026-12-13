@@ -1989,7 +1989,7 @@ export class FleetSupervisor {
   // The nudge judge; tests inject a fake one (deps.judge) or its run.
   get nudgeJudge() {
     if (this.deps.judge !== undefined) return this.deps.judge;
-    this._nudgeJudge ??= createNudgeJudge({ config: this.config, run: this.deps.judgeRun ?? this.deps.run ?? runCommand });
+    this._nudgeJudge ??= createNudgeJudge({ config: this.config, env: this.deps.env, run: this.deps.judgeRun ?? this.deps.run ?? runCommand });
     return this._nudgeJudge;
   }
 
@@ -2313,7 +2313,7 @@ export class FleetSupervisor {
   // runModel for the review; tests inject a fake one.
   get reviewRunner() {
     if (this.deps.runModel) return this.deps.runModel;
-    this._reviewRunner ??= createReviewRunner({ config: this.config, run: this.deps.run ?? runCommand });
+    this._reviewRunner ??= createReviewRunner({ config: this.config, env: this.deps.env, run: this.deps.run ?? runCommand });
     return this._reviewRunner;
   }
 

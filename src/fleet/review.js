@@ -12,7 +12,7 @@ import path from "node:path";
 import { ensureDir } from "../file-utils.js";
 import { DEFAULTS, DEFAULT_REVIEW_CODEX_MODEL, DEFAULT_REVIEW_CODEX_TIMEOUT_MS, DEFAULT_REVIEW_MODEL, DEFAULT_REVIEW_TIMEOUT_MS, SUPERVISOR_PREFIX, clampTail, clampText, parsePrRef, redactSecrets, runCommand, shortHash } from "./contracts.js";
 import { fleetChildEnv, summariseRelayFailure } from "./executor.js";
-import { codexModelProvider, createLockedCodexExec, judgeCodexConfig } from "./judge.js";
+import { codexModelProvider, createLockedCodexExec, judgeCodexConfig, planReviewModel } from "./judge.js";
 import { ownerLabel } from "./policy.js";
 import { conflictsWithDecisionSource, decisionSource } from "./decision-context.js";
 
@@ -744,17 +744,18 @@ function codexReviews(output) {
   };
 }
 
-// runModel for reviewQuestions. On codex it runs tool-free through codex-lb
-// (createLockedCodexExec, as the nudge judge does; the system prompt leads
-// the prompt, which goes over stdin), and on Claude when that call fails for
-// any reason, the tool lockdown included. runModel.lastRun says which ran:
+// The reviewer shares the nudge judge's tool-free Codex runner. ChatGPT-only
+// workers must never try the configured proxy or Claude fallback, including
+// when login, the plan or the lockdown check fails. lastRun says which ran:
 // { provider, model, fallbackReason }. runModel.provider and .model are what
 // it tries first; .fallbackModel the Claude model behind codex.
 export function createReviewRunner({ config, run = runCommand, env = process.env, now = Date.now, read = fs.readFileSync } = {}) {
   const review = config?.review ?? {};
-  const provider = reviewProvider(config, read);
+  const planOnly = env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
+  const provider = planOnly ? "codex" : reviewProvider(config, read);
   const claudeModel = (provider === "claude" ? review.model : review.fallbackModel) ?? DEFAULT_REVIEW_MODEL;
-  const codexModel = provider === "codex" ? (review.model ?? DEFAULT_REVIEW_CODEX_MODEL) : null;
+  const codexModel = planOnly ? planReviewModel(config, env)
+    : provider === "codex" ? (review.model ?? DEFAULT_REVIEW_CODEX_MODEL) : null;
   const runClaude = createClaudeReview({ config, run, env, model: claudeModel });
   const codex = codexModel ? createLockedCodexExec({ config, run, env, now, tempPrefix: "openagi-review-" }) : null;
   const codexTimeoutMs = review.codexTimeoutMs ?? DEFAULT_REVIEW_CODEX_TIMEOUT_MS;
@@ -775,6 +776,10 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
         runModel.lastRun = { provider: "codex", model: codexModel, fallbackReason: null };
         return output;
       } catch (error) {
+        if (planOnly) {
+          runModel.lastRun = null;
+          throw error;
+        }
         fallbackReason = text(`codex: ${error?.message ?? String(error)}`, 160);
       }
     }
@@ -793,7 +798,7 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
   }
   runModel.provider = provider;
   runModel.model = codexModel ?? claudeModel;
-  runModel.fallbackModel = codexModel ? claudeModel : null;
+  runModel.fallbackModel = codexModel && !planOnly ? claudeModel : null;
   runModel.lastRun = null;
   runModel.lastAttempts = [];
   return runModel;
