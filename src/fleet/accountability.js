@@ -172,6 +172,9 @@ function followUpCheck(fleet, activeWork, now, graceMs) {
 }
 
 function queueCheck(fleet, handoffs, tasks, now) {
+  const projectMismatches = list(fleet?.queuedOwnerMessages)
+    .filter(row => row?.projectReviewRequired === true)
+    .map(row => ({ id: id(row.id), threadKey: id(row.threadKey), createdAt: timestamp(row.createdAt) }));
   const oldMessages = list(fleet?.queuedOwnerMessages)
     .filter((row) => olderThan(row?.createdAt, now, 30 * MIN))
     .map((row) => ({ id: id(row.id), createdAt: timestamp(row.createdAt), lastAttemptAt: timestamp(row.lastAttemptAt) }));
@@ -190,7 +193,7 @@ function queueCheck(fleet, handoffs, tasks, now) {
     .map((row) => ({ id: id(row.id), leaseExpiresAt: timestamp(row.sourceMeta?.agentLease?.expiresAt) }));
   const undeliveredReplies = list(fleet?.undeliveredOwnerReplies).map((row) => ({ id: id(row?.questionId) }));
   return {
-    oldOwnerMessages: sample(oldMessages), stalledHandoffs: sample(stalledHandoffs),
+    projectMismatches: sample(projectMismatches), oldOwnerMessages: sample(oldMessages), stalledHandoffs: sample(stalledHandoffs),
     unconfirmedHandoffs: sample(ambiguous), undeliveredReplies: sample(undeliveredReplies), expiredAgentLeases: sample(expiredLeases)
   };
 }

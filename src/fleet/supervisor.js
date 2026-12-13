@@ -7447,6 +7447,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         return matchers.some((m) => String(m ?? "").trim().toLowerCase() === repoLower);
       });
       if (byRepo) return byRepo;
+      // Prefer the repository itself over a word in its organization
+      // (buildbetter-app/bb-recorder must not inherit BuildBetter's goal).
+      const leaf = repoLower.split("/").at(-1)?.replace(/\.git$/, "");
+      if (leaf && leaf !== repoLower) {
+        const exact = projects.filter(p => [p.name, ...(Array.isArray(p.matchers) ? p.matchers : [])]
+          .some(m => String(m ?? "").trim().toLowerCase() === leaf));
+        if (exact.length) return exact.length === 1 ? exact[0] : null;
+      }
     }
 
     // Project matchers are words, not substrings of transport IDs or paths
@@ -8565,6 +8573,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         this.reopenUndeliveredReply(entry, "archived");
         results.push({ id: entry.id, threadKey: effectiveKey, status: "dropped-archived" });
         continue;
+      }
+      // Older queues can carry a charter selected from a transport path,
+      // or a target's project may have changed. Never rewrite the approved
+      // payload, nor send a stale goal when a permission hold later clears.
+      if (entry.projectReviewRequired || /^\[Project Charter:/i.test(entry.message)) {
+        const current = this.resolveProjectForThread(effectiveKey, thread);
+        const header = formatCharterHeaderForWorker(current);
+        if (entry.projectReviewRequired || !header || !entry.message.startsWith(header + "\n\n")) {
+          if (!entry.projectReviewRequired) {
+            this.store.flagQueuedProjectMismatch(entry.id);
+            this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked",
+              route: "paseo-queue", detail: "Queued project instructions no longer match this destination. Original retained for reconciliation." });
+          }
+          results.push({ id: entry.id, threadKey: effectiveKey, status: "project-review-required" });
+          continue;
+        }
       }
       // Preserve sendOwnerMessage's permission guard: never drain ordinary
       // queued prose into a session waiting on a permission prompt (where
