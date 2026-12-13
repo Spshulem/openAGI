@@ -197,6 +197,7 @@ struct ChatConversationView: View {
     // own banner: the chat doesn't say it a second time.
     var hostShowsUnreachable = false
     var composerAccessory: ((Bool, SupervisorChatPulseBar?) -> AnyView)? = nil
+    var modelButton: ComposerModelButton? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
     var onOpenAgentThread: ((FleetThread) -> Void)? = nil
@@ -931,6 +932,7 @@ struct ChatConversationView: View {
         let pill = composerLayout {
             attachmentMenu.buttonStyle(.plain).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
             composerField
+            if let modelButton { modelButton }
             dictationButton.buttonStyle(.plain).foregroundStyle(dictation.isListening ? Theme.alert : Theme.muted)
                 .frame(width: 44, height: 44)
             if supportsVoice {
@@ -953,7 +955,8 @@ struct ChatConversationView: View {
 
     private var composerLayout: ComposerLayout {
         ComposerLayout(prefersSeparateControls: dynamicTypeSize.isAccessibilitySize,
-                       rightToLeft: layoutDirection == .rightToLeft, compact: composerAccessory != nil)
+                       rightToLeft: layoutDirection == .rightToLeft, compact: composerAccessory != nil,
+                       hasModelButton: modelButton != nil)
     }
 
     // The hub runs voice; a phone-only agent and read-only web chats have none.
