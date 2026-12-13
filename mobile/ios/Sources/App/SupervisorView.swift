@@ -138,6 +138,8 @@ struct SupervisorView: View {
     /// "Review N questions" reached the shared action path: the walkthrough
     /// opens here instead of the action being sent.
     @State private var reviewItemsStart: QuestionWalkthroughStart?
+    @State private var reviewDraftsVersion = 0
+    @State private var deckAnswerRequest: NeedsYouAnswerComposerRequest?
     @State private var activeSheet: SupervisorSheet?
     @State private var budgetStatus: BudgetStatus?
     @State private var budgetBusy = false
@@ -829,7 +831,20 @@ struct SupervisorView: View {
         } message: { _ in
             Text("It leaves Needs You for good and no answer is sent. Later brings it back in a few hours instead.")
         }
-        .sheet(item: $reviewItemsStart) { start in
+        // The keyboard can move the deck into a scrolling accessory on Duo.
+        // Keep both editors on the stable parent so that doesn't dismiss them.
+        .sheet(item: $deckAnswerRequest) { request in
+            NeedsYouAnswerComposerSheet(
+                request: request,
+                isBusy: (busyCardID ?? busyQuestionID) == request.card.id,
+                onSend: { answer in
+                    deckAnswerRequest = nil
+                    handleOrConfirmCardAction(request.card, action: SupervisorCardAction(op: "reply", label: answer, value: answer))
+                },
+                onCancel: { deckAnswerRequest = nil }
+            )
+        }
+        .sheet(item: $reviewItemsStart, onDismiss: { reviewDraftsVersion += 1 }) { start in
             QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID,
                                      liveItems: (cards + updateCards).first { $0.id == start.card.id }?.questionItems)
         }
@@ -2173,6 +2188,8 @@ struct SupervisorView: View {
                 if isDeckExpanded {
                     SupervisorCardDeckView(
                         cards: displayedCards,
+                        draftsVersion: reviewDraftsVersion,
+                        onRequestAnswer: { deckAnswerRequest = $0 },
                         index: clampedCardIndex,
                         focusedCardID: conversation.focusedCardID,
                         busyCardID: busyCardID ?? busyQuestionID,
@@ -3074,6 +3091,8 @@ struct SupervisorView: View {
 
 private struct SupervisorCardDeckView: View {
     let cards: [SupervisorCard]
+    let draftsVersion: Int
+    let onRequestAnswer: (NeedsYouAnswerComposerRequest) -> Void
     let index: Int
     let focusedCardID: String?
     let busyCardID: String?
@@ -3091,9 +3110,6 @@ private struct SupervisorCardDeckView: View {
     // The body shows about three lines until "More" is tapped.
     @State private var detailsExpanded = false
     private let collapsedDetailsHeight: CGFloat = 66
-    @State private var walkthrough: QuestionWalkthroughStart?
-    @State private var draftsVersion = 0
-    @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
 
     private var card: SupervisorCard { cards[index] }
     private var isBusy: Bool { busyCardID == card.id }
@@ -3366,23 +3382,6 @@ private struct SupervisorCardDeckView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-card-deck")
-        .sheet(item: $walkthrough, onDismiss: { draftsVersion += 1 }) { start in
-            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID)
-        }
-        .sheet(item: $pendingAnswerRequest) { request in
-            NeedsYouAnswerComposerSheet(
-                request: request,
-                isBusy: isBusy,
-                onSend: { answer in
-                    let customAction = SupervisorCardAction(op: "reply", label: answer, value: answer)
-                    pendingAnswerRequest = nil
-                    onAct(request.card, customAction)
-                },
-                onCancel: {
-                    pendingAnswerRequest = nil
-                }
-            )
-        }
     }
 
     /// The body fits its content: about three lines, or up to 235 pt after
@@ -3607,7 +3606,7 @@ private struct SupervisorCardDeckView: View {
     private var questionItemsCardActions: some View {
         return HStack(spacing: 8) {
             DeckPillButton(title: QuestionItemsText.reviewLabel(card.questionItemsCounts), filled: true, enabled: !isBusy) {
-                walkthrough = QuestionWalkthroughStart(card: card)
+                onAct(card, SupervisorCardAction(op: "review_items", label: QuestionItemsText.reviewLabel(card.questionItemsCounts)))
             }
             .accessibilityIdentifier("supervisor-card-review-items-\(card.id)")
             if hasThreadContext {
@@ -3635,7 +3634,7 @@ private struct SupervisorCardDeckView: View {
                     ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                         DecisionChoiceButton(choice: choice, enabled: !isBusy) {
                             if choice.action.needsCustomInput {
-                                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: choice.action)
+                                onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: choice.action))
                             } else {
                                 onAct(card, choice.action)
                             }
@@ -3763,7 +3762,7 @@ private struct SupervisorCardDeckView: View {
                             }
                         } else if NeedsYouInputDetector.requiresCustomInput(label: option) {
                             let action = SupervisorCardAction(op: "answer", label: option, value: option)
-                            pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: action)
+                            onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: action))
                         } else {
                             onAct(card, SupervisorCardAction(op: "answer", label: option, value: option))
                         }
