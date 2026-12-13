@@ -1,6 +1,7 @@
 ---
 name: openagi-background-agent
 description: "Start a coding task that can continue in its own OpenAGI session, or arrange a future status check at the owner's request."
+metadata: {"exposeTool": false}
 ---
 
 # Start a background coding task

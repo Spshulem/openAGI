@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createHostedInterface } from "../src/hosted-interface.js";
 import { SkillRegistry } from "../src/skills.js";
+import { registerCoreTools, ToolRegistry } from "../src/tool-registry.js";
 
 test("dashboard plugins opt in independently, persist and leave Supervisor data intact", async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-dashboard-plugins-"));
@@ -123,10 +124,29 @@ test("dashboard plugins opt in independently, persist and leave Supervisor data 
   assert.equal(scans, 0, "reading plugin data does not trigger a scan");
 });
 
-test("local agent workflows are discoverable by the OpenAGI skill registry", () => {
-  const skills = new SkillRegistry({ dirs: [fileURLToPath(new URL("../examples/skills/", import.meta.url))] });
-  for (const name of ["openagi-handoff", "openagi-background-agent", "openagi-supervisor-triage", "openagi-advisor"]) {
-    assert.ok(skills.has(name), name);
-    assert.match(skills.skills.get(name).body, /\{\{input\}\}/);
+test("all four workflows run by name without taking additional model tool slots", async () => {
+  const runtime = {
+    dataDir: process.env.OPENAGI_DATA_DIR,
+    tools: new ToolRegistry(),
+    agentHost: { modelProvider: { generate: async ({ input }) => ({ text: input }) } }
+  };
+  registerCoreTools(runtime.tools, runtime);
+  runtime.skills = new SkillRegistry({
+    runtime,
+    dirs: [fileURLToPath(new URL("../examples/skills/", import.meta.url))]
+  });
+  const names = ["openagi-handoff", "openagi-background-agent", "openagi-supervisor-triage", "openagi-advisor"];
+  const visibleOnDashboard = runtime.skills.list().map(skill => skill.name);
+  const availableToAgent = await runtime.tools.invoke("list_skills", {});
+  assert.equal(availableToAgent.ok, true);
+  for (const name of names) {
+    assert.ok(visibleOnDashboard.includes(name), name);
+    assert.ok(availableToAgent.result.items.some(skill => skill.name === name), name);
+    assert.equal(runtime.tools.has("skill_" + name.replaceAll("-", "_")), false, name);
+    const run = await runtime.tools.invoke("run_skill", { name, input: "fixture request" });
+    assert.equal(run.ok, true, run.error);
+    assert.equal(run.result.skill, name);
+    assert.match(run.result.output, /Owner request: fixture request/);
   }
+  assert.ok(runtime.tools.has("skill_session_cleanup"), "existing direct skill tools remain registered");
 });

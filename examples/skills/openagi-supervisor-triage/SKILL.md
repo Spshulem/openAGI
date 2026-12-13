@@ -1,6 +1,7 @@
 ---
 name: openagi-supervisor-triage
 description: "Review OpenAGI Supervisor status and separate owner decisions from running work, checks, and stale reports."
+metadata: {"exposeTool": false}
 ---
 
 # Triage Supervisor work
