@@ -293,17 +293,17 @@ final class ChatPulseAndDispatchedAgentsTests: XCTestCase {
         )
     }
 
-    // MARK: - 4. Scalable Collapsible Queue Tray
+    // MARK: - 4. Queue bar
 
-    func testScalableQueueTrayAutoCollapsesAtThreeOrMoreWithTapToExpandHint() {
-        XCTAssertTrue(ChatQueueTray.isOpen(choice: nil, count: 2, editing: false))
-        XCTAssertFalse(ChatQueueTray.isOpen(choice: nil, count: 3, editing: false))
-        XCTAssertFalse(ChatQueueTray.isOpen(choice: nil, count: 10, editing: false))
-
-        XCTAssertEqual(ChatQueueTray.collapsedHint(count: 10, open: false, editing: false), "Tap to expand")
-        XCTAssertEqual(ChatQueueTray.collapsedHint(count: 3, open: false, editing: false), "Tap to expand")
-        XCTAssertNil(ChatQueueTray.collapsedHint(count: 2, open: false, editing: false))
-        XCTAssertNil(ChatQueueTray.collapsedHint(count: 10, open: true, editing: false))
-        XCTAssertNil(ChatQueueTray.collapsedHint(count: 10, open: false, editing: true))
+    func testQueuePagingFollowsReadingDirectionAndIgnoresShortOrVerticalDrags() {
+        func step(_ x: CGFloat, _ y: CGFloat, rtl: Bool = false) -> Int {
+            ChatQueuePaging.swipeStep(CGSize(width: x, height: y), rightToLeft: rtl)
+        }
+        XCTAssertEqual(step(-60, 12), 1)
+        XCTAssertEqual(step(60, -12), -1)
+        XCTAssertEqual(step(-60, 12, rtl: true), -1)
+        XCTAssertEqual(step(60, -12, rtl: true), 1)
+        XCTAssertEqual(step(24, 0), 0)
+        XCTAssertEqual(step(-80, 90), 0)
     }
 }
