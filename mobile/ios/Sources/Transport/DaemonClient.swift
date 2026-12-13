@@ -822,8 +822,11 @@ public actor DaemonClient {
             queryItems.append(URLQueryItem(name: "before", value: before))
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET", queryItems: queryItems)
-        request.timeoutInterval = 25
-        let (data, _) = try await performIdempotentGET(request)
+        // The open conversation refreshes itself. Do not queue a second
+        // long timeout in front of its cached tail or archive fallback.
+        let tail = before == nil && key.hasPrefix("coding:")
+        request.timeoutInterval = tail ? 20 : 25
+        let (data, _) = try await (tail ? perform(request) : performIdempotentGET(request))
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }
         return detail

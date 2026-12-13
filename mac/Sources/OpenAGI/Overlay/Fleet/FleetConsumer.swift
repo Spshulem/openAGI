@@ -1474,8 +1474,11 @@ final class FleetConsumer: ObservableObject {
     } catch {
       replyNotes[slot] = FleetNote(text: "Couldn't reach the supervisor. Try again.", isError: true)
     }
-    // The chat moved on (or should have): read it again.
-    if case let .thread(key) = target { await loadDetail(key) }
+    // A send receipt releases the composer. A slow read cannot hold up the
+    // next queued message. Card replies still reconcile against their thread.
+    if case let .thread(key) = target {
+      Task { [weak self] in await self?.loadDetail(key, silent: true) }
+    }
     if case .question = target, let key = replyThreadKey(item) { await loadDetail(key) }
     moveClosedQuestionLeftovers(item, slot: slot, fallbackKey: fallbackKey)
   }
@@ -1688,9 +1691,10 @@ final class FleetConsumer: ObservableObject {
 
   private func readDetail(_ key: String, silent: Bool = false) async {
     let cacheScope = recentDefaults == nil ? nil : recentCacheKey()
-    let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
+    let native = key.hasPrefix("coding:")
+    let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: native ? 20 : Self.detailTimeoutSeconds)
     for attempt in 0...1 {
-      let canRetry = attempt == 0
+      let canRetry = !native && attempt == 0
       let hasExistingMessages = !(details[key]?.conversation?.messages.isEmpty ?? true)
       do {
         let (data, response) = try await fetchDetail(req)
@@ -1700,7 +1704,9 @@ final class FleetConsumer: ObservableObject {
           let detail = await Task.detached(priority: .userInitiated) {
             FleetThreadDetail.decodeResponse(data)
           }.value
-          if let detail {
+          if let detail, detail.key == key {
+            guard cacheScope == nil || cacheScope == recentCacheKey() else { return }
+            guard !Task.isCancelled else { return }
             if detailErrors[key] != nil {
               detailErrors[key] = nil
             }
