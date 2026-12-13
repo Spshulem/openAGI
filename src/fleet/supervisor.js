@@ -4974,8 +4974,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       || JSON.stringify(current.executionBinding) !== JSON.stringify(chat.executionBinding)
       || router.leaseManager.get(id) || runner.approvalStore.list({ chatId: id, status: "pending" }).length
       || this.store.mutedUntil(key) || this.store.openQuestions().some(q => q.threadKey === key || q.threadKeys?.includes(key))) return held;
-    const event = store.readEvents(id, { limit: 1 }).events.at(-1);
-    if (event?.seq !== chat.lastSeq || event.type !== "error" || event.executedBy !== "openagi:direct-auth"
+    const [request, event] = store.readEvents(id, { limit: 2 }).events;
+    if (request?.role !== "user" || request.type !== "message" || !request.sourceEventKey?.endsWith(":user")
+      || event?.sourceEventKey !== request.sourceEventKey.replace(/:user$/, ":auth-rejected")
+      || event?.seq !== chat.lastSeq || event.type !== "error" || event.executedBy !== "openagi:direct-auth"
       || event.text !== thread.error.text || event.ts !== thread.error.at
       || !(Math.abs(this.now() - Date.parse(event.ts)) < AUTO_FAILOVER_MAX_AGE_MS)) return held;
     const goals = this.activeWork.state.items.filter(g => g.owner?.threadKey === key && !g.outcomeVerified && g.state !== "done");
@@ -4984,16 +4986,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (goals.length !== 1 || goal.state !== "active" || goal.archivedAt || goal.permittedNudges !== "resume_owner"
       || !goalAcceptsAutoContinuation(goal, this.now()) || isTrivialFollowup(goal.goal)
       || contract?.threadKey !== key || contract.status !== "active" || !contract.autoContinue
-      || contract.missingOwnerGoal || contract.ownerStoppedContinuation || contract.reportOnly
+      || contract.missingOwnerGoal || contract.ownerHistoryUnverified || contract.ownerStoppedContinuation || contract.reportOnly
       || contract.checkpoint !== "finish_in_scope" || contract.continuationCount > 0
       || goal.goal.length > 4000 || goalDigestForText(goal.goal) !== goalDigestForText(contract.rawGoal || contract.goal)
-      || ![thread.meta.initialOwnerPrompt, thread.lastUserText].some(text => !isTrivialFollowup(text)
-        && goalDigestForText(text) === goalDigestForText(goal.goal))
+      || isTrivialFollowup(thread.lastUserText) || goalDigestForText(thread.lastUserText) !== goalDigestForText(goal.goal)
+      || request.text.trim() !== goal.goal.trim()
       || checkHardRedLine({ body: goal.goal }).blocked) return held;
     const result = await this.switchPaseoProvider(key, { preferredProviders: ["codex"] });
     if (!result.ok || result.status !== "prepared") return held;
     return { ...result, failedProvider: "claude", failedModel: chat.model, sameProvider: false,
-      resumeScope: `${SUPERVISOR_PREFIX} The previous provider rejected the turn. Check existing results and later owner corrections first. Continue only unfinished work on this assignment: ${redactSecrets(goal.goal)}\nPreserve stops, permission and review gates. Do not repeat external actions or publish. Verify the result on the requested target.` };
+      resumeScope: `${SUPERVISOR_PREFIX} The previous provider rejected the turn. Check existing results and later owner corrections first. Continue only unfinished work on this assignment: ${redactSecrets(goal.goal)}\nPreserve stops, permission and review gates. Do not repeat external actions or publish. Verify the result on the requested target.${contract.localOnly ? " Keep all changes local." : ""}${contract.skipTests ? " Do not run tests." : ""}` };
   }
 
   // Proxy-aware recovery for unavailable models on BOTH `coding:*` (in-place
