@@ -21,7 +21,7 @@ const WIZARD_FIELDS = [
   "OPENAGI_LOCAL_BASE_URL", "OPENAGI_LOCAL_MODEL", "OPENAGI_LOCAL_API_KEY",
   "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MODEL_TASK_CHAT", "ANTHROPIC_BASE_URL",
   "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_MODEL_TASK_CHAT", "OPENAI_REASONING_EFFORT", "OPENAI_REASONING_EFFORT_TASK_CHAT", "OPENAI_BASE_URL",
-  "CHATGPT_MODEL", "CLAUDE_CLI_MODEL", "CODEX_CLI_MODEL",
+  "CHATGPT_MODEL", "CLAUDE_CLI_MODEL", "CODEX_CLI_MODEL", "OPENAGI_CLAUDE_CLI_PLAN_ONLY",
   "OPENAGI_AUTH_TOKEN",
   "SENDBLUE_API_KEY", "SENDBLUE_API_SECRET", "SENDBLUE_FROM_NUMBER", "SENDBLUE_WEBHOOK_SECRET",
   ...MESSAGING_CONFIG_KEYS,
@@ -58,21 +58,19 @@ const WIZARD_FIELDS = [
 
 const CONFIGURED_NON_KEY_PROVIDERS = new Set(["claude-cli", "codex-cli", "chatgpt", "local", "on-device"]);
 
-export function isFirstRun(env = process.env) {
-  // Considered a first run if neither a configured provider (API key, local
-  // model, or explicit subscription/local/on-device provider choice) nor an
-  // auth token exists in env.
-  // (We don't use the .env file directly here because env-loading already
-  // happened at boot; the wizard saves to .env so subsequent boots have it.)
+export function hasConfiguredModel(env = process.env) {
   const provider = String(env?.OPENAGI_PROVIDER ?? "").trim().toLowerCase();
-  const hasProvider = Boolean(
+  return Boolean(
     String(env?.ANTHROPIC_API_KEY ?? "").trim()
     || String(env?.OPENAI_API_KEY ?? "").trim()
     || String(env?.OPENAGI_LOCAL_MODEL ?? "").trim()
     || CONFIGURED_NON_KEY_PROVIDERS.has(provider)
   );
-  const hasAuth = Boolean(String(env?.OPENAGI_AUTH_TOKEN ?? "").trim());
-  return !hasProvider && !hasAuth;
+}
+
+export function isFirstRun(env = process.env) {
+  // Dashboard authentication can be bootstrapped before connecting a model.
+  return !hasConfiguredModel(env) && !String(env?.OPENAGI_AUTH_TOKEN ?? "").trim();
 }
 
 export function envFilePath(dataDir) {
@@ -91,7 +89,7 @@ export function readExistingEnv(dataDir) {
 export function shouldResetFallback(previous, next) {
   const from = String(previous ?? "auto").trim().toLowerCase();
   const to = String(next ?? "").trim().toLowerCase();
-  return Boolean(to && from !== to && [from, to].some(p => ["codex-cli", "chatgpt"].includes(p)));
+  return Boolean(to && from !== to && [from, to].some(p => ["claude-cli", "codex-cli", "chatgpt"].includes(p)));
 }
 
 export function saveEnv({ dataDir, values, clear = [] }) {

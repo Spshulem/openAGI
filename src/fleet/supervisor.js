@@ -69,6 +69,7 @@ import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
+import { cliModelCatalog } from "../cli-model-catalog.js";
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
 import { OwnerPrecedentStore, checkHardRedLine } from "./precedent-memory.js";
@@ -9682,7 +9683,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const tier = directCodex ? binding.serviceTier ?? "default" : null;
     const curPerms = String(binding.modeId ?? binding.permissions ?? (isClaude ? "bypassPermissions" : "full-access")).trim();
 
-    const defaultModels = isAntigravity
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const hostId = binding.hostNodeId ?? chat.hostNodeId ?? "local";
+    const localRunnerHost = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+    const localCLI = binding.runner === "direct" && (hostId === "local" || hostId === localRunnerHost)
+      ? (isClaude ? "claude-cli" : directCodex ? "codex-cli" : null)
+      : null;
+    const localCatalog = localCLI
+      ? cliModelCatalog(localCLI, { includeOpenAGIPin: false }).models.filter(({ id }) => id !== "auto")
+      : null;
+    const defaultModels = localCatalog ?? (isAntigravity
       ? [
           { id: "gemini-4-neon", label: "Gemini 4 Neon" },
           { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)" },
@@ -9700,7 +9710,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
             { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
             { id: "gpt-6-luna", label: "GPT-6 Luna" }
-          ];
+          ]);
     const modelChoices = defaultModels.map((m) => ({ ...m, selectable: true }));
     if (curModel && !modelChoices.some((m) => m.id === curModel)) {
       modelChoices.unshift({ id: curModel, label: curModel, selectable: true });
@@ -9728,7 +9738,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (curPerms && !permissionChoices.some((p) => p.id === curPerms)) {
       permissionChoices.unshift({ id: curPerms, label: curPerms, selectable: true });
     }
-    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
     const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending", requireDirectHandler: true })?.length ?? 0;
     const sourceBusy = sourceTurn(chat)?.fresh === true;
     const busy = sourceBusy || String(chat.status ?? "").toLowerCase() === "running"

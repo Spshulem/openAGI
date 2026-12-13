@@ -1409,11 +1409,17 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
   }
 }
 
+struct CLIModelChoice: Decodable, Equatable, Identifiable, Sendable {
+  let id: String
+  let label: String
+}
+
 private struct ModelSettingsResponse: Decodable {
   struct Active: Decodable {
     let provider: String?
     let model: String?
     let fallbacks: [String]?
+    let configured: Bool?
   }
   struct KeyProvider: Decodable {
     let configured: Bool
@@ -1424,6 +1430,7 @@ private struct ModelSettingsResponse: Decodable {
     let installed: Bool?
     let signedIn: Bool?
     let model: String?
+    let models: [CLIModelChoice]?
   }
   struct ChatGPTProvider: Decodable {
     let signedIn: Bool
@@ -1448,6 +1455,7 @@ private struct ModelSettingsResponse: Decodable {
     let onDevice: OnDeviceProvider?
   }
   let preference: String?
+  let onboardingPending: Bool?
   let active: Active?
   let providers: Providers?
 }
@@ -1737,6 +1745,10 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var activeProvider: String? = nil
   @Published private(set) var modelFallbacks: [String]? = nil
   @Published private(set) var modelPreference: String = "auto"
+  @Published private(set) var activeModelConfigured: Bool? = nil
+  @Published private(set) var modelOnboardingPending: Bool? = nil
+  @Published private(set) var claudeCliModels: [CLIModelChoice] = []
+  @Published private(set) var codexCliModels: [CLIModelChoice] = []
   @Published private(set) var claudeCliAvailable = false
   @Published private(set) var claudeCliInstalled = false
   @Published private(set) var claudeCliModel: String? = nil
@@ -1747,6 +1759,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var anthropicConfigured = false
   @Published private(set) var localConfigured = false
   @Published private(set) var localModel: String? = nil
+  @Published private(set) var localModelBaseURL: String? = nil
   @Published private(set) var onDeviceAvailable = false
   @Published private(set) var onDeviceConnected = false
   @Published private(set) var isSwitchingModel = false
@@ -1768,10 +1781,10 @@ final class SharedSupervisorClient: ObservableObject {
     let base = MacModelOption.displayName(for: activeModelId)
     switch activeProvider {
     case "claude-cli":
-      return activeModelId == nil ? "Claude Code CLI" : "Claude CLI · \(base)"
+      return activeModelId == nil || activeModelId == "default" ? "Claude Code CLI · Default" : "Claude CLI · \(base)"
     case "codex-cli":
       guard codexCliAvailable else { return "Codex · Sign in on hub" }
-      return activeModelId == nil ? "Codex plan" : "Codex plan · \(base)"
+      return activeModelId == nil || activeModelId == "auto" ? "Codex plan · Default" : "Codex plan · \(base)"
     case "openai":
       return "OpenAI API · \(base)"
     case "anthropic":
@@ -2485,18 +2498,23 @@ final class SharedSupervisorClient: ObservableObject {
   private func applyModelSettings(_ decoded: ModelSettingsResponse) {
     modelPreference = decoded.preference ?? "auto"
     activeProvider = decoded.active?.provider
+    activeModelConfigured = decoded.active?.configured
+    modelOnboardingPending = decoded.onboardingPending
     modelFallbacks = decoded.active?.fallbacks
     activeModelId = decoded.active?.model
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
     claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
     claudeCliModel = decoded.providers?.claudeCli?.model
+    claudeCliModels = decoded.providers?.claudeCli?.models ?? []
     codexCliAvailable = decoded.providers?.codexCli?.available ?? false
     codexCliInstalled = decoded.providers?.codexCli?.installed ?? codexCliAvailable
     codexCliModel = decoded.providers?.codexCli?.model
+    codexCliModels = decoded.providers?.codexCli?.models ?? []
     chatgptSignedIn = decoded.providers?.chatgpt?.signedIn ?? false
     anthropicConfigured = decoded.providers?.anthropic?.configured ?? false
     localConfigured = decoded.providers?.local?.configured ?? false
     localModel = decoded.providers?.local?.model
+    localModelBaseURL = decoded.providers?.local?.baseUrl
     onDeviceAvailable = decoded.providers?.onDevice?.available ?? false
     onDeviceConnected = decoded.providers?.onDevice?.connected ?? false
   }

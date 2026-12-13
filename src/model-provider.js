@@ -1134,7 +1134,7 @@ function parseFallbackProviderOrder(raw, primaryKey) {
   if (text) {
     return [...new Set(text.split(/[\s,]+/).map((entry) => entry.trim()).filter((entry) => entry && entry !== primaryKey))];
   }
-  if (["local", "on-device", "deterministic", "codex-cli", "chatgpt"].includes(primaryKey)) return [];
+  if (["local", "on-device", "deterministic", "claude-cli", "codex-cli", "chatgpt"].includes(primaryKey)) return [];
   return DEFAULT_FALLBACK_ORDER.filter((key) => key !== primaryKey);
 }
 
@@ -1221,10 +1221,7 @@ export function createModelProvider(options = {}) {
   if (preference === "on-device") return onDevice();
   if (preference === "openai" && openai.isConfigured()) return cloud(openai, "openai");
   if (preference === "anthropic" && anthropic.isConfigured()) return cloud(anthropic, "anthropic");
-  if (preference === "claude-cli") {
-    const claudeCli = getProvider("claude-cli");
-    if (claudeCli.isConfigured()) return cloud(claudeCli, "claude-cli");
-  }
+  if (preference === "claude-cli") return cloud(getProvider("claude-cli"), "claude-cli");
   if (preference === "codex-cli") return cloud(getProvider("codex-cli"), "codex-cli");
   // Sign in with ChatGPT: billed to the owner's plan, so no budget guard.
   const chatgpt = getProvider("chatgpt");

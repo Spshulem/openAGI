@@ -306,26 +306,6 @@ enum MacLaunchModelCatalog {
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]
 
-  static func codexAccountMenuLabel(
-    activeProvider: String?,
-    activeModelId: String?,
-    configuredCodexModel: String?
-  ) -> String {
-    let resolvedId: String = {
-      if activeProvider == "codex-cli",
-         let active = activeModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
-         !active.isEmpty {
-        return active
-      }
-      if let configured = configuredCodexModel?.trimmingCharacters(in: .whitespacesAndNewlines),
-         !configured.isEmpty {
-        return configured
-      }
-      return "gpt-6.2-sol"
-    }()
-    return "Codex Account · \(MacModelOption.displayName(for: resolvedId))"
-  }
-
   static func resolveLaunchModels(
     sessionSettings: [FleetSessionSettings],
     hierarchyProjects: [FleetHierarchyProject],
@@ -1297,7 +1277,8 @@ struct SupervisorWorkspaceView: View {
         },
         onLaunchStarter: { starter in
           launchZeroToOneStarter(starter)
-        }
+        },
+        onWatchInPlace: { nav.selectedChannel = .sessions }
       )
     }
     .sheet(isPresented: $showImportMigrationSheet) {
@@ -3264,31 +3245,10 @@ struct SupervisorWorkspaceView: View {
     sendDirectMessageToSupervisor(scoped)
   }
 
-  private var hasConfiguredSupervisorModel: Bool {
-    let active = supervisor.activeProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !active.isEmpty && active != "deterministic" {
-      return true
-    }
-    if app.providerConfigured == true {
-      return true
-    }
-    return supervisor.claudeCliAvailable
-      || supervisor.codexCliAvailable
-      || supervisor.chatgptSignedIn
-      || supervisor.anthropicConfigured
-  }
-
   private func launchZeroToOneStarter(_ starter: ZeroToOneOnboardingStarter) {
     nav.selectedChannel = .general
-    Task { @MainActor in
-      await supervisor.refreshModelSettings()
-      if hasConfiguredSupervisorModel {
-        sendDirectMessageToSupervisor(starter.prompt)
-      } else {
-        composerText = starter.prompt
-        composerFocused = true
-      }
-    }
+    composerText = starter.prompt
+    composerFocused = true
   }
 
   private func sendDirectMessageToSupervisor(_ text: String) {
@@ -3457,62 +3417,38 @@ struct SupervisorWorkspaceView: View {
   }
 
   @ViewBuilder
+  private func cliModelChoices(
+    _ provider: String, title: String, field: String, choices: [CLIModelChoice], fallbackModel: String
+  ) -> some View {
+    let preferred = supervisor.activeProvider == provider ? supervisor.activeModelId ?? fallbackModel : fallbackModel
+    let options = choices.contains { $0.id == preferred } ? choices
+      : [CLIModelChoice(id: preferred, label: ["default", "auto"].contains(preferred) ? "CLI default" : preferred)] + choices
+    ForEach(options) { option in
+      Button {
+        Task { await supervisor.selectModelPreference(preference: provider, modelField: field, modelId: option.id) }
+      } label: {
+        let label = "\(title) · \(option.label)"
+        if supervisor.activeProvider == provider && supervisor.activeModelId == option.id {
+          Label(label, systemImage: "checkmark")
+        } else {
+          Text(label)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
   private var supervisorModelMenuContent: some View {
     Section("Subscriptions & CLI ($0 API)") {
       if supervisor.claudeCliAvailable {
-        ForEach(MacModelOption.curatedClaude) { option in
-          Button {
-            Task {
-              await supervisor.selectModelPreference(
-                preference: "claude-cli",
-                modelField: "claudeCliModel",
-                modelId: option.id
-              )
-            }
-          } label: {
-            if supervisor.activeProvider == "claude-cli" && supervisor.activeModelId == option.id {
-              Label("Claude Code CLI ($0 API) · \(option.label)", systemImage: "checkmark")
-            } else {
-              Text("Claude Code CLI ($0 API) · \(option.label)")
-            }
-          }
-        }
+        cliModelChoices("claude-cli", title: "Claude Code", field: "claudeCliModel",
+                        choices: supervisor.claudeCliModels, fallbackModel: supervisor.claudeCliModel ?? "default")
       } else {
-        Button {
-          Task { await supervisor.selectModelPreference(preference: "claude-cli") }
-        } label: {
-          if supervisor.activeProvider == "claude-cli" {
-            Label("Claude Code CLI ($0 API)", systemImage: "checkmark")
-          } else {
-            Text("Claude Code CLI ($0 API)")
-          }
-        }
+        Text(supervisor.claudeCliInstalled ? "Claude Code · Sign in on the hub" : "Claude Code · Install on the hub")
       }
-
-      let codexModelId = (supervisor.activeProvider == "codex-cli" ? supervisor.activeModelId : nil)
-        ?? supervisor.codexCliModel
-        ?? "gpt-6.2-sol"
-      let codexLabel = MacLaunchModelCatalog.codexAccountMenuLabel(
-        activeProvider: supervisor.activeProvider,
-        activeModelId: supervisor.activeModelId,
-        configuredCodexModel: supervisor.codexCliModel
-      )
       if supervisor.codexCliAvailable {
-        Button {
-          Task {
-            await supervisor.selectModelPreference(
-              preference: "codex-cli",
-              modelField: "codexCliModel",
-              modelId: codexModelId
-            )
-          }
-        } label: {
-          if supervisor.activeProvider == "codex-cli" {
-            Label(codexLabel, systemImage: "checkmark")
-          } else {
-            Text(codexLabel)
-          }
-        }
+        cliModelChoices("codex-cli", title: "Codex", field: "codexCliModel",
+                        choices: supervisor.codexCliModels, fallbackModel: supervisor.codexCliModel ?? "auto")
       } else {
         Text(supervisor.codexCliInstalled ? "Codex · Sign in on the hub" : "Codex · Install on the hub")
       }
