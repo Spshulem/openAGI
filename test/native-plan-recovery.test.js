@@ -9,6 +9,7 @@ import { CodingWriteRouter } from "../src/coding/write-router.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
 import { DirectRunnerManager } from "../src/coding/direct-runner/index.js";
 import { ClaudeDirectDriver } from "../src/coding/direct-runner/claude-direct.js";
+import { sandboxReadiness } from "../src/coding/direct-runner/codex-sandbox.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { listCodingFleetThreads } from "../src/fleet/sources/coding.js";
 import { remediationStatusForBlocker } from "../src/fleet/portfolio.js";
@@ -17,7 +18,7 @@ import { decideThread } from "../src/fleet/policy.js";
 
 const task = "Fix the clipping on the local settings screen and run unit tests.";
 const authError = "API Error: 503 auth_unavailable: no auth available (providers=claude, model=test; last upstream error: private)";
-function setup(t, { sendTurn, claudeDriver, onEvent } = {}) {
+function setup(t, { sendTurn, claudeDriver, codexDriver, onEvent } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-plan-"));
   const env = { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1" };
   const store = new CodingStore({ dataDir: dir });
@@ -29,8 +30,8 @@ function setup(t, { sendTurn, claudeDriver, onEvent } = {}) {
     executionBinding: { provider: "claude", runner: "direct", mode: "direct_owned", hostNodeId: "local", nativeSessionId: "original", cwd: dir }
   });
   const peers = new Map();
-  const manager = claudeDriver && new DirectRunnerManager({
-    store, dataDir: dir, claudeDriver, getAllowedNodes: () => new Set(["local"])
+  const manager = (claudeDriver || codexDriver) && new DirectRunnerManager({
+    store, dataDir: dir, claudeDriver, codexDriver, getAllowedNodes: () => new Set(["local"])
   });
   const router = new CodingWriteRouter({ store, env, onEvent, readClaudeLivePeers: () => peers,
     leaseManager: new WriterLeaseManager({ dir: path.join(dir, "leases") }),
@@ -39,6 +40,37 @@ function setup(t, { sendTurn, claudeDriver, onEvent } = {}) {
   t.after(async () => { await queue.close(); await manager?.close(); store.close(); fs.rmSync(dir, { force: true, recursive: true }); });
   return { store, router, queue, id: chat.chatId, peers, dir, env };
 }
+
+test("one service sandbox failure holds unsent work until the original worker is ready", async t => {
+  for (const changed of [false, true]) {
+    await t.test(changed ? "rebound chat" : "recovered sandbox", async t => {
+      const sent = [];
+      let clock = 100, probes = 0;
+      const sandbox = sandboxReadiness(async () => ++probes === 1 ? "sandbox_denied" : "ready", () => clock);
+      const codexDriver = { sandbox, runTurn: async ({ text }) => {
+        sent.push(text);
+        return { text: "Done", nativeSessionId: "original", promptSubmitted: true };
+      } };
+      const { store, id, queue } = setup(t, { codexDriver });
+      const binding = { ...store.getChat(id).executionBinding, provider: "codex" };
+      store.updateChat(id, { provider: "codex", executionBinding: binding });
+      queue.enqueue(id, { requestId: "first", text: "First" });
+      queue.enqueue(id, { requestId: "second", text: "Second" });
+      await queue.drain(id);
+      await queue.drain(id);
+      assert.deepEqual(queue.list(id).map(i => i.status), ["waiting_for_host", "queued"]);
+      assert.match(queue.list(id)[0].error, /sandbox.*No prompt sent/);
+      assert.ok(queue.list(id).every(i => i.deferredTarget));
+      assert.equal(probes, 1);
+      assert.deepEqual(sent, []);
+      if (changed) store.updateChat(id, { executionBinding: { ...binding, nativeSessionId: "new" } });
+      clock += 60_000;
+      await queue.drain(id);
+      assert.deepEqual(sent, changed ? [] : ["First", "Second"]);
+      assert.deepEqual(queue.list(id).map(i => i.status), Array(2).fill(changed ? "failed_recoverable" : "completed"));
+    });
+  }
+});
 
 test("a native peer blocks dispatch without losing messages or reordering the queue", async t => {
   const sent = [];

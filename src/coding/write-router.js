@@ -190,7 +190,14 @@ export class CodingWriteRouter {
       );
     }
     if (typeof runner.preflight === "function") {
-      await runner.preflight(chat);
+      try {
+        await runner.preflight(chat);
+      } catch (error) {
+        if (runnerKey !== "direct" || error?.code !== "codex_sandbox_unavailable" || error.promptSubmitted !== false) throw error;
+        throw new WriteRouteRefusedError(error.code, error.message + " Waiting for host recovery.", {
+          status: 503, retryable: true, detail: { target: directTarget(chat, workspace) }
+        });
+      }
     }
     return { runnerKey, runner, hostNodeId, workspace };
   }

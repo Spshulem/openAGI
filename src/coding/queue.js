@@ -755,14 +755,16 @@ export class CodingChatQueue {
             } else if (controller.signal.aborted) {
               next.status = "interrupted";
               next.error = "Interrupted by newer Send Now message.";
-            } else if (err instanceof WriteRouteRefusedError && err.code === "host_offline") {
+            } else if (err instanceof WriteRouteRefusedError && (err.code === "host_offline"
+              || (err.code === "codex_sandbox_unavailable" && err.retryable && err.detail?.target))) {
               next.status = "waiting_for_host";
+              if (err.code === "codex_sandbox_unavailable") pinWaitingTarget(this._items(chatId), err.detail.target);
               next.error = err.message;
               next.revision += 1;
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
-              if (!this.closed) this._scheduleHostRetry(chatId);
+              if (!this.closed) this._scheduleHostRetry(chatId, err.code === "codex_sandbox_unavailable" ? 60_000 : undefined);
               break;
             } else if (err?.code === "lease_held" || (err instanceof WriteRouteRefusedError &&
               (err.code === "source_turn_active" || (err.code === "writer_locked" && err.retryable === true && err.detail?.target)))) {

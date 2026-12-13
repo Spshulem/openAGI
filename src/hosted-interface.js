@@ -1392,6 +1392,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     const readyForRestart = counts.live === 0 && counts.resolving === 0 && counts.forwarded === 0
       && Object.values(activity).every(count => count === 0);
     return { ...scope, available: true, readyForRestart, activity, counts,
+      codexSandbox: codingDirectRunner?.codexDriver.sandbox?.status() ?? null,
       ...(includeCallbacks ? { callbacks } : {}) };
   };
 
