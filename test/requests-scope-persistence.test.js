@@ -371,6 +371,29 @@ test("single-turn retries survive rotation as one scope with all attempts", t =>
   assert.equal(ledger.reconcile({ messages: [], now }).items[0].status, "dismissed");
 });
 
+test("explicit replies to intermediate retries find their original scope across restarts", t => {
+  const authority = { kind: "owner" };
+  const burst = [1, 2, 3].map(n => owner("try-" + n, "Repair the export cursor and verify 42 rows are returned.",
+    -240 + n, { metadata: { authority } }));
+  const change = owner("fix", "Correction: use 43 rows, and don't push.", -1,
+    { metadata: { authority, replyToMessageId: "try-2" } });
+  for (const groups of [[burst], burst.map(m => [m])]) {
+    const dataDir = directory(t);
+    const store = () => new RequestsLedgerStore({ dataDir });
+    for (const messages of groups) store().recoverOwnerHistory(messages, { now });
+    store().recoverOwnerHistory([owner("other", "Review onboarding for the website.", -10, { metadata: { authority } })], { now });
+    assert.equal(store().recoverOwnerHistory([change], { now }), 1);
+    assert.equal(store().recoverOwnerHistory([...burst, change], { now }), 0);
+    const { items } = store().reconcile({ messages: [], now });
+    assert.equal(items.length, 2);
+    const row = items.find(r => r.rootMessageId === "try-1");
+    assert.equal(row.attempts, 3);
+    assert.equal(row.scopeTurns.length, 2);
+    assert.equal(row.scopeTurns.at(-1).text, change.content);
+    assert.equal(row.handoffConfirmed, false);
+  }
+});
+
 test("a later repeated instruction does not erase a correction or cross an intervening task", () => {
   const ledger = new RequestsLedgerStore();
   const task = "Repair the export cursor and verify 42 rows are returned.";

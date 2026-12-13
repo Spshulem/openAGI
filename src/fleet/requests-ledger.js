@@ -1347,6 +1347,14 @@ function overlapCount(wordsA, wordsB) {
   return n;
 }
 
+// The root and most recent message bracket a retry burst. A reply can
+// target any attempt, even on older rows that only kept its request hash.
+function hasSourceMessage(row, id) {
+  return Boolean(id && (row.rootMessageId === id || row.messageId === id
+    || row.turns?.some(turn => turn.messageId === id || turn.attemptMessageIds?.includes(id))
+    || (!row.isSplit && row.mergedIds?.includes("req_" + shortHash(id)))));
+}
+
 function findConsolidationTarget(itemB, livingThreads, overrideMap) {
   const bMs = toMs(itemB.createdAt);
   const bIsExplicitFollowup = EXPLICIT_FOLLOWUP_PREFIX_RE.test(itemB._rawText);
@@ -1359,8 +1367,8 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
     // Independent asks from one source turn can never absorb one another.
     if (itemA.rootMessageId && itemA.rootMessageId === itemB.rootMessageId) continue;
     const bReplyTo = itemB._entry.replyToMessageId;
-    const exactReply = bReplyTo && (itemA.rootMessageId === bReplyTo || itemA.messageId === bReplyTo || itemA.turns.some(turn => turn.messageId === bReplyTo));
-    const sourceSiblings = exactReply ? livingThreads.filter(item => item.rootMessageId === bReplyTo) : [];
+    const exactReply = hasSourceMessage(itemA, bReplyTo);
+    const sourceSiblings = exactReply ? livingThreads.filter(item => hasSourceMessage(item, bReplyTo)) : [];
     const targetsAnotherSibling = sourceSiblings.length > 1 && !(
       (itemB.project !== "General" && itemB.project === itemA.project && sourceSiblings.filter(item => item.project === itemA.project).length === 1)
       || (itemB.threadKey && itemB.threadKey === itemA.threadKey && sourceSiblings.filter(item => item.threadKey === itemA.threadKey).length === 1)
@@ -1818,6 +1826,7 @@ export function buildOwnerRequestsLedger({
       turns: [{
         id,
         messageId: entry.messageId,
+        ...(entry.attemptMessageIds.length > 1 ? { attemptMessageIds: entry.attemptMessageIds } : {}),
         summary,
         createdAt: entry.createdAt,
         replySummary: lastReply
@@ -1877,7 +1886,7 @@ export function buildOwnerRequestsLedger({
     const matchedThread = cap.threadKey ? threadsByKey.get(cap.threadKey) ?? null : null;
     const matchedActiveWork = activeWorkItems.find(item => exactScopeMatches(scopeTurns.at(-1)?.text, item)) ?? null;
     const currentWatch = followThroughWatches.filter(watch => watch?.threadKey && watch.originMessageId
-      && [cap.rootMessageId, cap.messageId].includes(watch.originMessageId)
+      && hasSourceMessage(cap, watch.originMessageId)
       && (!cap.isSplit || watch.threadKey === cap.threadKey
         || normalizeForDedup(watch.directiveSummary) === normalizeForDedup(cap.text)));
     const receiptKeys = new Set([...(cap.deliveryThreads ?? []), ...currentWatch.map(watch => watch.threadKey)]);
@@ -1910,7 +1919,7 @@ export function buildOwnerRequestsLedger({
       // A persisted turn can outlive the visible conversation. Recheck the
       // original per-turn keys, never an inferred project or stale quiet flag.
       _directiveTargets: ownerDirective ? scopeTurns.map(turn => ({
-        requestIds: [turn.id, ...(cap.turns ?? []).filter(row => row.id === turn.id).map(row => row.messageId),
+        requestIds: [turn.id, ...(cap.turns ?? []).filter(row => row.id === turn.id).flatMap(row => row.attemptMessageIds ?? [row.messageId]),
           ...(turn.id === cap.id ? [cap.rootMessageId] : [])].filter(Boolean),
         threadKey: cap.matchQuality === "explicit" && scopeTurns.length === 1 ? cap.threadKey : null,
         prRef: scopeTurns.length === 1 ? cap.explicitOwnerPrRef : null,
@@ -1943,6 +1952,11 @@ export function buildOwnerRequestsLedger({
     if (retry) {
       retry._mergedIds.push(...itemB._mergedIds);
       retry.mergedIds = [...retry._mergedIds];
+      retry.turns = retry.turns.map(turn => turn.id !== retry.id ? turn : {
+        ...turn, messageId: itemB.messageId,
+        attemptMessageIds: [...new Set([retry.rootMessageId, ...(turn.attemptMessageIds ?? []),
+          retry.messageId, ...itemB._entry.attemptMessageIds].filter(Boolean))]
+      });
       retry.messageId = itemB.messageId;
       retry.attempts = (retry.attempts ?? 1) + itemB.attempts;
       retry.updatedAt = itemB.updatedAt;
@@ -2000,6 +2014,7 @@ export function buildOwnerRequestsLedger({
     targetA.turns.push({
       id: itemB.id,
       messageId: itemB.messageId,
+      ...(itemB._entry.attemptMessageIds.length > 1 ? { attemptMessageIds: itemB._entry.attemptMessageIds } : {}),
       summary: itemB.summary,
       createdAt: itemB.createdAt,
       replySummary: itemB.lastReply
@@ -2361,10 +2376,10 @@ export class RequestsLedgerStore {
         if (retry) retryParents.set(msg.id, prior.id);
       }
     }
+    const parentIds = [...parents];
     const related = Object.fromEntries(Object.entries(captured).filter(([, row]) =>
       !row.ownerDirective && row.stage !== "done" && !overrides[row.id]
-        && (adjacent.has(row.id) || parents.has(row.rootMessageId) || parents.has(row.messageId)
-          || row.turns?.some(turn => parents.has(turn.messageId)))));
+        && (adjacent.has(row.id) || parentIds.some(id => hasSourceMessage(row, id)))));
     const missing = [];
     buildOwnerRequestsLedger({
       messages: pending, captured: related, retryParents, now, ownerDirective, windowDays: 30,
