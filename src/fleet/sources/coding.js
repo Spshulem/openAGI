@@ -464,7 +464,8 @@ export function listCodingFleetThreads(
           continue;
         }
         if (ev?.type === "error" && ev.text) {
-          terminalError = { text: ev.text, at: ev.ts ?? ev.at };
+          terminalError = { text: ev.text, at: ev.ts ?? ev.at,
+            rejectedSeq: ev.executedBy === "openagi:direct-auth" ? ev.seq : null };
           continue;
         }
         if (!ev || ev.type !== "message" || !ev.text) continue;
@@ -542,6 +543,7 @@ export function listCodingFleetThreads(
     // Surface the failure on the single owned chat, never the transferred copy.
     const error = !isRunning && !chat.archivedAt && chat.status !== "closed" && terminalError
       ? { ...(classifyErrorText(terminalError.text, new Date(terminalError.at)) ?? { kind: "other" }),
+          ...(terminalError.rejectedSeq ? { rejectedSeq: terminalError.rejectedSeq } : {}),
           at: terminalError.at, text: redactSecrets(terminalError.text).slice(0, 800) }
       : null;
 
