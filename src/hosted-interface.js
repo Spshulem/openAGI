@@ -393,6 +393,20 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         dir: path.join(getCodingStore().dir, "queues"),
         writeRouter: getCodingWriteRouter(),
         authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        beforeDispatch: async (item) => {
+          const fleet = runtime?.fleetSupervisor;
+          const threadKey = `coding:${item.chatId}`;
+          if (item.ownerInstruction && item.senderPrincipal) {
+            const principal = mintQueuedPrincipal(item.senderPrincipal);
+            const control = await fleet?.recordOwnerDirectiveTurn?.({
+              text: item.text, source: `coding:${item.chatId}:${item.requestId}`.slice(-200),
+              threadKey, at: Date.parse(item.updatedAt ?? item.createdAt)
+            }, principal);
+            if (control?.controlOnly) return { detail: "Owner instruction recorded in Supervisor." };
+          }
+          const hold = fleet?.directiveDeliveryHold?.({ thread: { key: threadKey }, queuedAt: item.createdAt });
+          return hold ? { detail: hold } : null;
+        },
         onChange: (payload) => events.emit("coding-queue", payload)
       });
       codingChatQueue.restoreOnBoot({ autoDrain: true });

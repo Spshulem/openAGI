@@ -1,4 +1,3 @@
-import { shortHash } from "./contracts.js";
 // JSON API behind the /fleet mini app. Called only after the hosted
 // interface's shared authentication/Origin gate. Never touches res: returns
 // { status, body }, or null for paths it does not own.
@@ -1960,7 +1959,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         };
         if (resolvedActor === "owner") {
           const capture = await supervisor.captureOwnerDirectiveTurn?.({
-            text: rawMessage, threadKey, source: `fleet-send:${idempotencyKey ?? shortHash(`${threadKey}:${rawMessage}`)}`
+            text: rawMessage, threadKey, source: `fleet-send:${idempotencyKey ?? randomBytes(12).toString("hex")}`
           });
           if (capture?.controlOnly) return ok({ delivery: { status: "recorded", route: null, detail: "Owner instruction recorded." }, ownerDirective: capture });
         }

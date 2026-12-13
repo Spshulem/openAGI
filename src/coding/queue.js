@@ -63,6 +63,7 @@ export class CodingChatQueue {
     holdMs = CODING_EDIT_HOLD_MS,
     hostRetryMs = CODING_HOST_RETRY_MS,
     authorizeSender = null,
+    beforeDispatch = null,
     onChange = () => {}
   } = {}) {
     if (!dir) throw new Error("CodingChatQueue requires a persistent dir.");
@@ -74,6 +75,7 @@ export class CodingChatQueue {
     this.holdMs = holdMs;
     this.hostRetryMs = Math.max(25, Number(hostRetryMs) || CODING_HOST_RETRY_MS);
     this.authorizeSender = typeof authorizeSender === "function" ? authorizeSender : null;
+    this.beforeDispatch = beforeDispatch;
     this.onChange = onChange;
     this.queues = new Map();
     this.tombstones = new Map();
@@ -370,7 +372,7 @@ export class CodingChatQueue {
     });
   }
 
-  enqueue(chatId, { requestId, text, senderDevice = "mac", senderPrincipal = null, sendNow = false } = {}) {
+  enqueue(chatId, { requestId, text, senderDevice = "mac", senderPrincipal = null, ownerInstruction = false, sendNow = false } = {}) {
     if (!requestId || typeof requestId !== "string") {
       throw new CodingQueueError("invalid_request_id", 400, "requestId is required.");
     }
@@ -416,6 +418,7 @@ export class CodingChatQueue {
       digest,
       submissionDigest: digest,
       senderDevice,
+      ...(ownerInstruction === true ? { ownerInstruction: true } : {}),
       ...(senderPrincipal && typeof senderPrincipal === "object"
         ? { senderPrincipal: { via: String(senderPrincipal.via ?? ""), nodeId: senderPrincipal.nodeId ?? null } }
         : {}),
@@ -474,7 +477,7 @@ export class CodingChatQueue {
     return this._publicItem(item);
   }
 
-  edit(chatId, requestId, { text, expectedRevision, senderPrincipal = undefined } = {}) {
+  edit(chatId, requestId, { text, expectedRevision, senderPrincipal = undefined, ownerInstruction = false } = {}) {
     const item = this._items(chatId).find((i) => i.requestId === requestId);
     if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
     if (!WAITING_STATUSES.has(item.status)) {
@@ -495,6 +498,7 @@ export class CodingChatQueue {
     if (!item.submissionDigest) item.submissionDigest = item.digest;
     item.text = cleanText;
     item.digest = digestFor(cleanText);
+    item.ownerInstruction = ownerInstruction === true;
     if (senderPrincipal && typeof senderPrincipal === "object") {
       item.senderPrincipal = { via: String(senderPrincipal.via ?? ""), nodeId: senderPrincipal.nodeId ?? null };
     }
@@ -675,6 +679,26 @@ export class CodingChatQueue {
             this._save(chatId);
             this._emit(chatId);
             continue;
+          }
+
+          if (this.beforeDispatch && (next.ownerInstruction || next.senderDevice === "fleet")) {
+            const revision = next.revision;
+            let disposition;
+            try {
+              disposition = await this.beforeDispatch({ ...next });
+            } catch {
+              disposition = { detail: "Could not confirm the owner instruction with Supervisor. The message was not sent." };
+            }
+            if (next.revision !== revision || !this._items(chatId).includes(next)) continue;
+            if (disposition) {
+              next.status = disposition.status ?? "cancelled";
+              next.error = disposition.detail;
+              next.revision += 1;
+              next.updatedAt = new Date(this.now()).toISOString();
+              this._save(chatId);
+              this._emit(chatId);
+              continue;
+            }
           }
 
           const prevStatus = next.status;

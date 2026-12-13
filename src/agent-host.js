@@ -330,14 +330,18 @@ export class AgentHost {
       }
     };
     let directiveReceipt = null;
+    let directiveRecordingError = false;
     if (!ephemeral && !isolatedContext && principal && input.origin !== "cron" && metadata.thread === "supervisor") {
       const parentRequestId = parentMsg?.role === "user" ? parentMsg.id : (parentMsg?.role === "assistant" ? parentThreadRootId : null);
-      const focus = briefContext?.kind === "fleet" && briefContext.resolvedFromStore ? briefContext : null;
-      directiveReceipt = await this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
-        text, source: `supervisor:${preassignedUserMsgId}`,
-        focusedCardId: focus?.entityRef?.kind === "fleet" ? focus.entityRef.id : null,
-        focusedThreadKey, requestId: parentRequestId
-      }, principal);
+      try {
+        directiveReceipt = await this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
+          text, source: `supervisor:${preassignedUserMsgId}`,
+          focusedCardId,
+          focusedThreadKey, requestId: parentRequestId
+        }, principal);
+      } catch {
+        directiveRecordingError = true;
+      }
       if (directiveReceipt?.controlOnly) userMessageRecord.metadata.ownerDirectiveControl = true;
     }
     let persistedUserMsgId = preassignedUserMsgId;
@@ -389,6 +393,33 @@ export class AgentHost {
     let preConfirmed = null;
     const preConfirmScrubSecrets = [];
     try {
+    if (directiveReceipt?.controlOnly) {
+      const kinds = new Set(directiveReceipt.directives.map(event => event.kind));
+      const replyText = directiveReceipt.replayed ? "I already recorded this instruction."
+        : kinds.size !== 1 ? "I recorded your instructions for the items you named."
+        : ({
+          handled: "I’ve marked this as handled by you.",
+          hold: "I’ve put this on hold. It will stay on hold until you reopen it.",
+          quiet: "I won’t remind you about this again unless you reopen it.",
+          reopen: "I’ve cleared the hold. Any action still needs its usual approval."
+        })[[...kinds][0]];
+      persistParallelUserOnce();
+      const sessionAfter = this.store.appendMessage(sessionId, {
+        role: "assistant", content: replyText, agentId, channel, from: "openagi",
+        metadata: { provider: "internal", model: "owner-directive",
+          ...(requestId ? { requestId } : {}), ...assistantReplyThreading(), ownerTurn: { untrusted: false } }
+      });
+      assistantPersisted = true;
+      reportTextDelta(replyText);
+      reportProgress("complete", {
+        session: { id: sessionAfter.id, messageCount: sessionAfter.messages.length }, sessionId: sessionAfter.id
+      });
+      return {
+        id: createId("turn"), createdAt: nowIso(), agent,
+        session: { id: sessionAfter.id, messageCount: sessionAfter.messages.length },
+        reply: replyText, model: { provider: "internal", model: "owner-directive", configured: true }, output: null
+      };
+    }
     // Allow the authenticated owner to approve/deny a pending budget card or
     // run a direct budget top-up/limit command even while the daily budget is
     // currently exhausted (0 LLM tokens required).
@@ -835,7 +866,7 @@ export class AgentHost {
       memoryHits: modelMemoryHits,
       messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, directiveReceipt?.directives?.length ? "The server recorded the scoped owner controls in this turn. Acknowledge them. Reopening a hold is not approval to send, merge, deploy, or perform any other gated action." : "", isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext ? [typeof options.extraTurnContext === "string" ? options.extraTurnContext : "", replyTurnContext, directiveReceipt?.directives?.length ? "The server recorded the scoped owner controls in this turn. Acknowledge them. Reopening a hold is not approval to send, merge, deploy, or perform any other gated action." : (directiveRecordingError ? "The fleet computer did not confirm the owner controls in this turn. Tell the owner they were not confirmed. Do not try to carry out the controlled actions." : ""), isParallelLane ? "Parallel lane execution: you are handling an independent queued owner message in parallel with another active Supervisor turn. Answer or dispatch this message directly (forwarding any attached screenshots to the right coding agent) without interfering with unrelated active turns." : ""].filter(Boolean).join("\n\n") || null : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {

@@ -113,7 +113,7 @@ export function createNotifier({
   // Supplies the decision-ready context for a question (goal, assignment,
   // progress, decision). Without it the raw question text is shown.
   contextFor = null,
-  suppress = null
+  projectQuestion = null
 } = {}) {
   const limits = { ...DEFAULTS, ...(config?.limits ?? {}) };
   const current = () => {
@@ -245,9 +245,10 @@ export function createNotifier({
   async function notifyQuestion(question, { allowPush = true, isFollowupReminder = false } = {}) {
     if (!question?.id) return { outreachId: null, pushed: false, skipped: "no-question" };
     // The stored copy knows what earlier ticks already sent.
-    const latest = store?.question?.(question.id) ?? question;
-    if (latest.status && latest.status !== "open") return { outreachId: null, pushed: false, skipped: "closed" };
-    if (suppress?.(latest)) return { outreachId: latest.outreachId ?? null, pushed: false, skipped: "owner-directive" };
+    const stored = store?.question?.(question.id) ?? question;
+    if (stored.status && stored.status !== "open") return { outreachId: null, pushed: false, skipped: "closed" };
+    const latest = projectQuestion ? projectQuestion(stored) : stored;
+    if (!latest) return { outreachId: stored.outreachId ?? null, pushed: false, skipped: "owner-directive" };
     if (isSuppressedByQuietCadence(latest, store?.preferences?.())) {
       return { outreachId: null, pushed: false, skipped: "quiet-cadence" };
     }

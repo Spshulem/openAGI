@@ -653,7 +653,17 @@ export class VoiceSession {
         this.turnState.intent = text;
       }
       this.io.send({ type: "transcript", role: "owner", text });
-      this.appendThread({ role: "user", content: text, metadata: { authority: authorityRecord(this.principal), voice: true, thread: "supervisor", sourceNodeId: this.device.nodeId, sourceName: this.device.name } });
+      let directive = null;
+      try {
+        directive = await this.runtime?.fleetSupervisor?.recordOwnerDirectiveTurn?.({
+          text, source: `voice:${this.sessionId}:${itemId}`.slice(-200), at: Date.parse(this.lastOwnerAt)
+        }, this.principal);
+      } catch {
+        this.note("The fleet computer did not confirm the owner controls. Tell the owner they were not confirmed; do not carry out the controlled actions.");
+      }
+      if (directive?.directives?.length) this.note("The fleet computer recorded the scoped owner controls. Reopening a hold does not approve any action.");
+      this.appendThread({ role: "user", content: text, metadata: { authority: authorityRecord(this.principal), voice: true, thread: "supervisor", sourceNodeId: this.device.nodeId, sourceName: this.device.name,
+        ...(directive?.controlOnly ? { ownerDirectiveControl: true } : {}) } });
       const spoken = matchConfirmation(digitsFromWords(text));
       const card = spoken?.code ? this.runtime?.pendingActions?.findByCode?.(spoken.code) : null;
       if (spoken?.code && this.confirm && itemId === this.currentItem && turn.cards.has(card?.id)) {

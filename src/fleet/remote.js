@@ -1,4 +1,5 @@
 import { isOwnerPrincipal } from "../owner-authority.js";
+import { hasOwnerDirectiveLanguage } from "./owner-directives.js";
 // Fleet stays on the coding computer. Main reaches it over the existing
 // enrolled-node control channel; no owner token, shell, or arbitrary URL crosses it.
 import path from "node:path";
@@ -948,7 +949,7 @@ export class RemoteFleetSupervisor {
   }
 
   async captureOwnerDirectiveTurn(input) {
-    if (!/\b(?:myself|remind|notify|ping|do not|don't|never|reopen|stop|hold)\b/i.test(input?.text ?? "")) return null;
+    if (!hasOwnerDirectiveLanguage(input?.text)) return null;
     const { threadKey, ...sourceInput } = input;
     const body = { ...sourceInput, focusedThreadKey: sourceInput.focusedThreadKey ?? threadKey, at: sourceInput.at ?? Date.now() };
     return (await this.request('POST', '/fleet/api/owner-directive', body, { actor: 'owner' }))?.receipt ?? null;

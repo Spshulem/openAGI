@@ -550,6 +550,7 @@ export function createCodingRoute({
                 text: body.text,
                 senderDevice: body.senderDevice ?? actor ?? "mac",
                 senderPrincipal: principal,
+                ownerInstruction: actor === "owner" && Boolean(principal),
                 sendNow: body.sendNow === true
               });
               let receipt = enq.receipt;
@@ -574,6 +575,7 @@ export function createCodingRoute({
               const edited = chatQueue.edit(chatId, requestId, {
                 text: body.text,
                 expectedRevision: body.expectedRevision,
+                ownerInstruction: actor === "owner" && Boolean(principal),
                 ...(principal ? { senderPrincipal: principal } : {})
               });
               if (body.autoDrain !== false) chatQueue.drain(chatId).catch(() => {});
@@ -618,6 +620,7 @@ export function createCodingRoute({
               text: body.text,
               senderDevice: body.senderDevice ?? actor ?? "mac",
               senderPrincipal: principal,
+              ownerInstruction: actor === "owner" && Boolean(principal),
               sendNow: body.sendNow === true
             });
             let receipt = enq.receipt;

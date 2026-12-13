@@ -66,13 +66,13 @@ function targetScope(raw, ctx) {
     return key && key !== "general" ? { type: "project", key } : null;
   }
   if (/^(?:this|that|the current) (?:card|question|decision)$/i.test(bare)) {
-    return ID.test(ctx.questionId ?? "") ? { type: "question", key: ctx.questionId } : null;
+    return ID.test(ctx.questionKey ?? ctx.questionId ?? "") ? { type: "question", key: ctx.questionKey ?? ctx.questionId } : null;
   }
   if (/^(?:this|that|the current) (?:request|task|item)$/i.test(bare)) {
     return ID.test(ctx.requestId ?? "") ? { type: "request", key: ctx.requestId } : null;
   }
   if (!bare || /^(?:it|this|that|this one|that one)$/i.test(bare)) {
-    if (ID.test(ctx.questionId ?? "")) return { type: "question", key: ctx.questionId };
+    if (ID.test(ctx.questionKey ?? ctx.questionId ?? "")) return { type: "question", key: ctx.questionKey ?? ctx.questionId };
     if (ID.test(ctx.requestId ?? "")) return { type: "request", key: ctx.requestId };
     if (THREAD.test(ctx.threadKey ?? "")) return { type: "thread", key: ctx.threadKey };
   }
@@ -85,15 +85,22 @@ const PATTERNS = [
   ["handled", /^(?:i (?:already )?(?:handled|took care of|dealt with|did|fixed)|i've (?:already )?(?:handled|taken care of|dealt with|done|fixed))\s*(.*?)\s+myself(?:\s+(?:already|now))?$/i],
   ["hold", new RegExp(`^${NEG}\\s+(?:act(?:\\s+on)?|take (?:any )?action(?:\\s+on)?|work on|touch|continue(?:\\s+working\\s+on)?|follow up(?:\\s+on)?)\\s*(.*?)$`, "i")],
   ["quiet", new RegExp(`^${NEG}\\s+(?:remind|ping|notify|ask)\\s+me(?:\\s+(?:again|anymore))?\\s*(.*?)(?:\\s+(?:again|anymore))?$`, "i")],
+  ["hold", /^leave\s+(.+?)\s+alone$/i],
+  ["quiet", /^stop\s+(?:reminding|pinging|notifying|asking)\s+me\s*(.*?)$/i],
   ["reopen", /^(?:reopen|lift the hold on)\s+(.+)$/i]
 ];
 
+export function hasOwnerDirectiveLanguage(text) {
+  return /(?:^|[.!?;,\n]\s*)(?:(?:please|also|and|but)\s+)?(?:i(?:['’]ve|\s+(?:already\s+)?(?:handled|took care|dealt with|fixed|did))\b|do not\b|don['’]t\b|never\b|stop\b|leave\b|reopen\b|lift the hold\b)/i.test(String(text ?? "").trim());
+}
+
 export function parseOwnerDirectives(text, context = {}) {
   const raw = String(text ?? "").trim().replace(/[’‘]/g, "'");
-  if (!raw || raw.length > 8000 || /^(?:\[|<|>|`|"|“|')/.test(raw)) return { directives: [], controlOnly: false };
+  if (!raw || raw.length > 8000 || /^(?:\[|<|>|`|"|“|')/.test(raw) || /^[^\n]{1,160}:\s*\n/.test(raw)) return { directives: [], controlOnly: false };
   // Code and quoted lines are evidence. Preserve their presence when deciding
   // whether the entire message was a control message.
-  const safe = raw.replace(/```[\s\S]*?(?:```|$)/g, "\n>\n");
+  const safe = raw.replace(/```[\s\S]*?(?:```|$)/g, "\n>\n")
+    .replace(/,\s+(?=(?:and\s+|but\s+)?(?:do not|don't|never|stop|reopen)\b)/gi, "; ");
   const clauses = safe.match(/[^;\n]+?(?:[.!?](?=\s|$)|(?=[;\n]|$))/g) ?? [];
   const directives = [];
   let controlOnly = clauses.length > 0;
@@ -123,7 +130,7 @@ function validScope(scope) {
   if (typeof key !== "string" || !key || key.length > 200) return false;
   return (scope.type === "thread" && THREAD.test(key))
     || (scope.type === "pr" && normalizedPr(key) === key)
-    || (scope.type === "project" && /^\p{L}|^\p{N}/u.test(key) && /^[\p{L}\p{N}]+$/u.test(key))
+    || (scope.type === "project" && /^[\p{L}\p{N}]+$/u.test(key))
     || (["question", "request"].includes(scope.type) && ID.test(key));
 }
 
@@ -135,8 +142,10 @@ export class OwnerDirectiveStore {
     this.file = path.join(dir, "owner-directives.json");
     const raw = readJsonFile(this.file, null);
     this.rows = new Map();
+    this.sourceReceipts = new Set((Array.isArray(raw?.sources) ? raw.sources : []).filter(id => /^[a-f0-9]{16}$/.test(id)));
     for (const row of Array.isArray(raw?.rows) ? raw.rows : []) {
       if (TYPES.has(row?.kind) && validScope(row.scope) && Number.isFinite(row.at) && typeof row.source === "string") {
+        this.sourceReceipts.add(row.source);
         const key = `${row.scope.type}:${row.scope.key}`;
         const values = this.rows.get(key) ?? {};
         values[row.kind] = row;
@@ -148,46 +157,72 @@ export class OwnerDirectiveStore {
   record(events) {
     let next = this.rows;
     const accepted = [];
+    const sourceReceipts = new Set();
     for (const { kind, scope, at, source } of events) {
       if (!TYPES.has(kind) || !validScope(scope) || !Number.isFinite(at) || typeof source !== "string" || !source) continue;
       const key = `${scope.type}:${scope.key}`;
       const values = next.get(key) ?? {};
+      const sourceHash = shortHash(source);
+      if (this.sourceReceipts.has(sourceHash)) continue;
+      sourceReceipts.add(sourceHash);
       if (values[kind] && values[kind].at >= at) continue;
       if (next === this.rows) next = new Map(this.rows);
-      const row = { kind, scope, at, source: shortHash(source) };
+      const aliases = scope.type === "thread"
+        ? distinct((Array.isArray(scope.aliases) ? scope.aliases : []).filter(key => THREAD.test(key))).slice(0, 16)
+        : [];
+      const row = { kind, scope: { type: scope.type, key: scope.key, ...(aliases.length ? { aliases } : {}) }, at, source: sourceHash };
       next.set(key, { ...values, [kind]: row });
       accepted.push(row);
     }
-    if (next !== this.rows) {
-      writeJsonAtomic(this.file, { version: 1, rows: [...next.values()].flatMap(Object.values) });
+    if (sourceReceipts.size) {
+      const sources = new Set([...this.sourceReceipts, ...sourceReceipts]);
+      writeJsonAtomic(this.file, { version: 1, rows: [...next.values()].flatMap(Object.values), sources: [...sources] });
       this.rows = next;
+      this.sourceReceipts = sources;
     }
     return accepted;
   }
 
-  matching(target = {}, { aliases = [], organization = null } = {}) {
+  matching(target = {}, { aliases = [], organization = null, queuedAt = null } = {}) {
     if (!this.rows.size) return [];
     const rawPrRefs = target.prRef ? [target.prRef] : target.pr?.ref ? [target.pr.ref] : target.prRefs ?? [];
     const prRefs = distinct(rawPrRefs.map(normalizedPr));
-    const threadKeys = distinct([target.threadKey ?? target.key ?? target.owner?.threadKey, ...aliases]);
+    const threadKeys = new Set(distinct([target.threadKey ?? target.key ?? target.owner?.threadKey, ...aliases]));
+    if (threadKeys.size) {
+      let size;
+      do {
+        size = threadKeys.size;
+        for (const [key, values] of this.rows) {
+          if (!key.startsWith("thread:")) continue;
+          for (const row of Object.values(values)) {
+            const linked = [row.scope.key, ...(Array.isArray(row.scope.aliases) ? row.scope.aliases.filter(alias => THREAD.test(alias)) : [])];
+            if (linked.some(alias => threadKeys.has(alias))) for (const alias of linked) threadKeys.add(alias);
+          }
+        }
+      } while (threadKeys.size !== size);
+    }
     const project = organization?.threadAssignments?.[target.threadKey ?? target.key ?? target.owner?.threadKey]?.project
       ?? canonicalizeProjectName({ project: target.project ?? target.projectName ?? target.contextSnapshot?.project, repo: target.repo ?? (prRefs.length === 1 ? parsePrRef(prRefs[0])?.repo : null), cwd: target.cwd, workspace: target.workspace, aliases: organization?.projectAliases, fallback: "" });
     const projectId = projectKey(project, organization?.projectAliases, target.repo);
     const scopeGroups = [
-      threadKeys.map(k => `thread:${k}`),
+      [...threadKeys].map(k => `thread:${k}`),
       // A generic session action with several related PRs has no unique PR
       // scope. A PR-specific action must pass its actual PR instead.
       prRefs.length === 1 ? [`pr:${prRefs[0]}`] : [],
       projectId ? [`project:${projectId}`] : [],
-      distinct([target.questionId]).map(k => `question:${k}`),
+      distinct([target.questionId, ...(target.questionKeys ?? [])]).map(k => `question:${k}`),
       distinct([target.requestId, target.rootMessageId, ...(target.requestIds ?? [])]).map(k => `request:${k}`)
     ];
     const out = [];
+    const queuedMs = isoMs(queuedAt);
     for (const keys of scopeGroups) {
       const rows = keys.map(key => this.rows.get(key)).filter(Boolean);
       const reopenedAt = Math.max(-Infinity, ...rows.map(r => r.reopen?.at ?? -Infinity));
       for (const row of rows.flatMap(Object.values)) {
-        if (row.kind !== "reopen" && row.at >= reopenedAt) out.push(row);
+        // Reopen cannot release delivery that was already queued when the
+        // owner told us to stop. A fresh handoff must pass ordinary approval.
+        const invalidatedSend = Number.isFinite(queuedMs) && row.kind !== "quiet" && row.at >= queuedMs;
+        if (row.kind !== "reopen" && (row.at >= reopenedAt || invalidatedSend)) out.push(row);
       }
     }
     return out.sort((a, b) => b.at - a.at);

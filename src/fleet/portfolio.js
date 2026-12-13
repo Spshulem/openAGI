@@ -1534,6 +1534,7 @@ export function buildCanonicalPortfolio({
     const projName = resolvePinnedProjectForThread(t, customProjects, rawProjName, threadAssignments, monorepoCtx);
     const bucket = ensureBucket(projName);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
+    const directive = ownerDirective?.({ ...t, project: bucket.name });
     if (!bucket.repo && typeof t.repo === "string" && t.repo.includes("/")) {
       bucket.repo = t.repo.trim();
     }
@@ -1565,7 +1566,7 @@ export function buildCanonicalPortfolio({
     }
     const threadTexts = [t.lastAgentFull, t.lastAgentText, t.lastAgentTail].filter((s) => typeof s === "string" && s.trim()).map((s) => redactSecrets(s));
     const bucketEvidenceList = threadEvidenceByBucket.get(bucket.id);
-    if (bucketEvidenceList) {
+    if (bucketEvidenceList && !directive) {
       const threadEv = collectEvidenceItems({
         texts: threadTexts,
         prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
@@ -1575,7 +1576,7 @@ export function buildCanonicalPortfolio({
       bucketEvidenceList.push(...threadEv);
     }
     const bucketMediaList = threadMediaByBucket.get(bucket.id);
-    if (bucketMediaList) {
+    if (bucketMediaList && !directive) {
       const threadMed = collectMediaItems({
         existing: Array.isArray(t.media) ? t.media : [],
         texts: threadTexts
@@ -1597,7 +1598,6 @@ export function buildCanonicalPortfolio({
       bucket.openQuestions.push(formatPortfolioQuestion(q, { bucket, thread: t, prRef: q.prRef ?? t.pr?.ref ?? null }));
     }
 
-    const directive = ownerDirective?.({ ...t, project: bucket.name });
     const threadMuted = isMutedThread(muted, t.key, now);
     const threadPrRef = t.pr?.ref ?? t.prRefs?.[0] ?? null;
     const threadPrUrl = (typeof t.pr?.url === "string" && t.pr.url.trim() ? t.pr.url.trim() : null) ?? (threadPrRef ? prUrlForRef(threadPrRef) : null);
@@ -1882,6 +1882,8 @@ export function buildCanonicalPortfolio({
       limit: 6
     });
     const cfgMeta = configuredMetaByBucket.get(bucket.id) ?? null;
+    const projectDirective = ownerDirective?.({ project: bucket.name });
+    if (projectDirective) bucket.ownerDirective = projectDirective.kind;
     const explicitGoal = cfgMeta?.explicitGoal ?? null;
     const charterObjective = typeof bucket.charter?.objective === "string" && bucket.charter.objective.trim()
       ? bucket.charter.objective.trim()
@@ -1892,7 +1894,7 @@ export function buildCanonicalPortfolio({
     const topThreadTitle = (() => {
       const titled = (bucket.threads ?? []).filter((t) => {
         const title = typeof t?.title === "string" ? t.title.trim() : "";
-        return Boolean(title && title !== String(t?.key ?? "").trim());
+        return Boolean(!t.ownerDirective && title && title !== String(t?.key ?? "").trim());
       });
       if (!titled.length) return null;
       const unmuted = titled.filter((t) => !t.muted);
@@ -1918,6 +1920,8 @@ export function buildCanonicalPortfolio({
       && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
     const isUnmetInactiveGoal = Boolean(
       bucket.pinned === true
+      && !projectDirective
+      && (!bucket.threads.length || bucket.threads.some(t => !t.ownerDirective) || bucket.activeWork.length > 0)
       && bucket.hasExplicitGoal
       && bucket.stage === "idle"
       && (bucket.counts?.running ?? 0) === 0
@@ -1937,7 +1941,7 @@ export function buildCanonicalPortfolio({
           ? "unmet_inactive"
           : "active";
     bucket.needsFollowUp = Boolean(
-      bucket.pinned === true && (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+      !projectDirective && bucket.pinned === true && (isUnmetInactiveGoal || isStalledOrRedNoAgent)
     );
     bucket.unmetGoalSummary = bucket.needsFollowUp
       ? clampText(
