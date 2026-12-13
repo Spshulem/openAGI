@@ -49,6 +49,7 @@ import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/
 import { WriterLeaseManager } from "./coding/leases.js";
 import { CodingApprovalStore, readStoredCodexCommandCallbacks } from "./coding/approvals.js";
 import { CodingWriteRouter } from "./coding/write-router.js";
+import { hasOwnerDirectiveLanguage } from "./fleet/owner-directives.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
 import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
@@ -393,18 +394,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         dir: path.join(getCodingStore().dir, "queues"),
         writeRouter: getCodingWriteRouter(),
         authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        captureControl: (item) => {
+          if (!hasOwnerDirectiveLanguage(item.text)) return null;
+          const principal = mintQueuedPrincipal(item.senderPrincipal);
+          if (!principal) throw new Error("Sender no longer authorized");
+          const threadKey = `coding:${item.chatId}`;
+          const edit = item.digest !== item.submissionDigest ? ":" + item.digest : "";
+          return runtime.fleetSupervisor.recordOwnerDirectiveTurn({
+            text: item.text, source: `${threadKey}:${item.requestId}${edit}`.slice(-200),
+            threadKey, at: Date.parse(item.updatedAt ?? item.createdAt)
+          }, principal);
+        },
         beforeDispatch: async (item) => {
           const fleet = runtime?.fleetSupervisor;
-          const threadKey = `coding:${item.chatId}`;
-          if (item.ownerInstruction && item.senderPrincipal) {
-            const principal = mintQueuedPrincipal(item.senderPrincipal);
-            const control = await fleet?.recordOwnerDirectiveTurn?.({
-              text: item.text, source: `coding:${item.chatId}:${item.requestId}`.slice(-200),
-              threadKey, at: Date.parse(item.updatedAt ?? item.createdAt)
-            }, principal);
-            if (control?.controlOnly) return { detail: "Owner instruction recorded in Supervisor." };
-          }
-          const hold = fleet?.directiveDeliveryHold?.({ thread: { key: threadKey }, queuedAt: item.createdAt });
+          if (!fleet) return null; // Standalone host without a fleet.
+          const hold = await fleet.directiveDeliveryHold({ thread: { key: `coding:${item.chatId}` }, queuedAt: item.createdAt });
+          if (hold !== null && !(typeof hold === "string" && hold.trim())) throw new Error("Unverified delivery policy");
           return hold ? { detail: hold } : null;
         },
         onChange: (payload) => events.emit("coding-queue", payload)
@@ -534,8 +539,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     chatQueue: {
       list: (...a) => getCodingChatQueue().list(...a),
       enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      submit: (...a) => getCodingChatQueue().submit(...a),
       holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
-      edit: (...a) => getCodingChatQueue().edit(...a),
+      edit: (...a) => getCodingChatQueue().revise(...a),
       remove: (...a) => getCodingChatQueue().remove(...a),
       sendNow: (...a) => getCodingChatQueue().sendNow(...a),
       drain: (...a) => getCodingChatQueue().drain(...a)

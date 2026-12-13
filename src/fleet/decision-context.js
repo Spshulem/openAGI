@@ -53,7 +53,22 @@ export function isClosedOrContradictoryDecision(question, thread = null, ctx = n
     ctx?.status
   ].filter((text) => text && !isDecisionRecap(text)).join("\n");
   if (!probe) return false;
-  if (CLOSED_OR_NO_ACTION_RE.test(probe)) return true;
+  if (CLOSED_OR_NO_ACTION_RE.test(probe)) {
+    // Closing an earlier job in a mixed progress report doesn't answer a
+    // separately sourced approval. Match the ask to this report, not a
+    // stale question from the same thread or a generated status.
+    const latest = thread?.lastAgentFull || thread?.lastAgentText || recentAssistant;
+    if (question.kind === "agent-ask" && latest && !isDecisionRecap(latest)) {
+      const sentences = latest.match(/[^.!?\n]+[.!?]?/g) ?? [];
+      const pending = sentences.some(s => !CLOSED_OR_NO_ACTION_RE.test(s) &&
+        (/\b(?:should|shall|may|can|could|would|will|do|are|which|what|how)\b[^?]*\?/i.test(s) ||
+          /\b(?:please (?:approve|confirm|choose)|(?:need|requires?|waiting (?:on|for)) your (?:approval|decision|confirmation))\b/i.test(s)) &&
+        [question.originalMessage, question.body, question.title].some(t => t &&
+          (sourceLine(t).includes(sourceLine(s)) || sameAskEvidence(s, t))));
+      if (pending) return false;
+    }
+    return true;
+  }
   if (ALREADY_MERGED_RE.test(probe)) {
     const decisionText = [question.title, question.body, ctx?.decision].filter(Boolean).join(" ");
     if (MERGE_DECISION_RE.test(decisionText) && !POST_MERGE_ACTION_RE.test(decisionText)) {

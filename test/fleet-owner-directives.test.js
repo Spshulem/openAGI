@@ -6,11 +6,93 @@ import path from "node:path";
 import { ownerPrincipal } from "../src/owner-authority.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
+import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { isClosedOrContradictoryDecision } from "../src/fleet/decision-context.js";
 import { parseOwnerDirectives } from "../src/fleet/owner-directives.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
 
 const a = "coding:first";
 const b = "coding:second";
+
+test("a separate publishing ask survives a completed job, but not a later close-out", () => {
+  const originalMessage = "The previous task is already shipped and verified. Should I publish the new release notes?";
+  const ask = { kind: "agent-ask", originalMessage, body: "Should I publish the new release notes?" };
+  assert.equal(isClosedOrContradictoryDecision(ask, { lastAgentText: originalMessage }), false);
+  assert.equal(isClosedOrContradictoryDecision(ask, { lastAgentText: "Already shipped and verified. No owner action required." }), true);
+  assert.equal(isClosedOrContradictoryDecision({ kind: "agent-ask", body: "Should I merge this?" }, { lastAgentText: originalMessage }), true);
+});
+
+test("a queued owner control crosses the fleet link before the earlier edit is released", async t => {
+  const { create, advance, at } = make(t);
+  const sup = create();
+  const capability = createFleetCapability(sup);
+  const calls = [], sent = [];
+  const remote = new RemoteFleetSupervisor({ dataDir: sup.dataDir, nodeId: "authority", runtime: {
+    nodeCapabilities: { dispatch: async (id, name, op, data) => {
+      calls.push(data.path);
+      return capability.invoke(op, data);
+    } }
+  } });
+  const owner = ownerPrincipal("owner");
+  const queue = new CodingChatQueue({
+    dir: path.join(sup.dataDir, "native-controls"), now: at,
+    writeRouter: { sendTurn: async item => sent.push(item.requestId) },
+    captureControl: item => remote.recordOwnerDirectiveTurn({
+      text: item.text, threadKey: a, source: "coding:" + item.requestId, at: at()
+    }, owner),
+    beforeDispatch: async item => {
+      const detail = await remote.directiveDeliveryHold({ thread: { key: a }, queuedAt: item.createdAt });
+      return detail ? { detail } : null;
+    }
+  });
+  t.after(() => queue.close?.());
+  queue.enqueue("first", { requestId: "work", text: "Do earlier work", senderDevice: "fleet" });
+  queue.holdForEdit("first", "work");
+  advance();
+  const control = { requestId: "pause", text: "Do not act on this thread.", senderPrincipal: owner, ownerInstruction: true };
+  const result = await queue.submit("first", control);
+  assert.equal(result.receipt.status, "cancelled");
+  assert.ok(sup.directiveDeliveryHold({ thread: { key: a } }));
+  assert.equal((await queue.submit("first", control)).deduped, true);
+  assert.deepEqual(calls, ["/fleet/api/owner-directive"]);
+  queue.edit("first", "work", { text: "Edited task" });
+  await queue.drain("first");
+  assert.equal(calls.at(-1), "/fleet/api/delivery-hold");
+  assert.equal(queue.list("first")[0].status, "cancelled");
+  assert.deepEqual(sent, []);
+  remote.request = async () => ({});
+  queue.enqueue("first", { requestId: "more", text: "Follow-up", senderDevice: "fleet" });
+  await queue.drain("first");
+  assert.equal(queue.list("first").find(i => i.requestId === "more").status, "waiting_for_host");
+  assert.deepEqual(sent, []);
+});
+
+test("an instruction arriving during policy lookup invalidates that lookup", async t => {
+  const { create, at } = make(t);
+  const sup = create();
+  let release, started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const sent = [];
+  let held = false;
+  const queue = new CodingChatQueue({
+    dir: path.join(sup.dataDir, "racing-controls"), now: at,
+    writeRouter: { sendTurn: async item => sent.push(item.requestId) },
+    captureControl: async () => { held = true; return { controlOnly: true }; },
+    beforeDispatch: async () => {
+      if (held) return { detail: "held" };
+      started();
+      return new Promise(resolve => { release = resolve; });
+    }
+  });
+  queue.enqueue("first", { requestId: "stale", text: "Earlier assignment", senderDevice: "fleet" });
+  const running = queue.drain("first");
+  await waiting;
+  await queue.submit("first", { requestId: "stop", text: "Do not act on this thread.", ownerInstruction: true, senderPrincipal: ownerPrincipal("owner") });
+  release(null);
+  await running;
+  assert.deepEqual(sent, []);
+  assert.equal(queue.list("first")[0].status, "cancelled");
+});
 const alias = "paseo:host.first";
 const make = (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-directive-"));

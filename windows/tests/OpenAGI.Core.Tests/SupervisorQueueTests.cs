@@ -12,6 +12,43 @@ public sealed class SupervisorQueueTests
     private const string Queue = "/conversations/supervisor/queue";
     private static readonly HubConnection Paired = new(new Uri("https://hub.invalid"), "mock-token", HubAuthMode.PairedNode, "mobile:windows-test");
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EditorHoldsAndRenewsBeforeSavingOrReleasing(bool save)
+    {
+        var path = "PATCH " + Queue + "/queue-123";
+        var fake = new FakeHub().On(path, """{"queue":{"revision":2,"items":[{"requestId":"queue-123","state":"held","heldByMe":true,"text":"Old","revision":1}]}}""");
+        using var hub = new HubClient(Paired, fake);
+        var vm = new SupervisorChatViewModel(() => hub);
+        var item = new SupervisorQueueItem("queue-123", "Old", "queued", 1, null, null, null, null);
+        await using (var editor = await vm.OpenEditorAsync(item))
+        {
+            Assert.NotNull(editor);
+            Assert.True(await editor.RenewAsync());
+            fake.On(path, """{"queue":{"revision":3,"items":[]}}""");
+            if (save) Assert.True(await editor.SaveAsync("Changed"));
+        }
+        var sent = fake.Requests.Select(r => JsonNode.Parse(r.Body!)!).ToList();
+        Assert.Equal(3, sent.Count);
+        Assert.All(sent.Take(2), msg => Assert.True(msg["hold"]!.GetValue<bool>()));
+        Assert.All(sent, msg => Assert.Equal(1, msg["baseRevision"]!.GetValue<int>()));
+        if (save) Assert.Equal("Changed", sent.Last()["text"]!.GetValue<string>());
+        else Assert.False(sent.Last()["hold"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task OtherDevicesHoldCannotOpenOrReleaseAnEditor()
+    {
+        var fake = new FakeHub().On("PATCH " + Queue + "/queue-123",
+            """{"queue":{"revision":2,"items":[{"requestId":"queue-123","state":"held","heldByMe":false,"revision":1}]}}""");
+        using var hub = new HubClient(Paired, fake);
+        var vm = new SupervisorChatViewModel(() => hub);
+        Assert.Null(await vm.OpenEditorAsync(new("queue-123", "Old", "queued", 1, null, null, null, null)));
+        Assert.Single(fake.Requests);
+        Assert.NotNull(vm.QueueError);
+    }
+
     [Fact]
     public async Task BusySupervisorSendsOnceToTheSharedQueueAndIgnoresOldSnapshots()
     {
