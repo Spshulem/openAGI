@@ -532,6 +532,27 @@ function capTrackedItems(items, protectedIds = new Set(), { adding = false } = {
   return items.filter(it => !discard.has(it));
 }
 
+function staleGoalVerification(nowIso) {
+  return {
+    goalUpdatedAt: nowIso,
+    outcomeVerified: false,
+    verifiedAt: null,
+    verifiedBy: null,
+    archivedAt: null,
+    awaitingFollowup: false,
+    awaitingFollowupSource: null,
+    // A zero remaining count belongs to the earlier scope.
+    remainingCount: null,
+    remainingCountSource: null,
+    cursor: null,
+    decisionsVerdict: null,
+    lastEvaluatedMark: null,
+    lastPromptedMark: null,
+    lastEvaluatedActionable: null,
+    promptDeferred: false
+  };
+}
+
 function pendingRecheckItemIds(rechecks) {
   return new Set((Array.isArray(rechecks) ? rechecks : [])
     .filter((recheck) => recheck?.status === "pending" && recheck.itemId)
@@ -1106,7 +1127,7 @@ export class ActiveWorkManager {
     // project-scoped Ask Supervisor, and every follow-through check. Keep the
     // original ask separate from the mutable goal so later edits never erase
     // what was actually delegated.
-    const originalAsk = cleanText(input.originalAsk ?? existing?.originalAsk ?? rawGoal, 4000);
+    const originalAsk = cleanText(existing?.originalAsk ?? input.originalAsk ?? rawGoal, 4000);
     const acceptanceCriteriaExplicit = input.acceptanceCriteria !== undefined
       ? Boolean(cleanText(input.acceptanceCriteria, 500))
       : Boolean(existing?.acceptanceCriteriaExplicit);
@@ -1258,23 +1279,17 @@ export class ActiveWorkManager {
           snoozedFromState: existing.state === "snoozed" ? (existing.snoozedFromState ?? "active") : existing.state
         } : {}),
         ...(input.confirmDone === true ? { verifiedAt: nowIso, verifiedBy: "owner" } : {}),
-        ...(goalChanged && input.confirmDone !== true ? { verifiedAt: null, verifiedBy: null } : {}),
-        ...(goalChanged ? {
-          decisionsVerdict: null,
-          lastEvaluatedMark: null,
-          lastPromptedMark: null,
-          lastEvaluatedActionable: null,
-          promptDeferred: false
-        } : {}),
+        ...(input.confirmDone !== true && (goalChanged || input.resetVerification === true || input.dispatching === true)
+          ? staleGoalVerification(nowIso) : {}),
         ...(remainingCount !== null ? { remainingCount, remainingCountSource: "explicit" } : {}),
         ...(input.linkedSkill !== undefined ? { linkedSkill: input.linkedSkill ? cleanText(input.linkedSkill, 80) : null } : {}),
         ...(input.cursor && typeof input.cursor === "object" ? {
           cursor: {
-            processed: Number.isInteger(input.cursor.processed) ? Math.max(0, input.cursor.processed) : (existing.cursor?.processed ?? 0),
-            remaining: Number.isInteger(input.cursor.remaining) ? Math.max(0, input.cursor.remaining) : (remainingCount ?? existing.cursor?.remaining ?? null),
-            total: Number.isInteger(input.cursor.total) ? Math.max(0, input.cursor.total) : (existing.cursor?.total ?? null),
-            lastCursorToken: input.cursor.lastCursorToken ? cleanText(input.cursor.lastCursorToken, 160) : (existing.cursor?.lastCursorToken ?? null),
-            batchSummary: input.cursor.batchSummary ? cleanText(input.cursor.batchSummary, 260) : (existing.cursor?.batchSummary ?? null),
+            processed: Number.isInteger(input.cursor.processed) ? Math.max(0, input.cursor.processed) : (goalChanged ? 0 : (existing.cursor?.processed ?? 0)),
+            remaining: Number.isInteger(input.cursor.remaining) ? Math.max(0, input.cursor.remaining) : (remainingCount ?? (goalChanged ? null : existing.cursor?.remaining) ?? null),
+            total: Number.isInteger(input.cursor.total) ? Math.max(0, input.cursor.total) : (goalChanged ? null : (existing.cursor?.total ?? null)),
+            lastCursorToken: input.cursor.lastCursorToken ? cleanText(input.cursor.lastCursorToken, 160) : (goalChanged ? null : (existing.cursor?.lastCursorToken ?? null)),
+            batchSummary: input.cursor.batchSummary ? cleanText(input.cursor.batchSummary, 260) : (goalChanged ? null : (existing.cursor?.batchSummary ?? null)),
             updatedAt: nowIso
           }
         } : {}),
@@ -1428,16 +1443,17 @@ export class ActiveWorkManager {
     return null;
   }
 
-  // Automatically links unassigned explicit goals (`!dedupeKey.startsWith("pr:")`) to
-  // matching live non-archived sessions by PR ref or strong repo/project + goal keyword
-  // overlap so `resume_owner` goals do not sit stranded with `owner.threadKey: null`.
+  // Reconcile missing ownership from an exact source alias, a sent watch, or
+  // unique matching evidence. This records ownership and never dispatches work.
   autoBindUnassignedGoals(threads = []) {
-    const { byKey: knownByKey } = this._knownSessionsByKey();
-    const candidates = new Map(knownByKey);
+    const { collapsed: knownSessions } = this._knownSessionsByKey();
+    const candidates = new Map(knownSessions.map(session => [session.key, session]));
     for (const t of Array.isArray(threads) ? threads : []) {
       if (t?.key && !t.archived && !t.excluded) candidates.set(t.key, t);
     }
-    const liveSessions = [...candidates.values()].filter((s) => s?.key && !s.archived && !s.excluded);
+    const liveSessions = [...candidates.values()].filter(s => s?.key && !s.archived && s.state !== "archived" && !s.excluded);
+    const liveByKey = new Map(liveSessions.map(session => [session.key, session]));
+    const watches = this.store?.openFollowThroughWatches?.() ?? [];
     if (!liveSessions.length) return [];
 
     const stopWords = new Set([
@@ -1463,31 +1479,55 @@ export class ActiveWorkManager {
     );
 
     const nowIso = new Date(this.now()).toISOString();
+    const unique = sessions => sessions.length === 1 ? sessions[0] : null;
+    const normalized = value => cleanText(value, 4000).toLowerCase().replace(/\s+/g, " ");
     const bound = [];
     for (const item of this.state.items) {
       if (!item || item.state === "done" || item.state === "snoozed" || item.outcomeVerified) continue;
-      if (String(item.dedupeKey ?? "").startsWith("pr:")) continue;
-      if (item.owner?.threadKey && candidates.has(item.owner.threadKey)) continue;
-      // An explicitly assigned human owner is an owner decision, not a gap.
+      if (liveByKey.has(item.owner?.threadKey)) continue;
+      // Explicit human ownership and currently unavailable sessions survive.
       if (item.owner?.kind === "human") continue;
+      const eligible = liveSessions.filter(session => !claimedKeys.has(session.key)
+        && !session.watchOnly && !nonOwningSessionTitleRe.test(String(session.title ?? "")));
+      const savedOwner = item.owner?.threadKey;
+      const aliasHits = savedOwner
+        ? eligible.filter(session => session.meta?.aliases?.includes(savedOwner))
+        : [];
+      const receiptKeys = new Set(watches.filter(watch => watch.goalId === item.id
+        && (parseIsoMs(watch.sentAt) ?? -1) >= (parseIsoMs(item.goalUpdatedAt ?? item.createdAt) ?? 0))
+        .map(watch => watch.threadKey));
+      const receiptHits = eligible.filter(session => receiptKeys.has(session.key));
+      const exactHits = [...new Map([...aliasHits, ...receiptHits].map(session => [session.key, session])).values()];
+      let matchedSession = unique(exactHits);
+      // A missing assigned thread is neither abandoned nor replaceable by
+      // a title/PR guess. Absence may be a partial scan or an offline host.
+      if (exactHits.length > 1 || (!matchedSession && (savedOwner || receiptKeys.size))) continue;
 
-      let matchedSession = null;
       const goalPr = item.prRef ? String(item.prRef).toLowerCase() : null;
-      if (goalPr) {
-        matchedSession = liveSessions
-          .filter((s) => !claimedKeys.has(s.key) && (s.prRefs ?? []).some((r) => String(r).toLowerCase() === goalPr))
-          .sort((a, b) => String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? "")))[0] ?? null;
-      }
+      const prHits = goalPr ? eligible.filter(session =>
+        [session.pr?.ref, ...(session.prRefs ?? [])].some(ref => String(ref).toLowerCase() === goalPr)) : [];
+      if (!matchedSession && prHits.length > 1) continue;
+      matchedSession ??= unique(prHits);
 
-      if (!matchedSession) {
+      if (!matchedSession && !String(item.dedupeKey ?? "").startsWith("pr:")) {
+        const goal = normalized(item.goal);
+        const transcriptHits = goal ? eligible.filter(session => {
+          const ownerTexts = (session.meta?.conversation ?? [])
+            .filter(turn => ["user", "owner"].includes(String(turn?.role).toLowerCase()))
+            .map(turn => turn.text);
+          return [session.lastUserText, ...ownerTexts].some(text => normalized(text) === goal);
+        }) : [];
+        if (transcriptHits.length > 1) continue;
+        matchedSession = unique(transcriptHits);
+      }
+      if (!matchedSession && !String(item.dedupeKey ?? "").startsWith("pr:")) {
         const itemProjectKey = compactAlnum(item.project ?? "");
         const itemRepo = item.repo ? String(item.repo).toLowerCase() : null;
         const goalTokens = tokensOf(`${item.goal ?? ""} ${item.theme ?? ""}`);
         if (goalTokens.size >= 2) {
           let bestScore = 0;
-          for (const s of liveSessions) {
-            if (claimedKeys.has(s.key)) continue;
-            if (nonOwningSessionTitleRe.test(String(s.title ?? ""))) continue;
+          let tied = false;
+          for (const s of eligible) {
             const sRepo = s.repo ? String(s.repo).toLowerCase() : null;
             const sProj = compactAlnum(s.meta?.paseoProjectName || s.workspace || sRepo?.split("/")[1] || "");
             const sameRepoOrProject = Boolean(
@@ -1502,16 +1542,22 @@ export class ActiveWorkManager {
               if (sessionTokens.has(tok)) shared += 1;
             }
             const score = shared / Math.sqrt(goalTokens.size * sessionTokens.size);
-            if (((shared >= 3 && score >= 0.30) || (shared >= 2 && score >= 0.40)) && score > bestScore) {
+            if (!((shared >= 3 && score >= 0.30) || (shared >= 2 && score >= 0.40))) continue;
+            if (score > bestScore) {
               bestScore = score;
               matchedSession = s;
+              tied = false;
+            } else if (score === bestScore) {
+              tied = true;
             }
           }
+          if (tied) matchedSession = null;
         }
       }
 
       if (matchedSession) {
         item.owner = normalizeOwner({ threadKey: matchedSession.key }, matchedSession.key, candidates);
+        if (!item.nextActionOwnerExplicit) item.nextActionOwner = item.owner.label;
         item.evidenceLinks = mergeEvidenceLinks(item.evidenceLinks, [{
           kind: "session",
           ref: matchedSession.key,
@@ -1908,6 +1954,7 @@ export class ActiveWorkManager {
       customer: item.customer ?? null,
       repo: item.repo ?? null,
       goal: item.goal,
+      goalUpdatedAt: item.goalUpdatedAt ?? item.createdAt ?? null,
       originalAsk: item.originalAsk ?? item.goal,
       doneCriteria: item.doneCriteria,
       acceptanceCriteria: item.acceptanceCriteria ?? item.doneCriteria,
@@ -1946,6 +1993,7 @@ export class ActiveWorkManager {
       whySurfaced,
       outcomeVerified: Boolean(item.outcomeVerified),
       verifiedAt: item.verifiedAt ?? null,
+      verifiedBy: item.verifiedBy ?? null,
       snoozedUntil: isActivelySnoozed ? item.snoozedUntil : null,
       completionReviewedAt,
       ...(effectiveRemainingCount !== null ? {
@@ -2848,7 +2896,10 @@ export class ActiveWorkManager {
               const alreadyTracked = this.state.items.some(
                 (it) => it.dedupeKey === prDedupeKey || String(it.prRef ?? "").toLowerCase() === openPr.ref.toLowerCase()
               );
-              if (!alreadyTracked && this.state.items.length < MAX_ITEMS) {
+              const hasDiscoveryCapacity = this.state.items.length < MAX_ITEMS
+                || this.state.items.some(item => item.outcomeVerified && (item.state === "done" || item.archivedAt)
+                  && !pendingRecheckItemIds(this.state.rechecks).has(item.id));
+              if (!alreadyTracked && hasDiscoveryCapacity) {
                 const projectForRepo = repoToProject.get(repoSlug.toLowerCase()) ?? repoSlug.split("/")[1] ?? "General";
                 const parsedUpdatedMs = parseIsoMs(openPr.updatedAt);
                 const progressIso = parsedUpdatedMs ? new Date(parsedUpdatedMs).toISOString() : nowIso;
@@ -2864,7 +2915,7 @@ export class ActiveWorkManager {
                   goalUpdatedAt: nowIso,
                   nextAction: `Assign an owner to ${openPr.ref}`,
                   cadence: normalizeCadence("daily"),
-                  permittedNudges: normalizePermittedNudges(this.supervisor?.store?.preferences?.()?.defaultPermittedNudges).permittedNudges,
+                  permittedNudges: "none",
                   owner: { kind: "unassigned", threadKey: null, label: null, host: null },
                   prRef: openPr.ref,
                   evidenceLinks: mergeEvidenceLinks([], [{
@@ -3464,7 +3515,20 @@ export class ActiveWorkManager {
       if (typeof input.pinned === "boolean") item.pinned = input.pinned;
       if (input.cadence !== undefined) item.cadence = normalizeCadence(input.cadence);
       if (input.nextAction !== undefined) item.nextAction = cleanText(input.nextAction ?? "", 300) || null;
-      if (input.doneCriteria !== undefined) item.doneCriteria = cleanText(input.doneCriteria ?? "", 500) || item.doneCriteria;
+      const done = input.doneCriteria === undefined ? item.doneCriteria : cleanText(input.doneCriteria, 500) || item.doneCriteria;
+      const explicitAcceptance = input.acceptanceCriteria === undefined ? item.acceptanceCriteriaExplicit === true : Boolean(cleanText(input.acceptanceCriteria, 500));
+      const acceptance = explicitAcceptance ? (input.acceptanceCriteria === undefined ? item.acceptanceCriteria : cleanText(input.acceptanceCriteria, 500)) : done;
+      if (done !== item.doneCriteria || acceptance !== (item.acceptanceCriteria ?? item.doneCriteria)) {
+        Object.assign(item, staleGoalVerification(nowIso), {
+          doneCriteria: done,
+          acceptanceCriteria: acceptance,
+          acceptanceCriteriaExplicit: explicitAcceptance,
+          state: item.state === "done" ? "active" : item.state,
+          workflowStage: item.workflowStage === "verified_done" ? "queued" : item.workflowStage
+        });
+      } else if (input.acceptanceCriteria !== undefined) {
+        item.acceptanceCriteriaExplicit = explicitAcceptance;
+      }
       if (input.blocker !== undefined) item.blocker = cleanText(input.blocker ?? "", 300) || null;
       if (Number.isInteger(input.maxPingsBeforeBackoff) && input.maxPingsBeforeBackoff >= 1 && input.maxPingsBeforeBackoff <= 10) {
         const esc = normalizeEscalationState(item.escalation ?? null);
@@ -3865,6 +3929,8 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           pinned: { type: "boolean", description: "Pin/unpin for op='update_tracking'" },
           cadence: { type: "string", enum: ["hourly", "twice_daily", "daily", "weekly", "quiet"], description: "New cadence for op='update_tracking'" },
           nextAction: { type: ["string", "null"], maxLength: 300, description: "Updated nextAction for op='update_tracking'" },
+          doneCriteria: { type: "string", maxLength: 500, description: "Updated outcome required before completion" },
+          acceptanceCriteria: { type: ["string", "null"], maxLength: 500, description: "Updated acceptance evidence; null uses the definition of done" },
           blocker: { type: ["string", "null"], maxLength: 300, description: "Updated blocker (or null to clear) for op='update_tracking'" },
           maxPingsBeforeBackoff: { type: "integer", minimum: 1, maximum: 10, description: "Updated max pings before backoff for op='update_tracking'" },
           pageSize: { type: "integer", minimum: 1, maximum: 50, description: "Bounded page size for op='scan_inventory'" },
@@ -3913,6 +3979,8 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(typeof args.pinned === "boolean" ? { pinned: args.pinned } : {}),
           ...(args.cadence !== undefined ? { cadence: args.cadence } : {}),
           ...(args.nextAction !== undefined ? { nextAction: args.nextAction === null ? null : cleanText(args.nextAction, 300) } : {}),
+          ...(args.doneCriteria !== undefined ? { doneCriteria: cleanText(args.doneCriteria, 500) } : {}),
+          ...(args.acceptanceCriteria !== undefined ? { acceptanceCriteria: args.acceptanceCriteria === null ? null : cleanText(args.acceptanceCriteria, 500) } : {}),
           ...(args.blocker !== undefined ? { blocker: args.blocker === null ? null : cleanText(args.blocker, 300) } : {}),
           ...(Number.isInteger(args.maxPingsBeforeBackoff) ? { maxPingsBeforeBackoff: args.maxPingsBeforeBackoff } : {}),
           ...(args.pageSize !== undefined ? { pageSize: Number(args.pageSize) } : {}),

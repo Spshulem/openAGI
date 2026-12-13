@@ -2089,6 +2089,15 @@ export function deriveGoalContract(
       : !existingContract
         ? ownerTurns
         : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
+  const scopeAmendments = [...(goalChanged ? [] : existingContract?.scopeAmendments ?? [])];
+  const knownAmendmentKeys = new Set(scopeAmendments.map(turn => turn.key));
+  const freshAmendments = turnsToReplay.filter(turn =>
+    !knownAmendmentKeys.has(turn.key)
+    && goalDigestForText(turn.text) !== goalDigest
+    && /^(?:actually[,!:]|correction\b|clarification\b|to clarify\b|not quite\b|instead[,!:]|update to (?:the )?scope\b)/i.test(turn.text));
+  for (const turn of freshAmendments) {
+    scopeAmendments.push({ key: turn.key, atMs: turn.atMs, text: cleanLine(redactSecrets(turn.text), 1200) });
+  }
   const freshOwnerTurnsText = turnsToReplay.map((t) => t.text).join("\n");
   const freshOwnerScopeText = (goalChanged || (replacementTurn && replacementIsNew))
     ? freshOwnerTurnsText
@@ -2324,9 +2333,11 @@ export function deriveGoalContract(
   const reportAt = reportTimestampFor(thread);
   const lastAgentAtMs = Date.parse(reportAt ?? "") || 0;
   let goalBoundaryReportDigest = existingContract?.goalBoundaryReportDigest ?? null;
-  if (goalChanged || (!existingContract && replacementTurn)) {
+  if (goalChanged || (!existingContract && replacementTurn) || freshAmendments.length) {
+    const latestAmendmentAt = freshAmendments.at(-1)?.atMs ?? 0;
     if (
-      (existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest)
+      (freshAmendments.length && (!lastAgentAtMs || !latestAmendmentAt || lastAgentAtMs <= latestAmendmentAt))
+      || (existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest)
       || (goalUpdatedAtMs > 0 && lastAgentAtMs > 0 && lastAgentAtMs <= goalUpdatedAtMs)
     ) {
       goalBoundaryReportDigest = currentReportDigest;
@@ -2899,7 +2910,7 @@ export function deriveGoalContract(
     || (workflowKind === "ship_and_qa" && !localOnly && ((requiresDeploy && !deployedConfirmed) || !qaConfirmed))
     || (workflowKind === "store_submission" && !storeSubmissionConfirmed)
   );
-  const resetDoneStatus = goalChanged || completionInvalidated;
+  const resetDoneStatus = goalChanged || completionInvalidated || freshAmendments.length > 0;
   const boundary = goalCheckpoint([rawAnchoredGoal, ...turnsToReplay.map((t) => t.text)].join("\n"));
   const checkpoint = !goalChanged && existingContract?.checkpoint && boundary === "finish_in_scope"
     ? existingContract.checkpoint : boundary;
@@ -2916,6 +2927,8 @@ export function deriveGoalContract(
     ...(ownerHistoryUnverified && Object.keys(retainedScopeHolds).length ? { retainedScopeHolds } : {}),
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
     goalDigest,
+    scopeAmendments,
+    acceptanceCriteriaExplicit: activeGoal ? activeGoal.acceptanceCriteriaExplicit === true : (!goalChanged && existingContract?.acceptanceCriteriaExplicit === true),
     acceptanceCriteria: activeAcceptance || (!goalChanged ? (existingContract?.acceptanceCriteria ?? null) : null),
     doneCriteria: cleanLine(
       activeGoal?.doneCriteria && !/^Owner evidence confirms the requested outcome/i.test(activeGoal.doneCriteria)
@@ -3003,7 +3016,7 @@ export function deriveGoalContract(
 function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false, skipTestsScope = false, ownerName = null } = {}) {
   const owner = String(ownerName ?? contract?.ownerName ?? "").trim() || "the owner";
   const stagingOnly = Boolean(contract?.stagingOnlyNarrowed && !contract?.prodDeployAuthorized);
-  const rawGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
+  const rawGoal = cleanLine(contract?.rawGoal || contract?.goal || contract?.title || "the requested goal", 1200);
   const safeGoal = stagingOnly && /\bprod(?:uction)?\b/i.test(rawGoal)
     ? `${cleanLine(contract?.title || "this change", 120)} (narrowed to STAGING ONLY — do NOT deploy to production)`
     : rawGoal;
@@ -3046,7 +3059,12 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
   const milestoneLine = openMilestones.length
     ? ` Remaining open milestones: ${openMilestones.slice(0, 4).map((m) => m.label).join(", ")}.`
     : "";
-  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${localScopeClause}${milestoneLine} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+  const acceptanceText = contract.acceptanceCriteriaExplicit && contract.acceptanceCriteria
+    ? ` Owner acceptance criteria (apply current scope restrictions first): ${cleanLine(contract.acceptanceCriteria, 600)}.`
+    : "";
+  const amendments = (contract.scopeAmendments ?? []).map(turn => turn.text).join(" ");
+  const amendmentText = amendments ? ` Owner corrections, in order (latest takes precedence): ${amendments}` : "";
+  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${localScopeClause}${milestoneLine}${acceptanceText}${amendmentText} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
 }
 
 /**
@@ -3178,7 +3196,44 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
   return false;
 }
 
-export function evaluateGoalCompletion(
+const ACCEPTANCE_FILLER = new Set(["acceptance", "actual", "after", "before", "complete", "confirm", "done", "each", "evidence", "must", "only", "passed", "passes", "report", "required", "show", "that", "their", "then", "when", "with", "working", "verify", "verified"]);
+const ACCEPTANCE_RESULT_RE = /\b(?:verified|validated|confirmed|passed|passing|observed|measured|recorded|returned|responded|delivered|received|installed|deployed|submitted|published|working|succeeded|correctly|matches|status\s+2\d{2}|http\s+2\d{2})\b/i;
+const ACCEPTANCE_NEGATIVE_RE = /\b(?:not|never|failed?|pending|unable|untested|unknown|skipped|didn['’]t|couldn['’]t|wasn['’]t|would|will|should|to be)\b/i;
+
+function reportSupportsExplicitAcceptance(criteria, report) {
+  const tokens = text => [...new Set((String(text).toLowerCase().match(/[a-z0-9_-]+/g) ?? [])
+    .filter(word => (word.length > 3 || /\d/.test(word)) && !ACCEPTANCE_FILLER.has(word)))];
+  const results = String(report).split(/\r?\n|(?<=[.!?])\s+|;\s*/)
+    .filter(line => ACCEPTANCE_RESULT_RE.test(line) && !ACCEPTANCE_NEGATIVE_RE.test(line))
+    .map(line => new Set(tokens(line)));
+  return String(criteria).split(/\r?\n|(?<=[.!?])\s+|;\s*|\s+and\s+(?:verify|confirm|show|demonstrate)\s+/i)
+    .filter(line => line.trim())
+    .every(line => {
+      const expected = tokens(line);
+      return expected.length > 0 && results.some(found => {
+        const matched = expected.filter(word => found.has(word)).length;
+        return matched >= Math.min(expected.length, Math.max(2, Math.ceil(expected.length * 0.6)))
+          && expected.filter(word => /\d/.test(word)).every(word => found.has(word));
+      });
+    });
+}
+
+export function evaluateGoalCompletion(contract, thread, options = {}) {
+  const verdict = evaluateWorkflowCompletion(contract, thread, options);
+  if (verdict.verdict !== "verified_done" || contract.status === "verified_done" || !contract.acceptanceCriteriaExplicit
+    || !contract.acceptanceCriteria || contract.reportOnly || contract.skipTests) return verdict;
+  const report = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
+  const reportDigest = reportDigestFor(thread, report);
+  if (contract.goalBoundaryReportDigest !== reportDigest && reportSupportsExplicitAcceptance(contract.acceptanceCriteria, report)) return verdict;
+  return {
+    verdict: "waiting",
+    currentStage: contract.currentStage,
+    openMilestones: [],
+    reason: "Workflow finished, but the current owner acceptance criteria still need concrete evidence."
+  };
+}
+
+function evaluateWorkflowCompletion(
   contract,
   thread,
   { pr = null, prUnreadable = false, classified = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
