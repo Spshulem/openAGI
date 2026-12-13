@@ -103,9 +103,14 @@ test("review, apply, and roll back only canonical bindings and disabled copies",
   put(idle.queue, { chatId: idle.id, items: [{ status: "completed", requestId: "sent" }] });
   const schedule = f.schedule("dormant", idle.agent);
   const live = f.schedule("live", idle.agent, { status: "active", maxRuns: null, runs: [] });
+  const inflight = f.schedule("inflight", idle.agent, { status: "paused", runs: [{ status: "queued" }] });
+  const copied = f.schedule("copied", idle.agent);
+  const existing = read(f.cron);
+  existing.jobs.push({ id: "owner-edited-id", input: { paseoScheduleId: "copied" }, enabled: false });
+  put(f.cron, existing);
   const before = new Map([idle.meta, idle.events, active.meta, idle.sourcePath, active.sourcePath,
     standalone.meta, standalone.events, standalone.native, idle.native, idle.queue, f.approvals,
-    f.provenance, f.cron, schedule, live].map(file => [file, raw(file)]));
+    f.provenance, f.cron, schedule, live, inflight, copied].map(file => [file, raw(file)]));
   const checkUnchanged = (...except) => {
     for (const [file, original] of before) if (!except.includes(file)) assert.equal(raw(file), original);
   };
@@ -116,6 +121,8 @@ test("review, apply, and roll back only canonical bindings and disabled copies",
   assert.equal(report.source.activeTurns, 1);
   assert.equal(report.schedules.eligible, 1);
   assert.equal(report.schedules.deferred.schedule_not_dormant, 1);
+  assert.equal(report.schedules.deferred.schedule_run_pending, 1);
+  assert.equal(report.schedules.alreadyPresent, 1);
   assert.equal(f.run("dry-run", { details: true }).planId, report.planId);
   assert.doesNotMatch(JSON.stringify(report), /Private|enrolled-worker|idle-native/);
   assert.equal(fs.existsSync(f.journal), false);
@@ -144,14 +151,14 @@ test("review, apply, and roll back only canonical bindings and disabled copies",
   assert.equal(read(f.provenance).entries[provenanceKey("codex", "enrolled-worker", "idle-native")], idle.id);
   assert.equal(read(standalone.meta).executionState, "direct_owned");
   const jobs = read(f.cron).jobs;
-  assert.deepEqual(jobs[0], JSON.parse(before.get(f.cron)).jobs[0]);
-  assert.equal(jobs[1].enabled, false);
-  assert.equal(jobs[1].nextRunAt, null);
-  assert.equal(jobs[1].input.sourceRunCount, 1);
-  assert.equal(jobs[1].chatId, idle.id);
+  assert.deepEqual(jobs.slice(0, 2), existing.jobs);
+  assert.equal(jobs[2].enabled, false);
+  assert.equal(jobs[2].nextRunAt, null);
+  assert.equal(jobs[2].input.sourceRunCount, 1);
+  assert.equal(jobs[2].chatId, idle.id);
   const scheduler = new FileBackedCronScheduler({ storePath: f.cron });
   assert.deepEqual(await scheduler.runDue(() => assert.fail("a task started"), new Date("2030-01-01")), []);
-  assert.match((await AbiRuntime.prototype.runJobTask.call({}, jobs[1])).reason, /No handler/);
+  assert.match((await AbiRuntime.prototype.runJobTask.call({}, jobs[2])).reason, /No handler/);
   checkUnchanged(idle.meta, standalone.meta, f.provenance, f.cron);
 
   const journalBytes = raw(f.journal);
@@ -178,9 +185,8 @@ test("defer approvals, work queues, writer leases, alias collisions and a change
   const collision2 = f.chat("collision2", { nativeId: "shared" });
   put(f.approvals, { cards: [{ chatId: approval.id, approvalId: "approval", status: "pending" }] });
   put(queued.queue, { items: [{ status: "queued", text: "never replay" }] });
-  put(f.fleet, { questions: [{ status: "answered", pendingDelivery: { message: "hold" }, threadKeys: [`paseo:${card.sourceRef}`] }] });
+  put(f.fleet, { questions: [{ status: "answered", pendingDelivery: { message: "hold" }, threadKeys: [`paseo:new-server.${card.agent}`] }] });
   put(f.leases, { leases: { [inFlight.id]: { expiresAt: "2100-01-01" } } });
-  const [{ id }] = [moved];
   const report = f.run("dry-run", { details: true });
   assert.equal(report.chats.eligible, 0);
   const reasons = Object.fromEntries(report.deferred.map(v => [v.id, v.reason]));
@@ -188,7 +194,7 @@ test("defer approvals, work queues, writer leases, alias collisions and a change
   assert.equal(reasons[approval.id], "pending_approval");
   assert.equal(reasons[queued.id], "queued_work");
   assert.equal(reasons[inFlight.id], "writer_lease_active");
-  assert.equal(reasons[id], "paseo_writer_changed");
+  assert.equal(reasons[moved.id], "paseo_writer_changed");
   assert.equal(reasons[sourceApproval.id], "source_pending_attention_or_handoff");
   assert.equal(reasons[handoff.id], "source_pending_attention_or_handoff");
   assert.equal(reasons[permissioned.id], "codex_app_owned");

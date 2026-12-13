@@ -21,6 +21,7 @@ const TERMINAL_QUEUE = new Set(["completed", "cancelled", "failed_recoverable", 
 const IDENTIFIER = /^[a-zA-Z0-9_-]{1,240}$/;
 const LEGACY_HOST = "local";
 const TERMINAL_APPROVAL = new Set(["approved", "denied", "resolved", "expired", "cancelled"]);
+const TERMINAL_SCHEDULE_RUN = new Set(["succeeded", "completed", "failed", "skipped", "cancelled", "canceled"]);
 
 const json = value => JSON.stringify(value, null, 2) + "\n";
 const digest = value => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -131,6 +132,9 @@ function verifyNativeSession({ provider, id, cwd, codexHome, claudeHome, antigra
     const classification = classifyCodexExecutability({ ...meta, cwd, threadSource: meta.thread_source });
     if (classification.executionState !== "verified_resumable") return { reason: classification.historyOnlyReason };
   } else if (provider === "claude") {
+    const conductor = /[\\/]\.?conductor[\\/]/i.test(cwd) || logRow(file,
+      row => row?.conductorHosted === true || row?.entrypoint === "sdk-ts");
+    if (conductor) return { reason: "conductor_hosted" };
     if (!logRow(file, row => row?.sessionId === id && !row.isSidechain && actualDirectory(row.cwd) === cwd)) {
       return { reason: "native_session_unverified" };
     }
@@ -189,14 +193,18 @@ function plan(options, overlay = new Map()) {
   const pending = new Set(list(docs("coding/approvals/approvals.json").cards, "invalid_approvals")
     .filter(c => !TERMINAL_APPROVAL.has(c.status)).map(c => c.chatId));
   const fleet = docs("fleet/state.json");
-  const ownerQueue = new Set(list(fleet.queuedOwnerMessages, "invalid_fleet_queue").map(q => q.threadKey));
+  const normalizePaseoThread = key => key?.startsWith("paseo:")
+    ? `paseo:${key.slice("paseo:".length).split(".").at(-1)}` : key;
+  const ownerQueue = new Set(list(fleet.queuedOwnerMessages, "invalid_fleet_queue")
+    .map(q => normalizePaseoThread(q.threadKey)));
   const fleetQuestions = new Set(list(fleet.questions, "invalid_fleet_questions")
     .filter(q => q.status === "open" || q.pendingDelivery)
-    .flatMap(q => [q.threadKey, ...list(q.threadKeys ?? undefined, "invalid_fleet_questions")]));
+    .flatMap(q => [q.threadKey, ...list(q.threadKeys ?? undefined, "invalid_fleet_questions")])
+    .map(normalizePaseoThread));
   const threadKeys = chat => [
     `coding:${chat.chatId}`,
     ...chat.provenance.filter(ref => ref.sourceKind === "paseo" && ref.externalId)
-      .flatMap(ref => [`paseo:${ref.externalId}`, `paseo:${ref.externalId.split(".").at(-1)}`])
+      .map(ref => normalizePaseoThread(`paseo:${ref.externalId}`))
   ];
   const sourceRecords = sourceInventory(paseoHome);
   const locks = discoverCodexWriterLocksSync(codexHome);
@@ -240,8 +248,8 @@ function plan(options, overlay = new Map()) {
   }
 
   const report = {
-    chats: { found: metadatas.size, eligible: 0, alreadyNative: 0, deferred: {} },
-    schedules: { eligible: 0, alreadyPresent: 0, deferred: {}, mode: "disabled_inventory" },
+    chats: { found: metadatas.size, eligible: 0, eligibleFromPaseo: 0, alreadyNative: 0, deferred: {} },
+    schedules: { eligible: 0, alreadyPresent: 0, existingEnabled: 0, deferred: {}, mode: "disabled_inventory" },
     source: { records: sourceRecords.size, activeTurns: 0, withoutLocalChat: 0 },
     ...(details ? { candidates: [], deferred: [] } : {})
   };
@@ -352,6 +360,7 @@ function plan(options, overlay = new Map()) {
     const eventsFile = child(dataDir, logPath(id));
     guards.push({ chatId: id, eventsStamp: statStamp(eventsFile), native });
     if (isPaseo) {
+      report.chats.eligibleFromPaseo++;
       targets.set(sourceId, { id, ref: b.externalRef });
       evidence.push([id, sourceRecords.get(sourceId).hash]);
     }
@@ -362,8 +371,10 @@ function plan(options, overlay = new Map()) {
   const cronRaw = get(CRON);
   const cronDoc = parse(cronRaw, { version: 1, jobs: [] });
   if (cronDoc.version !== 1 || !Array.isArray(cronDoc.jobs)) stop("invalid_cron_jobs");
-  const cronIds = new Set(cronDoc.jobs.map(job => job.id));
+  const cronIds = new Map(cronDoc.jobs.map(job => [job.id, job]));
   if (cronIds.size !== cronDoc.jobs.length) stop("duplicate_destination_schedule");
+  const cronAliases = new Map(cronDoc.jobs.filter(job => job.input?.paseoScheduleId)
+    .map(job => [job.input.paseoScheduleId, job]));
   const scheduleDir = directory(paseoHome, "schedules", true);
   const copies = [];
   const schedules = new Map();
@@ -382,15 +393,23 @@ function plan(options, overlay = new Map()) {
   for (const [id, saved] of [...schedules].sort(([a], [b]) => a.localeCompare(b))) {
     const jobId = `paseo-sched:${id}`;
     const defer = reason => increment(report.schedules.deferred, reason);
-    if (cronIds.has(jobId)) { report.schedules.alreadyPresent++; continue; }
+    const existing = cronIds.get(jobId) ?? cronAliases.get(id);
+    if (existing) {
+      report.schedules.alreadyPresent++;
+      if (existing.enabled) report.schedules.existingEnabled++;
+      continue;
+    }
     if (!saved || !IDENTIFIER.test(id)) { defer("schedule_identity_unverified"); continue; }
     const { record, hash } = saved;
     const job = importedById.get(jobId);
     if (!job || job.input.sourceEnabled || (!["paused", "completed", "disabled"].includes(record.status)
       && record.enabled !== false && record.paused !== true)) { defer("schedule_not_dormant"); continue; }
-    if (any(record.running) || record.runs?.some?.(run => ["running", "queued", "pending", "started"].includes(run?.status))) {
+    if (any(record.running) || (record.runs != null
+      && (!Array.isArray(record.runs) || record.runs.some(run => !TERMINAL_SCHEDULE_RUN.has(run?.status))))) {
       defer("schedule_run_pending"); continue;
     }
+    if (cronDoc.running) { defer("destination_cron_unsettled"); continue; }
+    if (!lstat(path.dirname(child(dataDir, CRON)))) { defer("destination_cron_directory_missing"); continue; }
     if (record.target?.type && record.target.type !== "agent") { defer("schedule_not_agent_targeted"); continue; }
     const ref = job.input.paseoAgentId;
     const target = typeof ref === "string" && targets.get(ref.split(".").at(-1));
@@ -415,7 +434,6 @@ function plan(options, overlay = new Map()) {
     evidence.push([jobId, hash]);
     report.schedules.eligible++;
   }
-  if (copies.length && cronDoc.running) stop("destination_cron_unsettled");
   if (copies.length) changes.push({ path: CRON, before: cronRaw, after: json({ ...cronDoc, jobs: [...cronDoc.jobs, ...copies], updatedAt: transferredAt }) });
   if (changes.length && digest(entries) !== digest(provenanceDoc.entries)) {
     changes.push({ path: PROVENANCE, before: provenanceRaw, after: json({ ...provenanceDoc, entries, updatedAt: transferredAt }) });
@@ -477,7 +495,8 @@ function loadJournal(options) {
   if (saved.version !== 1 || saved.dataDir !== dataDir || saved.paseoHome !== paseoHome
     || !["applying", "applied", "rolling_back", "rolled_back"].includes(saved.phase)
     || !/^[0-9a-f]{64}$/.test(saved.planId ?? "") || !Array.isArray(saved.changes)
-    || !Array.isArray(saved.guards) || typeof saved.transferredAt !== "string") stop("invalid_cutover_journal");
+    || !Array.isArray(saved.guards) || typeof saved.transferredAt !== "string"
+    || saved.recordsDigest !== digest([saved.changes, saved.guards])) stop("invalid_cutover_journal");
   const paths = new Set();
   for (const { path: relative, before, after } of saved.changes) {
     const id = relative?.split("/")[2];
@@ -546,6 +565,9 @@ function publicReport(options, result, mode, phase) {
   }
   return {
     ok: true, mode, phase, planId: result.planId, ...report, filesInPlan: result.changes.length, verification,
+    ...(phase === "applied" || phase === "rolled_back" ? {
+      verified: verification[phase === "applied" ? "after" : "before"] === result.changes.length
+    } : {}),
     ...(options.details && candidates ? { candidates, deferred } : {})
   };
 }
@@ -607,7 +629,10 @@ export function runNativeCutover({
     if (!prior) {
       const transferredAt = new Date().toISOString();
       const changes = materialize(review.changes, transferredAt);
-      saved = { version: 1, dataDir, paseoHome, phase: "applying", transferredAt, ...review, changes };
+      saved = {
+        version: 1, dataDir, paseoHome, phase: "applying", transferredAt, ...review, changes,
+        recordsDigest: digest([changes, review.guards])
+      };
       validateFiles(dataDir, saved.changes);
       storeJournal();
     }
