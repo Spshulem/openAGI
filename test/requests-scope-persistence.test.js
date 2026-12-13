@@ -221,3 +221,19 @@ test("paired Requests finds a late owner and refuses a page duplicated by re-ran
   torn = true;
   assert.equal((await read()).status, 503);
 });
+
+test("a prior owner hold still applies after the request rotates out, until that hold is lifted", t => {
+  const dataDir = directory(t); const store = new RequestsLedgerStore({dataDir});
+  const message = owner("rotate-task", "Prepare a production-ready support workflow for the hardware desk.", -30);
+  store.reconcile({ messages: [message], now });
+  const ownerDirective = target => target.requestIds?.includes("rotate-task") ? {kind: "hold"} : null;
+  const again = new RequestsLedgerStore({dataDir});
+  const [held] = again.reconcile({ messages: [], now, ownerDirective }).items;
+  assert.equal(held.ownerDirective, "hold");
+  assert.equal(held.status, "dismissed");
+  assert.deepEqual(held.suggestedActions, []);
+  assert.equal(held.acceptanceEvidence, null);
+  const [reopened] = again.reconcile({ messages: [], now, ownerDirective: () => null }).items;
+  assert.equal(reopened.ownerDirective, undefined);
+  assert.notEqual(reopened.stage, "done");
+});

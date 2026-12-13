@@ -1855,7 +1855,10 @@ export function buildOwnerRequestsLedger({
       item.id === cap.acceptanceEvidence.ref && (item.outcomeVerified !== true || (
         toMs(item.goalUpdatedAt) != null && toMs(cap.acceptanceEvidence.observedAt) != null
           && toMs(item.goalUpdatedAt) > toMs(cap.acceptanceEvidence.observedAt))));
-    if (!legacyUnproven && !changedAcceptance && cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
+    // A hold is a display disposition, not an outcome. The owner can lift
+    // it long after the original turn leaves the conversation window.
+    const checkControl = Boolean(cap.ownerDirective && ownerDirective);
+    if (!checkControl && !legacyUnproven && !changedAcceptance && cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
     for (const child of ids) recoveredChildIds.add(child);
     const scopeTurns = cap.scopeTurns?.length ? cap.scopeTurns : [{ id: cap.id, text: cap.text ?? cap.summary ?? "", at: cap.createdAt }];
     const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true };
@@ -1869,7 +1872,7 @@ export function buildOwnerRequestsLedger({
     const sourceThreadKey = receiptKeys.size === 1 ? [...receiptKeys][0] : (cap.matchQuality === "receipt" ? cap.threadKey : null);
     const questionId = openQuestions.find(q => q.id === cap.questionId
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
-    const refresh = override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
+    const refresh = checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
     const lifecycle = refresh ? evaluateLifecycle({
       entry, prRef: cap.prRef, matchedThread, matchedActiveWork, questionId,
       handoffConfirmed: Boolean(sourceThreadKey || cap.handoffConfirmed), replyNeedsOwner: replyActuallyNeedsOwner(entry.replyText),
@@ -1892,6 +1895,16 @@ export function buildOwnerRequestsLedger({
       turns: [...(cap.turns ?? [])], mergedIds: [...ids],
       updatedAt: (toMs(override?.updatedAt) ?? 0) > (toMs(cap.updatedAt) ?? 0) ? override.updatedAt : cap.updatedAt,
       ...(override ? { ownerOverride: { status: override.status, note: override.note ?? null, updatedAt: override.updatedAt ?? null } } : {}),
+      // A persisted turn can outlive the visible conversation. Recheck the
+      // original per-turn keys, never an inferred project or stale quiet flag.
+      _directiveTargets: ownerDirective ? scopeTurns.map(turn => ({
+        requestIds: [turn.id, ...(cap.turns ?? []).filter(row => row.id === turn.id).map(row => row.messageId),
+          ...(turn.id === cap.id ? [cap.rootMessageId] : [])].filter(Boolean),
+        threadKey: cap.matchQuality === "explicit" && scopeTurns.length === 1 ? cap.threadKey : null,
+        prRef: scopeTurns.length === 1 ? cap.explicitOwnerPrRef : null,
+        project: findBestProjectInText(turn.text, projects, { maxDistinctProjects: 1 })?.name
+      })) : null,
+      _retainedDirective: !ownerDirective && cap.ownerDirective ? { kind: cap.ownerDirective } : null,
       _entry: entry, _rawText: cap.text ?? cap.summary ?? "",
       _matchedThread: matchedThread, _matchedActiveWork: matchedActiveWork,
       _matchQuality: sourceThreadKey ? "receipt" : cap.matchQuality ?? null, _mergedIds: [...ids],
@@ -2041,7 +2054,7 @@ export function buildOwnerRequestsLedger({
     const controls = item._directiveTargets?.map(target => ownerDirective(target, "remind")) ?? [];
     // Don't close a merged item when only one of its substantive turns is
     // covered. An explicitly replied-to request is evaluated per turn.
-    const control = controls.length && controls.every(r => r?.kind === controls[0]?.kind) ? controls[0] : null;
+    const control = controls.length && controls.every(r => r?.kind === controls[0]?.kind) ? controls[0] : item._retainedDirective ?? null;
     const closed = control?.kind === "hold" || control?.kind === "handled";
     const suggestedActions = control ? [] : buildSuggestedActions({
       stage: item.stage,
@@ -2089,7 +2102,12 @@ export function buildOwnerRequestsLedger({
       closedBy: closed ? `owner_${control.kind}` : (item.closedBy ?? null),
       statusReason: control ? directiveReason(control.kind) : item.statusReason,
       ...(control ? { ownerDirective: control.kind } : {}),
-      acceptanceEvidence: item.acceptanceEvidence ?? null,
+      acceptanceEvidence: closed ? null : item.acceptanceEvidence ?? null,
+      ...(item.stage !== "done" && !control && item._matchedActiveWork
+        && exactScopeMatches(item.scopeTurns?.at(-1)?.text, item._matchedActiveWork)
+        ? { nextCheckAt: item._matchedActiveWork.nextCheckAt ?? null,
+            acceptanceCriteria: clampText(redactSecrets(item._matchedActiveWork.acceptanceCriteria ?? ""), 500) }
+        : {}),
       suggestedActions,
       lastReply: item.lastReply,
       ...(item.ownerOverride ? { ownerOverride: item.ownerOverride } : {})
