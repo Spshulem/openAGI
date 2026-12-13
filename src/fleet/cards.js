@@ -2033,6 +2033,8 @@ export function buildSupervisorCard(
     ? "fyi"
     : decisionContext.askType;
   const fyiSuppressed = effectiveAskType === "fyi" && !ownerDecision.ownerBlocker;
+  const checksStillRunning = kind === "merge_ready" && ["PENDING", "IN_PROGRESS", "QUEUED"].includes(ciState)
+    && !ownerDecision.ownerBlocker && !hasFollowupChoice(question);
 
   return {
     id: question.id,
@@ -2048,7 +2050,7 @@ export function buildSupervisorCard(
     // Held for context, passive FYIs, or Supervisor delivery recovery ("N stopped.
     // Nudges can't get through"): none wait on the owner, so no Done is needed.
     // (a send that may have landed stays the owner's: needsOwnerDecision).
-    ...(heldForContext || fyiSuppressed ? { needsYou: false } : {}),
+    ...(heldForContext || fyiSuppressed || checksStillRunning ? { needsYou: false } : {}),
     askType: effectiveAskType,
     contextStatus: decisionContext.complete ? "complete" : (heldForContext ? "requested" : "incomplete"),
     decisionContext: { ...decisionContext, text: renderDecisionContext(decisionContext, { markdown: true }) },
@@ -2890,7 +2892,7 @@ export function buildSupervisorDeck(
   };
 
   const seenLifecyclePrs = new Set();
-  const seenPrThreads = new Map();
+  const seenPrDecisions = new Map();
   const actionableCardByPr = new Map(); // canonicalPr -> richer actionable card
   const seenSnagGroups = new Map(); // groupKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
   let bwrapGroup = null; // Single grouped infra card for all sandbox/bwrap namespace failures
@@ -2988,12 +2990,16 @@ export function buildSupervisorDeck(
           continue;
         }
         seenLifecyclePrs.add(canonicalPr);
-        if (cardThreadKey && !seenPrThreads.has(canonicalPr)) seenPrThreads.set(canonicalPr, cardThreadKey);
         if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       } else {
-        const primaryThreadKey = seenPrThreads.get(canonicalPr) ?? null;
+        // Sharing a PR does not make a deploy, rollout or product choice
+        // interchangeable with another thread's decision.
+        const source = srcQ?.askedAs?.title ?? srcQ?.title ?? card.decisionContext?.decision ?? "";
+        const options = (srcQ?.askedAs?.options ?? srcQ?.options ?? []).map(String).sort();
+        const key = JSON.stringify([canonicalPr, source.trim().replace(/\s+/g, " ").toLowerCase(), options]);
+        const primaryThreadKey = seenPrDecisions.get(key) ?? null;
         if (primaryThreadKey && cardThreadKey && primaryThreadKey !== cardThreadKey) continue;
-        if (!primaryThreadKey && cardThreadKey) seenPrThreads.set(canonicalPr, cardThreadKey);
+        if (!primaryThreadKey && cardThreadKey) seenPrDecisions.set(key, cardThreadKey);
         if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       }
     }

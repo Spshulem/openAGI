@@ -58,9 +58,13 @@ test("Projects and Needs You keep a separate decision but do not count a matchin
   const review = add("agent-ask", "Approve the merge?", ["approve", "hold"], { mergeAsk: true });
   const notice = add("completed", "Ready", ["Got it"], { body: "Blocked on an independent approving review." });
   const choice = add("agent-card", "Which region?", ["East", "West"], { meta: { cardId: "region" } });
+  const release = add("agent-ask", "Which customers enter the preview first?", ["Design partners", "All customers"], {
+    threadKey: "coding:release", body: "The preview is verified. Which customers should enter the preview first?"
+  });
   const ids = supervisor.getPortfolio().projects.flatMap((p) => p.openQuestions.map(q => q.id));
   assert.ok(ids.includes(review.id));
   assert.ok(ids.includes(choice.id));
+  assert.ok(ids.includes(release.id), "a separate choice on the same PR survives");
   assert.ok(!ids.includes(notice.id));
   assert.deepEqual(new Set(ids), new Set(supervisor.getState().cards.filter(c => c.needsYou).map(c => c.questionId)));
 });

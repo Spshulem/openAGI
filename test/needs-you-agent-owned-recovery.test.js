@@ -272,6 +272,12 @@ test("a merge ask whose PR went red or needs a rebase leaves Needs You, keeps Fi
   assert.equal(v.card.kindLabel, "Needs Rebase");
   assert.equal(v.card.needsYou, false, "a rebase is the agent's");
 
+  snap({ ci: { state: "PENDING" }, mergeState: "BLOCKED" });
+  v = view();
+  assert.equal(v.card.kindLabel, "Checks Running");
+  assert.equal(v.card.needsYou, false, "the owner has no merge decision while checks run");
+  assert.equal(v.count, 1);
+
   snap({ ci: { state: "SUCCESS" }, mergeState: "CLEAN" });
   v = view();
   assert.equal(v.card.kind, "merge_ready");

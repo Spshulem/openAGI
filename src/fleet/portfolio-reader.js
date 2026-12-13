@@ -12,8 +12,8 @@ const clip = (s, n) => {
   if (t.length <= n) return t;
   return t.slice(0, Math.floor(n * 0.6)) + " […] " + t.slice(-Math.floor(n * 0.4));
 };
-const links = xs => (xs ?? []).map(x => typeof x === "string" ? x : x?.url)
-  .filter(s => s && s.length <= 320).slice(0, 3);
+const links = (xs, limit = 3) => (xs ?? []).map(x => typeof x === "string" ? x : x?.url)
+  .filter(s => s && s.length <= 320).slice(0, limit);
 const lines = xs => xs?.length ? xs.slice(0, 3).map(s => clip(s, 230)) : undefined;
 
 function decision(q, p) {
@@ -76,30 +76,36 @@ function records(p) {
 // For explicit source reads return only this question, never a substitute
 // from another thread. Account for JSON escaping even for control characters.
 function sourceDetail(p, id) {
-  const q = p.projects.flatMap(x => x.openQuestions ?? []).find(q => q.id === id);
+  const project = p.projects.find(p => p.openQuestions?.some(q => q.id === id));
+  const q = project?.openQuestions.find(q => q.id === id);
   if (!q) return { questionId: id, error: "No open question with that id in this portfolio." };
-  const out = { questionId: id, threadKey: q.threadKey, originalMessage: clip(q.originalMessage, 12000),
+  const view = q.decisionView;
+  const { agent: _preview, ...record } = decision(q, project);
+  const out = {
+    ...record, threadKey: q.threadKey, originalMessage: clip(q.originalMessage, 12000),
     originalMessageTruncated: Boolean(q.originalMessageTruncated || q.originalMessage?.length > 12000),
-    ...decision(q, {}),
+    decision: view?.decision?.question ?? record.decision,
+    options: view?.decision?.options?.map(({ value, label, consequence, recommended }) => ({ value, label, consequence, recommended })) ?? q.options,
+    why: view?.recommendation?.why ?? record.why,
     separateQuestions: q.questionItems?.map(i => ({
-      question: clip(i.question, 400), status: i.state?.status,
-      options: i.options, recommendation: i.recommendation, evidence: links(i.evidence)
+      question: i.question, status: i.state?.status,
+      options: i.options, recommendation: i.recommendation, evidence: links(i.evidence, 6)
     })),
-    evidence: links(q.evidence), media: links(q.media) };
-  delete out.agent;
-  if (!out.originalMessage) out.source = "unavailable";
-  else out.source = out.originalMessageTruncated ? "excerpt" : "full";
-  if (size(out) > BUDGET) {
-    if (out.separateQuestions?.length) out.separateQuestions = out.separateQuestions.map(({ question, status }) => ({ question, status }));
-    if (out.originalMessage) {
+    evidence: links(q.evidence ?? view?.evidence, 6), media: links(q.media ?? view?.media, 6)
+  };
+  out.source = !out.originalMessage ? "unavailable" : out.originalMessageTruncated ? "excerpt" : "full";
+  if (out.originalMessage) {
+    for (let n = 10000; size(out) > BUDGET && n >= 1000; n -= 1000) {
+      out.originalMessage = clip(q.originalMessage, n);
       out.originalMessageTruncated = true;
       out.source = "excerpt";
-      let n = 10000;
-      while (size(out) > BUDGET && n > 1000) {
-        out.originalMessage = clip(q.originalMessage, n);
-        n -= 1000;
-      }
     }
+  }
+  // If all the detail and a source excerpt cannot fit in one tool result,
+  // return the complete main decision and explicitly label the partial items.
+  if (size(out) > BUDGET && out.separateQuestions?.length) {
+    out.separateQuestions = out.separateQuestions.map(({ question, status }) => ({ question: clip(question, 400), status }));
+    out.separateQuestionsTruncated = true;
   }
   return out;
 }

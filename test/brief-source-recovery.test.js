@@ -177,3 +177,25 @@ test("a newer, unrelated DECISION CONTEXT does not replace the original decision
   assert.match(JSON.stringify(card.decisionView.evidence), /import-check/);
   assert.doesNotMatch(JSON.stringify(card.decisionView), /SMS|notifications/);
 });
+
+test("brief source lookup returns the full options and evidence behind a preview", async () => {
+  const explanation = "Retains the data while the finance team validates its reporting. ".repeat(3);
+  const evidence = [1, 2, 3, 4].map(i => ({ url: `https://ops.example.test/reports/check-${i}` }));
+  const read = portfolioReader({ getPortfolio: () => ({ projects: [{
+    name: "Billing", openQuestions: [{
+      id: "fq_full", originalMessage: "Do we retain the data for 30 or 90 days?", evidence,
+      decisionView: {
+        decision: { question: "Do we retain the data for 30 or 90 days?", options: [
+          { label: "30 days", value: "30 days", consequence: explanation },
+          { label: "90 days", value: "90 days" }
+        ] },
+        recommendation: { label: "30 days", why: explanation }
+      }
+    }]
+  }] }) });
+  const detail = await read({ questionId: "fq_full", limit: 100 });
+  assert.equal(detail.source, "full");
+  assert.equal(detail.options[0].consequence, explanation);
+  assert.equal(detail.why, explanation);
+  assert.deepEqual(detail.evidence, evidence.map(e => e.url));
+});

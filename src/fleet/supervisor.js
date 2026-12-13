@@ -9362,6 +9362,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const contexts = new Map();
     const openQs = this.store.openQuestions().map(q => this.questionForOwner(q)).filter(Boolean).filter((q) => !this.awaitingReview.has(q.id) && !q.snoozedAt
       && !(isDeployApprovalGoalGate(q) && this.isStaleGoalGateQuestion(q)));
+    if (!openQs.length) return { posted: false, reason: "no-delta" };
     // Reuse the card projection, including live PR state, context holds,
     // canonical deduplication, and the same owner-only classification.
     const deck = this.ownerDecisionDeck(openQs, snapshot ?? this.store.state.snapshot, { onCardError: () => {} });
@@ -9369,9 +9370,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const openActionable = openQs.filter((q) => {
       const card = ownerCards.get(q.id);
       if (!card || this.questionDirective(q)) return false;
-      // The owner chose Later on it (snoozed now, or back from a snooze): it is
-      // no news for a check-in; when it comes back it simply reappears.
-      if (q.snoozedAt) return false;
       const ownerThread = q.threadKey ? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) : null;
       const project = this.ownerDecisionProject(q, ownerThread, organization);
       const priority = project?.priority ?? q.meta?.projectPriority;

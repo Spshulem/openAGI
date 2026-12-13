@@ -138,6 +138,9 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
       }
     });
 
+    sup.store.upsertProject({ name: "Paseo", priority: "high", matchers: ["buildbetter-app/paseo"] });
+    sup.store.upsertProject({ name: "BB Recorder", priority: "high", matchers: ["buildbetter-app/bb-recorder"] });
+
     const blockerA = (at = "2026-11-22T17:58:00.000Z") => makePaseoAskThread({
       id: "sess_alpha",
       title: "buildbetter #10344",
@@ -275,7 +278,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
     assert.equal(chatMsgs.length, 2, "genuinely new blocker emits exactly 1 delta message");
     assert.match(chatMsgs[1].content, /one decision needs you/i);
     assert.match(chatMsgs[1].content, /\*\*New: /);
-    assert.doesNotMatch(chatMsgs[1].content, /\bfq_[0-9a-z]+/i, "check-ins never show internal question ids");
+    assert.doesNotMatch(chatMsgs[1].content.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /\bfq_[0-9a-z]+/i, "check-ins never show internal question ids");
     assert.match(chatMsgs[1].content, /xcodebuild -license accept|bb-recorder/i);
     assert.doesNotMatch(chatMsgs[1].content, /10344/, "old unanswered blockerA is NOT re-listed");
     assert.doesNotMatch(chatMsgs[1].content, /server port|Paseo/i, "old unanswered blockerB is NOT re-listed");
@@ -380,6 +383,7 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
 
     const node1 = makeNodeSupervisor("node1");
     const node2 = makeNodeSupervisor("node2");
+    for (const node of [node1, node2]) node.store.upsertProject({ name: "OpenAGI", priority: "high", matchers: ["Spshulem/openAGI"] });
     await node1._tick("timer");
     await node2._tick("timer");
     assert.equal(
