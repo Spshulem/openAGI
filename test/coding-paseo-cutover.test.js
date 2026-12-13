@@ -6,6 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import zlib from "node:zlib";
+import { codexSessionExistsSync } from "../src/coding/importers/codex.js";
 import { AntigravityDirectDriver, buildAntigravitySpawnArgs } from "../src/coding/direct-runner/antigravity-direct.js";
 import { buildSafeChildEnv } from "../src/coding/direct-runner/codex-direct.js";
 import { DirectRunnerManager } from "../src/coding/direct-runner/index.js";
@@ -143,6 +145,29 @@ test("paseo.js hydrates Antigravity plugin transcripts, switched-timelines, and 
   assert.equal(swLoaded.events[1].text, "Build is green.");
   assert.equal(swLoaded.events[2].type, "error");
   assert.equal(swLoaded.events[0].sourceEventKey, `paseo:srv_local.${switchedAgentId}:switched:r1`);
+});
+
+test("Paseo can recover a compressed Codex tail without granting resume or duplicating it", { skip: !zlib.zstdCompressSync }, async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-compressed-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sessionId = "11111111-1111-7111-8111-111111111111";
+  writeJson(path.join(tmp, "agents", "example.json"), {
+    id: "example", provider: "codex", persistence: { sessionId }, cwd: tmp
+  });
+  const row = JSON.stringify({ type: "response_item", payload: {
+    type: "message", role: "assistant", content: [{ type: "output_text", text: "Newest answer ✓" }]
+  }});
+  const dir = path.join(tmp, "sessions");
+  fs.mkdirSync(dir);
+  const file = path.join(dir, "rollout-2026-12-13T00-00-00-" + sessionId + ".jsonl.zst");
+  fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from("x".repeat(17 * 1024 * 1024) + "\n" + row + "\n")));
+  const scan = await scanPaseoSource({ paseoHome: tmp, codexHome: tmp, includeArchived: false });
+  const candidate = scan.candidates[0];
+  const first = await candidate.loadEvents();
+  assert.equal(first.events.at(-1).text, "Newest answer ✓");
+  assert.equal(codexSessionExistsSync(tmp, sessionId), false);
+  const next = await candidate.loadEvents({ startByteOffset: first.nextByteOffset, expectedInode: first.inode });
+  assert.deepEqual(next.events, []);
 });
 
 test("paseo-schedules.js scans read-only, maps target chatId, redacts secrets, and imports idempotently", async (t) => {

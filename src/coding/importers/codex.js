@@ -9,6 +9,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
+import { pipeline } from "node:stream/promises";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred, isPidAlive as defaultIsPidAlive, openReadOnlyDb, repoFromRemote } from "../../fleet/contracts.js";
 import { cleanCodexUserText } from "../../fleet/sources/codex.js";
 import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
@@ -200,7 +202,7 @@ function extractSessionIdFromFilename(filename) {
   return base;
 }
 
-function walkRolloutFiles(sessionsDir, skippedSecretFiles) {
+function walkRolloutFiles(sessionsDir, skippedSecretFiles, compressed = null) {
   const files = [];
   const walk = (dir) => {
     let entries = [];
@@ -218,6 +220,8 @@ function walkRolloutFiles(sessionsDir, skippedSecretFiles) {
       }
       if (entry.name.endsWith(".jsonl") && entry.name.startsWith("rollout-")) {
         files.push(full);
+      } else if (compressed && entry.name.startsWith("rollout-") && entry.name.endsWith(".jsonl.zst")) {
+        compressed.set(extractSessionIdFromFilename(entry.name.slice(0, -4)), full);
       }
     }
   };
@@ -313,6 +317,10 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
     fs.closeSync(fd);
   }
 
+  return parseRolloutBytes({ buf, safeOffset, skippedPartialFirstLine, sessionId, stat });
+}
+
+function parseRolloutBytes({ buf, safeOffset, skippedPartialFirstLine, sessionId, stat }) {
   const events = [];
   const prRefs = [];
   const meta = { cwd: null, branch: null, repoSlug: null, model: null, originator: null, source: null, firstUserPrompt: null };
@@ -513,18 +521,45 @@ export function findCodexRolloutPathSync(codexHome, sessionId, knownSourcePath =
   let entry = CODEX_ROLLOUT_CACHE.get(codexHome);
   if (!entry || now - entry.at > CODEX_ROLLOUT_CACHE_TTL_MS) {
     const sessionsDir = path.join(codexHome, "sessions");
-    const files = walkRolloutFiles(sessionsDir, []);
+    const compressed = new Map();
+    const files = walkRolloutFiles(sessionsDir, [], compressed);
     const byId = new Map();
     for (const f of files) {
       const sid = extractSessionIdFromFilename(f);
       if (sid && !byId.has(sid)) byId.set(sid, f);
     }
-    entry = { at: now, byId };
+    entry = { at: now, byId, compressed };
     CODEX_ROLLOUT_CACHE.set(codexHome, entry);
   }
   const hit = entry.byId.get(sessionId) ?? null;
   if (hit && fs.existsSync(hit)) return hit;
   return null;
+}
+
+// History only: a compressed log is not evidence of a resumable session.
+// Keep one bounded tail in memory and preserve uncompressed event offsets.
+export async function compressedCodexTail(codexHome, sessionId, { startByteOffset, expectedInode } = {}) {
+  if (!zlib.createZstdDecompress || findCodexRolloutPathSync(codexHome, sessionId)) return null;
+  const file = CODEX_ROLLOUT_CACHE.get(codexHome)?.compressed?.get(sessionId);
+  if (!file) return null;
+  const stat = fs.statSync(file);
+  if (stat.ino === expectedInode && stat.size === startByteOffset) return { events: [], nextByteOffset: stat.size, inode: stat.ino, redactedTokens: 0 };
+  const cap = DEFAULT_MAX_TRANSCRIPT_BYTES;
+  const ring = Buffer.alloc(cap);
+  let total = 0;
+  await pipeline(fs.createReadStream(file), zlib.createZstdDecompress({ chunkSize: 128 * 1024 }), async chunks => {
+    for await (const chunk of chunks) {
+      if (total + chunk.length > 4 * 1024 ** 3) throw new Error("Codex archive exceeds history read budget");
+      const offset = total % cap;
+      const written = chunk.copy(ring, offset);
+      if (written < chunk.length) chunk.copy(ring, 0, written);
+      total += chunk.length;
+    }
+  });
+  const end = total % cap;
+  const buf = total <= cap ? ring.subarray(0, total) : Buffer.concat([ring.subarray(end), ring.subarray(0, end)]);
+  const parsed = parseRolloutBytes({ buf, safeOffset: total - buf.length, skippedPartialFirstLine: total > cap, sessionId, stat });
+  return { ...parsed, nextByteOffset: stat.size };
 }
 
 export function codexSessionExistsSync(codexHome, sessionId, knownSourcePath = null) {
