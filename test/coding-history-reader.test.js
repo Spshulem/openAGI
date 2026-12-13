@@ -46,7 +46,7 @@ test("an enrolled history worker returns the latest and older pages without taki
   reader = createNodeControlWorker({
     remote: url, token: readNodeConfig(root).nodeToken, nodeId, historyOnly: true, pollMs: 200,
     capabilities: () => [{ id: "coding-history", operations: ["page"], ready: true }],
-    execute: command => readHistoryPage(root, command)
+    execute: command => readHistoryPage(root, command, nodeId)
   });
   reader.start();
   const remote = new RemoteFleetSupervisor({ runtime, nodeId });
@@ -57,6 +57,12 @@ test("an enrolled history worker returns the latest and older pages without taki
     tail = await remote.threadDetail(key, { limit: 8 }).catch(() => null);
   }
   assert.equal(tail?.conversation.messages.at(-1).id, "seq:400");
+  const metaPath = path.join(chatDir, "meta.json");
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  fs.writeFileSync(metaPath, JSON.stringify({ ...meta, hostNodeId: nodeId }));
+  assert.deepEqual(await readHistoryPage(root, {
+    capability: "coding-history", operation: "page", payload: { key, limit: 8 }
+  }, "unrelated-node"), {});
   const older = await remote.threadDetail(key, { limit: 40, before: tail.conversation.oldestMessageId });
   assert.equal(older.conversation.messages.at(-1).id, "seq:392");
   assert.equal(older.conversation.messages[0].id, "seq:353");
