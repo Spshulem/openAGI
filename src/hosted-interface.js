@@ -60,6 +60,7 @@ import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { renderFleetPage } from "./fleet/page.js";
+import { readAccountabilityReport, startSupervisorPulse } from "./fleet/accountability.js";
 import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
@@ -1279,6 +1280,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
 
   let closing = false;
   let tickerHandle = null;
+  let stopSupervisorPulse = null;
   let heartbeatHandle = null;
   let paseoDeltaSyncHandle = null;
   let nodeControlWorker = null;
@@ -4774,6 +4776,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 503, { error: "Dashboard plugins are temporarily unavailable." });
         }
       }
+      if (pathname === "/fleet/api/accountability") {
+        res.setHeader("Cache-Control", "no-store");
+        if (method !== "GET") return sendJson(res, 405, { error: "Use GET." });
+        return sendJson(res, 200, readAccountabilityReport(dataDir));
+      }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -6051,6 +6058,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           channels?.start();
           if (!mobileProfile) runtime.codingSupervisor?.start?.();
           runtime.fleetSupervisor?.start?.();
+          if (!mobileProfile) stopSupervisorPulse = startSupervisorPulse(runtime.fleetSupervisor, dataDir);
           mobilePush?.start();
           if (tickerMs > 0) {
             tickerHandle = setInterval(() => {
@@ -6266,6 +6274,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         runtime.codingSupervisor?.stop?.();
         codingNode?.stop?.();
         selfFixNode?.stop?.();
+        stopSupervisorPulse?.();
         runtime.fleetSupervisor?.stop?.();
         mobilePush?.stop();
         imessageBridgeRuntime?.stop?.();

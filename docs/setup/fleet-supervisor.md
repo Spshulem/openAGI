@@ -651,6 +651,11 @@ backend update, not a glasses firmware update. Answering remains on the phone
 or main dashboard. Offline Macs retain their last snapshot with an unavailable
 status; no successful delivery is inferred from cached data.
 
+### Independent watchdog
+
+Set up the [Fleet Watchdog](fleet-watchdog.md) to check persisted scans,
+follow-ups, queues, and brief delivery independently of the Supervisor.
+
 ### Self-fix runner
 
 The hub keeps repair requests and dispatches them only to
