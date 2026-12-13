@@ -16,7 +16,7 @@ import { buildCanonicalPortfolio } from "./portfolio.js";
 import { latestMorningBrief, getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
 import { runDayOneBootstrap } from "./bootstrap.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
-import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
+import { REQUEST_STATUS_VALUES, RequestsLedgerStore } from "./requests-ledger.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -828,19 +828,18 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             if (typeof supervisor.getActiveWork === "function") {
               try { activeWork = await supervisor.getActiveWork({ includeDone: true, limit: 200 }); } catch { activeWork = null; }
             }
-            const ledger = buildOwnerRequestsLedger({
+            const ledger = requestsLedger.reconcile({
               messages,
               state: currentState,
               portfolio,
               activeWork,
-              overrides: requestsLedger.getOverrides(),
+              followThroughWatches: supervisor.store?.state?.followThroughWatches ?? [],
               limit,
               statusFilter: status || null,
               projectFilter: project || null,
               windowDays,
               now: clock()
             });
-            requestsLedger.recordCaptured(ledger.items);
             return ok(ledger);
           }
           return ok(await supervisor.getRequests({ limit, status: status || null, ...(project ? { project } : {}), windowDays }));

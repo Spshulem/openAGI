@@ -52,7 +52,7 @@ import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
-import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
+import { RequestsLedgerStore } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
 import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
@@ -10187,19 +10187,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const msgs = Array.isArray(messages) ? messages : this.getSupervisorChatMessages();
     const portfolio = this.getPortfolio();
     const activeWork = typeof this.getActiveWork === "function" ? this.getActiveWork({ includeDone: true, limit: 200 }) : null;
-    const ledger = buildOwnerRequestsLedger({
+    return this.requestsLedger.reconcile({
       messages: msgs,
       state: this.getState(),
       portfolio,
       activeWork,
-      overrides: this.requestsLedger.getOverrides(),
+      followThroughWatches: this.store.state.followThroughWatches,
       limit,
       statusFilter: status,
       windowDays,
       now: this.now()
     });
-    this.requestsLedger.recordCaptured(ledger.items);
-    return ledger;
   }
 
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
@@ -13779,6 +13777,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       } catch { /* metering never breaks a scan */ }
     };
     store.recordSnapshot(snapshot);
+    // Capture current owner commitments even when nobody opens Requests.
+    // Recovery reads the source receipts and never invokes a dispatch path.
+    if (this.timer || reason === "interval") {
+      try {
+        const messages = this.getSupervisorChatMessages();
+        if (messages.length) this.requestsLedger.reconcile({
+          messages, state: store.state, activeWork: this.activeWork.state.items,
+          followThroughWatches: store.state.followThroughWatches, now: finished, limit: 1
+        });
+      } catch { /* ledger persistence must not break the fleet scan */ }
+    }
     this.lastTickAt = snapshot.at;
     if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
       try {
