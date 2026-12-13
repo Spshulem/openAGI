@@ -22,6 +22,7 @@ import path from "node:path";
 import { readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import {
   THREAD_KEY_PATTERN,
+  THREAD_KINDS,
   VERIFY_DISPATCH_OUTCOME,
   blockedDispatchNextStep,
   clampTail,
@@ -404,6 +405,24 @@ function makeId(prefix = "tw") {
 
 function utcDay(ms) {
   return new Date(ms).toISOString().slice(0, 10);
+}
+
+// A missing row is evidence only for a source that was actually inventoried.
+// The dashboard's page length says nothing about full source coverage.
+function observedMissingOwner(supervisor, snapshot, key, nativeOwners) {
+  if (!observedWorkSession(snapshot, key) || !supervisor?.lastThreads) return false;
+  const kind = key.split(":")[0];
+  const config = supervisor.config;
+  if (!THREAD_KINDS.includes(kind) || config?.[kind]?.enabled === false) return false;
+  if (config?.paseo?.enabled && config.paseo.only && !["paseo", "coding", "workbench"].includes(kind)) return false;
+  if (kind === "workbench" && !snapshot.workbench?.connected) return false;
+  const current = supervisor.lastThreads.get(key);
+  if (current) return current.archived === true || current.state === "archived";
+  // Native discovery can return [] when the store fails, and its full
+  // list is not subject to the external CLI history cap.
+  if (kind === "coding") return nativeOwners()?.has(key) === false;
+  const count = snapshot.counts?.sources?.[kind];
+  return Number.isInteger(count) && count >= 0 && count < config?.limits?.maxThreads;
 }
 
 function parseIsoMs(iso) {
@@ -2979,6 +2998,18 @@ export class ActiveWorkManager {
     // The dashboard snapshot is capped. lastThreads covers the whole current
     // scan, whereas knownThreads also contains historical owners.
     const currentThreads = this.supervisor?.lastThreads;
+    let nativeKeys;
+    const nativeOwners = () => {
+      if (nativeKeys !== undefined) return nativeKeys;
+      nativeKeys = null;
+      try {
+        const runtime = this.supervisor?.runtime;
+        const store = runtime?.codingStore ?? runtime?.getCodingStore?.();
+        const chats = store?.listAllChats?.({ includeArchived: false });
+        if (Array.isArray(chats)) nativeKeys = new Set(chats.map(chat => "coding:" + chat.chatId));
+      } catch { /* unavailable inventory is not evidence of disappearance */ }
+      return nativeKeys;
+    };
 
     for (const item of this.state.items) {
       if (item.outcomeVerified && item.archivedAt) {
@@ -3018,7 +3049,10 @@ export class ActiveWorkManager {
         && parseIsoMs(snapshot?.at) >= parseIsoMs(item.nextCheckAt)
         && observedWorkSession(snapshot, session.key);
       const observedRepo = prRef ? inspectedPrs.has(prRef.toLowerCase()) : inspectedRepos.has(itemRepo(item)?.toLowerCase());
-      const checkReady = checkDue && (observedSession || observedRepo);
+      const missingConfirmed = checkDue && ownerMissing && !prRef && !item.repo
+        && parseIsoMs(snapshot?.at) >= parseIsoMs(item.nextCheckAt)
+        && observedMissingOwner(this.supervisor, snapshot, ownerKey, nativeOwners);
+      const checkReady = checkDue && (observedSession || observedRepo || missingConfirmed);
       if (checkDue && !checkReady && (ownerKey || prRef || item.repo) && !dueRecheck) {
         // Keep this due when a source missed the scan, even if losing the
         // session temporarily would itself have changed the delta mark.

@@ -350,6 +350,40 @@ test("a correction cannot jump over a dismissed request to an earlier unrelated 
   assert.equal(rows.find(row => row.messageId === "first").scopeTurns.length, 1);
 });
 
+test("single-turn retries survive rotation as one scope with all attempts", t => {
+  const dataDir = directory(t);
+  const input = [1, 2, 3].map(n => owner("retry-" + n, "Repair the export cursor and verify 42 rows are returned.", -10 + n,
+    { metadata: { authority: { kind: "owner" } } }));
+  for (const message of input) {
+    const store = new RequestsLedgerStore({ dataDir });
+    assert.equal(store.recoverOwnerHistory([message], { now }), 1);
+    assert.equal(store.recoverOwnerHistory([message], { now }), 0);
+  }
+  const ledger = new RequestsLedgerStore({ dataDir });
+  const rows = ledger.reconcile({ messages: [], now }).items;
+  assert.equal(rows.length, 1);
+  const expected = buildOwnerRequestsLedger({ messages: input, now }).items[0];
+  for (const key of ["id", "rootMessageId", "messageId", "mergedIds", "attempts", "turnCount", "scopeTurns"]) {
+    assert.deepEqual(rows[0][key], expected[key], key);
+  }
+  ledger.setStatus(expected.mergedIds[1], { status: "dismissed", now });
+  assert.equal(ledger.recoverOwnerHistory(input, { now }), 0);
+  assert.equal(ledger.reconcile({ messages: [], now }).items[0].status, "dismissed");
+});
+
+test("a later repeated instruction does not erase a correction or cross an intervening task", () => {
+  const ledger = new RequestsLedgerStore();
+  const task = "Repair the export cursor and verify 42 rows are returned.";
+  const inputs = [task, "Correction: don't push; test locally.", "Check the Android keyboard.", task];
+  for (const [i, text] of inputs.entries()) {
+    ledger.recoverOwnerHistory([owner("step-" + i, text, -10 + i, { metadata: { authority: { kind: "owner" } } })], { now });
+  }
+  const { items } = ledger.reconcile({ messages: [], now });
+  assert.equal(items.length, 3);
+  assert.equal(items.find(row => row.rootMessageId === "step-3").attempts, 1);
+  assert.match(items.find(row => row.rootMessageId === "step-0").scopeTurns.at(-1).text, /don't push/);
+});
+
 test("all retry identities stay captured and subsequent credential cleanup reaches retained scope", t => {
   const dataDir = directory(t);
   const input = [1,2,3].map(n => owner("attempt-" + n, "Review the example string DEMO_ONLY and fix the export.", -10 + n, {metadata:{authority:{kind:"owner"}}}));

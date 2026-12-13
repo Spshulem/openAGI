@@ -1483,6 +1483,60 @@ test("unchanged running work is checked again when due, without claiming progres
   assert.deepEqual(ctx.sentMessages, []);
 });
 
+test("a missing owner is rechecked only after a complete, healthy source scan", async t => {
+  const ctx = seedRepresentativeFixtures();
+  t.after(ctx.cleanup);
+  const { supervisor } = ctx;
+  const key = "paseo:srv_distiller.gone";
+  const { item } = supervisor.trackWork({
+    project: "Archive", goal: "Verify the report was delivered", cadence: "hourly",
+    threadKey: key, permittedNudges: "propose_only"
+  });
+  const row = () => supervisor.activeWork.state.items.find(r => r.id === item.id);
+  const due = row().nextCheckAt;
+  const at = new Date(ctx.advanceHours(4)).toISOString();
+  const scan = async extra => {
+    supervisor.store.recordSnapshot({ at, threads: [], sourceErrors: {}, counts: { sources: { paseo: 12 } }, ...extra });
+    await supervisor.scanActiveWork({ maxRepoChecks: 0, maxDecisionItems: 0, maxPromptsPerPass: 10 });
+  };
+  await scan({ sourceErrors: { paseo: "unavailable" } });
+  await scan({ unknownPrefixes: ["paseo:srv_distiller."] });
+  await scan({ counts: { sources: { paseo: supervisor.config.limits.maxThreads } } });
+  await scan({ at: isoAgo(1) });
+  assert.equal(row().nextCheckAt, due);
+  assert.equal(row().outreachId, null);
+  await scan({});
+  assert.equal(row().lastEvaluatedAt, at);
+  assert.ok(row().outreachId);
+  assert.equal(row().outcomeVerified, false);
+  assert.deepEqual(ctx.sentMessages, []);
+});
+
+test("a native inventory outage cannot look like a missing owner", async t => {
+  const ctx = seedRepresentativeFixtures();
+  t.after(ctx.cleanup);
+  const { supervisor } = ctx;
+  const { item } = supervisor.trackWork({
+    project: "Report", goal: "Verify export succeeded", cadence: "hourly",
+    threadKey: "coding:chat_report", permittedNudges: "none"
+  });
+  const row = () => supervisor.activeWork.state.items.find(r => r.id === item.id);
+  const at = new Date(ctx.advanceHours(4)).toISOString();
+  const scan = async listAllChats => {
+    supervisor.runtime.codingStore = { listAllChats };
+    supervisor.store.recordSnapshot({ at, threads: [], sourceErrors: {}, counts: { sources: { coding: 0 } } });
+    await supervisor.scanActiveWork({ maxRepoChecks: 0, maxDecisionItems: 0 });
+  };
+  await scan(() => { throw new Error("offline"); });
+  assert.equal(row().lastEvaluatedAt, null);
+  await scan(() => [{ chatId: "chat_report" }]);
+  assert.equal(row().lastEvaluatedAt, null);
+  await scan(() => []);
+  assert.equal(row().lastEvaluatedAt, at);
+  assert.equal(row().outreachId, null);
+  assert.deepEqual(ctx.sentMessages, []);
+});
+
 test("recording a blocker without a state change invalidates the scan cache", async () => {
   const ctx = seedRepresentativeFixtures();
   try {

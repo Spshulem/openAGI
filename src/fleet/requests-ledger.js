@@ -1464,6 +1464,7 @@ export function buildOwnerRequestsLedger({
   activeWork = null,
   overrides = {},
   captured = {},
+  retryParents = null,
   recordCaptured = null,
   followThroughWatches = [],
   limit = 250,
@@ -1935,6 +1936,19 @@ export function buildOwnerRequestsLedger({
       living.push(itemB);
       continue;
     }
+    // A source turn captured before this invocation can be the first
+    // attempt of the same burst. Keep its full scope, identity and receipts.
+    const retryId = retryParents?.get(itemB.rootMessageId);
+    const retry = retryId && !itemB._entry.isSplit && living.find(item => item.id === retryId);
+    if (retry) {
+      retry._mergedIds.push(...itemB._mergedIds);
+      retry.mergedIds = [...retry._mergedIds];
+      retry.messageId = itemB.messageId;
+      retry.attempts = (retry.attempts ?? 1) + itemB.attempts;
+      retry.updatedAt = itemB.updatedAt;
+      retry._directiveTargets?.push(...itemB._directiveTargets);
+      continue;
+    }
     const targetA = findConsolidationTarget(itemB, living, overrideMap);
     if (!targetA) {
       living.push(itemB);
@@ -2321,9 +2335,9 @@ export class RequestsLedgerStore {
     // Pick the preceding owner scope BEFORE filtering out closed or held
     // work: a correction must not jump past it to an older open request.
     const adjacent = new Set();
+    const retryParents = new Map();
     for (const msg of pending) {
-      if (msg.metadata.replyToMessageId || msg.replyToMessageId
-        || !SCOPE_CORRECTION_RE.test(stripReplyingToPrefix(messageText(msg)).text)) continue;
+      if (msg.metadata.replyToMessageId || msg.replyToMessageId) continue;
       const at = toMs(messageTimestampIso(msg));
       if (at === null) continue;
       let latest = -Infinity;
@@ -2334,10 +2348,18 @@ export class RequestsLedgerStore {
         prior = ts === latest ? null : row;
         latest = ts;
       }
-      if (prior && !pending.some(other => {
+      if (!prior || prior.ownerDirective || prior.stage === "done" || overrides[prior.id]) continue;
+      const text = messageText(msg);
+      const retry = !prior.isSplit && prior.scopeTurns?.length === 1
+        && normalizeForDedup(prior.scopeTurns[0].text) === normalizeForDedup(text);
+      if (!retry && !SCOPE_CORRECTION_RE.test(stripReplyingToPrefix(text).text)) continue;
+      if (!pending.some(other => {
         const ts = toMs(messageTimestampIso(other));
         return other !== msg && ts !== null && latest <= ts && ts <= at;
-      })) adjacent.add(prior.id);
+      })) {
+        adjacent.add(prior.id);
+        if (retry) retryParents.set(msg.id, prior.id);
+      }
     }
     const related = Object.fromEntries(Object.entries(captured).filter(([, row]) =>
       !row.ownerDirective && row.stage !== "done" && !overrides[row.id]
@@ -2345,7 +2367,7 @@ export class RequestsLedgerStore {
           || row.turns?.some(turn => parents.has(turn.messageId)))));
     const missing = [];
     buildOwnerRequestsLedger({
-      messages: pending, captured: related, now, ownerDirective, windowDays: 30,
+      messages: pending, captured: related, retryParents, now, ownerDirective, windowDays: 30,
       recordCaptured: rows => {
         // The display page is bounded; persistence needs every derived row.
         for (const item of rows) {
