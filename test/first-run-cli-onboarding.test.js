@@ -2,14 +2,26 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import os from "node:os";
 import { cliModelCatalog } from "../src/cli-model-catalog.js";
 import { verifyClaudePlanStatus, CodexCliProvider } from "../src/cli-subscription-providers.js";
 import { CodingStore } from "../src/coding/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createDefaultRuntime, createHostedInterface } from "../src/index.js";
 
+// Direct node --test runs do not load the repository-wide test bootstrap.
+// These fixtures write CLI configuration, so they must own the entire tree.
+function isolatedHome(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-cli-setup-"));
+  const previous = process.env;
+  process.env = { ...previous, HOME: root, USERPROFILE: root, OPENAGI_DATA_DIR: path.join(root, ".openagi") };
+  for (const key of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]) delete process.env[key];
+  t.after(() => { process.env = previous; fs.rmSync(root, { recursive: true, force: true }); });
+  return root;
+}
+
 test("first-run hub finds signed-in CLIs, verifies the selected model, and disables paid fallback", async t => {
-  const homeDir = process.env.HOME;
+  const homeDir = isolatedHome(t);
   const binDir = path.join(homeDir, "bin");
   const codexHome = path.join(homeDir, ".codex");
   const claudeHome = path.join(homeDir, ".claude");
@@ -109,8 +121,8 @@ echo '{"subtype":"success","structured_output":{"reply":"Fixture reply","tool_ca
   assert.equal(fs.readFileSync(transcript, "utf8"), original, "import leaves the original transcript intact");
 });
 
-test("Codex uses the root CLI default and omits -m when there is no configured model", async () => {
-  const homeDir = process.env.HOME;
+test("Codex uses the root CLI default and omits -m when there is no configured model", async t => {
+  const homeDir = isolatedHome(t);
   const codexHome = path.join(homeDir, "alternate-codex");
   fs.mkdirSync(codexHome, { recursive: true });
   const env = { CODEX_HOME: codexHome };
@@ -132,7 +144,7 @@ test("Codex uses the root CLI default and omits -m when there is no configured m
 });
 
 test("native sessions use the execution host’s CLI model choices", async t => {
-  const dataDir = path.join(process.env.HOME, "native-settings");
+  const dataDir = path.join(isolatedHome(t), "native-settings");
   const codexHome = path.join(dataDir, "fixture-codex");
   fs.mkdirSync(codexHome, { recursive: true });
   const previousCodexHome = process.env.CODEX_HOME;
