@@ -7,9 +7,9 @@
 // thread can silently vanish without an active decision item.
 
 import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
-import { needsOwnerDecision } from "./cards.js";
+import { isReviewerWork, needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
-import { decisionSource } from "./decision-context.js";
+import { decisionSource, isClosedOrContradictoryDecision, isDecisionRecap } from "./decision-context.js";
 import { buildChiefOfStaffBriefPrompt } from "./brief.js";
 
 const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -191,7 +191,11 @@ function isMutedThread(muted, threadKey, now = Date.now()) {
 }
 
 function needsHumanThread(thread) {
-  return thread?.state === "needs-human" || thread?.state === "ready-needs-human";
+  if (!["needs-human", "ready-needs-human"].includes(thread?.state)) return false;
+  const source = thread.lastAgentFull ?? thread.lastAgentText ?? thread.lastAgentTail;
+  if (isDecisionRecap(source)) return false;
+  const ask = { kind: thread.state === "ready-needs-human" ? "ready" : "agent-ask", body: source, meta: thread.meta, ownerBlocker: thread.ownerBlocker };
+  return !isReviewerWork({ ...ask, kind: "agent-ask" }) && !isClosedOrContradictoryDecision(ask, thread);
 }
 
 function isQuestionAllMuted(q, muted, now) {
@@ -1230,10 +1234,9 @@ export function buildCanonicalPortfolio({
   const openQuestionByThread = new Map();
   const heldThreadKeys = new Set();
   for (const q of questions) {
-    if (!q || q.status !== "open" || !needsOwnerDecision(q)) continue;
-    if (isQuestionAllMuted(q, muted, now)) continue;
+    if (!q || q.status !== "open" || isQuestionAllMuted(q, muted, now)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
-    if (heldIds.has(q.id)) {
+    if (heldIds.has(q.id) || !needsOwnerDecision(q)) {
       for (const k of keys) heldThreadKeys.add(k);
       continue;
     }
@@ -1473,6 +1476,7 @@ export function buildCanonicalPortfolio({
       body: rawBody ? clampText(redactSecrets(String(rawBody)), 320) : null,
       goal: resolvedGoal,
       recommendation: rawRec ? clampText(redactSecrets(String(rawRec)), 200) : null,
+      recommendationSource: q.recommendationSource ?? null,
       options: opts,
       threadKey: q.threadKey ?? thread?.key ?? null,
       prRef: resolvedPrRef,
@@ -2008,7 +2012,10 @@ export function buildCanonicalPortfolio({
     0
   );
   const ownerBlockedCount = matchingProjects.reduce(
-    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => !b?.remediationStatus || b.remediationStatus === "needs_owner").length,
+    (sum, p) => {
+      const represented = new Set([...p.openQuestions, ...p.orphanedDecisions].map((q) => q.threadKey).filter(Boolean));
+      return sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus === "needs_owner" && !represented.has(b.threadKey)).length;
+    },
     0
   );
   const elevatedApprovalWorkCount = matchingProjects.reduce((sum, p) => {
@@ -2093,7 +2100,6 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
 
   const openThreadKeys = new Set();
   for (const q of openQuestions) {
-    if (!needsOwnerDecision(q)) continue;
     if (q?.threadKey) openThreadKeys.add(q.threadKey);
     for (const k of q?.threadKeys ?? []) openThreadKeys.add(k);
   }
@@ -2130,6 +2136,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
 
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
     const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);
+    const originalMessage = !thread.lastAgentPreviewOnly ? thread.lastAgentFull ?? null : null;
     const prRef = thread.pr?.ref ?? thread.prRefs?.[0] ?? null;
     const isReady = thread.state === "ready-needs-human";
     const stamp = agentMs ? String(agentMs) : String(Math.floor(now / 3_600_000));
@@ -2151,6 +2158,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
       options,
       playbook: "portfolio-reconcile",
       askContext: askText || null,
+      originalMessage,
       agentAskedAt: thread.lastAgentAt ?? null
     });
     if (q && q.status === "open" && !q.suppressed) {
