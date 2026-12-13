@@ -1000,6 +1000,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (!body) return fail(400, "Send a JSON object describing the outcome, project, or customer to track.");
           try {
             const tracked = await supervisor.trackWork(body);
+            // The broker attaches current state and Active Work once. Repeating
+            // them in the receipt can exceed the wire limit after a saved write.
+            if (remote) return ok(tracked);
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
             return ok({ ...tracked, activeWork, state: state() });
           } catch (err) {
@@ -1021,7 +1024,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               resetCursor: body.resetCursor === true
             });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
-            return ok({ pass, activeWork, state: state() });
+            return ok(remote ? { pass } : { pass, activeWork, state: state() });
           } catch (err) {
             return safeActiveWorkError(err, "Active Work inventory scan failed.");
           }
@@ -1042,7 +1045,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ownerConfirmedDone: body.ownerConfirmedDone === true
             });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
-            return ok({ result, activeWork, state: state() });
+            return ok(remote ? { result } : { result, activeWork, state: state() });
           } catch (err) {
             return safeActiveWorkError(err, "Could not verify goal progress.");
           }
@@ -1060,6 +1063,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           try {
             const result = await supervisor.actActiveWork(parts[1], body, sendOptions);
             if (!result) return fail(404, "No Active Work item or proposal with that id.");
+            if (remote) return ok({ result });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
             return ok({ result, activeWork, state: state() });
           } catch (err) {

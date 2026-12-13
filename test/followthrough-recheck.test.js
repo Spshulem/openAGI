@@ -327,7 +327,8 @@ test("a pending recheck's verified item survives tracked-work churn past the cap
   supervisor.scheduleActiveWorkRecheck(verified.item.id, { delaySeconds: 30 });
   await supervisor.actActiveWork(verified.item.id, { op: "confirm_done" });
   for (let i = 0; i < 405; i += 1) supervisor.trackWork({ project: "Churn", theme: "Load", goal: `Churn goal ${i}`, doneCriteria: `Churn ${i} done` });
-  assert.ok(supervisor.activeWork.state.items.length <= 400, "the tracked-work cap still holds");
+  assert.equal(supervisor.activeWork.state.items.length, 406, "the history cap never evicts an unfinished owner goal");
+  assert.equal(supervisor.activeWork.state.items[1].goal, "Churn goal 0");
   assert.ok(supervisor.activeWork.state.items.some((item) => item.id === verified.item.id), "the recheck's item was not evicted");
   advance(31);
   const pass = await supervisor.scanActiveWork({ pageSize: 10, maxRepoChecks: 0, maxPromptsPerPass: 0, resetCursor: true });
@@ -335,6 +336,16 @@ test("a pending recheck's verified item survives tracked-work churn past the cap
   assert.equal(pass.recheckNotification?.itemId, verified.item.id);
   assert.equal(outreach.filter((entry) => entry.type === "fleet-active-work-recheck").length, 1);
   assert.equal(supervisor.listActiveWorkRechecks({ status: "notified" }).length, 1);
+});
+
+test("a full live inventory refuses new commitments without deleting earlier ones", () => {
+  const { supervisor } = fixture();
+  const first = supervisor.trackWork({ project: "QA", goal: "Verify launch" }).item;
+  supervisor.activeWork.state.items = Array.from({ length: 2000 }, (_, i) =>
+    ({ ...first, id: "tw_" + i, dedupeKey: "pinned:" + i }));
+  assert.throws(() => supervisor.trackWork({ project: "More", goal: "Next task" }), /capacity is full/);
+  assert.equal(supervisor.activeWork.state.items.length, 2000);
+  assert.equal(supervisor.activeWork.state.items[0].id, "tw_0");
 });
 
 test("a recheck notice on a coding node reaches the hosted hub's outreach exactly once", async () => {

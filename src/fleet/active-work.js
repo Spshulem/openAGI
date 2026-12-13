@@ -45,6 +45,9 @@ import { buildDecisionContext, renderDecisionContext } from "./decision-context.
 const HOUR_MS = 60 * 60_000;
 const ACTIVE_WORK_FILE = "active-work.json";
 const MAX_ITEMS = 400;
+// History and automatic PR discovery must not crowd out delegated work.
+// Fail explicitly when the live inventory fills, never discard a commitment.
+const MAX_OPEN_ITEMS = 2000;
 // Recent recheck notices a hosted hub can still pick up after an outage.
 const MAX_RECHECK_NOTIFICATIONS = 50;
 // Passes a due recheck may wait for its repo's PR evidence before using cached evidence.
@@ -516,31 +519,17 @@ function finiteClampInt(value, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-// protectedIds: items a pending recheck still has to evaluate. They are
-// kept as long as anything else can go instead; the cap still holds. The
-// newest item (the one just added) is kept the same way.
-function capTrackedItems(items, protectedIds = new Set()) {
+function capTrackedItems(items, protectedIds = new Set(), { adding = false } = {}) {
   if (!Array.isArray(items)) return [];
   if (items.length <= MAX_ITEMS) return items;
-  // Evict verified-done / archived items first before dropping oldest active items.
-  const settled = [];
-  const open = [];
-  for (const it of items) {
-    if (it?.outcomeVerified && (it?.state === "done" || it?.archivedAt) && !protectedIds.has(it?.id)) settled.push(it);
-    else open.push(it);
+  const settled = items.filter(it => it?.outcomeVerified && (it.state === "done" || it.archivedAt)
+    && !protectedIds.has(it.id) && it !== items.at(-1));
+  const openCount = items.length - settled.length;
+  if (adding && openCount > MAX_OPEN_ITEMS) {
+    throw new Error("Active Work capacity is full. Verify or consolidate outstanding goals before tracking another.");
   }
-  if (open.length >= MAX_ITEMS) {
-    let excess = open.length - MAX_ITEMS;
-    const dropped = new Set();
-    const kept = (it, i) => protectedIds.has(it?.id) || i === open.length - 1;
-    for (const pass of [false, true]) {
-      open.forEach((it, i) => {
-        if (excess > 0 && kept(it, i) === pass) { dropped.add(it); excess -= 1; }
-      });
-    }
-    return open.filter((it) => !dropped.has(it));
-  }
-  return [...settled.slice(-(MAX_ITEMS - open.length)), ...open];
+  const discard = new Set(settled.slice(0, items.length - MAX_ITEMS));
+  return items.filter(it => !discard.has(it));
 }
 
 function pendingRecheckItemIds(rechecks) {
@@ -1381,7 +1370,7 @@ export class ActiveWorkManager {
         createdAt: nowIso,
         updatedAt: nowIso
       };
-      this.state.items = capTrackedItems([...this.state.items, item], pendingRecheckItemIds(this.state.rechecks));
+      this.state.items = capTrackedItems([...this.state.items, item], pendingRecheckItemIds(this.state.rechecks), { adding: true });
     }
 
     // Mark any matching proposed project as enrolled.
@@ -2859,7 +2848,7 @@ export class ActiveWorkManager {
               const alreadyTracked = this.state.items.some(
                 (it) => it.dedupeKey === prDedupeKey || String(it.prRef ?? "").toLowerCase() === openPr.ref.toLowerCase()
               );
-              if (!alreadyTracked) {
+              if (!alreadyTracked && this.state.items.length < MAX_ITEMS) {
                 const projectForRepo = repoToProject.get(repoSlug.toLowerCase()) ?? repoSlug.split("/")[1] ?? "General";
                 const parsedUpdatedMs = parseIsoMs(openPr.updatedAt);
                 const progressIso = parsedUpdatedMs ? new Date(parsedUpdatedMs).toISOString() : nowIso;

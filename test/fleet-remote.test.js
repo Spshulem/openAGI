@@ -28,6 +28,19 @@ function fixture(t) {
   return { dir, state, runtime, remote, capability, calls };
 }
 
+test('remote tracking replies carry one fleet snapshot and one inventory, with the exact receipt', async () => {
+  const state = { questions: [], actions: [], snapshot: { threads: [] } };
+  const work = { items: [{ id: 'tw_one' }] };
+  const receipt = { item: work.items[0], created: false };
+  const capability = createFleetCapability({
+    getState: () => state, getActiveWork: () => work, trackWork: () => receipt
+  });
+  const wire = await capability.invoke('request', { method: 'POST', path: '/fleet/api/active-work', body: { goal: 'Check the preview' } });
+  assert.deepEqual(wire.response.body, receipt);
+  assert.deepEqual(wire.state, state);
+  assert.deepEqual(wire.activeWork, work);
+});
+
 test('main never invents a mode: the last one the fleet computer reported survives a restart', async t => {
   const { dir, state, runtime } = fixture(t);
   state.mode = 'auto';
