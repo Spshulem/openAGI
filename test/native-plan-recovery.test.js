@@ -79,6 +79,54 @@ test("a delayed writer cannot redirect any queued messages to another native ses
   for (const item of restored.list(id)) assert.match(item.error, /destination changed/);
 });
 
+test("deferred turns refuse a changed effective workspace directory", async t => {
+  for (const phase of ["before retry", "during preflight", "before dispatch"]) {
+    await t.test(phase, async t => {
+      const sent = [];
+      const { queue, peers, id, store, dir, router } = setup(t, {
+        sendTurn: async ({ workspace }) => { sent.push(workspace.cwd); }
+      });
+      const { workspaceId, executionBinding } = store.getChat(id);
+      const originalCwd = fs.mkdtempSync(path.join(dir, "original-"));
+      const differentCwd = fs.mkdtempSync(path.join(dir, "different-"));
+      store.upsertWorkspace({ workspaceId, cwd: originalCwd });
+      peers.set("original", true);
+      queue.enqueue(id, { requestId: "first", text: "Check this workspace" });
+      queue.enqueue(id, { requestId: "second", text: "Run its tests" });
+      await queue.drain(id);
+      assert.match(queue.list(id)[0].error, /External Claude process active/);
+
+      const changeDirectory = () => {
+        store.upsertWorkspace({ workspaceId, cwd: differentCwd });
+        assert.deepEqual(store.getChat(id).executionBinding, executionBinding);
+      };
+      peers.clear();
+      if (phase === "before retry") {
+        changeDirectory();
+      } else if (phase === "during preflight") {
+        router.readClaudeLivePeers = async () => {
+          changeDirectory();
+          return peers;
+        };
+      } else {
+        const appendEvent = store.appendEvent.bind(store);
+        store.appendEvent = async (...args) => {
+          const result = await appendEvent(...args);
+          changeDirectory();
+          return result;
+        };
+      }
+
+      await queue.drain(id);
+      assert.deepEqual(sent, []);
+      for (const item of queue.list(id)) {
+        assert.equal(item.status, "failed_recoverable");
+        assert.match(item.error, /destination changed/);
+      }
+    });
+  }
+});
+
 function claudeAuthDriver(frames = []) {
   return new ClaudeDirectDriver({
     transportFactory: async () => ({
