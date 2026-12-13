@@ -286,7 +286,7 @@ export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.h
   return status(entry.pending ? await entry.pending : entry.signedIn);
 }
 
-function codexCredentialStore(codexHome, fsImpl) {
+export function codexCredentialStore(codexHome, fsImpl = fs) {
   try {
     const config = fsImpl.readFileSync(path.join(codexHome, "config.toml"), "utf8");
     return config.match(/^\s*cli_auth_credentials_store\s*=\s*["'](keyring|auto)["']/m)?.[1] ?? "file";

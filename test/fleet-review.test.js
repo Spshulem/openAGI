@@ -460,6 +460,46 @@ function reviewRun({ codexOut = null, codexResult = OK, features = { ...OK, stdo
   return { run, codex, claudeCalls };
 }
 
+test("ChatGPT-only reviews ignore the old provider, prevent tool use and never attempt Claude", async (t) => {
+  const config = codexConfig(t, { enabled: true, provider: "claude", model: "claude-sonnet-5" });
+  const env = {
+    OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1", CODEX_CLI_MODEL: "gpt-6.2-sol",
+    HOME: config.paths.home, CODEX_LB_API_KEY: "fake-lb-key", OPENAI_API_KEY: "fake-key"
+  };
+  const auth = path.join(config.paths.codexHome, "auth.json");
+  const request = { system: "review", prompt: "Decision?", schema: {} };
+  const mock = reviewRun({ codexOut: { reviews: [] } });
+  const run = createReviewRunner({ config, env, run: mock.run });
+  for (const login of [{}, { auth_mode: "apikey", OPENAI_API_KEY: "fake" }]) {
+    fs.writeFileSync(auth, JSON.stringify(login));
+    await assert.rejects(run(request), /ChatGPT/);
+    assert.equal(mock.codex.length + mock.claudeCalls.length, 0);
+  }
+  fs.writeFileSync(auth, JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fake" } }));
+  assert.deepEqual(await run(request), { reviews: [] });
+  assert.equal(run.fallbackModel, null);
+  const [{ args, options }] = mock.codex;
+  assert.equal(options.env.CODEX_HOME, config.paths.codexHome);
+  assert.ok(args.includes("--ignore-user-config"));
+  for (const value of ['model_provider="openai"', 'forced_login_method="chatgpt"', 'features.shell_tool=false', 'mcp_servers={}', 'gpt-6.2-sol']) {
+    assert.ok(args.includes(value), value);
+  }
+  assert.equal(options.env.CODEX_LB_API_KEY, undefined);
+  assert.equal(options.env.OPENAI_API_KEY, undefined);
+  assert.equal(mock.claudeCalls.length, 0);
+  for (const failure of [
+    { codexResult: { ...OK, code: 1, stderr: "Usage limit reached" } },
+    { features: { ...OK, stdout: "shell_tool stable true" } }
+  ]) {
+    const probe = reviewRun(failure);
+    const failed = createReviewRunner({ config, env, run: probe.run });
+    await assert.rejects(failed(request), /usage limit|lockdown/i);
+    assert.equal(probe.codex.length, failure.features ? 0 : 1);
+    assert.equal(probe.claudeCalls.length, 0);
+    assert.equal(failed.lastRun, null);
+  }
+});
+
 test("the review runs on gpt-6-luna through codex-lb, tool-free, when a provider is configured", async (t) => {
   const codexOut = { reviews: [{ id: "fq_a", decision: "close", category: "stale", reason: "PR merged", title: null, options: null, duplicateOf: null }, { id: "fq_b", decision: "keep", category: "live", reason: "blocked", title: "app #7: merge?", options: ["merge now", "wait"], duplicateOf: null }] };
   const { run, codex, claudeCalls } = reviewRun({ codexOut });
