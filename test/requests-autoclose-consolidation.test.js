@@ -396,10 +396,10 @@ test("Routes share supervisor.requestsLedger, find owners of completed work, emi
 
   // An owner must remain identifiable even after they finish the work.
   const tracked = sup.activeWork.trackWork({
-    project: "Brex", goal: messages[0].content, originalAsk: messages[0].content,
+    project: "Brex", kind: "standing", goal: messages[0].content, originalAsk: messages[0].content,
     threadKey: "coding:export-worker"
   });
-  await sup.activeWork.verifyGoalProgress({ id: tracked.item.id, ownerConfirmedDone: true });
+  await sup.activeWork.actOnWork(tracked.item.id, { op: "confirm_done" });
   assert.equal(sup.getActiveWork().items.length, 0);
   const route = createFleetRoute({
     supervisor: sup,
