@@ -791,10 +791,11 @@ export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
       thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null,
       { knownRepos: allKnownRepos }
     );
+    const inherited = decision.question.prRef ?? thread?.prRefs?.[0] ?? null;
     return {
       ...decision.question,
       threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
-      prRef: explicitPrRef ?? decision.question.prRef ?? thread?.prRefs?.[0] ?? null,
+      prRef: explicitPrRef ?? (prOnlyInRecoveryContext(decision.question, inherited) ? null : inherited),
       playbook: decision.playbook
     };
   };
