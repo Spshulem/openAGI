@@ -279,6 +279,12 @@ export class RemoteFleetSupervisor {
     this.selfFixHub = dataDir ? new SelfFixHub({ runtime, store: new FleetStore({ dir: path.join(dataDir, "fleet-self-fix") }) }) : null;
     this.modeFile = dataDir ? path.join(dataDir, "fleet-remote-mode.json") : null;
     this.preferencesFile = dataDir ? path.join(dataDir, "fleet-remote-preferences.json") : null;
+    // An optional migration seed is scoped to the selected worker, never to
+    // every paired computer. Devices put their own visits ahead of this list.
+    const seed = dataDir ? readJsonFile(path.join(dataDir, "fleet-migrated-recents.json"), null) : null;
+    this.migratedRecents = seed?.nodeId === nodeId && Array.isArray(seed?.keys)
+      ? [...new Set(seed.keys.filter(k => typeof k === 'string' && /^coding:chat_[a-zA-Z0-9_-]{1,100}$/.test(k)))].slice(0, 12)
+      : [];
     // Only the fleet computer knows its mode. Until it answers, this is the
     // last mode it reported (kept across restarts), or none: never a guess.
     this.reportedMode = this.lastReportedMode();
@@ -451,6 +457,10 @@ export class RemoteFleetSupervisor {
 
   getState() {
     const state = structuredClone(this.state);
+    if (state.snapshot && this.migratedRecents.length) {
+      const visible = new Set((state.snapshot.threads ?? []).map(row => row.key));
+      state.snapshot.migratedRecents = this.migratedRecents.filter(key => visible.has(key));
+    }
     this.withoutMergedCards(state);
     if (state.freshness) {
       const unreachable = this.questionsAuthoritative === false || /unreach|offline|not connected|timed out|waiting for the fleet computer/i.test(String(state.lastError ?? '')) ? state.lastError : null;

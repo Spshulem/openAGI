@@ -28,6 +28,18 @@ function fixture(t) {
   return { dir, state, runtime, remote, capability, calls };
 }
 
+test('migrated recents never expose another worker or absent threads', t => {
+  const { dir, runtime } = fixture(t);
+  fs.writeFileSync(path.join(dir, 'fleet-migrated-recents.json'), JSON.stringify({
+    nodeId: 'selected-mac', keys: ['coding:chat_one', 'coding:chat_gone', 'coding:chat_one', 'paseo:s']
+  }));
+  for (const nodeId of ['selected-mac', 'other-mac']) {
+    const remote = new RemoteFleetSupervisor({ runtime, nodeId, dataDir: dir });
+    remote.state.snapshot = { threads: [{ key: 'coding:chat_one' }, { key: 'paseo:s' }] };
+    assert.deepEqual(remote.getState().snapshot.migratedRecents ?? [], nodeId === 'selected-mac' ? ['coding:chat_one'] : []);
+  }
+});
+
 test('remote tracking replies carry one fleet snapshot and one inventory, with the exact receipt', async () => {
   const state = { questions: [], actions: [], snapshot: { threads: [] } };
   const work = { items: [{ id: 'tw_one' }] };
