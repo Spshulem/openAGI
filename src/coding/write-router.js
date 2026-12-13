@@ -13,15 +13,24 @@ import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./
 import { provenanceKey } from "./store.js";
 import { sourceTurn } from "./source-turn.js";
 
-function directTarget(chat) {
-  const binding = chat?.executionBinding;
-  return createHash("sha256").update(JSON.stringify([chat?.workspaceId, chat?.executionState,
-    binding?.runner, binding?.hostNodeId ?? chat?.hostNodeId, chat?.provider, binding?.provider,
-    binding?.nativeSessionId ?? chat?.metadata?.nativeSessionId ?? binding?.externalRef, binding?.cwd])).digest("hex");
+function workspaceForChat(store, chat) {
+  return chat?.workspaceId
+    ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
+    : null;
 }
 
-function assertDeferredTarget(chat, expected) {
-  if (expected && (expected !== directTarget(chat) || chat?.archivedAt || chat?.status === "closed")) {
+function directTarget(chat, workspace) {
+  const binding = chat?.executionBinding;
+  // The runner prefers the workspace directory, which can change without
+  // changing either the workspace ID or the binding.
+  const cwd = workspace?.cwd ?? binding?.cwd;
+  return createHash("sha256").update(JSON.stringify([chat?.workspaceId, chat?.executionState,
+    binding?.runner, binding?.hostNodeId ?? chat?.hostNodeId, chat?.provider, binding?.provider,
+    binding?.nativeSessionId ?? chat?.metadata?.nativeSessionId ?? binding?.externalRef, binding?.cwd, cwd])).digest("hex");
+}
+
+function assertDeferredTarget(chat, workspace, expected) {
+  if (expected && (expected !== directTarget(chat, workspace) || chat?.archivedAt || chat?.status === "closed")) {
     throw new WriteRouteRefusedError("target_changed", "The destination changed while queued. Review this message before sending.");
   }
 }
@@ -90,7 +99,9 @@ export class CodingWriteRouter {
     return true;
   }
 
-  async preflight(chat) {
+  async preflight(chat, { deferredTarget = null } = {}) {
+    const workspace = workspaceForChat(this.store, chat);
+    assertDeferredTarget(chat, workspace, deferredTarget);
     checkExternalTurn(chat);
     if (!chat) {
       throw new WriteRouteRefusedError("chat_not_found", "Chat not found.", { status: 404 });
@@ -114,10 +125,6 @@ export class CodingWriteRouter {
 
     const runnerKey = String(chat.executionBinding?.runner ?? chat.provider ?? "").toLowerCase();
     const externalRef = chat.executionBinding?.externalRef ?? null;
-    const workspace = chat.workspaceId
-      ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
-      : null;
-
     if (runnerKey === "codex") {
       const locks = await this.readCodexWriterLocks(hostNodeId);
       if (locks instanceof Set ? locks.has(externalRef) : Boolean(locks?.[externalRef])) {
@@ -153,7 +160,7 @@ export class CodingWriteRouter {
       if (nativeId && directProvider !== "claude") {
         const locks = await this.readCodexWriterLocks(hostNodeId);
         if (locks instanceof Set ? locks.has(nativeId) : Boolean(locks?.[nativeId])) {
-          throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; waiting for this writer to finish.", { retryable: true, detail: { target: directTarget(chat) } });
+          throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; waiting for this writer to finish.", { retryable: true, detail: { target: directTarget(chat, workspace) } });
         }
       }
       if (nativeId && directProvider === "claude") {
@@ -162,7 +169,7 @@ export class CodingWriteRouter {
           ? peers.has(nativeId)
           : (peers instanceof Set ? peers.has(nativeId) : Boolean(peers?.[nativeId]));
         if (peerActive) {
-          throw new WriteRouteRefusedError("writer_locked", "External Claude process active on native session; waiting for this writer to finish.", { retryable: true, detail: { target: directTarget(chat) } });
+          throw new WriteRouteRefusedError("writer_locked", "External Claude process active on native session; waiting for this writer to finish.", { retryable: true, detail: { target: directTarget(chat, workspace) } });
         }
       }
     }
@@ -205,9 +212,13 @@ export class CodingWriteRouter {
   }
 
   async _executeTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null, deferredTarget = null } = {}) {
+    const revalidateDeferredTarget = (currentChat) => {
+      if (!deferredTarget) return;
+      const latest = currentChat === undefined ? this.store.getChat(chatId) : currentChat;
+      assertDeferredTarget(latest, workspaceForChat(this.store, latest), deferredTarget);
+    };
     let chat = this.store.getChat(chatId);
-    assertDeferredTarget(chat, deferredTarget);
-    let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
+    let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat, { deferredTarget });
 
     const lease = this.leaseManager.acquire({
       chatId,
@@ -268,7 +279,7 @@ export class CodingWriteRouter {
       // Revalidate binding AFTER acquiring write authority so a failover that
       // completed during async preflight never dispatches to a parked predecessor.
       const freshChat = this.store.getChat(chatId);
-      assertDeferredTarget(freshChat, deferredTarget);
+      revalidateDeferredTarget(freshChat);
       if (!freshChat) {
         throw new WriteRouteRefusedError("chat_not_found", `Unknown chatId: ${chatId}`, { status: 404 });
       }
@@ -277,7 +288,7 @@ export class CodingWriteRouter {
         || freshChat.workspaceId !== chat.workspaceId;
       if (bindingChanged) {
         chat = freshChat;
-        ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
+        ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat, { deferredTarget }));
       }
       checkExternalTurn(freshChat);
       let userProviderNorm = String(
@@ -307,6 +318,9 @@ export class CodingWriteRouter {
       }
       if (leaseLostError) throw leaseLostError;
       this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+      // Workspace edits don't need the writer lease and could have landed while
+      // the user event was written. Check once more before starting the runner.
+      revalidateDeferredTarget();
 
       const deltaRedactor = new StreamingSecretRedactor();
       let lastDeltaShape = "string";
