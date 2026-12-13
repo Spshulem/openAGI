@@ -417,6 +417,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const companionRoutes = createCompanionRoutes({ runtime, dataDir, getChannels: () => channels, env: options.companionEnv,
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
+  // A transcript poll must never replace the node's normal control poll or
+  // consume a queued write. Both channels use the same enrolled identity.
+  const historyBroker = new NodeControlBroker({ onlineMs: 30_000 });
   const localIdentity = readOrCreateIdentity(dataDir);
   const lazyCodingStore = new Proxy({}, {
     get(_target, prop) {
@@ -562,6 +565,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     async refresh() {
       localCapabilityCache = await localNodeCapabilities().catch(() => []);
       return this.list();
+    },
+    readHistory(nodeId, payload) {
+      return historyBroker.dispatch(nodeId, "coding-history", "page", payload, { timeoutMs: 3500 });
     },
     async dispatch(nodeId, capability, operation, payload, opts) {
       if (nodeId === localIdentity.nodeId) {
@@ -1551,6 +1557,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const method = req.method;
       const nodeScopedRoute = method === "POST" && [
         "/nodes/heartbeat", "/nodes/control/poll", "/nodes/control/result", "/nodes/revoke",
+        "/nodes/history/poll", "/nodes/history/result",
         "/nodes/capture-memory", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"
       ].includes(pathname)
         || isNodeReconnectRequestRoute(method, pathname)
@@ -2106,6 +2113,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 404, { error: "unknown node" });
         }
         nodeControlBroker.removeNode(nodeId, "node credential was revoked by the main owner");
+        historyBroker.removeNode(nodeId, "node credential was revoked by the main owner");
         nodeRegistry.revoke(nodeId);
         forgetMobilePush(nodeId, { endActivity: true });
         g2Requests?.sweep();
@@ -2483,12 +2491,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 403, { error: "nodeId does not match scoped credential" });
         }
         nodeControlBroker.removeNode(requestNodeId, "node credential was revoked");
+        historyBroker.removeNode(requestNodeId, "node credential was revoked");
         nodeRegistry.revoke(requestNodeId);
         forgetMobilePush(requestNodeId);
         g2Requests?.sweep();
         return sendJson(res, 200, { ok: true, revoked: true });
       }
-      if (method === "POST" && pathname === "/nodes/control/poll") {
+      if (method === "POST" && (pathname === "/nodes/control/poll" || pathname === "/nodes/history/poll")) {
         const body = await readJsonLimited(req, 128 * 1024);
         if (typeof body.nodeId !== "string" || !body.nodeId) {
           return sendJson(res, 400, { error: "nodeId is required" });
@@ -2501,15 +2510,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: "node must heartbeat before polling for control work" });
         }
         const timeoutMs = Math.max(1, Math.min(25_000, Number(body.timeoutMs) || 20_000));
-        const pollPromise = nodeControlBroker.poll(body.nodeId, body.capabilities, {
+        const historyOnly = pathname === "/nodes/history/poll";
+        const pollPromise = (historyOnly ? historyBroker : nodeControlBroker).poll(body.nodeId, body.capabilities, {
           timeoutMs,
           revocationsOnly: body.revocationsOnly === true
         });
-        codingChatQueue?.notifyHostOnline?.(body.nodeId);
+        if (!historyOnly) codingChatQueue?.notifyHostOnline?.(body.nodeId);
         const command = await pollPromise;
         return sendJson(res, 200, { command });
       }
-      if (method === "POST" && pathname === "/nodes/control/result") {
+      if (method === "POST" && (pathname === "/nodes/control/result" || pathname === "/nodes/history/result")) {
         const body = await readJsonLimited(req, MAX_NODE_RESULT_BYTES);
         if (typeof body.nodeId !== "string" || typeof body.commandId !== "string") {
           return sendJson(res, 400, { error: "nodeId and commandId are required" });
@@ -2517,7 +2527,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (body.nodeId !== requestNodeId) {
           return sendJson(res, 403, { error: "nodeId does not match scoped credential" });
         }
-        const accepted = nodeControlBroker.deliver(body.nodeId, body.commandId, {
+        const accepted = (pathname === "/nodes/history/result" ? historyBroker : nodeControlBroker).deliver(body.nodeId, body.commandId, {
           result: body.result,
           error: typeof body.error === "string" ? body.error.slice(0, 500) : null
         });
@@ -6146,6 +6156,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           .catch(() => {})
           .finally(() => {
             nodeControlBroker.close();
+            historyBroker.close();
             server.close((error) => (error ? reject(error) : resolve()));
           });
       });
