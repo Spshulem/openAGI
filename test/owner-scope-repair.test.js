@@ -161,3 +161,56 @@ test("full owner history releases provisional restrictions after explicit lifts"
   assert.equal(repaired.prodDeployAuthorized, false);
   assert.equal(deriveGoalContract(thread, { existingContract: provisionalWithLegacyHold }).skipTests, true);
 });
+
+test("verified history rebinds a provisional contract to a replacement outside the tail", async t => {
+  const checkout = "Implement the checkout feature.";
+  const database = "Fix the database connection leak.";
+  for (const [name, replacement, laterTurns] of [
+    ["the latest verified replacement wins", database, []],
+    ["post-replacement stops still apply", database, ["Stop. Do not continue."]],
+    ["recovered replacements do not restore deployment consent", "Fix the database connection leak and deploy to production now.", []]
+  ]) {
+    await t.test(name, async t => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scope-replacement-"));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const rows = [checkout, "New task: Update the onboarding docs.", `New task: ${replacement}`, ...laterTurns,
+        ...Array(40).fill("[OpenAGI supervisor] continue"), "Thanks"];
+      const chat = { chatId: "replacement", executionState: "direct_owned", lastSeq: rows.length };
+      const store = Object.create(CodingStore.prototype);
+      store.chatsDir = dir;
+      store.getChat = () => chat;
+      store.listAllChats = () => [chat];
+      fs.mkdirSync(path.join(dir, chat.chatId));
+      fs.writeFileSync(path.join(dir, chat.chatId, "events.jsonl"), rows.map((text, i) =>
+        JSON.stringify({ seq: i + 1, type: "message", role: "user", text, ts: new Date(10000 + i).toISOString() }) + "\n").join(""));
+
+      const [thread] = listCodingFleetThreads(store);
+      const provisional = deriveGoalContract(thread);
+      assert.equal(provisional.ownerHistoryUnverified, true);
+      assert.equal(provisional.goal, checkout);
+      assert.equal(provisional.autoContinue, false);
+      assert.deepEqual(thread.meta.ownerScopeTurns.map(turn => turn.text), ["Thanks"]);
+      const provisionalWithLegacyStop = deriveGoalContract(thread, {
+        existingContract: { goal: "[OpenAGI supervisor] continue", ownerStoppedContinuation: true }
+      });
+
+      assert.equal(await recoverOwnerHistory(store, thread), true);
+      const repaired = deriveGoalContract(thread, { existingContract: provisional });
+      assert.equal(repaired.goal, replacement);
+      assert.equal(repaired.goalUpdatedAt, thread.meta.ownerScopeTurns[2].at);
+      assert.equal(repaired.ownerHistoryUnverified, undefined);
+      assert.equal(repaired.autoContinue, laterTurns.length === 0);
+      assert.equal(repaired.deployAuthorized, false);
+      assert.equal(repaired.prodDeployAuthorized, false);
+      const legacyStopped = deriveGoalContract(thread, { existingContract: provisionalWithLegacyStop });
+      assert.equal(legacyStopped.goal, replacement);
+      assert.equal(legacyStopped.autoContinue, false);
+
+      const [tail] = listCodingFleetThreads(store);
+      const next = deriveGoalContract(tail, { existingContract: repaired });
+      assert.equal(next.goal, replacement);
+      assert.equal(next.autoContinue, repaired.autoContinue);
+      assert.equal(next.deployAuthorized, false);
+    });
+  }
+});

@@ -1954,22 +1954,25 @@ export function deriveGoalContract(
   const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
   const ownerTurns = collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs);
   const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
+  const verifiedProvisionalRepair = existingContract?.ownerHistoryUnverified === true
+    && thread?.meta?.ownerHistoryRecovered === true;
 
   // Detect explicit owner task replacements (or a fresh substantive owner
   // request after an untracked session already reached `verified_done`) by
   // inspecting only unprocessed owner turns when an existing contract is
-  // already persisted, so historical replacement turns in `meta.conversation`
-  // never suppress post-completion rebinding or resurrect old goals.
+  // already persisted. A provisional cursor cannot cover the missing history;
+  // when that history is verified, rebuild the explicit replacement boundary
+  // from all owner turns.
   let replacementTurn = null;
   if (!activeGoal?.goal) {
     const candidateTurns = existingContract
       ? selectUnprocessedOwnerTurns(ownerTurns, existingContract)
       : ownerTurns;
-    for (const turn of candidateTurns) {
+    for (const turn of verifiedProvisionalRepair ? ownerTurns : candidateTurns) {
       const repGoal = extractExplicitTaskReplacement(turn.text);
       if (!repGoal) continue;
       if (
-        existingContract
+        existingContract && !verifiedProvisionalRepair
         && (
           (existingContract.lastReplacementTurnKey && existingContract.lastReplacementTurnKey === turn.key)
           || (existingContract.goalDigest && goalDigestForText(repGoal) === existingContract.goalDigest)
@@ -2027,6 +2030,7 @@ export function deriveGoalContract(
     replacementTurn
     && (
       !existingContract
+      || verifiedProvisionalRepair
       || existingContract.goalDigest !== goalDigest
       || (existingContract.lastReplacementTurnKey && existingContract.lastReplacementTurnKey !== replacementTurn.turn.key)
       || (!existingContract.lastReplacementTurnKey && existingContract.goalDigest !== goalDigest)
@@ -2157,8 +2161,6 @@ export function deriveGoalContract(
   // conversation history or arriving across multiple turns between scans)
   // remain effective until explicitly lifted. Session titles are never used
   // for deployment authorization.
-  const verifiedProvisionalRepair = existingContract?.ownerHistoryUnverified === true
-    && thread?.meta?.ownerHistoryRecovered === true;
   const resetScope = !existingContract || goalChanged || verifiedProvisionalRepair;
   const prevDeployApprovedMs = !goalChanged && existingContract?.deployApprovedAt
     ? (Date.parse(existingContract.deployApprovedAt) || 0)
@@ -2212,13 +2214,17 @@ export function deriveGoalContract(
   // them separate from provisional flags derived from an incomplete history
   // so verified replay can honor the owner's intervening scope changes.
   const retainedScopeHolds = {};
-  if ((repairing || thread?.meta?.ownerHistoryRecovered || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn) {
+  if (verifiedProvisionalRepair || (
+    (repairing || thread?.meta?.ownerHistoryRecovered || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn
+  )) {
     const priorHolds = existingContract?.ownerHistoryUnverified
       ? existingContract.retainedScopeHolds
       : existingContract;
     for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "reportOnly", "stagingOnlyNarrowed", "deployRevoked", "prodDeployRevoked"]) {
       if (priorHolds?.[flag]) retainedScopeHolds[flag] = scopeState[flag] = true;
     }
+    // A recovered replacement identifies the task. Replay does not grant
+    // fresh deployment approval.
     scopeState.deployAuthorized = false;
     scopeState.prodDeployAuthorized = false;
   }
