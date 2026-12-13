@@ -13,6 +13,28 @@ It does not wrap the web dashboard.
 | **Model picker** | Supervisor model: `gpt-6.2-sol`, `claude-sonnet-5-5` or `claude-opus-5-5`. Reasoning effort (default **medium**) applies to new agent sessions. | `GET/POST /settings/models`, `POST /fleet/api/sessions/start` |
 | **Live updates** | The `/events` stream refreshes panes immediately. A 10 s poll is the fallback. | `GET /events` |
 
+## Install or upgrade
+
+On a release that includes the native client, download [`OpenAGI-Setup-x64.exe`](https://github.com/Spshulem/openAGI/releases/latest/download/OpenAGI-Setup-x64.exe)
+and its [SHA-256 file](https://github.com/Spshulem/openAGI/releases/latest/download/OpenAGI-Setup-x64.exe.sha256)
+from the same [release](https://github.com/Spshulem/openAGI/releases). The installer
+installs OpenAGI for the current Windows user and adds it to the Start menu. It
+requires no administrator access or separate .NET installation.
+
+To verify the download from PowerShell in the download directory:
+
+```powershell
+$installer = '.\OpenAGI-Setup-x64.exe'
+$expected = ((Get-Content "$installer.sha256" -Raw).Trim() -split '\s+', 2)[0]
+(Get-FileHash $installer -Algorithm SHA256).Hash -eq $expected
+(Get-AuthenticodeSignature $installer).Status
+```
+
+Expect `True` and `Valid`. For a version-specific download, open that release
+and use the installer and checksum listed there. To upgrade, close the app and
+run the newer release's installer. It reuses the installation directory and
+leaves the Hub connection and separate runtime data intact.
+
 ## Connecting
 
 * **OpenAGI on this PC.** Run the portable runtime (`Start-OpenAGI.cmd`). The app
@@ -58,16 +80,28 @@ OpenAGI.exe --self-test --self-test-output=selftest.json
 
 ## CI
 
-The [`windows-native.yml`](../.github/workflows/windows-native.yml) workflow runs on
-every PR that touches `windows/`:
+The [Windows workflow](../.github/workflows/windows-native.yml) runs Core tests
+on Linux and Windows, publishes the self-contained app, smoke-launches WinUI,
+and tests the installer from a path with spaces. The installer test installs
+an older fixture, verifies that the current installer upgrades it in place,
+launches the installed app, and verifies uninstall. Pull requests and main
+builds upload unsigned artifacts for testing.
 
-1. Core tests on `ubuntu-latest` and on `windows-latest`.
-2. `dotnet publish` of the self-contained x64 WinUI app.
-3. `OpenAGI.exe --self-test` on the runner: the real XAML, view models and
-   `HubClient`, run against canned Hub responses.
-4. The Inno Setup installer (`OpenAGI-Windows-Setup-<version>-x64.exe`) and a
-   portable ZIP, uploaded as workflow artifacts.
+A matching `vX.Y.Z` tag on main, with the version taken from `package.json`,
+can publish a Windows installer. A separate job in the protected
+`windows-release` GitHub environment signs and verifies the app, installer,
+and uninstaller with trusted timestamped Authenticode signatures. It repeats
+the upgrade and launch checks against the signed installer. The publish job
+then attaches `OpenAGI-Setup-x64.exe` and `OpenAGI-Setup-x64.exe.sha256` to
+the existing matching GitHub Release. The checksum is generated after
+signing. Signing or smoke-test failure prevents publication.
 
-Not done yet: code signing (the installer is unsigned, so SmartScreen will warn),
-auto-update, Windows capture/computer-use adapters, image attachments, and release
-publishing. The browser/CLI runtime ZIP (`OpenAGI-Windows-x64.zip`) is unchanged.
+Release maintainers must configure `WINDOWS_SIGNING_PFX_BASE64` and
+`WINDOWS_SIGNING_PFX_PASSWORD` as signing secrets and
+`WINDOWS_SIGNING_CERT_THUMBPRINT` as an environment variable. Restrict the
+environment to release tags. To run again after the release exists, dispatch
+the workflow from that tag with **publish** enabled.
+
+Updates are installed manually. Windows capture/computer-use adapters and
+image attachments are outside this client. The browser/CLI runtime ZIP
+(`OpenAGI-Windows-x64.zip`) is a separate download.
