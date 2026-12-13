@@ -24,8 +24,10 @@ struct ConversationLayout: Layout {
         let historyHeight = regions.historyHeight ?? max(0, bounds.height - inputHeight)
         subviews[0].place(at: CGPoint(x: bounds.minX + regions.history.minX, y: bounds.minY + regions.history.minY), anchor: .topLeading,
                           proposal: .init(width: regions.history.width, height: historyHeight))
+        // A view can exceed its proposed height, particularly when a card
+        // expands in landscape. Anchor its actual bottom above the tab bar.
         subviews[1].place(at: CGPoint(x: bounds.minX + regions.input.minX,
-                                     y: bounds.minY + regions.input.maxY - inputHeight), anchor: .topLeading,
+                                     y: bounds.minY + regions.input.maxY), anchor: .bottomLeading,
                           proposal: .init(width: regions.input.width, height: inputHeight))
     }
 }

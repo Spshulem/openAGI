@@ -858,9 +858,12 @@ struct SupervisorView: View {
                 scrollToMessageID: selectedMessage ?? externalScrollToMessageID,
                 placeholder: focusedPlaceholder,
                 emptyDetail: "One OpenAGI supervisor across your coding agents. Review decisions, route a bug, or ask about any repo.",
-                topAccessory: { focused in AnyView(topBannerStack(composerFocused: focused)) },
+                topAccessory: { focused, pane in
+                    AnyView(topBannerStack(composerFocused: focused, shortAndWide: pane.width >= 580 && pane.height < 460))
+                },
                 hostShowsUnreachable: activeBanners.contains(.unreachable),
-                composerAccessory: { focused in AnyView(deckAccessory(composerFocused: focused)) },
+                composerAccessory: { focused, pulse in AnyView(deckAccessory(composerFocused: focused, pulse: pulse)) },
+                composerSettings: AnyView(supervisorComposerSettings),
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
                     onExternalScrollConsumed()
@@ -1574,8 +1577,12 @@ struct SupervisorView: View {
     }
 
     @ViewBuilder
-    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false, shortAndWide: Bool = false) -> some View {
+        // On a short landscape or tabletop pane, put routine status beside
+        // the channels. Urgent banners and expanded details keep the full width.
+        let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
+        let sharedRail = shortAndWide && showsHorizontalChannelRail && !showsAllBanners && activeBanners.first == .autonomy
+        VStack(alignment: .leading, spacing: showsAllBanners ? 6 : 0) {
             if !composerFocused, !compactForNeedsYou, showsBanner(.catchUp), let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt {
                 HStack(spacing: 6) {
                     Button { showingCatchUp = true } label: {
@@ -1726,7 +1733,7 @@ struct SupervisorView: View {
                         .padding(.horizontal, Theme.gutter)
                         .padding(.top, 6)
                 }
-                if !composerFocused, !compactForNeedsYou, showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
+                if !composerFocused, !compactForNeedsYou, !sharedRail, showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
                     autonomyBanner(line: autonomyLine, autonomy: state.autonomy)
                 }
                 if !composerFocused, !compactForNeedsYou, showsBanner(.catchUpSummary), let catchUp = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1775,34 +1782,25 @@ struct SupervisorView: View {
                 .padding(.horizontal, Theme.gutter)
                 .padding(.vertical, 4)
             }
-            if !composerFocused, !compactForNeedsYou, activeBanners.count > 1 {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(showsAllBanners ? "Show less" : "\(activeBanners.count - 1) more · Details")
-                        Image(systemName: showsAllBanners ? "chevron.up" : "chevron.down")
-                    }
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
-                    .frame(minHeight: 28)
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, Theme.gutter)
-                .accessibilityIdentifier("supervisor-banner-details")
+            if !composerFocused, !compactForNeedsYou, activeBanners.count > 1,
+               showsAllBanners || activeBanners.first != .autonomy {
+                bannerDetailsButton.padding(.horizontal, Theme.gutter)
             }
             // On regular-width iPad split views, the Workspace sidebar already shows all
             // channels and projects, so hide the duplicate horizontal chip rail to keep
             // the Supervisor chat uncluttered.
-            let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
             if !composerFocused, showsHorizontalChannelRail, (state != nil || modelSettings != nil) {
                 VStack(alignment: .leading, spacing: 4) {
                     SafeAreaChipRow {
+                    if sharedRail, let line = SupervisorFormat.autonomyLine(state?.autonomy) {
+                        autonomyBanner(line: line, autonomy: state?.autonomy).frame(width: 348)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             if let checkLabel = SupervisorQuietCheckFormatter.badge(nextCheckDate: state?.nextTickAt) {
-                                BoardQuietCheckPill(label: checkLabel)
+                                BoardQuietCheckPill(label: checkLabel.replacingOccurrences(of: "Next quiet check in ", with: ""))
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(checkLabel)
                             }
 
                             let isGeneral = model.workspaceChannel == .general
@@ -2103,17 +2101,38 @@ struct SupervisorView: View {
         }
     }
 
+    private var bannerDetailsButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Text(showsAllBanners ? "Show less" : "\(activeBanners.count - 1) more")
+                Image(systemName: showsAllBanners ? "chevron.up" : "chevron.down")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Theme.muted)
+            .frame(minWidth: 44, minHeight: 44)
+            .fixedSize()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(showsAllBanners ? "Show less" : "Details: \(activeBanners.count - 1) more")
+        .accessibilityIdentifier("supervisor-banner-details")
+    }
+
     private func autonomyBanner(line: String, autonomy: SupervisorAutonomy?) -> some View {
         let latestVetoable = autonomy?.recentActions.first(where: { $0.canVeto && !$0.vetoed })
-        return HStack(spacing: 8) {
+        let inlineDetails = !showsAllBanners && activeBanners.count > 1
+        return HStack(spacing: 6) {
             Image(systemName: "bolt.fill")
                 .font(.caption)
                 .foregroundStyle(Theme.live)
-            Text(line)
-                .font(Theme.Typography.caption)
+            Text(inlineDetails ? "\(autonomy?.handledCount ?? 0) handled" : line)
+                .font(.caption)
                 .foregroundStyle(Theme.ink)
-                .lineLimit(1)
-            Spacer(minLength: 4)
+                .lineLimit(showsAllBanners ? nil : 1)
+                .accessibilityLabel(line)
+            Spacer(minLength: 0)
             if let latest = latestVetoable {
                 let sliceTitle = latest.sliceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
                 Button(sliceTitle?.isEmpty == false ? "Undo \(sliceTitle!)" : "Undo auto") {
@@ -2122,14 +2141,17 @@ struct SupervisorView: View {
                                                 vetoSlice: latest.slice, vetoActionID: latest.id)
                     }
                 }
-                .font(Theme.Typography.caption.weight(.semibold))
+                .font(.caption.weight(.semibold))
+                .lineLimit(inlineDetails ? 1 : 2)
+                .frame(minWidth: 44, minHeight: 44)
                 .foregroundStyle(Theme.alert)
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("supervisor-autonomy-veto")
             }
+            if inlineDetails { bannerDetailsButton }
         }
         .padding(.horizontal, Theme.gutter)
-        .padding(.vertical, 6)
+        .frame(minHeight: 36)
         .background(Theme.surface.opacity(0.85))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-autonomy-banner")
@@ -2138,8 +2160,9 @@ struct SupervisorView: View {
     // MARK: - Pinned Decision Card Deck Above Composer
 
     @ViewBuilder
-    private func deckAccessory(composerFocused: Bool) -> some View {
-        VStack(spacing: 6) {
+    private func deckAccessory(composerFocused: Bool, pulse: SupervisorChatPulseBar?) -> some View {
+        let collapsed = !composerFocused && !isDeckExpanded && currentCard != nil
+        VStack(spacing: 3) {
             if showingQuickTaskBar && !composerFocused {
                 quickTaskComposerBar
                     .padding(.horizontal, 12)
@@ -2185,11 +2208,12 @@ struct SupervisorView: View {
                     .padding(.horizontal, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
-                    collapsedDeckBar(card: card, count: displayedCards.count)
-                        .padding(.horizontal, 12)
+                    collapsedDeckBar(card: card, count: displayedCards.count, pulse: pulse)
+                        .padding(.horizontal, 8)
                 }
             }
-            HStack(spacing: 6) {
+            if !collapsed { pulse }
+            if recipient.kind != .general || droppedCardTitle != nil {
                 SupervisorRecipientLine(
                     recipient: recipient,
                     droppedTitle: droppedCardTitle,
@@ -2201,64 +2225,73 @@ struct SupervisorView: View {
                     onDismissDropped: { deckFocus.acknowledgeDropped() }
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                supervisorModelComposerPill
-                supervisorEffortComposerPill
-                supervisorDispatchModePill
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
+            if conversation.isReadOnly {
+                supervisorComposerSettings.frame(maxWidth: 280)
+            }
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
     }
 
-    private var supervisorModelComposerPill: some View {
-        Menu {
-            modelMenuItems
-        } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(modelActiveLabel)
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(Theme.ink)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 4)
-            .background(Theme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Model: \(modelActiveLabel)")
-        .accessibilityIdentifier("supervisor-composer-model-pill")
-    }
-
-    private var supervisorEffortComposerPill: some View {
-        let hasOverride = model.supervisorReasoningEffort?.effort != nil
-        return Menu {
-            reasoningEffortMenuItems
-        } label: {
-            HStack(spacing: 3.5) {
-                Text("🧠")
-                    .font(.system(size: 10.5))
-                Text(reasoningEffortActiveLabel)
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(hasOverride ? Theme.live : Theme.muted)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 4)
-            .background(Theme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(hasOverride ? Theme.live.opacity(0.45) : Theme.edge, lineWidth: Theme.hairlineWidth))
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Reasoning effort: \(reasoningEffortActiveLabel)")
-        .accessibilityIdentifier("supervisor-composer-effort-pill")
-    }
-
-    private var supervisorDispatchModePill: some View {
+    // Three independent menus share the existing composer controls. Below
+    // three hit targets (e.g. a narrow split pane) keep all three in one menu.
+    private var supervisorComposerSettings: some View {
         let isParallel = supervisorDispatchMode != "queue"
-        return Menu {
+        let mode = isParallel ? "Parallel" : "Queue"
+        let modelLabel = modelActiveLabel
+        let effort = reasoningEffortActiveLabel
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                Menu { modelMenuItems } label: {
+                    settingLabel(modelLabel, short: modelLabel == "Codex plan" ? "Codex" : nil, icon: "cpu")
+                }
+                .accessibilityLabel("Model: \(modelLabel)")
+                .accessibilityIdentifier("supervisor-composer-model-pill")
+                Divider().frame(height: 14)
+                Menu { reasoningEffortMenuItems } label: {
+                    settingLabel(effort, icon: "brain", active: model.supervisorReasoningEffort?.effort != nil)
+                }
+                .accessibilityLabel("Reasoning effort: \(effort)")
+                .accessibilityIdentifier("supervisor-composer-effort-pill")
+                Divider().frame(height: 14)
+                Menu { dispatchModeItems } label: {
+                    settingLabel(mode, short: mode, icon: isParallel ? "arrow.triangle.branch" : "clock", active: true)
+                }
+                .accessibilityLabel(isParallel ? "Dispatch mode: Parallel (default)" : "Dispatch mode: Queue")
+                .accessibilityIdentifier("supervisor-dispatch-mode")
+            }
+            .frame(minWidth: 134, idealWidth: 134, maxWidth: .infinity)
+            .background { Capsule().fill(Theme.surfaceFill).frame(height: 28) }
+            Menu {
+                Menu("Model: \(modelLabel)") { modelMenuItems }
+                Menu("Reasoning: \(effort)") { reasoningEffortMenuItems }
+                Menu("Dispatch: \(mode)") { dispatchModeItems }
+            } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(.rect)
+            }
+            .accessibilityLabel("Model: \(modelLabel), reasoning: \(effort), dispatch: \(mode)")
+            .accessibilityIdentifier("supervisor-composer-settings")
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func settingLabel(_ text: String, short: String? = nil, icon: String, active: Bool = false) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Text(text).fixedSize()
+            if let short { Text(short).dynamicTypeSize(...DynamicTypeSize.large).fixedSize() }
+            Image(systemName: icon).font(.footnote.weight(.semibold))
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(active ? Theme.live : Theme.ink)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+        .contentShape(.rect)
+    }
+
+    @ViewBuilder
+    private var dispatchModeItems: some View {
+        let isParallel = supervisorDispatchMode != "queue"
+        Group {
             Button {
                 supervisorDispatchMode = "parallel"
                 BusySendBehavior.sendNow.store()
@@ -2279,82 +2312,68 @@ struct SupervisorView: View {
                     Text("Queue")
                 }
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isParallel ? "arrow.triangle.branch" : "clock")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(isParallel ? "Parallel" : "Queue")
-                    .font(.caption2.weight(.semibold))
-            }
-            .foregroundStyle(isParallel ? Theme.live : Theme.muted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Theme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
         }
-        .accessibilityLabel(isParallel ? "Dispatch mode: Parallel (default)" : "Dispatch mode: Queue")
-        .accessibilityIdentifier("supervisor-dispatch-mode")
     }
 
-    private func collapsedDeckBar(card: SupervisorCard, count: Int) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(card.risky || card.kind == "ci_failed" ? Theme.caution : Theme.live)
-                .frame(width: 8, height: 8)
-            Text("\(count) waiting")
-                .font(Theme.Typography.caption.weight(.bold))
-                .foregroundStyle(Theme.ink)
-                .fixedSize()
-            VStack(alignment: .leading, spacing: 1) {
-                Text(card.decisionHeadline ?? card.headline)
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
-                if let fact = card.decisionFact?.trimmingCharacters(in: .whitespacesAndNewlines), !fact.isEmpty {
-                    Text(fact)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                }
-                if !card.remainingItemIds.isEmpty {
-                    Text("More owner questions remain")
-                        .font(.caption)
-                        .foregroundStyle(Theme.live)
-                        .lineLimit(1)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer(minLength: 4)
+    private func collapsedDeckBar(card: SupervisorCard, count: Int, pulse: SupervisorChatPulseBar?) -> some View {
+        let headline = card.decisionHeadline ?? card.headline
+        return HStack(spacing: 4) {
             Button {
                 withAnimation(.spring(duration: 0.22)) {
                     isDeckExpanded = true
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Text("Review")
-                    Image(systemName: "chevron.up")
-                        .font(.caption.weight(.semibold))
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(card.risky || card.kind == "ci_failed" ? Theme.caution : Theme.live)
+                        .frame(width: 7, height: 7)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Text("\(count) waiting").fixedSize()
+                            Text(headline).foregroundStyle(Theme.muted).lineLimit(1)
+                                .frame(minWidth: 96, idealWidth: 96, maxWidth: .infinity, alignment: .leading)
+                        }
+                        Text("\(count) waiting").fixedSize()
+                        Text("\(count) waiting").dynamicTypeSize(...DynamicTypeSize.large).fixedSize()
+                        Text("\(count)").monospacedDigit()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 3) {
+                        Text("Review")
+                        Image(systemName: "chevron.up").font(.caption2.bold())
+                    }
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .background(Theme.ink, in: Capsule())
+                    .fixedSize()
                 }
-                .font(Theme.Typography.caption.weight(.semibold))
-                .foregroundStyle(Color(uiColor: .systemBackground))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Theme.ink, in: Capsule())
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+                .frame(minHeight: 44)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Review \(count) waiting decisions. \(headline)")
+            .accessibilityHint(card.decisionFact ?? "Show decision details")
             .accessibilityIdentifier("supervisor-expand-deck")
 
             if count > 1 {
-                Button("All") {
+                Button {
                     model.workspaceChannel = .needsYou
+                } label: {
+                    Text("All").frame(minWidth: 44, minHeight: 44).contentShape(.rect)
                 }
-                .font(Theme.Typography.caption.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.live)
                 .buttonStyle(.plain)
+                .accessibilityLabel("All decisions")
+                .accessibilityIdentifier("supervisor-all-decisions")
             }
+            if let pulse { pulse.compact }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .padding(.leading, 11)
+        .padding(.trailing, 6)
         .frame(maxWidth: 720)
         .background(Theme.surface, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))

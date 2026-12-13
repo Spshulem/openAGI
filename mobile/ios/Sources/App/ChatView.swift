@@ -193,11 +193,12 @@ struct ChatConversationView: View {
     var starters: [String] = []
     var placeholder = "Message OpenAGI"
     var emptyDetail = "OpenAGI reads this the same way it reads everything else you tell it."
-    var topAccessory: ((Bool) -> AnyView)? = nil
+    var topAccessory: ((Bool, CGSize) -> AnyView)? = nil
     // The host (the Supervisor) already says OpenAGI can't be reached in its
     // own banner: the chat doesn't say it a second time.
     var hostShowsUnreachable = false
-    var composerAccessory: ((Bool) -> AnyView)? = nil
+    var composerAccessory: ((Bool, SupervisorChatPulseBar?) -> AnyView)? = nil
+    var composerSettings: AnyView? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
     var onOpenAgentThread: ((FleetThread) -> Void)? = nil
@@ -263,11 +264,13 @@ struct ChatConversationView: View {
             // Keep the composer below history in every pose. An overlay
             // arrangement can put it behind the message scroll view, where
             // it is visible but cannot receive taps or keyboard focus.
-            ConversationLayout(division: DuoLayout.division(in: geometry, layoutDirection: layoutDirection),
-                               rightToLeft: layoutDirection == .rightToLeft,
+            let fold = DuoLayout.division(in: geometry, layoutDirection: layoutDirection)
+            let rtl = layoutDirection == .rightToLeft
+            let panes = ConversationRegions(size: geometry.size, division: fold, rightToLeft: rtl)
+            ConversationLayout(division: fold, rightToLeft: rtl,
                                reservedHistoryHeight: historyHeaderHeight) {
-                conversationContent
-                inputBar
+                conversationContent(pane: panes.history.size)
+                inputBar(in: panes.input.size)
             }
         }
         .background(canvas)
@@ -399,12 +402,12 @@ struct ChatConversationView: View {
         }
     }
 
-    private var conversationContent: some View {
+    private func conversationContent(pane: CGSize) -> some View {
         VStack(spacing: 0) {
             // The fixed part above the messages keeps its full height, and
             // the composer area never covers it (ConversationLayout).
             VStack(spacing: 0) {
-                if let topAccessory { topAccessory(composerFocused) }
+                if let topAccessory { topAccessory(composerFocused, pane) }
                 header
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -819,9 +822,22 @@ struct ChatConversationView: View {
     }
 
     @ViewBuilder
-    private var inputBar: some View {
-        VStack(spacing: 8) {
-            if let composerAccessory { composerAccessory(composerFocused) }
+    private func inputBar(in pane: CGSize) -> some View {
+        VStack(spacing: composerSettings == nil ? 8 : 3) {
+            if let composerAccessory {
+                let accessory = composerAccessory(composerFocused, supervisorPulse)
+                if pane.height < 460 {
+                    // Only the accessory scrolls. Never move the live editor
+                    // into a different branch when the keyboard opens.
+                    ViewThatFits(in: .vertical) {
+                        accessory
+                        ScrollView { accessory.frame(maxWidth: .infinity) }
+                            .scrollBounceBehavior(.basedOnSize)
+                    }
+                } else {
+                    accessory
+                }
+            }
             // Idle voice lives in the composer (no extra height on small
             // screens); the status row with Stop appears only while voice runs
             // or has something to say, such as an error or setup note.
@@ -859,12 +875,7 @@ struct ChatConversationView: View {
                 }
             }
             if conversation.thread == .supervisor && !conversation.isReadOnly {
-                SupervisorChatPulseBar(
-                    waitingCount: pendingPulseApprovals.count,
-                    workingAgentsCount: workingDispatchedAgentsCount,
-                    onTapWaiting: { showingWaitingPulseSheet = true },
-                    onTapAgents: { showingAgentsPulseSheet = true }
-                )
+                if composerAccessory == nil { supervisorPulse }
                 if composerAccessory == nil,
                    conversation.focusedCardID == nil,
                    let focusedKey = conversation.focusedThreadKey {
@@ -887,8 +898,19 @@ struct ChatConversationView: View {
             if let error = dictation.error { Text(error).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("chat-dictation-error") }
             if conversation.isBusy && canSend { busySendChoice }
             composerBar
+                .layoutPriority(1)
             }
         }
+    }
+
+    private var supervisorPulse: SupervisorChatPulseBar? {
+        guard conversation.thread == .supervisor, !conversation.isReadOnly else { return nil }
+        let waiting = pendingPulseApprovals.count
+        let working = workingDispatchedAgentsCount
+        guard waiting > 0 || working > 0 else { return nil }
+        return SupervisorChatPulseBar(waitingCount: waiting, workingAgentsCount: working,
+                                      onTapWaiting: { showingWaitingPulseSheet = true },
+                                      onTapAgents: { showingAgentsPulseSheet = true })
     }
 
     // One pill holds every control, like Messages: attachments, the field,
@@ -899,6 +921,7 @@ struct ChatConversationView: View {
         let pill = composerLayout {
             attachmentMenu.buttonStyle(.plain).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
             composerField
+            if let composerSettings { composerSettings }
             dictationButton.buttonStyle(.plain).foregroundStyle(dictation.isListening ? Theme.alert : Theme.muted)
                 .frame(width: 44, height: 44)
             if supportsVoice {
@@ -915,14 +938,13 @@ struct ChatConversationView: View {
                     .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: Theme.hairlineWidth))
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, composerSettings == nil ? 12 : 8)
+        .padding(.vertical, composerSettings == nil ? 8 : 3)
     }
 
     private var composerLayout: ComposerLayout {
-        // One line, like Messages, up to the accessibility sizes. Duo's
-        // larger default text used to stack the controls under the field.
         ComposerLayout(prefersSeparateControls: dynamicTypeSize.isAccessibilitySize,
-                       rightToLeft: layoutDirection == .rightToLeft)
+                       rightToLeft: layoutDirection == .rightToLeft, hasSettings: composerSettings != nil)
     }
 
     // The hub runs voice; a phone-only agent and read-only web chats have none.
@@ -1367,8 +1389,9 @@ struct ChatConversationView: View {
             .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 5))
             .submitLabel(.send)
             .onSubmit { sendDraft() }
-            .padding(.horizontal, 6).padding(.vertical, 10)
-            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, composerSettings == nil ? 6 : 10)
+            .padding(.vertical, composerSettings == nil ? 10 : 6)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: composerSettings == nil ? 44 : 36)
             .accessibilityLabel(placeholder)
             .accessibilityIdentifier("chat-composer")
     }

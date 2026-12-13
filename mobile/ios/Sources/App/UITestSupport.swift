@@ -243,6 +243,12 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
             finish(object: [["id": "question-one", "taskId": "demo-one", "question": "Is the synthetic demo ready?",
                              "context": "A synthetic UI test", "proposedAction": "Confirm the demo", "sources": [],
                              "status": "pending", "createdAt": Self.date]])
+        case "/settings/models" where ProcessInfo.processInfo.arguments.contains("--ui-compact-supervisor"):
+            finish(object: ["preference": "codex-cli", "active": ["provider": "codex-cli"],
+                            "providers": ["anthropic": ["configured": false], "openai": ["configured": false],
+                                          "codexCli": ["available": true]]])
+        case "/conversations/supervisor/reasoning-effort" where ProcessInfo.processInfo.arguments.contains("--ui-compact-supervisor"):
+            finish(object: ["supported": true, "effort": "high", "options": ["low", "medium", "high"]])
         case "/settings/models":
             let shouldFail = Self.modelFailures.withLock { remaining -> Bool in
                 guard remaining > 0 else { return false }
@@ -317,6 +323,14 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
         case let path where path.hasPrefix("/fleet/api/threads/") && ProcessInfo.processInfo.arguments.contains("--ui-decision-view-fixture"):
             // Not in the latest scan: the Thread sheet shows the card's saved context.
             finish(status: 404, object: ["error": "Thread not found"])
+        case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-compact-supervisor"):
+            var state = (try? JSONSerialization.jsonObject(with: Data(UITestNeedsYouFixture.stateJSON.utf8))) as? [String: Any] ?? [:]
+            state["nextTickAt"] = ISO8601DateFormatter().string(from: Date().addingTimeInterval(45))
+            state["autonomy"] = ["handledCount": 18, "autonomousPercent": 82,
+                                 "recentActions": [["id": "veto-fixture", "canVeto": true,
+                                                    "sliceLabel": "In-scope test & lint fixes"]]]
+            state["catchUpSummary"] = "Two other checks finished overnight."
+            finish(object: state)
         case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-needs-you-fixture"):
             deliver(status: 200, data: Data(UITestNeedsYouFixture.stateJSON.utf8), contentType: "application/json")
         case "/fleet/api/state":
@@ -349,6 +363,16 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
             let sent = Self.chats.withLock { $0[key, default: []] }.map(\.json)
             if id != "main" && !id.hasPrefix("web-") {
                 finish(object: ["thread": thread, "messages": sent])
+                return
+            }
+            if thread == "supervisor", ProcessInfo.processInfo.arguments.contains("--ui-compact-supervisor") {
+                let agents = (1...6).map { ["threadKey": "codex:demo-\($0)", "title": "Review \($0)", "state": "running"] }
+                let history: [[String: Any]] = [
+                    ["id": "jobs", "role": "assistant", "text": "Reply yes 11 to review. \nReply yes 12 to check. \nReply yes 13 to continue.", "at": Self.date, "dispatchedAgents": agents],
+                    ["id": "ask", "role": "user", "text": "What changed in the checkout redesign?", "at": Self.date],
+                    ["id": "answer", "role": "assistant", "text": "Customers can now check shipping costs before entering their payment details.\n\nThe preview passed keyboard navigation and the automated checks. The final review still needs a test on a small screen.\n\nI recommend keeping the current checkout live until that test passes.", "at": Self.date]
+                ]
+                finish(object: ["thread": thread, "messages": history + sent])
                 return
             }
             if ProcessInfo.processInfo.arguments.contains("--ui-scroll-chat") {
