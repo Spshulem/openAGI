@@ -10390,7 +10390,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   getRequests({ limit = 250, status = null, windowDays = 14, messages = null } = {}) {
     const msgs = Array.isArray(messages) ? messages : this.getSupervisorChatMessages();
     const portfolio = this.getPortfolio();
-    const activeWork = typeof this.getActiveWork === "function" ? this.getActiveWork({ includeDone: true, limit: 200 }) : null;
+    const activeWork = this.activeWork.projectAllItems();
     return this.requestsLedger.reconcile({
       messages: msgs,
       state: this.getState(),

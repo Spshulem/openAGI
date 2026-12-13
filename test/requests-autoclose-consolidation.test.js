@@ -366,7 +366,7 @@ test("Back-to-back follow-up consolidation folds living request threads, resolve
   assert.equal(loopitAfter.statusReason, "Closed via child ID");
 });
 
-test("Routes share supervisor.requestsLedger, pass includeDone:true to getActiveWork, emit requests-updated, and Supervisor tools fleet_requests & fleet_update_request work end-to-end", async (t) => {
+test("Routes share supervisor.requestsLedger, find owners of completed work, emit requests-updated, and Supervisor tools fleet_requests & fleet_update_request work end-to-end", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-req-tools-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -394,13 +394,13 @@ test("Routes share supervisor.requestsLedger, pass includeDone:true to getActive
     return origEmit(evt, payload);
   };
 
-  let activeWorkOpts = null;
-  sup.getActiveWork = async (opts) => {
-    activeWorkOpts = opts;
-    return { items: [] };
-  };
-
-  // Route uses shared supervisor.requestsLedger, passes includeDone:true & limit:200, and emits requests-updated
+  // An owner must remain identifiable even after they finish the work.
+  const tracked = sup.activeWork.trackWork({
+    project: "Brex", goal: messages[0].content, originalAsk: messages[0].content,
+    threadKey: "coding:export-worker"
+  });
+  await sup.activeWork.verifyGoalProgress({ id: tracked.item.id, ownerConfirmedDone: true });
+  assert.equal(sup.getActiveWork().items.length, 0);
   const route = createFleetRoute({
     supervisor: sup,
     dataDir: dir,
@@ -408,7 +408,7 @@ test("Routes share supervisor.requestsLedger, pass includeDone:true to getActive
   });
   const getRes = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests?project=Brex"), async () => ({}));
   assert.equal(getRes.status, 200);
-  assert.deepEqual(activeWorkOpts, { includeDone: true, limit: 200 });
+  assert.equal(getRes.body.items[0].threadKey, "coding:export-worker");
   assert.equal(getRes.body.items.length, 1);
   assert.equal(getRes.body.items[0].project, "Brex");
 

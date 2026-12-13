@@ -159,3 +159,26 @@ test("goal contract requires evidence for explicit acceptance and retains later 
   assert.equal(amended.status, "active");
   assert.notEqual(evaluateGoalCompletion(amended, corrected).verdict, "verified_done");
 });
+
+test("paired Requests finds a late owner and refuses a page duplicated by re-ranking", async t => {
+  const { createFleetRoute } = await import("../src/fleet/routes.js");
+  const ask = "Repair the Cedar storefront checkout and check for duplicate receipts.";
+  const rows = Array.from({length: 200}, (_, i) => ({id: "id_" + i, goal: "Unrelated change " + i}));
+  const late = { id: "last", originalAsk: ask, owner: { threadKey: "coding:cedar" } };
+  let torn = false;
+  const supervisor = {
+    getState: () => ({ snapshot: { threads: [{key: "coding:cedar", state:"idle"}] }}),
+    getPortfolio: async () => ({ projects: [] }),
+    getActiveWork: async ({offset}) => ({
+      offset, totalMatching: 201, items: offset === 0 ? rows : [torn ? rows[0] : late]
+    })
+  };
+  const route = createFleetRoute({ supervisor, dataDir: directory(t),
+    getSupervisorChatMessages: () => [owner("source", ask, -10)], now: () => now });
+  const read = () => route("GET", "/fleet/api/requests", new URL("http://localhost/fleet/api/requests"), async () => ({}));
+  const response = await read();
+  assert.equal(response.status, 200);
+  assert.equal(response.body.items[0]?.threadKey, "coding:cedar");
+  torn = true;
+  assert.equal((await read()).status, 503);
+});

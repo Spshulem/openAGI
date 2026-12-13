@@ -30,6 +30,36 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const CARD_ID_PATTERN = /^[A-Za-z0-9:_-]{1,120}$/;
 const ANSWER_MAX = 200;
 
+// Request reconciliation needs the whole inventory, including verified goals
+// ranked below the first page. Never persist a conclusion from a torn read.
+async function requestInventory(supervisor) {
+  if (typeof supervisor.activeWork?.projectAllItems === "function") {
+    return supervisor.activeWork.projectAllItems();
+  }
+  if (typeof supervisor.getActiveWork !== "function") return null;
+  const items = [];
+  const ids = new Set();
+  let total;
+  do {
+    const page = await supervisor.getActiveWork({
+      includeDone: true, includeSnoozed: true, limit: 200, offset: items.length
+    });
+    if (Array.isArray(page)) return page;
+    if (!Array.isArray(page?.items)) throw new Error("Missing work inventory");
+    total ??= page.totalMatching ?? page.items.length;
+    if (!Number.isSafeInteger(total) || total < 0 || (page.totalMatching ?? total) !== total
+        || (page.offset ?? items.length) !== items.length
+        || (!page.items.length && total > items.length)) throw new Error("Work changed during refresh");
+    for (const item of page.items) {
+      if (item.id && ids.has(item.id)) throw new Error("Work order changed during refresh");
+      if (item.id) ids.add(item.id);
+      items.push(item);
+    }
+  } while (items.length < total);
+  if (items.length !== total) throw new Error("Incomplete work inventory");
+  return items;
+}
+
 function parseRouteCharterInput(src) {
   if (src?.charter !== undefined && src?.charter !== null && (typeof src.charter !== "object" || Array.isArray(src.charter))) {
     return { error: "charter must be an object or null." };
@@ -812,9 +842,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ...(organization ? { organization } : {}),
               ...(mergedTerminalPrs ? { terminalPrs: mergedTerminalPrs } : {})
             };
-            let portfolio = null;
-            if (typeof supervisor.getPortfolio === "function") {
-              try { portfolio = await supervisor.getPortfolio(); } catch { portfolio = null; }
+            let portfolio, activeWork;
+            try {
+              [portfolio, activeWork] = await Promise.all([
+                Promise.resolve().then(() => supervisor.getPortfolio?.({ limit: 100 })).catch(() => null),
+                requestInventory(supervisor)
+              ]);
+            } catch {
+              return fail(503, "Active work could not be verified. Refresh Requests to try again.");
             }
             if (!portfolio) {
               portfolio = buildCanonicalPortfolio({
@@ -824,10 +859,6 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 terminalPrs: currentState?.terminalPrs ?? null,
                 now: clock()
               });
-            }
-            let activeWork = null;
-            if (typeof supervisor.getActiveWork === "function") {
-              try { activeWork = await supervisor.getActiveWork({ includeDone: true, limit: 200 }); } catch { activeWork = null; }
             }
             const ledger = requestsLedger.reconcile({
               ...supervisor.requestDirectiveOptions?.(),
