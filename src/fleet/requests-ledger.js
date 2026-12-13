@@ -153,6 +153,8 @@ export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (!text) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
+  // Credential delivery has a separate provenance and scrub lifecycle.
+  if (/\b(?:password|passcode|verification code|one.time code|private key|api key|this key|access token)\s*(?:is\s+|[:=]\s*|\s+)(?=\S{6,})(?=\S*[\d_+/=-])\S+/i.test(trimmed)) return false;
   if (SCHEDULED_OR_SYSTEM_PREFIX_RE.test(trimmed)) return false;
   if (NOISE_ONLY_RE.test(trimmed)) return false;
   if (MULTI_CONFIRM_REPLY_RE.test(trimmed)) return false;
@@ -1657,6 +1659,9 @@ export function buildOwnerRequestsLedger({
     const sourceSeed = entry.sourceMessageId || `${entry.createdAt}|${entry.normalizedText}`;
     const idSeed = entry.partIndex ? `${sourceSeed}|scope:${entry.partIndex}` : sourceSeed;
     const id = `req_${shortHash(String(idSeed))}`;
+    const requestIds = entry.attemptMessageIds.length > 1
+        ? entry.attemptMessageIds.map(mid => "req_" + shortHash(entry.partIndex ? mid + "|scope:" + entry.partIndex : mid))
+        : [id];
 
     // Initial project guess (before thread match) to help resolve bare PR #N
     const initialProj = inferProject(entry.text, entry.replyText, projects, null, null, { state, aliasesMap });
@@ -1806,7 +1811,7 @@ export function buildOwnerRequestsLedger({
       ...(entry.ownerConfirmedAfter ? { ownerConfirmedAfter: true } : {}),
       attempts: entry.attempts,
       turnCount: 1,
-      mergedIds: [id],
+      mergedIds: requestIds,
       turns: [{
         id,
         messageId: entry.messageId,
@@ -1839,7 +1844,7 @@ export function buildOwnerRequestsLedger({
       _explicitOwnerPrRef: prFromReq.prRef,
       _sourceThreadKey: sourceThreadKey,
       _replyNeedsOwner: replyNeedsOwner,
-      _mergedIds: [id]
+      _mergedIds: [...requestIds]
     };
   });
 
@@ -1936,7 +1941,7 @@ export function buildOwnerRequestsLedger({
 
     // Fold B into living thread A
     targetA._directiveTargets?.push(...itemB._directiveTargets);
-    targetA._mergedIds.push(itemB.id);
+    targetA._mergedIds.push(...itemB._mergedIds);
     targetA.mergedIds = [...targetA._mergedIds];
     targetA.messageId = itemB.messageId;
     targetA.turnCount += 1;
@@ -2279,7 +2284,8 @@ export class RequestsLedgerStore {
       for (const id of row.mergedIds ?? []) known.add(id);
       for (const id of [row.rootMessageId, row.messageId, ...(row.turns ?? []).map(t => t.messageId)]) sources.add(id);
     }
-    const missing = [];
+    const pending = [];
+    const parents = new Set();
     for (const msg of messages) {
       if (!msg?.id || sources.has(msg.id) || msg.metadata?.authority?.kind !== "owner"
         || msg.metadata?.ownerDirectiveControl || !isSubstantiveOwnerRequest(msg)
@@ -2287,15 +2293,47 @@ export class RequestsLedgerStore {
       // These turns must stay in the original protected conversation.
       if (/\b(?:password|passcode|verification code|one.time code|private key|api key)\s*(?:is|:|=)/i.test(messageText(msg))) continue;
       sources.add(msg.id);
-      const { items } = buildOwnerRequestsLedger({ messages: [msg], now, ownerDirective, windowDays: 30 });
-      for (const item of items) {
-        if (known.has(item.id) || item.ownerDirective) continue;
-        known.add(item.id);
-        missing.push({ ...item, recoveredFromSource: true, deliveryUncertain: true });
-      }
+      pending.push(msg);
+      if (msg.metadata.replyToMessageId) parents.add(msg.metadata.replyToMessageId);
     }
+    if (!pending.length) return 0;
+    // Preserve the same ordering, retry grouping and correction semantics as
+    // live intake. Include a retained parent only for an explicit reply.
+    const related = Object.fromEntries(Object.entries(captured).filter(([, row]) =>
+      !row.ownerDirective && row.stage !== "done" && !overrides[row.id]
+        && (parents.has(row.rootMessageId) || parents.has(row.messageId))));
+    const missing = [];
+    buildOwnerRequestsLedger({
+      messages: pending, captured: related, now, ownerDirective, windowDays: 30,
+      recordCaptured: rows => {
+        // The display page is bounded; persistence needs every derived row.
+        for (const item of rows) {
+          const parent = related[item.id];
+          if (item.ownerDirective || (known.has(item.id) && !parent)) continue;
+          if (parent && !item.mergedIds.some(id => !known.has(id))) continue;
+          missing.push({ ...item, recoveredFromSource: true, deliveryUncertain: !item.handoffConfirmed });
+        }
+      }
+    });
     if (missing.length) this.recordCaptured(missing);
     return missing.length;
+  }
+
+  scrubHistory(scrub) {
+    const doc = this._read();
+    // Scrub text copies and evidence, not request keys, states or identities.
+    const clean = row => {
+      for (const key of ["text", "summary", "latestSummary", "replySummary", "lastReply", "statusReason", "acceptanceCriteria", "note"]) {
+        if (typeof row?.[key] === "string") row[key] = scrub(row[key]);
+      }
+    };
+    for (const row of Object.values(doc.captured)) {
+      clean(row);
+      clean(row.acceptanceEvidence);
+      for (const turn of [...(row.turns ?? []), ...(row.scopeTurns ?? [])]) clean(turn);
+    }
+    for (const entry of Object.values(doc.overrides)) clean(entry);
+    if (Object.keys(doc.captured).length || Object.keys(doc.overrides).length) this._write(doc);
   }
 
   getOverrides() {

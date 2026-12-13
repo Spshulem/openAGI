@@ -296,3 +296,34 @@ test("a repeat sweep cannot reopen verified work removed by ledger retention", t
   store.recordCaptured([{...done,stage:"done"}, ...Array.from({length:400}, (_,index) => ({id:"other"+index,stage:"moving_forward"}))]);
   assert.equal(new RequestsLedgerStore({dataDir}).recoverOwnerHistory([msg], {now}), 0);
 });
+
+test("rotated owner corrections travel with the original across a restart", t => {
+  const dataDir = directory(t);
+  const authority = {kind:"owner"};
+  const messages = [
+    owner("first", "Repair the export cursor and verify 42 rows are returned.", -120, {metadata:{authority}}),
+    owner("change", "Correction: use 43 rows, and don't push.", -110, {metadata:{authority, replyToMessageId:"first"}})
+  ];
+  const first = new RequestsLedgerStore({dataDir});
+  first.recoverOwnerHistory(messages, {now});
+  const restarted = new RequestsLedgerStore({dataDir});
+  assert.equal(restarted.recoverOwnerHistory(messages, {now}), 0);
+  const {items} = restarted.reconcile({messages:[], now});
+  assert.equal(items.length, 1);
+  assert.equal(items[0].scopeTurns.length, 2);
+  assert.match(items[0].scopeTurns.at(-1).text, /43 rows.*don't push/);
+  assert.equal(items[0].handoffConfirmed, false);
+});
+
+test("all retry identities stay captured and subsequent credential cleanup reaches retained scope", t => {
+  const dataDir = directory(t);
+  const input = [1,2,3].map(n => owner("attempt-" + n, "Review the example string DEMO_ONLY and fix the export.", -10 + n, {metadata:{authority:{kind:"owner"}}}));
+  const ledger = new RequestsLedgerStore({dataDir});
+  assert.equal(ledger.recoverOwnerHistory(input, {now}), 1);
+  assert.equal(ledger.recoverOwnerHistory(input, {now}), 0);
+  ledger.scrubHistory(value => value.replaceAll("DEMO_ONLY", "[removed]"));
+  const [item] = new RequestsLedgerStore({dataDir}).reconcile({messages:[],now}).items;
+  assert.doesNotMatch(JSON.stringify(item), /DEMO_ONLY/);
+  assert.equal(item.attempts,3);
+  assert.equal(item.scopeTurns.length,1);
+});

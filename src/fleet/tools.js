@@ -2201,6 +2201,11 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           }
           scrubbedOutcomes = scrubSecretsFromOutcomes(runtimeRef?.outcomes, sessionId, secrets);
           scrubbedTasks = scrubSecretsFromTasks(runtimeRef?.tasks, sessionId, secrets);
+          if (sessionId === "devices:supervisor:main") {
+            try {
+              (runtimeRef?.fleetSupervisor ?? supervisor)?.requestsLedger?.scrubHistory?.(value => scrubSecretsFromText(value, secrets));
+            } catch { /* keep scrubbing the remaining stores after a ledger write failure */ }
+          }
           if (sessionId && typeof runtimeRef?.sessionIndex?.scrubSession === "function") {
             try {
               const idxRes = await runtimeRef.sessionIndex.scrubSession(sessionId, (txt) => scrubSecretsFromText(txt, secrets));
