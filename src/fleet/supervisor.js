@@ -36,14 +36,14 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
-import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
+import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
 import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
@@ -2359,6 +2359,36 @@ export class FleetSupervisor {
     const latest = this.store.question(question.id) ?? question;
     const latestCtx = this.decisionContextFor(latest);
     return { hold: isDirectWall ? false : shouldHoldForContext(latest, latestCtx, this.now()), sent, ctx: latestCtx };
+  }
+
+  async routeReviewerWork(question, thread, { started, fromFailedSource } = {}) {
+    const key = thread?.key;
+    if (this.mode !== "auto" || !key || !isReviewerWork(question) || question.kind === "completed"
+      || question.status !== "open" || thread.archived || thread.excluded || thread.watchOnly || thread.meta?.watchOnly
+      || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.agentStatus === "running"
+      || isQuestionSnoozed(question, started) || this.store.mutedUntil(key)
+      || this.ownerAnswerThreads(started).has(key) || fromFailedSource?.([key])
+      || !allowsAutonomousPaseoAction(thread, this.config, this.runtime)) return false;
+    const route = chooseRoute(thread, "auto", this.lastDelivery);
+    if (!["paseo-send", "antigravity-send", "peer-relay", "workbench-send", "coding-send"].includes(route)) return false;
+    this.reviewerRoutingAt ??= new Map();
+    if (started < (this.reviewerRoutingAt.get(key) ?? -Infinity) + 30 * MIN) return false;
+    if (this.reviewerRoutingAt.size >= 300) this.reviewerRoutingAt.delete(this.reviewerRoutingAt.keys().next().value);
+    this.reviewerRoutingAt.set(key, started);
+    const delivery = await this.executor.deliver({
+      thread, route, playbook: "reviewer-routing",
+      message: "[OpenAGI supervisor] Keep review coordination with the project team. Use the already authorized internal review path if available, and keep checking the change. Report verification and any separate decision only the owner can make. This message grants no permission to merge, deploy, change access or credentials, or waive any review."
+    });
+    this.store.recordAction({
+      kind: "nudge", playbook: "reviewer-routing", threadKey: key, questionId: question.id, route,
+      status: delivery?.status === "sent" ? "sent" : "failed",
+      reason: "Routed reviewer coordination to the owning session"
+    });
+    if (delivery?.status === "sent" && this.store.question(question.id)?.status === "open") {
+      this.store.resolveQuestion(question.id, "routed internally: reviewer coordination");
+      this.resolveOutreach(question, "routed internally", "dismissed");
+    }
+    return true;
   }
 
   // Routes a safe, reversible operational blocker (such as low disk space,
@@ -8663,6 +8693,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(resolvedReplyToMessageId ? { replyToMessageId: resolvedReplyToMessageId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
         ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
+        ...(!proactive && metadata?.kind === "portfolio_brief" ? {
+          portfolioBrief: {
+            scheduledJobId: metadata.scheduledJobId,
+            scheduledJobName: metadata.scheduledJobName,
+            stoppedAtProviderFailure: metadata.stoppedAtProviderFailure
+          }
+        } : {}),
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
@@ -9173,44 +9210,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return outcomes;
   }
 
-  async reconcileUrgentDeadlines({ started = this.now() } = {}) {
-    const notifyPrefs = this.store.preferences();
-    if (notifyPrefs.cadence === "off") return [];
-    const quiet = this.proactiveQuietHours ?? this.config?.notify?.quietHours ?? this.config?.limits?.quietHours ?? DEFAULTS.quietHours;
-    const tz = this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config);
-    const inQuietHours = this.proactiveRespectQuietHours !== false
-      && String(process.env.OPENAGI_PROACTIVE_QUIET_HOURS ?? "").trim().toLowerCase() !== "off"
-      && isQuietHour(new Date(started), quiet, tz);
-    const due = this.activeWork?.evaluateUrgentEscalations?.({
-      nowMs: started,
-      quietHours: inQuietHours,
-      maxPerPass: 2
-    }) ?? [];
-    if (!due.length) return [];
-    const emitted = [];
-    for (const { item, decision } of due) {
-      const postRes = await this.postSupervisorChatUpdate(decision.message, {
-        dedupeKey: decision.dedupeKey,
-        minGapMs: 10 * MIN,
-        proactive: true,
-        metadata: {
-          kind: `urgency_${decision.action}`,
-          goalId: item.id,
-          project: item.project,
-          customer: item.customer ?? null,
-          urgency: item.urgency ?? "normal",
-          deadlineAt: item.deadlineAt ?? null
-        }
-      });
-      if (postRes?.deferred === true) continue;
-      if (postRes?.posted === true || postRes?.suppressed === true) {
-        this.activeWork.commitEscalationState(item.id, decision.nextEscalation);
-        emitted.push({ itemId: item.id, action: decision.action, posted: postRes?.posted === true });
-      }
-    }
-    return emitted;
-  }
-
   // Sessions this machine's own scan saw running; null when it has no scan.
   runningSessionCount(snapshot) {
     const raw = snapshot?.counts?.byState?.running ?? snapshot?.counts?.byWatch?.working ?? snapshot?.counts?.running;
@@ -9289,25 +9288,28 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     const organization = this.store.organization();
-    const pinnedProjects = organization.projects.filter((p) => p.pinned || ["asap", "high"].includes(p.priority));
     const urgentIds = new Set();
     const contexts = new Map();
-    const openQs = this.store.openQuestions();
-    // FYIs and session errors are never part of a check-in.
+    const openQs = this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !q.snoozedAt
+      && !(isDeployApprovalGoalGate(q) && this.isStaleGoalGateQuestion(q)));
+    // Reuse the card projection, including live PR state, context holds,
+    // canonical deduplication, and the same owner-only classification.
+    const deck = this.ownerDecisionDeck(openQs, snapshot ?? this.store.state.snapshot, { onCardError: () => {} });
+    const ownerCards = new Map(deck.cards.filter((card) => card.needsYou === true).map((card) => [card.questionId, card]));
     const openActionable = openQs.filter((q) => {
-      if (!q || q.status !== "open" || classifyAsk(q) !== "decision" || this.questionDirective(q)) return false;
+      const card = ownerCards.get(q.id);
+      if (!card || this.questionDirective(q)) return false;
       // The owner chose Later on it (snoozed now, or back from a snooze): it is
       // no news for a check-in; when it comes back it simply reappears.
       if (q.snoozedAt) return false;
       const ownerThread = q.threadKey ? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) : null;
       const project = this.ownerDecisionProject(q, ownerThread, organization);
       const priority = project?.priority ?? q.meta?.projectPriority;
-      const urgent = priority === "asap" || priority === "high";
-      if (urgent) urgentIds.add(q.id);
-      if (this.awaitingReview.has(q.id) && !urgent) return false;
-      if (cooling && !urgent) return false;
+      const tier = ownerInterruptionTier(q, { priority, kind: card.kind });
+      if (!tier || (cooling && tier !== "P0")) return false;
+      if (tier === "P0") urgentIds.add(q.id);
       if (notifyPrefs.cadence === "quiet_until_ready" && ["normal", "low"].includes(priority)) return false;
-      const effectiveQ = project ? { ...q, priority, pinnedProject: urgent } : q;
+      const effectiveQ = { ...q, priority, pinnedProject: true };
       if (isSuppressedFromProactiveChat(effectiveQ, notifyPrefs)) return false;
       const keys = q.threadKeys ?? (q.threadKey ? [q.threadKey] : []);
       if (keys.length && keys.every((key) => this.store.mutedUntil(key))) return false;
@@ -9319,14 +9321,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const thread = this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
         if (thread && thread.kind === "paseo" && this.config?.paseo?.manageRemoteHosts !== true && thread.meta?.isLocalHost === false) return false;
       }
-      const ctx = this.decisionContextFor(q);
+      const ctx = card.decisionContext;
       contexts.set(q.id, ctx);
-      // Drop contradictory closed-goal zombies (e.g. "goal is already closed,
-      // no new work this turn" paired with a stale blocker ask).
-      const thread = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
-      if (isClosedOrContradictoryDecision(q, thread, ctx)) return false;
-      // Still waiting on its owning agent for context: not surfaced yet.
-      if (!urgent && shouldHoldForContext(q, ctx, nowMs)) return false;
       return true;
     });
 
@@ -9344,10 +9340,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const { deltas: rawDeltas } = this.store.diffSurfacedDecisions(verified, { now: started });
     if (!rawDeltas.length) {
       if (cooling) return { posted: false, reason: "cooldown" };
-      if (notifyPrefs.cadence !== "off" && pinnedProjects.length > 0) {
-        const alertRes = await this.emitPinnedProjectWatchAlert(pinnedProjects, { nowMs });
-        if (alertRes?.posted) return alertRes;
-      }
       return { posted: false, reason: "no-delta" };
     }
 
@@ -9379,7 +9371,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // every option never are (shown whole, or deferred by the size check).
       const body = renderDecisionContext(ctx, { markdown: true, compact: true, maxChars: PER_DECISION, preserveDecision: true })
         ?? renderDecisionContext(ctx, { markdown: true, compact: true });
-      return ["", `**${badge}: ${clampText(name, 140)}**`, body];
+      return ["", `**${badge}: ${clampText(name, 140)}**`, body,
+        `[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`];
     };
     let shownDeltas = deltas.slice(0, MAX_DECISIONS);
     let lines;
@@ -9411,8 +9404,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         decisionKinds: shownDeltas.map(({ question }) => {
           if (question.mergeAsk || question.kind === "ready") return "ready";
           if (question.risky) return "risky";
-          if (urgentIds.has(question.id)) return "urgent-project";
-          return question.kind ?? "agent-ask";
+          return "urgent-project";
         })
       }
     });
@@ -10207,6 +10199,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
+  ownerDecisionDeck(questions, snapshot, { onCardError } = {}) {
+    const organization = this.store.organization();
+    return buildSupervisorDeck({ snapshot, questions, organization }, {
+      preferences: this.store.preferences(),
+      now: this.now(),
+      threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
+      prsByKey: this.lastPrs,
+      knownRows: this.knownRows,
+      projectAliases: this.store.projectAliases?.(),
+      organizationProjects: organization.projects,
+      threadAssignments: organization.threadAssignments,
+      knownRepos: this.knownRepoSlugs(),
+      activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
+      onCardError
+    });
+  }
+
   getPortfolio(options = {}) {
     const snap = this.store?.state?.snapshot ?? null;
     const snapThreads = Array.isArray(snap?.threads) ? snap.threads : [];
@@ -10280,14 +10289,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const failed = new Set();
       try {
         const eligible = openQuestions.filter((q) => !heldIds.has(q.id));
-        const deck = buildSupervisorDeck({ snapshot: mergedSnapshot, questions: eligible, organization }, {
-          preferences: this.store.preferences(), now: nowMs,
-          threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
-          prsByKey: this.lastPrs, knownRows: this.knownRows,
-          projectAliases: this.store.projectAliases?.(),
-          activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
-          onCardError: (q) => failed.add(q.id)
-        });
+        const deck = this.ownerDecisionDeck(eligible, mergedSnapshot, { onCardError: (q) => failed.add(q.id) });
         const actionable = new Map(deck.cards.filter((c) => c.needsYou !== false).map((c) => [c.questionId, c]));
         for (const q of eligible) {
           if (!failed.has(q.id) && !actionable.has(q.id)) heldIds.add(q.id);
@@ -10307,7 +10309,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         // Use the same source and decision as the app without mutating stored questions.
         return { ...q, decisionView: card.decisionView, boundPrRef: card.prRef,
           checked: card.decisionContext?.verified,
-          title: card.headline, originalMessage: card.originalMessage,
+          title: card.headline, recommendationSource: card.decisionContext?.recommendationSource, originalMessage: card.originalMessage,
           originalMessageTruncated: card.originalMessageTruncated, questionItems: card.questionItems };
       }),
       allQuestions,
@@ -14025,7 +14027,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           await this.reconcileHandoffWatches(byKey);
         } catch { /* handoff watch reconciliation never breaks a tick */ }
       }
-      await this.reconcileUrgentDeadlines({ started });
       await this.maybePostProactiveSupervisorDigest({
         snapshot,
         started,
@@ -14695,65 +14696,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!thread.branch && git.branch && git.branch !== "HEAD") thread.branch = git.branch;
     }
     return results;
-  }
-
-  async emitPinnedProjectWatchAlert(pinnedProjects, { nowMs = this.now() } = {}) {
-    if (!Array.isArray(pinnedProjects) || !pinnedProjects.length) return { posted: false, reason: "no-pinned" };
-    const threads = [...(this.lastThreads instanceof Map ? this.lastThreads.values() : [])].filter((t) => t && !t.archived && !t.excluded);
-    const alerts = [];
-    for (const proj of pinnedProjects) {
-      const name = String(proj.name ?? "").trim();
-      if (!name || this.ownerDirective({ project: name })) continue;
-      const nameLower = name.toLowerCase();
-      const repoLower = String(proj.repo ?? "").trim().toLowerCase();
-      const matchers = Array.isArray(proj.matchers)
-        ? proj.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
-        : [];
-      const matchingThreads = threads.filter((t) => {
-        if (this.ownerDirective(t)) return false;
-        const hay = `${t.project ?? ""} ${t.repo ?? ""} ${t.title ?? ""} ${t.workspace ?? ""}`.toLowerCase();
-        return (repoLower && String(t.repo ?? "").toLowerCase() === repoLower)
-          || (nameLower.length >= 3 && hay.includes(nameLower))
-          || matchers.some((m) => hay.includes(m));
-      });
-      const running = matchingThreads.some((t) => t.agentStatus === "running");
-      const errored = matchingThreads.find((t) =>
-        t.agentStatus === "error"
-        || /\b(?:selected model is at capacity|rate limit|capacity limit|invalid paginated history lineage)\b/i.test(String(t.lastAgentText ?? t.error?.text ?? ""))
-      );
-      const failingPrs = [];
-      for (const [ref, pr] of this.lastPrReads ?? []) {
-        if (!pr || pr.state !== "OPEN" || this.ownerDirective({ prRef: ref })) continue;
-        const ci = String(pr.ci?.state ?? "").toUpperCase();
-        if (!["FAILURE", "ERROR"].includes(ci)) continue;
-        const hay = `${ref} ${pr.title ?? ""} ${pr.headRef ?? ""}`.toLowerCase();
-        if ((repoLower && ref.toLowerCase().startsWith(`${repoLower}#`)) || (nameLower.length >= 3 && hay.includes(nameLower)) || matchers.some((m) => hay.includes(m))) {
-          failingPrs.push(ref);
-        }
-      }
-      if (!running && (errored || failingPrs.length > 0)) {
-        const detail = errored
-          ? `errored (${clampText(errored.title || errored.key, 60)}: ${clampText(errored.error?.text || errored.lastAgentText || "stopped on error", 90)})`
-          : `CI failing on ${failingPrs.slice(0, 2).join(", ")} with no active session`;
-        alerts.push({ name, detail, sig: `${nameLower}:${errored?.key ?? ""}:${failingPrs.slice(0, 2).join(",")}` });
-      }
-    }
-    if (!alerts.length) return { posted: false, reason: "healthy" };
-    const top = alerts.slice(0, 5);
-    const sig = shortHash(top.map((a) => a.sig).sort().join("|"));
-    const body = [
-      `**Pinned project watchdog (${top.length} need attention):**`,
-      ...top.map((a) => `- **${a.name}**: ${a.detail}`)
-    ].join("\n");
-    return this.postSupervisorChatUpdate(body, {
-      dedupeKey: `pinned-watch:${sig}`,
-      minGapMs: 6 * 60 * MIN,
-      maxChars: 2400,
-      metadata: {
-        kind: "pinned_project_watchdog",
-        projects: top.map((a) => a.name)
-      }
-    });
   }
 
   // Periodically lists live open PRs across tracked GitHub repos (10m TTL per
@@ -16564,6 +16506,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       asked.add(question.dedupeKey);
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
+      if (isReviewerWork(question)) {
+        if (sends < config.limits.maxSendsPerTick && !attempted.has(fields.threadKey)) {
+          try {
+            if (await this.routeReviewerWork(question, byKey.get(fields.threadKey), { started, fromFailedSource })) {
+              sends += 1;
+              attempted.add(fields.threadKey);
+            }
+          } catch { /* An unreachable reviewer route stays in internal work. */ }
+        }
+        continue;
+      }
       // Progressive preference slices: ONLY when the owner explicitly made a
       // safe routine slice automatic (never merges, risky asks, remote-owned
       // Paseo hosts when manageRemoteHosts is off, or Hard Red Lines) and mode is auto.
@@ -16948,6 +16901,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (this.mode !== "auto" || existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
         if (asked.has(openQ.dedupeKey)) continue;
         if (unknown(openQ.threadKeys ?? [openQ.threadKey])) continue;
+        if (isReviewerWork(openQ)) {
+          if (!attempted.has(openQ.threadKey)) {
+            try {
+              if (await this.routeReviewerWork(openQ, byKey.get(openQ.threadKey), { started, fromFailedSource })) {
+                sends += 1;
+                attempted.add(openQ.threadKey);
+              }
+            } catch { /* Retry on a later scan. */ }
+          }
+          continue;
+        }
         if (!["prompt", "agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
         if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
@@ -17152,7 +17116,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // blocker, or options waits while its owning agent fills them in.
       // Goal-Contract owner gates/blockers already carry structured Goal + Progress +
       // Blocker context and must alert the owner immediately without re-prompting the agent.
-      if (!(question.meta?.goalContractId && question.meta?.ownerBlocker === "true")) {
+      if (needsOwnerDecision(question) && !(question.meta?.goalContractId && question.meta?.ownerBlocker === "true")) {
         try {
           const gate = await this.gateDecisionContext(question, { byKey, budgetLeft: config.limits.maxSendsPerTick - sends, started });
           if (gate.sent) sends += 1;

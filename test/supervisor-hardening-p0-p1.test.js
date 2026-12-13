@@ -264,7 +264,7 @@ test("Anti-clone guard & dead-session failover redirect: Continue/Resume reuses 
   assert.equal(sentTo.at(-1).key, liveReplacement.key);
 });
 
-test("Proactive check-ins: single-publisher local-host filter, duplicate project collapse, closed-goal drop, cadence off/quiet, and agent-judged suppression/rewrite", async (t) => {
+test("Proactive check-ins: single-publisher local-host filter, duplicate project collapse, closed-goal drop, cadence off/quiet, and agent-judged suppression without rewriting the decision", async (t) => {
   const dir = makeTmpDir(t, "proactive-gate-");
   let nowMs = NOW;
   const { msgs, runtime } = makeChatRuntime([
@@ -329,22 +329,22 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(isClosedOrContradictoryDecision({ kind: "agent-ask" }, closedZombieThread), true);
 
   sup.store.upsertQuestion({
-    dedupeKey: "ask:af_closed", kind: "agent-ask", threadKey: closedZombieThread.key, prRef: "buildbetter-app/buildbetter#10423",
+    dedupeKey: "ask:af_closed", kind: "agent-ask", meta: { priority: "P1" }, threadKey: closedZombieThread.key, prRef: "buildbetter-app/buildbetter#10423",
     title: "#10423 stuck. BuildBot3 full run missing. Help?", options: ["Keep going", "Stop"],
     contextSnapshot: { threadTitle: closedZombieThread.title, recentMessages: [{ role: "user", text: "Review AppFolio" }, { role: "assistant", text: closedZombieThread.lastAgentText }] }
   });
   sup.store.upsertQuestion({
-    dedupeKey: "ask:af_1", kind: "agent-ask", threadKey: liveAppfolio1.key, prRef: "buildbetter-app/buildbetter#10423",
+    dedupeKey: "ask:af_1", kind: "agent-ask", meta: { priority: "P1" }, threadKey: liveAppfolio1.key, prRef: "buildbetter-app/buildbetter#10423",
     title: "#10423 stuck. BuildBot3 full run missing. Help?", options: ["Keep going", "Stop"],
     contextSnapshot: { threadTitle: liveAppfolio1.title, recentMessages: [{ role: "user", text: "Review AppFolio" }, { role: "assistant", text: liveAppfolio1.lastAgentText }] }
   });
   sup.store.upsertQuestion({
-    dedupeKey: "ask:af_2", kind: "agent-ask", threadKey: liveAppfolio2.key, prRef: "buildbetter-app/buildbetter#10423",
+    dedupeKey: "ask:af_2", kind: "agent-ask", meta: { priority: "P1" }, threadKey: liveAppfolio2.key, prRef: "buildbetter-app/buildbetter#10423",
     title: "#10423 stuck. BuildBot3 full run missing. Help?", options: ["Keep going", "Stop"],
     contextSnapshot: { threadTitle: liveAppfolio2.title, recentMessages: [{ role: "user", text: "Review AppFolio" }, { role: "assistant", text: liveAppfolio2.lastAgentText }] }
   });
   sup.store.upsertQuestion({
-    dedupeKey: "ask:remote", kind: "agent-ask", threadKey: remoteHostThread.key,
+    dedupeKey: "ask:remote", kind: "agent-ask", meta: { priority: "P1" }, threadKey: remoteHostThread.key,
     title: "Enable feature flag X?", options: ["Enable", "Keep off"],
     contextSnapshot: { threadTitle: remoteHostThread.title, recentMessages: [{ role: "user", text: "Feature flag X" }, { role: "assistant", text: remoteHostThread.lastAgentText }] }
   });
@@ -359,7 +359,7 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(judgedInputs[0].candidateText.includes("Remote host task"), false);
   assert.equal(msgs.length, 2, "nothing posted when agent judged it unhelpful");
 
-  // 2. When a genuinely new decision arrives and agent approves with custom phrasing, it posts tagged proactive=true.
+  // 2. The judge may approve delivery, but the recorded decision is preserved.
   nowMs += 60_000;
   agentDecision = { send: true, reason: "New merge-ready PR", message: "Quick heads-up: PR #400 (Voice rollout) is green and ready for your merge call." };
   const readyThread = {
@@ -382,7 +382,9 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(approvedRes.posted, true);
   assert.equal(approvedRes.agentReviewed, true);
   assert.equal(msgs.length, 3);
-  assert.equal(msgs[2].content, "Quick heads-up: PR #400 (Voice rollout) is green and ready for your merge call.");
+  assert.match(msgs[2].content, /Voice rollout PR #400/);
+  assert.match(msgs[2].content, /Options: Merge.*Hold/i);
+  assert.doesNotMatch(msgs[2].content, /Quick heads-up/);
   assert.equal(msgs[2].metadata.proactive, true);
   assert.equal(msgs[2].metadata.proactiveMeta.agentReviewed, true);
 

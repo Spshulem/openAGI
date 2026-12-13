@@ -33,6 +33,7 @@ function decision(q, p) {
     options: options?.length ? options : undefined,
     recommendation: clip(v ? v.recommendation?.label : q.recommendation, 210),
     why: clip(v?.recommendation?.why, 260),
+    recommendationSource: q.recommendationSource ?? undefined,
     evidence: links(q.evidence ?? v?.evidence), media: links(q.media ?? v?.media),
     agent: clip(q.originalMessage, 680),
     source: !q.originalMessage ? "unavailable" : q.originalMessageTruncated ? "excerpt"
@@ -79,12 +80,20 @@ function sourceDetail(p, id) {
   if (!q) return { questionId: id, error: "No open question with that id in this portfolio." };
   const out = { questionId: id, threadKey: q.threadKey, originalMessage: clip(q.originalMessage, 12000),
     originalMessageTruncated: Boolean(q.originalMessageTruncated || q.originalMessage?.length > 12000),
-    separateQuestions: q.questionItems?.map(i => ({ question: clip(i.question, 400), status: i.state?.status })), evidence: links(q.evidence) };
+    ...decision(q, {}),
+    separateQuestions: q.questionItems?.map(i => ({
+      question: clip(i.question, 400), status: i.state?.status,
+      options: i.options, recommendation: i.recommendation, evidence: links(i.evidence)
+    })),
+    evidence: links(q.evidence), media: links(q.media) };
+  delete out.agent;
   if (!out.originalMessage) out.source = "unavailable";
+  else out.source = out.originalMessageTruncated ? "excerpt" : "full";
   if (size(out) > BUDGET) {
-    delete out.separateQuestions;
+    if (out.separateQuestions?.length) out.separateQuestions = out.separateQuestions.map(({ question, status }) => ({ question, status }));
     if (out.originalMessage) {
       out.originalMessageTruncated = true;
+      out.source = "excerpt";
       let n = 10000;
       while (size(out) > BUDGET && n > 1000) {
         out.originalMessage = clip(q.originalMessage, n);

@@ -77,7 +77,7 @@ import { applyPersona } from "./persona.js";
 import { createId, nowIso, summarizeText } from "./utils.js";
 import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
 import { MediaStore } from "./media-store.js";
-import { isPortfolioBriefJob } from "./fleet/brief.js";
+import { buildChiefOfStaffBriefPrompt, isPortfolioBriefJob, scheduledPortfolioCadence } from "./fleet/brief.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -1591,6 +1591,11 @@ export class AbiRuntime {
     const firedAt = new Date();
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const header = `[Scheduled run "${job.name}", ${describeSchedule(job)}. Now: ${firedAt.toLocaleString("en-US", { dateStyle: "full", timeStyle: "short" })} (${zone}). Do the task now and reply with the result.]`;
+    const portfolioCadence = scheduledPortfolioCadence(job);
+    const prompt = portfolioCadence ? buildChiefOfStaffBriefPrompt({ cadence: portfolioCadence }) : input.prompt;
+    const taskInstructions = portfolioCadence
+      ? "Read the current portfolio and present the brief. Do not take actions in this reporting turn."
+      : "Do not create another reminder. If an authorized follow-up is needed, find the exact existing Active Work goal and use fleet_act_active_work (op=schedule_recheck, id, delaySeconds). Verify the returned status and due time. A queued request or a promise to check is not a result.";
     let result;
     try {
       result = await this.agentHost.handleMessage({
@@ -1598,7 +1603,8 @@ export class AbiRuntime {
         from: input.target ?? "cron",
         agentId: input.agentId ?? "main",
         sessionId: input.sessionId,
-        text: `${header}\nDo not create another reminder. If an authorized follow-up is needed, find the exact existing Active Work goal and use fleet_act_active_work (op=schedule_recheck, id, delaySeconds). Verify the returned status and due time. A queued request or a promise to check is not a result.\n\n${input.prompt ?? "(empty scheduled prompt)"}`,
+        ...(portfolioCadence ? { ephemeral: true } : {}),
+        text: `${header}\n${taskInstructions}\n\n${prompt ?? "(empty scheduled prompt)"}`,
         metadata: { scheduledJobId: job.id, scheduledJobName: job.name, requestId: createId("req") },
         origin: "cron"
       }, {
@@ -1606,7 +1612,8 @@ export class AbiRuntime {
         // (scheduled-prompt.js). It lifts the scrutiny throttle so the owner's
         // routine can read and run skills; it is not owner authority, so
         // approval-gated tools still queue for the owner.
-        ownerSchedule: input.createdBy === "owner"
+        ownerSchedule: input.createdBy === "owner",
+        ...(portfolioCadence ? { isolatedContext: true, toolAllowlist: ["fleet_portfolio"] } : {})
       });
     } catch (error) {
       const errMsg = String(error?.message ?? error ?? "unknown error");
@@ -1692,7 +1699,7 @@ export class AbiRuntime {
     const fleet = this.fleet ?? this.fleetSupervisor;
     const trimmedReply = String(result?.reply ?? "").trim();
     const alreadyInSupervisorChat = (() => {
-      if (input.sessionId !== "devices:supervisor:main" || !trimmedReply) return false;
+      if (scheduledPortfolioCadence(job) || input.sessionId !== "devices:supervisor:main" || !trimmedReply) return false;
       try {
         const sess = this.agentHost?.store?.getSession?.("devices:supervisor:main");
         const recent = Array.isArray(sess?.messages) ? sess.messages.slice(-4) : [];
@@ -1704,7 +1711,7 @@ export class AbiRuntime {
       }
     })();
     if (
-      !result.delivered
+      (!result.delivered || scheduledPortfolioCadence(job))
       && typeof fleet?.postSupervisorChatUpdate === "function"
       && trimmedReply
       && (input.sessionId === "devices:supervisor:main" || Boolean(input.project) || isPortfolioBriefJob(job))
@@ -1729,6 +1736,7 @@ export class AbiRuntime {
             kind: isBrief ? "portfolio_brief" : "scheduled_routine",
             ...(result.stoppedAtProviderFailure ? { stoppedAtProviderFailure: result.stoppedAtProviderFailure } : {}),
             scheduledJobId: job.id,
+            scheduledJobName: job.name ?? null,
             project: input.project ?? null,
             ...(replyMedia ? { media: replyMedia } : {})
           }

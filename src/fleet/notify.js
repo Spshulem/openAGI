@@ -7,6 +7,7 @@ import { DEFAULTS, clampText } from "./contracts.js";
 import { isSuppressedByQuietCadence } from "./preferences.js";
 import { classifyAsk, decisionSummary, isGenericAsk, stripInternalIds } from "./decision-context.js";
 import { resolveBudgetTimeZone } from "../budget-guard.js";
+import { needsOwnerDecision } from "./cards.js";
 import { isQuestionSnoozed } from "./store.js";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -165,7 +166,7 @@ export function createNotifier({
         type: "fleet-question",
         sourceRef: { kind: "fleet", id: question.id },
         ...shown(question),
-        needsDecision: classifyAsk(question) === "decision",
+        needsDecision: needsOwnerDecision(question) && classifyAsk(question) === "decision",
         dedupeOpen: true
       });
       return item?.id ?? null;
@@ -185,7 +186,7 @@ export function createNotifier({
     // merge ask whose CI went red does not) is the Supervisor's state's to
     // say (getState syncs it), so this never raises the flag.
     const patch = shown(question);
-    if (classifyAsk(question) !== "decision") patch.needsDecision = false;
+    if (!needsOwnerDecision(question) || classifyAsk(question) !== "decision") patch.needsDecision = false;
     try { outreach.update(outreachId, patch); } catch { /* best-effort */ }
   };
 
@@ -256,7 +257,7 @@ export function createNotifier({
     if (isQuestionSnoozed(latest, at.getTime())) return { outreachId: latest.outreachId ?? null, pushed: false, skipped: "snoozed" };
     // FYIs and session errors are visible in Fleet but are not decisions:
     // they never ping the phone.
-    const isDecision = classifyAsk(latest) === "decision";
+    const isDecision = needsOwnerDecision(latest) && classifyAsk(latest) === "decision";
     const outreachId = latest.outreachId ?? postOutreach(latest);
     if (outreachId) {
       if (latest.outreachId) {
