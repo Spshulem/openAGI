@@ -1,135 +1,97 @@
-import AVFoundation
+@preconcurrency import AVFoundation
+import Combine
 import Foundation
-import Speech
+@preconcurrency import Speech
+import SupervisorChannelsKit
 
-/// Lightweight, crash-proof inline macOS dictation controller for agent chat
-/// composers. Safely verifies microphone & Speech Recognition authorization
-/// before touching `AVAudioEngine` so missing permissions never crash.
 @MainActor
 final class WorkspaceDictationController: ObservableObject {
   @Published private(set) var isListening = false
-  @Published private(set) var activeSlotKey: String? = nil
-  @Published private(set) var statusError: String? = nil
+  @Published private(set) var isFinishing = false
+  @Published private(set) var activeSlotKey: String?
+  @Published private(set) var statusError: String?
 
-  private var audioEngine: AVAudioEngine?
-  private var recognizer: SFSpeechRecognizer?
-  private var request: SFSpeechAudioBufferRecognitionRequest?
-  private var task: SFSpeechRecognitionTask?
-  private var generation: UInt = 0
-  private var basePrefix: String = ""
-  private var onTranscriptUpdate: ((String) -> Void)?
+  private var session: ChunkedDictation?
+  private var generation = UUID()
 
-  func toggle(slotKey: String, currentText: String, onUpdate: @escaping (String) -> Void) {
-    if isListening && activeSlotKey == slotKey {
-      stop()
+  func toggle(slotKey: String, currentText: @escaping () -> String, onUpdate: @escaping (String) -> Void) {
+    if activeSlotKey == slotKey {
+      guard !isFinishing else { return }
+      if let session {
+        isFinishing = true
+        session.finish()
+      } else {
+        stop()
+      }
       return
     }
     stop()
     statusError = nil
+    activeSlotKey = slotKey
+    let attempt = generation
+    let draft = currentText()
     Task { @MainActor in
-      await start(slotKey: slotKey, currentText: currentText, onUpdate: onUpdate)
+      await start(attempt: attempt, draft: draft, currentText: currentText, onUpdate: onUpdate)
     }
   }
 
   func stop() {
-    generation &+= 1
-    task?.cancel()
-    task = nil
-    request?.endAudio()
-    request = nil
-    if let engine = audioEngine {
-      engine.inputNode.removeTap(onBus: 0)
-      engine.stop()
-    }
-    audioEngine = nil
+    generation = UUID()
+    session?.stop()
+    session = nil
     isListening = false
+    isFinishing = false
     activeSlotKey = nil
-    onTranscriptUpdate = nil
   }
 
-  func clearError() {
-    statusError = nil
+  func clearError() { statusError = nil }
+
+  private func fail(_ message: String) {
+    stop()
+    statusError = message
   }
 
-  private func start(slotKey: String, currentText: String, onUpdate: @escaping (String) -> Void) async {
-    generation &+= 1
-    let mine = generation
-
+  private func start(attempt: UUID, draft: String, currentText: @escaping () -> String,
+                     onUpdate: @escaping (String) -> Void) async {
+    guard attempt == generation else { return }
     let micOK = await Self.requestMicrophone()
-    guard mine == generation else { return }
+    guard attempt == generation else { return }
     guard micOK else {
-      statusError = "Allow Microphone access in System Settings → Privacy & Security → Microphone to dictate."
+      fail("Allow Microphone access in System Settings → Privacy & Security → Microphone to dictate.")
       return
     }
 
     let speechOK = await Self.requestSpeechRecognition()
-    guard mine == generation else { return }
+    guard attempt == generation else { return }
     guard speechOK else {
-      statusError = "Allow Speech Recognition in System Settings → Privacy & Security → Speech Recognition to dictate."
+      fail("Allow Speech Recognition in System Settings → Privacy & Security → Speech Recognition to dictate.")
+      return
+    }
+    guard currentText() == draft else { stop(); return }
+
+    guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.isAvailable || recognizer.supportsOnDeviceRecognition else {
+      fail("Dictation isn't available right now on this Mac.")
       return
     }
 
-    guard let speechRecognizer = SFSpeechRecognizer(locale: .current), speechRecognizer.isAvailable else {
-      statusError = "Dictation isn't available right now on this Mac."
-      return
-    }
-
-    let engine = AVAudioEngine()
-    let inputNode = engine.inputNode
-    let format = inputNode.outputFormat(forBus: 0)
-    guard format.channelCount > 0, format.sampleRate > 0 else {
-      statusError = "No microphone input detected."
-      return
-    }
-
-    let recRequest = SFSpeechAudioBufferRecognitionRequest()
-    recRequest.shouldReportPartialResults = true
-    if speechRecognizer.supportsOnDeviceRecognition {
-      recRequest.requiresOnDeviceRecognition = true
-    }
-    if #available(macOS 13.0, *) {
-      recRequest.addsPunctuation = true
-    }
-
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-      recRequest.append(buffer)
-    }
-
-    do {
-      engine.prepare()
-      try engine.start()
-    } catch {
-      inputNode.removeTap(onBus: 0)
-      statusError = "Couldn't start dictation audio: \(error.localizedDescription)"
-      return
-    }
-
-    let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-    basePrefix = trimmed.isEmpty ? "" : (currentText.hasSuffix(" ") || currentText.hasSuffix("\n") ? currentText : currentText + " ")
-    recognizer = speechRecognizer
-    audioEngine = engine
-    request = recRequest
-    activeSlotKey = slotKey
-    onTranscriptUpdate = onUpdate
-    isListening = true
-    statusError = nil
-
-    task = speechRecognizer.recognitionTask(with: recRequest) { [weak self] result, error in
-      let spoken = result?.bestTranscription.formattedString
-      let isFinal = result?.isFinal ?? false
-      let errText = error?.localizedDescription
-      Task { @MainActor [weak self] in
-        guard let self, mine == self.generation, self.isListening else { return }
-        if let spoken, !spoken.isEmpty {
-          self.onTranscriptUpdate?(self.basePrefix + spoken)
-        }
-        if isFinal || errText != nil {
-          if let errText, !isFinal, (spoken ?? "").isEmpty {
-            self.statusError = "Dictation stopped: \(errText)"
-          }
-          self.stop()
-        }
+    var lastDraft = draft
+    let session = ChunkedDictation(recognizer: recognizer, draft: draft, update: { text in
+      guard currentText() == lastDraft else { return false }
+      if lastDraft != text {
+        lastDraft = text
+        onUpdate(text)
       }
+      return true
+    }, ended: { [weak self] error in
+      self?.stop()
+      self?.statusError = error
+    })
+    self.session = session
+    do {
+      try session.start()
+      isListening = true
+    } catch {
+      fail("Couldn't start dictation audio: \(error.localizedDescription)")
     }
   }
 
@@ -150,7 +112,7 @@ final class WorkspaceDictationController: ObservableObject {
       return true
     case .notDetermined:
       return await withCheckedContinuation { continuation in
-        SFSpeechRecognizer.requestAuthorization { status in
+        SFSpeechRecognizer.requestAuthorization { @Sendable status in
           continuation.resume(returning: status == .authorized)
         }
       }

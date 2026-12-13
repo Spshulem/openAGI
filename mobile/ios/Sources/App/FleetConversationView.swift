@@ -963,11 +963,11 @@ struct FleetConversationView: View {
 
                     Button {
                         if dictation.isListening || dictation.isStarting {
-                            dictation.stop()
+                            dictation.finish()
                         } else {
                             composerFocused = false
                             Task {
-                                await dictation.start(draft: replyText) { updated in
+                                await dictation.start(draft: replyText, currentDraft: { replyText }) { updated in
                                     replyText = updated
                                 }
                             }
@@ -985,7 +985,8 @@ struct FleetConversationView: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled(sendingReply)
+                    .disabled(sendingReply || dictation.isFinishing)
+                    .accessibilityValue(dictation.isFinishing ? "Finishing" : dictation.isListening ? "Listening" : "")
                     .accessibilityLabel(dictation.isListening || dictation.isStarting ? "Stop dictation" : "Dictate message")
                     .accessibilityIdentifier("conversation-dictation-button")
 
