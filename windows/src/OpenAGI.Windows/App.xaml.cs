@@ -9,17 +9,13 @@ public partial class App : Application
 
     public App()
     {
+        SelfTest.Parse(Environment.GetCommandLineArgs());
+        UnhandledException += (_, e) => SelfTest.Fail("unhandled: " + e.Exception);
         InitializeComponent();
-        UnhandledException += (_, e) =>
-        {
-            SelfTest.Fail("unhandled: " + e.Exception);
-            e.Handled = !SelfTest.Enabled;
-        };
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        SelfTest.Parse(Environment.GetCommandLineArgs());
         _window = new MainWindow();
         _window.Activate();
         if (SelfTest.Enabled) _window.RunSelfTest();

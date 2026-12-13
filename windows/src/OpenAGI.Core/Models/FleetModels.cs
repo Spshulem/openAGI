@@ -204,8 +204,8 @@ public sealed record ModelSettings(string? Preference, string? ActiveProvider, s
     }
 }
 
-public sealed record HubHealth(bool Ok, string? Version, string? Raw)
+public sealed record HubHealth(bool Ok, string? Version, string? Raw, bool FirstRun = false)
 {
     public static HubHealth From(JsonNode? root, string? raw) =>
-        new(root.Bool("ok", true) && root.Str("status") is null or "ok" or "healthy", root.NonEmpty("version"), raw);
+        new(root.Bool("ok"), root.NonEmpty("version"), raw, root.Bool("firstRun"));
 }

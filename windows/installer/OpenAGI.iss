@@ -14,6 +14,8 @@
 AppId={{6C1D7E52-4B0B-4E5E-9E0A-0A9C3B1F7A11}
 AppName=OpenAGI
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoCompany=OpenAGI
 AppPublisher=OpenAGI
 AppPublisherURL=https://github.com/Spshulem/openAGI
 DefaultDirName={localappdata}\Programs\OpenAGI

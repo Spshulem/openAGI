@@ -4,7 +4,7 @@ using OpenAGI.Core.Models;
 
 namespace OpenAGI.Core.ViewModels;
 
-/// #general — the shared Supervisor conversation, with streamed replies.
+/// #general — streamed replies and the shared Hub queue.
 public sealed class SupervisorChatViewModel : ObservableObject
 {
     private readonly Func<IHubClient?> _client;
@@ -12,33 +12,56 @@ public sealed class SupervisorChatViewModel : ObservableObject
     private string _streamingText = "";
     private string? _turnStatus;
     private string? _error;
+    private string? _historyError;
+    private string? _queueError;
+    private string? _queueNotice;
     private string? _activeRequestId;
     private string? _focusedCardId;
     private CancellationTokenSource? _sendCts;
+    private SupervisorQueueSnapshot? _queue;
+    private SupervisorTurnProgress? _remoteTurn;
+    private (string Id, string Text, string? Card)? _pendingQueueSend;
+    private (string Id, string Text, string? Card)? _pendingStreamSend;
+    private int _historyRequest;
+    private int _historyApplied;
+    private bool _queueBusy;
 
     public SupervisorChatViewModel(Func<IHubClient?> client)
     {
         _client = client;
         SendCommand = new AsyncCommand(SendAsync, () => CanSend);
-        StopCommand = new AsyncCommand(StopAsync, () => IsSending);
+        StopCommand = new AsyncCommand(() => StopAsync(), () => CanStop);
     }
 
     public ObservableCollection<ChatLine> Messages { get; } = [];
+    public ObservableCollection<SupervisorQueueItem> QueueItems { get; } = [];
     public AsyncCommand SendCommand { get; }
     public AsyncCommand StopCommand { get; }
 
     public string Draft
     {
         get => _draft;
-        set { if (Set(ref _draft, value)) SendCommand.RaiseCanExecuteChanged(); }
+        set { if (Set(ref _draft, value)) UpdateControls(); }
     }
 
-    /// Text of the reply currently streaming in (delta frames), empty when idle.
     public string StreamingText { get => _streamingText; private set => Set(ref _streamingText, value); }
     public string? TurnStatus { get => _turnStatus; private set => Set(ref _turnStatus, value); }
     public string? Error { get => _error; set => Set(ref _error, value); }
+    public string? QueueError { get => _queueError; private set => Set(ref _queueError, value); }
+    public string? QueueNotice { get => _queueNotice; private set => Set(ref _queueNotice, value); }
+    public bool QueueBusy
+    {
+        get => _queueBusy;
+        private set { if (Set(ref _queueBusy, value)) UpdateControls(); }
+    }
     public bool IsSending => _activeRequestId is not null;
-    public bool CanSend => !IsSending && !string.IsNullOrWhiteSpace(Draft) && _client() is not null;
+    public bool HasQueue => _queue is not null;
+    private (string Id, string Text, string? Card)? StreamRetry =>
+        _pendingStreamSend is { } retry && retry.Text == Draft.Trim() && retry.Card == FocusedCardId ? retry : null;
+    public bool ShouldQueue => StreamRetry is null && HasQueue && (IsSending || _remoteTurn is not null || QueueItems.Count > 0);
+    public bool CanSend => _client() is not null && (!IsSending || ShouldQueue) && !QueueBusy && !string.IsNullOrWhiteSpace(Draft);
+    private string? StoppableRequest => _activeRequestId ?? _remoteTurn?.RequestId ?? QueueItems.FirstOrDefault(item => item.IsRunning)?.RequestId;
+    public bool CanStop => _client() is not null && StoppableRequest is not null;
 
     /// The #needs-you card the owner is asking about (sent as focusedCardId).
     public string? FocusedCardId { get => _focusedCardId; set => Set(ref _focusedCardId, value); }
@@ -46,13 +69,24 @@ public sealed class SupervisorChatViewModel : ObservableObject
     public async Task RefreshAsync(CancellationToken ct = default)
     {
         if (_client() is not { } client) return;
+        var request = ++_historyRequest;
         try
         {
             var history = await client.GetSupervisorMessagesAsync(50, ct);
+            if (!ReferenceEquals(client, _client())) return;
+            // Queue revisions and history reads can arrive out of order.
+            ApplyQueue(history.Queue);
+            if (request < _historyApplied) return;
+            _historyApplied = request;
+            if (Error == _historyError) Error = null;
+            _historyError = null;
             ApplyHistory(history);
-            Error = null;
         }
-        catch (HubException e) { Error = e.Message; }
+        catch (HubException e)
+        {
+            if (ReferenceEquals(client, _client()) && request >= _historyApplied && (Error is null || Error == _historyError))
+                Error = _historyError = e.Message;
+        }
     }
 
     internal void ApplyHistory(SupervisorHistory history)
@@ -65,33 +99,63 @@ public sealed class SupervisorChatViewModel : ObservableObject
             if (pending is not null) lines.Add(pending);
         }
         Messages.SyncTo(lines);
-        if (!IsSending)
-            TurnStatus = history.InFlight.FirstOrDefault()?.Describe();
+        _remoteTurn = history.InFlight.FirstOrDefault(t => t.RequestId != _activeRequestId && t.Stage != "queued");
+        if (!IsSending) TurnStatus = _remoteTurn?.Describe();
+        UpdateControls();
+    }
+
+    internal void ApplyQueue(SupervisorQueueSnapshot? queue)
+    {
+        if (queue is null || (_queue is not null && queue.Revision < _queue.Revision)) return;
+        _queue = queue;
+        QueueItems.SyncTo(queue.Items);
+        UpdateControls();
     }
 
     public static ChatLine ToLine(SupervisorMessage m) => new(
-        m.Id,
-        m.IsUser ? (m.SourceName ?? "You") : "Supervisor",
-        m.Text, m.At, m.IsUser);
+        m.Id, m.IsUser ? (m.SourceName ?? "You") : "Supervisor", m.Text, m.At, m.IsUser);
 
     public async Task SendAsync()
     {
-        if (_client() is not { } client || string.IsNullOrWhiteSpace(Draft) || IsSending) return;
+        if (!CanSend || _client() is not { } client) return;
         var text = Draft.Trim();
-        var requestId = HubClient.NewRequestId();
-        Draft = "";
-        Error = null;
+        var card = FocusedCardId;
+        if (_pendingQueueSend is { } previous && previous.Text == text && previous.Card == card)
+        {
+            await EnqueueAsync(client, previous);
+            return;
+        }
+        var requestId = StreamRetry?.Id ?? HubClient.NewRequestId();
+        if (ShouldQueue)
+        {
+            await EnqueueAsync(client, (requestId, text, card));
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _pendingStreamSend = null;
+        _sendCts = cts;
         _activeRequestId = requestId;
+        Draft = "";
+        FocusedCardId = null;
+        Error = null;
         OnPropertyChanged(nameof(IsSending));
-        StopCommand.RaiseCanExecuteChanged();
+        UpdateControls();
         Messages.Add(new ChatLine("local-" + requestId, "You", text, DateTimeOffset.Now.ToString("o"), true, IsPending: true));
         StreamingText = "";
         TurnStatus = "Sending";
-        _sendCts = new CancellationTokenSource();
+        void KeepUncertainDraft()
+        {
+            _pendingStreamSend = (requestId, text, card);
+            if (string.IsNullOrEmpty(Draft)) { FocusedCardId = card; Draft = text; }
+        }
+
         try
         {
-            await foreach (var update in client.SendSupervisorMessageAsync(text, requestId, FocusedCardId, _sendCts.Token))
+            var finished = false;
+            await foreach (var update in client.SendSupervisorMessageAsync(text, requestId, card, cts.Token))
             {
+                if (!ReferenceEquals(client, _client())) return;
                 switch (update)
                 {
                     case SupervisorStreamUpdate.Status s:
@@ -100,50 +164,161 @@ public sealed class SupervisorChatViewModel : ObservableObject
                     case SupervisorStreamUpdate.Delta d:
                         StreamingText = d.Reset ? d.Text : StreamingText + d.Text;
                         break;
-                    case SupervisorStreamUpdate.Failure f when f.Code is "stopped" or "removed":
+                    case SupervisorStreamUpdate.Final f:
+                        finished = true;
+                        if (!string.IsNullOrWhiteSpace(f.Text)) StreamingText = f.Text;
                         break;
                     case SupervisorStreamUpdate.Failure f:
-                        Error = f.Error;
+                        finished = true;
+                        if (f.Code is not ("stopped" or "removed")) Error = f.Error;
                         break;
                 }
             }
+            if (!finished && ReferenceEquals(client, _client()))
+            {
+                Error = "The live reply disconnected. Send the same draft to reconnect.";
+                KeepUncertainDraft();
+            }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception e) when (e is IOException or HttpRequestException or OperationCanceledException)
+        {
+            if (ReferenceEquals(client, _client()))
+            {
+                Error = "The live reply disconnected. Send the same draft to reconnect.";
+                KeepUncertainDraft();
+            }
+        }
         catch (HubException e)
         {
-            Error = e.Message;
-            if (e.Code == "agent-host-disabled" || e.Message.Contains("agent-host-disabled", StringComparison.Ordinal))
-                Error = "No model is set up on this Hub yet. Pick a model above or finish setup in the browser.";
-            // Put the text back so nothing typed is lost.
-            if (string.IsNullOrEmpty(Draft)) Draft = text;
+            if (ReferenceEquals(client, _client()))
+            {
+                Error = e.Code == "agent-host-disabled" ? "No model is set up on this Hub yet. Finish setup in the browser." : e.Message;
+                if (e.Status is null || (int)e.Status >= 500) KeepUncertainDraft();
+                else if (string.IsNullOrEmpty(Draft)) { FocusedCardId = card; Draft = text; }
+            }
         }
         finally
         {
-            _activeRequestId = null;
-            _sendCts?.Dispose();
-            _sendCts = null;
-            OnPropertyChanged(nameof(IsSending));
-            StopCommand.RaiseCanExecuteChanged();
-            SendCommand.RaiseCanExecuteChanged();
-            // The reload must not hide why the send failed.
-            var sendError = Error;
-            await RefreshAsync();
-            if (sendError is not null) Error = sendError;
-            StreamingText = "";
-            TurnStatus = null;
+            try
+            {
+                if (ReferenceEquals(client, _client())) await RefreshAsync();
+                if (ReferenceEquals(_sendCts, cts))
+                {
+                    var pending = Messages.FirstOrDefault(line => line.Id == "local-" + requestId);
+                    if (pending is not null) Messages.Remove(pending);
+                    _activeRequestId = null;
+                    _sendCts = null;
+                    StreamingText = "";
+                    TurnStatus = _remoteTurn?.Describe();
+                    OnPropertyChanged(nameof(IsSending));
+                    UpdateControls();
+                }
+            }
+            finally { cts.Dispose(); }
         }
     }
 
-    private async Task StopAsync()
+    private async Task EnqueueAsync(IHubClient client, (string Id, string Text, string? Card) submission)
     {
-        if (_activeRequestId is not { } rid || _client() is not { } client) return;
-        try { await client.InterruptSupervisorAsync(rid); }
-        catch (HubException e) { Error = e.Message; _sendCts?.Cancel(); }
+        QueueBusy = true;
+        QueueError = QueueNotice = null;
+        _pendingQueueSend = submission;
+        try
+        {
+            var result = await client.EnqueueSupervisorAsync(submission.Text, submission.Id, submission.Card);
+            if (!ReferenceEquals(client, _client())) return;
+            ApplyQueue(result.Queue);
+            _pendingQueueSend = null;
+            if (Draft.Trim() == submission.Text && FocusedCardId == submission.Card) { Draft = ""; FocusedCardId = null; }
+            QueueNotice = "Message accepted by the Hub.";
+        }
+        catch (HubException e)
+        {
+            if (!ReferenceEquals(client, _client())) return;
+            QueueError = e.Message;
+            // A retry of unchanged text uses the same ID if delivery was uncertain.
+            if (e.Status is not null && (int)e.Status < 500) _pendingQueueSend = null;
+        }
+        finally { if (ReferenceEquals(client, _client())) QueueBusy = false; }
     }
 
-    public void NotifyClientChanged()
+    public async Task<bool> UpdateQueueAsync(SupervisorQueueItem item, SupervisorQueueAction action, string? text = null)
+    {
+        if (_client() is not { } client || QueueBusy || !item.CanEdit || (action == SupervisorQueueAction.Edit && string.IsNullOrWhiteSpace(text))) return false;
+        QueueBusy = true;
+        QueueError = QueueNotice = null;
+        try
+        {
+            var result = await client.UpdateSupervisorQueueAsync(item, action, text?.Trim());
+            if (!ReferenceEquals(client, _client())) return false;
+            ApplyQueue(result.Queue);
+            if (action == SupervisorQueueAction.SendNow) QueueNotice = StopNotice(result);
+            return true;
+        }
+        catch (HubException e)
+        {
+            if (ReferenceEquals(client, _client()))
+            {
+                QueueError = e.Message;
+                if (e.IsConflict) await RefreshAsync();
+            }
+            return false;
+        }
+        finally { if (ReferenceEquals(client, _client())) QueueBusy = false; }
+    }
+
+    public async Task StopAsync(string? requestId = null)
+    {
+        if ((requestId ?? StoppableRequest) is not { } id || _client() is not { } client || QueueBusy) return;
+        QueueBusy = true;
+        QueueError = QueueNotice = null;
+        try
+        {
+            var result = await client.InterruptSupervisorAsync(id);
+            if (!ReferenceEquals(client, _client())) return;
+            QueueNotice = StopNotice(result);
+            await RefreshAsync();
+        }
+        catch (HubException e) { if (ReferenceEquals(client, _client())) QueueError = e.Message; }
+        finally { if (ReferenceEquals(client, _client())) QueueBusy = false; }
+    }
+
+    private static string? StopNotice(SupervisorQueueResult result) => result.Status switch
+    {
+        "stopping" when result.Tool is { } tool => $"Stopping after {tool} finishes.",
+        "stopping" => "Stopping the current reply.",
+        "interrupted" => "Reply stopped.",
+        "not_found" or "finished" => "That reply is no longer running.",
+        _ => null,
+    };
+
+    public void Reset()
+    {
+        // The send owns the cancellation source and disposes it as it unwinds.
+        _sendCts?.Cancel();
+        _sendCts = null;
+        _activeRequestId = null;
+        _remoteTurn = null;
+        _queue = null;
+        _pendingQueueSend = _pendingStreamSend = null;
+        Messages.Clear();
+        QueueItems.Clear();
+        Draft = StreamingText = "";
+        FocusedCardId = Error = _historyError = QueueError = QueueNotice = TurnStatus = null;
+        QueueBusy = false;
+        OnPropertyChanged(nameof(IsSending));
+        UpdateControls();
+    }
+
+    public void NotifyClientChanged() => UpdateControls();
+
+    private void UpdateControls()
     {
         SendCommand.RaiseCanExecuteChanged();
+        StopCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(CanSend));
+        OnPropertyChanged(nameof(ShouldQueue));
+        OnPropertyChanged(nameof(CanStop));
     }
 }

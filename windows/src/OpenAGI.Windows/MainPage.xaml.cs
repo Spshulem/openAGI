@@ -1,8 +1,8 @@
-using System.ComponentModel;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using OpenAGI.Core.Hub;
 using OpenAGI.Core.Models;
 using OpenAGI.Core.ViewModels;
 using OpenAGI.Core.Workspaces;
@@ -25,11 +25,14 @@ public sealed partial class MainPage : Page
     }
 
     public MainViewModel? ViewModel { get; private set; }
+    internal bool IsLocalSetupVisible => SetupOverlay.Visibility == Visibility.Visible && OpenLocalSetup.Visibility == Visibility.Visible;
+    internal bool IsQueueVisible => QueuePanel.Visibility == Visibility.Visible;
 
     public void Attach(MainViewModel vm)
     {
         ViewModel = vm;
         GeneralList.ItemsSource = vm.Supervisor.Messages;
+        QueueList.ItemsSource = vm.Supervisor.QueueItems;
         AgentList.ItemsSource = vm.AgentChat.Messages;
         NeedsYouList.ItemsSource = vm.NeedsYou.Items;
         SidebarList.ItemsSource = vm.Workspaces.Rows;
@@ -64,8 +67,16 @@ public sealed partial class MainPage : Page
         if (showSetup) SetupOverlay.Visibility = Visibility.Visible;
         else if (property is nameof(MainViewModel.Status) && vm.Status == ConnectionStatus.Connected) SetupOverlay.Visibility = Visibility.Collapsed;
         CloseSetup.Visibility = Ui.Show(vm.Client is not null && !vm.NeedsSetup);
-        PairError.Text = vm.PairingError ?? "";
-        PairButton.IsEnabled = vm.Status != ConnectionStatus.Connecting;
+        PairError.Text = vm.PairingError ?? (vm.Status is ConnectionStatus.Unreachable or ConnectionStatus.Unauthorized ? vm.StatusDetail : null) ?? "";
+        PairButton.IsEnabled = UseLocalButton.IsEnabled = vm.Status != ConnectionStatus.Connecting;
+        var localSetup = vm.Status == ConnectionStatus.SetupRequired && vm.Client?.Connection.Mode == HubAuthMode.LocalOwner;
+        OpenLocalSetup.Visibility = Ui.Show(localSetup);
+        UseLocalButton.Content = localSetup ? "Check again after setup" : "Use OpenAGI on this PC";
+        if (property == nameof(MainViewModel.Client) && vm.AgentChat.Session is null)
+        {
+            GeneralPane.Visibility = Visibility.Visible;
+            AgentPane.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void SyncSupervisor()
@@ -76,8 +87,18 @@ public sealed partial class MainPage : Page
         TurnStatus.Text = s.TurnStatus ?? "";
         TurnRing.IsActive = s.IsSending || s.TurnStatus is not null;
         GeneralError.Text = s.Error ?? "";
+        GeneralError.Visibility = Ui.ShowText(s.Error);
         GeneralSend.IsEnabled = s.CanSend;
-        GeneralStop.Visibility = Ui.Show(s.IsSending);
+        GeneralSend.Content = s.ShouldQueue ? "Queue" : "Send";
+        GeneralStop.Visibility = Ui.Show(s.CanStop);
+        GeneralStop.IsEnabled = !s.QueueBusy;
+        QueueList.IsEnabled = !s.QueueBusy;
+        QueuePanel.Visibility = Ui.Show(s.QueueItems.Count > 0);
+        QueuePanel.Header = $"Shared queue ({s.QueueItems.Count})";
+        QueueError.Text = s.QueueError ?? "";
+        QueueError.Visibility = Ui.ShowText(s.QueueError);
+        QueueNotice.Text = s.QueueNotice ?? "";
+        QueueNotice.Visibility = Ui.ShowText(s.QueueNotice);
         if (GeneralComposer.Text != s.Draft)
         {
             _syncing = true;
@@ -189,6 +210,48 @@ public sealed partial class MainPage : Page
     }
 
     private void OnGeneralStop(object sender, RoutedEventArgs e) => ViewModel?.Supervisor.StopCommand.Execute(null);
+
+    private async void OnEditQueue(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel?.Supervisor is not { } vm || sender is not Button { Tag: SupervisorQueueItem item }) return;
+        var box = new TextBox { Text = item.Text, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 200, Header = "Queued message" };
+        var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(box);
+        panel.Children.Add(error);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Edit queued message", Content = panel,
+            PrimaryButtonText = "Save", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
+        };
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                args.Cancel = !await vm.UpdateQueueAsync(item, SupervisorQueueAction.Edit, box.Text);
+                if (args.Cancel) error.Text = vm.QueueError ?? "Enter a message before saving.";
+            }
+            finally { deferral.Complete(); }
+        };
+        await dialog.ShowAsync();
+    }
+
+    private async void OnSendQueueNow(object sender, RoutedEventArgs e) => await ActOnQueueAsync(sender, SupervisorQueueAction.SendNow);
+    private async void OnRunQueueParallel(object sender, RoutedEventArgs e) => await ActOnQueueAsync(sender, SupervisorQueueAction.RunInParallel);
+    private async void OnRemoveQueue(object sender, RoutedEventArgs e) => await ActOnQueueAsync(sender, SupervisorQueueAction.Remove);
+
+    private async Task ActOnQueueAsync(object sender, SupervisorQueueAction action)
+    {
+        if (ViewModel?.Supervisor is { } vm && sender is Button { Tag: SupervisorQueueItem item })
+            await vm.UpdateQueueAsync(item, action);
+    }
+
+    private async void OnStopQueue(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel?.Supervisor is { } vm && sender is Button { Tag: SupervisorQueueItem item })
+            await vm.StopAsync(item.RequestId);
+    }
 
     // ---------- agent chat ----------
 
@@ -322,8 +385,16 @@ public sealed partial class MainPage : Page
     private async void OnConnectLocal(object sender, RoutedEventArgs e)
     {
         if (ViewModel is null) return;
+        SetupOverlay.Visibility = Visibility.Visible;
         await ViewModel.ConnectLocalCommand.ExecuteAsync();
         Sync(null);
+    }
+
+    private async void OnOpenLocalSetup(object sender, RoutedEventArgs e)
+    {
+        // Only launch the known loopback setup page; no credentials in the URL.
+        if (!await Launcher.LaunchUriAsync(new Uri(HubConnection.LocalBaseUrl, "/setup")))
+            PairError.Text = "Open http://127.0.0.1:43210/setup in your browser.";
     }
 
     private async void OnPair(object sender, RoutedEventArgs e)

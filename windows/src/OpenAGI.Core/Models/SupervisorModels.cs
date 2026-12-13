@@ -45,12 +45,44 @@ public sealed record SupervisorTurnProgress(string RequestId, string Stage, stri
     };
 }
 
-public sealed record SupervisorHistory(IReadOnlyList<SupervisorMessage> Messages, IReadOnlyList<SupervisorTurnProgress> InFlight)
+public sealed record SupervisorHistory(IReadOnlyList<SupervisorMessage> Messages, IReadOnlyList<SupervisorTurnProgress> InFlight,
+    SupervisorQueueSnapshot? Queue = null)
 {
     public static SupervisorHistory From(JsonNode? root) => new(
         root.Arr("messages").Select(SupervisorMessage.From).OfType<SupervisorMessage>().ToList(),
-        root.Arr("inFlight").Select(SupervisorTurnProgress.From).OfType<SupervisorTurnProgress>().ToList());
+        root.Arr("inFlight").Select(SupervisorTurnProgress.From).OfType<SupervisorTurnProgress>().ToList(),
+        SupervisorQueueSnapshot.From(root.Obj("queue")));
 }
+
+public sealed record SupervisorQueueItem(string RequestId, string Text, string State, int Revision, string? SourceName,
+    string? Lane, string? HeldBy, string? WaitReason)
+{
+    public bool CanEdit => State == "queued";
+    public bool IsRunning => State == "running";
+    public string Detail => string.Join(" · ", new[] {
+        State switch { "running" when Lane == "parallel" => "Running in parallel", "running" => "Running",
+            "held" => "Being edited", _ => "Queued" }, HeldBy ?? SourceName, WaitReason }.OfType<string>());
+
+    internal static SupervisorQueueItem? From(JsonNode? n) =>
+        n.NonEmpty("requestId") is { } id && n.Int("revision") is { } revision && n.NonEmpty("state") is { } state
+            ? new(id, n.Str("text") ?? "", state, revision, n.Obj("source").NonEmpty("name"),
+                n.NonEmpty("lane"), n.NonEmpty("heldBy"), n.NonEmpty("waitReason"))
+            : null;
+}
+
+public sealed record SupervisorQueueSnapshot(int Revision, IReadOnlyList<SupervisorQueueItem> Items)
+{
+    internal static SupervisorQueueSnapshot? From(JsonNode? n) => n.Int("revision") is { } revision
+        ? new(revision, n.Arr("items").Select(SupervisorQueueItem.From).OfType<SupervisorQueueItem>().ToList()) : null;
+}
+
+public sealed record SupervisorQueueResult(SupervisorQueueSnapshot? Queue, string? Status, string? Tool)
+{
+    internal static SupervisorQueueResult From(JsonNode? n) => new(SupervisorQueueSnapshot.From(n.Obj("queue")),
+        n.NonEmpty("status"), n.NonEmpty("tool"));
+}
+
+public enum SupervisorQueueAction { Edit, Remove, SendNow, RunInParallel }
 
 /// Live frames from POST /message with Accept: text/event-stream
 /// (see the "Stream lifecycle" comment in src/hosted-interface.js).
