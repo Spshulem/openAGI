@@ -761,7 +761,9 @@ export class CodingChatQueue {
             continue;
           }
 
-          if (this.beforeDispatch && (next.ownerInstruction || next.senderDevice === "fleet")) {
+          // Every delivery obeys destination policy. Provenance is required
+          // to *record* an instruction, never to enforce an existing hold.
+          if (this.beforeDispatch) {
             const revision = next.revision;
             const control = this.lastControl.get(chatId);
             if (this.controlWrites.has(chatId)) continue;

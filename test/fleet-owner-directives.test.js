@@ -14,6 +14,34 @@ import { CodingChatQueue } from "../src/coding/queue.js";
 const a = "coding:first";
 const b = "coding:second";
 
+test("restored and migrated queue messages obey a hold but cannot issue directives", async t => {
+  const { create, at } = make(t);
+  const sup = create();
+  const dir = path.join(sup.dataDir, "legacy-queue");
+  const delivered = [], recorded = [];
+  const writeRouter = { sendTurn: async item => { delivered.push(item.requestId); return { ok: true }; } };
+  const old = new CodingChatQueue({ dir, now: at, writeRouter });
+  old.enqueue("first", { requestId: "legacy", text: "Unstarted work", senderDevice: "mac" });
+  sup.recordOwnerDirectiveTurn({ text: "Do not act on this thread.", threadKey: a, source: "hold:before-import" }, ownerPrincipal("owner"));
+  const queue = new CodingChatQueue({
+    dir, now: at, writeRouter,
+    captureControl: async item => { recorded.push(item.text); },
+    beforeDispatch: async item => {
+      const detail = await sup.directiveDeliveryHold({ thread: { key: "coding:" + item.chatId }, queuedAt: item.createdAt });
+      return detail ? { detail } : null;
+    }
+  });
+  queue.restoreOnBoot();
+  queue.enqueue("first", { requestId: "migration", text: "Reopen this thread.", senderDevice: "paseo-cutover" });
+  queue.enqueue("second", { requestId: "unrelated", text: "Existing work", senderDevice: "paseo-cutover" });
+  await queue.drain("first");
+  await queue.drain("second");
+  assert.deepEqual(recorded, []);
+  assert.deepEqual(delivered, ["unrelated"]);
+  assert.deepEqual(queue.list("first").map(i => i.status), ["cancelled", "cancelled"]);
+  assert.ok(sup.directiveDeliveryHold({ thread: { key: a } }));
+});
+
 test("a separate publishing ask survives a completed job, but not a later close-out", () => {
   const originalMessage = "The previous task is already shipped and verified. Should I publish the new release notes?";
   const ask = { kind: "agent-ask", originalMessage, body: "Should I publish the new release notes?" };
