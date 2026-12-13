@@ -723,14 +723,14 @@ export class CodingChatQueue {
               this._emit(chatId);
               if (!this.closed) this._scheduleHostRetry(chatId);
               break;
-            } else if (err?.code === "lease_held") {
+            } else if (err?.code === "lease_held" || (err instanceof WriteRouteRefusedError && err.code === "source_turn_active")) {
               next.status = "queued";
               next.error = err.message;
               next.revision += 1;
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
-              if (!this.closed) this._scheduleLeaseRetry(chatId);
+              if (!this.closed) this._scheduleLeaseRetry(chatId, err.code === "source_turn_active" ? 10_000 : undefined);
               break;
             } else if (err instanceof LeaseConflictError) {
               // Mid-execution lease loss (lease_lost / stale_fencing_token): side effects may
