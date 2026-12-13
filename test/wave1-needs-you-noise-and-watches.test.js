@@ -18,7 +18,7 @@ import {
   buildStrategicIterationPrompt,
   evaluateHandoffWatch
 } from "../src/fleet/handoff-watch.js";
-import { FleetSupervisor, isTransientModelErrorStuckQuestion } from "../src/fleet/supervisor.js";
+import { FleetSupervisor, groupQuestions, isTransientModelErrorStuckQuestion } from "../src/fleet/supervisor.js";
 import { resolveSmartModelForTask } from "../src/fleet/coordinator.js";
 import { FleetStore } from "../src/fleet/store.js";
 
@@ -27,6 +27,56 @@ function makeTempDir(t, prefix = "openagi-wave1a-") {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test("a recovery keeps its own PR, never the PR in a sibling or past rule", () => {
+  const key = "coding:recovery";
+  const ask = body => groupQuestions([{
+    threadKey: key, playbook: "unblock-snag",
+    question: { kind: "stuck", title: "Tool failed", body, meta: { siblingThreadKey: "coding:other" } }
+  }], new Map([[key, { repo: "org/target" }]]))[0];
+  assert.equal(ask("No response. Owning sibling: Restore main (org/other#123)").prRef, null);
+  assert.equal(ask("Blocked on PR #7.\nConsulted sibling: Fix org/other#86").prRef, "org/target#7");
+  assert.equal(ask("Offline. Past rule: approve org/other#80").prRef, null);
+});
+
+test("a thread PR cannot settle a later provider authentication failure", t => {
+  const sup = new FleetSupervisor({ dataDir: makeTempDir(t) });
+  const ref = "org/project#98";
+  const question = {
+    kind: "stuck", threadKey: "coding:offline", playbook: "unblock-snag",
+    dedupeKey: "provider-offline", title: "Tool failed", body: "No response after two attempts",
+    options: ["keep going", "stop"], meta: { blockerKind: "env-or-tool-snag" },
+    contextSnapshot: { agentSummary: "API Error: 503 auth_unavailable: no auth available (providers=claude)" }
+  };
+  const byKey = new Map([[question.threadKey, { repo: "org/project", prRefs: [ref] }]]);
+  const [fresh] = groupQuestions([{ question, threadKey: question.threadKey, playbook: question.playbook }], byKey);
+  assert.equal(fresh.prRef, null);
+  const saved = sup.store.upsertQuestion({ ...question, prRef: ref });
+  sup.reapGhostQuestions({ prs: new Map([[ref, { ref, state: "MERGED" }]]), byKey });
+  assert.ok(sup.store.openQuestions().some(q => q.id === saved.id));
+});
+
+test("a merged PR cited only in an enrichment cannot reap a stored snag", t => {
+  const sup = new FleetSupervisor({ dataDir: makeTempDir(t) });
+  const ref = "org/project#325";
+  const seed = (id, body) => sup.store.upsertQuestion({
+    dedupeKey: id, kind: "stuck", threadKey: "coding:" + id, playbook: "unblock-snag",
+    prRef: ref, title: "Blocked on a tool", options: ["keep going", "stop"],
+    body, meta: { siblingThreadKey: "coding:other", siblingPrRef: "org/project#354" }
+  });
+  const other = seed("other-note", "No progress. Owning sibling: Recover PR #325 (#354)");
+  const own = seed("original", "Fix org/project#325. Owning sibling: Recover PR #325 (#354)");
+  sup.reapGhostQuestions({ prs: new Map([[ref, { ref, state: "MERGED" }]]) });
+  const open = sup.store.openQuestions().map(q => q.id);
+  assert.ok(open.includes(other.id));
+  assert.ok(!open.includes(own.id));
+  const deck = buildSupervisorDeck({ questions: [other], snapshot: { threads: [] } }, {
+    prsByKey: new Map([[ref, { ref, state: "CLOSED" }]])
+  });
+  const card = deck.cards.find(c => c.questionId === other.id);
+  assert.ok(card);
+  assert.equal(card.prRef, null);
+});
 
 const ORG_PROJECTS = [
   { name: "openAGI", repo: "spshulem/openAGI", pinned: true, matchers: ["openagi", "spshulem/openAGI"] },

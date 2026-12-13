@@ -35,7 +35,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, resolveCanonicalCardProject } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -92,6 +92,7 @@ import {
   hasAffirmativeDeployAuthorization,
   inspectPrVerificationStatus,
   isAlreadyDeployedAndVerified,
+  contradictsDeployMerge,
   isDeployApprovalGoalGate,
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
@@ -790,10 +791,11 @@ export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
       thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null,
       { knownRepos: allKnownRepos }
     );
+    const inherited = decision.question.prRef ?? thread?.prRefs?.[0] ?? null;
     return {
       ...decision.question,
       threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
-      prRef: explicitPrRef ?? decision.question.prRef ?? thread?.prRefs?.[0] ?? null,
+      prRef: explicitPrRef ?? (prOnlyInRecoveryContext(decision.question, inherited) ? null : inherited),
       playbook: decision.playbook
     };
   };
@@ -1983,6 +1985,8 @@ export class FleetSupervisor {
     // (e.g. `spshulem/ai-seo#376` when title explicitly says `bb-website #376`)
     // never overrides the explicitly named repository.
     const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos });
+    // Existing cards can have persisted a PR inferred from an appended note.
+    if (prOnlyInRecoveryContext(question, question.prRef ?? knownThread?.prRefs?.[0])) return explicitDirect;
     if (question.prRef && parsePrRef(question.prRef)) {
       if (hasConflictingNamedRepoPr(question, question.prRef)) {
         return explicitDirect ?? null;
@@ -3931,7 +3935,7 @@ export class FleetSupervisor {
       // 2. Auto-reap open ready / agent-ask / stuck questions whose linked PR
       //    is already MERGED or CLOSED in livePrs or terminalPrs.
       if (q.kind === "ready" || q.kind === "agent-ask" || q.kind === "stuck") {
-        const ref = this.inferQuestionPrRef(q, known) || q.prRef || null;
+        const ref = this.inferQuestionPrRef(q, known);
         const settled = ref ? settledPrs.get(String(ref).trim().toLowerCase()) : null;
         if (settled && !hasFollowupChoice(q)) {
           let keepPostMerge = false;
@@ -4056,6 +4060,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // built from them below, and back on the first read after the snooze.
     const open = allOpen.filter((question) => {
       if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
       const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
       return !keys.length || keys.some((key) => !store.mutedUntil(key));
     });
@@ -5728,6 +5733,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return true;
     }
     if (isDeployGateQuestion) {
+      if (contradictsDeployMerge(question, prInfo)) return true;
       if (prInfo.state === "CLOSED") return true;
       if (prInfo.state === "MERGED" && isNonDeployPrTitle(prInfo.title)) return true;
       const fallbackReply = primaryThread?.lastAgentFull || primaryThread?.lastAgentText || question.askContext || "";
@@ -5753,6 +5759,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
       }
       if (currentContract) {
+        // The goal wording may stay identical as a QA thread changes targets.
+        // An approval for the previous PR must never authorize its replacement.
+        if (isDeployGateQuestion && question.prRef && currentContract.prRef
+          && mergeAttemptKey(question.prRef) !== mergeAttemptKey(currentContract.prRef)) return true;
         if (isDeployGateQuestion && goalExcludesSeparateDeploy(currentContract.rawGoal || currentContract.goal)) {
           return true;
         }
@@ -5922,7 +5932,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6501,7 +6511,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6776,7 +6786,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6874,7 +6884,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this.isStaleGoalGateQuestion(question)) {
       this.resolveOutreach(question, "dismiss", "superseded");
       const dismissed = this.dismissQuestion(id);
-      const detail = "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent.";
+      const detail = "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent.";
       return {
         ok: false,
         status: "blocked",
@@ -8228,7 +8238,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (entry.questionId) {
         const linkedQ = this.store.question(entry.questionId);
         if (linkedQ && this.isStaleGoalGateQuestion(linkedQ, effectiveKey)) {
-          const detail = "Stale goal-gate question: the session's goal changed before the queued approval drained; nothing was sent.";
+          const detail = "Stale goal-gate question: the goal or PR changed while the approval was queued; nothing was sent.";
           this.store.removeQueuedOwnerMessage(entry.id);
           this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-answer", questionId: entry.questionId, status: "blocked", route: "paseo-queue", detail });
           results.push({ id: entry.id, threadKey: entry.threadKey, status: "dropped-stale-goal" });

@@ -19,6 +19,7 @@ import {
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 import {
   isAlreadyDeployedAndVerified,
+  contradictsDeployMerge,
   isDeployApprovalGoalGate,
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
@@ -108,6 +109,32 @@ function isLikelyRepoLeafPrefix(prefix, { text = "", matchIndex = 0, fallbackLea
   return false;
 }
 
+// Supervisor enrichment is useful display context, not evidence that this
+// question belongs to the PR of a sibling, precedent or dependent. The store
+// may have folded the separating newline into a space.
+function prEvidenceBody(question) {
+  const body = String(question?.body ?? "").slice(0, 600);
+  const meta = question?.meta;
+  if (!(meta?.siblingThreadKey || meta?.precedentId || meta?.precedentRule
+    || meta?.pastResolutionThreadKey || meta?.unblocksCount)) return body;
+  return body.split(/\s+(?:Owning sibling|Consulted sibling(?: session)?|Related owning session|Past owner guidance|Past rule|Past fix|Unblocks):/i, 1)[0];
+}
+
+export function prOnlyInRecoveryContext(question, ref) {
+  if (question?.kind !== "stuck" || !ref) return false;
+  const number = parsePrRef(ref)?.number;
+  if (!number) return false;
+  const body = String(question.body ?? "").slice(0, 600);
+  const own = prEvidenceBody(question);
+  const marker = new RegExp("#" + number + "\\b");
+  if (marker.test([question.title, own].join(" "))) return false;
+  if (marker.test(body.slice(own.length))) return true;
+  // A provider failure may inherit an old PR from the thread itself. Its
+  // recovery belongs to the provider path, not the PR completion sweep.
+  return question.meta?.blockerKind === "env-or-tool-snag"
+    && classifyErrorText(question.contextSnapshot?.agentSummary ?? "")?.kind === "provider-auth";
+}
+
 export function hasConflictingNamedRepoPr(question, prRef) {
   const parsed = parsePrRef(prRef);
   if (!parsed) return false;
@@ -115,7 +142,7 @@ export function hasConflictingNamedRepoPr(question, prRef) {
   const targetLeafLower = parsed.repo.split("/").pop().toLowerCase();
   const targetNum = String(parsed.number);
   const title = String(question?.title ?? "");
-  const body = String(question?.body ?? "").slice(0, 600);
+  const body = prEvidenceBody(question);
   for (const text of [title, body]) {
     if (!text) continue;
     for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
@@ -145,7 +172,7 @@ export function hasConflictingNamedRepoPr(question, prRef) {
 // and resolves `<repoLeaf> #N` against known org/repo slugs when available.
 export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null, knownPrRefs = null } = {}) {
   const title = String(question?.title ?? "");
-  const body = String(question?.body ?? "").slice(0, 600);
+  const body = prEvidenceBody(question);
   const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
     ? fallbackRepo.trim()
     : null;
@@ -564,6 +591,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
   );
   const effectivePr = pr ?? (rowPrMatches ? row.pr : null) ?? question.contextSnapshot?.pr ?? null;
   const settledPr = effectivePr && SETTLED_PR.has(effectivePr.state)
+    && !prOnlyInRecoveryContext(question, prRef)
     && (!prRef || !effectivePr.ref || String(effectivePr.ref).trim().toLowerCase() === String(prRef).trim().toLowerCase())
     ? effectivePr
     : null;
@@ -601,6 +629,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
       return false;
     }
     if (isDeployApprovalGoalGate(question)) {
+      if (contradictsDeployMerge(question, effectivePr)) return false;
       const replyText = row?.lastAgentFull || row?.lastAgentText || question.askContext || "";
       if (isAlreadyDeployedAndVerified(replyText)) return false;
       if (prState === "CLOSED") return false;
@@ -1557,7 +1586,8 @@ export function buildSupervisorCard(
       if (prRepo) allKnownRepos.add(prRepo);
     }
   }
-  const rawCandidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const storedRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const rawCandidatePrRef = prOnlyInRecoveryContext(question, storedRef) ? null : storedRef;
   const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
   const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs });
   const rawPrConflictsWithNamedRepo = Boolean(rawCandidatePrRef && hasConflictingNamedRepoPr(question, rawCandidatePrRef));
@@ -1586,7 +1616,8 @@ export function buildSupervisorCard(
     question = withoutConflictingPr(question, origin);
     if (row) row = { ...row, pr: null, prRef: null };
   }
-  const matchesPrRef = (candidate) => Boolean(!conflict && candidate && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
+  const matchesPrRef = (candidate) => Boolean(!conflict && candidate && !prOnlyInRecoveryContext(question, candidate.ref)
+    && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
   let candidatePrLookup = candidatePrRef ? prsByKey.get(candidatePrRef) : null;
   if (!candidatePrLookup && candidatePrRef && prsByKey?.entries) {

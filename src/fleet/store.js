@@ -897,7 +897,15 @@ export class FleetStore {
       ...(kind === "agent-ask" ? { mergeAsk: Boolean(mergeAsk), askedBy: askedBy ?? null } : {})
     };
     const head = typeof askedHead === "string" && askedHead ? askedHead : null;
-    const key = String(dedupeKey ?? "").trim() || `${fields.threadKey ?? "fleet"}:${fields.title}`;
+    let key = String(dedupeKey ?? "").trim() || `${fields.threadKey ?? "fleet"}:${fields.title}`;
+    // A deploy decision can outlive the PR a long-running QA thread tracks.
+    // Never rewrite the target behind an existing card ID. Keep legacy holds
+    // (including owner dismissals) only for the target they actually covered.
+    if (key.startsWith("goal-gate:") && (meta?.ownerGate === "deploy_approval" || /:deploy_approval(?::|$)/.test(key))) {
+      const target = normalizePrRefKey(prRef);
+      const legacy = this.state.questions.find((q) => q.dedupeKey === key);
+      if (legacy && normalizePrRefKey(legacy.prRef) !== target) key += `:target:${shortHash(target)}`;
+    }
     if (!this.state.questions.some((q) => q.status === "open" && readyKeysEqual(q.dedupeKey, key))) this._adoptLegacyAsk(key, fields, origin);
     const existing = this.state.questions.find((q) => q.status === "open" && readyKeysEqual(q.dedupeKey, key));
     if (existing) {

@@ -170,6 +170,41 @@ test("isAlreadyDeployedAndVerified blocks bogus post-merge deploy_approval goal 
   }
 });
 
+test("a post-merge deployment card cannot authorize an open or replaced PR", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-deploy-target-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sup = new FleetSupervisor({ dataDir: dir, config: { paseo: { enabled: false } } });
+  const threadKey = "paseo:s1.staging";
+  const prRef = "org/product#11293";
+  const q = sup.store.upsertQuestion({
+    kind: "agent-ask", dedupeKey: "goal-gate:paseo:s1.staging:deploy_approval:abc",
+    threadKey, prRef, title: "Deploy to staging and run QA?",
+    body: 'Blocked on: PR merged for "Staging QA". Ready to deploy and run QA?',
+    options: ["Deploy & QA", "Hold deploy"],
+    meta: { goalContractId: threadKey, ownerGate: "deploy_approval" }
+  });
+  const pr = { ref: prRef, state: "OPEN" };
+  sup.lastPrs.set(prRef, pr);
+  assert.equal(isQuestionLiveForDeck(q, { pr }, {}), false);
+  assert.equal(sup.isStaleGoalGateQuestion(q), true);
+  const preview = { ...q, body: "Can I deploy a preview before merge?" };
+  assert.equal(isQuestionLiveForDeck(preview, { pr }, {}), true);
+  assert.equal(sup.isStaleGoalGateQuestion(preview), false);
+  pr.state = "MERGED";
+  sup.goalContracts.state.contracts[threadKey] = { prRef: "ORG/product#11293" };
+  assert.equal(sup.isStaleGoalGateQuestion(q), false);
+  sup.goalContracts.state.contracts[threadKey].prRef = "org/product#11713";
+  const next = sup.store.upsertQuestion({ ...q, prRef: "org/product#11713" });
+  assert.notEqual(next.id, q.id);
+  assert.equal(sup.store.upsertQuestion({ ...q, prRef: "ORG/product#11713" }).id, next.id);
+  assert.equal(sup.store.question(q.id).prRef, prRef);
+  const result = await sup.answerQuestion(q.id, "Deploy & QA", { confirmed: true });
+  assert.equal(result.delivery.status, "blocked");
+  assert.equal(sup.store.queuedOwnerMessages(threadKey).length, 0);
+  assert.ok(!sup.goalContracts.get(threadKey).deployAuthorized);
+  assert.equal(sup.store.question(next.id).status, "open");
+});
+
 test("PR repo attribution resolves explicit <repoLeaf> #N and never misattributes across workspace repos", () => {
   const knownRepos = ["buildbetter-app/bb-website", "spshulem/ai-seo", "Spshulem/openAGI"];
   assert.equal(
