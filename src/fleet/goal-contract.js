@@ -2089,12 +2089,13 @@ export function deriveGoalContract(
       : !existingContract
         ? ownerTurns
         : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
-  const scopeAmendments = [...(goalChanged ? [] : existingContract?.scopeAmendments ?? [])];
+  const criteriaEditOnSameGoal = Boolean(goalChanged && !replacementTurn && existingContract?.goalDigest === goalDigest);
+  const scopeAmendments = [...(goalChanged && !criteriaEditOnSameGoal ? [] : existingContract?.scopeAmendments ?? [])];
   const knownAmendmentKeys = new Set(scopeAmendments.map(turn => turn.key));
   const freshAmendments = turnsToReplay.filter(turn =>
     !knownAmendmentKeys.has(turn.key)
     && goalDigestForText(turn.text) !== goalDigest
-    && /^(?:actually[,!:]|correction\b|clarification\b|to clarify\b|not quite\b|instead[,!:]|update to (?:the )?scope\b)/i.test(turn.text));
+    && /^(?:actually\b|correction\b|clarification\b|to clarify\b|not quite\b|instead[,!:]|update to (?:the )?scope\b)/i.test(turn.text));
   for (const turn of freshAmendments) {
     scopeAmendments.push({ key: turn.key, atMs: turn.atMs, text: cleanLine(redactSecrets(turn.text), 1200) });
   }
@@ -2209,6 +2210,19 @@ export function deriveGoalContract(
       ].filter((text) => text && !isServiceTurn(text)).join("\n");
     if (baselineText) {
       scopeState = applyOwnerInstructionTurn(scopeState, baselineText, { isBaseline: true });
+    }
+  }
+  // A new acceptance check changes what must be proven. It does not
+  // silently lift a prior restriction or restore expired deployment consent.
+  if (criteriaEditOnSameGoal) {
+    for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "deployRevoked", "prodDeployRevoked", "stagingOnlyNarrowed"]) {
+      scopeState[flag] ||= existingContract[flag] === true;
+    }
+    scopeState.reportOnly ||= existingContract.ownerReportOnly === true
+      || (existingContract.reportOnly === true && !existingContract.titleLockedReadOnly);
+    if (scopeState.deployRevoked) scopeState.deployAuthorized = false;
+    if (scopeState.prodDeployRevoked || scopeState.deployRevoked || scopeState.stagingOnlyNarrowed) {
+      scopeState.prodDeployAuthorized = false;
     }
   }
   for (const turn of turnsToReplay) {
@@ -3198,22 +3212,24 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
 
 const ACCEPTANCE_FILLER = new Set(["acceptance", "actual", "after", "before", "complete", "confirm", "done", "each", "evidence", "must", "only", "passed", "passes", "report", "required", "show", "that", "their", "then", "when", "with", "working", "verify", "verified"]);
 const ACCEPTANCE_RESULT_RE = /\b(?:verified|validated|confirmed|passed|passing|observed|measured|recorded|returned|responded|delivered|received|installed|deployed|submitted|published|working|succeeded|correctly|matches|status\s+2\d{2}|http\s+2\d{2})\b/i;
-const ACCEPTANCE_NEGATIVE_RE = /\b(?:not|never|failed?|pending|unable|untested|unknown|skipped|didn['’]t|couldn['’]t|wasn['’]t|would|will|should|to be)\b/i;
+const ACCEPTANCE_NEGATIVE_RE = /\b(?:not|never|fail(?:ed|ing|s)?|pending|unable|untested|unknown|skipped|didn['’]t|couldn['’]t|wasn['’]t|would|will|should|to be)\b/i;
 
 function reportSupportsExplicitAcceptance(criteria, report) {
   const tokens = text => [...new Set((String(text).toLowerCase().match(/[a-z0-9_-]+/g) ?? [])
     .filter(word => (word.length > 3 || /\d/.test(word)) && !ACCEPTANCE_FILLER.has(word)))];
   const results = String(report).split(/\r?\n|(?<=[.!?])\s+|;\s*/)
     .filter(line => ACCEPTANCE_RESULT_RE.test(line) && !ACCEPTANCE_NEGATIVE_RE.test(line))
-    .map(line => new Set(tokens(line)));
+    .map(line => ({ words: new Set(tokens(line)), absence: /\b(?:no|none|zero|without|0)\b/i.test(line) }));
   return String(criteria).split(/\r?\n|(?<=[.!?])\s+|;\s*|\s+and\s+(?:verify|confirm|show|demonstrate)\s+/i)
-    .filter(line => line.trim())
+    .filter(line => line.trim() && !/^(?:do not|don['’]t|never)\s+|^no\s+(?:deploy(?:ment)?|tests?|push|publish|send)[.!?]*$|^(?:report|read[- ]only|local|staging)\s+only[.!?]*$/i.test(line.trim()))
     .every(line => {
       const expected = tokens(line);
-      return expected.length > 0 && results.some(found => {
-        const matched = expected.filter(word => found.has(word)).length;
+      const requiresAbsence = /\b(?:no|none|zero|without|0)\b/i.test(line);
+      return expected.length > 0 && results.some(({ words, absence }) => {
+        const matched = expected.filter(word => words.has(word)).length;
         return matched >= Math.min(expected.length, Math.max(2, Math.ceil(expected.length * 0.6)))
-          && expected.filter(word => /\d/.test(word)).every(word => found.has(word));
+          && (!requiresAbsence || absence)
+          && expected.filter(word => /\d/.test(word)).every(word => words.has(word));
       });
     });
 }
@@ -3221,7 +3237,7 @@ function reportSupportsExplicitAcceptance(criteria, report) {
 export function evaluateGoalCompletion(contract, thread, options = {}) {
   const verdict = evaluateWorkflowCompletion(contract, thread, options);
   if (verdict.verdict !== "verified_done" || contract.status === "verified_done" || !contract.acceptanceCriteriaExplicit
-    || !contract.acceptanceCriteria || contract.reportOnly || contract.skipTests) return verdict;
+    || !contract.acceptanceCriteria) return verdict;
   const report = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
   const reportDigest = reportDigestFor(thread, report);
   if (contract.goalBoundaryReportDigest !== reportDigest && reportSupportsExplicitAcceptance(contract.acceptanceCriteria, report)) return verdict;

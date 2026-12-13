@@ -40,6 +40,7 @@ test("mixed owner asks keep separate owners, constraints and acceptance evidence
   assert.match(alpha.text, /do not deploy/);
   assert.match(beta.text, /do not deploy/);
   assert.equal(alpha.closedBy, "auto_shipped");
+  assert.match(alpha.acceptanceEvidence.summary, /returned all 12 rows/);
   assert.equal(beta.stage, "moving_forward");
   assert.equal(beta.closedBy, null);
   assert.match(beta.scopeTurns.at(-1).text, /read-only/);
@@ -54,6 +55,13 @@ test("source receipt recovers accountability after rotation without replay or ou
   assert.equal(first.deliveryUncertain, true);
   assert.ok(first.suggestedActions.some(action => action.id === "verify_delivery"));
   assert.ok(!first.suggestedActions.some(action => action.kind === "retry"));
+
+  const savedReceipt = new RequestsLedgerStore({ dataDir: dir });
+  savedReceipt.reconcile({ messages: [original, assistant],
+    followThroughWatches: [{ originMessageId: "do-job", threadKey: "paseo:host.export", sentAt: at(-118) }], now });
+  const noWatch = new RequestsLedgerStore({ dataDir: dir }).reconcile({ messages: [original, assistant], now }).items[0];
+  assert.equal(noWatch.threadKey, "paseo:host.export");
+  assert.equal(noWatch.deliveryUncertain, false);
 
   const correction = owner("correction", "Correction: use 43 rows, and don't push.", -110, { metadata: { replyToMessageId: "do-job" } });
   const followThroughWatches = [{ originMessageId: "do-job", threadKey: "paseo:host.export", sentAt: at(-118) }];
@@ -117,14 +125,17 @@ test("active work recovers an exact owner, rejects ambiguous PR ownership, and r
   const ask = "Fix the invoice delivery counts";
   const tracked = activeWork.trackWork({ goal: ask, originalAsk: ask, prRef: "org/app#12", threadKey: "codex:s1", doneCriteria: "All invoices counted" });
   const orphan = activeWork.trackWork({ goal: "Finish the billing PR", prRef: "org/app#34" });
+  const copy = activeWork.trackWork({ goal: "Rewrite the billing notice", project: "app", repo: "org/app" });
   const liveSessions = [
     { key: "paseo:host.reimported", kind: "paseo", meta: { aliases: ["codex:s1"] } },
     { key: "paseo:host.lookalike", title: ask, prRefs: ["org/app#12"] },
     { key: "paseo:host.pr1", prRefs: ["org/app#34"] },
-    { key: "paseo:host.pr2", prRefs: ["org/app#34"] }
+    { key: "paseo:host.pr2", prRefs: ["org/app#34"] },
+    { key: "paseo:host.title-only", title: "Rewrite the billing notice", repo: "org/app" }
   ];
   assert.deepEqual(activeWork.autoBindUnassignedGoals(liveSessions), [{ itemId: tracked.item.id, threadKey: "paseo:host.reimported" }]);
   assert.equal(activeWork.state.items.find(item => item.id === orphan.item.id).owner.threadKey, null);
+  assert.equal(activeWork.state.items.find(item => item.id === copy.item.id).owner.threadKey, null);
   await activeWork.verifyGoalProgress({ id: tracked.item.id, ownerConfirmedDone: true, cursor: { processed: 42, remaining: 0 } });
   clock += 60_000;
   const { item } = await activeWork.actOnWork(tracked.item.id, { op: "update_tracking", acceptanceCriteria: "Verify the total against 43 invoices in the reconciled CSV." });
@@ -153,11 +164,39 @@ test("goal contract requires evidence for explicit acceptance and retains later 
   assert.notEqual(evaluateGoalCompletion(contract, thread).verdict, "verified_done");
   const verified = { ...thread, lastAgentAt: at(-3), lastAgentText: "All requirements are met. Verified the export returned 42 invoice rows." };
   assert.equal(evaluateGoalCompletion(contract, verified).verdict, "verified_done");
-  const corrected = { ...verified, lastUserAt: at(-2), lastUserText: "Correction: use the staging export only." };
+  assert.notEqual(evaluateGoalCompletion(contract, { ...verified, lastAgentText: verified.lastAgentText.replace("42", "41") }).verdict, "verified_done");
+  const corrected = { ...verified, lastUserAt: at(-2), lastUserText: "Correction: keep all work local only. Do not deploy." };
   const amended = deriveGoalContract(corrected, { activeGoal, existingContract: { ...contract, status: "verified_done" }, now });
   assert.equal(amended.scopeAmendments.at(-1).text, corrected.lastUserText);
   assert.equal(amended.status, "active");
   assert.notEqual(evaluateGoalCompletion(amended, corrected).verdict, "verified_done");
+  assert.equal(amended.localOnly, true);
+  const edited = deriveGoalContract(corrected, {
+    activeGoal: { ...activeGoal, acceptanceCriteria: "Verify the export returns 43 invoice rows.", goalUpdatedAt: at() },
+    existingContract: amended, now
+  });
+  assert.equal(edited.localOnly, true);
+  assert.equal(edited.deployAuthorized, false);
+  assert.equal(edited.scopeAmendments.at(-1).text, corrected.lastUserText);
+});
+
+test("old closure heuristics cannot hide unresolved work after source rotation", (t) => {
+  const dir = directory(t);
+  const store = new RequestsLedgerStore({ dataDir: dir });
+  store.recordCaptured([
+    { id: "old-idle", stage: "done", status: "done", closedBy: "auto_verified_stale", summary: "Check old exporter backlog", updatedAt: at(-60_000) },
+    { id: "owner-done", stage: "done", status: "done", closedBy: "owner_override", summary: "Verified by owner", updatedAt: at(-60_000) }
+  ]);
+  assert.deepEqual(new RequestsLedgerStore({ dataDir: dir }).reconcile({ now }).items.map(item => [item.id, item.stage]),
+    [["old-idle", "moving_forward"]]);
+});
+
+test("numbered independent asks are separate while dependent steps stay together", () => {
+  const messages = [owner("list", "1. Fix invoice serialization.\n2. Rewrite onboarding banners.", -6),
+    owner("steps", "1. Repair the report generator.\n2. Run the report smoke tests and verify the generator.", -5)];
+  const { items } = buildOwnerRequestsLedger({ messages, now });
+  assert.equal(items.filter(item => item.rootMessageId === "list").length, 2);
+  assert.equal(items.filter(item => item.rootMessageId === "steps").length, 1);
 });
 
 test("paired Requests finds a late owner and refuses a page duplicated by re-ranking", async t => {

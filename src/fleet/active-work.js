@@ -1453,24 +1453,10 @@ export class ActiveWorkManager {
     }
     const liveSessions = [...candidates.values()].filter(s => s?.key && !s.archived && s.state !== "archived" && !s.excluded);
     const liveByKey = new Map(liveSessions.map(session => [session.key, session]));
-    const watches = this.store?.openFollowThroughWatches?.() ?? [];
+    const watches = this.store?.state?.followThroughWatches ?? this.store?.openFollowThroughWatches?.() ?? [];
     if (!liveSessions.length) return [];
 
-    const stopWords = new Set([
-      "the", "and", "for", "with", "that", "this", "from", "into", "all", "are", "was", "has", "have",
-      "get", "make", "ensure", "verify", "fix", "work", "project", "active", "new", "current", "latest",
-      "existing", "using", "matching", "native", "chat", "session", "sessions", "workspace", "queue",
-      "report", "check", "status", "update", "workflow", "review", "agent", "agents", "spencer",
-      "requests", "request", "buildbetter", "paseo", "openagi", "read", "only"
-    ]);
     const nonOwningSessionTitleRe = /\(read[- ]only\)|^\[(?:committee|advisor)\]|^\s*(?:inventory|diagnos(?:is|e)|audit)\b|\bsupervisor\s+probe\b/i;
-    const tokensOf = (str) => new Set(
-      String(str ?? "")
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, " ")
-        .split(/\s+/)
-        .filter((tok) => tok.length >= 3 && !stopWords.has(tok))
-    );
 
     const claimedKeys = new Set(
       this.state.items
@@ -1494,6 +1480,7 @@ export class ActiveWorkManager {
         ? eligible.filter(session => session.meta?.aliases?.includes(savedOwner))
         : [];
       const receiptKeys = new Set(watches.filter(watch => watch.goalId === item.id
+        && (watch.source === "owner-message" || watch.source === "owner-queued")
         && (parseIsoMs(watch.sentAt) ?? -1) >= (parseIsoMs(item.goalUpdatedAt ?? item.createdAt) ?? 0))
         .map(watch => watch.threadKey));
       const receiptHits = eligible.filter(session => receiptKeys.has(session.key));
@@ -1511,48 +1498,19 @@ export class ActiveWorkManager {
 
       if (!matchedSession && !String(item.dedupeKey ?? "").startsWith("pr:")) {
         const goal = normalized(item.goal);
+        const scopeEditedAt = parseIsoMs(item.goalUpdatedAt);
+        const requiresFreshSource = scopeEditedAt !== null && scopeEditedAt > (parseIsoMs(item.createdAt) ?? scopeEditedAt);
         const transcriptHits = goal ? eligible.filter(session => {
-          const ownerTexts = (session.meta?.conversation ?? [])
-            .filter(turn => ["user", "owner"].includes(String(turn?.role).toLowerCase()))
-            .map(turn => turn.text);
-          return [session.lastUserText, ...ownerTexts].some(text => normalized(text) === goal);
+          // Only owner-authored source text can prove scope. A chat title or
+          // the agent's summary can be similar and still belong to other work.
+          const source = [{ text: session.lastUserText, at: session.lastUserAt },
+            ...(Array.isArray(session.meta?.conversation) ? session.meta.conversation : [])
+              .filter(turn => ["user", "owner"].includes(String(turn?.role).toLowerCase()))];
+          return source.some(turn => normalized(turn.text) === goal && (!requiresFreshSource
+            || (parseIsoMs(turn.at ?? turn.timestamp ?? turn.createdAt) ?? -1) >= scopeEditedAt));
         }) : [];
         if (transcriptHits.length > 1) continue;
         matchedSession = unique(transcriptHits);
-      }
-      if (!matchedSession && !String(item.dedupeKey ?? "").startsWith("pr:")) {
-        const itemProjectKey = compactAlnum(item.project ?? "");
-        const itemRepo = item.repo ? String(item.repo).toLowerCase() : null;
-        const goalTokens = tokensOf(`${item.goal ?? ""} ${item.theme ?? ""}`);
-        if (goalTokens.size >= 2) {
-          let bestScore = 0;
-          let tied = false;
-          for (const s of eligible) {
-            const sRepo = s.repo ? String(s.repo).toLowerCase() : null;
-            const sProj = compactAlnum(s.meta?.paseoProjectName || s.workspace || sRepo?.split("/")[1] || "");
-            const sameRepoOrProject = Boolean(
-              (itemRepo && sRepo && itemRepo === sRepo)
-              || (itemProjectKey && sProj && (itemProjectKey === sProj || sProj.includes(itemProjectKey) || itemProjectKey.includes(sProj)))
-            );
-            if (!sameRepoOrProject) continue;
-            const sessionTokens = tokensOf(`${s.title ?? ""} ${s.workspace ?? ""} ${s.branch ?? ""}`);
-            if (!sessionTokens.size) continue;
-            let shared = 0;
-            for (const tok of goalTokens) {
-              if (sessionTokens.has(tok)) shared += 1;
-            }
-            const score = shared / Math.sqrt(goalTokens.size * sessionTokens.size);
-            if (!((shared >= 3 && score >= 0.30) || (shared >= 2 && score >= 0.40))) continue;
-            if (score > bestScore) {
-              bestScore = score;
-              matchedSession = s;
-              tied = false;
-            } else if (score === bestScore) {
-              tied = true;
-            }
-          }
-          if (tied) matchedSession = null;
-        }
       }
 
       if (matchedSession) {
@@ -2896,9 +2854,10 @@ export class ActiveWorkManager {
               const alreadyTracked = this.state.items.some(
                 (it) => it.dedupeKey === prDedupeKey || String(it.prRef ?? "").toLowerCase() === openPr.ref.toLowerCase()
               );
+              const protectedIds = pendingRecheckItemIds(this.state.rechecks);
               const hasDiscoveryCapacity = this.state.items.length < MAX_ITEMS
                 || this.state.items.some(item => item.outcomeVerified && (item.state === "done" || item.archivedAt)
-                  && !pendingRecheckItemIds(this.state.rechecks).has(item.id));
+                  && !protectedIds.has(item.id));
               if (!alreadyTracked && hasDiscoveryCapacity) {
                 const projectForRepo = repoToProject.get(repoSlug.toLowerCase()) ?? repoSlug.split("/")[1] ?? "General";
                 const parsedUpdatedMs = parseIsoMs(openPr.updatedAt);
@@ -2957,7 +2916,7 @@ export class ActiveWorkManager {
                   archivedAt: null,
                   createdAt: nowIso,
                   updatedAt: nowIso
-                }], pendingRecheckItemIds(this.state.rechecks));
+                }], protectedIds);
               }
             }
           }

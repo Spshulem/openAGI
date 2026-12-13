@@ -588,9 +588,10 @@ function findBestProjectInText(haystack, projects, { maxDistinctProjects = Infin
 // Project B" becomes a separate request with the same source message ID.
 function splitOwnerRequests(text, projects) {
   if (EXPLICIT_FOLLOWUP_PREFIX_RE.test(text) || SCOPE_CORRECTION_RE.test(text)) return [text];
-  const parts = text.split(/\r?\n|;\s*|(?<=[.!?])\s+(?=[A-Za-z])|,?\s+(?=(?:and\s+)?(?:separately|independently|also)[:,]?\s+)|\s+and\s+(?=(?:(?:please|can you)\s+)?(?:fix|build|create|implement|add|remove|deploy|ship|merge|send|run|update|verify|investigate|check|audit|publish|submit|explain)\b)/i);
+  const parts = text.replace(/^(\s*\d+)\.[ \t]+(?=\S)/gm, "$1) ").split(/\r?\n|;\s*|(?<=[.!?])\s+(?=[A-Za-z])|,?\s+(?=(?:and\s+)?(?:separately|independently|also)[:,]?\s+)|\s+and\s+(?=(?:(?:please|can you)\s+)?(?:fix|build|create|implement|add|remove|deploy|ship|merge|send|run|update|verify|investigate|check|audit|publish|submit|explain)\b)/i);
   const result = [];
   let current = "";
+  let currentWasListItem = false;
   const sharedScope = [];
   const targetFor = (value) => ({
     project: findBestProjectInText(value, projects)?.id,
@@ -600,7 +601,9 @@ function splitOwnerRequests(text, projects) {
   for (const part of parts) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const ask = trimmed.replace(/^(?:[-*•]|\d+[.)])\s+/, "");
+    const listMarker = /^(?:[-*•]|\d+[.)])\s+/;
+    const listItem = listMarker.test(trimmed);
+    const ask = trimmed.replace(listMarker, "");
     if (/^(?:for (?:both|all)(?: (?:tasks|requests|projects))?|applies to (?:both|all))[:,]/i.test(ask)) {
       sharedScope.push(ask);
       continue;
@@ -609,14 +612,21 @@ function splitOwnerRequests(text, projects) {
       || (Boolean(findBestProjectInText(value.split(":")[0], projects)) && INDEPENDENT_ASK_RE.test(value.slice(value.indexOf(":") + 1).trim()));
     const a = targetFor(current);
     const b = targetFor(ask);
+    const independentListPair = listItem && currentWasListItem
+      && !/^(?:(?:please|also)\s+)*(?:run|check|verify|confirm|merge|deploy|ship|open (?:a|the) pr)\b/i.test(ask)
+      && scopeWords(current).length >= 2 && scopeWords(ask).length >= 2
+      && overlapCount(scopeWords(current), scopeWords(ask)) === 0;
     const separate = /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
+      || independentListPair
       || ["project", "ref", "thread"].some((key) => a[key] && b[key] && a[key].toLowerCase() !== b[key].toLowerCase());
     if (current && result.length < 15 && isAsk(ask)
       && (isAsk(current) || /[?:—–]/.test(current)) && separate) {
       result.push(current);
       current = ask.replace(/^(?:and\s+)?(?:separately|independently|also)[:,]?\s+/i, "");
+      currentWasListItem = listItem;
     } else {
-      current = current ? `${current}\n${trimmed}` : trimmed;
+      if (!current) currentWasListItem = listItem;
+      current = current ? `${current}\n${trimmed}` : ask;
     }
   }
   if (current) result.push(current);
@@ -1058,7 +1068,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
   };
 }
 
-function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, summary, project, prRef, threadKey, deliveryUncertain = false }) {
+function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, summary, project, prRef, threadKey, deliveryUncertain = false, dispatchKnown = false }) {
   if (stage === "done") return [];
   const contextParts = [];
   if (summary) contextParts.push(`"${summary}"`);
@@ -1076,10 +1086,10 @@ function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, su
       kind: "review_decision",
       prompt: null
     });
-  } else if (deliveryUncertain) {
+  } else if (deliveryUncertain || (dispatchKnown && ["blocked", "retrying", "unblocking"].includes(status))) {
     actions.push({
       id: "verify_delivery",
-      label: "Check Delivery",
+      label: deliveryUncertain ? "Check Delivery" : "Check Existing Work",
       kind: "nudge",
       prompt: `Check the source receipt and existing thread for my earlier request without sending or retrying it${contextSuffix}`
     });
@@ -1177,8 +1187,8 @@ function evaluateLifecycle({
   const reqCreatedMs = toMs(scopeUpdatedAt);
   const verifiedAtMs = toMs(matchedActiveWork?.verifiedAt);
   const activeWorkDone = matchedActiveWork?.outcomeVerified === true
-    && !matchedActiveWork?.kind?.includes("standing")
-    && exactScopeMatches(verificationScope, matchedActiveWork)
+    && matchedActiveWork?.kind !== "standing"
+    && exactScopeMatches(verificationScope, { goal: matchedActiveWork.goal })
     && (verifiedAtMs === null || reqCreatedMs === null || verifiedAtMs >= reqCreatedMs)
     && (!matchedActiveWork.verifiedAt || (matchedActiveWork.goalUpdatedAt == null
       || verifiedAtMs >= (toMs(matchedActiveWork.goalUpdatedAt) ?? 0)));
@@ -1197,6 +1207,11 @@ function evaluateLifecycle({
     && !OUTSTANDING_REPLY_RE.test(effectiveReplyText)
     && !deliveryUncertain
     && !REPLY_HANDED_OFF_RE.test(effectiveReplyText)
+    && !scopeText.split(/\r?\n|;\s*|(?<=[.!?])\s+/).some(clause =>
+      /\b(?:do not|don['’]t|never|no)\s+(?:deploy|ship|publish|send|install)\b/i.test(clause)
+      && EVIDENCE_RULES.some(([requested, evidence]) => requested.test(clause)
+        && effectiveReplyText.split(/\r?\n|(?<=[.!?])\s+|;\s*/).some(line => evidence.test(line)
+          && !/\b(?:not|never|no|without)\b/i.test(line))))
     && EVIDENCE_RULES.every(([requested, evidence]) => !requested.test(affirmativeScope) || evidence.test(effectiveReplyText));
 
   let stage;
@@ -1267,7 +1282,7 @@ function evaluateLifecycle({
     status = handoffConfirmed ? "moving_forward" : "retrying";
     statusReason = confirmReplyHasText
       ? clampText(`Confirmed by you — ${summarizeReply(entry.confirmationReplyText)}`, 160)
-      : "Confirmed by you — handed off to agent";
+      : (handoffConfirmed ? "Confirmed by you — delivery recorded" : "Confirmed by you — delivery is still unverified");
   } else if (!handoffConfirmed) {
     stage = "moving_forward";
     status = "retrying";
@@ -1306,7 +1321,14 @@ function evaluateLifecycle({
       || (confirmReplyHasText && REPLY_SHIPPED_RE.test(entry.confirmationReplyText))
     );
 
-  return { stage, status, statusReason, closedBy, readyToVerify, deliveryUncertain };
+  const acceptanceEvidence = closedBy === "auto_pr_merged"
+    ? { kind: "pr_merge", ref: prRef }
+    : closedBy === "auto_active_work"
+      ? { kind: "verified_goal", ref: matchedActiveWork.id, observedAt: matchedActiveWork.verifiedAt ?? null }
+      : closedBy === "auto_shipped"
+        ? { kind: "reported_verification", summary: clampText(redactSecrets(effectiveReplyText), 800), observedAt: entry.confirmationReplyAt ?? entry.replyAt ?? null }
+        : null;
+  return { stage, status, statusReason, closedBy, readyToVerify, deliveryUncertain, acceptanceEvidence };
 }
 
 function overlapCount(wordsA, wordsB) {
@@ -1349,12 +1371,12 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
 
     // Never fold into a thread manually closed before B arrived
     if (isManuallyClosedBefore(itemA, bMs, overrideMap)) continue;
+    if (exactReply) return itemA;
 
     const aRefMs = toMs(itemA.updatedAt) ?? toMs(itemA.createdAt);
     const gapMs = bMs !== null && aRefMs !== null ? bMs - aRefMs : null;
     if (gapMs !== null && gapMs < -60_000) continue;
 
-    if (exactReply) return itemA;
     if (SCOPE_CORRECTION_RE.test(stripReplyingToPrefix(itemB._rawText).text) && i === livingThreads.length - 1
       && gapMs !== null && gapMs <= CONSOLIDATE_BURST_SHORT_MS
       && (itemB.project === "General" || itemA.project === itemB.project)
@@ -1394,10 +1416,6 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
     if (itemA.threadKey && itemB.threadKey && itemA.threadKey === itemB.threadKey) {
       const strongThreadMatch = itemA._matchQuality !== "topic" && itemB._matchQuality !== "topic";
       if (strongThreadMatch && (gapMs === null || gapMs <= CONSOLIDATE_THREAD_WINDOW_MS)) {
-        const bothExact = (itemA._matchQuality === "explicit" || itemA._matchQuality === "pr")
-          && (itemB._matchQuality === "explicit" || itemB._matchQuality === "pr");
-        if (bothExact && (scopedFollowup || sameScopeTerms >= 2)) return itemA;
-        // When matched via active_work, require same window <= 6h or word overlap so unrelated topics don't chain
         if (scopedFollowup || sameScopeTerms >= 2) {
           return itemA;
         }
@@ -1655,7 +1673,10 @@ export function buildOwnerRequestsLedger({
       && (!entry.isSplit || watch.threadKey === entry.text.match(THREAD_KEY_IN_TEXT_RE)?.[1]
         || normalizeForDedup(watch.directiveSummary) === normalizeForDedup(entry.text)))
       .map(watch => watch.threadKey))];
-    const sourceThreadKey = sentTargets.length === 1 ? sentTargets[0] : null;
+    const saved = captured?.[id];
+    const retainedReceipt = saved?.matchQuality === "receipt" && saved.threadKey
+      && normalizeForDedup(saved.text) === normalizeForDedup(clampText(redactSecrets(entry.text), 4000)) ? saved.threadKey : null;
+    const sourceThreadKey = sentTargets.length === 1 ? sentTargets[0] : (sentTargets.length === 0 ? retainedReceipt : null);
     const threadMatch = sourceThreadKey
       ? { thread: threadsByKey.get(sourceThreadKey) ?? { key: sourceThreadKey }, quality: "receipt" }
       : findMatchedThread({
@@ -1792,6 +1813,7 @@ export function buildOwnerRequestsLedger({
       stage: lifecycle.stage,
       status: lifecycle.status,
       closedBy: lifecycle.closedBy,
+      acceptanceEvidence: lifecycle.acceptanceEvidence,
       statusReason: lifecycle.statusReason,
       lastReply,
       ...(override ? { ownerOverride: { status: override.status, updatedAt: override.updatedAt ?? null, note: override.note ?? null } } : {}),
@@ -1827,7 +1849,13 @@ export function buildOwnerRequestsLedger({
     const ids = cap?.mergedIds ?? (cap?.id ? [cap.id] : []);
     if (!cap?.id || liveIds.has(cap.id)) continue;
     const override = resolveBestOverride(ids, overrideMap);
-    if (cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
+    const legacyUnproven = ["auto_thread_done", "auto_superseded", "auto_verified_stale"].includes(cap.closedBy)
+      || (["auto_pr_merged", "auto_shipped", "auto_active_work"].includes(cap.closedBy) && !cap.scopeTurns);
+    const changedAcceptance = cap.acceptanceEvidence?.kind === "verified_goal" && activeWorkItems.some(item =>
+      item.id === cap.acceptanceEvidence.ref && (item.outcomeVerified !== true || (
+        toMs(item.goalUpdatedAt) != null && toMs(cap.acceptanceEvidence.observedAt) != null
+          && toMs(item.goalUpdatedAt) > toMs(cap.acceptanceEvidence.observedAt))));
+    if (!legacyUnproven && !changedAcceptance && cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
     for (const child of ids) recoveredChildIds.add(child);
     const scopeTurns = cap.scopeTurns?.length ? cap.scopeTurns : [{ id: cap.id, text: cap.text ?? cap.summary ?? "", at: cap.createdAt }];
     const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true };
@@ -1841,7 +1869,7 @@ export function buildOwnerRequestsLedger({
     const sourceThreadKey = receiptKeys.size === 1 ? [...receiptKeys][0] : (cap.matchQuality === "receipt" ? cap.threadKey : null);
     const questionId = openQuestions.find(q => q.id === cap.questionId
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
-    const refresh = override || cap.stage !== "done";
+    const refresh = override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
     const lifecycle = refresh ? evaluateLifecycle({
       entry, prRef: cap.prRef, matchedThread, matchedActiveWork, questionId,
       handoffConfirmed: Boolean(sourceThreadKey || cap.handoffConfirmed), replyNeedsOwner: replyActuallyNeedsOwner(entry.replyText),
@@ -1986,6 +2014,7 @@ export function buildOwnerRequestsLedger({
       targetA.stage = updatedLifecycle.stage;
       targetA.status = updatedLifecycle.status;
       targetA.closedBy = updatedLifecycle.closedBy;
+      targetA.acceptanceEvidence = updatedLifecycle.acceptanceEvidence;
       targetA.statusReason = updatedLifecycle.statusReason;
       targetA.readyToVerify = updatedLifecycle.readyToVerify;
     }
@@ -2023,7 +2052,8 @@ export function buildOwnerRequestsLedger({
       project: item.project,
       prRef: item.prRef,
       threadKey: item.threadKey,
-      deliveryUncertain: item.deliveryUncertain
+      deliveryUncertain: item.deliveryUncertain,
+      dispatchKnown: Boolean(item._sourceThreadKey)
     });
     const out = {
       id: item.id,
@@ -2059,6 +2089,7 @@ export function buildOwnerRequestsLedger({
       closedBy: closed ? `owner_${control.kind}` : (item.closedBy ?? null),
       statusReason: control ? directiveReason(control.kind) : item.statusReason,
       ...(control ? { ownerDirective: control.kind } : {}),
+      acceptanceEvidence: item.acceptanceEvidence ?? null,
       suggestedActions,
       lastReply: item.lastReply,
       ...(item.ownerOverride ? { ownerOverride: item.ownerOverride } : {})
