@@ -4108,7 +4108,8 @@ private struct ActiveSessionsSheet: View {
 
     private var threads: [FleetThread] {
         let sorted = SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
-        let visits = Dictionary(uniqueKeysWithValues: model.recentThreadKeys.enumerated().map { ($1, $0) })
+        let keys = model.recentThreadKeys + (state?.snapshot?.migratedRecents ?? [])
+        let visits = Dictionary(keys.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         return sorted.sorted { (visits[$0.key] ?? Int.max) < (visits[$1.key] ?? Int.max) }
     }
 

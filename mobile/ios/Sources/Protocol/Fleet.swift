@@ -262,6 +262,7 @@ public struct SupervisorWalkthrough: Decodable, Sendable, Equatable {
 public struct FleetSnapshot: Codable, Sendable, Equatable {
     public var at: Date?
     public var threads: [FleetThread]
+    public var migratedRecents: [String] = []
     public var sourceErrors: [String: JSONValue]
 
     // Only sources that actually carry a message; an empty entry is not a failure.
@@ -275,12 +276,13 @@ public struct FleetSnapshot: Codable, Sendable, Equatable {
         self.sourceErrors = sourceErrors
     }
 
-    private enum CodingKeys: String, CodingKey { case at, threads, sourceErrors }
+    private enum CodingKeys: String, CodingKey { case at, threads, sourceErrors, migratedRecents }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         at = c.lenient(Date.self, .at)
         threads = c.lenientList(FleetThread.self, .threads)
+        migratedRecents = c.lenient([String].self, .migratedRecents) ?? []
         sourceErrors = c.lenient([String: JSONValue].self, .sourceErrors) ?? [:]
     }
 }

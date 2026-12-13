@@ -5513,10 +5513,11 @@ struct SupervisorWorkspaceView: View {
       }
     }
     .task(id: threadKey) {
+      _ = await fleet.loadSessionSettings(threadKey)
+    }
+    .task(id: threadKey) {
       fleet.touchDetail(threadKey)
-      async let detailLoad: Void = fleet.loadDetail(threadKey)
-      async let settingsLoad: FleetSessionSettings? = fleet.loadSessionSettings(threadKey)
-      _ = await (detailLoad, settingsLoad)
+      await fleet.loadDetail(threadKey)
       var tickCount = 0
       while !Task.isCancelled {
         let curDetail = fleet.details[threadKey]
