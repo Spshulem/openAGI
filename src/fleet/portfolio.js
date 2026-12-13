@@ -433,6 +433,7 @@ function extractBlockerDetail(thread, failureKind) {
 }
 
 function buildSupervisorTriedSummary(thread, remediationStatus, { now = Date.now(), nextRetryAt = null, attempts = 0, failureKind = "session_error" } = {}) {
+  if (remediationStatus === "held") return thread.remediation.summary;
   const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
   const recentHops = Number(rem?.recentHops ?? thread?.recentHops ?? 0) || 0;
   const lastFailover = rem?.lastFailover ?? null;
@@ -491,6 +492,7 @@ function buildSupervisorTriedSummary(thread, remediationStatus, { now = Date.now
 }
 
 function recommendedActionForBlocked(thread, { remediationStatus = "needs_owner", failureKind = null, blockerDetail = null, nextRetryAt = null, attempts = 0, now = Date.now() } = {}) {
+  if (remediationStatus === "held") return "Check the writer, original assignment and ChatGPT availability before retrying this turn.";
   const reason = String(thread?.reason ?? "").trim();
   const state = String(thread?.state ?? "").trim();
   const prNum = prNumberForThread(thread);
@@ -603,6 +605,7 @@ export function remediationStatusForBlocker(thread, { mode = null } = {}) {
   }
 
   // Respect explicit active remediation recorded by Supervisor during act().
+  if (rem?.status === "held") return "held";
   if (rem?.status === "switching_model") return "switching_model";
   if (rem?.status === "auto_retrying") return "auto_retrying";
 
@@ -756,7 +759,7 @@ function formatElapsedAge(isoOrMs, nowMs = Date.now()) {
 }
 
 function isActivelyAutoRecoveringItem(item, nowMs = Date.now()) {
-  if (!item?.remediationStatus || item.remediationStatus === "needs_owner") return false;
+  if (!item?.remediationStatus || ["needs_owner", "held"].includes(item.remediationStatus)) return false;
   const retryMs = toMs(item.nextRetryAt);
   if (retryMs !== null && retryMs > nowMs) return true;
   const itemMs = toMs(item.lastActivityAt);
@@ -2001,7 +2004,7 @@ export function buildCanonicalPortfolio({
     .filter((p) => p.pinned === true)
     .map((p) => p.name);
   const autoUnblockingCount = matchingProjects.reduce(
-    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus && b.remediationStatus !== "needs_owner").length,
+    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus && !["needs_owner", "held"].includes(b.remediationStatus)).length,
     0
   );
   const ownerBlockedCount = matchingProjects.reduce(

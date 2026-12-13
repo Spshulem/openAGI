@@ -186,6 +186,18 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
   };
 }
 
+const TOOL_ACTIVITY_TYPES = new Set(["tool_use", "tool_result", "server_tool_use"]);
+
+function hasToolActivity(msg) {
+  const event = msg.event ?? msg;
+  return Boolean(msg.parent_tool_use_id || msg.tool_use_result != null
+    || msg.type === "can_use_tool" || msg.type === "permission_request"
+    || (msg.type === "control_request" && msg.request?.subtype === "can_use_tool")
+    || (event.type === "content_block_start" && TOOL_ACTIVITY_TYPES.has(event.content_block?.type))
+    || (event.type === "content_block_delta" && event.delta?.type === "input_json_delta")
+    || (Array.isArray(msg.message?.content) && msg.message.content.some(block => TOOL_ACTIVITY_TYPES.has(block?.type))));
+}
+
 export class ClaudeDirectDriver {
   constructor({
     binary = "claude",
@@ -244,6 +256,7 @@ export class ClaudeDirectDriver {
       }
     };
     let finished = false;
+    let toolActivityObserved = false;
     let interrupted = Boolean(signal?.aborted);
     let promptConfirmed = false;
     const markPromptConfirmed = () => {
@@ -287,6 +300,9 @@ export class ClaudeDirectDriver {
     const unsubMsg = transport.onMessage(async (msg) => {
       try {
       if (!msg || typeof msg !== "object" || finished) return;
+      // Tool-only turns can execute without producing a text delta. Remember
+      // activity even if the final error discards the collected tool history.
+      toolActivityObserved ||= hasToolActivity(msg);
       if (msg.session_id) {
         activeSessionId = msg.session_id;
         markPromptConfirmed();
@@ -498,6 +514,7 @@ export class ClaudeDirectDriver {
           const errText = redactCodingText(String(msg.result ?? msg.error ?? msg.subtype ?? "claude_turn_failed")).text;
           const err = new Error(errText || "claude_turn_failed");
           err.promptSubmitted = true;
+          err.toolActivityObserved = toolActivityObserved;
           rejectTurn(err);
           return;
         }
@@ -524,6 +541,7 @@ export class ClaudeDirectDriver {
         finished = true;
         const err = new Error(redactCodingText(String(msg.message || "claude_turn_failed")).text);
         if (promptConfirmed) err.promptSubmitted = true;
+        err.toolActivityObserved = toolActivityObserved;
         rejectTurn(err);
       }
       } catch (err) {
@@ -602,6 +620,9 @@ export class ClaudeDirectDriver {
 
     try {
       return await turnDone;
+    } catch (err) {
+      if (toolActivityObserved) err.toolActivityObserved = true;
+      throw err;
     } finally {
       if (signal) signal.removeEventListener("abort", onAbort);
       await cleanup();

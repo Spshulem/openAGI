@@ -18,6 +18,8 @@ export const CODING_TERMINAL_PREVIEW_CHARS = 240;
 export const CODING_EDIT_HOLD_MS = 90_000;
 export const CODING_HOST_RETRY_MS = 5_000;
 
+const WAITING_STATUSES = new Set(["queued", "editing", "waiting_for_host"]);
+
 const TERMINAL_STATUSES = new Set([
   "completed",
   "cancelled",
@@ -25,6 +27,13 @@ const TERMINAL_STATUSES = new Set([
   "interrupted",
   "interrupted_by_restart"
 ]);
+
+function pinWaitingTarget(items, target) {
+  if (!target) return;
+  for (const item of items) {
+    if (WAITING_STATUSES.has(item.status)) item.deferredTarget ??= target;
+  }
+}
 
 function compactTerminalPreview(rawText) {
   const safe = redactCodingText(String(rawText ?? "")).text;
@@ -207,6 +216,9 @@ export class CodingChatQueue {
       if (!name.endsWith(".json")) continue;
       const saved = readJsonFile(path.join(this.dir, name), null);
       if (saved?.chatId && Array.isArray(saved.items)) {
+        // Older queue files may have pinned only the head.
+        const deferredTarget = saved.items.find(i => WAITING_STATUSES.has(i.status) && i.deferredTarget)?.deferredTarget;
+        pinWaitingTarget(saved.items, deferredTarget);
         this.queues.set(saved.chatId, saved.items);
         if (Array.isArray(saved.tombstones)) {
           this.tombstones.set(saved.chatId, saved.tombstones);
@@ -353,7 +365,7 @@ export class CodingChatQueue {
     const items = this._items(chatId);
     let pos = 0;
     return items.map((item) => {
-      const queuedPos = ["queued", "editing", "waiting_for_host"].includes(item.status) ? (pos += 1) : null;
+      const queuedPos = WAITING_STATUSES.has(item.status) ? (pos += 1) : null;
       return this._publicItem(item, queuedPos);
     });
   }
@@ -388,12 +400,15 @@ export class CodingChatQueue {
       return { receipt: { ...tombstone, text: "", queuePosition: null }, deduped: true };
     }
 
-    const activeQueued = items.filter((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+    const activeQueued = items.filter((i) => WAITING_STATUSES.has(i.status));
     if (activeQueued.length >= CODING_QUEUE_LIMIT) {
       throw new CodingQueueError("queue_full", 429, `Queue limit (${CODING_QUEUE_LIMIT}) reached.`);
     }
 
     const nowIso = new Date(this.now()).toISOString();
+    // Arrivals during a writer hold belong to the same destination as the
+    // waiting batch, including when its head is being retried.
+    const deferredTarget = items.find(i => !TERMINAL_STATUSES.has(i.status) && i.deferredTarget)?.deferredTarget;
     const item = {
       requestId,
       chatId,
@@ -405,6 +420,7 @@ export class CodingChatQueue {
         ? { senderPrincipal: { via: String(senderPrincipal.via ?? ""), nodeId: senderPrincipal.nodeId ?? null } }
         : {}),
       status: "queued",
+      ...(deferredTarget ? { deferredTarget } : {}),
       revision: 1,
       heldBy: null,
       heldUntil: null,
@@ -416,7 +432,7 @@ export class CodingChatQueue {
 
     if (sendNow) {
       // Place immediately ahead of waiting items while keeping their relative order.
-      const firstWaitingIdx = items.findIndex((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+      const firstWaitingIdx = items.findIndex((i) => WAITING_STATUSES.has(i.status));
       if (firstWaitingIdx >= 0) items.splice(firstWaitingIdx, 0, item);
       else items.push(item);
     } else {
@@ -437,7 +453,7 @@ export class CodingChatQueue {
   holdForEdit(chatId, requestId, { editorDevice = "mac" } = {}) {
     const item = this._items(chatId).find((i) => i.requestId === requestId);
     if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
-    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+    if (!WAITING_STATUSES.has(item.status)) {
       throw new CodingQueueError("already_started", 409, "Cannot edit a turn that has already started.");
     }
     const prev = { ...item };
@@ -461,7 +477,7 @@ export class CodingChatQueue {
   edit(chatId, requestId, { text, expectedRevision, senderPrincipal = undefined } = {}) {
     const item = this._items(chatId).find((i) => i.requestId === requestId);
     if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
-    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+    if (!WAITING_STATUSES.has(item.status)) {
       throw new CodingQueueError("already_started", 409, "Cannot edit a turn that has already started.");
     }
     if (expectedRevision != null && item.revision !== expectedRevision) {
@@ -500,7 +516,7 @@ export class CodingChatQueue {
   remove(chatId, requestId, { expectedRevision = null } = {}) {
     const item = this._items(chatId).find((i) => i.requestId === requestId);
     if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
-    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+    if (!WAITING_STATUSES.has(item.status)) {
       throw new CodingQueueError("already_started", 409, "Cannot remove a turn that has already started.");
     }
     if (expectedRevision != null && item.revision !== expectedRevision) {
@@ -528,7 +544,7 @@ export class CodingChatQueue {
     const idx = items.findIndex((i) => i.requestId === requestId);
     if (idx < 0) throw new CodingQueueError("not_found", 404, "Queued item not found.");
     const item = items[idx];
-    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+    if (!WAITING_STATUSES.has(item.status)) {
       throw new CodingQueueError("already_started", 409, "Turn already started.");
     }
 
@@ -536,7 +552,7 @@ export class CodingChatQueue {
     const prevItem = { ...item };
     // Move item ahead of other waiting items and clear edit hold.
     items.splice(idx, 1);
-    const firstWaitingIdx = items.findIndex((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+    const firstWaitingIdx = items.findIndex((i) => WAITING_STATUSES.has(i.status));
     item.status = "queued";
     item.heldBy = null;
     item.heldUntil = null;
@@ -612,7 +628,7 @@ export class CodingChatQueue {
           if (this.closed) break;
           if (this.interruptFailed.has(chatId)) {
             const failErr = this.interruptFailed.get(chatId);
-            const waiting = this._items(chatId).find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+            const waiting = this._items(chatId).find((i) => WAITING_STATUSES.has(i.status));
             if (waiting) {
               waiting.error = `Interruption failed; turn held safely: ${failErr?.message ?? failErr}`;
               waiting.updatedAt = new Date(this.now()).toISOString();
@@ -632,7 +648,7 @@ export class CodingChatQueue {
               this._save(chatId);
             }
           }
-          const next = items.find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+          const next = items.find((i) => WAITING_STATUSES.has(i.status));
           if (!next) {
             this._clearHoldTimer(chatId);
             this._clearHostRetryTimer(chatId);
@@ -688,6 +704,7 @@ export class CodingChatQueue {
               requestId: next.requestId,
               text: next.text,
               senderDevice: next.senderDevice,
+              deferredTarget: next.deferredTarget,
               activeTurnBehavior: next.priority > 0 ? "interrupt" : "queue",
               signal: controller.signal
             });
@@ -723,14 +740,18 @@ export class CodingChatQueue {
               this._emit(chatId);
               if (!this.closed) this._scheduleHostRetry(chatId);
               break;
-            } else if (err?.code === "lease_held" || (err instanceof WriteRouteRefusedError && err.code === "source_turn_active")) {
+            } else if (err?.code === "lease_held" || (err instanceof WriteRouteRefusedError &&
+              (err.code === "source_turn_active" || (err.code === "writer_locked" && err.retryable === true && err.detail?.target)))) {
+              // Only a same-session preflight refusal is safe to defer.
+              // A conflicting transfer or any post-submission error stays terminal.
               next.status = "queued";
+              if (err.code === "writer_locked") pinWaitingTarget(this._items(chatId), err.detail.target);
               next.error = err.message;
               next.revision += 1;
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
-              if (!this.closed) this._scheduleLeaseRetry(chatId, err.code === "source_turn_active" ? 10_000 : undefined);
+              if (!this.closed) this._scheduleLeaseRetry(chatId, err.code === "lease_held" ? undefined : 10_000);
               break;
             } else if (err instanceof LeaseConflictError) {
               // Mid-execution lease loss (lease_lost / stale_fencing_token): side effects may

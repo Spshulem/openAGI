@@ -560,6 +560,7 @@ export class DirectRunnerManager {
           confirmedTerminal = true;
           const err = new Error(poll?.error || "remote_direct_turn_failed");
           if (poll?.promptSubmitted === true) err.promptSubmitted = true;
+          if (typeof poll?.toolActivityObserved === "boolean") err.toolActivityObserved = poll.toolActivityObserved;
           throw err;
         }
         await new Promise((r) => setTimeout(r, this.remotePollIntervalMs));
@@ -855,6 +856,7 @@ export class DirectRunnerManager {
             !isOverload
             || attempt > this.transientRetries
             || deltas.length > 0
+            || err?.toolActivityObserved === true
             || turnController.signal.aborted
             || this.closed
           ) {
@@ -1162,6 +1164,7 @@ export function createCodingDirectCapability({
         }).catch((err) => {
           state.status = "failed";
           state.promptSubmitted = state.promptSubmitted === true || err?.promptSubmitted === true;
+          state.toolActivityObserved = err?.toolActivityObserved;
           state.error = redactCodingText(String(err?.message ?? err ?? "direct_turn_failed")).text || "direct_turn_failed";
           if (payload.chatId && activeTurnsByChat.get(payload.chatId) === state) {
             activeTurnsByChat.delete(payload.chatId);
@@ -1189,6 +1192,7 @@ export function createCodingDirectCapability({
           pendingApprovals,
           result: state.result,
           promptSubmitted: state.promptSubmitted === true || state.result?.promptSubmitted === true,
+          ...(typeof state.toolActivityObserved === "boolean" ? { toolActivityObserved: state.toolActivityObserved } : {}),
           error: state.error
         };
         if (state.status !== "running") {

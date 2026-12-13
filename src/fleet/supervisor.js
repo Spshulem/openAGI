@@ -64,6 +64,7 @@ import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
 import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
+import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
 import { getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
@@ -87,6 +88,7 @@ import {
   APPROVAL_DEPENDENT_SUFFIX_RE,
   GoalContractStore,
   isServiceTurn,
+  isTrivialFollowup,
   evaluateGoalCompletion,
   goalDigestForText,
   goalExcludesSeparateDeploy,
@@ -1454,6 +1456,7 @@ function pickFallbackPaseoModel(supportedModels, failedModel, provider = null) {
 }
 
 function buildModelRecoveryResumeMessage(switched) {
+  if (switched.resumeScope) return switched.resumeScope;
   const fromLabel = switched?.failedProvider && switched?.sameProvider === false
     ? `${switched.failedProvider}/${switched.failedModel || "unavailable model"}`
     : (switched?.failedModel || "unavailable model");
@@ -4933,6 +4936,66 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { ok: false, detail: "Only Paseo sessions support automatic model switching." };
     }
     return this.recoverUnavailableModelSession(threadKey, failedModel);
+  }
+
+  // The proxy and local ChatGPT login are independent. Only a fresh native
+  // rejection, with an unambiguous assignment, can move a local writer.
+  async preparePlanRecovery(thread) {
+    const key = thread.key;
+    const id = thread.id;
+    const held = { ok: false, detail: "Recovery held. Verify the original assignment, pending work and the local ChatGPT login." };
+    const env = this.deps?.env ?? process.env;
+    if (env.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1" || this.mode !== "auto"
+      || !id || key !== `coding:${id}` || thread.kind !== "coding" || thread.agentStatus !== "error"
+      || thread.meta?.provider !== "claude" || thread.error?.kind !== "provider-auth"
+      || !Number.isSafeInteger(thread.error.rejectedSeq)
+      || thread.archived || thread.excluded || thread.watchOnly || thread.meta.watchOnly
+      || thread.meta.parentAgentId || thread.meta.isSubagent || thread.meta.blockedOnOwner) return held;
+    const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+    const router = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.();
+    const queue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.();
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    if (!store || !router?.preflight || !router.leaseManager?.get || !queue?.list
+      || !runner?.approvalStore?.list || !runner.status) return held;
+    const chat = store.getChat(id);
+    if (!chat || chat.executionState !== "direct_owned" || chat.executionBinding?.runner !== "direct"
+      || (chat.executionBinding.hostNodeId ?? chat.hostNodeId) !== "local"
+      || chat.provider !== "claude" || chat.executionBinding.provider !== "claude"
+      || chat.archivedAt || !["idle","error"].includes(chat.status)
+      || chat.lastSeq !== thread.error.rejectedSeq) return held;
+    const auth = await (this.deps.verifyCodexCliStatus ?? verifyCodexCliStatus)({ env });
+    if (!auth?.available || !auth.signedIn) return { ok: false, detail: "ChatGPT sign-in is unavailable on the writer host." };
+    await router.preflight(chat);
+    const current = store.getChat(id);
+    if (!current || current.lastSeq !== chat.lastSeq || current.updatedAt !== chat.updatedAt
+      || current.workspaceId !== chat.workspaceId || current.provider !== chat.provider
+      || current.status !== chat.status || current.archivedAt || this.mode !== "auto"
+      || this.pushing.has(key) || this.ownerAnswerThreads(this.now()).has(key)
+      || JSON.stringify(current.executionBinding) !== JSON.stringify(chat.executionBinding)
+      || router.leaseManager.get(id) || runner.approvalStore.list({ chatId: id, status: "pending" }).length
+      || this.store.mutedUntil(key) || this.store.openQuestions().some(q => q.threadKey === key || q.threadKeys?.includes(key))) return held;
+    const [request, event] = store.readEvents(id, { limit: 2 }).events;
+    if (request?.role !== "user" || request.type !== "message" || !request.sourceEventKey?.endsWith(":user")
+      || event?.sourceEventKey !== request.sourceEventKey.replace(/:user$/, ":auth-rejected")
+      || event?.seq !== chat.lastSeq || event.type !== "error" || event.executedBy !== "openagi:direct-auth"
+      || event.text !== thread.error.text || event.ts !== thread.error.at
+      || !(Math.abs(this.now() - Date.parse(event.ts)) < AUTO_FAILOVER_MAX_AGE_MS)) return held;
+    const goals = this.activeWork.state.items.filter(g => g.owner?.threadKey === key && !g.outcomeVerified && g.state !== "done");
+    const goal = goals[0];
+    const contract = this.goalContracts.get(key);
+    if (goals.length !== 1 || goal.state !== "active" || goal.archivedAt || goal.permittedNudges !== "resume_owner"
+      || !goalAcceptsAutoContinuation(goal, this.now()) || isTrivialFollowup(goal.goal)
+      || contract?.threadKey !== key || contract.status !== "active" || !contract.autoContinue
+      || contract.missingOwnerGoal || contract.ownerHistoryUnverified || contract.ownerStoppedContinuation || contract.reportOnly
+      || contract.checkpoint !== "finish_in_scope" || contract.continuationCount > 0
+      || goal.goal.length > 4000 || goalDigestForText(goal.goal) !== goalDigestForText(contract.rawGoal || contract.goal)
+      || isTrivialFollowup(thread.lastUserText) || goalDigestForText(thread.lastUserText) !== goalDigestForText(goal.goal)
+      || request.text.trim() !== goal.goal.trim()
+      || checkHardRedLine({ body: goal.goal }).blocked) return held;
+    const result = await this.switchPaseoProvider(key, { preferredProviders: ["codex"] });
+    if (!result.ok || result.status !== "prepared") return held;
+    return { ...result, failedProvider: "claude", failedModel: chat.model, sameProvider: false,
+      resumeScope: `${SUPERVISOR_PREFIX} The previous provider rejected the turn. Check existing results and later owner corrections first. Continue only unfinished work on this assignment: ${redactSecrets(goal.goal)}\nPreserve stops, permission and review gates. Do not repeat external actions or publish. Verify the result on the requested target.${contract.localOnly ? " Keep all changes local." : ""}${contract.skipTests ? " Do not run tests." : ""}` };
   }
 
   // Proxy-aware recovery for unavailable models on BOTH `coding:*` (in-place
@@ -15118,6 +15181,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
         const curProv = rawProv.split("/")[0] || inferProviderFamilyFromModel(thread.meta?.model) || null;
         const curMod = String(thread.meta?.model ?? "").trim() || rawProv.split("/").slice(1).join("/").trim() || null;
+        const planOnly = thread.kind === "coding" && (this.deps.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
+        if (planOnly && !(infraKind === "provider-auth" && thread.error?.rejectedSeq)) continue;
 
         // Record fresh 503/overload/capacity/auth failures into proxy-health sliding-window telemetry.
         const explicitCapacityRejection = infraKind === "overloaded"
@@ -15170,8 +15235,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           && thread.kind === "paseo"
           && serviceTier === "ultrafast"
           && (curProv === "codex" || /\bproviders?=codex\b/i.test(errTextForOverload));
-        let canAutoFailoverProviderAuth = false;
-        if (infraKind === "provider-auth" && !isCodexUltrafastAuth) {
+        let canAutoFailoverProviderAuth = planOnly;
+        if (!planOnly && infraKind === "provider-auth" && !isCodexUltrafastAuth) {
           const ph = await getProxyHealthOnce();
           if (ph?.checked) {
             const alt = pickHealthyProviderAndModel({
@@ -15213,6 +15278,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
 
         if (failoversThisTick >= 2) {
+          if (planOnly) continue;
           this._lastTickRemediation.set(thread.key, {
             status: "switching_model",
             queued: true,
@@ -15291,9 +15357,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           const codingFailoverKey = `${thread.key}|${sig}`;
           if ((this._autoModelFailoverCooldown.get(codingFailoverKey) ?? 0) > started) continue;
           this._autoModelFailoverCooldown.set(codingFailoverKey, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
-          const switched = await this.recoverUnavailableModelSession(thread.key, curMod, {
-            thread,
-            forceCrossProvider: infraKind === "provider-auth" || infraKind === "logged-out"
+          const switched = planOnly
+            ? await this.preparePlanRecovery(thread).catch(() => ({ ok: false, detail: "Could not verify exclusive access to this chat." }))
+            : await this.recoverUnavailableModelSession(thread.key, curMod, {
+              thread,
+              forceCrossProvider: infraKind === "provider-auth" || infraKind === "logged-out"
+            });
+          if (planOnly) this._lastTickRemediation.set(thread.key, {
+            status: "held", at,
+            summary: switched.ok ? "Codex prepared. Delivery not confirmed; verify the queue before retrying." : switched.detail
           });
           if (switched?.ok) {
             const resumeMsg = buildModelRecoveryResumeMessage(switched);
@@ -15318,7 +15390,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                 fromModel: switched.failedModel || curMod || null,
                 toProvider: switched.provider || null,
                 toModel: switched.model || null,
-                summary: `Switched ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "model"} -> ${switched.provider}/${switched.model} and resumed`,
+                summary: `Switched ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "model"} -> ${switched.provider}/${switched.model}; continuation ${sent.status}`,
                 at
               });
               store.recordAction({
@@ -17062,6 +17134,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             && (mergedPrCiFailing || /verification|failing|unsatisfied|ci\s+checks|required\s+checks/i.test(String(decision.reason ?? "")))
           )
         );
+      if (decision.action === "nudge" && this._lastTickRemediation.get(decision.threadKey)?.status === "held") continue;
       if (decision.action === "nudge" && !postMergeGoalContinue) {
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {
@@ -17722,7 +17795,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const lastActionSummary = rawLastActionSummary ? clampText(redactSecrets(rawLastActionSummary), 180) : null;
       const rawFirstUser = thread.firstUserText ?? thread.meta?.firstUserText ?? null;
       const firstUserText = rawFirstUser ? clampText(redactSecrets(String(rawFirstUser)), 180) : null;
-      const activeRem = this._lastTickRemediation?.get?.(thread.key) ?? null;
+      const planBlocked = thread.kind === "coding" && (this.deps.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1"
+        && ["provider-auth", "logged-out", "usage-limit", "session-limit", "model-limit"].includes(thread.error?.kind);
+      const activeRem = this._lastTickRemediation?.get?.(thread.key) ?? (planBlocked
+        ? { status: "held", summary: "ChatGPT-only routing. No model switch or retry confirmed." } : null);
       const remediation = (activeRem || chainInfo.recentHops > 0 || failoverLink || attemptsWithoutProgress > 0)
         ? {
             ...(activeRem ?? {}),

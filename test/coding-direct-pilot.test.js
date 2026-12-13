@@ -1859,6 +1859,7 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
   await seedStore.close();
 
   let directTurnRan = 0;
+  const deliveredTurns = [];
   const rt = createDurableRuntime({ dataDir: hostedDataDir });
   const app = createHostedInterface(rt, {
     host: "127.0.0.1",
@@ -1870,8 +1871,9 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
     codingDirectOptions: {
       getAllowedNodes: () => new Set(["local"]),
       claudeDriver: {
-        runTurn: async () => {
+        runTurn: async ({ text }) => {
           directTurnRan += 1;
+          deliveredTurns.push(text);
           return { text: "direct ok", nativeSessionId: "hosted_claude_sess_1", resumeCommand: "claude --resume hosted_claude_sess_1", interrupted: false };
         },
         interrupt: () => {}
@@ -1892,6 +1894,7 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
   const blockedBody = await blockedReply.json();
   assert.equal(directTurnRan, 0, "hosted direct runner must NOT launch when external Claude peer holds nativeSessionId");
   assert.match(String(blockedBody.receipt?.error ?? ""), /External Claude process active/i);
+  assert.equal(blockedBody.receipt.status, "queued");
 
   // Remove external Claude peer -> next turn executes cleanly!
   fs.unlinkSync(peerFile);
@@ -1903,7 +1906,7 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
   assert.equal(allowedReply.status, 200);
   const allowedBody = await allowedReply.json();
   assert.equal(allowedBody.receipt.status, "completed");
-  assert.equal(directTurnRan, 1);
+  assert.deepEqual(deliveredTurns, ["Should be blocked", "Now allowed"]);
 
   // Node-side defense-in-depth: createCodingDirectCapability start_turn also refuses active nativeSessionId peer
   fs.writeFileSync(peerFile, JSON.stringify({ pid: process.pid, sessionId: "hosted_claude_sess_1", status: "running", cwd: tmp }), "utf8");
