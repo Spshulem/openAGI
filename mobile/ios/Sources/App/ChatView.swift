@@ -131,7 +131,6 @@ struct ChatView: View {
                 externalScrollToMessageID: selectedMessage,
                 onExternalScrollConsumed: { selectedMessage = nil },
                 onOpenConversations: { destination = .conversations },
-                onOpenModel: { destination = .model },
                 onOpenSettings: { destination = .settings }
             )
         } else {
@@ -198,7 +197,6 @@ struct ChatConversationView: View {
     // own banner: the chat doesn't say it a second time.
     var hostShowsUnreachable = false
     var composerAccessory: ((Bool, SupervisorChatPulseBar?) -> AnyView)? = nil
-    var composerSettings: AnyView? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
     var onOpenAgentThread: ((FleetThread) -> Void)? = nil
@@ -832,7 +830,7 @@ struct ChatConversationView: View {
 
     @ViewBuilder
     private func inputBar(in pane: CGSize) -> some View {
-        VStack(spacing: composerSettings == nil ? 8 : 3) {
+        VStack(spacing: composerAccessory == nil ? 8 : 3) {
             if let composerAccessory {
                 let accessory = composerAccessory(composerFocused, supervisorPulse)
                 if pane.height < 460 {
@@ -933,7 +931,6 @@ struct ChatConversationView: View {
         let pill = composerLayout {
             attachmentMenu.buttonStyle(.plain).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
             composerField
-            if let composerSettings { composerSettings }
             dictationButton.buttonStyle(.plain).foregroundStyle(dictation.isListening ? Theme.alert : Theme.muted)
                 .frame(width: 44, height: 44)
             if supportsVoice {
@@ -950,13 +947,13 @@ struct ChatConversationView: View {
                     .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: Theme.hairlineWidth))
             }
         }
-        .padding(.horizontal, composerSettings == nil ? 12 : 8)
-        .padding(.vertical, composerSettings == nil ? 8 : 3)
+        .padding(.horizontal, composerAccessory == nil ? 12 : 8)
+        .padding(.vertical, composerAccessory == nil ? 8 : 3)
     }
 
     private var composerLayout: ComposerLayout {
         ComposerLayout(prefersSeparateControls: dynamicTypeSize.isAccessibilitySize,
-                       rightToLeft: layoutDirection == .rightToLeft, hasSettings: composerSettings != nil)
+                       rightToLeft: layoutDirection == .rightToLeft, compact: composerAccessory != nil)
     }
 
     // The hub runs voice; a phone-only agent and read-only web chats have none.
@@ -1482,9 +1479,9 @@ struct ChatConversationView: View {
             .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 5))
             .submitLabel(.send)
             .onSubmit { sendDraft() }
-            .padding(.horizontal, composerSettings == nil ? 6 : 10)
-            .padding(.vertical, composerSettings == nil ? 10 : 6)
-            .frame(minWidth: 0, maxWidth: .infinity, minHeight: composerSettings == nil ? 44 : 36)
+            .padding(.horizontal, 6)
+            .padding(.vertical, composerAccessory == nil ? 10 : 6)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
             .accessibilityLabel(placeholder)
             .accessibilityIdentifier("chat-composer")
     }

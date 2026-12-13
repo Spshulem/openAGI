@@ -23,7 +23,6 @@ struct SupervisorView: View {
     var externalScrollToMessageID: UUID? = nil
     var onExternalScrollConsumed: () -> Void = {}
     var onOpenConversations: (() -> Void)? = nil
-    var onOpenModel: (() -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
     @Environment(AppModel.self) private var model
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
@@ -127,11 +126,11 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
+        case board, sessions, chatSettings, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
         var id: String { rawValue }
     }
 
-    @AppStorage("supervisor.composerDispatchMode") private var supervisorDispatchMode = "parallel"
+    @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
 
     @State private var openThread: ThreadPresentation?
     @State private var projectsSegment: Int = 0
@@ -701,6 +700,8 @@ struct SupervisorView: View {
                         }
                     }
                 )
+            case .chatSettings:
+                chatSettingsSheet
             case .preferences:
                 SupervisorPreferencesSheet(
                     preferences: state?.preferences ?? SupervisorPreferences(),
@@ -878,7 +879,6 @@ struct SupervisorView: View {
                 },
                 hostShowsUnreachable: activeBanners.contains(.unreachable),
                 composerAccessory: { focused, pulse in AnyView(deckAccessory(composerFocused: focused, pulse: pulse)) },
-                composerSettings: AnyView(supervisorComposerSettings),
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
                     onExternalScrollConsumed()
@@ -1231,9 +1231,9 @@ struct SupervisorView: View {
 
     private var focusedPlaceholder: String {
         switch recipient.kind {
-        case .general: return "Ask Supervisor or route a bug…"
-        case .card: return "Reply about this decision…"
-        case .thread: return "Ask about this coding thread…"
+        case .general: return "Ask Supervisor…"
+        case .card: return "Discuss decision…"
+        case .thread: return "Ask about thread…"
         }
     }
 
@@ -1423,6 +1423,11 @@ struct SupervisorView: View {
             }
             .disabled(isScanning)
 
+            Button("Chat settings", systemImage: "gearshape") {
+                activeSheet = .chatSettings
+            }
+            .accessibilityIdentifier("supervisor-chat-settings")
+
             if greenMergeableCount > 0 {
                 Button("Merge green PRs (\(greenMergeableCount))", systemImage: "arrow.triangle.merge") {
                     Task { await batchAct(op: "merge_green", filter: "green_prs") }
@@ -1464,20 +1469,6 @@ struct SupervisorView: View {
                 activeSheet = .board
             }
             .accessibilityIdentifier("supervisor-board-button")
-
-            Menu {
-                modelMenuItems
-            } label: {
-                Label("Model: \(modelActiveLabel)", systemImage: "cpu")
-            }
-            .accessibilityIdentifier("supervisor-quick-model-pill")
-
-            Menu {
-                reasoningEffortMenuItems
-            } label: {
-                Label("Effort: \(reasoningEffortActiveLabel)", systemImage: "brain")
-            }
-            .accessibilityIdentifier("supervisor-quick-effort-menu")
 
             Button("Preferences", systemImage: "slider.horizontal.3") {
                 activeSheet = .preferences
@@ -1994,7 +1985,74 @@ struct SupervisorView: View {
         }
     }
 
-    /// The model choices, in the conversation's More menu.
+    private var chatSettingsSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Supervisor") {
+                    Menu {
+                        modelMenuItems
+                    } label: {
+                        LabeledContent("Model", value: modelActiveLabel)
+                    }
+                    .disabled(isSwitchingModel)
+                    .accessibilityIdentifier("supervisor-quick-model-pill")
+
+                    Menu {
+                        reasoningEffortMenuItems
+                    } label: {
+                        LabeledContent("Reasoning", value: reasoningEffortActiveLabel)
+                    }
+                    .disabled(isSwitchingModel || model.isUpdatingSupervisorReasoningEffort)
+                    .accessibilityIdentifier("supervisor-quick-effort-menu")
+
+                    NavigationLink("Model & Keys") {
+                        ModelSettingsView()
+                    }
+                    .accessibilityIdentifier("chat-model")
+                }
+
+                Section("While a reply is running") {
+                    ForEach(BusySendBehavior.allCases) { option in
+                        let selected = option == (BusySendBehavior(rawValue: busySendPreference) ?? .default)
+                        Button {
+                            busySendPreference = option.rawValue
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(option.title).foregroundStyle(.primary)
+                                    Text(option.detail).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if selected {
+                                    Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityHidden(true)
+                                }
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("supervisor-dispatch-" + option.rawValue)
+                    }
+                }
+                if let toast = toastBanner, toast.isError {
+                    Text(toast.text).foregroundStyle(Theme.alert)
+                }
+            }
+            .navigationTitle("Chat settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } }
+            }
+            .task {
+                // Refresh on return from Model & Keys, including a changed provider.
+                if let settings = try? await model.client.modelSettings(), !isSwitchingModel {
+                    modelSettings = settings
+                    await model.refreshSupervisorReasoningEffort()
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var modelMenuItems: some View {
             if modelSettings?.providers.claudeCli?.available == true {
@@ -2039,11 +2097,6 @@ struct SupervisorView: View {
                         }
                     }
                 }
-            }
-            if let onOpenModel {
-                Divider()
-                Button("Model & Keys Settings…", systemImage: "slider.horizontal.3", action: onOpenModel)
-                    .accessibilityIdentifier("chat-model")
             }
     }
 
@@ -2251,92 +2304,8 @@ struct SupervisorView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
             }
-            if conversation.isReadOnly {
-                supervisorComposerSettings.frame(maxWidth: 280)
-            }
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
-    }
-
-    // Three independent menus share the existing composer controls. Below
-    // three hit targets (e.g. a narrow split pane) keep all three in one menu.
-    private var supervisorComposerSettings: some View {
-        let isParallel = supervisorDispatchMode != "queue"
-        let mode = isParallel ? "Parallel" : "Queue"
-        let modelLabel = modelActiveLabel
-        let effort = reasoningEffortActiveLabel
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 0) {
-                Menu { modelMenuItems } label: {
-                    settingLabel(modelLabel, short: modelLabel == "Codex plan" ? "Codex" : nil, icon: "cpu")
-                }
-                .accessibilityLabel("Model: \(modelLabel)")
-                .accessibilityIdentifier("supervisor-composer-model-pill")
-                Divider().frame(height: 14)
-                Menu { reasoningEffortMenuItems } label: {
-                    settingLabel(effort, icon: "brain", active: model.supervisorReasoningEffort?.effort != nil)
-                }
-                .accessibilityLabel("Reasoning effort: \(effort)")
-                .accessibilityIdentifier("supervisor-composer-effort-pill")
-                Divider().frame(height: 14)
-                Menu { dispatchModeItems } label: {
-                    settingLabel(mode, short: mode, icon: isParallel ? "arrow.triangle.branch" : "clock", active: true)
-                }
-                .accessibilityLabel(isParallel ? "Dispatch mode: Parallel (default)" : "Dispatch mode: Queue")
-                .accessibilityIdentifier("supervisor-dispatch-mode")
-            }
-            .frame(minWidth: 134, idealWidth: 134, maxWidth: .infinity)
-            .background { Capsule().fill(Theme.surfaceFill).frame(height: 28) }
-            Menu {
-                Menu("Model: \(modelLabel)") { modelMenuItems }
-                Menu("Reasoning: \(effort)") { reasoningEffortMenuItems }
-                Menu("Dispatch: \(mode)") { dispatchModeItems }
-            } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(.rect)
-            }
-            .accessibilityLabel("Model: \(modelLabel), reasoning: \(effort), dispatch: \(mode)")
-            .accessibilityIdentifier("supervisor-composer-settings")
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func settingLabel(_ text: String, short: String? = nil, icon: String, active: Bool = false) -> some View {
-        ViewThatFits(in: .horizontal) {
-            Text(text).fixedSize()
-            if let short { Text(short).dynamicTypeSize(...DynamicTypeSize.large).fixedSize() }
-            Image(systemName: icon).font(.footnote.weight(.semibold))
-        }
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(active ? Theme.live : Theme.ink)
-        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
-        .contentShape(.rect)
-    }
-
-    @ViewBuilder
-    private var dispatchModeItems: some View {
-        let isParallel = supervisorDispatchMode != "queue"
-        Group {
-            Button {
-                supervisorDispatchMode = "parallel"
-                BusySendBehavior.sendNow.store()
-            } label: {
-                if isParallel {
-                    Label("Parallel (default)", systemImage: "checkmark")
-                } else {
-                    Text("Parallel (default)")
-                }
-            }
-            Button {
-                supervisorDispatchMode = "queue"
-                BusySendBehavior.queue.store()
-            } label: {
-                if !isParallel {
-                    Label("Queue", systemImage: "checkmark")
-                } else {
-                    Text("Queue")
-                }
-            }
-        }
     }
 
     private func collapsedDeckBar(card: SupervisorCard, count: Int, pulse: SupervisorChatPulseBar?) -> some View {

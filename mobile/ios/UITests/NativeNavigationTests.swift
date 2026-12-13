@@ -333,14 +333,41 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 10))
         XCTAssertTrue(element(app, "supervisor-pulse-agents").waitForExistence(timeout: 10))
         let history = element(app, "chat-history")
-        let effortMenu = element(app, "supervisor-composer-effort-pill")
-        XCTAssertTrue(effortMenu.waitForExistence(timeout: 5))
+        let modelMenu = app.buttons["supervisor-quick-model-pill"].firstMatch
+        let effortMenu = app.buttons["supervisor-quick-effort-menu"].firstMatch
+        let queue = app.buttons["supervisor-dispatch-queue"].firstMatch
+        let sendNow = app.buttons["supervisor-dispatch-sendNow"].firstMatch
+        for id in ["supervisor-composer-model-pill", "supervisor-composer-effort-pill", "supervisor-composer-settings"] {
+            XCTAssertFalse(element(app, id).exists)
+        }
+        XCTAssertFalse(queue.exists || effortMenu.exists || modelMenu.exists)
+        let sheet = app.navigationBars["Chat settings"]
+        func openSettings() {
+            tap(app, "supervisor-options-menu")
+            let settings = app.buttons["Chat settings"].firstMatch
+            XCTAssertTrue(settings.waitForExistence(timeout: 5))
+            settings.tap()
+            XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        }
+        openSettings()
+        XCTAssertTrue(modelMenu.isHittable)
+        XCTAssertTrue(effortMenu.isHittable)
         effortMenu.tap()
         let high = app.buttons["High"].firstMatch
         XCTAssertTrue(high.waitForExistence(timeout: 5))
         high.tap()
-        XCTAssertTrue(effortMenu.wait(for: \.label, toEqual: "Reasoning effort: High", timeout: 5))
-        XCTAssertTrue(app.staticTexts["Supervisor effort: High"].firstMatch.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(high.waitForNonExistence(timeout: 5))
+        let updated = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@ OR label CONTAINS %@", "High", "High"), object: effortMenu
+        )
+        wait(for: [updated], timeout: 5)
+        sendNow.tap()
+        XCTAssertTrue(sendNow.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        queue.tap()
+        XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        capture("chat-settings", app: app)
+        sheet.buttons["Done"].tap()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5))
         defer { XCUIDevice.shared.orientation = .portrait }
         for (name, pose) in [("portrait", UIDeviceOrientation.portrait), ("landscape", .landscapeLeft)] {
             let previousHeight = app.frame.height
@@ -352,7 +379,11 @@ final class NativeNavigationTests: XCTestCase {
             let attach = element(app, "chat-attach")
             let review = element(app, "supervisor-expand-deck")
             let agents = element(app, "supervisor-pulse-agents")
-            XCTAssertEqual(effortMenu.frame.midY, attach.frame.midY, accuracy: 2, "Use the existing controls row")
+            XCTAssertFalse(effortMenu.exists || modelMenu.exists || queue.exists)
+            if app.frame.width >= 350 {
+                XCTAssertEqual(element(app, "chat-composer").frame.midY, attach.frame.midY, accuracy: 2,
+                               "The editor fits beside its controls without a settings row")
+            }
             XCTAssertEqual(review.frame.midY, agents.frame.midY, accuracy: 2, "Review and counts share a row")
             XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23), "The transcript remains readable")
             let snapshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -361,7 +392,7 @@ final class NativeNavigationTests: XCTestCase {
             add(snapshot)
             print("Layout \(name): \(app.frame), history \(history.frame), composer \(element(app, "chat-composer").frame)")
         }
-        for id in ["supervisor-composer-model-pill", "supervisor-composer-effort-pill", "supervisor-dispatch-mode",
+        for id in ["supervisor-options-menu",
                    "chat-attach", "chat-dictation", "supervisor-voice-start", "supervisor-pulse-approvals",
                    "supervisor-pulse-agents", "supervisor-expand-deck", "supervisor-all-decisions"] {
             let button = element(app, id)
@@ -376,6 +407,10 @@ final class NativeNavigationTests: XCTestCase {
         }
         composer.tap()
         composer.typeText("Keep the current checkout")
+        openSettings()
+        XCTAssertTrue(queue.isSelected)
+        sheet.buttons["Done"].tap()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5))
         XCTAssertEqual(composer.value as? String, "Keep the current checkout")
         XCTAssertTrue(element(app, "chat-send").isHittable)
     }

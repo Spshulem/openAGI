@@ -3518,13 +3518,68 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
-  private var headerMoreMenu: some View {
-    Menu {
+  private var supervisorChatSettings: some View {
+    let effortOptions = supervisor.reasoningEffortOptions.isEmpty
+      ? ["low", "medium", "high", "xhigh"]
+      : supervisor.reasoningEffortOptions
+    let effortLabel = supervisor.reasoningEffort.map { friendlyEffortLabel($0) } ?? "Default"
+
+    let behavior = BusySendBehavior(rawValue: busySendPreference) ?? .default
+    return Menu {
       Menu {
         supervisorModelMenuContent
       } label: {
         Label("Model · \(supervisor.isSwitchingModel ? "Switching…" : supervisor.activeModelLabel)", systemImage: "cpu")
       }
+      .disabled(supervisor.isSwitchingModel)
+
+      Menu {
+        ForEach(effortOptions, id: \.self) { opt in
+          Button {
+            Task { _ = await supervisor.setReasoningEffort(opt) }
+          } label: {
+            let label = friendlyEffortLabel(opt)
+            if supervisor.reasoningEffort?.lowercased() == opt.lowercased() {
+              Label(label, systemImage: "checkmark")
+            } else {
+              Text(label)
+            }
+          }
+        }
+      } label: {
+        Label("Reasoning · \(supervisor.isUpdatingReasoningEffort ? "Updating…" : effortLabel)", systemImage: "brain")
+      }
+      .disabled(supervisor.isUpdatingReasoningEffort || !supervisor.reasoningEffortSupported)
+      .help(
+        supervisor.reasoningEffortSupported
+          ? "Supervisor reasoning effort (\(effortOptions.map { friendlyEffortLabel($0) }.joined(separator: " / ")))"
+          : (supervisor.reasoningEffortUnavailableReason ?? "Current Supervisor model does not expose reasoning effort")
+      )
+
+      Menu {
+        ForEach(BusySendBehavior.allCases) { option in
+          Button {
+            busySendPreference = option.rawValue
+          } label: {
+            if option == behavior {
+              Label(option.title, systemImage: "checkmark")
+            } else {
+              Text(option.title)
+            }
+          }
+          .help(option.detail)
+        }
+      } label: {
+        Label("While busy · \(behavior == .queue ? "Queue" : "Send now")", systemImage: "text.bubble")
+      }
+    } label: {
+      Label("Chat settings", systemImage: "gearshape")
+    }
+  }
+
+  private var headerMoreMenu: some View {
+    Menu {
+      supervisorChatSettings
 
       Divider()
 
@@ -3718,7 +3773,8 @@ struct SupervisorWorkspaceView: View {
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
     .fixedSize()
-    .help("Model, supervisor controls & preferences")
+    .accessibilityLabel("Supervisor options")
+    .help("Model, reasoning, sending & Supervisor preferences")
   }
 
   // MARK: - Search Filtering Helpers
@@ -8212,7 +8268,13 @@ struct SupervisorWorkspaceView: View {
 
       floatingPillBar
 
-      supervisorComposerSettingsBar
+      if composerMode == .startTask || activeProjectAndSubchannel.project != nil {
+        Text(activeTargetLabel)
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.muted)
+          .lineLimit(1)
+          .frame(maxWidth: .infinity, alignment: .trailing)
+      }
     }
     .frame(maxWidth: 740)
     .padding(.horizontal, WorkspaceTheme.Spacing.x5)
@@ -8227,89 +8289,6 @@ struct SupervisorWorkspaceView: View {
             .frame(height: 0.5)
         }
     )
-  }
-
-  /// Bottom-bar `[Model ▾]` and `[🧠 Effort ▾]` capsule pills for Supervisor chat,
-  /// matching the coding chat composer settings strip.
-  private var supervisorComposerSettingsBar: some View {
-    let effortOptions = supervisor.reasoningEffortOptions.isEmpty
-      ? ["low", "medium", "high", "xhigh"]
-      : supervisor.reasoningEffortOptions
-    let effortLabel = supervisor.reasoningEffort.map { friendlyEffortLabel($0) } ?? "Effort"
-
-    return HStack(spacing: 8) {
-      // Model Picker capsule
-      Menu {
-        supervisorModelMenuContent
-      } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "cpu")
-            .font(.system(size: 10, weight: .semibold))
-          Text(supervisor.isSwitchingModel ? "Switching…" : supervisor.activeModelLabel)
-            .font(.caption2.weight(.medium))
-            .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(WorkspaceTheme.surfaceFill, in: Capsule())
-        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
-        .foregroundStyle(WorkspaceTheme.ink)
-      }
-      .menuStyle(.borderlessButton)
-      .fixedSize()
-      .disabled(supervisor.isSwitchingModel)
-      .help("Select Supervisor model")
-
-      // Reasoning Effort Picker capsule
-      Menu {
-        ForEach(effortOptions, id: \.self) { opt in
-          Button {
-            Task { _ = await supervisor.setReasoningEffort(opt) }
-          } label: {
-            let label = friendlyEffortLabel(opt)
-            if supervisor.reasoningEffort?.lowercased() == opt.lowercased() {
-              Label(label, systemImage: "checkmark")
-            } else {
-              Text(label)
-            }
-          }
-        }
-      } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "brain")
-            .font(.system(size: 10, weight: .semibold))
-          Text(effortLabel)
-            .font(.caption2.weight(.medium))
-            .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(WorkspaceTheme.surfaceFill, in: Capsule())
-        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
-        .foregroundStyle(supervisor.reasoningEffortSupported ? WorkspaceTheme.ink : WorkspaceTheme.muted)
-      }
-      .menuStyle(.borderlessButton)
-      .fixedSize()
-      .disabled(supervisor.isUpdatingReasoningEffort || !supervisor.reasoningEffortSupported)
-      .help(
-        supervisor.reasoningEffortSupported
-          ? "Supervisor reasoning effort (\(effortOptions.map { friendlyEffortLabel($0) }.joined(separator: " / ")))"
-          : (supervisor.reasoningEffortUnavailableReason ?? "Current Supervisor model does not expose reasoning effort")
-      )
-
-      if supervisor.isSwitchingModel || supervisor.isUpdatingReasoningEffort {
-        ProgressView().controlSize(.mini)
-      }
-
-      Spacer(minLength: 4)
-
-      Text(activeTargetLabel)
-        .font(.caption2)
-        .foregroundStyle(WorkspaceTheme.muted)
-        .lineLimit(1)
-        .truncationMode(.tail)
-    }
-    .padding(.horizontal, 4)
   }
 
   private var floatingPillBar: some View {
