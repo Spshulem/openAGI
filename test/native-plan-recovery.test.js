@@ -42,17 +42,22 @@ function setup(t, { sendTurn, claudeDriver, codexDriver, onEvent } = {}) {
 }
 
 test("one service sandbox failure holds unsent work until the original worker is ready", async t => {
-  for (const changed of [false, true]) {
-    await t.test(changed ? "rebound chat" : "recovered sandbox", async t => {
+  for (const scenario of ["rebound chat", "recovered sandbox", "first session", "moved during first turn"]) {
+    await t.test(scenario, async t => {
+      const changed = scenario === "rebound chat";
+      const moved = scenario === "moved during first turn";
+      const fresh = scenario === "first session" || moved;
       const sent = [];
       let clock = 100, probes = 0;
       const sandbox = sandboxReadiness(async () => ++probes === 1 ? "sandbox_denied" : "ready", () => clock);
-      const codexDriver = { sandbox, runTurn: async ({ text }) => {
+      const codexDriver = { sandbox, runTurn: async ({ text, threadId }) => {
+        assert.equal(threadId ?? null, fresh && !sent.length ? null : "original");
         sent.push(text);
+        if (moved) store.upsertWorkspace({ workspaceId: store.getChat(id).workspaceId, cwd: os.tmpdir() });
         return { text: "Done", nativeSessionId: "original", promptSubmitted: true };
       } };
       const { store, id, queue } = setup(t, { codexDriver });
-      const binding = { ...store.getChat(id).executionBinding, provider: "codex" };
+      const binding = { ...store.getChat(id).executionBinding, provider: "codex", nativeSessionId: fresh ? null : "original" };
       store.updateChat(id, { provider: "codex", executionBinding: binding });
       queue.enqueue(id, { requestId: "first", text: "First" });
       queue.enqueue(id, { requestId: "second", text: "Second" });
@@ -66,8 +71,9 @@ test("one service sandbox failure holds unsent work until the original worker is
       if (changed) store.updateChat(id, { executionBinding: { ...binding, nativeSessionId: "new" } });
       clock += 60_000;
       await queue.drain(id);
-      assert.deepEqual(sent, changed ? [] : ["First", "Second"]);
-      assert.deepEqual(queue.list(id).map(i => i.status), Array(2).fill(changed ? "failed_recoverable" : "completed"));
+      assert.deepEqual(sent, changed ? [] : moved ? ["First"] : ["First", "Second"]);
+      assert.deepEqual(queue.list(id).map(i => i.status), moved ? ["completed", "failed_recoverable"]
+        : Array(2).fill(changed ? "failed_recoverable" : "completed"));
     });
   }
 });

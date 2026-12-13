@@ -743,6 +743,13 @@ export class CodingChatQueue {
               next.error = "Turn was interrupted before completion.";
             } else {
               next.status = "completed";
+              if (next.deferredTarget && sendRes?.assignedTarget) {
+                for (const item of this._items(chatId)) {
+                  if (WAITING_STATUSES.has(item.status) && item.deferredTarget === next.deferredTarget) {
+                    item.deferredTarget = sendRes.assignedTarget;
+                  }
+                }
+              }
             }
             next.revision += 1;
             next.updatedAt = new Date(this.now()).toISOString();

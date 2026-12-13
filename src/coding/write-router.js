@@ -625,6 +625,19 @@ export class CodingWriteRouter {
       })();
       const replyHasSystemError = /\[System Error\]/i.test(finalReplyText) || isModelUnavailableError(finalReplyText);
       const settledChat = this.store.getChat(chatId) ?? chat;
+      // A first turn creates the native session. Only advance this queue's
+      // pin if today's stored target differs by exactly that returned ID.
+      let assignedTarget = null;
+      if (deferredTarget && runnerKey === "direct" && !chat.executionBinding?.nativeSessionId
+          && !chat.metadata?.nativeSessionId && !result?.interrupted && !replyHasSystemError
+          && typeof result?.nativeSessionId === "string" && result.nativeSessionId
+          && settledChat.executionBinding?.nativeSessionId === result.nativeSessionId
+          && deferredTarget === directTarget(chat, workspace)) {
+        const expected = directTarget({ ...chat, executionBinding: {
+          ...chat.executionBinding, nativeSessionId: result.nativeSessionId
+        } }, workspace);
+        if (expected === directTarget(settledChat, workspaceForChat(this.store, settledChat))) assignedTarget = expected;
+      }
       const settledEvent = {
         chatId,
         threadKey: `coding:${chatId}`,
@@ -648,6 +661,7 @@ export class CodingWriteRouter {
         requestId,
         fencingToken: lease.fencingToken,
         runner: runnerKey,
+        ...(assignedTarget ? { assignedTarget } : {}),
         result: safeResult
       };
     } catch (err) {

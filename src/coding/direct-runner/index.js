@@ -1041,6 +1041,7 @@ export function createCodingDirectCapability({
       for (const state of remoteTurns.values()) if (state.status === "running") count += 1;
       return count;
     },
+    sandboxStatus: () => codex.sandbox?.status() ?? null,
     commandCallbacks() {
       const rows = [];
       for (const state of remoteTurns.values()) {
