@@ -934,6 +934,10 @@ function providerTag(provider) {
   return cls || "provider";
 }
 
+function canAttemptFallback(provider) {
+  return provider?.canAttemptFallback?.() ?? provider?.isConfigured?.() ?? true;
+}
+
 export class FailoverModelProvider {
   constructor(primary, fallbacks = []) {
     this.primary = primary;
@@ -977,7 +981,7 @@ export class FailoverModelProvider {
     // When a zero-API-cost fallback (CLI subscription, ChatGPT plan, local model,
     // or unmetered proxy) is available, do not let AgentHost preflight abort the
     // turn before FailoverModelProvider can fail over on BUDGET_EXCEEDED.
-    if (this.fallbacks.some((provider) => isZeroApiCostProvider(provider) && (provider.isConfigured?.() ?? true))) {
+    if (this.fallbacks.some((provider) => isZeroApiCostProvider(provider) && canAttemptFallback(provider))) {
       return null;
     }
     return this.primary?.budgetGuard ?? null;
@@ -1032,7 +1036,7 @@ export class FailoverModelProvider {
 
     for (let index = 0; index < this.providers.length; index += 1) {
       const candidate = this.providers[index];
-      if (!candidate || candidate.isConfigured?.() === false) continue;
+      if (!candidate || (index === 0 ? candidate.isConfigured?.() === false : !canAttemptFallback(candidate))) continue;
       if (budgetOnly && !isZeroApiCostProvider(candidate)) continue;
 
       let invokedTool = false;
@@ -1079,7 +1083,7 @@ export class FailoverModelProvider {
         lastError = error;
         lastCandidate = candidate;
         if (invokedTool || args.context?.signal?.aborted) throw error;
-        const remaining = this.providers.slice(index + 1).filter((p) => p && p.isConfigured?.() !== false);
+        const remaining = this.providers.slice(index + 1).filter(canAttemptFallback);
         if (remaining.length === 0) throwPreservingBudget(error, candidate);
 
         if (isBudgetFailure(error)) {
@@ -1200,7 +1204,7 @@ export function createModelProvider(options = {}) {
     const fallbacks = [];
     for (const key of order) {
       const candidate = getProvider(key);
-      if (candidate && candidate !== primary && candidate.isConfigured?.()) {
+      if (candidate && candidate !== primary && canAttemptFallback(candidate)) {
         fallbacks.push(candidate);
       }
     }

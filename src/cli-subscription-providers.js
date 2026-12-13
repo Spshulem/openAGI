@@ -301,7 +301,7 @@ function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl
   }
   if (!bin) return status(false);
   const entry = checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh);
-  return fresh ? entry.pending.then(status) : status(entry.signedIn);
+  return fresh ? entry.pending.then(status) : { ...status(entry.signedIn), checking: Boolean(entry.pending) };
 }
 
 export function codexCliStatus(options) {
@@ -1075,6 +1075,13 @@ export class CodexCliProvider {
 
   isConfigured() {
     return codexCliStatus({ env: this.env, homeDir: this.homeDir, binary: this.bin }).available;
+  }
+
+  // Keep a cold keyring candidate in the chain. This is not a login receipt:
+  // generate() still waits for fresh ChatGPT authentication before any prompt.
+  canAttemptFallback() {
+    const status = codexCliStatus({ env: this.env, homeDir: this.homeDir, binary: this.bin });
+    return status.available || status.checking === true;
   }
 
   resolveModel({ model, task } = {}) {

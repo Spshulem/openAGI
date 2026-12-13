@@ -219,7 +219,17 @@ test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions a
   const opts = { env: { PATH: "/usr/bin:/bin", HOME: codexHome }, homeDir: codexHome };
   // Sync health reads return before the subprocess can deliver its result.
   for (let i = 0; i < 4; i++) assert.equal(codexCliStatus(opts).available, false);
+  const chain = createModelProvider({
+    ...opts, preferred: "openai", openai: { apiKey: "mock" }, mobile: false,
+    fallbackProviders: ["codex-cli"], budgetGuard: { enabled: true }
+  });
+  assert.equal(chain.fallbacks[0].isConfigured(), false);
+  assert.equal(chain.budgetGuard, null);
   xSt = await verifyCodexCliStatus(opts);
+  assert.equal(chain.fallbacks[0].isConfigured(), true);
+  chain.primary.generate = async () => { throw Object.assign(new Error("Daily budget reached"), { code: "BUDGET_EXCEEDED" }); };
+  chain.fallbacks[0].generate = async () => ({ text: "via plan" });
+  assert.equal((await chain.generate({ input: "ping" })).text, "via plan");
   assert.equal(codexCliStatus(opts).available, true);
   assert.equal(fs.readFileSync(path.join(codexHome, "probes"), "utf8"), "check\n");
   fs.writeFileSync(codexBin, '#!/bin/sh\necho "Logged in using an API key" >&2\n');
