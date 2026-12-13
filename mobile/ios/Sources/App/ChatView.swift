@@ -722,7 +722,7 @@ struct ChatConversationView: View {
             // twice: main rejected it before it ran, main never got it, or
             // delivery is unknown -- the resend keeps the same turn id, so
             // main replays or follows a turn it already has.
-            if (item.message.isFailed || item.message.deliveryUnknown) && item.message.retrySafe {
+            if ChatRetry.showsGenericRetry(item.message) {
                 Button {
                     Task { await conversation.retry(item.message) }
                 } label: {
@@ -1538,10 +1538,14 @@ enum ChatSourceLabel {
 // same node session: duplicated user turns, repeated tool side effects, and
 // two streams writing one bubble. Now they share `send()`'s single-flight gate.
 enum ChatRetry {
+    static func showsGenericRetry(_ message: ChatMessage) -> Bool {
+        (message.isFailed || message.deliveryUnknown) && message.retrySafe
+    }
+
     static func target(failedID: UUID, in messages: [ChatMessage], isSending: Bool) -> (index: Int, userText: String, attachments: [ChatAttachment])? {
         guard !isSending,
               let index = messages.firstIndex(where: { $0.id == failedID }),
-              (messages[index].isFailed || messages[index].deliveryUnknown) && messages[index].retrySafe,
+              showsGenericRetry(messages[index]),
               let user = messages[..<index].last(where: { $0.role == .user }),
               user.attachments.allSatisfy({ $0.data != nil })
         else { return nil }
@@ -2026,7 +2030,7 @@ private struct ChatBudgetExceededBar: View {
         Group {
             switch route {
             case .plan:
-                if !message.retrySafe {
+                if !ChatRetry.showsGenericRetry(message) {
                     Button("Retry with subscription") {
                         Task {
                             isWorking = true

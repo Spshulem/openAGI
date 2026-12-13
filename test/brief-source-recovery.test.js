@@ -56,6 +56,11 @@ test("a conflicting PR cannot supply merge actions, CI or a link to an unrelated
     assert.equal(ask.prRef, ref);
   }
   assert.equal(buildSupervisorCard({ ...q, prRef: ref, originalMessage: "Compare #777 with https://github.com/org/site/pull/123" }).prRef, ref);
+  const merge = { ...q, title: "Merge?", body: "Should I merge it?", prRef: ref, mergeAsk: true };
+  for (const originalMessage of ["Fixed issue #777. Should I merge it?", "Closes org/site#777. Merge it?"]) {
+    assert.equal(buildSupervisorCard({ ...merge, originalMessage }).prRef, ref);
+  }
+  assert.equal(buildSupervisorCard({ ...merge, originalMessage: "Fixed issue #123. Merge PR #777?" }).prRef, null);
 });
 
 test("a readiness verdict or a question alone isn't verified progress", () => {

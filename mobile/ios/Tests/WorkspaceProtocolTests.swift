@@ -126,6 +126,10 @@ final class WorkspaceProtocolTests: XCTestCase {
         let normal = ChatMessage(role: .assistant, text: "All tests passed.")
         let userLine = ChatMessage(role: .user, text: "Daily budget exceeded?")
         XCTAssertTrue(BudgetLimitPrompt.isBudgetExceeded(hit))
+        XCTAssertFalse(ChatRetry.showsGenericRetry(hit))
+        let request = ChatMessage(role: .user, text: "Check the build")
+        XCTAssertEqual(ChatRetry.budgetResend(failedID: hit.id, in: [request, hit]),
+                       .send(text: request.text, attachments: []))
         XCTAssertFalse(BudgetLimitPrompt.isBudgetExceeded(normal))
         XCTAssertFalse(BudgetLimitPrompt.isBudgetExceeded(userLine))
     }

@@ -59,7 +59,15 @@ export function conflictsWithDecisionSource(question, ref, origin) {
   const pr = parsePrRef(ref);
   if (!pr || !origin || !["agent-ask", "agent-card"].includes(question.kind)) return false;
   const source = origin.originalMessage;
-  const refs = [...source.matchAll(/(?:github\.com\/([\w.-]+\/[\w.-]+)\/pull\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)\b/gi)];
+  // Issue references share the #number syntax. Only a PR link or an
+  // explicit PR / delivery context can contradict the bound merge target.
+  const refs = [...source.matchAll(/(?:github\.com\/([\w.-]+\/[\w.-]+)\/pull\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)\b/gi)]
+    .filter(match => {
+      if (match[1]) return true;
+      const prefix = source.slice(Math.max(0, match.index - 180), match.index);
+      return /\b(?:prs?|pull requests?|merge|deploy|hosted qa for)\s*:?\s*(?:#\d+\s*(?:,|and|&)\s*)*$/i.test(prefix)
+        || /^\s+(?:is\s+)?(?:ready to merge|merged|awaiting review)\b/i.test(source.slice(match.index + match[0].length));
+    });
   if (refs.some(([, urlRepo, repo, n]) => Number(n) === Number(pr.number)
     && (urlRepo ?? repo ?? pr.repo).toLowerCase() === pr.repo.toLowerCase())) return false;
   if (refs.length && !origin.originalMessageTruncated) return true;

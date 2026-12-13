@@ -1654,7 +1654,7 @@ export class AbiRuntime {
       agentId: input.agentId ?? "main",
       sessionId: context.sessionId,
       text: `[Scheduled run "${job.name}" update: the owner approved "${action.summary}". ${outcome}]\n\nFinish the scheduled task and reply with the result.`,
-      metadata: { scheduledJobId: job.id, scheduledJobName: job.name, approvalActionId: action.id },
+      metadata: { scheduledJobId: job.id, scheduledJobName: job.name, approvalActionId: action.id, requestId: createId("req") },
       origin: "cron"
     }, { ownerSchedule: context.ownerSchedule === true || input.createdBy === "owner" });
     await this.deliverScheduledResult({ ...job, input }, result);
