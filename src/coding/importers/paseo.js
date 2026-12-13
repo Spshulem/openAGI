@@ -11,7 +11,7 @@ import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js"
 import { provenanceKey } from "../store.js";
 import { findAntigravityTranscriptPathSync, parseAntigravityTranscriptChunk } from "./antigravity.js";
 import { findClaudeTranscriptPathSync, parseClaudeTranscriptChunk } from "./claude.js";
-import { findCodexRolloutPathSync, parseCodexRolloutChunk } from "./codex.js";
+import { compressedCodexTail, findCodexRolloutPathSync, parseCodexRolloutChunk } from "./codex.js";
 
 function normalizePaseoRepoSlug(projectKey) {
   const raw = typeof projectKey === "string" ? projectKey.trim() : "";
@@ -360,8 +360,11 @@ export async function scanPaseoSource({
             for (const alias of aliases) {
               if (alias.sourceKind === "codex" && alias.externalId) {
                 const rolloutPath = findCodexRolloutPathSync(codexHome, alias.externalId);
-                if (rolloutPath) {
-                  const parsed = parseCodexRolloutChunk(rolloutPath, {
+                const compressed = rolloutPath ? null : await compressedCodexTail(codexHome, alias.externalId, {
+                  startByteOffset, expectedInode
+                }).catch(() => null);
+                if (rolloutPath || compressed) {
+                  const parsed = compressed ?? parseCodexRolloutChunk(rolloutPath, {
                     startByteOffset,
                     expectedInode,
                     sessionId: alias.externalId
