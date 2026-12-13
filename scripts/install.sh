@@ -11,11 +11,14 @@ TAG=${OPENAGI_VERSION:-}
 DRY_RUN=0
 DATA_DIR=${OPENAGI_DATA_DIR:-"$HOME/.openagi"}
 INSTALL_DIR=${OPENAGI_INSTALL_DIR:-}
+DOCKER_VOLUME=
+LEGACY_DOCKER_DIR=${OPENAGI_LEGACY_DOCKER_DIR:-/opt/openagi}
 STAGE=
 MOUNT=
 LOCK=
 OLD_APP=
 APP_PATH=
+UNIT_STAGE=
 
 say() { printf '%s\n' "$*"; }
 fail() { say "OpenAGI: $*" >&2; exit 1; }
@@ -31,6 +34,7 @@ cleanup() {
     keep_stage=1
   fi
   if [ -n "$STAGE" ] && [ "$keep_stage" = 0 ]; then rm -rf "$STAGE"; fi
+  if [ -n "$UNIT_STAGE" ]; then rm -f "$UNIT_STAGE"; fi
   if [ -n "$LOCK" ]; then rmdir "$LOCK" || true; fi
 }
 trap cleanup EXIT
@@ -42,6 +46,7 @@ usage() {
 Usage: sh install.sh [install|upgrade] [--mode portable|mac|docker]
                      [--launch none|web|service|desktop] [--version vX.Y.Z]
                      [--install-dir PATH] [--data-dir PATH] [--dry-run]
+                     [--docker-volume EXISTING_NAME]
 Linux defaults to the verified portable runtime; macOS defaults to the signed
 desktop app. Nothing starts unless requested. Linux service mode uses your
 systemd user session. Windows users can use the verified portable ZIP.
@@ -56,6 +61,7 @@ while [ "$#" -gt 0 ]; do
     --version) [ "$#" -ge 2 ] || fail "$1 needs a value"; TAG=$2; shift ;;
     --install-dir) [ "$#" -ge 2 ] || fail "$1 needs a value"; INSTALL_DIR=$2; shift ;;
     --data-dir) [ "$#" -ge 2 ] || fail "$1 needs a value"; DATA_DIR=$2; shift ;;
+    --docker-volume) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 needs a value"; DOCKER_VOLUME=$2; shift ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "Unknown argument: $1 (see --help)" ;;
@@ -89,12 +95,19 @@ case "$MODE:$OS:$ARCH:$LAUNCH" in
     INSTALL_DIR=${INSTALL_DIR:-"$HOME/Applications"}
     [ "$DATA_DIR" = "$HOME/.openagi" ] || fail "The Mac app uses $HOME/.openagi. Use the source runtime for a custom data directory." ;;
   docker:Linux:x64:none|docker:Linux:arm64:none|docker:Linux:x64:service|docker:Linux:arm64:service)
-    INSTALL_DIR=${INSTALL_DIR:-/opt/openagi}
+    INSTALL_DIR=${INSTALL_DIR:-"${XDG_DATA_HOME:-"$HOME/.local/share"}/openagi/docker"}
+    case "$LEGACY_DOCKER_DIR" in /*) ;; *) fail "The legacy Docker directory must be absolute." ;; esac
     [ "$DATA_DIR" = "$HOME/.openagi" ] || fail "Docker uses its named volume. Use portable mode for a host data directory." ;;
   systemd:*) fail "Use --mode portable --launch service for a current-user service." ;;
   source:*) fail "For a source checkout, use npm ci --ignore-scripts and npm run serve." ;;
   *) fail "Unsupported combination: $MODE on $OS/$ARCH with --launch $LAUNCH (see --help)." ;;
 esac
+if [ -n "$DOCKER_VOLUME" ]; then
+  [ "$MODE" = docker ] || fail "--docker-volume is only available in Docker mode."
+  case "$DOCKER_VOLUME" in
+    [!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*) fail "Invalid Docker volume name." ;;
+  esac
+fi
 
 # Environment/configuration is never sourced as shell code. Use the same port
 # precedence as the runtime, with the canonical state file and no cwd .env.
@@ -128,7 +141,11 @@ if [ -n "$TAG" ]; then valid_tag "$TAG" || fail "Use a concrete stable version s
 if [ "$DRY_RUN" = 1 ]; then
   say "$ACTION: $MODE (${TAG:-latest published stable release}) on $OS/$ARCH"
   say "Install: $INSTALL_DIR"
-  if [ "$MODE" = docker ]; then say "State: existing Docker volume"; else say "State: $DATA_DIR (reused in place)"; fi
+  if [ "$MODE" = docker ]; then
+    say "State: ${DOCKER_VOLUME:-existing OpenAGI volume if unambiguous, otherwise openagi-data on a fresh install}"
+  else
+    say "State: $DATA_DIR (reused in place)"
+  fi
   say "Launch: $LAUNCH"
   say "Supervisor: $WEB_ORIGIN/fleet"
   exit 0
@@ -144,6 +161,26 @@ check_idle_port() {
     curl_status=$?
     [ "$curl_status" = 7 ] || fail "Could not confirm port $WEB_PORT is free. Check the running service first."
   fi
+}
+check_desktop_port() {
+  # The app can adopt an external OpenAGI daemon. A generic /health response
+  # does not identify OpenAGI; use its public service identity and require 200.
+  if reply=$(curl -q --silent --noproxy '*' --max-time 2 --max-filesize 4096 \
+      --write-out '\n%{http_code}' "$WEB_ORIGIN/health?client=g2"); then
+    if printf '%s\n' "$reply" | awk '
+      NR > 1 { body = body " " status }
+      { sub(/\r$/, ""); status = $0 }
+      END {
+        exit !(NR >= 2 && status == "200" &&
+          body ~ /^[[:space:]]*\{[[:space:]]*"service"[[:space:]]*:[[:space:]]*"openagi"[[:space:]]*,[[:space:]]*"pairing"[[:space:]]*:[[:space:]]*"even_g2"[[:space:]]*,[[:space:]]*"role"[[:space:]]*:[[:space:]]*"(main|node)"[[:space:]]*\}[[:space:]]*$/)
+      }'; then
+      say "The desktop app can use the existing OpenAGI daemon at $WEB_ORIGIN."
+      return 0
+    fi
+  elif [ "$?" = 7 ]; then
+    return 0
+  fi
+  fail "Port $WEB_PORT is not a healthy OpenAGI daemon. Check the process using that port before opening the app."
 }
 wait_for_service() {
   attempt=0
@@ -187,9 +224,9 @@ lock_install() {
 unit_quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')"; }
 shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 service_path() { printf '%s/systemd/user/openagi.service' "${XDG_CONFIG_HOME:-"$HOME/.config"}"; }
-write_unit() {
+prepare_unit() {
   UNIT=$(service_path)
-  mkdir -p "$(dirname "$UNIT")"
+  case "$UNIT" in /*) ;; *) fail "The user systemd configuration directory must be absolute." ;; esac
   expected="$STAGE/openagi.service"
   {
     say '[Unit]'
@@ -208,18 +245,52 @@ write_unit() {
     say '[Install]'
     say 'WantedBy=default.target'
   } > "$expected"
-  if [ -e "$UNIT" ] || [ -L "$UNIT" ]; then
-    cmp -s "$UNIT" "$expected" || fail "An existing user unit differs at $UNIT. Leave it in place and upgrade using its owning install."
-  elif [ -n "$(systemctl --user show -p FragmentPath --value openagi.service)" ]; then
+  preflight_unit
+  if [ ! -e "$UNIT" ]; then
+    mkdir -p "$(dirname "$UNIT")"
+    # Stage beside the destination before switching to another release. This
+    # also checks that the installer can actually write to the user's unit dir.
+    UNIT_STAGE=$(mktemp "$(dirname "$UNIT")/.openagi.service.XXXXXXXX") ||
+      fail "Could not stage the user service at $UNIT."
+    cp "$expected" "$UNIT_STAGE"
+  fi
+}
+without_unit_path() {
+  # Ignore exactly the PATH assignment our earlier installer generated.
+  # Everything else (including the state dir and the launch command) must
+  # still match; preserve the original PATH rather than taking this shell's.
+  awk '
+    /^Environment="PATH=([^"\\]|\\["\\])*"$/ { count++; next }
+    { print }
+    END { if (count != 1) exit 1 }
+  ' "$1"
+}
+preflight_unit() {
+  fragment=$(systemctl --user show -p FragmentPath --value openagi.service) ||
+    fail "Could not verify the user unit that owns openagi.service."
+  if [ -n "$fragment" ] && { [ ! -f "$UNIT" ] || [ "$(realpath -m -- "$fragment")" != "$(realpath -m -- "$UNIT")" ]; }; then
     fail "Another user unit owns openagi.service. Use its existing installation."
-  else
+  fi
+  dropins=$(systemctl --user show -p DropInPaths --value openagi.service) ||
+    fail "Could not verify overrides for openagi.service."
+  [ -z "$dropins" ] || fail "openagi.service has user or system overrides. Use its existing installation."
+  if [ -e "$UNIT" ] || [ -L "$UNIT" ]; then
+    [ -f "$UNIT" ] && [ ! -L "$UNIT" ] &&
+      without_unit_path "$UNIT" > "$STAGE/actual-unit" &&
+      without_unit_path "$expected" > "$STAGE/expected-unit" &&
+      cmp -s "$STAGE/actual-unit" "$STAGE/expected-unit" ||
+      fail "An existing user unit differs at $UNIT. Leave it in place and upgrade using its owning install."
+  fi
+}
+write_unit() {
+  preflight_unit
+  if [ ! -e "$UNIT" ]; then
     # Keep the final installation on the same filesystem even when XDG paths differ.
-    unit_tmp=$(mktemp "$(dirname "$UNIT")/.openagi.service.XXXXXXXX")
-    if ! cp "$expected" "$unit_tmp" || ! ln "$unit_tmp" "$UNIT"; then
-      rm -f "$unit_tmp"
+    if [ -z "$UNIT_STAGE" ] || ! ln "$UNIT_STAGE" "$UNIT"; then
       fail "Could not install the user service at $UNIT."
     fi
-    rm -f "$unit_tmp"
+    rm -f "$UNIT_STAGE"
+    UNIT_STAGE=
   fi
   systemctl --user daemon-reload
   systemctl --user enable --now openagi.service
@@ -236,6 +307,7 @@ install_portable() {
     systemctl --user show-environment >/dev/null || fail "No systemd user session. Use --launch web or start it after you sign in."
   fi
   lock_install
+  if [ "$LAUNCH" = service ]; then prepare_unit; fi
   current="$INSTALL_DIR/runtime"
   if [ -L "$current" ]; then
     link=$(readlink "$current")
@@ -296,6 +368,7 @@ install_portable() {
     ln -s "releases/$TAG" "$STAGE/runtime"
     # Check again after downloads, before switching the launcher to new code.
     if [ -L "$current" ] || [ "$LAUNCH" != none ]; then check_idle_port; fi
+    if [ "$LAUNCH" = service ]; then preflight_unit; fi
     mv -T -- "$bundle" "$target"
     mv -Tf -- "$STAGE/runtime" "$current"
   fi
@@ -328,17 +401,19 @@ install_mac() {
   need hdiutil
   need spctl
   need codesign
+  need plutil
   APP_PATH="$INSTALL_DIR/OpenAGI.app"
   if [ "$INSTALL_DIR" = "$HOME/Applications" ] && [ ! -e "$APP_PATH" ] && [ -d /Applications/OpenAGI.app ]; then
     INSTALL_DIR=/Applications
     APP_PATH="$INSTALL_DIR/OpenAGI.app"
   fi
+  if [ "$LAUNCH" = desktop ]; then check_desktop_port; fi
   lock_install
   if [ -e "$APP_PATH" ] || [ -L "$APP_PATH" ]; then
     [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ] || fail "Refusing to replace $APP_PATH."
     codesign --verify --strict -R '=identifier "app.openagi.daemon"' "$APP_PATH" ||
       fail "The existing app could not be verified; use Finder to review it before replacing it."
-    old_version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist") || fail "Could not identify the existing app."
+    old_version=$(plutil -extract CFBundleShortVersionString raw -o - "$APP_PATH/Contents/Info.plist") || fail "Could not identify the existing app."
     check_version "v$old_version"
     [ "$ACTION" = upgrade ] || [ "$TAG" = "v$old_version" ] || fail "OpenAGI $old_version is installed. Quit it and use upgrade."
   elif [ "$ACTION" = upgrade ]; then
@@ -360,7 +435,7 @@ install_mac() {
     app="$MOUNT/OpenAGI.app"
     codesign --verify --deep --strict -R '=identifier "app.openagi.daemon"' "$app" || fail "Invalid OpenAGI application signature."
     spctl --assess --type execute "$app" || fail "Gatekeeper rejected the application."
-    [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${TAG#v}" ] || fail "Application version does not match the release."
+    [ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = "${TAG#v}" ] || fail "Application version does not match the release."
     ditto "$app" "$STAGE/OpenAGI.app"
     codesign --verify --deep --strict -R '=identifier "app.openagi.daemon"' "$STAGE/OpenAGI.app" || fail "The copied application failed signature verification."
     if [ -d "$APP_PATH" ]; then
@@ -374,7 +449,7 @@ install_mac() {
   fi
   say "Supervisor: $WEB_ORIGIN/fleet"
   if [ "$LAUNCH" = desktop ]; then
-    check_idle_port
+    check_desktop_port
     spctl --assess --type execute "$APP_PATH" || fail "Gatekeeper rejected the installed application."
     open "$APP_PATH"
   else
@@ -382,25 +457,83 @@ install_mac() {
   fi
 }
 
-# Explicit legacy container mode. Never rewrite an existing compose file or
-# rotate its token. Docker resolves the actual image before publishing it here.
+check_compose_dir() {
+  [ ! -d "$1" ] || [ -x "$1" ] || fail "Cannot check the existing Docker directory at $1."
+  for filename in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+    if [ -e "$1/$filename" ] || [ -L "$1/$filename" ]; then
+      fail "An existing Compose file owns this install: $1/$filename. To upgrade it, keep its volume and credentials, pin $IMAGE in that file, then run Compose with that file."
+    fi
+  done
+}
+
+check_docker_volume_owner() {
+  volume_owner=$(docker volume inspect --format '{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}' "$volume") ||
+    fail "Cannot verify ownership of Docker volume $volume."
+  [ -z "$volume_owner" ] || fail "Docker volume $volume is owned by Compose. Use its existing deployment."
+  # An external volume has no Compose labels of its own. Look for attached
+  # Compose containers too, including stopped ones.
+  compose_users=$(docker ps --all --filter "volume=$volume" --filter 'label=com.docker.compose.project' --format '{{.ID}}') ||
+    fail "Cannot check whether a Compose container already uses $volume."
+  [ -z "$compose_users" ] || fail "Docker volume $volume is owned by Compose. Use its existing deployment."
+  active_users=$(docker ps --filter "volume=$volume" --format '{{.ID}}') ||
+    fail "Cannot check whether a running container already uses $volume."
+  [ -z "$active_users" ] || fail "Docker volume $volume is in use by a running container. Stop that container before migrating."
+}
+
+select_docker_volume() {
+  volume_names=$(docker volume ls --format '{{.Name}}') || fail "Could not list Docker volumes."
+  compose_names=$(docker volume ls --filter 'label=com.docker.compose.volume=openagi-data' --format '{{.Name}}') ||
+    fail "Could not list Compose volumes."
+  if [ -n "$DOCKER_VOLUME" ]; then
+    printf '%s\n' "$volume_names" | grep -Fxq -- "$DOCKER_VOLUME" || fail "Docker volume $DOCKER_VOLUME does not exist."
+    volume=$DOCKER_VOLUME
+  else
+    candidates=$(
+      { printf '%s\n' "$volume_names" | awk '/^(openagi-data|[A-Za-z0-9][A-Za-z0-9_.-]*_openagi-data)$/'; printf '%s\n' "$compose_names"; } |
+        awk 'NF && !seen[$0]++'
+    )
+    case "$(printf '%s\n' "$candidates" | awk 'NF {n++} END {print n+0}')" in
+      0) volume=openagi-data ;;
+      1) volume=$candidates ;;
+      *) fail "Multiple OpenAGI Docker volumes exist. Review them and use --docker-volume to select the standalone volume." ;;
+    esac
+  fi
+  case "$volume" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*) fail "Docker returned an invalid volume name." ;; esac
+  external_volume=0
+  if printf '%s\n' "$volume_names" | grep -Fxq -- "$volume"; then
+    external_volume=1
+    check_docker_volume_owner
+  elif [ -n "$candidates" ]; then
+    fail "Docker volume inventory changed. Re-run the installer to verify ownership."
+  fi
+}
+
+# Preserve the exact prior data volume. Existing Compose deployments retain
+# their Compose project, config, and credentials under their original owner.
 install_docker() {
-  need docker
   IMAGE_REPO=ghcr.io/spshulem/openagi
   IMAGE="$IMAGE_REPO:$TAG"
   compose="$INSTALL_DIR/docker-compose.yml"
-  if [ -e "$compose" ] || [ -L "$compose" ]; then
-    fail "Keep the existing Compose file and volume. To upgrade, pin $IMAGE in that file and run docker compose pull && docker compose up -d from $INSTALL_DIR."
-  fi
+  check_compose_dir "$LEGACY_DOCKER_DIR"
+  check_compose_dir "$INSTALL_DIR"
   [ "$ACTION" = install ] || fail "No Compose install found at $compose."
+  need docker
   need openssl
+  candidates=
+  select_docker_volume
+  project=openagi-installer
+  existing_project=$(docker ps --all --filter "label=com.docker.compose.project=$project" --format '{{.ID}}') ||
+    fail "Cannot check whether Compose project $project already exists."
+  [ -z "$existing_project" ] || fail "Compose project $project already exists. Use the existing deployment."
+  if [ "$LAUNCH" = service ]; then check_idle_port; fi
   lock_install
+  check_compose_dir "$INSTALL_DIR"
   AUTH_TOKEN=$(openssl rand -hex 32)
   cat > "$STAGE/docker-compose.yml" <<YAML
+name: $project
 services:
   openagi:
     image: $IMAGE
-    container_name: openagi
     ports: ["127.0.0.1:43210:43210"]
     volumes: ["openagi-data:/data"]
     environment:
@@ -410,15 +543,23 @@ services:
     restart: unless-stopped
 volumes:
   openagi-data:
+    name: $volume
 YAML
-  docker compose --project-directory "$INSTALL_DIR" -f "$STAGE/docker-compose.yml" pull
+  if [ "$external_volume" = 1 ]; then
+    printf '    external: true\n' >> "$STAGE/docker-compose.yml"
+  fi
+  docker compose --project-name "$project" --project-directory "$INSTALL_DIR" -f "$STAGE/docker-compose.yml" pull
+  if [ "$external_volume" = 1 ]; then check_docker_volume_owner; fi
+  check_compose_dir "$LEGACY_DOCKER_DIR"
+  check_compose_dir "$INSTALL_DIR"
+  if [ "$LAUNCH" = service ]; then check_idle_port; fi
   ln "$STAGE/docker-compose.yml" "$compose" || fail "Cannot write $compose."
   if [ "$LAUNCH" = service ]; then
-    check_idle_port
-    docker compose --project-directory "$INSTALL_DIR" -f "$compose" up -d
+    docker compose --project-name "$project" --project-directory "$INSTALL_DIR" -f "$compose" up -d
   fi
+  say "State volume: $volume"
   say "Compose installed at $compose. Open $WEB_ORIGIN/fleet after starting it."
-  say "Start: docker compose --project-directory \"$INSTALL_DIR\" up -d"
+  say "Start: docker compose --project-name $project --project-directory $(shell_quote "$INSTALL_DIR") -f $(shell_quote "$compose") up -d"
   say "Enter the token from the private Compose file in the browser login prompt."
   cat <<'PAIR'
 
