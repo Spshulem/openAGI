@@ -14,7 +14,7 @@ const { nodeId } = readOrCreateIdentity(dataDir);
 const reader = createNodeControlWorker({
   remote: pairing.remote, token: pairing.nodeToken, nodeId, historyOnly: true,
   capabilities: () => [{ id: "coding-history", operations: ["page"], ready: true }],
-  execute: command => readHistoryPage(dataDir, command)
+  execute: command => readHistoryPage(dataDir, command, nodeId)
 });
 reader.start();
 for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => reader.stop());

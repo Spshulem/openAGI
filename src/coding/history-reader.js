@@ -7,7 +7,7 @@ import { CodingStore, isValidChatId } from "./store.js";
 
 // This reader never constructs a store: constructor recovery and index writes
 // belong to the sole writer. The input is a canonical ID, never a path.
-export async function readHistoryPage(dataDir, command) {
+export async function readHistoryPage(dataDir, command, localNodeId = "local") {
   if (command?.capability !== "coding-history" || command.operation !== "page") {
     throw new Error("unsupported history request");
   }
@@ -20,7 +20,7 @@ export async function readHistoryPage(dataDir, command) {
   const dir = path.join(dataDir, "coding");
   const root = path.join(dir, "chats", id);
   const chat = readJsonFile(path.join(root, "meta.json"), null);
-  if (chat?.chatId !== id || chat.archivedAt || chat.hostNodeId !== "local" ||
+  if (chat?.chatId !== id || chat.archivedAt || !["local", localNodeId].includes(chat.hostNodeId) ||
       chat.executionState !== "direct_owned") return {};
   const codingStore = {
     dir,
