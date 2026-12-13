@@ -46,6 +46,34 @@ test("a Paseo transport path does not enroll unrelated products in the SEO chart
   assert.equal(sup.resolveProjectForThread(key, { ...thread, title: "SEO: landing pages" }).name, "AI-SEO");
 });
 
+test("a Recorder queue never delivers a stale SEO charter or loses the original assignment", async t => {
+  const dataDir = makeTempDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sent = [];
+  const create = () => new FleetSupervisor({ dataDir, deps: {
+    executor: { deliver: async ({ message }) => { sent.push(message); return { status: "sent" }; } }
+  } });
+  const sup = create();
+  sup.upsertProject({ name: "BuildBetter", matchers: ["BuildBetter"], goal: "Product" });
+  sup.upsertProject({ name: "AI-SEO", matchers: ["SEO"], charter: SEO_CHARTER });
+  sup.upsertProject({ name: "BB Recorder", matchers: ["bb-recorder", "Recorder"], goal: "Recorder QA" });
+  const key = "paseo:local.recorder";
+  const thread = { key, kind: "paseo", repo: "buildbetter-app/bb-recorder", title: "Coordinate the release", agentStatus: "idle" };
+  const byKey = new Map([[key, thread]]);
+  assert.equal(sup.resolveProjectForThread(key, thread)?.name, "BB Recorder");
+  const original = "[Project Charter: AI-SEO]\nGoal: Draft articles\n\nVerify the signed Mac beta.";
+  sup.store.enqueueOwnerMessage({ threadKey: key, message: original });
+  const [outcome] = await sup.drainQueuedOwnerMessages({ byKey });
+  assert.equal(outcome.status, "project-review-required");
+  const restored = create();
+  await restored.drainQueuedOwnerMessages({ byKey });
+  const [entry] = restored.store.queuedOwnerMessages();
+  assert.equal(entry.message, original);
+  assert.equal(entry.projectReviewRequired, true);
+  assert.equal(entry.attempts, 0);
+  assert.deepEqual(sent, []);
+});
+
 test("handoff waits through capacity errors and planned checks, then accepts an actual result", () => {
   const start = Date.parse("2026-12-12T12:00:00Z");
   const watch = { status: "awaiting_reply", threadKey: "coding:t", sentAt: new Date(start).toISOString() };

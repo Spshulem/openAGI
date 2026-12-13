@@ -20,11 +20,50 @@ const write = (root, name, obj) => writeJsonAtomic(path.join(root, name), obj);
 const read = (root, name) => JSON.parse(fs.readFileSync(path.join(root, name)));
 const snapshot = (when = now, threads = [], extra = {}) => ({ at: at(when), threads, counts: {}, ...extra });
 
+test("unanswered local recovery remains on the watchdog without recording approval or leaking the message", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-internal-check-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const item = { id: "fq1", threadKey: "coding:chat1", status: "open", kind: "stuck", createdAt: age(3 * HOUR),
+    body: "Private recovery detail", dedupeKey: "stuck:coding:chat1:unblock-snag:none",
+    meta: { blockerKind: "env-or-tool-snag", ownerBlocker: "true" }, options: ["keep going", "stop"] };
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(), questions:
+    [item, { ...item, id: "fq2", status: "dismissed" }, { ...item, id: "fq3", createdAt: age(MIN) }] });
+  const { report } = collectAccountability(dir, { scope: "fleet", now });
+  assert.equal(report.followUps.stalledInternalChecks.count, 1);
+  assert.ok(report.findings.includes("stalledInternalChecks"));
+  assert.doesNotMatch(JSON.stringify(report), /Private recovery detail/);
+  assert.deepEqual(read(dir, "fleet/state.json").questions[0], item);
+});
+
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-accountability-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test("missed work checks are visible even with a fresh scan, no one-shot rechecks and a running owner", t => {
+  const dir = fixture(t);
+  const base = { state: "active", nextCheckAt: age(HOUR), lastEvaluatedAt: age(3 * HOUR),
+    owner: { threadKey: "coding:owner" }, goal: "private goal", cadence: { staleAfterHours: 2 } };
+  const items = [base, { ...base, state: "blocked" }, { ...base, state: "paused" }, { ...base, state: "done" },
+    { ...base, state: "snoozed" }, { ...base, archivedAt: age(HOUR) }, { ...base, outcomeVerified: true },
+    { ...base, nextCheckAt: age(MIN) }, { ...base, nextCheckAt: "invalid" },
+    { ...base, nextCheckExplicit: true, lastEvaluatedAt: age(HOUR) }].map((row, i) => ({ ...row, id: "work_" + i }));
+  write(dir, "fleet/active-work.json", { items, rechecks: [] });
+  const owner = { key: "coding:owner", agentStatus: "running", lastActivityAt: age(6 * HOUR) };
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(now, [owner]) });
+  const { report } = collectAccountability(dir, { scope: "fleet", now });
+  assert.equal(report.followUps.overdueRechecks.count, 0);
+  assert.ok(report.findings.includes("overdueWorkChecks"));
+  assert.deepEqual(report.followUps.overdueWorkChecks.sample.map(row => row.id), ["work_0", "work_1"]);
+  assert.deepEqual(report.followUps.quietRunningWork.sample.map(row => row.id), ["work_0", "work_7", "work_8", "work_9"]);
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(now, [owner], { sourceErrors: { coding: "offline" } }) });
+  const offline = collectAccountability(dir, { scope: "fleet", now }).report;
+  assert.equal(offline.followUps.quietRunningWork.count, 0);
+  assert.equal(offline.followUps.overdueWorkChecks.count, 2);
+  assert.doesNotMatch(JSON.stringify(report), /private goal/);
+  assert.deepEqual(read(dir, "fleet/active-work.json").items, items);
+});
 
 test("independent check reads exact persisted watches, leases and queues without writing any evidence", async (t) => {
   const dir = fixture(t);
@@ -58,6 +97,8 @@ test("independent check reads exact persisted watches, leases and queues without
   ] });
   write(dir, "tasks/snapshot.json", { tasks: [
     { id: "task_expired", status: "in_progress", queue: "agent", sourceMeta: { agentLease: { expiresAt: age(HOUR) } } },
+    { id: "task_old", status: "in_progress", queue: "agent", updatedAt: age(8 * 24 * HOUR) },
+    { id: "task_new", status: "in_progress", queue: "agent", updatedAt: age(HOUR) },
     { id: "task_live", status: "in_progress", queue: "agent", sourceMeta: { agentLease: { expiresAt: at(now + MIN) } } },
     { id: "task_user", status: "in_progress", queue: "user", sourceMeta: { agentLease: { expiresAt: age(HOUR) } } }
   ] });
@@ -72,6 +113,7 @@ test("independent check reads exact persisted watches, leases and queues without
   assert.deepEqual(report.queues.stalledHandoffs.sample.map(({ id }) => id), ["pa_due"]);
   assert.deepEqual(report.queues.unconfirmedHandoffs.sample.map(({ id }) => id), ["pa_hold"]);
   assert.deepEqual(report.queues.expiredAgentLeases.sample.map(({ id }) => id), ["task_expired"]);
+  assert.deepEqual(report.queues.staleUnleasedTasks.sample.map(({ id }) => id), ["task_old"]);
   assert.doesNotMatch(JSON.stringify(report), /private/);
   assert.deepEqual(fs.readFileSync(path.join(dir, "fleet", "state.json")), original);
   assert.equal(fs.existsSync(accountabilityPath(dir)), false);
@@ -222,4 +264,21 @@ test("portal accountability endpoint is authenticated and displays the stored wa
     assert.deepEqual(await response.json(), { status: report.status, report });
     assert.equal((await fetch(address, { ...options, method: "POST" })).status, 405);
   } finally { await app.close(); }
+});
+
+test("hub watchdog flags an aging unassigned owner request without exposing the message or reviving holds", t => {
+  const dir = fixture(t);
+  const item = { stage: "moving_forward", createdAt: age(HOUR), text: "private contents" };
+  write(dir, "fleet/requests-ledger.json", { captured: {
+    missing: { ...item, id: "req_missing" },
+    held: { ...item, id: "req_held", ownerDirective: "quiet" },
+    fresh: { ...item, id: "req_fresh", createdAt: age(MIN) },
+    assigned: { ...item, id: "req_sent", handoffConfirmed: true, matchQuality: "receipt", threadKey: "coding:verified" },
+    promise: { ...item, id: "req_promise", handoffConfirmed: true },
+    completed: { ...item, id: "req_done", stage: "done" }
+  } });
+  const {report} = collectAccountability(dir, {scope:"hub", now});
+  assert.deepEqual(report.queues.unassignedRequests.sample.map(row => row.id), ["req_missing","req_promise"]);
+  assert.ok(report.findings.includes("unassignedRequests"));
+  assert.doesNotMatch(JSON.stringify(report), /private contents/);
 });

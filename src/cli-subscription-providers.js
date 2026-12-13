@@ -551,7 +551,7 @@ function fitCliTurnConversation({
     for (let i = 0; i < cutoff; i += 1) {
       const step = toolSteps[i];
       const info = contextWindow.meta.get(step);
-      if (info && !info.stubbed && String(step.output ?? "").length >= 1_000) {
+      if (info?.kind === "output" && !info.stubbed && String(step.output ?? "").length >= 1_000) {
         contextWindow.stub(step);
       }
     }
@@ -580,7 +580,7 @@ function fitCliTurnConversation({
       if (estimateTokens(String(systemPrompt ?? "").length + userPrompt.length) <= maxTokens) break;
       const step = toolSteps[i];
       const info = contextWindow.meta.get(step);
-      if (info && !info.stubbed && String(step.output ?? "").length >= 100) {
+      if (info?.kind === "output" && !info.stubbed && String(step.output ?? "").length >= 100) {
         contextWindow.stub(step);
         userPrompt = formatConversationPrompt({ history, latestPrompt: anchor.content, toolSteps });
       } else if (!info && String(step.output ?? "").length >= 100) {
@@ -780,6 +780,7 @@ class CliTurnRunner {
     const baseInstructions = instructions ?? `You are ${agent?.name ?? "OpenAGI"}, an always-on local assistant.`;
     const toolCalls = [];
     const toolSteps = [];
+    let assignment = null;
     const toolContext = { ...context, runtime: context.runtime };
 
     let finalReply = "";
@@ -847,12 +848,21 @@ class CliTurnRunner {
             : {})
         });
         const payload = invocation.ok ? invocation.result : { error: invocation.error };
-        const clipped = clipToolOutput(JSON.stringify(payload), call.name);
-        toolSteps.push(contextWindow.mark({
+        // During an autopilot pulse the user message is just a queue trigger.
+        // The claimed task is the actual assignment. Keep it verbatim, counted
+        // against the context budget, until another successful claim replaces it.
+        const claimed = call.name === "agent_pick_next" && invocation.ok && Boolean(payload?.task?.id);
+        const json = JSON.stringify(payload);
+        const step = contextWindow.mark({
           name: call.name,
           arguments: parsedArgs,
-          output: clipped
-        }, { kind: "output", contentKey: "output", tool: call.name, hop }));
+          output: claimed ? json : clipToolOutput(json, call.name)
+        }, { kind: claimed ? "anchor" : "output", contentKey: "output", tool: call.name, hop });
+        if (claimed) {
+          if (assignment) contextWindow.meta.get(assignment).kind = "output";
+          assignment = step;
+        }
+        toolSteps.push(step);
       }
 
       if (typeof extendToolHops === "function") {

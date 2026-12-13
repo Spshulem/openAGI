@@ -80,11 +80,16 @@ independent job has not published one.
 
 The checks distinguish a stale or corrupt snapshot, failed snapshot sources,
 a scan that failed, a scan still running past its window, and a stopped or
-unreachable Supervisor pulse. They flag pending Active Work rechecks,
+unreachable Supervisor pulse. `overdueWorkChecks` lists missed periodic or
+explicit checkpoints on open, unverified work, even if no one-shot recheck
+was scheduled. `quietRunningWork` flags sessions still marked running with
+no observed activity or progress for the item's cadence. Neither signal
+replays a message or confirms a live approval. The checks also flag pending Active Work rechecks,
 unsettled follow-through watches, and recently closed watches whose expected
 verification notice lacks an exact persisted receipt. The queue checks cover
 old owner messages, handoffs past their retry or expiry window, unconfirmed
-handoffs, undelivered replies, and expired agent task leases.
+handoffs, undelivered replies, expired agent task leases, and tasks marked
+in progress for a week without evidence of a lease.
 
 For each configured daily brief slot, the watchdog checks the exact automatic
 run's persisted receipt. A successful cron status or a manual run is

@@ -598,6 +598,9 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   );
   const askedAt = Number.isFinite(effectiveAskedAt) ? effectiveAskedAt : Date.parse(question.createdAt ?? "");
   if (question.kind === "ready" && prMissing) return "PR not found";
+  if (question.kind === "ready" && pr?.state === "OPEN" && pr.stackParent && !hasFollowupChoice(question)) {
+    return `Waiting for parent PR ${pr.stackParent}`;
+  }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
@@ -7447,6 +7450,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         return matchers.some((m) => String(m ?? "").trim().toLowerCase() === repoLower);
       });
       if (byRepo) return byRepo;
+      // Prefer the repository itself over a word in its organization
+      // (buildbetter-app/bb-recorder must not inherit BuildBetter's goal).
+      const leaf = repoLower.split("/").at(-1)?.replace(/\.git$/, "");
+      if (leaf && leaf !== repoLower) {
+        const exact = projects.filter(p => [p.name, ...(Array.isArray(p.matchers) ? p.matchers : [])]
+          .some(m => String(m ?? "").trim().toLowerCase() === leaf));
+        if (exact.length) return exact.length === 1 ? exact[0] : null;
+      }
     }
 
     // Project matchers are words, not substrings of transport IDs or paths
@@ -8565,6 +8576,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         this.reopenUndeliveredReply(entry, "archived");
         results.push({ id: entry.id, threadKey: effectiveKey, status: "dropped-archived" });
         continue;
+      }
+      // Older queues can carry a charter selected from a transport path,
+      // or a target's project may have changed. Never rewrite the approved
+      // payload, nor send a stale goal when a permission hold later clears.
+      if (entry.projectReviewRequired || /^\[Project Charter:/i.test(entry.message)) {
+        const current = this.resolveProjectForThread(effectiveKey, thread);
+        const header = formatCharterHeaderForWorker(current);
+        if (entry.projectReviewRequired || !header || !entry.message.startsWith(header + "\n\n")) {
+          if (!entry.projectReviewRequired) {
+            this.store.flagQueuedProjectMismatch(entry.id);
+            this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked",
+              route: "paseo-queue", detail: "Queued project instructions no longer match this destination. Original retained for reconciliation." });
+          }
+          results.push({ id: entry.id, threadKey: effectiveKey, status: "project-review-required" });
+          continue;
+        }
       }
       // Preserve sendOwnerMessage's permission guard: never drain ordinary
       // queued prose into a session waiting on a permission prompt (where
@@ -10466,6 +10493,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
   }
 
+  captureOwnerRequests(messages) {
+    return this.requestsLedger.recoverOwnerHistory(messages, {
+      ...this.requestDirectiveOptions(), now: this.now()
+    });
+  }
+
   requestDirectiveOptions() {
     return {
       ownerDirective: (target, purpose) => this.ownerDirective(target, purpose, { exact: true }),
@@ -10823,6 +10856,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
       if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
       if (classified.state === "infra-blocked") continue;
+      // The imported row can still say idle while its original writer is
+      // streaming. Use the same bounded source check as the write router
+      // before evaluating a partial report or offering another continuation.
+      if (thread.kind === "coding") {
+        const coding = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+        const chatId = thread.meta?.chatId ?? thread.id;
+        if (chatId && thread.key === "coding:" + chatId && sourceTurn(coding?.getChat?.(chatId), { now: started })?.fresh) {
+          removeGenericGoalContinuation(thread.key);
+          removePassiveCompletionAsk(thread.key);
+          continue;
+        }
+      }
       if (deliberateStop(thread)) continue;
       if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
       const hasNonGenericSend = decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action) && d.playbook !== "goal-continuation");
@@ -14090,6 +14135,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           ...this.requestDirectiveOptions(), messages, state: store.state, activeWork: this.activeWork.state.items,
           followThroughWatches: store.state.followThroughWatches, now: finished, limit: 1
         });
+        if (!this._recoveredOwnerArchive && this.runtime?.agentHost?.store?.archivedMessages) {
+          const archive = this.runtime.agentHost.store.archivedMessages("devices:supervisor:main");
+          this.captureOwnerRequests(archive);
+          this._recoveredOwnerArchive = true;
+        }
       } catch { /* ledger persistence must not break the fleet scan */ }
     }
     this.lastTickAt = snapshot.at;
@@ -16206,7 +16256,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         // Never synthesize a "CI is green" ready card purely from stale ActiveWork
         // fields when live GitHub state is missing, non-OPEN, draft, or non-SUCCESS.
-        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.ci?.state !== "SUCCESS") continue;
+        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.stackParent || livePr.ci?.state !== "SUCCESS") continue;
         const parsedPr = parsePrRef(aw.prRef);
         if (!parsedPr) continue;
         asks.push({
@@ -16718,6 +16768,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && !this.githubThrottle.blocking({ background: true, now: started })
         && askPrRef
         && askPr
+        && !askPr.stackParent
         && !this.ownerDirective({ threadKey: fields.threadKey, prRef: askPrRef }, "act")
         && !this.questionDirective(question, "act")
         && autoExpectedHeadSha

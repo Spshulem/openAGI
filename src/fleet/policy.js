@@ -43,6 +43,7 @@ const ciRunning = (blocker) => blocker === "CI running" || / (?:pending|unread)$
 // The BuildBot3 full run publishes the verification certificate: while that
 // run is still pending, its red certificate check is the same wait.
 const passiveAmong = (blockers) => (blocker) => PASSIVE_BLOCKERS.has(blocker) || ciRunning(blocker)
+  || blocker.startsWith("waiting for parent PR ")
   || (blocker === "CI red: verification-certificate" && blockers.some((item) => /^BuildBot3 full run (?:pending|unread)$/.test(item)));
 const LB_ALARM_KINDS = new Set(["no-accounts", "auth", "connection", "unavailable"]);
 // A single dropped stream or timeout in one chat is routine, not an outage,
@@ -1169,6 +1170,7 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
   const says = blockedOnLine(ctx.thread);
   const what = held ? `agent ${held}` : `${attempts} nudges, no new head, no thread resolved`;
   const isBlockerEscalation = ["unblock-snag", "unblock-dependency"].includes(playbook.id) || Boolean(ctx.classified?.snag);
+  const internal = ctx.classified?.snag?.kind === "agent-snag" && playbook.id === "unblock-snag" && !says;
   const isOverloadedExhausted = ctx.classified?.infraKind === "overloaded" || ctx.thread?.error?.kind === "overloaded";
   const keyStr = String(ctx.thread?.key ?? "");
   const canSwitchRecovery = isOverloadedExhausted && (
@@ -1183,7 +1185,7 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
     `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck");
   const extraMeta = {
     ...(isBlockerEscalation ? {
-      ownerBlocker: "true",
+      ...(internal ? { recoveryOwner: "supervisor" } : { ownerBlocker: "true" }),
       ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
     } : {}),
     ...(canSwitchRecovery ? {

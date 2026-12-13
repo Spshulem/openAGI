@@ -14,7 +14,7 @@ import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
 import {
   buildDecisionContext, conflictsWithDecisionSource, decisionSource, decisionTranscript, groupItemName, isClosedOrContradictoryDecision, isDecisionBoilerplate, isDecisionRecap,
-  isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext, withoutConflictingPr
+  isFailoverHold, isGenericAsk, isInternalCheckpoint, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext, withoutConflictingPr
 } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 import {
@@ -351,6 +351,7 @@ function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = fa
 }
 
 function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
+  if (isInternalCheckpoint(question)) return false;
   if (
     question?.meta?.ownerBlocker === true
     || question?.meta?.ownerBlocker === "true"
@@ -447,7 +448,7 @@ export function ownerInterruptionTier(question, { priority = null, kind = questi
 
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
   if (!question || (question.status && question.status !== "open")) return false;
-  if (question.suppressed === true || question.needsYou === false || isReviewerWork(question) || isDecisionRecap(question.originalMessage ?? question.askContext ?? question.body)) return false;
+  if (question.suppressed === true || question.needsYou === false || isInternalCheckpoint(question) || isReviewerWork(question) || isDecisionRecap(question.originalMessage ?? question.askContext ?? question.body)) return false;
   const verifiedBlocker = questionHasVerifiedOwnerBlocker(question, { kind });
   if (kind === "completed" && !verifiedBlocker) return false;
   if ((question.askType === "fyi" || question.meta?.askType === "fyi") && !verifiedBlocker) return false;

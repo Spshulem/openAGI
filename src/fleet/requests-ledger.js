@@ -145,6 +145,7 @@ function normalizeForDedup(text) {
 
 export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (!msg || msg.role !== "user") return false;
+  if (msg.metadata?.noCapture === true) return false;
   if (msg.metadata?.scheduled === true || msg.metadata?.proactive === true) return false;
   const origin = String(msg.metadata?.origin ?? "").toLowerCase();
   if (origin === "cron" || origin === "autopilot" || origin === "scheduled" || origin === "system") return false;
@@ -152,6 +153,8 @@ export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (!text) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
+  // Credential delivery has a separate provenance and scrub lifecycle.
+  if (/\b(?:password|passcode|verification code|one.time code|private key|api key|this key|access token)\s*(?:is\s+|[:=]\s*|\s+)(?=\S{6,})(?=\S*[\d_+/=-])\S+/i.test(trimmed)) return false;
   if (SCHEDULED_OR_SYSTEM_PREFIX_RE.test(trimmed)) return false;
   if (NOISE_ONLY_RE.test(trimmed)) return false;
   if (MULTI_CONFIRM_REPLY_RE.test(trimmed)) return false;
@@ -616,11 +619,14 @@ function splitOwnerRequests(text, projects) {
       && !/^(?:(?:please|also)\s+)*(?:run|check|verify|confirm|merge|deploy|ship|open (?:a|the) pr)\b/i.test(ask)
       && scopeWords(current).length >= 2 && scopeWords(ask).length >= 2
       && overlapCount(scopeWords(current), scopeWords(ask)) === 0;
-    const separate = /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
+    // Spoken dictation often switches products without a list or a
+    // second imperative: "And then for X, the goal is to ...".
+    const spokenGoal = /^(?:and\s+)?(?:then\s+)?for\s+(?:the\s+)?[^,.\n]{2,65},\s*(?:i think\s+)?(?:the goal (?:here )?is (?:to )?|(?:let['’]s|we (?:should|need to))\s+)\S/i.test(ask);
+    const separate = spokenGoal || /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
       || independentListPair
       || ["project", "ref", "thread"].some((key) => a[key] && b[key] && a[key].toLowerCase() !== b[key].toLowerCase());
-    if (current && result.length < 15 && isAsk(ask)
-      && (isAsk(current) || /[?:—–]/.test(current)) && separate) {
+    if (current && result.length < 15 && (spokenGoal || isAsk(ask))
+      && (isAsk(current) || /[?:—–]/.test(current) || (spokenGoal && /\b(?:allow|please|run|send|build|fix|verify|audit)\b/i.test(current))) && separate) {
       result.push(current);
       current = ask.replace(/^(?:and\s+)?(?:separately|independently|also)[:,]?\s+/i, "");
       currentWasListItem = listItem;
@@ -1341,6 +1347,14 @@ function overlapCount(wordsA, wordsB) {
   return n;
 }
 
+// The root and most recent message bracket a retry burst. A reply can
+// target any attempt, even on older rows that only kept its request hash.
+function hasSourceMessage(row, id) {
+  return Boolean(id && (row.rootMessageId === id || row.messageId === id
+    || row.turns?.some(turn => turn.messageId === id || turn.attemptMessageIds?.includes(id))
+    || (!row.isSplit && row.mergedIds?.includes("req_" + shortHash(id)))));
+}
+
 function findConsolidationTarget(itemB, livingThreads, overrideMap) {
   const bMs = toMs(itemB.createdAt);
   const bIsExplicitFollowup = EXPLICIT_FOLLOWUP_PREFIX_RE.test(itemB._rawText);
@@ -1353,8 +1367,8 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
     // Independent asks from one source turn can never absorb one another.
     if (itemA.rootMessageId && itemA.rootMessageId === itemB.rootMessageId) continue;
     const bReplyTo = itemB._entry.replyToMessageId;
-    const exactReply = bReplyTo && (itemA.rootMessageId === bReplyTo || itemA.messageId === bReplyTo || itemA.turns.some(turn => turn.messageId === bReplyTo));
-    const sourceSiblings = exactReply ? livingThreads.filter(item => item.rootMessageId === bReplyTo) : [];
+    const exactReply = hasSourceMessage(itemA, bReplyTo);
+    const sourceSiblings = exactReply ? livingThreads.filter(item => hasSourceMessage(item, bReplyTo)) : [];
     const targetsAnotherSibling = sourceSiblings.length > 1 && !(
       (itemB.project !== "General" && itemB.project === itemA.project && sourceSiblings.filter(item => item.project === itemA.project).length === 1)
       || (itemB.threadKey && itemB.threadKey === itemA.threadKey && sourceSiblings.filter(item => item.threadKey === itemA.threadKey).length === 1)
@@ -1458,6 +1472,7 @@ export function buildOwnerRequestsLedger({
   activeWork = null,
   overrides = {},
   captured = {},
+  retryParents = null,
   recordCaptured = null,
   followThroughWatches = [],
   limit = 250,
@@ -1653,6 +1668,9 @@ export function buildOwnerRequestsLedger({
     const sourceSeed = entry.sourceMessageId || `${entry.createdAt}|${entry.normalizedText}`;
     const idSeed = entry.partIndex ? `${sourceSeed}|scope:${entry.partIndex}` : sourceSeed;
     const id = `req_${shortHash(String(idSeed))}`;
+    const requestIds = entry.attemptMessageIds.length > 1
+        ? entry.attemptMessageIds.map(mid => "req_" + shortHash(entry.partIndex ? mid + "|scope:" + entry.partIndex : mid))
+        : [id];
 
     // Initial project guess (before thread match) to help resolve bare PR #N
     const initialProj = inferProject(entry.text, entry.replyText, projects, null, null, { state, aliasesMap });
@@ -1676,8 +1694,9 @@ export function buildOwnerRequestsLedger({
     const saved = captured?.[id];
     const retainedReceipt = saved?.matchQuality === "receipt" && saved.threadKey
       && normalizeForDedup(saved.text) === normalizeForDedup(clampText(redactSecrets(entry.text), 4000)) ? saved.threadKey : null;
-    const sourceThreadKey = sentTargets.length === 1 ? sentTargets[0] : (sentTargets.length === 0 ? retainedReceipt : null);
-    const threadMatch = sourceThreadKey
+    const deliveryThreads = [...new Set([...(saved?.deliveryThreads ?? []), ...sentTargets])];
+    const sourceThreadKey = deliveryThreads.length === 1 ? deliveryThreads[0] : (deliveryThreads.length === 0 ? retainedReceipt : null);
+    const threadMatch = deliveryThreads.length > 1 ? { thread: null, quality: null } : sourceThreadKey
       ? { thread: threadsByKey.get(sourceThreadKey) ?? { key: sourceThreadKey }, quality: "receipt" }
       : findMatchedThread({
       text: entry.text,
@@ -1779,13 +1798,14 @@ export function buildOwnerRequestsLedger({
     return {
       id,
       rootMessageId: entry.sourceMessageId,
+      deliveryThreads,
       messageId: entry.messageId,
       createdAt: entry.createdAt,
       updatedAt: override?.updatedAt && (toMs(override.updatedAt) ?? 0) > (toMs(entry.updatedAt) ?? 0)
         ? override.updatedAt
         : entry.updatedAt,
       text: clampText(redactSecrets(entry.text), 4000),
-      scopeTurns: [{ id, text: clampText(redactSecrets(entry.text), 4000), at: entry.createdAt }],
+      scopeTurns: [{ id, text: redactSecrets(entry.text), at: entry.createdAt }],
       scopeUpdatedAt: entry.createdAt,
       summary,
       latestSummary: summary,
@@ -1802,10 +1822,11 @@ export function buildOwnerRequestsLedger({
       ...(entry.ownerConfirmedAfter ? { ownerConfirmedAfter: true } : {}),
       attempts: entry.attempts,
       turnCount: 1,
-      mergedIds: [id],
+      mergedIds: requestIds,
       turns: [{
         id,
         messageId: entry.messageId,
+        ...(entry.attemptMessageIds.length > 1 ? { attemptMessageIds: entry.attemptMessageIds } : {}),
         summary,
         createdAt: entry.createdAt,
         replySummary: lastReply
@@ -1835,7 +1856,7 @@ export function buildOwnerRequestsLedger({
       _explicitOwnerPrRef: prFromReq.prRef,
       _sourceThreadKey: sourceThreadKey,
       _replyNeedsOwner: replyNeedsOwner,
-      _mergedIds: [id]
+      _mergedIds: [...requestIds]
     };
   });
 
@@ -1865,10 +1886,10 @@ export function buildOwnerRequestsLedger({
     const matchedThread = cap.threadKey ? threadsByKey.get(cap.threadKey) ?? null : null;
     const matchedActiveWork = activeWorkItems.find(item => exactScopeMatches(scopeTurns.at(-1)?.text, item)) ?? null;
     const currentWatch = followThroughWatches.filter(watch => watch?.threadKey && watch.originMessageId
-      && [cap.rootMessageId, cap.messageId].includes(watch.originMessageId)
+      && hasSourceMessage(cap, watch.originMessageId)
       && (!cap.isSplit || watch.threadKey === cap.threadKey
         || normalizeForDedup(watch.directiveSummary) === normalizeForDedup(cap.text)));
-    const receiptKeys = new Set(currentWatch.map(watch => watch.threadKey));
+    const receiptKeys = new Set([...(cap.deliveryThreads ?? []), ...currentWatch.map(watch => watch.threadKey)]);
     const sourceThreadKey = receiptKeys.size === 1 ? [...receiptKeys][0] : (cap.matchQuality === "receipt" ? cap.threadKey : null);
     const questionId = openQuestions.find(q => q.id === cap.questionId
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
@@ -1884,7 +1905,7 @@ export function buildOwnerRequestsLedger({
       deliveryReceipt: Boolean(sourceThreadKey)
     }) : cap;
     recoveryRows.push({
-      ...cap, ...lifecycle, scopeTurns, questionId,
+      ...cap, ...lifecycle, scopeTurns, questionId, deliveryThreads: [...receiptKeys],
       text: cap.text ?? cap.summary ?? "",
       rootMessageId: cap.rootMessageId ?? cap.messageId ?? null,
       latestSummary: cap.latestSummary ?? cap.summary,
@@ -1898,7 +1919,7 @@ export function buildOwnerRequestsLedger({
       // A persisted turn can outlive the visible conversation. Recheck the
       // original per-turn keys, never an inferred project or stale quiet flag.
       _directiveTargets: ownerDirective ? scopeTurns.map(turn => ({
-        requestIds: [turn.id, ...(cap.turns ?? []).filter(row => row.id === turn.id).map(row => row.messageId),
+        requestIds: [turn.id, ...(cap.turns ?? []).filter(row => row.id === turn.id).flatMap(row => row.attemptMessageIds ?? [row.messageId]),
           ...(turn.id === cap.id ? [cap.rootMessageId] : [])].filter(Boolean),
         threadKey: cap.matchQuality === "explicit" && scopeTurns.length === 1 ? cap.threadKey : null,
         prRef: scopeTurns.length === 1 ? cap.explicitOwnerPrRef : null,
@@ -1924,6 +1945,24 @@ export function buildOwnerRequestsLedger({
       living.push(itemB);
       continue;
     }
+    // A source turn captured before this invocation can be the first
+    // attempt of the same burst. Keep its full scope, identity and receipts.
+    const retryId = retryParents?.get(itemB.rootMessageId);
+    const retry = retryId && !itemB._entry.isSplit && living.find(item => item.id === retryId);
+    if (retry) {
+      retry._mergedIds.push(...itemB._mergedIds);
+      retry.mergedIds = [...retry._mergedIds];
+      retry.turns = retry.turns.map(turn => turn.id !== retry.id ? turn : {
+        ...turn, messageId: itemB.messageId,
+        attemptMessageIds: [...new Set([retry.rootMessageId, ...(turn.attemptMessageIds ?? []),
+          retry.messageId, ...itemB._entry.attemptMessageIds].filter(Boolean))]
+      });
+      retry.messageId = itemB.messageId;
+      retry.attempts = (retry.attempts ?? 1) + itemB.attempts;
+      retry.updatedAt = itemB.updatedAt;
+      retry._directiveTargets?.push(...itemB._directiveTargets);
+      continue;
+    }
     const targetA = findConsolidationTarget(itemB, living, overrideMap);
     if (!targetA) {
       living.push(itemB);
@@ -1932,7 +1971,8 @@ export function buildOwnerRequestsLedger({
 
     // Fold B into living thread A
     targetA._directiveTargets?.push(...itemB._directiveTargets);
-    targetA._mergedIds.push(itemB.id);
+    targetA._mergedIds.push(...itemB._mergedIds);
+    targetA.deliveryThreads = [...new Set([...(targetA.deliveryThreads ?? []), ...itemB.deliveryThreads])];
     targetA.mergedIds = [...targetA._mergedIds];
     targetA.messageId = itemB.messageId;
     targetA.turnCount += 1;
@@ -1974,6 +2014,7 @@ export function buildOwnerRequestsLedger({
     targetA.turns.push({
       id: itemB.id,
       messageId: itemB.messageId,
+      ...(itemB._entry.attemptMessageIds.length > 1 ? { attemptMessageIds: itemB._entry.attemptMessageIds } : {}),
       summary: itemB.summary,
       createdAt: itemB.createdAt,
       replySummary: itemB.lastReply
@@ -2056,6 +2097,22 @@ export function buildOwnerRequestsLedger({
     // covered. An explicitly replied-to request is evaluated per turn.
     const control = controls.length && controls.every(r => r?.kind === controls[0]?.kind) ? controls[0] : item._retainedDirective ?? null;
     const closed = control?.kind === "hold" || control?.kind === "handled";
+    // Losing one watch to rotation cannot confer ownership on the last
+    // surviving destination or on an unrelated thread named in prose.
+    const multiple = item.deliveryThreads?.length > 1;
+    if (multiple) {
+      item.threadKey = null;
+      item.threadTitle = null;
+      item._matchQuality = null;
+      if (!control && !item.ownerOverride && !item.questionId && item.closedBy !== "auto_active_work") {
+        Object.assign(item, {
+          stage: "moving_forward", status: "unblocking", readyToVerify: false,
+          deliveryUncertain: true, closedBy: null, acceptanceEvidence: null,
+          statusReason: "Multiple destinations. Check each result against the original request."
+        });
+      }
+    }
+    const checkSource = !multiple && item.recoveredFromSource && !item.handoffConfirmed && !item.closedBy;
     const suggestedActions = control ? [] : buildSuggestedActions({
       stage: item.stage,
       status: item.status,
@@ -2065,11 +2122,13 @@ export function buildOwnerRequestsLedger({
       project: item.project,
       prRef: item.prRef,
       threadKey: item.threadKey,
-      deliveryUncertain: item.deliveryUncertain,
+      deliveryUncertain: Boolean(checkSource || item.deliveryUncertain),
       dispatchKnown: Boolean(item._sourceThreadKey)
     });
     const out = {
       id: item.id,
+      ...(checkSource ? { recoveredFromSource: true } : {}),
+      ...(item.deliveryThreads?.length ? { deliveryThreads: item.deliveryThreads } : {}),
       rootMessageId: item.rootMessageId,
       messageId: item.messageId,
       createdAt: item.createdAt,
@@ -2100,7 +2159,8 @@ export function buildOwnerRequestsLedger({
       stage: closed ? "done" : item.stage,
       status: closed ? (control.kind === "hold" ? "dismissed" : "done") : item.status,
       closedBy: closed ? `owner_${control.kind}` : (item.closedBy ?? null),
-      statusReason: control ? directiveReason(control.kind) : item.statusReason,
+      statusReason: control ? directiveReason(control.kind) : checkSource
+        ? "Request recorded. Verify existing work before any retry." : item.statusReason,
       ...(control ? { ownerDirective: control.kind } : {}),
       acceptanceEvidence: closed ? null : item.acceptanceEvidence ?? null,
       ...(item.stage !== "done" && !control && item._matchedActiveWork
@@ -2248,6 +2308,7 @@ export class RequestsLedgerStore {
     }
     return {
       version: 1,
+      retired: Array.isArray(raw.retired) ? raw.retired : [],
       overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? { ...raw.overrides } : {},
       captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? { ...raw.captured } : {}
     };
@@ -2258,6 +2319,99 @@ export class RequestsLedgerStore {
     if (!this.filePath) return;
     ensureDir(path.dirname(this.filePath));
     writeJsonAtomic(this.filePath, doc);
+  }
+
+  // Fill only missing receipts. No dispatch, approvals or outcome inference
+  // from old assistant prose. Never resurrect a dismissed or merged child.
+  recoverOwnerHistory(messages, { now = Date.now(), ownerDirective = null } = {}) {
+    const { captured, overrides, retired = [] } = this._read();
+    const known = new Set([...Object.keys(overrides), ...retired]);
+    const sources = new Set();
+    for (const row of Object.values(captured)) {
+      known.add(row.id);
+      for (const id of row.mergedIds ?? []) known.add(id);
+      for (const id of [row.rootMessageId, row.messageId, ...(row.turns ?? []).map(t => t.messageId)]) sources.add(id);
+    }
+    const pending = [];
+    const parents = new Set();
+    for (const msg of messages) {
+      if (!msg?.id || sources.has(msg.id) || msg.metadata?.authority?.kind !== "owner"
+        || msg.metadata?.ownerDirectiveControl || !isSubstantiveOwnerRequest(msg)
+        || known.has('req_' + shortHash(msg.id))) continue;
+      // These turns must stay in the original protected conversation.
+      if (/\b(?:password|passcode|verification code|one.time code|private key|api key)\s*(?:is|:|=)/i.test(messageText(msg))) continue;
+      sources.add(msg.id);
+      pending.push(msg);
+      const replyTo = msg.metadata.replyToMessageId ?? msg.replyToMessageId;
+      if (replyTo) parents.add(replyTo);
+    }
+    if (!pending.length) return 0;
+    // AgentHost captures one turn at a time, often without a reply id.
+    // Pick the preceding owner scope BEFORE filtering out closed or held
+    // work: a correction must not jump past it to an older open request.
+    const adjacent = new Set();
+    const retryParents = new Map();
+    for (const msg of pending) {
+      if (msg.metadata.replyToMessageId || msg.replyToMessageId) continue;
+      const at = toMs(messageTimestampIso(msg));
+      if (at === null) continue;
+      let latest = -Infinity;
+      let prior = null;
+      for (const row of Object.values(captured)) {
+        const ts = toMs(row.scopeUpdatedAt ?? row.createdAt);
+        if (ts === null || ts < latest || ts > at || at - ts > CONSOLIDATE_BURST_SHORT_MS) continue;
+        prior = ts === latest ? null : row;
+        latest = ts;
+      }
+      if (!prior || prior.ownerDirective || prior.stage === "done" || overrides[prior.id]) continue;
+      const text = messageText(msg);
+      const retry = !prior.isSplit && prior.scopeTurns?.length === 1
+        && normalizeForDedup(prior.scopeTurns[0].text) === normalizeForDedup(text);
+      if (!retry && !SCOPE_CORRECTION_RE.test(stripReplyingToPrefix(text).text)) continue;
+      if (!pending.some(other => {
+        const ts = toMs(messageTimestampIso(other));
+        return other !== msg && ts !== null && latest <= ts && ts <= at;
+      })) {
+        adjacent.add(prior.id);
+        if (retry) retryParents.set(msg.id, prior.id);
+      }
+    }
+    const parentIds = [...parents];
+    const related = Object.fromEntries(Object.entries(captured).filter(([, row]) =>
+      !row.ownerDirective && row.stage !== "done" && !overrides[row.id]
+        && (adjacent.has(row.id) || parentIds.some(id => hasSourceMessage(row, id)))));
+    const missing = [];
+    buildOwnerRequestsLedger({
+      messages: pending, captured: related, retryParents, now, ownerDirective, windowDays: 30,
+      recordCaptured: rows => {
+        // The display page is bounded; persistence needs every derived row.
+        for (const item of rows) {
+          const parent = related[item.id];
+          if (item.ownerDirective || (known.has(item.id) && !parent)) continue;
+          if (parent && !item.mergedIds.some(id => !known.has(id))) continue;
+          missing.push({ ...item, recoveredFromSource: true, deliveryUncertain: !item.handoffConfirmed });
+        }
+      }
+    });
+    if (missing.length) this.recordCaptured(missing);
+    return missing.length;
+  }
+
+  scrubHistory(scrub) {
+    const doc = this._read();
+    // Scrub text copies and evidence, not request keys, states or identities.
+    const clean = row => {
+      for (const key of ["text", "summary", "latestSummary", "replySummary", "lastReply", "statusReason", "acceptanceCriteria", "note"]) {
+        if (typeof row?.[key] === "string") row[key] = scrub(row[key]);
+      }
+    };
+    for (const row of Object.values(doc.captured)) {
+      clean(row);
+      clean(row.acceptanceEvidence);
+      for (const turn of [...(row.turns ?? []), ...(row.scopeTurns ?? [])]) clean(turn);
+    }
+    for (const entry of Object.values(doc.overrides)) clean(entry);
+    if (Object.keys(doc.captured).length || Object.keys(doc.overrides).length) this._write(doc);
   }
 
   getOverrides() {
@@ -2349,7 +2503,18 @@ export class RequestsLedgerStore {
           && !["reopen", "open", "waiting_on_you", "moving_forward"].includes(doc.overrides[key]?.status))
         .sort((a, b) => String(doc.captured[a]?.updatedAt ?? "").localeCompare(String(doc.captured[b]?.updatedAt ?? "")))
         .slice(0, keys.length - CAPTURED_MAX)
-        .forEach((k) => delete doc.captured[k]);
+        .forEach((k) => {
+          // Keep compact identities, not closed request bodies. A later
+          // archive sweep must not turn a verified outcome back into work.
+          doc.retired ??= [];
+          const row = doc.captured[k];
+          doc.retired.push(k, ...(row.mergedIds ?? []));
+          for (const source of [row.rootMessageId, row.messageId]) {
+            if (source) doc.retired.push("req_" + shortHash(source));
+          }
+          delete doc.captured[k];
+        });
+      if (doc.retired) doc.retired = [...new Set(doc.retired)].slice(-10000);
     }
     try { this._write(doc); } catch { /* persistence of captured metadata is best-effort */ }
   }

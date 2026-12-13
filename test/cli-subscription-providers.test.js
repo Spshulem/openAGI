@@ -382,3 +382,27 @@ test("a binary override cannot bypass ChatGPT authentication", async () => {
   }
   assert.equal(calls, 0);
 });
+
+test("Codex still sees the claimed assignment after inspecting several other records", async () => {
+  const prompts = [];
+  const calls = ["agent_pick_next", "read_diff", "read_branch", "check_build", "check_reviews"];
+  const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(), env: {}, bin: "/stub/codex", maxToolHops: 8,
+    run: async (_bin, args, { input }) => {
+      const name = calls[prompts.length];
+      prompts.push(input);
+      fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(name
+        ? { reply: "", tool_calls: [{ name, arguments_json: "{}" }] }
+        : { reply: "Checked", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+  const brief = "Review the portfolio. ".repeat(425) + "Keep the project open across versions.";
+  await provider.generate({ input: "Check agent queue", toolRegistry: {
+    invoke: async (name) => ({ ok: true, result: name === "agent_pick_next"
+      ? { task: { id: "task_projects", description: brief } }
+      : { evidence: "x".repeat(1600) } })
+  } });
+  assert.ok(prompts.at(-1).includes(brief), "the owner brief disappeared before the final check");
+  assert.match(prompts.at(-1), /tool output trimmed: read_diff/);
+});

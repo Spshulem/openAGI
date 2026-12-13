@@ -28,6 +28,7 @@ const sortByName = (tools) => [...tools].sort((a, b) => String(a.name).localeCom
 export class ToolRegistry {
   constructor() {
     this.tools = new Map();
+    this.monitoringTurns = new WeakMap();
   }
 
   register(tool) {
@@ -273,6 +274,16 @@ export class ToolRegistry {
         error: `Tool ${name} is blocked this turn: scrutiny verdict 'watch' permits read-only tools only.`
       };
     }
+    // Scope watches compare evidence only. Enforce this before preparing an
+    // approval; even a held send would put an unrelated decision in the inbox.
+    const watchId = this.monitoringTurns.get(context);
+    if (watchId && tool.sideEffects) {
+      const ownBlock = name === "move_task" && args?.id === watchId && args.status === "blocked"
+        && Object.keys(args).every(k => ["id", "status", "description", "waitForFleet"].includes(k));
+      if (!ownBlock) {
+        return { ok: false, error: "Monitoring only. Read evidence or record a block on the claimed task. No action or approval was created." };
+      }
+    }
     // Confirmation gate. When set, divert the call into the pending-action
     // queue UNLESS context.__confirmed is true (which the approve endpoint
     // sets after a human OKs the action). Scrutiny 'ask' turns extend this
@@ -363,6 +374,12 @@ export class ToolRegistry {
         ]);
       } finally {
         clearTimeout(timer);
+      }
+      // Bind to this turn's context (not the shared registry or session).
+      // Only the local queue claim can narrow tool scope; ordinary tool
+      // results cannot change permissions.
+      if (tool.name === "agent_pick_next" && result?.task?.id && result.task.tags?.includes("scope-watch")) {
+        this.monitoringTurns.set(context, result.task.id);
       }
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.
@@ -2247,6 +2264,7 @@ export function registerCoreTools(registry, runtime) {
         bucket: { type: "string", enum: ["today", "this_week", "this_month", "this_quarter", "this_year", "someday", "done"] },
         priority: { type: "integer", minimum: 0, maximum: 100 },
         status: { type: "string", enum: ["pending", "in_progress", "blocked", "completed", "cancelled"] },
+        waitForFleet: { type: "boolean", description: "Only for a claimed plan-action task blocked solely by a disconnected fleet computer: use status blocked and waitForFleet true. A fresh read from that computer will return it to the queue. Never for approvals, uncertain delivery or a user hold." },
         dueDate: { type: "string" },
         title: { type: "string" },
         description: { type: "string" },
@@ -2256,7 +2274,14 @@ export function registerCoreTools(registry, runtime) {
       additionalProperties: false
     },
     handler: async (args) => {
-      const { id, ...patch } = args;
+      const { id, waitForFleet, ...patch } = args;
+      if (waitForFleet === true) {
+        if (patch.status !== "blocked" || Object.keys(patch).some(k => !["status", "description"].includes(k))) {
+          return { error: "Use waitForFleet only with status blocked and an optional offline description." };
+        }
+        return runtime.tasks.waitForFleet(id, runtime.fleetSupervisor?.nodeId, patch.description)
+          ?? { error: "Not eligible for automatic reconnect. Keep the task blocked and record what is missing." };
+      }
       const task = runtime.tasks.update(id, patch);
       return task ? task : { error: "unknown task" };
     }

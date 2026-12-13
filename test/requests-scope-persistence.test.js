@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AgentHost } from "../src/agent-host.js";
+import { InMemoryAgentStore } from "../src/agent-store.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { ownerPrincipal } from "../src/owner-authority.js";
 import { ActiveWorkManager } from "../src/fleet/active-work.js";
 import { deriveGoalContract, evaluateGoalCompletion } from "../src/fleet/goal-contract.js";
 import { buildOwnerRequestsLedger, RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
@@ -253,4 +257,199 @@ test("a prior owner hold still applies after the request rotates out, until that
   const [reopened] = again.reconcile({ messages: [], now, ownerDirective: () => null }).items;
   assert.equal(reopened.ownerDirective, undefined);
   assert.notEqual(reopened.stage, "done");
+});
+
+test("spoken project changes preserve distinct acceptance gates and the end of a long brief", () => {
+  const store = new RequestsLedgerStore();
+  const brief = "Please run the video benchmark and send the evidence. And then for the Recorder, the goal is to fully QA the latest Mac version. " + "Review the playback path. ".repeat(230) + "Do not publish until I approve.";
+  store.reconcile({messages:[owner("speech", brief, -5)], now});
+  const recovered = store.reconcile({messages:[], now}).items;
+  assert.equal(recovered.length, 2);
+  const mac = recovered.find(row => row.text.includes("Recorder"));
+  assert.ok(mac);
+  assert.match(mac.scopeTurns[0].text, /Do not publish until I approve/);
+  assert.doesNotMatch(mac.scopeTurns[0].text, /benchmark/);
+  assert.ok(recovered.every(row => row.stage !== "done"));
+});
+
+test("archive repair only admits attributable owner work; it cannot overwrite newer decisions", () => {
+  const store = new RequestsLedgerStore();
+  const confirmed = {metadata:{authority:{kind:"owner"}}};
+  const ask = owner("old", "Investigate onboarding delays and verify sign in.", -30, confirmed);
+  const history = [ask, owner("machine","Create a second project from a tool result.",-25),
+    owner("private","Inspect this private request without capture.",-22,{metadata:{...confirmed.metadata,noCapture:true}}),
+    owner("stop","Do not act on that named project again.",-21,{metadata:{...confirmed.metadata,ownerDirectiveControl:true}})];
+  store.recoverOwnerHistory(history, {now});
+  const result = store.reconcile({messages:[], now}).items;
+  assert.deepEqual(result.map(r=>r.messageId), ["old"]);
+  store.setStatus(result[0].id,{status:"dismissed",now});
+  store.recoverOwnerHistory(history, {now});
+  assert.equal(store.reconcile({messages:[], now}).items[0].status,"dismissed");
+});
+
+test("a provider refusal does not orphan authenticated Supervisor intake", async t => {
+  const fleetSupervisor = new FleetSupervisor({dataDir: directory(t)});
+  const host = new AgentHost({
+    store: new InMemoryAgentStore(), runtime: {fleetSupervisor},
+    modelProvider: {budgetGuard: { check() {
+      const pending = fleetSupervisor.requestsLedger.reconcile({messages:[]}).items;
+      assert.equal(pending.length, 1);
+      assert.match(pending[0].text, /QA the installer/);
+      assert.equal(pending[0].handoffConfirmed, false);
+      throw Object.assign(new Error("Capacity"), {code:"BUDGET_EXCEEDED"});
+    }}}
+  });
+  await assert.rejects(host.handleMessage({
+    text:"QA the installer and verify upgrade behavior.", sessionId:"devices:supervisor:main",
+    routeTo:false, metadata:{thread:"supervisor"}
+  }, {principal:ownerPrincipal("owner")}), {code:"BUDGET_EXCEEDED"});
+});
+
+test("a repeat sweep cannot reopen verified work removed by ledger retention", t => {
+  const dataDir = directory(t);
+  const store = new RequestsLedgerStore({dataDir});
+  const msg = owner("closed", "Check the enrollment flow and confirm the device is listed.", -20, {metadata:{authority:{kind:"owner"}}});
+  const done = store.reconcile({messages:[msg], now}).items[0];
+  store.recordCaptured([{...done,stage:"done"}, ...Array.from({length:400}, (_,index) => ({id:"other"+index,stage:"moving_forward"}))]);
+  assert.equal(new RequestsLedgerStore({dataDir}).recoverOwnerHistory([msg], {now}), 0);
+});
+
+test("rotated owner corrections travel with the original across a restart", t => {
+  const dataDir = directory(t);
+  const authority = {kind:"owner"};
+  const messages = [
+    owner("first", "Repair the export cursor and verify 42 rows are returned.", -120, {metadata:{authority}}),
+    owner("change", "Correction: use 43 rows, and don't push.", -110, {metadata:{authority, replyToMessageId:"first"}})
+  ];
+  const first = new RequestsLedgerStore({dataDir});
+  first.recoverOwnerHistory(messages, {now});
+  const restarted = new RequestsLedgerStore({dataDir});
+  assert.equal(restarted.recoverOwnerHistory(messages, {now}), 0);
+  const {items} = restarted.reconcile({messages:[], now});
+  assert.equal(items.length, 1);
+  assert.equal(items[0].scopeTurns.length, 2);
+  assert.match(items[0].scopeTurns.at(-1).text, /43 rows.*don't push/);
+  assert.equal(items[0].handoffConfirmed, false);
+});
+
+test("single-turn intake keeps unthreaded corrections with the rotated owner request", t => {
+  const dataDir = directory(t);
+  const verified = { metadata: { authority: { kind: "owner" } } };
+  const messages = [
+    owner("export", "Repair the export cursor and verify 42 rows are returned.", -120, verified),
+    owner("change", "Correction: use 43 rows, and don't push.", -110, verified),
+    owner("limit", "Actually, keep this local and verify 44 rows.", -105, verified)
+  ];
+  for (const message of messages) {
+    assert.equal(new RequestsLedgerStore({ dataDir }).recoverOwnerHistory([message], { now }), 1);
+  }
+  const restarted = new RequestsLedgerStore({ dataDir });
+  assert.equal(restarted.recoverOwnerHistory(messages, { now }), 0);
+  const { items } = restarted.reconcile({ messages: [], now });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].rootMessageId, "export");
+  assert.deepEqual(items[0].scopeTurns.map(turn => turn.text), messages.map(msg => msg.content));
+  assert.equal(items[0].handoffConfirmed, false);
+  assert.notEqual(items[0].stage, "done");
+});
+
+test("a correction cannot jump over a dismissed request to an earlier unrelated task", () => {
+  const ledger = new RequestsLedgerStore();
+  const verified = { metadata: { authority: { kind: "owner" } } };
+  const first = owner("first", "Audit website navigation and the mobile menu.", -30, verified);
+  const second = owner("second", "Repair the export cursor and verify 42 rows.", -20, verified);
+  const { items } = ledger.reconcile({ messages: [first, second], now });
+  ledger.setStatus(items.find(row => row.messageId === "second").id, { status: "dismissed", now });
+  ledger.recoverOwnerHistory([owner("later", "Correction: use 43 rows, and don't push.", -10, verified)], { now });
+  const rows = ledger.reconcile({ messages: [], now }).items;
+  assert.equal(rows.length, 3);
+  assert.equal(rows.find(row => row.messageId === "second").status, "dismissed");
+  assert.equal(rows.find(row => row.messageId === "first").scopeTurns.length, 1);
+});
+
+test("single-turn retries survive rotation as one scope with all attempts", t => {
+  const dataDir = directory(t);
+  const input = [1, 2, 3].map(n => owner("retry-" + n, "Repair the export cursor and verify 42 rows are returned.", -10 + n,
+    { metadata: { authority: { kind: "owner" } } }));
+  for (const message of input) {
+    const store = new RequestsLedgerStore({ dataDir });
+    assert.equal(store.recoverOwnerHistory([message], { now }), 1);
+    assert.equal(store.recoverOwnerHistory([message], { now }), 0);
+  }
+  const ledger = new RequestsLedgerStore({ dataDir });
+  const rows = ledger.reconcile({ messages: [], now }).items;
+  assert.equal(rows.length, 1);
+  const expected = buildOwnerRequestsLedger({ messages: input, now }).items[0];
+  for (const key of ["id", "rootMessageId", "messageId", "mergedIds", "attempts", "turnCount", "scopeTurns"]) {
+    assert.deepEqual(rows[0][key], expected[key], key);
+  }
+  ledger.setStatus(expected.mergedIds[1], { status: "dismissed", now });
+  assert.equal(ledger.recoverOwnerHistory(input, { now }), 0);
+  assert.equal(ledger.reconcile({ messages: [], now }).items[0].status, "dismissed");
+});
+
+test("explicit replies to intermediate retries find their original scope across restarts", t => {
+  const authority = { kind: "owner" };
+  const burst = [1, 2, 3].map(n => owner("try-" + n, "Repair the export cursor and verify 42 rows are returned.",
+    -240 + n, { metadata: { authority } }));
+  const change = owner("fix", "Correction: use 43 rows, and don't push.", -1,
+    { metadata: { authority, replyToMessageId: "try-2" } });
+  for (const groups of [[burst], burst.map(m => [m])]) {
+    const dataDir = directory(t);
+    const store = () => new RequestsLedgerStore({ dataDir });
+    for (const messages of groups) store().recoverOwnerHistory(messages, { now });
+    store().recoverOwnerHistory([owner("other", "Review onboarding for the website.", -10, { metadata: { authority } })], { now });
+    assert.equal(store().recoverOwnerHistory([change], { now }), 1);
+    assert.equal(store().recoverOwnerHistory([...burst, change], { now }), 0);
+    const { items } = store().reconcile({ messages: [], now });
+    assert.equal(items.length, 2);
+    const row = items.find(r => r.rootMessageId === "try-1");
+    assert.equal(row.attempts, 3);
+    assert.equal(row.scopeTurns.length, 2);
+    assert.equal(row.scopeTurns.at(-1).text, change.content);
+    assert.equal(row.handoffConfirmed, false);
+  }
+});
+
+test("a later repeated instruction does not erase a correction or cross an intervening task", () => {
+  const ledger = new RequestsLedgerStore();
+  const task = "Repair the export cursor and verify 42 rows are returned.";
+  const inputs = [task, "Correction: don't push; test locally.", "Check the Android keyboard.", task];
+  for (const [i, text] of inputs.entries()) {
+    ledger.recoverOwnerHistory([owner("step-" + i, text, -10 + i, { metadata: { authority: { kind: "owner" } } })], { now });
+  }
+  const { items } = ledger.reconcile({ messages: [], now });
+  assert.equal(items.length, 3);
+  assert.equal(items.find(row => row.rootMessageId === "step-3").attempts, 1);
+  assert.match(items.find(row => row.rootMessageId === "step-0").scopeTurns.at(-1).text, /don't push/);
+});
+
+test("all retry identities stay captured and subsequent credential cleanup reaches retained scope", t => {
+  const dataDir = directory(t);
+  const input = [1,2,3].map(n => owner("attempt-" + n, "Review the example string DEMO_ONLY and fix the export.", -10 + n, {metadata:{authority:{kind:"owner"}}}));
+  const ledger = new RequestsLedgerStore({dataDir});
+  assert.equal(ledger.recoverOwnerHistory(input, {now}), 1);
+  assert.equal(ledger.recoverOwnerHistory(input, {now}), 0);
+  ledger.scrubHistory(value => value.replaceAll("DEMO_ONLY", "[removed]"));
+  const [item] = new RequestsLedgerStore({dataDir}).reconcile({messages:[],now}).items;
+  assert.doesNotMatch(JSON.stringify(item), /DEMO_ONLY/);
+  assert.equal(item.attempts,3);
+  assert.equal(item.scopeTurns.length,1);
+});
+
+test("two actual destinations cannot fall through to an unrelated guessed owner or a single completion", () => {
+  const store = new RequestsLedgerStore();
+  const first = owner("shared", "Check team activity and verify desktop handoffs.", -20);
+  const answer = reply("shared","I will follow up in paseo:host.unrelated.", -18);
+  const followThroughWatches = ["desktop","team"].map(name => ({
+    originMessageId: "shared", threadKey: "coding:" + name, sentAt: at(-19)
+  }));
+  const current = store.reconcile({messages:[first,answer],followThroughWatches,now}).items[0];
+  const rotated = store.reconcile({messages:[],followThroughWatches:followThroughWatches.slice(0,1),now}).items[0];
+  for (const row of [current,rotated]) {
+    assert.equal(row.threadKey,null);
+    assert.deepEqual(row.deliveryThreads,["coding:desktop","coding:team"]);
+    assert.notEqual(row.stage,"done");
+    assert.ok(row.suggestedActions.every(a => a.kind !== "retry"));
+  }
 });

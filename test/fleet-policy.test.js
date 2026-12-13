@@ -53,6 +53,18 @@ function run(thread, { pr = makePr(), localGit = cleanGit, infra = null, ledger 
 
 // --- One case per spec policy-table row -------------------------------------
 
+test("green child waits for its parent without a merge question or nudge, while independent decisions survive", () => {
+  const pr = makePr({ baseRef: "release/candidate", stackParent: "acme/app#6500" });
+  const waiting = run(makeThread(), { pr }).decision;
+  assert.equal(waiting.action, "wait");
+  assert.match(waiting.reason, /#6500/);
+  assert.ok(!waiting.question);
+  const other = run(makeThread({ lastAgentText: "Should I delete the production database?" }), { pr }).decision;
+  assert.equal(other.action, "ask-user");
+  const unstacked = run(makeThread(), { pr: makePr() }).decision;
+  assert.equal(unstacked.question.kind, "ready");
+});
+
 test("row: session-limit waits until reset + 2 min, then resumes", () => {
   const resetAt = new Date(NOW + 60 * MIN).toISOString();
   const thread = makeThread({ agentStatus: "error", error: { kind: "session-limit", text: "You've hit your session limit", resetAt } });

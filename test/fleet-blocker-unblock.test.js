@@ -447,7 +447,7 @@ test("FleetSupervisor immediately enriches and pushes Needs You alert for confir
   assert.match(pushed[0].body, /Consulted sibling: remote-dev: BuildBot3 disk \+ steel \+ EKS hardening \(#11015\)/);
 });
 
-test("exhausted unblock-snag escalation sets ownerBlocker=true so classifyAsk returns decision (never silently downgraded to fyi)", () => {
+test("a local retry cap stays tracked without manufacturing an owner decision", () => {
   const now = Date.parse("2026-12-04T20:00:00.000Z");
   const cfg = resolveFleetConfig({});
   const playbooks = loadPlaybooks({ bundledDir: BUNDLED_PLAYBOOKS_DIR });
@@ -485,9 +485,29 @@ test("exhausted unblock-snag escalation sets ownerBlocker=true so classifyAsk re
   const dec = decideThread(classified, snagThread, { playbooks, config: cfg, ledger, mode: "auto", now });
   assert.equal(dec.action, "ask-user");
   assert.equal(dec.question?.kind, "stuck");
-  assert.equal(dec.question?.meta?.ownerBlocker, "true");
-  assert.equal(needsOwnerDecision(dec.question), true);
-  assert.equal(classifyAsk(dec.question), "decision");
+  assert.equal(dec.question?.meta?.recoveryOwner, "supervisor");
+  assert.equal(needsOwnerDecision(dec.question), false);
+  assert.equal(classifyAsk(dec.question), "fyi");
+  // Older versions promoted every exhausted local playbook to a wall.
+  const legacy = { ...dec.question, ownerBlocker: true,
+    meta: { blockerKind: "env-or-tool-snag", ownerBlocker: "true" } };
+  assert.equal(needsOwnerDecision(legacy), false);
+  assert.equal(classifyAsk(legacy), "fyi");
+  const wall = { ...legacy, meta: { ...legacy.meta, wall: "true" } };
+  assert.equal(needsOwnerDecision(wall), true);
+  assert.equal(classifyAsk(wall), "decision");
+  assert.equal(needsOwnerDecision({ ...legacy, body: "Agent: blocked on owner approval." }), true);
+});
+
+test("a generated reviewer checkpoint stays internal but a real merge or separate choice stays visible", () => {
+  const ready = { kind: "ready", status: "open", dedupeKey: "ready:acme/app#42:abc",
+    prRef: "acme/app#42", options: ["approved", "later"],
+    body: "acme/app#42 at abc: CI green, 0 open threads, review required." };
+  assert.equal(needsOwnerDecision(ready), false);
+  assert.equal(classifyAsk(ready), "fyi");
+  assert.equal(needsOwnerDecision({ ...ready, options: ["merged", "later"] }), true);
+  assert.equal(needsOwnerDecision({ ...ready, meta: { ownerGate: "deploy_approval" } }), true);
+  assert.equal(needsOwnerDecision({ ...ready, originalMessage: "May I release this after review?" }), true);
 });
 
 test("planBlockerUnblock enforces Hard Red Line and escalates production-deploy blockers to owner instead of auto-delegating", () => {

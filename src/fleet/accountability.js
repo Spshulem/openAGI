@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { isInternalCheckpoint } from "./decision-context.js";
+import { observedWorkSession, workCheckDue } from "./work-check.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { safeFilename, writeJsonAtomic } from "../file-utils.js";
@@ -122,6 +124,33 @@ function scanCheck(fleet, pulse, now) {
 function followUpCheck(fleet, activeWork, now, graceMs) {
   const snap = fleet?.snapshot;
   const rows = new Map(list(snap?.threads).map((row) => [row?.key, row]));
+  // These remain open and are reconsidered by normal scans. Track stalled
+  // recovery independently, without re-sending or synthesizing an answer.
+  const internalCheckpoints = list(fleet?.questions)
+    .filter(q => q?.status === "open" && !q.suppressed && isInternalCheckpoint(q)
+      && olderThan(q.createdAt, now, 2 * HOUR))
+    .map(q => ({ id: id(q.id), threadKey: id(q.threadKey), createdAt: timestamp(q.createdAt) }));
+  // A periodic nextCheckAt is independent of a manually scheduled recheck.
+  const overdueWorkChecks = list(activeWork?.items)
+    .filter(item => workCheckDue(item, now - graceMs))
+    .map(item => ({ id: id(item.id), dueAt: timestamp(item.nextCheckAt), lastEvaluatedAt: timestamp(item.lastEvaluatedAt) }))
+    .sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+  // A fresh inventory scan can still describe a long-silent running turn.
+  // This is an investigation signal, never permission to retry that turn.
+  const quietRunningWork = [];
+  for (const item of list(activeWork?.items)) {
+    if (item?.state !== "active" || item.archivedAt || item.outcomeVerified) continue;
+    const key = item.owner?.threadKey;
+    const thread = rows.get(key);
+    if (thread?.agentStatus !== "running" || !observedWorkSession(snap, key)) continue;
+    const lastActivity = Math.max(...[thread.lastActivityAt, thread.lastAgentAt, item.createdAt,
+      item.lastMeaningfulProgressAt, item.lastMeaningfulProgress?.at].map(ms).filter(Number.isFinite));
+    const staleAfter = item.cadence?.staleAfterHours;
+    if (Number.isFinite(lastActivity) && Number.isFinite(staleAfter) && staleAfter > 0
+      && ms(snap.at) - lastActivity >= staleAfter * HOUR) {
+      quietRunningWork.push({ id: id(item.id), lastActivityAt: iso(lastActivity) });
+    }
+  }
   const due = list(activeWork?.rechecks)
     .filter((row) => row?.status === "pending" && olderThan(row.dueAt, now, graceMs))
     .map((row) => ({ id: id(row.id), dueAt: timestamp(row.dueAt) }));
@@ -160,11 +189,15 @@ function followUpCheck(fleet, activeWork, now, graceMs) {
     const replied = ms(row.lastAgentAt) > Math.max(ms(watch.sentAt), ms(watch.baselineAgentAt) || 0);
     if (row.error || replied || ["idle", "error", "waiting", "stalled", "aborted"].includes(row.agentStatus)) overdue.push(observed);
   }
-  return { overdueRechecks: sample(due), failedRechecks: sample(recentFailures), unsettledWatches: sample(overdue),
+  return { stalledInternalChecks: sample(internalCheckpoints), overdueWorkChecks: sample(overdueWorkChecks),
+    quietRunningWork: sample(quietRunningWork), overdueRechecks: sample(due), failedRechecks: sample(recentFailures), unsettledWatches: sample(overdue),
     unobservedWatches: sample(unobserved), unverifiedFollowUpNotices: sample(unverifiedNotices) };
 }
 
 function queueCheck(fleet, handoffs, tasks, now) {
+  const projectMismatches = list(fleet?.queuedOwnerMessages)
+    .filter(row => row?.projectReviewRequired === true)
+    .map(row => ({ id: id(row.id), threadKey: id(row.threadKey), createdAt: timestamp(row.createdAt) }));
   const oldMessages = list(fleet?.queuedOwnerMessages)
     .filter((row) => olderThan(row?.createdAt, now, 30 * MIN))
     .map((row) => ({ id: id(row.id), createdAt: timestamp(row.createdAt), lastAttemptAt: timestamp(row.lastAttemptAt) }));
@@ -174,17 +207,18 @@ function queueCheck(fleet, handoffs, tasks, now) {
     .filter((row) => ["waiting", "queued"].includes(row?.status)
       && (olderThan(row?.createdAt, now, 24 * HOUR) || row.status === "waiting" && olderThan(row.nextTryAt, now, 30 * MIN)))
     .map((row) => ({ id: id(row.key), createdAt: timestamp(row.createdAt), nextTryAt: timestamp(row.nextTryAt) }));
-  const expiredLeases = list(tasks?.tasks)
-    .filter((row) => row?.queue === "agent" && row.status === "in_progress")
-    .filter((row) => {
-      const lease = row.sourceMeta?.agentLease?.expiresAt;
-      return Number.isFinite(ms(lease)) ? olderThan(lease, now, 30 * MIN) : olderThan(row.updatedAt, now, 7 * 24 * HOUR);
-    })
+  const agentWork = list(tasks?.tasks).filter(row => row?.queue === "agent" && row.status === "in_progress");
+  const expiredLeases = agentWork
+    .filter(row => olderThan(row.sourceMeta?.agentLease?.expiresAt, now, 30 * MIN))
     .map((row) => ({ id: id(row.id), leaseExpiresAt: timestamp(row.sourceMeta?.agentLease?.expiresAt) }));
+  const missingLeases = agentWork
+    .filter(row => !Number.isFinite(ms(row.sourceMeta?.agentLease?.expiresAt)) && olderThan(row.updatedAt, now, 7 * 24 * HOUR))
+    .map(row => ({ id: id(row.id), updatedAt: timestamp(row.updatedAt) }));
   const undeliveredReplies = list(fleet?.undeliveredOwnerReplies).map((row) => ({ id: id(row?.questionId) }));
   return {
-    oldOwnerMessages: sample(oldMessages), stalledHandoffs: sample(stalledHandoffs),
-    unconfirmedHandoffs: sample(ambiguous), undeliveredReplies: sample(undeliveredReplies), expiredAgentLeases: sample(expiredLeases)
+    projectMismatches: sample(projectMismatches), oldOwnerMessages: sample(oldMessages), stalledHandoffs: sample(stalledHandoffs),
+    unconfirmedHandoffs: sample(ambiguous), undeliveredReplies: sample(undeliveredReplies),
+    expiredAgentLeases: sample(expiredLeases), staleUnleasedTasks: sample(missingLeases)
   };
 }
 
@@ -241,6 +275,7 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
     v?.version === 1 && Number.isFinite(ms(v.observedAt)) && Number.isFinite(ms(v.startedAt)), 4096) : {};
   const handoffs = fleetSide ? read(["fleet", "handoffs.json"], withArray("entries")) : {};
   const activeWork = fleetSide ? read(["fleet", "active-work.json"], withArray("rechecks")) : {};
+  const requests = read(["fleet", "requests-ledger.json"], v => validRecord(v?.captured));
   const tasks = hubSide ? read(["tasks", "snapshot.json"], withArray("tasks")) : {};
   const cron = hubSide ? read(["cron", "jobs.json"], withArray("jobs")) : {};
   const outreach = hubSide && list(cron.value?.jobs).some((job) => list(job?.accountabilityRuns).some((r) => r?.outreachId))
@@ -248,10 +283,18 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
   const scan = fleetSide ? scanCheck(fleet, pulse, now) : null;
   const followUps = fleetSide ? followUpCheck(fleet.value, activeWork.value, now, Math.max(10 * MIN, scan.supervisor.staleAfterMs)) : null;
   const queues = queueCheck(fleet.value, handoffs.value, tasks.value, now);
+  // The hub can hold the only copy of an owner's request. A healthy
+  // worker scan does not establish that a handoff or a check exists.
+  queues.unassignedRequests = sample(Object.values(requests.value?.captured ?? {})
+    .filter(row => row?.stage === "moving_forward" && !row.ownerDirective
+      && !(row.matchQuality === "receipt" && row.threadKey) && !row.deliveryThreads?.length
+      && !Number.isFinite(ms(row.nextCheckAt)) && !row.questionId
+      && olderThan(row.scopeUpdatedAt ?? row.createdAt, now, 30 * MIN))
+    .map(row => ({ id: id(row.id), createdAt: timestamp(row.createdAt) })));
   const today = new Date(now);
   const dailyDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
   const briefs = hubSide ? briefCheck(cron, outreach, today, now) : null;
-  const evidenceProblems = Object.entries({ fleet, pulse, handoffs, activeWork, tasks, cron, outreach })
+  const evidenceProblems = Object.entries({ fleet, pulse, handoffs, activeWork, requests, tasks, cron, outreach })
     .filter(([, r]) => ["invalid", "unreadable"].includes(r.state)).map(([name, r]) => ({ name, status: r.state }));
   if (tasks.state === "missing" && fs.existsSync(path.join(dataDir, "tasks", "agent.jsonl"))) evidenceProblems.push({ name: "tasks", status: "snapshot_missing" });
   const findings = [

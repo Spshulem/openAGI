@@ -2709,6 +2709,14 @@ export class FleetStore {
     return (filterKey ? active.filter((item) => item.threadKey === filterKey) : active).map((item) => ({ ...item }));
   }
 
+  flagQueuedProjectMismatch(id) {
+    const item = this.state.queuedOwnerMessages.find(q => q.id === id);
+    if (!item || item.projectReviewRequired) return;
+    item.projectReviewRequired = true;
+    item.lastDetail = "Queued project instructions do not match this destination. Nothing sent.";
+    this._save();
+  }
+
   removeQueuedOwnerMessage(id) {
     const cleanId = String(id ?? "").trim();
     if (!cleanId) return false;
