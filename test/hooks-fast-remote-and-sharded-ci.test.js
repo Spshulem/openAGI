@@ -236,6 +236,17 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
     assert.equal(conversation.messages[0].id, before ?? "latest");
     assert.equal(stateCalls, 0, "paging a chat must not ship the entire fleet");
   }
+  mockWorkerSupervisor.threadConversation = () => ({
+    oldestMessageId: "seq:40",
+    messages: [
+      { id: "seq:40", at: "2026-12-12T20:00:00Z" },
+      { id: "coding-queue:failed", at: "2026-12-08T15:00:00Z" },
+      { id: "queued:next", at: "2026-12-12T21:00:00Z" }
+    ]
+  });
+  const page = (await remote.threadDetail(threadKey, { limit: 8 })).conversation;
+  assert.deepEqual(page.messages.map(m => m.id), ["coding-queue:failed", "seq:40", "queued:next"]);
+  assert.equal(page.oldestMessageId, "seq:40");
   const read = await remote.paseoSessionSettings(threadKey);
   const updated = await remote.updatePaseoSessionSettings(threadKey, { confirmed: true, model: "after" });
   assert.deepEqual(read.settings, { threadKey, model: "before" });
