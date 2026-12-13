@@ -7,7 +7,7 @@ It does not wrap the web dashboard.
 | Pane | What it does | Hub routes |
 | --- | --- | --- |
 | **Workspaces sidebar** | Paseo-style status buckets (**Needs input / Failed / Ready to review / Working / Done**), then Project, then Theme, then sessions. UUID, hash and prompt-slug "projects" are folded into General. Done starts collapsed. | `GET /fleet/api/state`, `GET /fleet/api/hierarchy` |
-| **#general** | Shared Supervisor chat. Replies stream in live; you can stop the running turn; "Ask the Supervisor" about a card sends `focusedCardId`. | `GET /conversations/supervisor/messages`, `POST /message` (SSE), `POST /conversations/supervisor/interrupt` |
+| **#general** | Shared Supervisor chat with live replies and Stop. While a turn is active, Queue saves the next message on the Hub. Edit, remove, send now, or run a queued message in parallel. "Ask the Supervisor" keeps the selected card attached to the message. | `GET /conversations/supervisor/messages`, `POST /message` (SSE), `/conversations/supervisor/queue`, `POST /conversations/supervisor/interrupt` |
 | **#needs-you** | Decision cards and open questions. Destructive or admin-bypass choices ask you to confirm first. You can also reply or dismiss. | `POST /fleet/api/cards/{id}/act`, `POST /fleet/api/questions/{id}` |
 | **Agent chat** | Shows the session transcript and has a composer. On an owner connection it also has the per-session model and reasoning-effort picker. | `GET /fleet/api/threads/{key}`, `POST /fleet/api/send`, `GET/POST /fleet/api/threads/{key}/settings` |
 | **Model picker** | Supervisor model: `gpt-6.2-sol`, `claude-sonnet-5-5` or `claude-opus-5-5`. Reasoning effort (default **medium**) applies to new agent sessions. | `GET/POST /settings/models`, `POST /fleet/api/sessions/start` |
@@ -37,9 +37,12 @@ leaves the Hub connection and separate runtime data intact.
 
 ## Connecting
 
-* **OpenAGI on this PC.** Run the portable runtime (`Start-OpenAGI.cmd`). The app
-  reads the owner token from `%USERPROFILE%\.openagi\.env` (or `OPENAGI_DATA_DIR`),
-  the same way the Mac app does, and connects to `http://127.0.0.1:43210`.
+* **OpenAGI on this PC.** Download the runtime ZIP from the connection screen,
+  extract it, and run `Start-OpenAGI.cmd`. Select **Use OpenAGI on this PC**. If
+  the runtime is new, open **Model setup in the browser**, finish the wizard,
+  then select **Check again after setup**. The app reads the owner token from
+  `%USERPROFILE%\.openagi\.env` (or `OPENAGI_DATA_DIR`) and connects to
+  `http://127.0.0.1:43210`.
 * **Pair with a Hub** (a Mac, a Linux server, a Tailscale URL). On the Hub, open
   **Connect a phone**, then paste the `openagi://pair?url=…&code=…` link, or type the
   address and the 6-digit code. The app enrolls through `POST /nodes/enroll/exchange`

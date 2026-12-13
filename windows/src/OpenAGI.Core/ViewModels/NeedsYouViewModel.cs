@@ -64,27 +64,23 @@ public sealed class NeedsYouViewModel(Func<IHubClient?> client) : ObservableObje
     public async Task<bool> ChooseAsync(DecisionItem item, DecisionChoice choice)
     {
         if (client() is not { } hub || BusyId is not null) return false;
-        if (choice.NeedsConfirmation)
-        {
-            var ok = Confirm is not null && await Confirm(choice.Label,
-                $"\"{item.Headline}\"\n\nThis choice is marked {(choice.Destructive ? "destructive" : "as skipping a required review")}. Continue?");
-            if (!ok) return false;
-        }
         BusyId = item.Id;
         Error = null;
         try
         {
+            if (!await ConfirmChoiceAsync(item, choice) || !ReferenceEquals(client(), hub)) return false;
             if (item.Card is { } card && choice.Action is { } action)
                 await hub.ActOnCardAsync(card, action, confirmed: choice.NeedsConfirmation);
             else if (item.Question is { } q && choice.Answer is { } answer)
                 await hub.AnswerQuestionAsync(q.Id, answer: answer);
             else return false;
+            if (!ReferenceEquals(client(), hub)) return false;
             RemoveLocally(item);
             return true;
         }
         catch (HubException e)
         {
-            Error = e.IsConflict ? "That decision changed or was answered elsewhere — refreshed." : e.Message;
+            Error = e.IsConflict ? "That decision changed or was answered elsewhere. Refresh to see the latest." : e.Message;
             return false;
         }
         finally { BusyId = null; }
@@ -92,7 +88,7 @@ public sealed class NeedsYouViewModel(Func<IHubClient?> client) : ObservableObje
 
     public async Task<bool> ReplyAsync(DecisionItem item, string text)
     {
-        if (client() is not { } hub || string.IsNullOrWhiteSpace(text)) return false;
+        if (client() is not { } hub || BusyId is not null || !item.CanReply || string.IsNullOrWhiteSpace(text)) return false;
         BusyId = item.Id;
         Error = null;
         try
@@ -112,18 +108,34 @@ public sealed class NeedsYouViewModel(Func<IHubClient?> client) : ObservableObje
 
     public async Task<bool> DismissAsync(DecisionItem item)
     {
-        if (client() is not { } hub) return false;
+        // Match the advertised action so the shortcut can't skip its confirmation.
+        if (item.Card is { } card)
+        {
+            var action = card.Actions.FirstOrDefault(a => a.Op == "dismiss")
+                ?? new CardAction("dismiss", "Dismiss", "dismiss", true, false, false);
+            return await ChooseAsync(item, new DecisionChoice(action.Label, false, action.Destructive, action.RequiresConfirmation, action, null));
+        }
+        if (client() is not { } hub || BusyId is not null || item.Question is not { } q) return false;
         BusyId = item.Id;
+        Error = null;
         try
         {
-            if (item.Question is { } q) await hub.AnswerQuestionAsync(q.Id, dismiss: true);
-            else if (item.Card is { } card) await hub.ActOnCardAsync(card, new CardAction("dismiss", "Dismiss", null, false, false, false), false);
+            if (Confirm is null || !await Confirm("Dismiss question", $"Close \"{item.Headline}\" without responding?")
+                || !ReferenceEquals(client(), hub)) return false;
+            await hub.AnswerQuestionAsync(q.Id, dismiss: true);
+            if (!ReferenceEquals(client(), hub)) return false;
             RemoveLocally(item);
             return true;
         }
         catch (HubException e) { Error = e.Message; return false; }
         finally { BusyId = null; }
     }
+
+    private Task<bool> ConfirmChoiceAsync(DecisionItem item, DecisionChoice choice) =>
+        !choice.NeedsConfirmation ? Task.FromResult(true)
+        : Confirm?.Invoke(choice.Label,
+            $"\"{item.Headline}\"\n\nThis choice is marked {(choice.Destructive ? "destructive" : "as skipping a required review")}. Continue?")
+            ?? Task.FromResult(false);
 
     private void RemoveLocally(DecisionItem item)
     {

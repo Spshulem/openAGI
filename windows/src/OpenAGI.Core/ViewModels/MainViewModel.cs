@@ -3,7 +3,7 @@ using OpenAGI.Core.Models;
 
 namespace OpenAGI.Core.ViewModels;
 
-public enum ConnectionStatus { Disconnected, Connecting, Connected, Unreachable, Unauthorized }
+public enum ConnectionStatus { Disconnected, Connecting, Connected, Unreachable, Unauthorized, SetupRequired }
 
 /// Root view model: owns the Hub connection and the four panes
 /// (Workspaces sidebar, #general, #needs-you, agent chat) plus the model picker.
@@ -12,6 +12,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly IConnectionStore _store;
     private readonly Func<HubConnection, IHubClient> _clientFactory;
     private readonly Func<PairingLink, string, Task<HubConnection>> _pair;
+    private readonly Func<HubConnection?> _local;
     private IHubClient? _client;
     private ConnectionStatus _status;
     private string? _statusDetail;
@@ -22,21 +23,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource? _loopCts;
     private IReadOnlyList<HierarchyProject> _hierarchy = [];
     private DateTimeOffset _hierarchyAt = DateTimeOffset.MinValue;
-    private int _refreshing;
+    private IHubClient? _refreshing;
 
     public MainViewModel(IConnectionStore store,
         Func<HubConnection, IHubClient>? clientFactory = null,
-        Func<PairingLink, string, Task<HubConnection>>? pair = null)
+        Func<PairingLink, string, Task<HubConnection>>? pair = null, Func<HubConnection?>? local = null)
     {
         _store = store;
         _clientFactory = clientFactory ?? (c => new HubClient(c));
         _pair = pair ?? ((link, name) => HubClient.PairAsync(link, name));
-        Supervisor = new SupervisorChatViewModel(() => _client);
-        NeedsYou = new NeedsYouViewModel(() => _client);
+        _local = local ?? (() => HubConnection.Local());
+        Supervisor = new SupervisorChatViewModel(() => ReadyClient);
+        NeedsYou = new NeedsYouViewModel(() => ReadyClient);
         Workspaces = new WorkspacesViewModel();
-        AgentChat = new AgentChatViewModel(() => _client);
-        Models = new ModelPickerViewModel(() => _client);
-        ConnectLocalCommand = new AsyncCommand(ConnectLocalAsync);
+        AgentChat = new AgentChatViewModel(() => ReadyClient);
+        Models = new ModelPickerViewModel(() => ReadyClient);
+        ConnectLocalCommand = new AsyncCommand(() => ConnectLocalAsync(clearSaved: true));
         PairCommand = new AsyncCommand(PairAsync);
         RefreshCommand = new AsyncCommand(() => RefreshAllAsync());
         StartSessionCommand = new AsyncCommand(StartSessionAsync, () => IsConnected);
@@ -53,10 +55,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public AsyncCommand StartSessionCommand { get; }
 
     public IHubClient? Client => _client;
-    public ConnectionStatus Status { get => _status; private set { if (Set(ref _status, value)) { OnPropertyChanged(nameof(IsConnected)); OnPropertyChanged(nameof(NeedsSetup)); StartSessionCommand.RaiseCanExecuteChanged(); } } }
+    private IHubClient? ReadyClient => Status is ConnectionStatus.Connected or ConnectionStatus.Unreachable ? _client : null;
+    public ConnectionStatus Status { get => _status; private set { if (Set(ref _status, value)) { OnPropertyChanged(nameof(IsConnected)); OnPropertyChanged(nameof(NeedsSetup)); StartSessionCommand.RaiseCanExecuteChanged(); Supervisor.NotifyClientChanged(); } } }
     public string? StatusDetail { get => _statusDetail; private set => Set(ref _statusDetail, value); }
     public bool IsConnected => Status == ConnectionStatus.Connected || Status == ConnectionStatus.Unreachable;
-    public bool NeedsSetup => _client is null || Status == ConnectionStatus.Unauthorized;
+    public bool NeedsSetup => _client is null || Status is ConnectionStatus.Unauthorized or ConnectionStatus.SetupRequired;
     public string HubLabel => _client?.Connection is { } c ? (c.Mode == HubAuthMode.LocalOwner ? "This PC" : c.BaseUrl.Host) : "Not connected";
 
     /// Paste target: an `openagi://pair?...` link.
@@ -72,31 +75,46 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string NewSessionPrompt { get => _newSessionPrompt; set => Set(ref _newSessionPrompt, value); }
     public string? LastStartedThreadKey { get; private set; }
 
-    /// Reuse a saved credential, else the local owner token; true when a Hub was configured.
+    /// Reuse a paired credential, otherwise inspect the loopback runtime.
     public async Task<bool> StartAsync()
     {
-        var saved = _store.Load() ?? HubConnection.Local();
-        if (saved is null)
-        {
-            Status = ConnectionStatus.Disconnected;
-            StatusDetail = "Pair this PC with your OpenAGI Hub, or start OpenAGI on this PC.";
-            OnPropertyChanged(nameof(NeedsSetup));
-            return false;
-        }
-        await UseConnectionAsync(saved, persist: false);
-        return true;
+        if (_store.Load() is { } saved) await UseConnectionAsync(saved, persist: false);
+        else await ConnectLocalAsync(clearSaved: false);
+        return IsConnected;
     }
 
-    private async Task ConnectLocalAsync()
+    private async Task ConnectLocalAsync(bool clearSaved)
     {
-        var local = HubConnection.Local();
-        if (local is null)
+        if (Status == ConnectionStatus.Connecting) return;
+        var previous = Status;
+        PairingError = null;
+        Status = ConnectionStatus.Connecting;
+        var local = _local() ?? new HubConnection(HubConnection.LocalBaseUrl, "", HubAuthMode.LocalOwner);
+        var probe = _clientFactory(local);
+        HubHealth health;
+        try { health = await probe.GetHealthAsync(); }
+        catch (HubException)
         {
-            PairingError = $"No OpenAGI owner token found in {Path.Combine(HubConnection.DefaultDataDir(), ".env")}. Run OpenAGI on this PC first (Start-OpenAGI.cmd), or pair with a Hub.";
+            PairingError = "The local runtime isn't responding. Download the Windows runtime ZIP, extract it, run Start-OpenAGI.cmd, then try again.";
+            Status = previous;
             return;
         }
-        PairingError = null;
+        finally { (probe as IDisposable)?.Dispose(); }
+        if (!health.Ok)
+        {
+            PairingError = "No OpenAGI runtime answered at http://127.0.0.1:43210.";
+            Status = previous;
+            return;
+        }
         await UseConnectionAsync(local, persist: false);
+        if (clearSaved && Status == ConnectionStatus.Connected)
+        {
+            try { _store.Clear(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                PairingError = "This PC is connected, but Windows could not remove the saved Hub connection.";
+            }
+        }
     }
 
     public PairingLink? ResolvePairing()
@@ -115,13 +133,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             PairingError = "Paste the openagi://pair link, or enter the Hub address and the 6-digit code from \"Connect a phone\".";
             return;
         }
+        if (Status == ConnectionStatus.Connecting) return;
         PairingError = null;
+        var previous = Status;
         Status = ConnectionStatus.Connecting;
         try
         {
             var conn = await _pair(link, DeviceName);
             await UseConnectionAsync(conn, persist: true);
-            PairingInput = PairingCode = "";
+            if (Status == ConnectionStatus.Connected) PairingInput = PairingCode = "";
+            else PairingError = Status == ConnectionStatus.Unauthorized
+                ? "This PC isn't authorized on that Hub. Generate a new pairing code."
+                : StatusDetail ?? "Pairing did not establish a connection. Try again.";
         }
         catch (HubException e)
         {
@@ -131,60 +154,99 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 System.Net.HttpStatusCode.TooManyRequests => "Too many incorrect codes. Wait 15 minutes and generate a new one.",
                 _ => e.Message,
             };
-            Status = ConnectionStatus.Disconnected;
+            Status = previous;
         }
     }
 
     public async Task UseConnectionAsync(HubConnection connection, bool persist)
     {
-        await StopLoopAsync();
-        (_client as IDisposable)?.Dispose();
+        await DisconnectAsync();
         _client = _clientFactory(connection);
-        if (persist) _store.Save(connection);
         OnPropertyChanged(nameof(Client));
         OnPropertyChanged(nameof(HubLabel));
-        Supervisor.NotifyClientChanged();
         Status = ConnectionStatus.Connecting;
         await RefreshAllAsync(force: true);
-        StartLoop();
+        if (persist && Status == ConnectionStatus.Connected)
+        {
+            try { _store.Save(connection); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+            {
+                PairingError = "This PC is connected, but Windows could not save the connection. Pair again after restarting the app.";
+            }
+        }
+        if (Status != ConnectionStatus.SetupRequired) StartLoop();
+    }
+
+    private async Task DisconnectAsync()
+    {
+        await StopLoopAsync();
+        var previous = _client;
+        _client = null;
+        Supervisor.Reset();
+        AgentChat.Reset();
+        NeedsYou.Items.Clear();
+        NeedsYou.Error = null;
+        Workspaces.Rows.Clear();
+        _hierarchy = [];
+        _hierarchyAt = DateTimeOffset.MinValue;
+        (previous as IDisposable)?.Dispose();
     }
 
     public async Task ForgetAsync()
     {
-        await StopLoopAsync();
-        _store.Clear();
-        (_client as IDisposable)?.Dispose();
-        _client = null;
+        try { _store.Clear(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            PairingError = "Windows couldn't remove the saved connection.";
+            return;
+        }
+        await DisconnectAsync();
         Status = ConnectionStatus.Disconnected;
+        StatusDetail = null;
+        PairingError = null;
+        OnPropertyChanged(nameof(Client));
         OnPropertyChanged(nameof(HubLabel));
         OnPropertyChanged(nameof(NeedsSetup));
-        Supervisor.NotifyClientChanged();
     }
 
     public async Task RefreshAllAsync(bool force = false)
     {
-        if (_client is not { } hub) return;
-        if (Interlocked.Exchange(ref _refreshing, 1) == 1) return;
+        if (_client is not { } hub || ReferenceEquals(_refreshing, hub)) return;
+        _refreshing = hub;
         try
         {
-            try
-            {
-                await hub.GetHealthAsync();
-            }
+            HubHealth health;
+            try { health = await hub.GetHealthAsync(); }
             catch (HubException e)
             {
-                Status = e.IsUnauthorized ? ConnectionStatus.Unauthorized : ConnectionStatus.Unreachable;
-                StatusDetail = e.Message;
+                if (ReferenceEquals(_client, hub))
+                {
+                    Status = e.IsUnauthorized ? ConnectionStatus.Unauthorized : ConnectionStatus.Unreachable;
+                    StatusDetail = e.Message;
+                }
                 return;
             }
-            await Task.WhenAll(Supervisor.RefreshAsync(), RefreshFleetAsync(force), Models.RefreshAsync());
-            if (Status != ConnectionStatus.Unauthorized)
+            if (!ReferenceEquals(_client, hub)) return;
+            if (!health.Ok)
             {
-                Status = ConnectionStatus.Connected;
-                StatusDetail = null;
+                Status = ConnectionStatus.Unreachable;
+                StatusDetail = "OpenAGI did not report a healthy runtime.";
+                return;
             }
+            if (health.FirstRun)
+            {
+                Status = ConnectionStatus.SetupRequired;
+                StatusDetail = "Finish setting up the model on the Hub.";
+                return;
+            }
+            // Check a protected route too: health is public even with stale credentials.
+            await RefreshFleetAsync(force);
+            if (!ReferenceEquals(_client, hub) || Status == ConnectionStatus.Unauthorized) return;
+            Status = ConnectionStatus.Connected;
+            StatusDetail = null;
+            await Task.WhenAll(Supervisor.RefreshAsync(), Models.RefreshAsync());
         }
-        finally { Interlocked.Exchange(ref _refreshing, 0); }
+        finally { if (ReferenceEquals(_refreshing, hub)) _refreshing = null; }
     }
 
     public async Task RefreshFleetAsync(bool forceHierarchy = false)
@@ -193,17 +255,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             var state = await hub.GetFleetStateAsync();
+            if (!ReferenceEquals(_client, hub)) return;
             if (forceHierarchy || DateTimeOffset.UtcNow - _hierarchyAt > TimeSpan.FromMinutes(1))
             {
-                try { _hierarchy = await hub.GetHierarchyAsync(); _hierarchyAt = DateTimeOffset.UtcNow; }
+                try
+                {
+                    var hierarchy = await hub.GetHierarchyAsync();
+                    if (!ReferenceEquals(_client, hub)) return;
+                    _hierarchy = hierarchy;
+                    _hierarchyAt = DateTimeOffset.UtcNow;
+                }
                 catch (HubException) { /* non-fatal: sidebar falls back to live threads, like the Mac */ }
             }
+            if (!ReferenceEquals(_client, hub)) return;
+            if (Status == ConnectionStatus.Unauthorized) Status = ConnectionStatus.Connecting;
             NeedsYou.Apply(state);
             Workspaces.Apply(state, _hierarchy);
             NeedsYou.Error = null;
         }
         catch (HubException e)
         {
+            if (!ReferenceEquals(_client, hub)) return;
             if (e.IsUnauthorized) { Status = ConnectionStatus.Unauthorized; StatusDetail = e.Message; }
             else if (e.Status == System.Net.HttpStatusCode.ServiceUnavailable || e.Status == System.Net.HttpStatusCode.NotFound)
                 NeedsYou.Error = "The Supervisor isn't running on this Hub.";
@@ -249,6 +321,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(ct))
             {
+                if (Status == ConnectionStatus.SetupRequired) continue;
                 await RefreshAllAsync();
                 if (AgentChat.HasSession) await AgentChat.RefreshAsync();
             }
@@ -283,13 +356,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task OnHubEventAsync(string name, string data)
     {
         var (fleet, supervisor) = ClassifyEvent(name, data);
-        if (fleet) await RefreshFleetAsync();
-        if (supervisor && !Supervisor.IsSending) await Supervisor.RefreshAsync();
+        if (fleet && Status == ConnectionStatus.Connected) await RefreshFleetAsync();
+        if (supervisor) await Supervisor.RefreshAsync();
     }
 
     public async ValueTask DisposeAsync()
     {
-        await StopLoopAsync();
-        (_client as IDisposable)?.Dispose();
+        await DisconnectAsync();
     }
 }

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 
 namespace OpenAGI.Windows;
 
@@ -7,18 +8,63 @@ namespace OpenAGI.Windows;
 internal sealed class SelfTestHub : HttpMessageHandler
 {
     public bool SawMessagePost { get; private set; }
+    public bool FirstRun { get; set; } = true;
+    public bool Busy { get; set; }
+    private int _revision;
+    private string? _requestId;
+    private string? _text;
+    private const string Queue = "/conversations/supervisor/queue";
+
+    private object Snapshot() => new
+    {
+        revision = _revision,
+        items = _requestId is null ? Array.Empty<object>() : new object[]
+        {
+            new { requestId = _requestId, text = _text, state = "queued", revision = _revision }
+        }
+    };
+
+    private string History() => JsonSerializer.Serialize(new
+    {
+        messages = new object[]
+        {
+            new { id = "m1", role = "user", text = "What's running?", sourceName = "Spencer's Mac", at = "2026-12-08T09:00:00Z" },
+            new { id = "m2", role = "assistant", text = "Two agents are working on openAGI; one needs you.", at = "2026-12-08T09:00:05Z" }
+        },
+        inFlight = Busy ? new object[] { new { requestId = "other-device-01", stage = "model" } } : Array.Empty<object>(),
+        queue = Snapshot()
+    });
+
+    private async Task<HttpResponseMessage> QueueAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        if (request.Method == HttpMethod.Delete)
+        {
+            _requestId = null;
+            _text = null;
+        }
+        else
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            if (request.Method == HttpMethod.Post) _requestId = body.RootElement.GetProperty("requestId").GetString();
+            _text = body.RootElement.GetProperty("text").GetString();
+        }
+        _revision++;
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { queue = Snapshot() }), Encoding.UTF8, "application/json")
+        };
+    }
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var path = request.RequestUri!.AbsolutePath;
         var method = request.Method.Method;
+        if ((method == "POST" && path == Queue) || ((method == "PATCH" || method == "DELETE") && path == $"{Queue}/{_requestId}"))
+            return QueueAsync(request, ct);
         (string body, string type) = (method, path) switch
         {
-            ("GET", "/health") => ("""{"ok":true}""", "application/json"),
-            ("GET", "/conversations/supervisor/messages") => ("""
-                {"messages":[{"id":"m1","role":"user","text":"What's running?","sourceName":"Spencer's Mac","at":"2026-12-08T09:00:00Z"},
-                             {"id":"m2","role":"assistant","text":"Two agents are working on openAGI; one needs you.","at":"2026-12-08T09:00:05Z"}]}
-                """, "application/json"),
+            ("GET", "/health") => (JsonSerializer.Serialize(new { ok = true, firstRun = FirstRun }), "application/json"),
+            ("GET", "/conversations/supervisor/messages") => (History(), "application/json"),
             ("POST", "/message") => Stream(),
             ("GET", "/fleet/api/state") => ("""
                 {"mode":"propose","enabled":true,"running":true,
