@@ -1,3 +1,5 @@
+import { dashboardPlugins } from "./plugins/catalog.js";
+
 // Shared foundations for setup and the workspace. Keep feature styles local.
 export const designTokens = `
 :root {
@@ -45,14 +47,18 @@ const icons = {
 const icon = name => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] ?? icons.start}</svg>`;
 const item = (id, label, image, extra = '') => `<button type="button" data-tab="${id}" ${extra}>${icon(image)}<span>${label}</span>${id === 'approvals' ? '<span id="approvalsNavCount" class="badge" hidden></span>' : ''}</button>`;
 
-export const navigation = `
+export function dashboardNavigation(enabledPlugins = []) {
+  const enabled = new Set(enabledPlugins);
+  return `
 <aside class="app-navigation" id="appNavigation">
   <nav id="nav" aria-label="Main navigation">
     <div class="nav-group">${item('chat','Chat','chat')}${item('get-started','Get started','start')}</div>
     <div class="nav-group"><p class="nav-label">Your workspace</p>
       ${item('supervisor','Supervisor','agents')}${item('memory','Saved preferences','memory')}
       ${item('tasks','Tasks','tasks')}${item('review','Inbox','review')}${item('approvals','Approvals','review','id="approvalsNav"')}
+      ${dashboardPlugins.map(({ id, name }) => item(id, name, 'start', `data-plugin="${id}"${enabled.has(id) ? '' : ' hidden'}`)).join('')}
     </div>
+    <div class="nav-group">${item('plugins','Plugins','connect')}</div>
     <details class="nav-advanced"><summary>Tools &amp; advanced</summary><div>
       ${item('skills','Skills','start')}${item('integrations','Connections','connect')}
       ${item('activity','Computer history','screen')}${item('today','Today','review')}${item('computer-use','Computer use','screen')}
@@ -67,11 +73,14 @@ export const navigation = `
   <div class="nav-footer"><div id="providerSwitch" class="model-switch" hidden></div><button id="setupBtn" type="button">${icon('settings')}Model & settings</button>
   <a href="https://github.com/Spshulem/openAGI" target="_blank" rel="noopener noreferrer">Source & documentation <span>↗</span></a></div>
 </aside>`;
+}
+
+export const navigation = dashboardNavigation();
 
 // Full-page tools share navigation without weakening frame protections or
 // nesting a second application inside an iframe.
-export function navigationLinks(active) {
-  return navigation.replace(/<button type="button" data-tab="([^"]+)"([^>]*)>([\s\S]*?)<\/button>/g,
+export function navigationLinks(active, enabledPlugins = []) {
+  return dashboardNavigation(enabledPlugins).replace(/<button type="button" data-tab="([^"]+)"([^>]*)>([\s\S]*?)<\/button>/g,
     (_, id, attrs, content) => `<a href="${id === "supervisor" ? "/fleet" : "/?tab=" + id}"${attrs}${id === active ? ' class="active" aria-current="page"' : ""}>${content}</a>`)
     .replace('<button id="setupBtn" type="button">', '<a href="/setup" id="setupBtn">').replace('</button>\n  <a href="https://github.com', '</a>\n  <a href="https://github.com');
 }

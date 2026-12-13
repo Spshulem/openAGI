@@ -2,7 +2,11 @@ import os from "node:os";
 import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
 import { renderLoginPage } from "./dashboard-login.js";
-import { navigation, shellStyles } from "./app-shell.js";
+import { dashboardNavigation, shellStyles } from "./app-shell.js";
+import { dashboardPlugins } from "./plugins/catalog.js";
+import { createPluginSettings } from "./plugins/settings.js";
+import { createDashboardPluginRoute } from "./plugins/routes.js";
+import { dashboardPluginStyles, dashboardPluginUi } from "./plugins/ui.js";
 import { isSavedMemory, isProtectedMemory } from "./memory-system.js";
 import { getStartedStatus } from "./get-started-status.js";
 import http from "node:http";
@@ -55,7 +59,7 @@ import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMess
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
-import { fleetPage } from "./fleet/page.js";
+import { renderFleetPage } from "./fleet/page.js";
 import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
@@ -230,6 +234,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     runtime,
     getSupervisorChatMessages
   });
+  const pluginSettings = createPluginSettings(dataDir);
+  const pluginRoute = createDashboardPluginRoute({ settings: pluginSettings, fleetRoute });
+  const visibleDashboardPlugins = () => {
+    // A broken optional settings file must not take down core views.
+    try { return pluginSettings.catalog().filter(plugin => plugin.enabled).map(plugin => plugin.id); }
+    catch { return []; }
+  };
   let codingStore = options.codingStore ?? null;
   let codingLeases = null;
   let codingApprovals = null;
@@ -1996,7 +2007,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return res.end();
       }
 
-      if (method === "GET" && pathname === "/") return sendHtml(res, 200, renderApp(), extraCookies);
+      if (method === "GET" && pathname === "/") {
+        res.setHeader("Cache-Control", "no-store");
+        return sendHtml(res, 200, renderApp(visibleDashboardPlugins()), extraCookies);
+      }
       // /health is a PUBLIC route (isPublicRoute in auth.js) and must stay one:
       // launchd, the Docker HEALTHCHECK and the setup wizard's post-restart
       // poll all need an answer before any credential exists. But it used to
@@ -4535,7 +4549,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/fleet") {
         // Pass extraCookies so /fleet?token= signs in like the dashboard does.
-        res.setHeader("Cache-Control", "no-store"); return sendHtml(res, 200, fleetPage, extraCookies);
+        res.setHeader("Cache-Control", "no-store");
+        return sendHtml(res, 200, renderFleetPage(visibleDashboardPlugins()), extraCookies);
       }
       if (pathname === "/goals" && (method === "GET" || method === "POST")) {
         res.setHeader("Cache-Control", "no-store");
@@ -4639,6 +4654,29 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return;
         }
         return sendJson(res, result.status, result.body);
+      }
+      if (pathname === "/api/plugins" || pathname.startsWith("/api/plugins/")) {
+        res.setHeader("Cache-Control", "no-store");
+        if (method === "POST") {
+          if (requestNodeId || req.headers["x-openagi-agent-id"] || req.headers["x-openagi-session"]
+              || req.headers["x-openagi-main-hop"] || url.searchParams.has("token")
+              || (gatewayAuthToken && !gatewayCookieAuthenticated && !gatewayOwnerBearerAuthenticated)) {
+            return sendJson(res, 403, { error: "Change plugins from the owner dashboard." });
+          }
+          if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
+            return sendJson(res, 415, { error: "Use application/json." });
+          }
+        }
+        const pluginActor = resolveRequestActor();
+        try {
+          const result = await pluginRoute(method, pathname, url, () => readJsonLimited(req, 1024).catch(() => null), {
+            actor: pluginActor.by, actorVia: pluginActor.via
+          });
+          return sendJson(res, result.status, result.body);
+        } catch (error) {
+          logOperationalEvent("dashboard-plugin-error", { component: "http", reason: error?.code ?? error?.name ?? "error" }, "warn");
+          return sendJson(res, 503, { error: "Dashboard plugins are temporarily unavailable." });
+        }
       }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
@@ -6916,7 +6954,7 @@ export function withLiveApprovalStatus(session, store) {
   };
 }
 
-function renderApp() {
+function renderApp(enabledPlugins = []) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -7469,11 +7507,12 @@ function renderApp() {
     .page-chat .page-chat-send:hover:not(:disabled) { opacity: 0.9; }
     .page-chat .page-chat-send:disabled { opacity: 0.5; cursor: not-allowed; }
     ${shellStyles}
+    ${dashboardPluginStyles}
   </style>
 </head>
 <body>
 <div class="app">
-  ${navigation}
+  ${dashboardNavigation(enabledPlugins)}
   <div class="workspace">
   <header class="workspace-header">
     <button type="button" id="menuToggle" aria-controls="appNavigation" aria-expanded="false" aria-label="Toggle navigation">☰</button>
@@ -8004,7 +8043,9 @@ function showSidebar(yes) {
 }
 
 async function switchTab(tab, { historyMode = "push" } = {}) {
-  if (!document.querySelector('nav button[data-tab="' + CSS.escape(tab) + '"]')) tab = "chat";
+  const tabButton = document.querySelector('nav button[data-tab="' + CSS.escape(tab) + '"]');
+  if (!tabButton) tab = "chat";
+  else if (tabButton.dataset.plugin && tabButton.hidden) tab = "plugins";
   if (tab !== "activity") state.historyObserver?.disconnect();
   if (state.tab === "chat" && $("input")) state.chatDraft = $("input").value;
   const tabUrl = new URL(window.location.href);
@@ -8045,6 +8086,9 @@ async function switchTab(tab, { historyMode = "push" } = {}) {
       const latest = latestInteractiveSession(state.sessions);
       if (latest) await loadSession(latest.id);
     }
+  } else if (tab === "plugins" || tabButton?.dataset.plugin) {
+    showSidebar(false);
+    await renderDashboardPluginTab(tab);
   } else if (tab === "supervisor") {
     showSidebar(false);
     renderSupervisor();
@@ -9646,6 +9690,7 @@ function openMcpComposer() {
 }
 
 ${workspaceUi}
+${dashboardPluginUi}
 ${codingSupervisorUi}
 ${getStartedUi}
 ${vocaleoUi}
@@ -12963,7 +13008,7 @@ setInterval(() => {
 
 // Honor ?tab=X in URL on first load — notifications + Mac tray menu deep-link
 // to specific tabs and we need to land on them. Defaults to chat.
-const VALID_TABS = new Set(["chat","get-started","supervisor","tasks","review","approvals","memory","cron","skills","mcp","integrations","agents","coding-agents","nodes","channels","budget","outcomes","scrutiny","health","activity","suggestions","computer-use","today"]);
+const VALID_TABS = new Set(["chat","get-started","supervisor","tasks","review","approvals","memory","cron","skills","mcp","integrations","agents","coding-agents","nodes","channels","budget","outcomes","scrutiny","health","activity","suggestions","computer-use","today","plugins",...${JSON.stringify(dashboardPlugins.map(plugin => plugin.id))}]);
 const initialTab = (() => {
   try {
     const t = new URLSearchParams(window.location.search).get("tab");
