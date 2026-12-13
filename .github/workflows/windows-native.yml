@@ -5,15 +5,23 @@ on:
     paths:
       - 'windows/**'
       - '.github/workflows/windows-native.yml'
+      - 'package.json'
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - 'windows/**'
       - '.github/workflows/windows-native.yml'
+      - 'package.json'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Sign and attach the installer to an existing release (dispatch from its vX.Y.Z tag)'
+        type: boolean
+        default: false
 
 concurrency:
-  group: windows-native-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: windows-native-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -24,9 +32,6 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
 jobs:
-  # The Hub client, models, status buckets and view-model logic are
-  # platform-neutral; run them on Linux too so a regression there shows up
-  # without waiting for a Windows runner.
   core-tests-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -39,9 +44,29 @@ jobs:
 
   build-test-package:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the app version and verify release source
+        id: version
+        shell: pwsh
+        env:
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a three-part version in package.json' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -or $env:PUBLISH_REQUESTED -eq 'true') {
+            if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Select the release tag matching package.json' }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            if ($LASTEXITCODE -ne 0) { throw 'The release commit must already be on main' }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: windows/global.json
@@ -51,34 +76,27 @@ jobs:
 
       - name: Build and publish WinUI 3 app (self-contained x64)
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           dotnet publish windows/src/OpenAGI.Windows/OpenAGI.Windows.csproj `
-            -c Release -r win-x64 -p:Platform=x64 `
+            -c Release -r win-x64 -p:Platform=x64 "-p:Version=$env:APP_VERSION" `
             -o windows/artifacts/publish/win-x64
-          if (-not (Test-Path windows/artifacts/publish/win-x64/OpenAGI.exe)) { throw 'OpenAGI.exe missing from publish output' }
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path windows/artifacts/publish/win-x64/OpenAGI.exe)) { throw 'WinUI publish failed' }
 
-      - name: Smoke-launch the app (self-test mode)
+      - name: Smoke-launch the published app
         shell: pwsh
-        run: |
-          $exe = Resolve-Path windows/artifacts/publish/win-x64/OpenAGI.exe
-          $out = Join-Path $env:RUNNER_TEMP 'selftest.json'
-          $p = Start-Process $exe -ArgumentList '--self-test', "--self-test-output=$out" -PassThru
-          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'Self-test timed out after 180s' }
-          if (Test-Path $out) { Get-Content $out }
-          if ($p.ExitCode -ne 0) { throw "Self-test exited with $($p.ExitCode)" }
-          $r = Get-Content $out | ConvertFrom-Json
-          if (-not $r.ok) { throw 'Self-test reported failure' }
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: ./windows/ci/native-smoke.ps1 -Path windows/artifacts/publish/win-x64/OpenAGI.exe -Version $env:APP_VERSION
 
-      - name: Build installer (Inno Setup)
+      - name: Build and verify installer upgrade
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $version = (Select-Xml -Path windows/Directory.Build.props -XPath '//Version').Node.InnerText
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
-            "/DAppVersion=$version" `
-            "/DSourceDir=$((Resolve-Path windows/artifacts/publish/win-x64).Path)" `
-            "/O$((New-Item -ItemType Directory -Force windows/artifacts/installer).FullName)" `
-            windows/installer/OpenAGI.iss
-          Get-ChildItem windows/artifacts/installer
+          ./windows/ci/installer.ps1 -PublishDir windows/artifacts/publish/win-x64 -OutputDir windows/artifacts/installer -Version $env:APP_VERSION
+          ./windows/ci/install-upgrade-smoke.ps1 -Path windows/artifacts/installer/OpenAGI-Setup-x64.exe -Version $env:APP_VERSION -Previous windows/artifacts/installer-previous
 
       - name: Zip portable build
         shell: pwsh
@@ -86,12 +104,25 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: openagi-windows-native-${{ github.event.pull_request.head.sha || github.sha }}
+          name: openagi-windows-native-unsigned-${{ github.sha }}
           path: |
-            windows/artifacts/installer/*.exe
+            windows/artifacts/installer/OpenAGI-Setup-x64.exe
+            windows/artifacts/installer/OpenAGI-Setup-x64.exe.sha256
             windows/artifacts/OpenAGI-Windows-Native-x64.zip
           if-no-files-found: error
           retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+        with:
+          # Reuse the exact publish tree and the installer fixture verified above.
+          name: openagi-windows-signing-input-${{ github.sha }}
+          path: |
+            windows/artifacts/publish/win-x64/**
+            windows/artifacts/installer-previous/**
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -100,3 +131,89 @@ jobs:
           path: '**/TestResults/*.trx'
           if-no-files-found: ignore
           retention-days: 14
+
+  sign-and-verify:
+    if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    needs: [core-tests-linux, build-test-package]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    environment: windows-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: openagi-windows-signing-input-${{ github.sha }}
+          path: windows/artifacts/
+      - name: Sign the application and installer, then verify the signed upgrade
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.build-test-package.outputs.version }}
+          WINDOWS_SIGNING_CERT_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_CERT_THUMBPRINT }}
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          ./windows/ci/installer.ps1 -Sign -PublishDir windows/artifacts/publish/win-x64 -OutputDir windows/artifacts/signed -Version $env:APP_VERSION
+          Remove-Item Env:WINDOWS_SIGNING_PFX_BASE64, Env:WINDOWS_SIGNING_PFX_PASSWORD
+          ./windows/ci/install-upgrade-smoke.ps1 -Signed -Path windows/artifacts/signed/OpenAGI-Setup-x64.exe -Version $env:APP_VERSION -Previous windows/artifacts/installer-previous
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openagi-windows-release-${{ github.sha }}
+          path: |
+            windows/artifacts/signed/OpenAGI-Setup-x64.exe
+            windows/artifacts/signed/OpenAGI-Setup-x64.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: sign-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openagi-windows-release-${{ github.sha }}
+          path: downloads
+      - name: Attach the verified installer and checksum to the existing release
+        working-directory: downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha256sum --check OpenAGI-Setup-x64.exe.sha256
+
+          # The Mac release may still be building. Never create a release here.
+          for attempt in {1..100}; do
+            if [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+              break
+            fi
+            if (( attempt == 100 )); then
+              echo "::error::Publish the matching GitHub release, then rerun the Windows workflow from its tag."
+              exit 1
+            fi
+            sleep 30
+          done
+
+          # A job rerun may see a file already uploaded. Keep any published asset
+          # immutable; require the exact digest before treating one as complete.
+          assets="$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq '.assets[] | [.name, .digest] | @tsv')"
+          pending=()
+          for name in OpenAGI-Setup-x64.exe OpenAGI-Setup-x64.exe.sha256; do
+            digest="$(sha256sum "$name" | cut -d ' ' -f1)"
+            if awk -F '\t' -v name="$name" '$1 == name { found=1 } END { exit !found }' <<< "$assets"; then
+              [[ "$(awk -F '\t' -v name="$name" '$1 == name { print $2 }' <<< "$assets")" == "sha256:$digest" ]] || {
+                echo "::error::A different $name is already attached to this release."
+                exit 1
+              }
+            else
+              pending+=("$name")
+            fi
+          done
+          if (( ${#pending[@]} )); then
+            gh release upload "$RELEASE_TAG" "${pending[@]}"
+          fi
