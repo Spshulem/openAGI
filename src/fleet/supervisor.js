@@ -10856,6 +10856,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
       if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
       if (classified.state === "infra-blocked") continue;
+      // The imported row can still say idle while its original writer is
+      // streaming. Use the same bounded source check as the write router
+      // before evaluating a partial report or offering another continuation.
+      if (thread.kind === "coding") {
+        const coding = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+        const chatId = thread.meta?.chatId ?? thread.id;
+        if (chatId && thread.key === "coding:" + chatId && sourceTurn(coding?.getChat?.(chatId), { now: started })?.fresh) {
+          removeGenericGoalContinuation(thread.key);
+          removePassiveCompletionAsk(thread.key);
+          continue;
+        }
+      }
       if (deliberateStop(thread)) continue;
       if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
       const hasNonGenericSend = decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action) && d.playbook !== "goal-continuation");
