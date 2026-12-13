@@ -989,7 +989,9 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
-  func previewImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async {
+  @discardableResult
+  func previewImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async -> Bool {
+    guard !isImporting else { return false }
     isImporting = true
     errorMessage = nil
     defer { isImporting = false }
@@ -1001,13 +1003,17 @@ final class CodingWorkspaceClient: ObservableObject {
       if let hostNodeId, !hostNodeId.isEmpty { body["hostNodeId"] = hostNodeId }
       let res = try await request(CodingImportPreviewResponse.self, path: "/coding/api/import/preview", method: "POST", body: body, timeout: 60)
       importPreview = res.preview
+      return true
     } catch {
+      importPreview = nil
       errorMessage = error.localizedDescription
+      return false
     }
   }
 
   @discardableResult
-  func runImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async -> Bool {
+  func runImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil, previewJobId: String? = nil) async -> Bool {
+    guard !isImporting else { return false }
     isImporting = true
     errorMessage = nil
     defer { isImporting = false }
@@ -1017,9 +1023,14 @@ final class CodingWorkspaceClient: ObservableObject {
         "selection": ["includeArchived": includeArchived]
       ]
       if let hostNodeId, !hostNodeId.isEmpty { body["hostNodeId"] = hostNodeId }
+      if let previewJobId { body["jobId"] = previewJobId }
       let res = try await request(CodingImportRunResponse.self, path: "/coding/api/import/run", method: "POST", body: body, timeout: 180)
       lastImportJob = res.job
       importPreview = nil
+      guard res.job.status == "completed" else {
+        errorMessage = "Import did not complete. Preview the sources again to retry."
+        return false
+      }
       await refreshCurrentScope()
       return true
     } catch {
