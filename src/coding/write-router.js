@@ -402,11 +402,12 @@ export class CodingWriteRouter {
         result = await invokeRunnerTurn(chat, text);
       } catch (err) {
         // A failed turn hook wakes the supervisor but isn't part of the
-        // transcript it scans. Record a narrow provider rejection, never the
-        // upstream response (which can contain account details).
+        // transcript it scans. Record a narrow provider rejection only when
+        // the driver observed no tool activity. Omit the upstream response,
+        // which can contain account details.
         if (runnerKey === "direct" && this.autoFailoverOnModelUnavailable
           && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1"
-          && chat.provider === "claude" && !emittedSubstantiveDelta
+          && chat.provider === "claude" && !emittedSubstantiveDelta && err?.toolActivityObserved === false
           && !turnController.signal.aborted && !leaseLostError
           && /^(?:API Error:\s*)?503\s+(?:Service Unavailable:\s*)?auth_(?:unavailable|not_found):\s*no auth available\s*\(providers=claude[,)]/i.test(err?.message ?? "")) {
           this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
@@ -420,7 +421,7 @@ export class CodingWriteRouter {
           runnerKey === "direct"
           && this.autoFailoverOnModelUnavailable
           && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1"
-          && !emittedSubstantiveDelta
+          && !emittedSubstantiveDelta && err?.toolActivityObserved !== true
           && !turnController.signal.aborted
           && !leaseLostError
           && isModelUnavailableError(err?.message)

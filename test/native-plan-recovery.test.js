@@ -7,6 +7,8 @@ import { CodingStore } from "../src/coding/store.js";
 import { WriterLeaseManager } from "../src/coding/leases.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
+import { DirectRunnerManager } from "../src/coding/direct-runner/index.js";
+import { ClaudeDirectDriver } from "../src/coding/direct-runner/claude-direct.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { listCodingFleetThreads } from "../src/fleet/sources/coding.js";
 import { remediationStatusForBlocker } from "../src/fleet/portfolio.js";
@@ -15,7 +17,7 @@ import { decideThread } from "../src/fleet/policy.js";
 
 const task = "Fix the clipping on the local settings screen and run unit tests.";
 const authError = "API Error: 503 auth_unavailable: no auth available (providers=claude, model=test; last upstream error: private)";
-function setup(t, sendTurn) {
+function setup(t, { sendTurn, claudeDriver, onEvent } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-plan-"));
   const env = { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1" };
   const store = new CodingStore({ dataDir: dir });
@@ -27,17 +29,20 @@ function setup(t, sendTurn) {
     executionBinding: { provider: "claude", runner: "direct", mode: "direct_owned", hostNodeId: "local", nativeSessionId: "original", cwd: dir }
   });
   const peers = new Map();
-  const router = new CodingWriteRouter({ store, env, readClaudeLivePeers: () => peers,
+  const manager = claudeDriver && new DirectRunnerManager({
+    store, dataDir: dir, claudeDriver, getAllowedNodes: () => new Set(["local"])
+  });
+  const router = new CodingWriteRouter({ store, env, onEvent, readClaudeLivePeers: () => peers,
     leaseManager: new WriterLeaseManager({ dir: path.join(dir, "leases") }),
-    fetchImpl: () => assert.fail("no proxy"), runners: { direct: { sendTurn } } });
+    fetchImpl: () => assert.fail("no proxy"), runners: { direct: manager?.asWriteRunner() ?? { sendTurn } } });
   const queue = new CodingChatQueue({ dir: path.join(dir, "queue"), writeRouter: router });
-  t.after(() => { queue.close(); store.close(); fs.rmSync(dir, { force: true, recursive: true }); });
+  t.after(async () => { await queue.close(); await manager?.close(); store.close(); fs.rmSync(dir, { force: true, recursive: true }); });
   return { store, router, queue, id: chat.chatId, peers, dir, env };
 }
 
 test("a native peer blocks dispatch without losing messages or reordering the queue", async t => {
   const sent = [];
-  const { queue, peers, id } = setup(t, async ({ text }) => { sent.push(text); return { replyText: "received" }; });
+  const { queue, peers, id } = setup(t, { sendTurn: async ({ text }) => { sent.push(text); return { replyText: "received" }; } });
   peers.set("original", true);
   queue.enqueue(id, { requestId: "a", text: "First" });
   queue.enqueue(id, { requestId: "b", text: "Second" });
@@ -50,24 +55,48 @@ test("a native peer blocks dispatch without losing messages or reordering the qu
   assert.deepEqual(sent, ["First", "Second"]);
 });
 
-test("a delayed writer cannot redirect an unsent message to another native session", async t => {
+test("a delayed writer cannot redirect any queued messages to another native session", async t => {
   const sent = [];
-  const { queue, peers, id, store } = setup(t, async args => { sent.push(args.text); });
+  const { queue, peers, id, store, dir, router } = setup(t, { sendTurn: async args => { sent.push(args.text); } });
   peers.set("original", true);
-  queue.enqueue(id, { requestId: "original-send", text: "Check this workspace" });
+  queue.enqueue(id, { requestId: "first", text: "Check this workspace" });
+  queue.enqueue(id, { requestId: "second", text: "Check the logs" });
   await queue.drain(id);
   assert.match(queue.list(id)[0].error, /External Claude process active/);
+  queue.enqueue(id, { requestId: "later", text: "Check the tests too" });
+  const [head, ...tail] = queue.list(id);
+  assert.ok(head.deferredTarget);
+  for (const item of tail) assert.equal(item.deferredTarget, head.deferredTarget);
+  await queue.close();
+  const restored = new CodingChatQueue({ dir: path.join(dir, "queue"), writeRouter: router });
+  t.after(() => restored.close());
   const chat = store.getChat(id);
   store.updateChat(id, { executionBinding: { ...chat.executionBinding, nativeSessionId: "different" } });
   peers.clear();
-  await queue.drain(id);
+  await restored.drain(id);
   assert.deepEqual(sent, []);
-  assert.equal(queue.list(id)[0].status, "failed_recoverable");
-  assert.match(queue.list(id)[0].error, /destination changed/);
+  assert.deepEqual(restored.list(id).map(item => item.status), Array(3).fill("failed_recoverable"));
+  for (const item of restored.list(id)) assert.match(item.error, /destination changed/);
 });
 
+function claudeAuthDriver(frames = []) {
+  return new ClaudeDirectDriver({
+    transportFactory: async () => ({
+      onMessage(fn) {
+        queueMicrotask(() => {
+          for (const frame of frames) fn({ session_id: "original", ...frame });
+          fn({ type: "result", session_id: "original", is_error: true, result: authError });
+        });
+        return () => {};
+      }
+    })
+  });
+}
+
 test("only a fresh direct rejection and exact, unblocked assignment prepare local ChatGPT", async t => {
-  const { queue, peers, id, router, store, dir, env } = setup(t, async () => { throw new Error(authError); });
+  const { queue, peers, id, router, store, dir, env } = setup(t, { claudeDriver: claudeAuthDriver([
+    { type: "assistant", message: { content: [{ type: "text", text: authError }] } }
+  ]) });
   await assert.rejects(router.sendTurn({ chatId: id, requestId: "a", text: task }), /auth_unavailable/);
   const [thread] = listCodingFleetThreads(store);
   assert.equal(thread.error?.kind, "provider-auth");
@@ -121,10 +150,36 @@ test("only a fresh direct rejection and exact, unblocked assignment prepare loca
 });
 
 test("a provider error after partial work cannot authorize automatic handoff", async t => {
-  const { router, id, store } = setup(t, async ({ onDelta }) => {
-    onDelta("Edited settings.");
-    throw new Error(authError);
-  });
+  const { router, id, store } = setup(t, { claudeDriver: claudeAuthDriver([
+    { type: "assistant", message: { content: [{ type: "text", text: "Edited settings." }] } }
+  ]) });
   await assert.rejects(router.sendTurn({ chatId: id, requestId: "a", text: task }), /auth_unavailable/);
   assert.equal(listCodingFleetThreads(store)[0].error?.rejectedSeq, undefined);
+});
+
+test("Claude tool activity without text prevents automatic handoff after an auth error", async t => {
+  const toolUse = { type: "tool_use", id: "tool-1", name: "Edit", input: {} };
+  for (const [kind, frame] of [
+    ["assistant tool call", { type: "assistant", message: { content: [toolUse] } }],
+    ["streamed tool call", { type: "stream_event", event: { type: "content_block_start", content_block: toolUse } }],
+    ["tool result", { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "done" }] } }]
+  ]) {
+    await t.test(kind, async t => {
+      const deltas = [];
+      const { router, id, store } = setup(t, {
+        claudeDriver: claudeAuthDriver([frame]),
+        onEvent: (_event, payload) => { if (payload.op === "delta") deltas.push(payload.delta); }
+      });
+      await assert.rejects(router.sendTurn({ chatId: id, requestId: "tool-auth", text: task }), /auth_unavailable/);
+      assert.deepEqual(deltas, []);
+      assert.equal(listCodingFleetThreads(store)[0].error?.rejectedSeq, undefined);
+      assert.ok(!store.readAllEvents(id).some(ev => ev.executedBy === "openagi:direct-auth"));
+    });
+  }
+});
+
+test("an auth error with unknown tool activity is not a verified rejection", async t => {
+  const { router, id, store } = setup(t, { sendTurn: async () => { throw new Error(authError); } });
+  await assert.rejects(router.sendTurn({ chatId: id, requestId: "unknown-auth", text: task }), /auth_unavailable/);
+  assert.ok(!store.readAllEvents(id).some(ev => ev.executedBy === "openagi:direct-auth"));
 });
