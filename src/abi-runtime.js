@@ -92,11 +92,14 @@ Do not invent work. Be conservative — fewer actions, higher signal.`;
 // Conservative on the empty path so we don't burn LLM cycles inventing
 // work. Users who want a different cadence can edit the cron job in
 // the dashboard; setting it to disabled turns the autopilot off entirely.
+const AGENT_COMPLETION_RULE = `once the ENTIRE goal is verified. Preserve the original scope and acceptance criteria. A block, partial PR, draft or sent handoff is not completion. Record real blocks with move_task (status blocked), not complete_task.
+   - For a claimed plan-action monitoring task blocked solely by the selected fleet computer being offline, call move_task with status blocked and waitForFleet true, leaving the brief intact. Never use this for a hold, an approval, an ambiguous send or an execution failure.`;
+
 const AGENT_PULSE_PROMPT = `Agent autopilot pulse. Drain your queue and advance active goals until their Definition of Done is genuinely met.
 
 1. Call \`agent_pick_next\` to get the highest-priority task you've committed to do (and check \`list_goals\` if multi-batch goals are active).
 2. If there's a task: work on it. Use tools as needed (\`recall\`, \`run_mcp_tool\`, \`send_message\`, \`schedule_message\`, \`verify_goal_progress\`, etc).
-   - **CRITICAL CONTINUATION RULE (Never Stop After 10 Items):** If the user's goal covers an exhaustive set (e.g. "clean ALL my emails", "go through all 888 issues", "verify all 10 customer questions"), processing one batch of 5-20 items is NOT completion. Update progress via \`verify_goal_progress\` (recording \`cursor.processed\`, \`cursor.remaining\`, and \`cursor.lastCursorToken\`) or \`move_task\` so the next pulse automatically continues the next batch until \`remaining === 0\` and \`doneCriteria\` is verified. Only call \`complete_task\` once the ENTIRE goal is satisfied or blocked on a hard owner red line.
+   - **CRITICAL CONTINUATION RULE (Never Stop After 10 Items):** If the user's goal covers an exhaustive set (e.g. "clean ALL my emails", "go through all 888 issues", "verify all 10 customer questions"), processing one batch of 5-20 items is NOT completion. Update progress via \`verify_goal_progress\` (recording \`cursor.processed\`, \`cursor.remaining\`, and \`cursor.lastCursorToken\`) or \`move_task\` so the next pulse automatically continues the next batch until \`remaining === 0\` and \`doneCriteria\` is verified. Only call \`complete_task\` ${AGENT_COMPLETION_RULE}
    - DRAFT-ONLY & HARD RED LINES: Never merge PRs, deploy to production, send external emails/messages to customers, or spend money without explicit owner confirmation. Prepare drafts (\`save_draft\`) for human review when external sends are needed.
 3. If the queue is empty (\`{task: null}\`): you don't need to invent work. Glance at recent sessions only if something obviously needs a follow-up — otherwise reply "standing by" in one sentence and stop.
 
@@ -325,8 +328,14 @@ export class AbiRuntime {
       // 30 min; set OPENAGI_AUTOPILOT_INTERVAL_MIN to slow it (e.g. 120 = 2h).
       const autopilotMin = Number(process.env.OPENAGI_AUTOPILOT_INTERVAL_MIN) || 30;
       const existingPulse = this.cron.jobs?.get?.("agent-pulse") ?? null;
+      // Match the previous built-in wording exactly; do not overwrite custom instructions.
+      const previousPulse = AGENT_PULSE_PROMPT.replace(
+        AGENT_COMPLETION_RULE,
+        "once the ENTIRE goal is satisfied or blocked on a hard owner red line."
+      );
+      const savedPrompt = String(existingPulse?.input?.prompt ?? "");
       const upgradeLegacyPulse = Boolean(
-        existingPulse && !String(existingPulse.input?.prompt ?? "").includes("verify_goal_progress")
+        existingPulse && (!savedPrompt.includes("verify_goal_progress") || savedPrompt === previousPulse)
       );
       if (upgradeLegacyPulse && typeof this.cron.updateJob === "function") {
         // Upgrade only the prompt: the owner's saved cadence, timeout, enabled

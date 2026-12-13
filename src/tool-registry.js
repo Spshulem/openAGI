@@ -2247,6 +2247,7 @@ export function registerCoreTools(registry, runtime) {
         bucket: { type: "string", enum: ["today", "this_week", "this_month", "this_quarter", "this_year", "someday", "done"] },
         priority: { type: "integer", minimum: 0, maximum: 100 },
         status: { type: "string", enum: ["pending", "in_progress", "blocked", "completed", "cancelled"] },
+        waitForFleet: { type: "boolean", description: "Only for a claimed plan-action task blocked solely by a disconnected fleet computer: use status blocked and waitForFleet true. A fresh read from that computer will return it to the queue. Never for approvals, uncertain delivery or a user hold." },
         dueDate: { type: "string" },
         title: { type: "string" },
         description: { type: "string" },
@@ -2256,7 +2257,14 @@ export function registerCoreTools(registry, runtime) {
       additionalProperties: false
     },
     handler: async (args) => {
-      const { id, ...patch } = args;
+      const { id, waitForFleet, ...patch } = args;
+      if (waitForFleet === true) {
+        if (patch.status !== "blocked" || Object.keys(patch).some(k => !["status", "description"].includes(k))) {
+          return { error: "Use waitForFleet only with status blocked and an optional offline description." };
+        }
+        return runtime.tasks.waitForFleet(id, runtime.fleetSupervisor?.nodeId, patch.description)
+          ?? { error: "Not eligible for automatic reconnect. Keep the task blocked and record what is missing." };
+      }
       const task = runtime.tasks.update(id, patch);
       return task ? task : { error: "unknown task" };
     }

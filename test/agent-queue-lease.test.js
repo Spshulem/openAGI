@@ -22,6 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TaskStore, AGENT_LEASE_MS, AGENT_MAX_ATTEMPTS } from "../src/task-store.js";
+import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { DraftStore } from "../src/draft-store.js";
 import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
 
@@ -250,4 +251,61 @@ test("recovery: fresh, user-owned, and draft-backed work is protected without an
   tasks.sweepStuckTasks({ now });
   assert.equal(tasks.get(user.id).status, "in_progress");
   assert.equal(tasks.get(drafted.id).status, "in_progress");
+});
+
+test("a monitoring task survives a fleet outage, worker failover and a hub restart", async () => {
+  const clock = () => Date.parse("2026-12-01T00:00:00Z");
+  const { dataDir, runtime, tasks, registry } = makeEnv({ clock });
+  const state = { mode: "observe", questions: [], actions: [], snapshot: { threads: [] } };
+  let connected = false;
+  runtime.nodeCapabilities = {
+    list: () => [{ nodeId: "other" }],
+    dispatch: async (nodeId, _cap, _op, req) => {
+      assert.equal(req.method, "GET");
+      if (nodeId === "owner" && !connected) throw new Error("selected node is not connected");
+      return { state, response: { status: 200, body: state } };
+    }
+  };
+  const fleet = runtime.fleetSupervisor = new RemoteFleetSupervisor({ runtime, nodeId: "owner" });
+  const brief = "Owner requirements. ".repeat(450) + "Verify customer impact separately.";
+  const { id } = tasks.add({ title: "Review the redesign", description: brief, tags: ["plan-action"] }, { queue: "agent" });
+  tasks.agentClaimNext();
+  await registry.invoke("move_task", { id, status: "blocked", waitForFleet: true, description: "No poll" });
+  const restarted = runtime.tasks = new TaskStore({ dataDir, runtime, clock });
+  assert.equal(restarted.get(id).status, "blocked");
+  await fleet.request("GET", "/fleet/api/state");
+  assert.equal(restarted.agentPickNext(), null, "a peer did not reconnect the original worker");
+  connected = true;
+  await fleet.request("GET", "/fleet/api/state");
+  const task = restarted.agentClaimNext();
+  assert.equal(task.id, id);
+  assert.equal(task.description, brief);
+  assert.equal(task.sourceMeta.agentLease.attempts, 2);
+  assert.equal(task.fleetWait, null);
+  await fleet.request("GET", "/fleet/api/state");
+  assert.equal(restarted.agentPickNext(), null, "ordinary polling cannot restart a live lease");
+});
+
+test("fleet recovery respects manual holds, budget, scope and newer edits", () => {
+  const { tasks } = makeEnv({ clock: () => 1000 });
+  const add = (tags) => tasks.add({ title: "Review", tags }, { queue: "agent" }).id;
+  const ordinary = add([]);
+  tasks.agentClaimNext();
+  assert.equal(tasks.waitForFleet(ordinary, "owner"), null);
+  tasks.update(ordinary, { status: "blocked", description: "No poll" });
+  const held = add(["plan-action"]);
+  tasks.agentClaimNext();
+  tasks.waitForFleet(held, "owner");
+  tasks.resumeFleetWaits("owner", 999);
+  assert.equal(tasks.get(held).status, "blocked", "stale response");
+  tasks.update(held, { description: "Wait for my review" });
+  const retry = add(["plan-action"]);
+  for (let attempt = 1; attempt <= AGENT_MAX_ATTEMPTS; attempt++) {
+    assert.equal(tasks.agentClaimNext().id, retry);
+    const result = tasks.waitForFleet(retry, "owner");
+    if (attempt === AGENT_MAX_ATTEMPTS) assert.equal(result, null);
+    tasks.resumeFleetWaits("owner", 2000);
+  }
+  assert.equal(tasks.get(ordinary).status, "blocked");
+  assert.equal(tasks.get(held).status, "blocked");
 });

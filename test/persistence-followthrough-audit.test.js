@@ -569,6 +569,8 @@ test("AbiRuntime upgrades legacy persisted agent-pulse cron prompt on boot", asy
     const upgraded = runtime.cron.jobs.get("agent-pulse");
     assert.ok(upgraded);
     assert.match(upgraded.input.prompt, /verify_goal_progress/);
+    assert.match(upgraded.input.prompt, /waitForFleet/);
+    assert.doesNotMatch(upgraded.input.prompt, /satisfied or blocked/);
   });
 });
 

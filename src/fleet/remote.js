@@ -583,6 +583,7 @@ export class RemoteFleetSupervisor {
   }
   async request(method, path, body, { actor = null, actorVia = null, timeoutMs = null } = {}) {
     const sequence = ++this.requestSequence;
+    const pollStartedAt = Date.now();
     let reached = false;
     let status = null;
     let responseBody = null;
@@ -680,6 +681,12 @@ export class RemoteFleetSupervisor {
       status = result.response?.status ?? null;
       responseBody = result.response?.body ?? null;
       if (status !== 200) throw new Error(result.response?.body?.error || 'Fleet request failed');
+      // Only a fresh successful state read from the selected worker counts.
+      // Cached state and a different computer answering during failover do not.
+      if (method === 'GET' && path === '/fleet/api/state' && activeNodeId === this.nodeId
+          && sequence === this.appliedSequence && this.questionsAuthoritative) {
+        this.runtime.tasks?.resumeFleetWaits?.(activeNodeId, pollStartedAt);
+      }
       return result.response.body;
     } catch (error) {
       const rawMsg = String(error?.message ?? '');
