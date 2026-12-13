@@ -165,6 +165,7 @@ export function createCodingRoute({
   // Importers use the synchronous queue primitive. Native submissions also
   // wait for the owner's controls to reach the authoritative supervisor.
   const submit = (...args) => chatQueue.submit ? chatQueue.submit(...args) : chatQueue.enqueue(...args);
+  const revise = (...args) => chatQueue.revise ? chatQueue.revise(...args) : chatQueue.edit(...args);
   return async function codingRoute(method, pathname, url, readBody, { actor = "owner", principal = null, headers = {} } = {}) {
     if (!pathname.startsWith(PREFIX)) return null;
     if (!store) return fail(503, "Coding workspace store is unavailable.");
@@ -576,7 +577,7 @@ export function createCodingRoute({
               if (body.hold === true) {
                 return ok({ item: chatQueue.holdForEdit(chatId, requestId, { editorDevice: body.editorDevice ?? actor ?? "mac" }) });
               }
-              const edited = await chatQueue.edit(chatId, requestId, {
+              const edited = await revise(chatId, requestId, {
                 text: body.text,
                 expectedRevision: body.expectedRevision,
                 ownerInstruction: actor === "owner" && Boolean(principal),
