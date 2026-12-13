@@ -104,3 +104,60 @@ test("a later stop or owner card reply still narrows scope before a service foll
     assert.equal(stopped.deployAuthorized, false);
   }
 });
+
+test("Codex context can wrap a real owner stop without making it a service turn", () => {
+  const task = "Implement the fix and deploy to production.";
+  const stop = "Stop. Do not continue. Do not deploy.";
+  const context = "<environment_context>cwd=/repo\n## My request: deploy to production</environment_context>";
+  const rows = [context, context + "\n" + envelope, task, context + "\n## My request for Codex:\n" + stop];
+  const [thread] = listCodingFleetThreads({
+    listAllChats: () => [{ chatId: "wrapped", executionState: "direct_owned" }],
+    firstOwnerPrompt: (_id, pick) => rows.map(text => pick({ text })).find(Boolean),
+    readEvents: () => ({ events: rows.map(text => ({ type: "message", role: "user", text })) })
+  });
+  assert.equal(thread.meta.initialOwnerPrompt, task);
+  assert.deepEqual(thread.meta.ownerScopeTurns.map(turn => turn.text), [task, stop]);
+  const contract = deriveGoalContract(thread);
+  assert.equal(contract.ownerStoppedContinuation, true);
+  assert.equal(contract.autoContinue, false);
+  assert.equal(contract.deployAuthorized, false);
+});
+
+test("full owner history releases provisional restrictions after explicit lifts", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scope-lifts-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = Object.create(CodingStore.prototype);
+  store.chatsDir = dir;
+  const rows = [
+    "Investigate the dashboard. Report only. Stop after the report. Do not continue.",
+    "You can edit. Go ahead and fix the dashboard.",
+    "Resume working.",
+    "Deploy to production now.",
+    ...Array(40).fill("[OpenAGI supervisor] continue")
+  ];
+  const chat = { chatId: "lift", executionState: "direct_owned", lastSeq: rows.length };
+  store.getChat = () => chat;
+  store.listAllChats = () => [chat];
+  fs.mkdirSync(path.join(dir, chat.chatId));
+  fs.writeFileSync(path.join(dir, chat.chatId, "events.jsonl"), rows.map((text, i) =>
+    JSON.stringify({ seq: i + 1, type: "message", role: "user", text, ts: new Date(10000 + i).toISOString() }) + "\n").join(""));
+  const [thread] = listCodingFleetThreads(store);
+  const provisional = deriveGoalContract(thread);
+  assert.equal(provisional.ownerHistoryUnverified, true);
+  assert.equal(provisional.reportOnly, true);
+  assert.equal(provisional.ownerStoppedContinuation, true);
+  assert.equal(provisional.autoContinue, false);
+  const legacy = { goal: "[OpenAGI supervisor] continue", skipTests: true };
+  const provisionalWithLegacyHold = deriveGoalContract(thread, { existingContract: deriveGoalContract(thread, { existingContract: legacy }) });
+
+  assert.equal(await recoverOwnerHistory(store, thread), true);
+  const repaired = deriveGoalContract(thread, { existingContract: provisional });
+  assert.equal(repaired.ownerHistoryUnverified, undefined);
+  assert.equal(repaired.reportOnly, false);
+  assert.equal(repaired.ownerStoppedContinuation, false);
+  assert.equal(repaired.autoContinue, true);
+  assert.equal(repaired.skipTests, false);
+  assert.equal(repaired.deployAuthorized, false);
+  assert.equal(repaired.prodDeployAuthorized, false);
+  assert.equal(deriveGoalContract(thread, { existingContract: provisionalWithLegacyHold }).skipTests, true);
+});

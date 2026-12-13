@@ -341,6 +341,10 @@ function ownerText(raw, { includeReplies = false } = {}) {
     if (at < 0) return "";
     text = text.slice(at + marker.length).trim();
   }
+  // Desktop context can precede the owner's text. Strip only the leading
+  // context blocks before checking for service messages or card replies.
+  const contextBlock = /^<(environment_context|in-app-browser-context)\b[^>]*>[\s\S]*?<\/\1>\s*/i;
+  while (contextBlock.test(text)) text = text.replace(contextBlock, "");
   if (isSystemPreambleUserMessage(text) || isServiceTurn(text)) return "";
   const kind = userInputKind(text);
   if (kind === "reply" && includeReplies) {
