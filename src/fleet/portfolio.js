@@ -199,7 +199,9 @@ function isQuestionAllMuted(q, muted, now) {
   return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
 }
 
-function isThreadSettledOrHeld(thread, { allQuestions = [], now = Date.now(), followupReminderHours = null } = {}) {
+function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns, now = Date.now(), followupReminderHours = null } = {}) {
+  if (thread.state === "needs-human" && !thread.pr?.ref && !thread.prRefs?.length
+    && thread.lastAgentAt && dismissedAgentTurns?.[thread.key]?.at === toMs(thread.lastAgentAt)) return true;
   const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
   const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
   // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
@@ -1198,6 +1200,7 @@ export function buildCanonicalPortfolio({
   snapshot = null,
   openQuestions = [],
   allQuestions = null,
+  dismissedAgentTurns = null,
   awaitingReviewIds = null,
   followupReminderHours = null,
   activeWorkItems = [],
@@ -1606,7 +1609,7 @@ export function buildCanonicalPortfolio({
         qList.length === 0
         && !heldThreadKeys.has(t.key)
         && !threadMuted
-        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, now, followupReminderHours })
+        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, dismissedAgentTurns, now, followupReminderHours })
       ) {
         bucket.counts.orphanedNeedsHuman += 1;
         const orphanGoal = resolveGoalContext(bucket, { thread: t, prRef: threadPrRef });
@@ -2114,7 +2117,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 
-    if (isThreadSettledOrHeld(thread, { allQuestions, now, followupReminderHours })) continue;
+    if (isThreadSettledOrHeld(thread, { allQuestions, dismissedAgentTurns: store.state?.dismissedAgentTurns, now, followupReminderHours })) continue;
     // Never surface a stale post-merge card from portfolio reconciliation when
     // the thread's only attached PR has a known merged/closed timestamp and the
     // agent did not ask again after it closed. When closure time is unknown,

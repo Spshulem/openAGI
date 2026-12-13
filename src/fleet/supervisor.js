@@ -10107,6 +10107,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           originalMessageTruncated: card.originalMessageTruncated, questionItems: card.questionItems };
       }),
       allQuestions,
+      dismissedAgentTurns: this.store?.state?.dismissedAgentTurns,
       awaitingReviewIds: heldIds,
       followupReminderHours,
       activeWorkItems,
