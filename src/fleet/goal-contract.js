@@ -1339,6 +1339,8 @@ function extractExplicitTaskReplacement(text) {
 // Imported chats store service envelopes and retries under the user role.
 // They are evidence about a turn, never a replacement goal or consent.
 export function isServiceTurn(text) {
+  if (/^(?:<permissions instructions\b|Context from earlier turns in this chat\.|This session is being continued from a previous conversation|\[(?:Scheduled run|Project Charter)\b|Scheduled check\b|Switched (?:provider\/)?model (?:in-place )?from\b)/i.test(String(text ?? "").trim())) return true;
+  if (/^(?:<(?:(?:recommended_plugins|environment_context|permissions_instructions|skills_instructions|system_instruction|turn_aborted|subagent_notification|local-command-\w+)\b)|#\s*AGENTS\.md instructions\b|Tool:\s*tool_result\b|Scheduled task:|Automatic retry\b)/i.test(String(text ?? "").trim())) return true;
   return /^(?:\[\s*openagi\s+supervisor\s*\]|<(?:(?:paseo-system|task-notification|agent-response|system-reminder|heartbeat|automation_id)\b)|from agent ["“].+?["”]:|active goal continuation\b|the previous turn stopped because of a temporary provider\b|resume the interrupted task in this same chat from the last verified checkpoint\b)/i.test(String(text ?? "").trim());
 }
 
@@ -1619,9 +1621,13 @@ function stripMarkdown(raw) {
     .trim();
 }
 
-function isTrivialFollowup(text) {
+// A response can refine an existing assignment, but cannot stand in for
+// the missing assignment on an imported or truncated transcript.
+export function isTrivialFollowup(text) {
   const s = String(text ?? "").trim();
   if (!s || isServiceTurn(s)) return true;
+  if (/^(?:Answers to your questions:|(?:use this )?password\s*:|verification code\s*:|[0-9][0-9 ]{4,8}$)/i.test(s)) return true;
+  if (/^(?:(?:yes|ok(?:ay)?|approved?)[,.:!\s]+)?(?:(?:admin\s+)?merge|deploy|ship|publish|continue|resume|proceed)(?:\s+it)?(?:\s+if\s+ready)?[.?!\s]*$/i.test(s)) return true;
   if (s.length < 18 && /^(?:finish|continue|keep going|go|yes|ok|okay|do it|proceed|retry|fix it|lgtm|approved?)[.!?]*$/i.test(s)) {
     return true;
   }
@@ -1990,10 +1996,12 @@ export function deriveGoalContract(
   }
 
   const repairing = existingContract?.missingOwnerGoal === true || isServiceTurn(existingContract?.rawGoal || existingContract?.goal);
+  const truncatedRepair = (repairing || !existingContract) && thread?.meta?.ownerHistoryTruncated === true;
   const ownerGoal = [
     activeGoal?.goal, replacementTurn?.replacementGoal,
     !repairing && existingContract?.rawGoal, !repairing && existingContract?.goal,
-    indexedSession?.meta?.initialOwnerPrompt, firstUserMsg, rawUserPrompt
+    thread?.meta?.initialOwnerPrompt, indexedSession?.meta?.initialOwnerPrompt,
+    !truncatedRepair && firstUserMsg, !truncatedRepair && rawUserPrompt
   ].find((text) => text && !isTrivialFollowup(text));
   const fallback = [indexedSession?.jobToBeDone, thread?.title, thread?.workspace, thread.key]
     .find((text) => text && !isServiceTurn(text));
@@ -2179,8 +2187,8 @@ export function deriveGoalContract(
         activeGoal?.goal,
         activeGoal?.doneCriteria,
         activeAcceptance,
-        !activeGoal?.goal ? indexedSession?.meta?.initialOwnerPrompt : null,
-        !activeGoal?.goal ? indexedSession?.goal : null
+        !activeGoal?.goal ? (thread?.meta?.initialOwnerPrompt || indexedSession?.meta?.initialOwnerPrompt) : null,
+        !activeGoal?.goal && !thread?.meta?.initialOwnerPrompt ? indexedSession?.goal : null
       ].filter((text) => text && !isServiceTurn(text)).join("\n");
     if (baselineText) {
       scopeState = applyOwnerInstructionTurn(scopeState, baselineText, { isBaseline: true });
@@ -2194,9 +2202,9 @@ export function deriveGoalContract(
   }
   // Re-anchoring a legacy record must not reset a stop, expand scope or
   // revive deployment consent inferred from a machine-generated message.
-  if (repairing && !replacementTurn) {
-    for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "reportOnly", "deployRevoked", "prodDeployRevoked"]) {
-      if (existingContract[flag]) scopeState[flag] = true;
+  if ((repairing || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn) {
+    for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "reportOnly", "stagingOnlyNarrowed", "deployRevoked", "prodDeployRevoked"]) {
+      if (existingContract?.[flag]) scopeState[flag] = true;
     }
     scopeState.deployAuthorized = false;
     scopeState.prodDeployAuthorized = false;
@@ -2847,7 +2855,7 @@ export function deriveGoalContract(
 
   // Recompute temporary continuation eligibility from live state so resuming a
   // paused ActiveWork goal or sending a fresh owner resume restores evaluation.
-  const missingOwnerGoal = !ownerGoal && (repairing
+  const missingOwnerGoal = !ownerGoal && (repairing || thread?.meta?.ownerHistoryTruncated === true || thread?.meta?.serviceTurnSeen === true
     || isServiceTurn(indexedSession?.meta?.initialOwnerPrompt) || isServiceTurn(thread.lastUserText));
   const autoContinue = !ownerStoppedContinuation && !missingOwnerGoal
     && !thread?.watchOnly

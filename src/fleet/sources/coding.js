@@ -5,6 +5,8 @@ import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
 import { parsePrRef, prRefKey, redactSecrets } from "../contracts.js";
 import { classifyErrorText, isWorkerFailure } from "../errors.js";
+import { isServiceTurn, isTrivialFollowup } from "../goal-contract.js";
+import { cleanCodexUserText, userInputKind } from "./codex.js";
 import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
 
 export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
@@ -331,6 +333,24 @@ export function isPaseoThreadTransferred(thread, refs) {
   return false;
 }
 
+function ownerText(raw) {
+  let text = String(raw ?? "").trim();
+  if (text.startsWith("Context from earlier turns in this chat.")) {
+    const marker = "Current user message follows:";
+    const at = text.lastIndexOf(marker);
+    if (at < 0) return "";
+    text = text.slice(at + marker.length).trim();
+  }
+  if (isSystemPreambleUserMessage(text) || isServiceTurn(text) || userInputKind(text) !== "owner") return "";
+  const clean = cleanCodexUserText(text);
+  return isServiceTurn(clean) ? "" : clean;
+}
+
+function originalAssignment(event) {
+  const text = ownerText(event.text);
+  return isTrivialFollowup(text) ? "" : redactSecrets(text).slice(0, 4000);
+}
+
 export function listCodingFleetThreads(
   codingStore,
   { includeArchived = false, activeTurnChatIds = new Set() } = {}
@@ -396,9 +416,13 @@ export function listCodingFleetThreads(
     let terminalError = null;
     const recentTexts = [];
     const assistantTexts = [];
+    let ownerHistoryTruncated = false;
+    let serviceTurnSeen = false;
 
     try {
-      const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
+      const page = codingStore.readEvents?.(chat.chatId, { limit: 30 });
+      const tail = page?.events ?? [];
+      ownerHistoryTruncated = page?.hasMore === true;
       for (const ev of tail) {
         // A provider handoff keeps the original transcript. Never charge the
         // new provider with a previous runner's terminal error or nudge on it.
@@ -418,8 +442,13 @@ export function listCodingFleetThreads(
           terminalError = ev.role === "assistant" && isWorkerFailure(ev.text)
             ? { text: ev.text, at: ev.ts ?? ev.at } : null;
         }
+        if (ev.role === "user" && isServiceTurn(ev.text)) serviceTurnSeen = true;
         if (ev.role === "user" && isSystemPreambleUserMessage(ev.text)) continue;
-        const cleanText = cleanTranscriptMessageText(ev.text);
+        // The display formatter unwraps agent notifications. Don't let it
+        // silently turn a notification without a title into an owner order.
+        const display = cleanTranscriptMessageText(ev.text);
+        const cleanText = ev.role !== "user" ? display
+          : ownerText(ev.text) || (isServiceTurn(display) ? display : "");
         if (!cleanText) continue;
         if (ev.role === "user" && isSystemPreambleUserMessage(cleanText)) continue;
         recentTexts.push(cleanText);
@@ -509,6 +538,8 @@ export function listCodingFleetThreads(
       lastAgentAt,
       lastActivityAt,
       meta: {
+        ownerHistoryTruncated, serviceTurnSeen,
+        initialOwnerPrompt: codingStore.firstOwnerPrompt?.(chat.chatId, originalAssignment) || undefined,
         transferredFrom: chat.executionBinding?.transferredFrom ?? null,
         transferredAt: chat.executionBinding?.transferredAt ?? null,
         chatId: chat.chatId,
