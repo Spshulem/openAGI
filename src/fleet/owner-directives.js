@@ -5,7 +5,7 @@ import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { parsePrRef, shortHash } from "./contracts.js";
 import { canonicalizeProjectName, normalizeProjectAlias } from "./project-normalize.js";
-import { projectCharacters } from "./project-characters.js";
+import { projectCharacters, projectLowercase } from "./project-case.js";
 
 const THREAD = /^(?:paseo|coding|codex|claude|conductor|antigravity|workbench):[\w.:-]{1,180}$/i;
 const ID = /^[\w.:-]{1,200}$/;
@@ -15,7 +15,7 @@ const PROJECT_KEY = new RegExp(`^[${projectCharacters}]+$`, "u");
 const TYPES = new Set(["handled", "hold", "quiet", "reopen"]);
 const isoMs = (v) => typeof v === "number" ? v : Date.parse(v ?? "");
 const distinct = (items) => [...new Set(items.filter(Boolean))];
-const projectKey = (s, aliases, repo) => normalizeProjectAlias(s, aliases, { repo }).toLowerCase().replace(NON_PROJECT_CHAR, "");
+const projectKey = (s, aliases, repo) => projectLowercase(normalizeProjectAlias(s, aliases, { repo })).replace(NON_PROJECT_CHAR, "");
 const normalizedPr = (s) => {
   const url = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/i.exec(s);
   const p = parsePrRef(url ? `${url[1]}#${url[2]}` : s);

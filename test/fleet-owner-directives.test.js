@@ -180,8 +180,8 @@ test("the embedded daemon can load directive scopes without ICU and keep multili
   // a catch block or feature check could run.
   const source = fs.readFileSync(new URL("../src/fleet/owner-directives.js", import.meta.url), "utf8");
   assert.doesNotMatch(source, /(?<!\\)\\[pP]\{/);
-  const projects = ["Café 2", "Cafe 2", "東京", "東京３", "𐐀 Tools"];
-  for (const [name, key] of [["Café 2", "café2"], ["東京３", "東京３"], ["𐐀 Tools", "𐐨tools"]]) {
+  const projects = ["Café 2", "Cafe 2", "東京", "東京３", "𐐨 Tools", "κόσμος", "İzmir"];
+  for (const [name, key] of [["Café 2", "café2"], ["東京３", "東京３"], ["𐐀 Tools", "𐐨tools"], ["ΚΌΣΜΟΣ", "κόσμος"], ["İzmir", "izmir"]]) {
     const { directives } = parseOwnerDirectives("Do not act on project " + name, { projects });
     assert.deepEqual(directives, [{ kind: "hold", scope: { type: "project", key } }]);
   }
