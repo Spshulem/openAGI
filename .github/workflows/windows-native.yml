@@ -15,6 +15,10 @@ on:
       - 'package.json'
   workflow_dispatch:
     inputs:
+      store:
+        description: 'Prepare an MSIX for Partner Center from a matching release tag (no public upload)'
+        type: boolean
+        default: false
       publish:
         description: 'Sign and attach the installer to an existing release (dispatch from its vX.Y.Z tag)'
         type: boolean
@@ -56,7 +60,7 @@ jobs:
         id: version
         shell: pwsh
         env:
-          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+          PUBLISH_REQUESTED: ${{ inputs.publish || inputs.store || false }}
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a three-part version in package.json' }
@@ -97,6 +101,25 @@ jobs:
         run: |
           ./windows/ci/installer.ps1 -PublishDir windows/artifacts/publish/win-x64 -OutputDir windows/artifacts/installer -Version $env:APP_VERSION
           ./windows/ci/install-upgrade-smoke.ps1 -Path windows/artifacts/installer/OpenAGI-Setup-x64.exe -Version $env:APP_VERSION -Previous windows/artifacts/installer-previous
+
+      - name: Validate MSIX contents and launch extracted app
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          FOR_STORE: ${{ github.event_name == 'workflow_dispatch' && inputs.store }}
+          WINDOWS_STORE_NAME: ${{ vars.WINDOWS_STORE_NAME }}
+          WINDOWS_STORE_PUBLISHER: ${{ vars.WINDOWS_STORE_PUBLISHER }}
+          WINDOWS_STORE_PUBLISHER_DISPLAY_NAME: ${{ vars.WINDOWS_STORE_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          ./windows/ci/store-package.ps1 -PublishDir windows/artifacts/publish/win-x64 -Version $env:APP_VERSION -ForStore:($env:FOR_STORE -eq 'true')
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && inputs.store
+        with:
+          name: partner-center-submission-only-${{ github.sha }}
+          path: windows/artifacts/store/*.msix
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Zip portable build
         shell: pwsh

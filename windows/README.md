@@ -108,3 +108,30 @@ the workflow from that tag with **publish** enabled.
 Updates are installed manually. Windows capture/computer-use adapters and
 image attachments are outside this client. The browser/CLI runtime ZIP
 (`OpenAGI-Windows-x64.zip`) is a separate download.
+
+## Microsoft Store distribution
+
+Microsoft [signs packages submitted to the Store](https://learn.microsoft.com/windows/msix/package/signing-package-overview).
+This route does not require our own signing certificate. It does require a
+verified publisher, a reserved product and Store approval.
+
+1. [Reserve OpenAGI in Partner Center](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/reserve-your-apps-name).
+   Copy the product identity fields into GitHub Actions repository variables:
+   `Package/Identity/Name` → `WINDOWS_STORE_NAME`, `Package/Identity/Publisher`
+   (including `CN=`) → `WINDOWS_STORE_PUBLISHER`, and `Package/Properties/PublisherDisplayName`
+   → `WINDOWS_STORE_PUBLISHER_DISPLAY_NAME`. The manifest uses the reserved display name OpenAGI.
+2. Run **Windows native app** from the matching release tag on main. Enable
+   **store** only. Wait for both Windows and Linux tests to pass. Download
+   the `partner-center-submission-only` artifact and extract its MSIX. The
+   [Store version](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)
+   is `(major+1).minor.patch.0`, e.g. 0.0.153 → 1.0.153.0.
+3. Submit that MSIX in Partner Center. Explain `runFullTrust`: the self-contained
+   WinUI desktop app communicates with a local or paired Hub, reads local
+   setup when selected and stores its connection with Windows DPAPI. It
+   runs as the current user. Verify Store install, launch, pairing and
+   upgrade in a private flight before making the listing public.
+
+Normal CI uses a throwaway identity, verifies the packaged files and runs
+the extracted application's self-test. It discards the MSIX. This does
+not test Store activation, upload a listing or authorize sideloading.
+Only the separate signed installer workflow may publish an EXE.
