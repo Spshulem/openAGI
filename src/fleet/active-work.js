@@ -41,6 +41,7 @@ import {
 } from "./decisions-gate.js";
 import { buildFleetHierarchy, inferSessionTheme } from "./themes.js";
 import { buildDecisionContext, renderDecisionContext } from "./decision-context.js";
+import { observedWorkSession, workCheckDue } from "./work-check.js";
 
 const HOUR_MS = 60 * 60_000;
 const ACTIVE_WORK_FILE = "active-work.json";
@@ -2801,6 +2802,7 @@ export class ActiveWorkManager {
     const itemRepo = (item) => item?.repo ?? parsePrRef(item?.prRef)?.repo ?? null;
     // Repos whose PR evidence was refreshed this pass; a due recheck waits for its own.
     const inspectedRepos = new Set();
+    const inspectedPrs = new Set();
     for (const item of this.state.items) {
       const r = itemRepo(item);
       if (r && !repoToProject.has(r.toLowerCase())) {
@@ -2831,6 +2833,7 @@ export class ActiveWorkManager {
           inspectedRepos.add(String(repoSlug).toLowerCase());
           for (const openPr of status?.openPrs ?? []) {
             if (!openPr?.ref) continue;
+            inspectedPrs.add(openPr.ref.toLowerCase());
             const prevPr = prsByRef.get(openPr.ref.toLowerCase()) ?? null;
             prsByRef.set(openPr.ref.toLowerCase(), {
               ...prevPr,
@@ -2922,6 +2925,7 @@ export class ActiveWorkManager {
           }
           for (const trackedPr of status?.trackedPrs ?? []) {
             if (!trackedPr?.ref) continue;
+            inspectedPrs.add(trackedPr.ref.toLowerCase());
             const prevPr = prsByRef.get(trackedPr.ref.toLowerCase()) ?? null;
             prsByRef.set(trackedPr.ref.toLowerCase(), {
               ...prevPr,
@@ -2944,6 +2948,7 @@ export class ActiveWorkManager {
           }
           for (const mergedPr of status?.recentlyMerged ?? []) {
             if (!mergedPr?.ref) continue;
+            inspectedPrs.add(mergedPr.ref.toLowerCase());
             const prevPr = prsByRef.get(mergedPr.ref.toLowerCase()) ?? null;
             const mergedIso = parseIsoMs(mergedPr.mergedAt) ? new Date(parseIsoMs(mergedPr.mergedAt)).toISOString() : (prevPr?.mergedAt ?? null);
             prsByRef.set(mergedPr.ref.toLowerCase(), {
@@ -2970,6 +2975,10 @@ export class ActiveWorkManager {
     const ambiguousShortlist = [];
     const deferredAmbiguous = [];
     const candidateItemsToUpdate = [];
+    const snapshot = this.store?.snapshot;
+    // The dashboard snapshot is capped. lastThreads covers the whole current
+    // scan, whereas knownThreads also contains historical owners.
+    const currentThreads = this.supervisor?.lastThreads;
 
     for (const item of this.state.items) {
       if (item.outcomeVerified && item.archivedAt) {
@@ -3003,13 +3012,25 @@ export class ActiveWorkManager {
       const dueRecheck = this.state.rechecks.some((recheck) =>
         recheck.status === "pending" && recheck.itemId === item.id && (parseIsoMs(recheck.dueAt) ?? Infinity) <= nowMs
       );
-      const inCurrentPage = dueRecheck || !ownerKey || sessions.length === 0 || pageSessionKeys.has(ownerKey) || (session ? pageSessionKeys.has(session.key) : false);
+      const checkDue = workCheckDue(item, nowMs);
+      const prRef = item.prRef ?? (item.evidenceLinks ?? []).find((l) => l.kind === "pr")?.ref ?? session?.prRefs?.find((r) => parsePrRef(r)) ?? null;
+      const observedSession = checkDue && session && currentThreads?.has(session.key)
+        && parseIsoMs(snapshot?.at) >= parseIsoMs(item.nextCheckAt)
+        && observedWorkSession(snapshot, session.key);
+      const observedRepo = prRef ? inspectedPrs.has(prRef.toLowerCase()) : inspectedRepos.has(itemRepo(item)?.toLowerCase());
+      const checkReady = checkDue && (observedSession || observedRepo);
+      if (checkDue && !checkReady && (ownerKey || prRef || item.repo) && !dueRecheck) {
+        // Keep this due when a source missed the scan, even if losing the
+        // session temporarily would itself have changed the delta mark.
+        skippedUnchanged += 1;
+        continue;
+      }
+      const inCurrentPage = checkReady || dueRecheck || !ownerKey || sessions.length === 0 || pageSessionKeys.has(ownerKey) || (session ? pageSessionKeys.has(session.key) : false);
 
       const progressMs = parseIsoMs(item.lastMeaningfulProgress?.at ?? item.lastMeaningfulProgressAt ?? item.createdAt) ?? nowMs;
       const staleAfterMs = (item.cadence?.staleAfterHours ?? 24) * HOUR_MS;
       const crossedStaleBoundary = (nowMs - progressMs) >= staleAfterMs && !item.wasStaleAtLastEval;
 
-      const prRef = item.prRef ?? (item.evidenceLinks ?? []).find((l) => l.kind === "pr")?.ref ?? session?.prRefs?.find((r) => parsePrRef(r)) ?? null;
       const livePr = prRef ? (prsByRef.get(prRef.toLowerCase()) ?? null) : null;
       const completionReviewedAt = readCompletionReviewedIso(this.store, ownerKey);
       const untrusted = session ? parseUntrustedTranscriptSignals(session.lastAgentFull || session.lastAgentText || "") : null;
@@ -3063,6 +3084,17 @@ export class ActiveWorkManager {
       const pendingPromptForDelta = item.promptDeferred === true;
       const pendingDecisionForDelta = item.decisionDeferred === true;
       if (!ownerMissing && deltaMark === item.lastEvaluatedMark && !crossedStaleBoundary && !snoozeJustWoke && !pendingPromptForDelta && !pendingDecisionForDelta) {
+        // Re-evaluate the deadline even when the evidence hash has not changed.
+        // Never re-judge an unchanged transcript, reprompt or claim progress.
+        if (checkReady) {
+          const projected = this._projectItem(item, { nowMs, sessionsByKey, prsByRef });
+          item.lastEvaluatedAt = nowIso;
+          item.lastEvaluatedActionable = projected.actionable;
+          if (!item.nextCheckExplicit) item.nextCheckAt = defaultNextCheckAt(nowMs, item.cadence);
+          if (item.outreachId && projected.actionable) this._refreshFollowUpOutreach(item.outreachId, projected);
+          evaluatedCount += 1;
+          continue;
+        }
         skippedUnchanged += 1;
         if (item.outreachId && item.lastEvaluatedActionable) {
           this._refreshFollowUpOutreach(item.outreachId, this._projectItem(item, { nowMs, sessionsByKey, prsByRef }));

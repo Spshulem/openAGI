@@ -1437,6 +1437,52 @@ test("project summaries list current blockers, not blockers on verified outcomes
   }
 });
 
+test("unchanged running work is checked again when due, without claiming progress or prompting", async t => {
+  const ctx = seedRepresentativeFixtures();
+  t.after(ctx.cleanup);
+  const { supervisor } = ctx;
+  const key = "paseo:srv_distiller.billing_audit_v2";
+  const track = (project, extra) => supervisor.trackWork({
+    project, threadKey: key, cadence: "hourly", goal: `Verify ${project} delivery`, ...extra
+  }).item.id;
+  const fixed = isoAgo(-4);
+  const rolling = track("Build", {});
+  const explicit = track("Launch", { nextCheckAt: fixed });
+  const row = id => supervisor.activeWork.state.items.find(item => item.id === id);
+  const scan = async (extra = {}) => {
+    supervisor.store.recordSnapshot({ at: new Date(ctx.advanceHours(0)).toISOString(), threads: [...supervisor.lastThreads.values()], ...extra });
+    return supervisor.scanActiveWork({ pageSize: 1, maxRepoChecks: 0, resetCursor: true });
+  };
+  await scan();
+  ctx.advanceHours(2);
+  await scan(); // Cross the stale boundary once.
+  const before = structuredClone(row(rolling));
+  assert.equal(before.wasStaleAtLastEval, true);
+  assert.equal(before.nextCheckAt, fixed);
+  const checkedAt = ctx.advanceHours(2);
+  await scan({ unknownPrefixes: ["paseo:srv_distiller."] });
+  await scan({ sourceErrors: { paseo: "unavailable" } });
+  await scan({ at: isoAgo(-3) });
+  const current = supervisor.lastThreads.get(key);
+  supervisor.lastThreads.delete(key);
+  await scan({ threads: [] }); // knownThreads cache alone is not coverage.
+  supervisor.lastThreads.set(key, current);
+  assert.equal(row(rolling).lastEvaluatedAt, before.lastEvaluatedAt, "cached session did not settle the check");
+  assert.equal(row(rolling).nextCheckAt, fixed);
+  await scan({ threads: [] }); // Current inventory, outside the rotating dashboard page.
+  assert.equal(row(rolling).lastEvaluatedAt, new Date(checkedAt).toISOString());
+  assert.equal(row(rolling).nextCheckAt, isoAgo(-6));
+  assert.equal(row(explicit).nextCheckAt, fixed);
+  assert.equal(row(explicit).lastEvaluatedAt, new Date(checkedAt).toISOString());
+  ctx.advanceHours(0.5);
+  await scan();
+  assert.equal(row(explicit).lastEvaluatedAt, new Date(checkedAt).toISOString());
+  assert.equal(row(rolling).lastMeaningfulProgressAt, before.lastMeaningfulProgressAt);
+  assert.equal(row(rolling).outcomeVerified, false);
+  assert.equal(row(rolling).outreachId, null);
+  assert.deepEqual(ctx.sentMessages, []);
+});
+
 test("recording a blocker without a state change invalidates the scan cache", async () => {
   const ctx = seedRepresentativeFixtures();
   try {

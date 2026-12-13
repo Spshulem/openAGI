@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { isInternalCheckpoint } from "./decision-context.js";
+import { observedWorkSession, workCheckDue } from "./work-check.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { safeFilename, writeJsonAtomic } from "../file-utils.js";
@@ -129,6 +130,27 @@ function followUpCheck(fleet, activeWork, now, graceMs) {
     .filter(q => q?.status === "open" && !q.suppressed && isInternalCheckpoint(q)
       && olderThan(q.createdAt, now, 2 * HOUR))
     .map(q => ({ id: id(q.id), threadKey: id(q.threadKey), createdAt: timestamp(q.createdAt) }));
+  // A periodic nextCheckAt is independent of a manually scheduled recheck.
+  const overdueWorkChecks = list(activeWork?.items)
+    .filter(item => workCheckDue(item, now - graceMs))
+    .map(item => ({ id: id(item.id), dueAt: timestamp(item.nextCheckAt), lastEvaluatedAt: timestamp(item.lastEvaluatedAt) }))
+    .sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+  // A fresh inventory scan can still describe a long-silent running turn.
+  // This is an investigation signal, never permission to retry that turn.
+  const quietRunningWork = [];
+  for (const item of list(activeWork?.items)) {
+    if (item?.state !== "active" || item.archivedAt || item.outcomeVerified) continue;
+    const key = item.owner?.threadKey;
+    const thread = rows.get(key);
+    if (thread?.agentStatus !== "running" || !observedWorkSession(snap, key)) continue;
+    const lastActivity = Math.max(...[thread.lastActivityAt, thread.lastAgentAt, item.createdAt,
+      item.lastMeaningfulProgressAt, item.lastMeaningfulProgress?.at].map(ms).filter(Number.isFinite));
+    const staleAfter = item.cadence?.staleAfterHours;
+    if (Number.isFinite(lastActivity) && Number.isFinite(staleAfter) && staleAfter > 0
+      && ms(snap.at) - lastActivity >= staleAfter * HOUR) {
+      quietRunningWork.push({ id: id(item.id), lastActivityAt: iso(lastActivity) });
+    }
+  }
   const due = list(activeWork?.rechecks)
     .filter((row) => row?.status === "pending" && olderThan(row.dueAt, now, graceMs))
     .map((row) => ({ id: id(row.id), dueAt: timestamp(row.dueAt) }));
@@ -167,7 +189,8 @@ function followUpCheck(fleet, activeWork, now, graceMs) {
     const replied = ms(row.lastAgentAt) > Math.max(ms(watch.sentAt), ms(watch.baselineAgentAt) || 0);
     if (row.error || replied || ["idle", "error", "waiting", "stalled", "aborted"].includes(row.agentStatus)) overdue.push(observed);
   }
-  return { stalledInternalChecks: sample(internalCheckpoints), overdueRechecks: sample(due), failedRechecks: sample(recentFailures), unsettledWatches: sample(overdue),
+  return { stalledInternalChecks: sample(internalCheckpoints), overdueWorkChecks: sample(overdueWorkChecks),
+    quietRunningWork: sample(quietRunningWork), overdueRechecks: sample(due), failedRechecks: sample(recentFailures), unsettledWatches: sample(overdue),
     unobservedWatches: sample(unobserved), unverifiedFollowUpNotices: sample(unverifiedNotices) };
 }
 
@@ -184,17 +207,18 @@ function queueCheck(fleet, handoffs, tasks, now) {
     .filter((row) => ["waiting", "queued"].includes(row?.status)
       && (olderThan(row?.createdAt, now, 24 * HOUR) || row.status === "waiting" && olderThan(row.nextTryAt, now, 30 * MIN)))
     .map((row) => ({ id: id(row.key), createdAt: timestamp(row.createdAt), nextTryAt: timestamp(row.nextTryAt) }));
-  const expiredLeases = list(tasks?.tasks)
-    .filter((row) => row?.queue === "agent" && row.status === "in_progress")
-    .filter((row) => {
-      const lease = row.sourceMeta?.agentLease?.expiresAt;
-      return Number.isFinite(ms(lease)) ? olderThan(lease, now, 30 * MIN) : olderThan(row.updatedAt, now, 7 * 24 * HOUR);
-    })
+  const agentWork = list(tasks?.tasks).filter(row => row?.queue === "agent" && row.status === "in_progress");
+  const expiredLeases = agentWork
+    .filter(row => olderThan(row.sourceMeta?.agentLease?.expiresAt, now, 30 * MIN))
     .map((row) => ({ id: id(row.id), leaseExpiresAt: timestamp(row.sourceMeta?.agentLease?.expiresAt) }));
+  const missingLeases = agentWork
+    .filter(row => !Number.isFinite(ms(row.sourceMeta?.agentLease?.expiresAt)) && olderThan(row.updatedAt, now, 7 * 24 * HOUR))
+    .map(row => ({ id: id(row.id), updatedAt: timestamp(row.updatedAt) }));
   const undeliveredReplies = list(fleet?.undeliveredOwnerReplies).map((row) => ({ id: id(row?.questionId) }));
   return {
     projectMismatches: sample(projectMismatches), oldOwnerMessages: sample(oldMessages), stalledHandoffs: sample(stalledHandoffs),
-    unconfirmedHandoffs: sample(ambiguous), undeliveredReplies: sample(undeliveredReplies), expiredAgentLeases: sample(expiredLeases)
+    unconfirmedHandoffs: sample(ambiguous), undeliveredReplies: sample(undeliveredReplies),
+    expiredAgentLeases: sample(expiredLeases), staleUnleasedTasks: sample(missingLeases)
   };
 }
 

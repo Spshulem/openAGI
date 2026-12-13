@@ -41,6 +41,30 @@ function fixture(t) {
   return dir;
 }
 
+test("missed work checks are visible even with a fresh scan, no one-shot rechecks and a running owner", t => {
+  const dir = fixture(t);
+  const base = { state: "active", nextCheckAt: age(HOUR), lastEvaluatedAt: age(3 * HOUR),
+    owner: { threadKey: "coding:owner" }, goal: "private goal", cadence: { staleAfterHours: 2 } };
+  const items = [base, { ...base, state: "blocked" }, { ...base, state: "paused" }, { ...base, state: "done" },
+    { ...base, state: "snoozed" }, { ...base, archivedAt: age(HOUR) }, { ...base, outcomeVerified: true },
+    { ...base, nextCheckAt: age(MIN) }, { ...base, nextCheckAt: "invalid" },
+    { ...base, nextCheckExplicit: true, lastEvaluatedAt: age(HOUR) }].map((row, i) => ({ ...row, id: "work_" + i }));
+  write(dir, "fleet/active-work.json", { items, rechecks: [] });
+  const owner = { key: "coding:owner", agentStatus: "running", lastActivityAt: age(6 * HOUR) };
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(now, [owner]) });
+  const { report } = collectAccountability(dir, { scope: "fleet", now });
+  assert.equal(report.followUps.overdueRechecks.count, 0);
+  assert.ok(report.findings.includes("overdueWorkChecks"));
+  assert.deepEqual(report.followUps.overdueWorkChecks.sample.map(row => row.id), ["work_0", "work_1"]);
+  assert.deepEqual(report.followUps.quietRunningWork.sample.map(row => row.id), ["work_0", "work_7", "work_8", "work_9"]);
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(now, [owner], { sourceErrors: { coding: "offline" } }) });
+  const offline = collectAccountability(dir, { scope: "fleet", now }).report;
+  assert.equal(offline.followUps.quietRunningWork.count, 0);
+  assert.equal(offline.followUps.overdueWorkChecks.count, 2);
+  assert.doesNotMatch(JSON.stringify(report), /private goal/);
+  assert.deepEqual(read(dir, "fleet/active-work.json").items, items);
+});
+
 test("independent check reads exact persisted watches, leases and queues without writing any evidence", async (t) => {
   const dir = fixture(t);
   write(dir, "fleet/state.json", {
@@ -73,6 +97,8 @@ test("independent check reads exact persisted watches, leases and queues without
   ] });
   write(dir, "tasks/snapshot.json", { tasks: [
     { id: "task_expired", status: "in_progress", queue: "agent", sourceMeta: { agentLease: { expiresAt: age(HOUR) } } },
+    { id: "task_old", status: "in_progress", queue: "agent", updatedAt: age(8 * 24 * HOUR) },
+    { id: "task_new", status: "in_progress", queue: "agent", updatedAt: age(HOUR) },
     { id: "task_live", status: "in_progress", queue: "agent", sourceMeta: { agentLease: { expiresAt: at(now + MIN) } } },
     { id: "task_user", status: "in_progress", queue: "user", sourceMeta: { agentLease: { expiresAt: age(HOUR) } } }
   ] });
@@ -87,6 +113,7 @@ test("independent check reads exact persisted watches, leases and queues without
   assert.deepEqual(report.queues.stalledHandoffs.sample.map(({ id }) => id), ["pa_due"]);
   assert.deepEqual(report.queues.unconfirmedHandoffs.sample.map(({ id }) => id), ["pa_hold"]);
   assert.deepEqual(report.queues.expiredAgentLeases.sample.map(({ id }) => id), ["task_expired"]);
+  assert.deepEqual(report.queues.staleUnleasedTasks.sample.map(({ id }) => id), ["task_old"]);
   assert.doesNotMatch(JSON.stringify(report), /private/);
   assert.deepEqual(fs.readFileSync(path.join(dir, "fleet", "state.json")), original);
   assert.equal(fs.existsSync(accountabilityPath(dir)), false);
