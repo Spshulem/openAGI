@@ -1345,7 +1345,8 @@ export function isServiceTurn(text) {
 }
 
 function collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs) {
-  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  const convo = Array.isArray(thread?.meta?.ownerScopeTurns) ? thread.meta.ownerScopeTurns
+    : Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
   const turns = [];
   for (const m of convo) {
     if (!m || !["user", "owner"].includes(String(m.role ?? "").toLowerCase())) continue;
@@ -1626,7 +1627,7 @@ function stripMarkdown(raw) {
 export function isTrivialFollowup(text) {
   const s = String(text ?? "").trim();
   if (!s || isServiceTurn(s)) return true;
-  if (/^(?:Answers to your questions:|(?:use this )?password\s*:|verification code\s*:|[0-9][0-9 ]{4,8}$)/i.test(s)) return true;
+  if (/^(?:<send_user_message_question_reply>|Answers to your questions:|(?:use this )?password\s*:|verification code\s*:|[0-9][0-9 ]{4,8}$)/i.test(s)) return true;
   if (/^(?:(?:yes|ok(?:ay)?|approved?)[,.:!\s]+)?(?:(?:admin\s+)?merge|deploy|ship|publish|continue|resume|proceed)(?:\s+it)?(?:\s+if\s+ready)?[.?!\s]*$/i.test(s)) return true;
   if (s.length < 18 && /^(?:finish|continue|keep going|go|yes|ok|okay|do it|proceed|retry|fix it|lgtm|approved?)[.!?]*$/i.test(s)) {
     return true;
@@ -1995,8 +1996,10 @@ export function deriveGoalContract(
     }
   }
 
-  const repairing = existingContract?.missingOwnerGoal === true || isServiceTurn(existingContract?.rawGoal || existingContract?.goal);
-  const truncatedRepair = (repairing || !existingContract) && thread?.meta?.ownerHistoryTruncated === true;
+  const repairing = existingContract?.missingOwnerGoal === true || existingContract?.ownerHistoryUnverified === true
+    || isServiceTurn(existingContract?.rawGoal || existingContract?.goal);
+  const truncatedRepair = (repairing || !existingContract || existingContract.ownerHistoryUnverified)
+    && thread?.meta?.ownerHistoryTruncated === true;
   const ownerGoal = [
     activeGoal?.goal, replacementTurn?.replacementGoal,
     !repairing && existingContract?.rawGoal, !repairing && existingContract?.goal,
@@ -2077,7 +2080,9 @@ export function deriveGoalContract(
   }
   const ownerTextIsFreshForGoal = (!goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest))
     || lastOwnerAfterGoalEdit;
-  const turnsToReplay = (replacementTurn && replacementIsNew)
+  const turnsToReplay = repairing && !replacementTurn && !activeGoal?.goal
+    ? ownerTurns
+    : (replacementTurn && replacementIsNew)
     ? postReplacementTurns
     : goalChanged
       ? postEditOwnerTurns
@@ -2202,7 +2207,7 @@ export function deriveGoalContract(
   }
   // Re-anchoring a legacy record must not reset a stop, expand scope or
   // revive deployment consent inferred from a machine-generated message.
-  if ((repairing || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn) {
+  if ((repairing || thread?.meta?.ownerHistoryRecovered || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn) {
     for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "reportOnly", "stagingOnlyNarrowed", "deployRevoked", "prodDeployRevoked"]) {
       if (existingContract?.[flag]) scopeState[flag] = true;
     }
@@ -2857,7 +2862,10 @@ export function deriveGoalContract(
   // paused ActiveWork goal or sending a fresh owner resume restores evaluation.
   const missingOwnerGoal = !ownerGoal && (repairing || thread?.meta?.ownerHistoryTruncated === true || thread?.meta?.serviceTurnSeen === true
     || isServiceTurn(indexedSession?.meta?.initialOwnerPrompt) || isServiceTurn(thread.lastUserText));
-  const autoContinue = !ownerStoppedContinuation && !missingOwnerGoal
+  // An unseen gap between the initial prompt and the live tail may contain
+  // a stop. Recover the label, but don't use it as authority to resume.
+  const ownerHistoryUnverified = Boolean(truncatedRepair && !replacementTurn && !activeGoal?.goal);
+  const autoContinue = !ownerStoppedContinuation && !missingOwnerGoal && !ownerHistoryUnverified
     && !thread?.watchOnly
     && !thread?.meta?.watchOnly
     && activeGoal?.state !== "paused"
@@ -2896,6 +2904,7 @@ export function deriveGoalContract(
     goal: anchoredGoal,
     checkpoint,
     ...(missingOwnerGoal ? { missingOwnerGoal: true } : {}),
+    ...(ownerHistoryUnverified ? { ownerHistoryUnverified: true } : {}),
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
     goalDigest,
     acceptanceCriteria: activeAcceptance || (!goalChanged ? (existingContract?.acceptanceCriteria ?? null) : null),

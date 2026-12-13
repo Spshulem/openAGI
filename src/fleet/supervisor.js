@@ -61,7 +61,7 @@ import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
-import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, sanitizeConversationMessages } from "./sources/coding.js";
+import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
@@ -15988,6 +15988,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               : (typeof idxStore.getSession === "function" ? await idxStore.getSession(thread.key) : null);
             if (rec) indexedSessionsByKey.set(thread.key, rec);
           } catch { /* best effort */ }
+        }
+      }
+      // Resolve gaps in small batches away from the hot transcript path.
+      const scopeStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      if (scopeStore?.readScopeHistory) {
+        let remaining = 3;
+        this._scopeAttempts ??= new Map();
+        for (const { thread } of items) {
+          if (thread?.kind !== "coding" || thread.excluded || thread.archived || thread.watchOnly
+            || thread.agentStatus === "running" || !thread.meta?.ownerHistoryTruncated
+            || !thread.meta?.initialOwnerPrompt || this._scopeAttempts.get(thread.key) === thread.meta.scopeThroughSeq) continue;
+          const old = this.goalContracts.get(thread.key);
+          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isServiceTurn(old.rawGoal || old.goal)) continue;
+          this._scopeAttempts.set(thread.key, thread.meta.scopeThroughSeq);
+          if (this._scopeAttempts.size > 5000) this._scopeAttempts.delete(this._scopeAttempts.keys().next().value);
+          await recoverOwnerHistory(scopeStore, thread);
+          if (--remaining === 0) break;
         }
       }
       this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });

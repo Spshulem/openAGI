@@ -1848,6 +1848,28 @@ export class CodingStore {
     }
   }
 
+  // Cold-path contract repair only. Never clear an owner hold from a
+  // partial, rewritten or concurrently growing history.
+  async readScopeHistory(chatId, lastSeq) {
+    const file = this._chatEventsPath(chatId);
+    try {
+      const before = await fs.promises.stat(file);
+      if (before.size > 12 * 1024 * 1024 || !Number.isSafeInteger(lastSeq)) return null;
+      const lines = (await fs.promises.readFile(file, "utf8")).trimEnd().split("\n");
+      if (lines.length !== lastSeq) return null;
+      const users = [];
+      for (let i = 0; i < lines.length; i++) {
+        const event = JSON.parse(lines[i]);
+        if (event.seq !== i + 1) return null;
+        if (event.type === "message" && event.role === "user") users.push(event);
+        if (i % 256 === 255) await new Promise(resolve => setImmediate(resolve));
+      }
+      const after = await fs.promises.stat(file);
+      return before.ino === after.ino && before.mtimeMs === after.mtimeMs && before.size === after.size
+        && this.getChat(chatId)?.lastSeq === lastSeq ? users : null;
+    } catch { return null; }
+  }
+
   readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
     return CodingStore.readEventPage(this._chatEventsPath(chatId), { beforeSeq, afterSeq, limit });
   }

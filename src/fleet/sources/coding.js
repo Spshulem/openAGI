@@ -333,7 +333,7 @@ export function isPaseoThreadTransferred(thread, refs) {
   return false;
 }
 
-function ownerText(raw) {
+function ownerText(raw, { includeReplies = false } = {}) {
   let text = String(raw ?? "").trim();
   if (text.startsWith("Context from earlier turns in this chat.")) {
     const marker = "Current user message follows:";
@@ -341,7 +341,16 @@ function ownerText(raw) {
     if (at < 0) return "";
     text = text.slice(at + marker.length).trim();
   }
-  if (isSystemPreambleUserMessage(text) || isServiceTurn(text) || userInputKind(text) !== "owner") return "";
+  if (isSystemPreambleUserMessage(text) || isServiceTurn(text)) return "";
+  const kind = userInputKind(text);
+  if (kind === "reply" && includeReplies) {
+    try {
+      const answers = JSON.parse(text.slice(text.indexOf(">") + 1, text.lastIndexOf("<")))
+        .map(row => row?.answer).filter(value => typeof value === "string" && value.trim());
+      return answers.length ? "Answers to your questions: " + redactSecrets(answers.join("\n")) : "";
+    } catch { return ""; }
+  }
+  if (kind !== "owner") return "";
   const clean = cleanCodexUserText(text);
   return isServiceTurn(clean) ? "" : clean;
 }
@@ -349,6 +358,22 @@ function ownerText(raw) {
 function originalAssignment(event) {
   const text = ownerText(event.text);
   return isTrivialFollowup(text) ? "" : redactSecrets(text).slice(0, 4000);
+}
+
+export async function recoverOwnerHistory(store, thread) {
+  const events = await store.readScopeHistory(thread.id, thread.meta.scopeThroughSeq);
+  if (!events) return false;
+  const turns = [];
+  let initial = "";
+  for (const event of events) {
+    if (!initial) initial = originalAssignment(event);
+    const text = ownerText(event.text, { includeReplies: true });
+    if (text) turns.push({ role: "user", text: redactSecrets(text), at: event.ts ?? event.at });
+  }
+  if (!initial) return false;
+  Object.assign(thread.meta, { initialOwnerPrompt: initial, ownerHistoryTruncated: false,
+    ownerHistoryRecovered: true, ownerScopeTurns: turns });
+  return true;
 }
 
 export function listCodingFleetThreads(
@@ -418,6 +443,7 @@ export function listCodingFleetThreads(
     const assistantTexts = [];
     let ownerHistoryTruncated = false;
     let serviceTurnSeen = false;
+    const ownerScopeTurns = [];
 
     try {
       const page = codingStore.readEvents?.(chat.chatId, { limit: 30 });
@@ -447,8 +473,9 @@ export function listCodingFleetThreads(
         // The display formatter unwraps agent notifications. Don't let it
         // silently turn a notification without a title into an owner order.
         const display = cleanTranscriptMessageText(ev.text);
-        const cleanText = ev.role !== "user" ? display
-          : ownerText(ev.text) || (isServiceTurn(display) ? display : "");
+        const owner = ev.role === "user" ? ownerText(ev.text, { includeReplies: true }) : "";
+        if (owner) ownerScopeTurns.push({ role: "user", text: redactSecrets(owner), at: ev.ts ?? ev.at });
+        const cleanText = ev.role !== "user" ? display : owner || (isServiceTurn(display) ? display : "");
         if (!cleanText) continue;
         if (ev.role === "user" && isSystemPreambleUserMessage(cleanText)) continue;
         recentTexts.push(cleanText);
@@ -538,7 +565,7 @@ export function listCodingFleetThreads(
       lastAgentAt,
       lastActivityAt,
       meta: {
-        ownerHistoryTruncated, serviceTurnSeen,
+        ownerHistoryTruncated, serviceTurnSeen, ownerScopeTurns, scopeThroughSeq: chat.lastSeq,
         initialOwnerPrompt: codingStore.firstOwnerPrompt?.(chat.chatId, originalAssignment) || undefined,
         transferredFrom: chat.executionBinding?.transferredFrom ?? null,
         transferredAt: chat.executionBinding?.transferredAt ?? null,
