@@ -2157,10 +2157,13 @@ export function deriveGoalContract(
   // conversation history or arriving across multiple turns between scans)
   // remain effective until explicitly lifted. Session titles are never used
   // for deployment authorization.
+  const verifiedProvisionalRepair = existingContract?.ownerHistoryUnverified === true
+    && thread?.meta?.ownerHistoryRecovered === true;
+  const resetScope = !existingContract || goalChanged || verifiedProvisionalRepair;
   const prevDeployApprovedMs = !goalChanged && existingContract?.deployApprovedAt
     ? (Date.parse(existingContract.deployApprovedAt) || 0)
     : 0;
-  let scopeState = (!existingContract || goalChanged)
+  let scopeState = resetScope
     ? {
       localOnly: false,
       reportOnly: false,
@@ -2185,7 +2188,7 @@ export function deriveGoalContract(
       deployAuthorized: Boolean(existingContract.deployAuthorized || prevDeployApprovedMs > 0),
       prodDeployAuthorized: Boolean(existingContract.prodDeployAuthorized)
     };
-  if (!existingContract || goalChanged) {
+  if (resetScope) {
     const baselineText = replacementTurn
       ? replacementTurn.replacementGoal
       : [
@@ -2205,11 +2208,16 @@ export function deriveGoalContract(
       prevDeployApprovedMs
     });
   }
-  // Re-anchoring a legacy record must not reset a stop, expand scope or
-  // revive deployment consent inferred from a machine-generated message.
+  // Re-anchoring must retain holds inherited from a legacy contract. Keep
+  // them separate from provisional flags derived from an incomplete history
+  // so verified replay can honor the owner's intervening scope changes.
+  const retainedScopeHolds = {};
   if ((repairing || thread?.meta?.ownerHistoryRecovered || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn) {
+    const priorHolds = existingContract?.ownerHistoryUnverified
+      ? existingContract.retainedScopeHolds
+      : existingContract;
     for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "reportOnly", "stagingOnlyNarrowed", "deployRevoked", "prodDeployRevoked"]) {
-      if (existingContract?.[flag]) scopeState[flag] = true;
+      if (priorHolds?.[flag]) retainedScopeHolds[flag] = scopeState[flag] = true;
     }
     scopeState.deployAuthorized = false;
     scopeState.prodDeployAuthorized = false;
@@ -2905,6 +2913,7 @@ export function deriveGoalContract(
     checkpoint,
     ...(missingOwnerGoal ? { missingOwnerGoal: true } : {}),
     ...(ownerHistoryUnverified ? { ownerHistoryUnverified: true } : {}),
+    ...(ownerHistoryUnverified && Object.keys(retainedScopeHolds).length ? { retainedScopeHolds } : {}),
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
     goalDigest,
     acceptanceCriteria: activeAcceptance || (!goalChanged ? (existingContract?.acceptanceCriteria ?? null) : null),
