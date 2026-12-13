@@ -20,6 +20,21 @@ const write = (root, name, obj) => writeJsonAtomic(path.join(root, name), obj);
 const read = (root, name) => JSON.parse(fs.readFileSync(path.join(root, name)));
 const snapshot = (when = now, threads = [], extra = {}) => ({ at: at(when), threads, counts: {}, ...extra });
 
+test("unanswered local recovery remains on the watchdog without recording approval or leaking the message", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-internal-check-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const item = { id: "fq1", threadKey: "coding:chat1", status: "open", kind: "stuck", createdAt: age(3 * HOUR),
+    body: "Private recovery detail", dedupeKey: "stuck:coding:chat1:unblock-snag:none",
+    meta: { blockerKind: "env-or-tool-snag", ownerBlocker: "true" }, options: ["keep going", "stop"] };
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(), questions:
+    [item, { ...item, id: "fq2", status: "dismissed" }, { ...item, id: "fq3", createdAt: age(MIN) }] });
+  const { report } = collectAccountability(dir, { scope: "fleet", now });
+  assert.equal(report.followUps.stalledInternalChecks.count, 1);
+  assert.ok(report.findings.includes("stalledInternalChecks"));
+  assert.doesNotMatch(JSON.stringify(report), /Private recovery detail/);
+  assert.deepEqual(read(dir, "fleet/state.json").questions[0], item);
+});
+
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-accountability-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

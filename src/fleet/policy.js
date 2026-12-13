@@ -1169,6 +1169,7 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
   const says = blockedOnLine(ctx.thread);
   const what = held ? `agent ${held}` : `${attempts} nudges, no new head, no thread resolved`;
   const isBlockerEscalation = ["unblock-snag", "unblock-dependency"].includes(playbook.id) || Boolean(ctx.classified?.snag);
+  const internal = ctx.classified?.snag?.kind === "agent-snag" && playbook.id === "unblock-snag" && !says;
   const isOverloadedExhausted = ctx.classified?.infraKind === "overloaded" || ctx.thread?.error?.kind === "overloaded";
   const keyStr = String(ctx.thread?.key ?? "");
   const canSwitchRecovery = isOverloadedExhausted && (
@@ -1183,7 +1184,7 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
     `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck");
   const extraMeta = {
     ...(isBlockerEscalation ? {
-      ownerBlocker: "true",
+      ...(internal ? { recoveryOwner: "supervisor" } : { ownerBlocker: "true" }),
       ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
     } : {}),
     ...(canSwitchRecovery ? {

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isInternalCheckpoint } from "./decision-context.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { safeFilename, writeJsonAtomic } from "../file-utils.js";
@@ -122,6 +123,12 @@ function scanCheck(fleet, pulse, now) {
 function followUpCheck(fleet, activeWork, now, graceMs) {
   const snap = fleet?.snapshot;
   const rows = new Map(list(snap?.threads).map((row) => [row?.key, row]));
+  // These remain open and are reconsidered by normal scans. Track stalled
+  // recovery independently, without re-sending or synthesizing an answer.
+  const internalCheckpoints = list(fleet?.questions)
+    .filter(q => q?.status === "open" && !q.suppressed && isInternalCheckpoint(q)
+      && olderThan(q.createdAt, now, 2 * HOUR))
+    .map(q => ({ id: id(q.id), threadKey: id(q.threadKey), createdAt: timestamp(q.createdAt) }));
   const due = list(activeWork?.rechecks)
     .filter((row) => row?.status === "pending" && olderThan(row.dueAt, now, graceMs))
     .map((row) => ({ id: id(row.id), dueAt: timestamp(row.dueAt) }));
@@ -160,7 +167,7 @@ function followUpCheck(fleet, activeWork, now, graceMs) {
     const replied = ms(row.lastAgentAt) > Math.max(ms(watch.sentAt), ms(watch.baselineAgentAt) || 0);
     if (row.error || replied || ["idle", "error", "waiting", "stalled", "aborted"].includes(row.agentStatus)) overdue.push(observed);
   }
-  return { overdueRechecks: sample(due), failedRechecks: sample(recentFailures), unsettledWatches: sample(overdue),
+  return { stalledInternalChecks: sample(internalCheckpoints), overdueRechecks: sample(due), failedRechecks: sample(recentFailures), unsettledWatches: sample(overdue),
     unobservedWatches: sample(unobserved), unverifiedFollowUpNotices: sample(unverifiedNotices) };
 }
 

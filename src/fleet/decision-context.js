@@ -631,7 +631,27 @@ export function isFailoverHold(question) {
 
 // FYIs and session errors are not decisions: they never count as "waiting on
 // you" and never trigger a decision notification.
+// Only generated recovery checkpoints: a retry budget is not proof that
+// a person can fix the problem. Recognize older rows which copied the
+// ownerBlocker flag from the playbook, without overriding an actual gate.
+export function isInternalCheckpoint(q) {
+  if (!q || q.risky || q.mergeAsk || q.meta?.ownerGate || q.meta?.wall ||
+      q.meta?.cardId || q.meta?.redLine || isFailoverHold(q) || q.originalMessage ||
+      (q.meta?.items?.length ?? 0) > 0) return false;
+  const key = String(q.dedupeKey ?? "");
+  if (q.kind === "ready") {
+    return !q.ownerBlocker && !q.meta?.ownerBlocker && key.startsWith("ready:") &&
+      Boolean(q.prRef) && /: CI green, 0 open threads, review required\.$/i.test(q.body ?? "") &&
+      q.options?.length === 2 && q.options[0] === "approved" && q.options[1] === "later";
+  }
+  return q.kind === "stuck" && key.startsWith("stuck:") && key.includes(":unblock-snag:") &&
+    ["env-or-tool-snag", "ci-or-test-snag", "permission-or-sandbox-snag"].includes(q.meta?.blockerKind) &&
+    q.options?.length === 2 && q.options[0] === "keep going" && q.options[1] === "stop" &&
+    !/\b(?:agent: blocked on|owner approval|owner action|requires? (?:an? )?(?:operator|admin)|sign in|log in)\b/i.test(q.body ?? "");
+}
+
 export function classifyAsk(question) {
+  if (isInternalCheckpoint(question)) return "fyi";
   const kind = String(question?.kind ?? "").toLowerCase();
   if (kind === "completed") return "fyi";
   if (kind === "session-error") return "session_error";
