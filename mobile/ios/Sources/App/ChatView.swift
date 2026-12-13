@@ -244,14 +244,7 @@ struct ChatConversationView: View {
     @State private var pendingVoiceStart: UUID?
     @State private var voiceNote: String?
     @FocusState private var composerFocused: Bool
-    @FocusState private var queuedEditFocused: Bool
-    // The queue tray: folded to one line, or open (and then capped, so it
-    // never pushes the conversation and the composer off screen). Nil: the
-    // default for its length (open for one or two, folded for more).
     @State private var parallelQueueOpen = false
-    @State private var queueOpen: Bool?
-    @State private var queueContentHeight: CGFloat = 0
-    @ScaledMetric(relativeTo: .footnote) private var queueMaxHeight: CGFloat = 200
     // Observed so the composer's busy line follows Settings at once.
     @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
     @Environment(\.layoutDirection) private var layoutDirection
@@ -367,9 +360,6 @@ struct ChatConversationView: View {
                     directAgentRoute = DirectAgentRoute(thread: sibling)
                 }
             )
-        }
-        .onChange(of: conversation.queuedSubmissions.isEmpty) { _, isEmpty in
-            if isEmpty { queueOpen = nil }
         }
         .navigationTitle(showsTitle ? title : "")
         .navigationBarTitleDisplayMode(.inline)
@@ -897,7 +887,11 @@ struct ChatConversationView: View {
                 }
             }
             if !conversation.hubParallelRunning.isEmpty { parallelQueueTray }
-            if !conversation.queuedSubmissions.isEmpty { queuedSubmissionsTray }
+            if !conversation.queuedSubmissions.isEmpty {
+                ChatQueueBar(conversation: conversation)
+                    .id(conversation.identity)
+                    .padding(.horizontal, 14)
+            }
             if !conversation.draftAttachments.isEmpty { attachmentStrip }
             if isPreparingImages { ProgressView("Preparing images…").font(.caption) }
             if let attachmentError {
@@ -1074,102 +1068,6 @@ struct ChatConversationView: View {
         .disabled(isPreparingImages || conversation.draftAttachments.count >= ChatAttachment.maximumCount)
     }
 
-    // Messages sent while a reply runs. Each row: Edit (inline; Save never
-    // sends), Send now (interrupts the running reply, then sends this next)
-    // and Remove. The status line says only what main confirmed.
-    private var queuedSubmissionsTray: some View {
-        let items = conversation.queuedSubmissions
-        let editing = conversation.editingQueuedID != nil
-        let open = ChatQueueTray.isOpen(choice: queueOpen, count: items.count, editing: editing)
-        let collapsedHint = ChatQueueTray.collapsedHint(count: items.count, open: open, editing: editing)
-        let boundedMaxHeight = min(queueMaxHeight, 200)
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.snappy(duration: 0.2)) { queueOpen = !open }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "clock").font(.footnote).foregroundStyle(Theme.live)
-                    Text(ChatQueueTray.title(count: items.count, editing: editing && items.first?.id == conversation.editingQueuedID))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                    if let collapsedHint {
-                        Text("· \(collapsedHint)")
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                    } else if !open, let next = items.first {
-                        Text(next.text)
-                            .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.up")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                        .rotationEffect(.degrees(open ? 0 : 180))
-                }
-                .padding(.horizontal, open ? 2 : 12)
-                .frame(minHeight: 44)
-                .background {
-                    if !open {
-                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                            .fill(Theme.surface)
-                    }
-                }
-                .overlay {
-                    if !open {
-                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(editing)
-            .accessibilityLabel(ChatQueueTray.title(count: items.count, editing: false))
-            .accessibilityValue(open ? "Shown" : "Hidden")
-            .accessibilityHint(open ? "Folds the queue" : "Shows each queued message")
-            .accessibilityIdentifier("chat-queue-toggle")
-            if open {
-                if items.filter({ conversation.canRunQueuedInParallel(id: $0.id) }).count > 1 {
-                    Button("Run all in parallel", systemImage: "arrow.triangle.branch") {
-                        Task { await conversation.runAllQueuedInParallel() }
-                    }
-                    .font(.footnote)
-                    .disabled(!conversation.parallelRequests.isEmpty || editing)
-                    .accessibilityIdentifier("chat-queue-run-all-parallel")
-                }
-                if let running = conversation.hubRunning, running.mine != true {
-                    Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
-                        .accessibilityIdentifier("chat-queue-running")
-                }
-                // Capped and scrolling: the conversation and the composer
-                // always keep their room.
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            if conversation.editingQueuedID == item.id {
-                                queuedEditor(item)
-                            } else {
-                                queuedRow(item, position: index + 1, of: items.count)
-                            }
-                        }
-                    }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { queueContentHeight = $0 }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(max(queueContentHeight, 1), boundedMaxHeight))
-            }
-        }
-        .padding(.horizontal, 14)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("chat-queue")
-    }
-
     private var parallelQueueTray: some View {
         DisclosureGroup(isExpanded: $parallelQueueOpen) {
             ScrollView {
@@ -1219,160 +1117,6 @@ struct ChatConversationView: View {
         case .interrupted: return "Stopped"
         case .notFound, .unsupported, .unreachable: return "Couldn't confirm stop"
         }
-    }
-
-    private func queuedRow(_ item: QueuedChatSubmission, position: Int, of total: Int) -> some View {
-        let canSendNow = conversation.canSendQueuedNow(id: item.id)
-        let sendNowLabel = conversation.isSending ? "Interrupt & send" : "Send now"
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Group {
-                    if item.sendNow == .requesting { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: item.sendNow == nil ? "clock" : "arrow.up.to.line") }
-                }
-                .font(.caption)
-                .foregroundStyle(Theme.live)
-                .accessibilityHidden(true)
-                Text(item.text)
-                    .font(.footnote)
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("Queued message \(position) of \(total): \(item.text)")
-                    .accessibilityIdentifier("chat-queued-text")
-                if !item.attachments.isEmpty {
-                    Text("\(item.attachments.count) img")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                }
-                Button {
-                    if conversation.beginEditingQueued(id: item.id) { queuedEditFocused = true }
-                } label: {
-                    Text("Edit").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                }
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(Theme.live)
-                .buttonStyle(.plain)
-                .disabled(conversation.editingQueuedID != nil || item.origin?.heldBy != nil || conversation.parallelRequests.contains(item.requestID))
-                .accessibilityLabel("Edit queued message")
-                .accessibilityIdentifier("chat-queued-edit")
-                Button {
-                    Task { await conversation.sendQueuedNow(id: item.id) }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.body)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(canSendNow ? Theme.live : Theme.muted)
-                .disabled(!canSendNow)
-                .accessibilityLabel(conversation.isSending ? "Interrupt reply and send this now" : "Send this next")
-                .accessibilityIdentifier("chat-queued-send-now")
-                .help(sendNowLabel)
-                Button {
-                    conversation.removeQueuedSubmission(id: item.id)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.body)
-                        .foregroundStyle(Theme.muted)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(item.origin?.heldBy != nil || conversation.parallelRequests.contains(item.requestID))
-                .accessibilityLabel("Remove queued message")
-                .accessibilityIdentifier("chat-queued-remove")
-            }
-            if let origin = item.origin {
-                // Where this message is on the hub's shared queue.
-                let notes = [
-                    origin.mine ? nil : "From \(origin.sourceName ?? "another device")",
-                    origin.heldBy.map { "Being edited on \($0)" },
-                    origin.pendingUpload && origin.error == nil
-                        ? (origin.uploadAttempted ? "Checking whether main got this; Edit opens once it answers" : "Not on main yet; sends when connected") : nil
-                ].compactMap { $0 }
-                if !notes.isEmpty {
-                    Text(notes.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .accessibilityIdentifier("chat-queued-origin")
-                }
-                if let error = origin.error {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(Theme.caution)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("chat-queued-error")
-                }
-            }
-            if conversation.canRunQueuedInParallel(id: item.id) || conversation.parallelRequests.contains(item.requestID) {
-                Button {
-                    Task { await conversation.runQueuedInParallel(id: item.id) }
-                } label: {
-                    Label(conversation.parallelRequests.contains(item.requestID) ? "Starting…" : "Run in parallel",
-                          systemImage: "arrow.triangle.branch")
-                        .font(.footnote)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.live)
-                .disabled(!conversation.canRunQueuedInParallel(id: item.id))
-                .accessibilityHint("Keeps the primary reply running.")
-                .accessibilityIdentifier("chat-queued-parallel")
-            }
-            if let state = item.sendNow {
-                Text(state.label)
-                    .font(.caption)
-                    .foregroundStyle(state.isError ? Theme.caution : Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("chat-queued-status")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.edge, lineWidth: 1))
-        // Each control stays its own element, so VoiceOver, Voice Control
-        // ("Tap Edit") and Full Keyboard Access reach every one.
-        .accessibilityElement(children: .contain)
-    }
-
-    // Inline editor. Return adds a line; only Save changes the message, and
-    // Save never sends it -- the queue continues by itself afterwards.
-    private func queuedEditor(_ item: QueuedChatSubmission) -> some View {
-        @Bindable var conversation = conversation
-        return VStack(alignment: .leading, spacing: 6) {
-            TextField("Queued message", text: $conversation.queuedEditDraft, axis: .vertical)
-                .font(Theme.Typography.caption)
-                .lineLimit(1...6)
-                .focused($queuedEditFocused)
-                .accessibilityLabel("Edit queued message")
-                .accessibilityIdentifier("chat-queued-edit-field")
-            HStack {
-                Text("The queue waits here until you save.")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                Spacer()
-                Button("Cancel", role: .cancel) {
-                    conversation.cancelQueuedEdit()
-                    queuedEditFocused = false
-                }
-                .font(.caption.weight(.semibold))
-                .keyboardShortcut(.cancelAction)
-                .accessibilityIdentifier("chat-queued-cancel")
-                Button("Save") {
-                    if conversation.saveQueuedEdit() { queuedEditFocused = false }
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.live)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(conversation.queuedEditDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && item.attachments.isEmpty)
-                .accessibilityHint("Saves the change. It does not send.")
-                .accessibilityIdentifier("chat-queued-save")
-            }
-        }
-        .padding(10)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.live.opacity(0.6), lineWidth: 1))
     }
 
     private var attachmentStrip: some View {

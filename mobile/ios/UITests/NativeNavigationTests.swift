@@ -629,25 +629,56 @@ final class NativeNavigationTests: XCTestCase {
         capture("supervisor-offline-once", app: app)
     }
 
-    func testALongQueueFoldsAndNeverHidesTheComposer() {
+    func testQueuePagesInOneRowWithoutHidingHistoryOrComposer() {
         let app = launch(["--ui-queue-chat"])
         tab(app, "Chat")
-        let toggle = app.buttons["chat-queue-toggle"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 15), "the queue has one header row")
-        XCTAssertTrue(toggle.label.hasPrefix("Queued ("), toggle.label)
-        XCTAssertEqual(toggle.value as? String, "Hidden", "a long queue starts folded")
-        XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
-        let composer = app.textFields["chat-composer"].firstMatch
-        XCTAssertTrue(composer.exists && composer.isHittable, "the composer stays reachable")
-        capture("queue-folded", app: app)
-        toggle.tap()
-        XCTAssertEqual(toggle.value as? String, "Shown")
-        XCTAssertTrue(app.staticTexts.matching(identifier: "chat-queued-text").firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(composer.isHittable, "open, the queue scrolls inside its cap; the composer stays reachable")
-        XCTAssertLessThan(element(app, "chat-queue").frame.height, app.windows.firstMatch.frame.height * 0.6)
-        capture("queue-open", app: app)
-        toggle.tap()
-        XCTAssertEqual(toggle.value as? String, "Hidden", "and folds again")
+        let previews = app.buttons.matching(identifier: "chat-queued-text")
+        let preview = previews.firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 15))
+        XCTAssertEqual(previews.count, 1)
+        XCTAssertTrue(preview.label.contains("1 of 4: Synthetic queued"), preview.label)
+        XCTAssertFalse(app.buttons["chat-queue-previous"].isEnabled)
+        let bar = element(app, "chat-queue")
+        let history = element(app, "chat-history")
+        let composer = element(app, "chat-composer")
+        let height = bar.frame.height
+        XCTAssertGreaterThanOrEqual(height, 44)
+        XCTAssertLessThanOrEqual(height, 56)
+        XCTAssertTrue(app.staticTexts["Earlier synthetic answer"].isHittable)
+        XCTAssertTrue(composer.isHittable)
+        capture("queue-first", app: app)
+
+        preview.swipeLeft()
+        XCTAssertTrue(preview.label.contains("2 of 4: Second synthetic"), preview.label)
+        XCTAssertEqual(bar.frame.height, height, accuracy: 1)
+        XCTAssertTrue(composer.isHittable)
+        preview.swipeRight()
+        XCTAssertTrue(preview.label.contains("1 of 4: Synthetic queued"), preview.label)
+        for _ in 1...3 { app.buttons["chat-queue-next"].tap() }
+        XCTAssertTrue(preview.label.contains("4 of 4: Fourth synthetic"), preview.label)
+        XCTAssertFalse(app.buttons["chat-queue-next"].isEnabled)
+        preview.swipeLeft()
+        XCTAssertTrue(preview.label.contains("4 of 4: Fourth synthetic"), preview.label)
+        app.buttons["chat-queue-previous"].tap()
+        XCTAssertTrue(preview.label.contains("3 of 4: Synthetic queued"), preview.label)
+        preview.tap()
+        let full = app.staticTexts["chat-queued-full-text"]
+        XCTAssertTrue(full.waitForExistence(timeout: 5))
+        XCTAssertTrue(full.label.hasSuffix("every text size."), full.label)
+        XCTAssertTrue(app.staticTexts["chat-queued-origin"].label.contains("G2"))
+        capture("queue-details", app: app)
+        app.navigationBars["Queued message"].buttons["Done"].tap()
+        XCTAssertTrue(full.waitForNonExistence(timeout: 5))
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        _ = app.wait(for: \.frame.width, toEqual: app.frame.height, timeout: 3)
+        XCTAssertTrue(preview.label.contains("3 of 4: Synthetic queued"), preview.label)
+        XCTAssertEqual(previews.count, 1)
+        XCTAssertLessThanOrEqual(bar.frame.height, 56)
+        XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23))
+        XCTAssertTrue(composer.isHittable)
+        print("Layout queue: \(app.frame), bar \(bar.frame), history \(history.frame), composer \(composer.frame)")
+        capture("queue-rotated", app: app)
     }
 
     func testQueuedMessagesEditInPlaceAndSendNowSaysWhatMainConfirmed() {
@@ -666,28 +697,44 @@ final class NativeNavigationTests: XCTestCase {
             composer.typeText(text)
             send.tap()
         }
-        let firstQueued = app.staticTexts.matching(identifier: "chat-queued-text").firstMatch
+        let firstQueued = app.buttons["chat-queued-text"]
         XCTAssertTrue(firstQueued.waitForExistence(timeout: 15))
         XCTAssertTrue(firstQueued.label.contains("Draft the update for Tuesday"), firstQueued.label)
         capture("queue-tray", app: app)
 
         // Edit in place: Save changes the text and keeps its position.
-        app.buttons.matching(identifier: "chat-queued-edit").firstMatch.tap()
+        firstQueued.tap()
+        app.buttons["chat-queued-edit"].tap()
         let field = app.textFields["chat-queued-edit-field"].exists ? app.textFields["chat-queued-edit-field"] : app.textViews["chat-queued-edit-field"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
         field.typeText(", make it Wednesday")
         capture("queue-editing", app: app)
         app.buttons["chat-queued-save"].tap()
-        XCTAssertTrue(app.staticTexts.matching(identifier: "chat-queued-text").firstMatch.label.contains("make it Wednesday"))
+        XCTAssertTrue(firstQueued.waitForExistence(timeout: 5))
+        XCTAssertTrue(firstQueued.label.contains("make it Wednesday"), firstQueued.label)
+        XCTAssertTrue(firstQueued.label.contains("1 of 2"), firstQueued.label)
 
         // Send now on the second message: it moves first, and the row says
         // main is stopping after the running tool, which won't be undone.
-        app.buttons.matching(identifier: "chat-queued-send-now").element(boundBy: 1).tap()
+        firstQueued.swipeLeft()
+        XCTAssertTrue(firstQueued.label.contains("2 of 2: Also invite Sam"), firstQueued.label)
+        firstQueued.tap()
+        app.buttons["chat-queued-send-now"].tap()
         let status = app.staticTexts.matching(identifier: "chat-queued-status").firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 10))
         XCTAssertTrue(status.label.contains("won't be undone"), status.label)
-        XCTAssertTrue(app.staticTexts.matching(identifier: "chat-queued-text").firstMatch.label.contains("Also invite Sam"))
         capture("queue-send-now-stopping", app: app)
+        app.navigationBars["Queued message"].buttons["Done"].tap()
+        XCTAssertTrue(status.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(firstQueued.label.contains("1 of 2: Also invite Sam"), firstQueued.label)
+        app.buttons["chat-queue-next"].tap()
+        XCTAssertTrue(firstQueued.label.contains("make it Wednesday"), firstQueued.label)
+        firstQueued.tap()
+        app.buttons["chat-queued-remove"].tap()
+        XCTAssertTrue(app.navigationBars["Queued message"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(firstQueued.label.contains("1 of 1: Also invite Sam"), firstQueued.label)
+        XCTAssertFalse(app.buttons["chat-queue-next"].exists)
     }
 
     func testShortBubblesStayCompactAndLongMarkdownWrapsWithoutClipping() {
