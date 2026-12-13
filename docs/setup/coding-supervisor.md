@@ -177,3 +177,13 @@ HTTP → pending approval → delivery → duplicate rejection, restart/timeout
 recovery, stale status, transcript rendering and bridge network boundaries.
 Real provider delivery must additionally be verified with an explicitly chosen
 disposable session; a passing fixture is not proof of live Claude/Codex control.
+
+## Worker-local Codex command callbacks
+
+Before restarting a coding worker, query `GET /coding/api/direct/command-callbacks` on that worker's own URL with its owner bearer token or signed-in dashboard cookie. On a paired worker, the older `/coding/api/direct/status` describes the main agent. The new route always reads the daemon you contacted; check `hostNodeId` and `scope: "local"` to confirm the source.
+
+The inventory contains approval and chat IDs, timestamps, and callback states. `live` means this daemon has a native command callback. `resolving` means a decision is already being delivered. `forwarded` means this daemon holds a proxy to another worker; the owning worker's inventory is the authority on whether its native callback remains live. `expired` means a saved Codex command card has no usable callback here. The `storedPending` count is historical bookkeeping and can include expired cards. Callback details contain no command text, prompts, or file paths. Worker callbacks with no saved card disappear when their turn ends or the daemon restarts.
+
+The coding approval API exposes `callbackState` on these command cards. Expired commands are excluded from the chat's pending approvals and can be read through `GET /coding/api/approvals?status=expired` on the daemon that owns the approval store.
+
+Authenticated `GET /health` exposes the same local counts and activity as `codingCommandCallbacks`, without individual rows. Treat `readyForRestart: true` as a point-in-time observation of coding activity, and recheck immediately before restarting. A missing section (older build) or `available: false` means readiness is unknown. Public `/health` remains a liveness probe. Reading either route does not approve commands, replay turns, or change the queue. Commands whose callback was lost need a new request and a fresh decision in the owning chat.

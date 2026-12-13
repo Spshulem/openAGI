@@ -43,7 +43,7 @@ import { runImport as runCodingImport, shouldAutoImportHistory } from "./coding/
 import { batchPaseoTakeover } from "./coding/takeover.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
-import { CodingApprovalStore } from "./coding/approvals.js";
+import { CodingApprovalStore, readStoredCodexCommandCallbacks } from "./coding/approvals.js";
 import { CodingWriteRouter } from "./coding/write-router.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
@@ -1316,7 +1316,39 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let codingImportCapability = null;
   let codingDirectCapability = null;
 
-  runtime.isBusyForRestart = () => Boolean(codingWriteRouter?.inFlightRequests?.size > 0);
+  const codingActivity = () => ({
+    managedTurns: codingDirectRunner?.activeTurns.size ?? 0,
+    workerTurns: codingDirectCapability?.activeTurnCount() ?? 0,
+    unconfirmedRemoteTurns: codingDirectRunner?.unconfirmedRemoteTurns.size ?? 0,
+    writeRequests: codingWriteRouter?.inFlightRequests?.size ?? 0,
+    queueDrains: codingChatQueue?.draining.size ?? 0,
+    approvalResolutions: codingApprovals?.inFlight.size ?? 0
+  });
+  runtime.isBusyForRestart = () => Object.values(codingActivity()).some(count => count > 0)
+    || (codingApprovals?.liveCodexCommands().length ?? 0) > 0;
+
+  const localCommandInventory = ({ includeCallbacks = false } = {}) => {
+    const scope = { scope: "local", hostNodeId: localIdentity.nodeId, observedAt: new Date().toISOString() };
+    const activity = codingActivity();
+    const counts = { live: 0, resolving: 0, forwarded: 0, expired: 0, storedPending: 0 };
+    let callbacks;
+    try {
+      const codingDir = codingStore?.dir ?? options.codingStoreOptions?.dir
+        ?? path.join(options.codingStoreOptions?.dataDir ?? dataDir, "coding");
+      const stored = codingApprovals?.commandCallbacks() ?? readStoredCodexCommandCallbacks(path.join(codingDir, "approvals"));
+      callbacks = [...stored, ...(codingDirectCapability?.commandCallbacks() ?? [])];
+    } catch {
+      return { ...scope, available: false, readyForRestart: false, activity, error: "command_inventory_unavailable" };
+    }
+    for (const callback of callbacks) {
+      counts[callback.state] += 1;
+      if (callback.storedStatus === "pending") counts.storedPending += 1;
+    }
+    const readyForRestart = counts.live === 0 && counts.resolving === 0 && counts.forwarded === 0
+      && Object.values(activity).every(count => count === 0);
+    return { ...scope, available: true, readyForRestart, activity, counts,
+      ...(includeCallbacks ? { callbacks } : {}) };
+  };
 
   const runFleetUpdate = async ({ action = "check", includeNodes = false, scheduleLocalRestart = false } = {}) => {
     const op = action === "apply" ? "apply" : "check";
@@ -1997,6 +2029,21 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
 
       if (method === "GET" && pathname === "/") return sendHtml(res, 200, renderApp(), extraCookies);
+      // Local owner diagnostics. This route is outside the main-data relay and
+      // intentionally accepts neither phone nor operational node credentials.
+      if (pathname === "/coding/api/direct/command-callbacks") {
+        res.setHeader("Cache-Control", "no-store");
+        if (!gatewayOwnerBearerAuthenticated && !gatewayCookieAuthenticated) {
+          res.setHeader("WWW-Authenticate", "Bearer");
+          return sendJson(res, 401, { error: "local_owner_auth_required" });
+        }
+        if (method !== "GET") {
+          res.setHeader("Allow", "GET");
+          return sendJson(res, 405, { error: "method_not_allowed" });
+        }
+        const inventory = localCommandInventory({ includeCallbacks: true });
+        return sendJson(res, inventory.available ? 200 : 503, inventory);
+      }
       // /health is a PUBLIC route (isPublicRoute in auth.js) and must stay one:
       // launchd, the Docker HEALTHCHECK and the setup wizard's post-restart
       // poll all need an answer before any credential exists. But it used to
@@ -2027,6 +2074,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "GET" && pathname === "/health") {
         const probe = { ok: true, firstRun: isFirstRun() };
         if (checkAuth(req, url, getAuthToken()).ok) probe.status = runtime.status();
+        if (gatewayOwnerBearerAuthenticated || gatewayCookieAuthenticated) {
+          res.setHeader("Cache-Control", "no-store");
+          probe.codingCommandCallbacks = localCommandInventory();
+        }
         return sendJson(res, 200, probe);
       }
       if (method === "GET" && pathname === "/getting-started") return sendJson(res, 200, getStartedStatus(runtime));

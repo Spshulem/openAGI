@@ -250,7 +250,9 @@ export class DirectRunnerManager {
   }
 
   async _bridgeApproval(chatId, provider, req, { signal = null, turnApprovalIds = null, isTerminated = () => false } = {}) {
-    if (!this.approvalStore || isTerminated() || signal?.aborted) {
+    const isCommand = provider === "codex" && req.kind === "command";
+    const isLive = () => !isTerminated() && !signal?.aborted && (!isCommand || req.isCallbackLive?.() !== false);
+    if (!this.approvalStore || !isLive() || (isCommand && req.approvalId && this.approvalStore.get?.(req.approvalId))) {
       return { decision: "deny", answer: null };
     }
     return new Promise((resolve) => {
@@ -276,8 +278,9 @@ export class DirectRunnerManager {
         options: req.options ?? ["approve", "deny"],
         ...(Array.isArray(req.questions) && req.questions.length > 0 ? { questions: req.questions } : {}),
         readOnlyExternal: false,
+        isCallbackLive: () => !settled && isLive(),
         onResolve: async ({ decision, answer }) => {
-          if (isTerminated() || signal?.aborted) {
+          if (!isLive()) {
             const err = new Error("Direct turn has already terminated; approval is no longer actionable.");
             err.code = "approval_turn_terminated";
             err.status = 409;
@@ -289,7 +292,7 @@ export class DirectRunnerManager {
       if (card?.approvalId && turnApprovalIds) {
         turnApprovalIds.add(card.approvalId);
       }
-      if (isTerminated() || signal?.aborted) {
+      if (!isLive()) {
         finish({ decision: "deny", answer: null });
       }
     });
@@ -504,6 +507,8 @@ export class DirectRunnerManager {
 
         for (const pending of poll?.pendingApprovals ?? []) {
           if (!pending?.approvalId || raisedApprovals.has(pending.approvalId)) continue;
+          const isCodexCommand = provider === "codex" && pending.kind === "command";
+          if (isCodexCommand && (poll.status !== "running" || aborted)) continue;
           raisedApprovals.add(pending.approvalId);
           if (this.approvalStore) {
             const raisedCard = this.approvalStore.raise({
@@ -518,6 +523,8 @@ export class DirectRunnerManager {
               options: pending.options ?? ["approve", "deny"],
               ...(Array.isArray(pending.questions) && pending.questions.length > 0 ? { questions: pending.questions } : {}),
               readOnlyExternal: false,
+              isCallbackLive: () => !isTerminated() && !signal?.aborted,
+              forwarded: true,
               onResolve: async ({ decision, answer }) => {
                 if (isTerminated() || signal?.aborted) {
                   const err = new Error("Direct turn has already terminated; approval is no longer actionable.");
@@ -525,12 +532,16 @@ export class DirectRunnerManager {
                   err.status = 409;
                   throw err;
                 }
-                await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "resolve_approval", {
+                const res = await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "resolve_approval", {
                   turnId,
                   approvalId: pending.approvalId,
                   decision,
                   answer
                 });
+                if (isCodexCommand && (res?.ok !== true || res.alreadyResolved === true)) {
+                  throw new DirectRunnerError("approval_handler_unavailable", 409,
+                    "The worker no longer has this Codex command callback.");
+                }
               }
             });
             if (raisedCard?.approvalId && turnApprovalIds) {
@@ -1015,7 +1026,27 @@ export function createCodingDirectCapability({
     return set.has(hostNodeId) || set.has("*");
   };
 
+  const isLiveWorkerCommand = (state, entry) => state.provider === "codex" && entry.payload.kind === "command"
+    && state.status === "running" && !state.controller.signal.aborted && entry.isCallbackLive?.() !== false;
+
   return {
+    activeTurnCount() {
+      let count = 0;
+      for (const state of remoteTurns.values()) if (state.status === "running") count += 1;
+      return count;
+    },
+    commandCallbacks() {
+      const rows = [];
+      for (const state of remoteTurns.values()) {
+        for (const entry of state.pendingApprovals.values()) {
+          if (!isLiveWorkerCommand(state, entry)) continue;
+          const { payload, createdAt } = entry;
+          rows.push({ approvalId: payload.approvalId, chatId: state.chatId ?? null, createdAt,
+            state: "live", source: "worker_turn" });
+        }
+      }
+      return rows;
+    },
     async health() {
       const allowed = isAllowed();
       return {
@@ -1108,6 +1139,7 @@ export function createCodingDirectCapability({
         const state = {
           turnId,
           chatId: payload.chatId,
+          provider: ["claude", "antigravity", "agy"].includes(providerNorm) ? providerNorm : "codex",
           controller,
           status: "running",
           nativeSessionId: payload.nativeSessionId ?? null,
@@ -1140,8 +1172,15 @@ export function createCodingDirectCapability({
             if (d?.delta) state.deltas.push(d.delta);
           },
           onApproval: (req) => new Promise((resolve) => {
+            if (state.provider === "codex" && req.kind === "command"
+              && (state.status !== "running" || controller.signal.aborted)) {
+              resolve({ decision: "deny", answer: null });
+              return;
+            }
             const approvalId = createCanonicalId("apr");
             state.pendingApprovals.set(approvalId, {
+              createdAt: new Date().toISOString(),
+              isCallbackLive: req.isCallbackLive,
               payload: {
                 approvalId,
                 kind: req.kind ?? "tool",
@@ -1182,7 +1221,9 @@ export function createCodingDirectCapability({
         const cursor = Math.max(0, Number(payload.deltaCursor ?? 0) || 0);
         const deltas = state.deltas.slice(cursor);
         const nextDeltaCursor = cursor + deltas.length;
-        const pendingApprovals = [...state.pendingApprovals.values()].map((e) => e.payload);
+        const pendingApprovals = [...state.pendingApprovals.values()]
+          .filter(entry => state.provider !== "codex" || entry.payload.kind !== "command" || isLiveWorkerCommand(state, entry))
+          .map(entry => entry.payload);
         const response = {
           turnId: state.turnId,
           status: state.status,
@@ -1205,6 +1246,10 @@ export function createCodingDirectCapability({
         if (!state) return { ok: false, error: "turn_not_found" };
         const entry = state.pendingApprovals.get(String(payload.approvalId ?? ""));
         if (!entry) return { ok: true, alreadyResolved: true };
+        if (state.provider === "codex" && entry.payload.kind === "command"
+          && !isLiveWorkerCommand(state, entry)) {
+          return { ok: false, error: "approval_handler_unavailable" };
+        }
         state.pendingApprovals.delete(String(payload.approvalId ?? ""));
         entry.resolve({ decision: payload.decision ?? "deny", answer: payload.answer ?? null });
         return { ok: true };

@@ -214,7 +214,7 @@ export function createCodingRoute({
           if (method !== "GET") return fail(405, "Use GET.");
           const chatId = url?.searchParams?.get("chatId") || null;
           const status = url?.searchParams?.get("status") || null;
-          return ok({ approvals: approvalStore.list({ chatId, status }) });
+          return ok({ approvals: approvalStore.list({ chatId, status, projectCommandCallbacks: true }) });
         }
         if (parts.length === 3 && parts[2] === "resolve") {
           if (method !== "POST") return fail(405, "Use POST.");
@@ -349,7 +349,7 @@ export function createCodingRoute({
             workspace,
             lease: leaseManager?.get?.(chatId) ?? null,
             queue: chatQueue?.list?.(chatId) ?? [],
-            approvals: approvalStore?.list?.({ chatId, status: "pending" }) ?? []
+            approvals: approvalStore?.list?.({ chatId, status: "pending", projectCommandCallbacks: true }) ?? []
           });
         }
 
