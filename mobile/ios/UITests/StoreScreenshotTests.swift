@@ -127,8 +127,31 @@ final class StoreScreenshotTests: XCTestCase {
         }
 
         // 04: Unified Coding Workspace / Search across Claude Code, Codex, Paseo, Antigravity
-        let searchButton = app.buttons["open-mobile-search"].firstMatch
-        XCTAssertTrue(searchButton.waitForExistence(timeout: 10), "Missing Search toolbar button")
+        // Search is in More on compact widths and on the toolbar on iPad.
+        // Wait for the Requests dismissal before testing toolbar visibility.
+        XCTAssertTrue(element("owner-requests-sheet", app: app).waitForNonExistence(timeout: 10),
+                      "Requests did not close")
+        var searchButton = element("open-mobile-search", app: app)
+        if !searchButton.waitForExistence(timeout: 2) || !searchButton.isHittable {
+            // On Duo the system may collapse the entire primary toolbar,
+            // including the app's own Supervisor options menu, into More.
+            let overflow = app.buttons["BottomOverflowBarButtonItem"].firstMatch
+            var options = element("supervisor-options-menu", app: app)
+            if !(options.exists && options.isHittable) && overflow.waitForExistence(timeout: 3) {
+                overflow.tap()
+                if !options.waitForExistence(timeout: 2) {
+                    options = app.buttons["Supervisor options"].firstMatch
+                }
+            }
+            if !searchButton.exists && options.exists && options.isHittable {
+                options.tap()
+            }
+            if !searchButton.waitForExistence(timeout: 3) {
+                searchButton = app.buttons["Search"].firstMatch
+            }
+        }
+        XCTAssertTrue(searchButton.waitForExistence(timeout: 10), "Missing Supervisor Search action")
+        XCTAssertTrue(searchButton.isHittable, "Supervisor Search action is not reachable")
         searchButton.tap()
         let searchSheet = element("mobile-search-sheet", app: app)
         XCTAssertTrue(searchSheet.waitForExistence(timeout: 10), "Mobile Search sheet did not appear")
