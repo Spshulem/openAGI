@@ -2313,14 +2313,36 @@ export class RequestsLedgerStore {
       if (/\b(?:password|passcode|verification code|one.time code|private key|api key)\s*(?:is|:|=)/i.test(messageText(msg))) continue;
       sources.add(msg.id);
       pending.push(msg);
-      if (msg.metadata.replyToMessageId) parents.add(msg.metadata.replyToMessageId);
+      const replyTo = msg.metadata.replyToMessageId ?? msg.replyToMessageId;
+      if (replyTo) parents.add(replyTo);
     }
     if (!pending.length) return 0;
-    // Preserve the same ordering, retry grouping and correction semantics as
-    // live intake. Include a retained parent only for an explicit reply.
+    // AgentHost captures one turn at a time, often without a reply id.
+    // Pick the preceding owner scope BEFORE filtering out closed or held
+    // work: a correction must not jump past it to an older open request.
+    const adjacent = new Set();
+    for (const msg of pending) {
+      if (msg.metadata.replyToMessageId || msg.replyToMessageId
+        || !SCOPE_CORRECTION_RE.test(stripReplyingToPrefix(messageText(msg)).text)) continue;
+      const at = toMs(messageTimestampIso(msg));
+      if (at === null) continue;
+      let latest = -Infinity;
+      let prior = null;
+      for (const row of Object.values(captured)) {
+        const ts = toMs(row.scopeUpdatedAt ?? row.createdAt);
+        if (ts === null || ts < latest || ts > at || at - ts > CONSOLIDATE_BURST_SHORT_MS) continue;
+        prior = ts === latest ? null : row;
+        latest = ts;
+      }
+      if (prior && !pending.some(other => {
+        const ts = toMs(messageTimestampIso(other));
+        return other !== msg && ts !== null && latest <= ts && ts <= at;
+      })) adjacent.add(prior.id);
+    }
     const related = Object.fromEntries(Object.entries(captured).filter(([, row]) =>
       !row.ownerDirective && row.stage !== "done" && !overrides[row.id]
-        && (parents.has(row.rootMessageId) || parents.has(row.messageId))));
+        && (adjacent.has(row.id) || parents.has(row.rootMessageId) || parents.has(row.messageId)
+          || row.turns?.some(turn => parents.has(turn.messageId)))));
     const missing = [];
     buildOwnerRequestsLedger({
       messages: pending, captured: related, now, ownerDirective, windowDays: 30,
