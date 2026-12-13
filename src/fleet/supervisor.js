@@ -35,7 +35,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, resolveCanonicalCardProject } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -1983,6 +1983,8 @@ export class FleetSupervisor {
     // (e.g. `spshulem/ai-seo#376` when title explicitly says `bb-website #376`)
     // never overrides the explicitly named repository.
     const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos });
+    // Existing cards can have persisted a PR inferred from an appended note.
+    if (prOnlyInRecoveryContext(question, question.prRef ?? knownThread?.prRefs?.[0])) return explicitDirect;
     if (question.prRef && parsePrRef(question.prRef)) {
       if (hasConflictingNamedRepoPr(question, question.prRef)) {
         return explicitDirect ?? null;
@@ -3931,7 +3933,7 @@ export class FleetSupervisor {
       // 2. Auto-reap open ready / agent-ask / stuck questions whose linked PR
       //    is already MERGED or CLOSED in livePrs or terminalPrs.
       if (q.kind === "ready" || q.kind === "agent-ask" || q.kind === "stuck") {
-        const ref = this.inferQuestionPrRef(q, known) || q.prRef || null;
+        const ref = this.inferQuestionPrRef(q, known);
         const settled = ref ? settledPrs.get(String(ref).trim().toLowerCase()) : null;
         if (settled && !hasFollowupChoice(q)) {
           let keepPostMerge = false;
