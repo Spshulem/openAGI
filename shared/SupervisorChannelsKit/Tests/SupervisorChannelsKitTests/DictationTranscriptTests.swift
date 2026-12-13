@@ -1,5 +1,5 @@
 import XCTest
-@testable import OpenAGI
+@testable import SupervisorChannelsKit
 
 // The owner's report: dictate, pause about a second, keep talking. iOS
 // finalizes the first segment and starts a fresh transcript for the next one;
@@ -188,24 +188,4 @@ final class DictationTranscriptTests: XCTestCase {
         XCTAssertEqual(t.receive("No.", isFinal: false), "No. No.")
     }
 
-    func testOnlyAStoppedMicrophoneOrRepeatedImmediateFailuresEndDictation() {
-        let silence = ChatDictation.failureEndsDictation(listenedFor: 8, quickFailures: 2, microphoneRunning: true)
-        XCTAssertFalse(silence.ends, "a failure after a long silence keeps listening")
-        XCTAssertEqual(silence.quickFailures, 0, "and clears earlier immediate failures")
-        var count = 0
-        for attempt in 1...ChatDictation.quickFailureLimit {
-            let decision = ChatDictation.failureEndsDictation(listenedFor: 0.2, quickFailures: count, microphoneRunning: true)
-            count = decision.quickFailures
-            XCTAssertEqual(decision.ends, attempt == ChatDictation.quickFailureLimit, "attempt \(attempt)")
-        }
-        XCTAssertTrue(ChatDictation.failureEndsDictation(listenedFor: 8, quickFailures: 0, microphoneRunning: false).ends,
-                      "a stopped microphone ends dictation")
-    }
-
-
-
-    func testImmediateFailuresWaitLongerBeforeTheNextTry() {
-        XCTAssertEqual(ChatDictation.retryDelay(afterQuickFailures: 1), 250)
-        XCTAssertEqual(ChatDictation.retryDelay(afterQuickFailures: 2), 500)
-    }
 }

@@ -1021,15 +1021,16 @@ struct ChatConversationView: View {
 
     private var dictationButton: some View {
         Button {
-            if dictation.isListening || dictation.isStarting { dictation.stop() }
+            if dictation.isListening || dictation.isStarting { dictation.finish() }
             else {
                 composerFocused = false
                 stopVoice()
-                Task { await dictation.start(draft: conversation.draft) { text in conversation.draft = text } }
+                Task { await dictation.start(draft: conversation.draft, currentDraft: { conversation.draft }) { text in conversation.draft = text } }
             }
         } label: { composerIcon(dictation.isListening ? "stop.fill" : "mic") }
         .accessibilityLabel(dictation.isListening || dictation.isStarting ? "Stop dictation" : "Dictate message")
-        .accessibilityValue(dictation.isListening ? "Listening" : "")
+        .disabled(dictation.isFinishing)
+        .accessibilityValue(dictation.isFinishing ? "Finishing" : dictation.isListening ? "Listening" : "")
         .accessibilityHint("Dictation appears in the message field. Review it before sending.")
         .accessibilityIdentifier("chat-dictation")
     }

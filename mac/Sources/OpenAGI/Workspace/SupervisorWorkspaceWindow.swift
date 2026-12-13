@@ -6482,13 +6482,13 @@ struct SupervisorWorkspaceView: View {
           .help("Reload thread transcript")
         }
 
-        let isDictatingHere = dictation.isListening && dictation.activeSlotKey == slotKey
+        let isDictatingHere = dictation.activeSlotKey == slotKey
         Button {
-          dictation.toggle(slotKey: slotKey, currentText: threadReplyText[slotKey] ?? "") { updated in
+          dictation.toggle(slotKey: slotKey, currentText: { threadReplyText[slotKey] ?? "" }) { updated in
             threadReplyText[slotKey] = updated
           }
         } label: {
-          Image(systemName: isDictatingHere ? "mic.fill" : "mic")
+          Image(systemName: isDictatingHere ? "stop.fill" : "mic")
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(isDictatingHere ? WorkspaceTheme.alert : WorkspaceTheme.muted)
             .frame(width: 24, height: 24)
@@ -6498,10 +6498,11 @@ struct SupervisorWorkspaceView: View {
             )
         }
         .buttonStyle(.plain)
-        .help(isDictatingHere ? "Stop dictation" : "Dictate message")
+        .disabled(isDictatingHere && dictation.isFinishing)
+        .help(isDictatingHere ? (dictation.isFinishing ? "Finishing dictation…" : "Stop dictation") : "Dictate message")
+        .accessibilityLabel(isDictatingHere ? "Stop dictation" : "Dictate message")
 
         Button {
-          if isDictatingHere { dictation.stop() }
           sendDirectReply(slotKey: slotKey, onSubmitReply: onSubmitReply)
         } label: {
           if isBusy && !hasTextOrPhoto {
@@ -6548,6 +6549,7 @@ struct SupervisorWorkspaceView: View {
     slotKey: String,
     onSubmitReply: @escaping (String, [[String: Any]]) async -> FleetNote
   ) {
+    if dictation.activeSlotKey == slotKey { dictation.stop() }
     var rawText = threadReplyText[slotKey] ?? ""
     var imgs = threadReplyImages[slotKey] ?? []
     let extracted = WorkspaceImageAttachment.extractInlineLocalImages(from: rawText, limit: max(0, WorkspaceImageAttachment.maxAttachments - imgs.count))
@@ -8458,16 +8460,16 @@ struct SupervisorWorkspaceView: View {
         .help(inlineChatOpen ? "Minimize Supervisor chat drawer" : "Show Supervisor chat history")
       }
 
-      let isDictatingSupervisor = dictation.isListening && dictation.activeSlotKey == "supervisor-composer"
+      let isDictatingSupervisor = dictation.activeSlotKey == "supervisor-composer"
       Button {
         if !isDictatingSupervisor && SupervisorOnCall.shared.enabled && !SupervisorOnCall.shared.muted {
           SupervisorOnCall.shared.pause("Paused while dictating to chat.")
         }
-        dictation.toggle(slotKey: "supervisor-composer", currentText: composerText) { updated in
+        dictation.toggle(slotKey: "supervisor-composer", currentText: { composerText }) { updated in
           composerText = updated
         }
       } label: {
-        Image(systemName: isDictatingSupervisor ? "mic.fill" : "mic")
+        Image(systemName: isDictatingSupervisor ? "stop.fill" : "mic")
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(isDictatingSupervisor ? WorkspaceTheme.alert : appearance.inkSecondary)
           .frame(width: 30, height: 30)
@@ -8478,11 +8480,12 @@ struct SupervisorWorkspaceView: View {
           .contentShape(Circle())
       }
       .buttonStyle(.plain)
-      .help(isDictatingSupervisor ? "Stop voice dictation" : "Dictate straight to Supervisor")
+      .disabled(isDictatingSupervisor && dictation.isFinishing)
+      .help(isDictatingSupervisor ? (dictation.isFinishing ? "Finishing dictation…" : "Stop dictation") : "Dictate straight to Supervisor")
       .accessibilityLabel(isDictatingSupervisor ? "Stop dictation" : "Dictate message")
 
       SupervisorOnCallComposerButton {
-        if dictation.isListening { dictation.stop() }
+        if dictation.activeSlotKey != nil { dictation.stop() }
       }
 
       Button {
@@ -8975,7 +8978,7 @@ struct SupervisorWorkspaceView: View {
   /// `override`: the one-message choice against the "while a reply is
   /// running" preference ("Send anyway" / "Queue instead"; also ⌥↩).
   private func sendFromWorkspace(override: BusySendBehavior? = nil) {
-    if dictation.isListening && dictation.activeSlotKey == "supervisor-composer" {
+    if dictation.activeSlotKey == "supervisor-composer" {
       dictation.stop()
     }
     var rawDraft = composerText
