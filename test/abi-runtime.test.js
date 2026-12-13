@@ -292,6 +292,15 @@ test("budget guard throws when daily limit exceeded", () => {
   assert.throws(() => guard.check(), /Daily budget reached/);
 });
 
+test("autopilot can still use the Codex subscription after API budget exhaustion", async () => {
+  const runtime = createDefaultRuntime();
+  runtime.budget.check = () => { throw new Error("Daily budget reached"); };
+  runtime.agentHost = { modelProvider: { name: "codex-cli" }, handleMessage: async () => ({ reply: "done" }) };
+  assert.equal((await runtime.runAutopilot({ id: "subscription" })).reply, "done");
+  runtime.agentHost.modelProvider = { name: "openai" };
+  assert.equal((await runtime.runAutopilot({ id: "metered" })).skipped, true);
+});
+
 test("autopilot task type fires through agent host", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-autopilot-"));
   // Isolate the budget store to this temp dir — otherwise it shares the real

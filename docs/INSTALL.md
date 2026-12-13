@@ -123,6 +123,19 @@ message and requires a model answer before handing off to chat.
   on this computer, as the user OpenAGI runs as, then verify. No API key is
   needed. If you chose one with `openagi provider use`, it is preselected
   here, and verifying also saves your dashboard login.
+  For paired devices, sign in on the **main hub**. For Codex, check that
+  `codex login status` reports ChatGPT, then select Codex and test the model.
+  Codex subscription turns use the built-in OpenAI provider and ignore custom
+  CLI routing. Codex and ChatGPT plan selections default to no API fallback.
+  Set `OPENAGI_FALLBACK_PROVIDERS=none` on the hub to disable any previously
+  configured fallback list. The API spend ledger is separate from plan usage.
+  For native coding chats set `OPENAGI_DIRECT_CODEX_CHATGPT_ONLY=1` on each
+  execution host and sign in there as well. This checks the Codex app-server
+  account before sending a prompt, pins Codex to ChatGPT and disables automatic
+  proxy failover. Existing non-Codex conversations require an explicit handoff.
+  For paired clients, `/budget` reports the API cap as `apiBudgetExceeded`.
+  The legacy chat warning field `exceeded` stays false for subscription chat
+  (`appliesToChat: false`). The API cap still applies to paid requests.
 - **Ollama / LM Studio:** start the server, enter its URL ending in `/v1`, and
   the exact installed model name. Ollama defaults to
   `http://localhost:11434/v1`; for example, run `ollama pull llama3.2` and enter

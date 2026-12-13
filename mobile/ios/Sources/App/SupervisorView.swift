@@ -31,6 +31,7 @@ struct SupervisorView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var navPath = NavigationPath()
+    @State private var completedDecisionID: String?
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
@@ -126,7 +127,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, search, requests
+        case board, sessions, preferences, budget, conversations, codingWorkspace, importHistory, hosts, schedules, morningBrief, search, requests
         var id: String { rawValue }
     }
 
@@ -137,6 +138,8 @@ struct SupervisorView: View {
     /// "Review N questions" reached the shared action path: the walkthrough
     /// opens here instead of the action being sent.
     @State private var reviewItemsStart: QuestionWalkthroughStart?
+    @State private var reviewDraftsVersion = 0
+    @State private var deckAnswerRequest: NeedsYouAnswerComposerRequest?
     @State private var activeSheet: SupervisorSheet?
     @State private var budgetStatus: BudgetStatus?
     @State private var budgetBusy = false
@@ -498,6 +501,7 @@ struct SupervisorView: View {
                     card: card,
                     isBusy: inFlightCardIDs.contains(route.cardID),
                     showsTitle: true,
+                    actionCompleted: completedDecisionID == route.cardID,
                     onAct: { target, action in handleOrConfirmCardAction(target, action: action) },
                     onReplyInChat: { target in
                         focusCard(target.id)
@@ -741,6 +745,11 @@ struct SupervisorView: View {
                 ServerDiscoverySheet(server: model.credentials.server) { _ in
                     activeSheet = nil
                 }
+            case .morningBrief:
+                NavigationStack {
+                    MorningBriefSheet(client: model.client)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
+                }
             case .schedules:
                 NavigationStack {
                     ScheduledJobsView()
@@ -822,7 +831,20 @@ struct SupervisorView: View {
         } message: { _ in
             Text("It leaves Needs You for good and no answer is sent. Later brings it back in a few hours instead.")
         }
-        .sheet(item: $reviewItemsStart) { start in
+        // The keyboard can move the deck into a scrolling accessory on Duo.
+        // Keep both editors on the stable parent so that doesn't dismiss them.
+        .sheet(item: $deckAnswerRequest) { request in
+            NeedsYouAnswerComposerSheet(
+                request: request,
+                isBusy: (busyCardID ?? busyQuestionID) == request.card.id,
+                onSend: { answer in
+                    deckAnswerRequest = nil
+                    handleOrConfirmCardAction(request.card, action: SupervisorCardAction(op: "reply", label: answer, value: answer))
+                },
+                onCancel: { deckAnswerRequest = nil }
+            )
+        }
+        .sheet(item: $reviewItemsStart, onDismiss: { reviewDraftsVersion += 1 }) { start in
             QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID,
                                      liveItems: (cards + updateCards).first { $0.id == start.card.id }?.questionItems)
         }
@@ -851,9 +873,12 @@ struct SupervisorView: View {
                 scrollToMessageID: selectedMessage ?? externalScrollToMessageID,
                 placeholder: focusedPlaceholder,
                 emptyDetail: "One OpenAGI supervisor across your coding agents. Review decisions, route a bug, or ask about any repo.",
-                topAccessory: { focused in AnyView(topBannerStack(composerFocused: focused)) },
+                topAccessory: { focused, pane in
+                    AnyView(topBannerStack(composerFocused: focused, shortAndWide: pane.width >= 580 && pane.height < 460))
+                },
                 hostShowsUnreachable: activeBanners.contains(.unreachable),
-                composerAccessory: { focused in AnyView(deckAccessory(composerFocused: focused)) },
+                composerAccessory: { focused, pulse in AnyView(deckAccessory(composerFocused: focused, pulse: pulse)) },
+                composerSettings: AnyView(supervisorComposerSettings),
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
                     onExternalScrollConsumed()
@@ -1420,6 +1445,8 @@ struct SupervisorView: View {
             }
             .accessibilityIdentifier("supervisor-hosts-button")
 
+            Button("Morning Brief", systemImage: "sunrise") { activeSheet = .morningBrief }
+                .accessibilityIdentifier("supervisor-morning-brief-button")
             Button("Schedules", systemImage: "calendar.badge.clock") {
                 activeSheet = .schedules
             }
@@ -1533,7 +1560,7 @@ struct SupervisorView: View {
         var list: [TopBanner] = []
         let unreachable = loadError.map { state == nil || SupervisorFormat.isUnavailable($0) } ?? false
         if unreachable { list.append(.unreachable) }
-        if budgetStatus?.isExceeded == true { list.append(.budget) }
+        if budgetStatus?.isExceeded == true, modelSettings?.active.usesCodexPlan != true { list.append(.budget) }
         if let statusNote { list.append(statusNote.isAlert ? .statusAlert : .statusNote) }
         if !unreachable, let state {
             if SupervisorFormat.warning(state) != nil { list.append(.warning) }
@@ -1565,8 +1592,12 @@ struct SupervisorView: View {
     }
 
     @ViewBuilder
-    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false, shortAndWide: Bool = false) -> some View {
+        // On a short landscape or tabletop pane, put routine status beside
+        // the channels. Urgent banners and expanded details keep the full width.
+        let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
+        let sharedRail = shortAndWide && showsHorizontalChannelRail && !showsAllBanners && activeBanners.first == .autonomy
+        VStack(alignment: .leading, spacing: showsAllBanners ? 6 : 0) {
             if !composerFocused, !compactForNeedsYou, showsBanner(.catchUp), let catchUp, !catchUp.isEmpty, catchUp.seenToken.at != dismissedCatchUpAt {
                 HStack(spacing: 6) {
                     Button { showingCatchUp = true } label: {
@@ -1611,7 +1642,7 @@ struct SupervisorView: View {
                     }
                 }
             }
-            if showsBanner(.budget), let budget = budgetStatus, budget.isExceeded {
+            if showsBanner(.budget), modelSettings?.active.usesCodexPlan != true, let budget = budgetStatus, budget.isExceeded {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Image(systemName: "dollarsign.circle.fill")
@@ -1717,7 +1748,7 @@ struct SupervisorView: View {
                         .padding(.horizontal, Theme.gutter)
                         .padding(.top, 6)
                 }
-                if !composerFocused, !compactForNeedsYou, showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
+                if !composerFocused, !compactForNeedsYou, !sharedRail, showsBanner(.autonomy), let autonomyLine = SupervisorFormat.autonomyLine(state.autonomy) {
                     autonomyBanner(line: autonomyLine, autonomy: state.autonomy)
                 }
                 if !composerFocused, !compactForNeedsYou, showsBanner(.catchUpSummary), let catchUp = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1766,34 +1797,25 @@ struct SupervisorView: View {
                 .padding(.horizontal, Theme.gutter)
                 .padding(.vertical, 4)
             }
-            if !composerFocused, !compactForNeedsYou, activeBanners.count > 1 {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(showsAllBanners ? "Show less" : "\(activeBanners.count - 1) more · Details")
-                        Image(systemName: showsAllBanners ? "chevron.up" : "chevron.down")
-                    }
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
-                    .frame(minHeight: 28)
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, Theme.gutter)
-                .accessibilityIdentifier("supervisor-banner-details")
+            if !composerFocused, !compactForNeedsYou, activeBanners.count > 1,
+               showsAllBanners || activeBanners.first != .autonomy {
+                bannerDetailsButton.padding(.horizontal, Theme.gutter)
             }
             // On regular-width iPad split views, the Workspace sidebar already shows all
             // channels and projects, so hide the duplicate horizontal chip rail to keep
             // the Supervisor chat uncluttered.
-            let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
             if !composerFocused, showsHorizontalChannelRail, (state != nil || modelSettings != nil) {
                 VStack(alignment: .leading, spacing: 4) {
                     SafeAreaChipRow {
+                    if sharedRail, let line = SupervisorFormat.autonomyLine(state?.autonomy) {
+                        autonomyBanner(line: line, autonomy: state?.autonomy).frame(width: 348)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             if let checkLabel = SupervisorQuietCheckFormatter.badge(nextCheckDate: state?.nextTickAt) {
-                                BoardQuietCheckPill(label: checkLabel)
+                                BoardQuietCheckPill(label: checkLabel.replacingOccurrences(of: "Next quiet check in ", with: ""))
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(checkLabel)
                             }
 
                             let isGeneral = model.workspaceChannel == .general
@@ -1953,15 +1975,14 @@ struct SupervisorView: View {
         }
     }
 
-    @ViewBuilder
     private var modelActiveLabel: String {
         if isSwitchingModel { return "Switching…" }
-            switch modelSettings?.active.provider {
-            case "claude-cli": return "Claude CLI"
-            case "codex-cli": return "Codex CLI"
-            case "chatgpt": return "ChatGPT Plan"
-            case "anthropic": return modelSettings?.active.model ?? "Claude"
-            case "openai": return modelSettings?.active.model ?? "OpenAI"
+        switch modelSettings?.active.provider {
+        case "claude-cli": return "Claude CLI"
+        case "codex-cli": return modelSettings?.providers.codexCli?.available == true ? "Codex plan" : "Codex · Sign in on hub"
+        case "chatgpt": return "ChatGPT plan"
+        case "anthropic": return "Claude API"
+        case "openai": return "OpenAI API"
         default: return modelSettings?.active.model ?? "Model"
         }
     }
@@ -1978,9 +1999,9 @@ struct SupervisorView: View {
             }
             if modelSettings?.providers.codexCli?.available == true {
                 Button {
-                    Task { await selectModelPreference(preference: "codex-cli", codexCliModel: "gpt-6.2-sol") }
+                    Task { await selectModelPreference(preference: "codex-cli") }
                 } label: {
-                    modelMenuRow("Codex Account (Pass-Through)", selected: modelSettings?.active.provider == "codex-cli")
+                    modelMenuRow("Codex subscription", selected: modelSettings?.active.provider == "codex-cli")
                 }
             }
             if modelSettings?.providers.chatgpt?.signedIn == true {
@@ -2095,17 +2116,38 @@ struct SupervisorView: View {
         }
     }
 
+    private var bannerDetailsButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Text(showsAllBanners ? "Show less" : "\(activeBanners.count - 1) more")
+                Image(systemName: showsAllBanners ? "chevron.up" : "chevron.down")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Theme.muted)
+            .frame(minWidth: 44, minHeight: 44)
+            .fixedSize()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(showsAllBanners ? "Show less" : "Details: \(activeBanners.count - 1) more")
+        .accessibilityIdentifier("supervisor-banner-details")
+    }
+
     private func autonomyBanner(line: String, autonomy: SupervisorAutonomy?) -> some View {
         let latestVetoable = autonomy?.recentActions.first(where: { $0.canVeto && !$0.vetoed })
-        return HStack(spacing: 8) {
+        let inlineDetails = !showsAllBanners && activeBanners.count > 1
+        return HStack(spacing: 6) {
             Image(systemName: "bolt.fill")
                 .font(.caption)
                 .foregroundStyle(Theme.live)
-            Text(line)
-                .font(Theme.Typography.caption)
+            Text(inlineDetails ? "\(autonomy?.handledCount ?? 0) handled" : line)
+                .font(.caption)
                 .foregroundStyle(Theme.ink)
-                .lineLimit(1)
-            Spacer(minLength: 4)
+                .lineLimit(showsAllBanners ? nil : 1)
+                .accessibilityLabel(line)
+            Spacer(minLength: 0)
             if let latest = latestVetoable {
                 let sliceTitle = latest.sliceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
                 Button(sliceTitle?.isEmpty == false ? "Undo \(sliceTitle!)" : "Undo auto") {
@@ -2114,14 +2156,17 @@ struct SupervisorView: View {
                                                 vetoSlice: latest.slice, vetoActionID: latest.id)
                     }
                 }
-                .font(Theme.Typography.caption.weight(.semibold))
+                .font(.caption.weight(.semibold))
+                .lineLimit(inlineDetails ? 1 : 2)
+                .frame(minWidth: 44, minHeight: 44)
                 .foregroundStyle(Theme.alert)
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("supervisor-autonomy-veto")
             }
+            if inlineDetails { bannerDetailsButton }
         }
         .padding(.horizontal, Theme.gutter)
-        .padding(.vertical, 6)
+        .frame(minHeight: 36)
         .background(Theme.surface.opacity(0.85))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-autonomy-banner")
@@ -2130,8 +2175,9 @@ struct SupervisorView: View {
     // MARK: - Pinned Decision Card Deck Above Composer
 
     @ViewBuilder
-    private func deckAccessory(composerFocused: Bool) -> some View {
-        VStack(spacing: 6) {
+    private func deckAccessory(composerFocused: Bool, pulse: SupervisorChatPulseBar?) -> some View {
+        let collapsed = !composerFocused && !isDeckExpanded && currentCard != nil
+        VStack(spacing: 3) {
             if showingQuickTaskBar && !composerFocused {
                 quickTaskComposerBar
                     .padding(.horizontal, 12)
@@ -2142,6 +2188,8 @@ struct SupervisorView: View {
                 if isDeckExpanded {
                     SupervisorCardDeckView(
                         cards: displayedCards,
+                        draftsVersion: reviewDraftsVersion,
+                        onRequestAnswer: { deckAnswerRequest = $0 },
                         index: clampedCardIndex,
                         focusedCardID: conversation.focusedCardID,
                         busyCardID: busyCardID ?? busyQuestionID,
@@ -2177,11 +2225,12 @@ struct SupervisorView: View {
                     .padding(.horizontal, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
-                    collapsedDeckBar(card: card, count: displayedCards.count)
-                        .padding(.horizontal, 12)
+                    collapsedDeckBar(card: card, count: displayedCards.count, pulse: pulse)
+                        .padding(.horizontal, 8)
                 }
             }
-            HStack(spacing: 6) {
+            if !collapsed { pulse }
+            if recipient.kind != .general || droppedCardTitle != nil {
                 SupervisorRecipientLine(
                     recipient: recipient,
                     droppedTitle: droppedCardTitle,
@@ -2193,64 +2242,73 @@ struct SupervisorView: View {
                     onDismissDropped: { deckFocus.acknowledgeDropped() }
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                supervisorModelComposerPill
-                supervisorEffortComposerPill
-                supervisorDispatchModePill
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
+            if conversation.isReadOnly {
+                supervisorComposerSettings.frame(maxWidth: 280)
+            }
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
     }
 
-    private var supervisorModelComposerPill: some View {
-        Menu {
-            modelMenuItems
-        } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(modelActiveLabel)
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(Theme.ink)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 4)
-            .background(Theme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Model: \(modelActiveLabel)")
-        .accessibilityIdentifier("supervisor-composer-model-pill")
-    }
-
-    private var supervisorEffortComposerPill: some View {
-        let hasOverride = model.supervisorReasoningEffort?.effort != nil
-        return Menu {
-            reasoningEffortMenuItems
-        } label: {
-            HStack(spacing: 3.5) {
-                Text("🧠")
-                    .font(.system(size: 10.5))
-                Text(reasoningEffortActiveLabel)
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(hasOverride ? Theme.live : Theme.muted)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 4)
-            .background(Theme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(hasOverride ? Theme.live.opacity(0.45) : Theme.edge, lineWidth: Theme.hairlineWidth))
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Reasoning effort: \(reasoningEffortActiveLabel)")
-        .accessibilityIdentifier("supervisor-composer-effort-pill")
-    }
-
-    private var supervisorDispatchModePill: some View {
+    // Three independent menus share the existing composer controls. Below
+    // three hit targets (e.g. a narrow split pane) keep all three in one menu.
+    private var supervisorComposerSettings: some View {
         let isParallel = supervisorDispatchMode != "queue"
-        return Menu {
+        let mode = isParallel ? "Parallel" : "Queue"
+        let modelLabel = modelActiveLabel
+        let effort = reasoningEffortActiveLabel
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                Menu { modelMenuItems } label: {
+                    settingLabel(modelLabel, short: modelLabel == "Codex plan" ? "Codex" : nil, icon: "cpu")
+                }
+                .accessibilityLabel("Model: \(modelLabel)")
+                .accessibilityIdentifier("supervisor-composer-model-pill")
+                Divider().frame(height: 14)
+                Menu { reasoningEffortMenuItems } label: {
+                    settingLabel(effort, icon: "brain", active: model.supervisorReasoningEffort?.effort != nil)
+                }
+                .accessibilityLabel("Reasoning effort: \(effort)")
+                .accessibilityIdentifier("supervisor-composer-effort-pill")
+                Divider().frame(height: 14)
+                Menu { dispatchModeItems } label: {
+                    settingLabel(mode, short: mode, icon: isParallel ? "arrow.triangle.branch" : "clock", active: true)
+                }
+                .accessibilityLabel(isParallel ? "Dispatch mode: Parallel (default)" : "Dispatch mode: Queue")
+                .accessibilityIdentifier("supervisor-dispatch-mode")
+            }
+            .frame(minWidth: 134, idealWidth: 134, maxWidth: .infinity)
+            .background { Capsule().fill(Theme.surfaceFill).frame(height: 28) }
+            Menu {
+                Menu("Model: \(modelLabel)") { modelMenuItems }
+                Menu("Reasoning: \(effort)") { reasoningEffortMenuItems }
+                Menu("Dispatch: \(mode)") { dispatchModeItems }
+            } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(.rect)
+            }
+            .accessibilityLabel("Model: \(modelLabel), reasoning: \(effort), dispatch: \(mode)")
+            .accessibilityIdentifier("supervisor-composer-settings")
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func settingLabel(_ text: String, short: String? = nil, icon: String, active: Bool = false) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Text(text).fixedSize()
+            if let short { Text(short).dynamicTypeSize(...DynamicTypeSize.large).fixedSize() }
+            Image(systemName: icon).font(.footnote.weight(.semibold))
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(active ? Theme.live : Theme.ink)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+        .contentShape(.rect)
+    }
+
+    @ViewBuilder
+    private var dispatchModeItems: some View {
+        let isParallel = supervisorDispatchMode != "queue"
+        Group {
             Button {
                 supervisorDispatchMode = "parallel"
                 BusySendBehavior.sendNow.store()
@@ -2271,82 +2329,68 @@ struct SupervisorView: View {
                     Text("Queue")
                 }
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isParallel ? "arrow.triangle.branch" : "clock")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(isParallel ? "Parallel" : "Queue")
-                    .font(.caption2.weight(.semibold))
-            }
-            .foregroundStyle(isParallel ? Theme.live : Theme.muted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Theme.surfaceFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
         }
-        .accessibilityLabel(isParallel ? "Dispatch mode: Parallel (default)" : "Dispatch mode: Queue")
-        .accessibilityIdentifier("supervisor-dispatch-mode")
     }
 
-    private func collapsedDeckBar(card: SupervisorCard, count: Int) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(card.risky || card.kind == "ci_failed" ? Theme.caution : Theme.live)
-                .frame(width: 8, height: 8)
-            Text("\(count) waiting")
-                .font(Theme.Typography.caption.weight(.bold))
-                .foregroundStyle(Theme.ink)
-                .fixedSize()
-            VStack(alignment: .leading, spacing: 1) {
-                Text(card.decisionHeadline ?? card.headline)
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
-                if let fact = card.decisionFact?.trimmingCharacters(in: .whitespacesAndNewlines), !fact.isEmpty {
-                    Text(fact)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                }
-                if !card.remainingItemIds.isEmpty {
-                    Text("More owner questions remain")
-                        .font(.caption)
-                        .foregroundStyle(Theme.live)
-                        .lineLimit(1)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer(minLength: 4)
+    private func collapsedDeckBar(card: SupervisorCard, count: Int, pulse: SupervisorChatPulseBar?) -> some View {
+        let headline = card.decisionHeadline ?? card.headline
+        return HStack(spacing: 4) {
             Button {
                 withAnimation(.spring(duration: 0.22)) {
                     isDeckExpanded = true
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Text("Review")
-                    Image(systemName: "chevron.up")
-                        .font(.caption.weight(.semibold))
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(card.risky || card.kind == "ci_failed" ? Theme.caution : Theme.live)
+                        .frame(width: 7, height: 7)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Text("\(count) waiting").fixedSize()
+                            Text(headline).foregroundStyle(Theme.muted).lineLimit(1)
+                                .frame(minWidth: 96, idealWidth: 96, maxWidth: .infinity, alignment: .leading)
+                        }
+                        Text("\(count) waiting").fixedSize()
+                        Text("\(count) waiting").dynamicTypeSize(...DynamicTypeSize.large).fixedSize()
+                        Text("\(count)").monospacedDigit()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 3) {
+                        Text("Review")
+                        Image(systemName: "chevron.up").font(.caption2.bold())
+                    }
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .background(Theme.ink, in: Capsule())
+                    .fixedSize()
                 }
-                .font(Theme.Typography.caption.weight(.semibold))
-                .foregroundStyle(Color(uiColor: .systemBackground))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Theme.ink, in: Capsule())
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+                .frame(minHeight: 44)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Review \(count) waiting decisions. \(headline)")
+            .accessibilityHint(card.decisionFact ?? "Show decision details")
             .accessibilityIdentifier("supervisor-expand-deck")
 
             if count > 1 {
-                Button("All") {
+                Button {
                     model.workspaceChannel = .needsYou
+                } label: {
+                    Text("All").frame(minWidth: 44, minHeight: 44).contentShape(.rect)
                 }
-                .font(Theme.Typography.caption.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.live)
                 .buttonStyle(.plain)
+                .accessibilityLabel("All decisions")
+                .accessibilityIdentifier("supervisor-all-decisions")
             }
+            if let pulse { pulse.compact }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .padding(.leading, 11)
+        .padding(.trailing, 6)
         .frame(maxWidth: 720)
         .background(Theme.surface, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
@@ -2645,10 +2689,15 @@ struct SupervisorView: View {
             codexCliModel: codexCliModel
         )
         do {
-            modelSettings = try await model.client.updateModelSettings(update)
+            let saved = try await model.client.updateModelSettings(update)
+            modelSettings = saved
+            guard preference == "auto" || saved.active.provider == preference else {
+                showToast("The hub couldn’t switch providers. Check Model settings.", isError: true)
+                return
+            }
             statusNote = nil
             await model.refreshSupervisorReasoningEffort()
-            showToast("Switched model to \(modelSettings?.active.model ?? preference)")
+            showToast("Switched to \(saved.active.provider ?? preference) · \(saved.active.model ?? "Default")")
         } catch let error as DaemonError {
             statusNote = SupervisorFormat.failureNote(error)
             showToast(SupervisorFormat.failureNote(error).text, isError: true)
@@ -2762,7 +2811,7 @@ struct SupervisorView: View {
             return "Marked done"
         }
         if lowerOp == "reply" || lowerOp == "answer" {
-            return "Sent reply"
+            return "Sending reply…"
         }
         return "\(action.label)…"
     }
@@ -2773,6 +2822,7 @@ struct SupervisorView: View {
         // "Review N questions" is a local walkthrough, never a POST; item
         // answers go through fleetAnswerCardItems.
         guard !DecisionContract.walkthroughOps.contains(action.op.lowercased()) else { return false }
+        if completedDecisionID == card.id { completedDecisionID = nil }
         inFlightCardIDs.insert(card.id)
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
         withAnimation(.spring(duration: 0.22)) {
@@ -2814,6 +2864,7 @@ struct SupervisorView: View {
                 statusNote = note
                 showToast(note.text, isError: true)
             } else {
+                completedDecisionID = card.id
                 let undoKey = (result.status == "archived_session") ? (card.threadKey ?? card.threadKeys.first) : nil
                 showToast(note.text, isError: false, undoThreadKey: undoKey)
             }
@@ -2843,6 +2894,7 @@ struct SupervisorView: View {
                         optimisticallyDismissedCardIDs.remove(card.id)
                     }
                 }
+                if ok { completedDecisionID = card.id }
                 return ok
             }
             model.rollbackCardActed(rollback)
@@ -3039,6 +3091,8 @@ struct SupervisorView: View {
 
 private struct SupervisorCardDeckView: View {
     let cards: [SupervisorCard]
+    let draftsVersion: Int
+    let onRequestAnswer: (NeedsYouAnswerComposerRequest) -> Void
     let index: Int
     let focusedCardID: String?
     let busyCardID: String?
@@ -3056,9 +3110,6 @@ private struct SupervisorCardDeckView: View {
     // The body shows about three lines until "More" is tapped.
     @State private var detailsExpanded = false
     private let collapsedDetailsHeight: CGFloat = 66
-    @State private var walkthrough: QuestionWalkthroughStart?
-    @State private var draftsVersion = 0
-    @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
 
     private var card: SupervisorCard { cards[index] }
     private var isBusy: Bool { busyCardID == card.id }
@@ -3331,23 +3382,6 @@ private struct SupervisorCardDeckView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-card-deck")
-        .sheet(item: $walkthrough, onDismiss: { draftsVersion += 1 }) { start in
-            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID)
-        }
-        .sheet(item: $pendingAnswerRequest) { request in
-            NeedsYouAnswerComposerSheet(
-                request: request,
-                isBusy: isBusy,
-                onSend: { answer in
-                    let customAction = SupervisorCardAction(op: "reply", label: answer, value: answer)
-                    pendingAnswerRequest = nil
-                    onAct(request.card, customAction)
-                },
-                onCancel: {
-                    pendingAnswerRequest = nil
-                }
-            )
-        }
     }
 
     /// The body fits its content: about three lines, or up to 235 pt after
@@ -3572,7 +3606,7 @@ private struct SupervisorCardDeckView: View {
     private var questionItemsCardActions: some View {
         return HStack(spacing: 8) {
             DeckPillButton(title: QuestionItemsText.reviewLabel(card.questionItemsCounts), filled: true, enabled: !isBusy) {
-                walkthrough = QuestionWalkthroughStart(card: card)
+                onAct(card, SupervisorCardAction(op: "review_items", label: QuestionItemsText.reviewLabel(card.questionItemsCounts)))
             }
             .accessibilityIdentifier("supervisor-card-review-items-\(card.id)")
             if hasThreadContext {
@@ -3600,7 +3634,7 @@ private struct SupervisorCardDeckView: View {
                     ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                         DecisionChoiceButton(choice: choice, enabled: !isBusy) {
                             if choice.action.needsCustomInput {
-                                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: choice.action)
+                                onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: choice.action))
                             } else {
                                 onAct(card, choice.action)
                             }
@@ -3728,7 +3762,7 @@ private struct SupervisorCardDeckView: View {
                             }
                         } else if NeedsYouInputDetector.requiresCustomInput(label: option) {
                             let action = SupervisorCardAction(op: "answer", label: option, value: option)
-                            pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: action)
+                            onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: action))
                         } else {
                             onAct(card, SupervisorCardAction(op: "answer", label: option, value: option))
                         }
@@ -4073,7 +4107,10 @@ private struct ActiveSessionsSheet: View {
     }
 
     private var threads: [FleetThread] {
-        SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        let sorted = SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        let keys = model.recentThreadKeys + (state?.snapshot?.migratedRecents ?? [])
+        let visits = Dictionary(keys.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return sorted.sorted { (visits[$0.key] ?? Int.max) < (visits[$1.key] ?? Int.max) }
     }
 
     private var activeProject: FleetProjectGroup? {
@@ -5736,6 +5773,16 @@ private struct ThreadDetailSheet: View {
     }
 
     var body: some View {
+        ScrollViewReader { reader in
+            threadSheet.onChange(of: replyOpen) { _, open in
+                // The composer is a lazy row below the decision. Reveal
+                // it even when the reply button is at the bottom edge.
+                if open { reader.scrollTo("thread-reply-composer", anchor: .center) }
+            }
+        }
+    }
+
+    private var threadSheet: some View {
         NavigationStack {
             List {
                 Section {
@@ -5812,6 +5859,11 @@ private struct ThreadDetailSheet: View {
                                     .font(.footnote.weight(.semibold))
                                     .foregroundStyle(Theme.live)
                             }
+                        }
+
+                        if let card {
+                            AgentDecisionSource(card.originalMessage, excerpt: card.originalMessageTruncated == true)
+                                .id(card.id)
                         }
 
                         // Quick replies prefill the composer, so a decision-
@@ -5892,6 +5944,7 @@ private struct ThreadDetailSheet: View {
                                 }
                             }
                             .padding(.top, 4)
+                            .id("thread-reply-composer")
                         }
 
                         if let questionNote { NoteLine(note: questionNote) }
@@ -6546,5 +6599,45 @@ private struct ChipButtonStyle: ButtonStyle {
             .padding(.vertical, 9)
             .contentShape(.rect)
             .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+private struct MorningBriefSheet: View {
+    let client: DaemonClient
+    @State private var brief: DaemonClient.DeliveredBrief?
+    @State private var loading = true
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        Group {
+            if loading { ProgressView("Loading morning brief…") }
+            else if failed {
+                VStack {
+                    Text("Couldn’t load Supervisor history.")
+                    Button("Try again") { attempt += 1 }
+                }
+            } else if let brief {
+                let date = Date(timeIntervalSince1970: brief.deliveredAt)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(Calendar.current.isDateInToday(date) ? "Delivered today" : "Latest available brief")
+                            .font(.headline)
+                        Text(date.formatted(date: .complete, time: .shortened)).foregroundStyle(.secondary)
+                        MarkdownContent(blocks: MarkdownParser.parse(brief.text)).textSelection(.enabled)
+                    }.padding()
+                }
+            } else {
+                Text("No delivered morning brief found in Supervisor history.").padding()
+            }
+        }
+        .navigationTitle("Morning Brief")
+        .task(id: attempt) {
+            loading = true
+            failed = false
+            do { brief = try await client.latestMorningBrief() }
+            catch { failed = true }
+            loading = false
+        }
     }
 }

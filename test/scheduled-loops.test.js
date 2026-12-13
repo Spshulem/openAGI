@@ -10,6 +10,7 @@ import { FileBackedCronScheduler } from "../src/file-backed-cron-scheduler.js";
 import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { AbiRuntime } from "../src/abi-runtime.js";
+import { latestMorningBrief } from "../src/fleet/brief.js";
 import { AgentHost } from "../src/agent-host.js";
 import { ownerPrincipal } from "../src/owner-authority.js";
 import { OUTREACH_DEFAULTS } from "../src/outreach-config.js";
@@ -175,6 +176,22 @@ test("an approved card from a scheduled run resumes the run and delivers its rep
   assert.match(input.text, /owner approved "Run the triage skill"\. It ran\. Result: \{"triaged":2\}/);
   assert.equal(options.ownerSchedule, true);
   assert.deepEqual(calls.deliveries[0], { channel: "telegram", target: "123", text: "Two invoices found." });
+});
+
+test("the delivered morning brief supersedes its approval prompt on resumption", async () => {
+  const { self, calls } = scheduledRuntime({ deliverResult: { ok: true } });
+  const job = { id: "portfolio-brief-morning", name: "Morning Portfolio Brief", input: { createdBy: "owner" } };
+  self.cron = { listJobs: () => [job] };
+  const action = { id: "act_1", summary: "Inspect evidence", context: { sessionId: "devices:supervisor:main", scheduledJobId: job.id } };
+  await AbiRuntime.prototype.resumeScheduledRun.call(self, action, { ok: true });
+  const { metadata } = calls.messages[0].input;
+  const result = latestMorningBrief([
+    { role: "user", metadata: { scheduledJobId: job.id, requestId: "initial" } },
+    { role: "assistant", metadata: { requestId: "initial" }, content: "Waiting for approval", createdAt: "2026-12-11T16:30:00Z" },
+    { role: "user", metadata },
+    { role: "assistant", metadata: { requestId: metadata.requestId }, content: "Updated findings", createdAt: "2026-12-11T16:42:00Z" }
+  ]);
+  assert.equal(result.text, "Updated findings");
 });
 
 test("a queued card keeps the scheduled job it came from", t => {

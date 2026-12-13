@@ -203,17 +203,17 @@ final class NativeNavigationTests: XCTestCase {
         tap(app, "open-settings")
         tap(app, "settings-model", in: "settings-form")
         tap(app, "model-provider")
-        let option = app.buttons["OpenAI"]
-        let openAI = option.exists ? option : app.staticTexts["OpenAI"].firstMatch
+        let option = app.buttons["OpenAI API"]
+        let openAI = option.exists ? option : app.staticTexts["OpenAI API"].firstMatch
         XCTAssertTrue(openAI.waitForExistence(timeout: 5))
         openAI.tap()
         let active = element(app, "model-active")
         let selected = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "OpenAI · demo-model"), object: active)
+            predicate: NSPredicate(format: "label CONTAINS %@", "OpenAI API · demo-model"), object: active)
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 10), .completed)
         capture("native-model-selection", app: app)
         tap(app, "model-test", in: "model-form")
-        XCTAssertTrue(app.staticTexts["Works. demo-model answered."].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["OpenAI API · demo-model answered."].waitForExistence(timeout: 10))
         back(app, from: "Model", to: "Settings")
     }
 
@@ -323,6 +323,61 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertTrue(done.exists && done.isHittable)
         done.tap()
         XCTAssertTrue(element(app, "supervisor-question-context-context-fixture").waitForExistence(timeout: 5))
+    }
+
+    func testSupervisorCompactChatControls() {
+        let app = launch(["--ui-deck-collapsed", "--ui-compact-supervisor"])
+        tab(app, "Chat")
+        tap(app, "chat-conversations")
+        tap(app, "conversation-supervisor")
+        XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 10))
+        XCTAssertTrue(element(app, "supervisor-pulse-agents").waitForExistence(timeout: 10))
+        let history = element(app, "chat-history")
+        let effortMenu = element(app, "supervisor-composer-effort-pill")
+        XCTAssertTrue(effortMenu.waitForExistence(timeout: 5))
+        effortMenu.tap()
+        let high = app.buttons["High"].firstMatch
+        XCTAssertTrue(high.waitForExistence(timeout: 5))
+        high.tap()
+        XCTAssertTrue(effortMenu.wait(for: \.label, toEqual: "Reasoning effort: High", timeout: 5))
+        XCTAssertTrue(app.staticTexts["Supervisor effort: High"].firstMatch.waitForNonExistence(timeout: 6))
+        defer { XCUIDevice.shared.orientation = .portrait }
+        for (name, pose) in [("portrait", UIDeviceOrientation.portrait), ("landscape", .landscapeLeft)] {
+            let previousHeight = app.frame.height
+            XCUIDevice.shared.orientation = pose
+            // Some devices keep a fixed cover orientation. Don't count it as a second size.
+            if pose.isLandscape && !app.wait(for: \.frame.width, toEqual: previousHeight, timeout: 3)
+                && app.frame.width < app.frame.height { continue }
+            XCTAssertTrue(history.waitForExistence(timeout: 5))
+            let attach = element(app, "chat-attach")
+            let review = element(app, "supervisor-expand-deck")
+            let agents = element(app, "supervisor-pulse-agents")
+            XCTAssertEqual(effortMenu.frame.midY, attach.frame.midY, accuracy: 2, "Use the existing controls row")
+            XCTAssertEqual(review.frame.midY, agents.frame.midY, accuracy: 2, "Review and counts share a row")
+            XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23), "The transcript remains readable")
+            let snapshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            snapshot.name = "composer-\(name)"
+            snapshot.lifetime = .keepAlways
+            add(snapshot)
+            print("Layout \(name): \(app.frame), history \(history.frame), composer \(element(app, "chat-composer").frame)")
+        }
+        for id in ["supervisor-composer-model-pill", "supervisor-composer-effort-pill", "supervisor-dispatch-mode",
+                   "chat-attach", "chat-dictation", "supervisor-voice-start", "supervisor-pulse-approvals",
+                   "supervisor-pulse-agents", "supervisor-expand-deck", "supervisor-all-decisions"] {
+            let button = element(app, id)
+            XCTAssertTrue(button.exists && button.isHittable, "Missing \(id)")
+        }
+        tap(app, "supervisor-expand-deck")
+        XCTAssertTrue(element(app, "supervisor-card-deck").waitForExistence(timeout: 5))
+        let composer = element(app, "chat-composer")
+        let today = tabButton(app, "Today")
+        if today.exists {
+            XCTAssertFalse(composer.frame.intersects(today.frame), "Review must not push the editor behind a tab")
+        }
+        composer.tap()
+        composer.typeText("Keep the current checkout")
+        XCTAssertEqual(composer.value as? String, "Keep the current checkout")
+        XCTAssertTrue(element(app, "chat-send").isHittable)
     }
 
     // The decision deck starts collapsed for a person. "Review" must expand

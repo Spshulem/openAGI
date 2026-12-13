@@ -6,6 +6,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
 import { appendJsonLine, chmodOwnerOnly, ensureDir, readJsonFile, safeFilename, writeJsonAtomic } from "../file-utils.js";
@@ -96,6 +97,41 @@ async function loadSqlite() {
   }
 }
 
+// Older runners sometimes persisted a worker's completion as the resume
+// handle. Only restore a directly owned coordinator when both local rollout
+// headers and both existing mappings agree. Never infer ownership by title.
+function coordinatorHandle(chat, sessions, provenance) {
+  const binding = chat.executionBinding;
+  if (chat.executionState !== "direct_owned" || binding?.runner !== "direct"
+    || binding.provider !== "codex" || !binding.nativeSessionId
+    || chat.metadata?.nativeSessionId !== binding.nativeSessionId
+    || chat.metadata?.failoverSuccessorRef || chat.metadata?.failoverRetiredRefs?.length
+    || !Array.isArray(chat.provenance)) return null;
+  const links = chat.provenance.filter(p => p.sourceKind === "codex"
+    && p.hostNodeId === binding.hostNodeId && p.sourcePath
+    && provenance.get(provenanceKey("codex", p.hostNodeId, p.externalId)) === chat.chatId);
+  if (links.length < 2) return null;
+  function header(id) {
+    const file = links.find(p => p.externalId === id)?.sourcePath;
+    if (!file || !/^[0-9a-f-]{36}$/i.test(id) || !path.basename(file).endsWith("-" + id + ".jsonl")) return null;
+    const real = fs.realpathSync(file);
+    if (!real.startsWith(fs.realpathSync(sessions) + path.sep) || !fs.statSync(real).isFile()) return null;
+    const fd = fs.openSync(real, "r");
+    try {
+      const buf = Buffer.alloc(65536);
+      const len = fs.readSync(fd, buf, 0, buf.length, 0);
+      const row = JSON.parse(buf.toString("utf8", 0, len).split("\n", 1)[0]);
+      return row.type === "session_meta" && row.payload?.id === id ? row.payload : null;
+    } finally { fs.closeSync(fd); }
+  }
+  const child = header(binding.nativeSessionId);
+  const spawn = child?.source?.subagent?.thread_spawn;
+  if (spawn?.depth !== 1 || !spawn.parent_thread_id) return null;
+  const parent = header(spawn.parent_thread_id);
+  if (!parent?.cwd || parent.cwd !== child.cwd || parent.source?.subagent) return null;
+  return { nativeSessionId: parent.id, resumeCommand: "codex resume " + parent.id };
+}
+
 export class CodingStore {
   constructor(options = {}) {
     this.dir = options.dir ?? path.join(options.dataDir ?? resolveDataDir(), "coding");
@@ -135,7 +171,7 @@ export class CodingStore {
     this._deferProvenanceSave = false;
     this._provenanceDirty = false;
 
-    this._loadRegistries();
+    this._loadRegistries(options.codexHome ?? process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"));
 
     this.db = null;
     this.fallback = false;
@@ -143,7 +179,7 @@ export class CodingStore {
     this.ready = this._initIndex();
   }
 
-  _loadRegistries() {
+  _loadRegistries(codexHome) {
     const proj = readJsonFile(this.projectsPath, { version: 1, projects: [] });
     for (const p of proj?.projects ?? []) {
       if (p?.projectId) this.projects.set(p.projectId, p);
@@ -195,6 +231,16 @@ export class CodingStore {
     }
     if (provenanceRecovered) {
       try { this._saveProvenanceMap(); } catch { /* best-effort startup repair */ }
+    }
+    for (const chat of loadedChats) {
+      try {
+        const parent = coordinatorHandle(chat, path.join(codexHome, "sessions"), this.provenanceMap);
+        if (!parent) continue;
+        this.updateChat(chat.chatId, {
+          executionBinding: { ...chat.executionBinding, ...parent },
+          metadata: { ...chat.metadata, ...parent }
+        }, { preserveUpdatedAt: true });
+      } catch { /* Missing or incomplete local rollouts leave the original binding intact. */ }
     }
   }
 
@@ -1768,13 +1814,17 @@ export class CodingStore {
   }
 
   readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
-    const file = this._chatEventsPath(chatId);
+    return CodingStore.readEventPage(this._chatEventsPath(chatId), { beforeSeq, afterSeq, limit });
+  }
+
+  // Read-only history workers must not open a second writable store or its indexes.
+  static readEventPage(file, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
     const cap = Math.max(1, Math.min(500, Number(limit) || 100));
 
     // Fast tail-first chunked reader for the common latest-messages load path:
     // reads from the end of events.jsonl in doubling chunks (starting at 256KB)
     // until cap + 1 valid JSONL events are parsed or start-of-file is reached.
-    if (beforeSeq == null && afterSeq == null) {
+    if (afterSeq == null) {
       let fd = null;
       try {
         fd = fs.openSync(file, "r");
@@ -1820,7 +1870,10 @@ export class CodingStore {
           const blockEvents = [];
           for (const line of completeBuf.toString("utf8").split("\n")) {
             if (!line.trim()) continue;
-            try { blockEvents.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+            try {
+              const event = JSON.parse(line);
+              if (!Number.isInteger(beforeSeq) || event.seq < beforeSeq) blockEvents.push(event);
+            } catch { /* skip corrupt */ }
           }
           if (blockEvents.length > 0) {
             blocks.push(blockEvents);
@@ -1988,6 +2041,55 @@ export class CodingStore {
     if (!q) return [];
     const cap = Math.max(1, Math.min(100, Number(limit) || 25));
 
+    const eventHits = this._searchEventHits(q, { projectId, hostNodeId, sourceKind, includeArchived, cap });
+    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const metaHits = [];
+    for (const chat of this.chatsCache.values()) {
+      if (!chat) continue;
+      const isArchived = Boolean(chat.archivedAt);
+      if (projectId && chat.projectId !== projectId) continue;
+      if (hostNodeId && chat.hostNodeId !== hostNodeId) continue;
+      if (sourceKind && chat.sourceKind !== sourceKind) continue;
+      if (!includeArchived && isArchived) continue;
+      const proj = this.projects.get(chat.projectId);
+      const haystack = [
+        chat.title,
+        chat.branch,
+        chat.cwd,
+        chat.workspace,
+        chat.metadata?.workspaceTitle,
+        chat.metadata?.workspaceName,
+        chat.lastMessagePreview,
+        proj?.name,
+        proj?.repoSlug
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (terms.length > 0 && terms.every((t) => haystack.includes(t))) {
+        metaHits.push({
+          eventId: `meta:${chat.chatId}`,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? null,
+          hostNodeId: chat.hostNodeId ?? null,
+          sourceKind: chat.sourceKind ?? "coding",
+          archived: isArchived,
+          ts: chat.lastEventAt ?? chat.updatedAt ?? chat.createdAt ?? null,
+          role: "assistant",
+          snippet: capSnippet([chat.title, chat.branch, chat.lastMessagePreview].filter(Boolean).join(" · "))
+        });
+      }
+    }
+
+    if (metaHits.length === 0) return eventHits;
+    const seenChatIds = new Set(eventHits.map((h) => h.chatId));
+    const combined = [
+      ...eventHits,
+      ...metaHits.filter((h) => !seenChatIds.has(h.chatId))
+    ];
+    return combined
+      .sort((a, b) => String(b.ts ?? "").localeCompare(String(a.ts ?? "")))
+      .slice(0, cap);
+  }
+
+  _searchEventHits(q, { projectId, hostNodeId, sourceKind, includeArchived, cap }) {
     if (this.fallback || !this.db) {
       const rows = [];
       try {
@@ -2002,7 +2104,7 @@ export class CodingStore {
           }
         }
       } catch {
-        return [];
+        // Metadata remains available even when the event index is missing.
       }
       const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
       return rows
@@ -2076,6 +2178,7 @@ export class CodingStore {
           snippet: capSnippet(r.snippet)
         };
       });
+
   }
 
   // ---------- Import Jobs & Watermarks ----------

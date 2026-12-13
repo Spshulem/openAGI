@@ -234,6 +234,12 @@ final class NeedsYouReviewTests: XCTestCase {
         let contract = element(app, "decision-contract")
         XCTAssertTrue(contract.waitForExistence(timeout: 5), "The Thread sheet shows the decision contract")
         XCTAssertEqual(pipeTexts(in: contract).count, 0, "No raw Markdown table in the decision")
+        let source = labelled(app, "Managers should see the same Sales flag")
+        scrollUntilHittable(source, in: app)
+        capture("decision-regression-source", app: app)
+        XCTAssertTrue(source.waitForExistence(timeout: 5), "The agent’s reply is available before choosing")
+        XCTAssertTrue(source.label.contains("Managers should see the same Sales flag"))
+        XCTAssertTrue(source.label.contains("bypass it for both changes?"))
         capture("decision-regression-thread", app: app)
         let threadRecommended = element(app, "thread-decision-choice-0")
         scrollUntilHittable(threadRecommended, in: app)
@@ -248,6 +254,9 @@ final class NeedsYouReviewTests: XCTestCase {
         let typed = field.value as? String ?? ""
         XCTAssertTrue(typed.isEmpty || typed == field.placeholderValue, "The reply composer opens empty, got: \(typed)")
         XCTAssertFalse(typed.localizedCaseInsensitiveContains("bypass"))
+        field.tap()
+        field.typeText("Wait for review")
+        XCTAssertEqual(field.value as? String, "Wait for review")
         capture("decision-regression-thread-reply", app: app)
         // Opening the composer scrolls the sheet: cancel the reply, then
         // close the sheet from its Done button (scrolled back into view) or

@@ -10,6 +10,16 @@ import { buildRedactedHandoffBrief } from "./failover.js";
 import { LeaseConflictError } from "./leases.js";
 import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
 import { provenanceKey } from "./store.js";
+import { sourceTurn } from "./source-turn.js";
+
+function checkExternalTurn(chat) {
+  const source = sourceTurn(chat);
+  if (!source?.fresh) return;
+  if (!source.sameWriter) {
+    throw new WriteRouteRefusedError("writer_locked", "Paseo is active on a different session. Check the handoff before sending.");
+  }
+  throw new WriteRouteRefusedError("source_turn_active", "Waiting for the current Paseo turn to finish.");
+}
 
 export class WriteRouteRefusedError extends Error {
   constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
@@ -67,6 +77,7 @@ export class CodingWriteRouter {
   }
 
   async preflight(chat) {
+    checkExternalTurn(chat);
     if (!chat) {
       throw new WriteRouteRefusedError("chat_not_found", "Chat not found.", { status: 404 });
     }
@@ -252,6 +263,7 @@ export class CodingWriteRouter {
         chat = freshChat;
         ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
       }
+      checkExternalTurn(freshChat);
       let userProviderNorm = String(
         chat.provider
         ?? (typeof chat.executionBinding?.externalRef === "string" && chat.executionBinding.externalRef.startsWith("direct:")
@@ -376,6 +388,7 @@ export class CodingWriteRouter {
         if (
           runnerKey === "direct"
           && this.autoFailoverOnModelUnavailable
+          && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1"
           && !emittedSubstantiveDelta
           && !turnController.signal.aborted
           && !leaseLostError

@@ -22,6 +22,8 @@ import path from "node:path";
 import { readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import {
   THREAD_KEY_PATTERN,
+  VERIFY_DISPATCH_OUTCOME,
+  blockedDispatchNextStep,
   clampTail,
   clampText,
   parsePaseoThreadKey,
@@ -43,6 +45,9 @@ import { buildDecisionContext, renderDecisionContext } from "./decision-context.
 const HOUR_MS = 60 * 60_000;
 const ACTIVE_WORK_FILE = "active-work.json";
 const MAX_ITEMS = 400;
+// History and automatic PR discovery must not crowd out delegated work.
+// Fail explicitly when the live inventory fills, never discard a commitment.
+const MAX_OPEN_ITEMS = 2000;
 // Recent recheck notices a hosted hub can still pick up after an outage.
 const MAX_RECHECK_NOTIFICATIONS = 50;
 // Passes a due recheck may wait for its repo's PR evidence before using cached evidence.
@@ -500,7 +505,9 @@ export function normalizePermittedNudges(input) {
 function isSessionLiveRunning(session) {
   return Boolean(
     session?.agentStatus === "running"
-    || session?.live === true
+    // Native chat discovery sets live=true for every non-archived chat;
+    // reachability alone is not evidence of a turn.
+    || (session?.live === true && session.kind !== "coding" && !session.key?.startsWith("coding:"))
     || session?.live?.status === "busy"
     || session?.live?.status === "running"
   );
@@ -512,31 +519,17 @@ function finiteClampInt(value, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-// protectedIds: items a pending recheck still has to evaluate. They are
-// kept as long as anything else can go instead; the cap still holds. The
-// newest item (the one just added) is kept the same way.
-function capTrackedItems(items, protectedIds = new Set()) {
+function capTrackedItems(items, protectedIds = new Set(), { adding = false } = {}) {
   if (!Array.isArray(items)) return [];
   if (items.length <= MAX_ITEMS) return items;
-  // Evict verified-done / archived items first before dropping oldest active items.
-  const settled = [];
-  const open = [];
-  for (const it of items) {
-    if (it?.outcomeVerified && (it?.state === "done" || it?.archivedAt) && !protectedIds.has(it?.id)) settled.push(it);
-    else open.push(it);
+  const settled = items.filter(it => it?.outcomeVerified && (it.state === "done" || it.archivedAt)
+    && !protectedIds.has(it.id) && it !== items.at(-1));
+  const openCount = items.length - settled.length;
+  if (adding && openCount > MAX_OPEN_ITEMS) {
+    throw new Error("Active Work capacity is full. Verify or consolidate outstanding goals before tracking another.");
   }
-  if (open.length >= MAX_ITEMS) {
-    let excess = open.length - MAX_ITEMS;
-    const dropped = new Set();
-    const kept = (it, i) => protectedIds.has(it?.id) || i === open.length - 1;
-    for (const pass of [false, true]) {
-      open.forEach((it, i) => {
-        if (excess > 0 && kept(it, i) === pass) { dropped.add(it); excess -= 1; }
-      });
-    }
-    return open.filter((it) => !dropped.has(it));
-  }
-  return [...settled.slice(-(MAX_ITEMS - open.length)), ...open];
+  const discard = new Set(settled.slice(0, items.length - MAX_ITEMS));
+  return items.filter(it => !discard.has(it));
 }
 
 function pendingRecheckItemIds(rechecks) {
@@ -798,6 +791,20 @@ export class ActiveWorkManager {
     const base = emptyPersistentState();
     const raw = readJsonFile(this.file, null);
     if (!raw || typeof raw !== "object") return base;
+    // Older dispatches used a completed-sounding milestone before seeing a
+    // reply. Repair only that placeholder; preserve custom actions and proof.
+    if (Array.isArray(raw.items)) {
+      for (const item of raw.items) {
+        if (!item || item.outcomeVerified || item.state === "done") continue;
+        for (const field of ["nextAction", "nextMilestone"]) {
+          if (["Owner evidence received and verified", "Replacement owner evidence received and verified"].includes(item[field])) item[field] = VERIFY_DISPATCH_OUTCOME;
+        }
+        if (item.nextAction === "Retry delivery to the existing owner" && item.blocker?.startsWith?.("Dispatch delivery blocked:")) {
+          item.nextAction = blockedDispatchNextStep(item.blocker);
+          if (item.currentStep === "Dispatch recorded, but the owner did not receive it") item.currentStep = "Dispatch recorded; delivery not confirmed";
+        }
+      }
+    }
     return {
       version: 1,
       items: capTrackedItems(Array.isArray(raw.items) ? raw.items : [], pendingRecheckItemIds(raw.rechecks)),
@@ -1363,7 +1370,7 @@ export class ActiveWorkManager {
         createdAt: nowIso,
         updatedAt: nowIso
       };
-      this.state.items = capTrackedItems([...this.state.items, item], pendingRecheckItemIds(this.state.rechecks));
+      this.state.items = capTrackedItems([...this.state.items, item], pendingRecheckItemIds(this.state.rechecks), { adding: true });
     }
 
     // Mark any matching proposed project as enrolled.
@@ -2841,7 +2848,7 @@ export class ActiveWorkManager {
               const alreadyTracked = this.state.items.some(
                 (it) => it.dedupeKey === prDedupeKey || String(it.prRef ?? "").toLowerCase() === openPr.ref.toLowerCase()
               );
-              if (!alreadyTracked) {
+              if (!alreadyTracked && this.state.items.length < MAX_ITEMS) {
                 const projectForRepo = repoToProject.get(repoSlug.toLowerCase()) ?? repoSlug.split("/")[1] ?? "General";
                 const parsedUpdatedMs = parseIsoMs(openPr.updatedAt);
                 const progressIso = parsedUpdatedMs ? new Date(parsedUpdatedMs).toISOString() : nowIso;
@@ -3241,7 +3248,7 @@ export class ActiveWorkManager {
       }
     }
 
-    // A due recheck is consumed by this pass. Emit at most one proactive
+    // Emit at most one proactive
     // result per pass, and only for a verified outcome or one deterministic
     // blocker. No owner turn or model call is needed.
     let recheckNotification = null;
@@ -3281,7 +3288,9 @@ export class ActiveWorkManager {
           recheckNotification = { type: verified ? "verified_outcome" : "actionable_blocker", outreachId: item?.id ?? null, itemId: recheck.itemId, title, summary, ...(reusedPrompt ? { reusedPrompt: true } : {}) };
           recheck.status = "notified"; recheck.result = recheckNotification;
         } else {
-          recheck.status = "checked"; recheck.result = { type: "notification_cap", itemId: recheck.itemId };
+          // A different goal used the delivery slot. Leave this one pending
+          // to re-evaluate against fresh evidence on the next pass.
+          continue;
         }
         recheck.completedAt = nowIso;
       } else {
@@ -3589,7 +3598,7 @@ export class ActiveWorkManager {
         };
       }
       const existingSession = sessionsByKey.get(targetKey) ?? null;
-      if (existingSession?.archived || item.archivedAt) {
+      if (existingSession?.archived || existingSession?.state === "archived" || existingSession?.archivedAt || item.archivedAt) {
         return {
           ok: false,
           op,
@@ -3646,7 +3655,7 @@ export class ActiveWorkManager {
         ) {
           item.blocker = null;
           if (item.state === "blocked") item.state = "active";
-          item.nextAction = "Owner evidence received and verified";
+          item.nextAction = VERIFY_DISPATCH_OUTCOME;
           item.currentStep = "Owner resumed; awaiting fresh evidence";
         }
         item.updatedAt = nowIso;

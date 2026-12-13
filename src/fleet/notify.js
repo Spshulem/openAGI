@@ -262,7 +262,9 @@ export function createNotifier({
       }
       refreshOutreach(outreachId, latest);
     }
-    const result = !isDecision ? skip("not-a-decision") : (allowPush ? await push(latest, at, { isFollowupReminder }) : skip("suggestion-cap"));
+    const quietProject = store?.preferences?.()?.cadence === "quiet_until_ready"
+      && ["normal", "low"].includes(latest.meta?.projectPriority);
+    const result = !isDecision ? skip("not-a-decision") : quietProject ? skip("quiet-project") : (allowPush ? await push(latest, at, { isFollowupReminder }) : skip("suggestion-cap"));
     if (store && ((outreachId && outreachId !== latest.outreachId) || result.pushed)) {
       store.markQuestionNotified?.(latest.id, {
         outreachId,

@@ -482,6 +482,8 @@ struct SupervisorThreadInspectorView: View {
           }
         }
 
+        AgentDecisionSource(card?.originalMessage, excerpt: card?.originalMessageTruncated == true)
+          .id(q.id)
         if let itemsCard = fleet.questionItemsCard(for: q) {
           // Several separate questions: each one inline, or one at a time.
           if fleet.walkthroughs[q.id] != nil {

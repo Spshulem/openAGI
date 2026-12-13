@@ -620,6 +620,43 @@ struct SupervisorChatPulseBar: View {
     let onTapWaiting: () -> Void
     let onTapAgents: () -> Void
 
+    // The decision count is not the number of approval codes. Keep each
+    // destination separately tappable even on the cover display.
+    var compact: some View {
+        HStack(spacing: 2) {
+            if waitingCount > 0 {
+                compactCount(waitingCount, icon: "hand.raised.fill", tint: Theme.caution, action: onTapWaiting)
+                    .accessibilityLabel("\(waitingCount) approvals waiting for you")
+                    .accessibilityIdentifier("supervisor-pulse-approvals")
+            }
+            if workingAgentsCount > 0 {
+                compactCount(workingAgentsCount, icon: "person.2.fill", tint: Theme.live, action: onTapAgents)
+                    .accessibilityLabel("\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working")
+                    .accessibilityIdentifier("supervisor-pulse-agents")
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("supervisor-chat-pulse-bar")
+    }
+
+    private func compactCount(_ count: Int, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).foregroundStyle(tint)
+                Text("\(count)").monospacedDigit().foregroundStyle(Theme.ink)
+            }
+            .font(.caption.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 44, minHeight: 28)
+            .background(tint.opacity(0.1), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette

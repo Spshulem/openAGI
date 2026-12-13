@@ -11,7 +11,7 @@ import { isQuietHour } from "./notify.js";
 
 const LEGACY_PROACTIVE_PREFIX_RE = /^\s*\*\*(?:Supervisor check-in|Post-send verification)\b/i;
 const FOLLOW_THROUGH_PREFIX_RE = /^\s*\*\*Post-send verification\b/i;
-const CRITICAL_DECISION_KINDS = new Set(["ready", "merge", "risky", "prompt", "infra", "storage", "self-fix"]);
+const CRITICAL_DECISION_KINDS = new Set(["ready", "merge", "risky", "prompt", "infra", "storage", "self-fix", "urgent-project"]);
 const CLOSED_OR_NO_ACTION_RE = /\b(?:the\s+goal\s+is\s+already\s+closed|goal\s+is\s+(?:already\s+)?closed|did\s+no\s+new\s+work\s+this\s+turn|no\s+new\s+work\s+this\s+turn|no\s+owner\s+action\s+(?:is\s+)?required|nothing\s+left\s+to\s+do|already\s+shipped\s+and\s+verified)\b/i;
 const ALREADY_MERGED_RE = /\balready\s+merged\s+into\s+(?:main|master)\b/i;
 const MERGE_DECISION_RE = /\b(?:merge|land)\b/i;

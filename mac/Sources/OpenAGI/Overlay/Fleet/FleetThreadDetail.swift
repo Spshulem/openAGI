@@ -253,7 +253,10 @@ struct FleetConversation: Decodable, Equatable {
 
   /// Preserves previously loaded older messages when a fresh latest-page fetch arrives.
   func mergingRefresh(_ fresh: FleetConversation) -> FleetConversation {
-    guard let firstFresh = fresh.messages.first,
+    func receipt(_ message: FleetConversationMessage) -> Bool {
+      message.id.hasPrefix("coding-queue:") || message.id.hasPrefix("queued:")
+    }
+    guard let firstFresh = fresh.messages.first(where: { !receipt($0) }),
           !firstFresh.id.hasPrefix("#"),
           let splitIndex = messages.firstIndex(where: { $0.id == firstFresh.id }),
           splitIndex > 0 else {
@@ -263,7 +266,7 @@ struct FleetConversation: Decodable, Equatable {
     var seen = Set<String>()
     var merged: [FleetConversationMessage] = []
     merged.reserveCapacity(olderPrefix.count + fresh.messages.count)
-    for msg in olderPrefix where seen.insert(msg.id).inserted {
+    for msg in olderPrefix where !receipt(msg) && seen.insert(msg.id).inserted {
       merged.append(msg)
     }
     for msg in fresh.messages where seen.insert(msg.id).inserted {

@@ -7,6 +7,17 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { CodingSupervisor } from '../src/coding-supervisor.js';
 import { createCodingNodeCapability } from '../src/coding-supervisor-node.js';
+import { shouldAutoImportHistory } from '../src/coding/importers/index.js';
+
+test('paired displays skip automatic local history scans; coding hosts still import', () => {
+  const display = { paired: true, codingNode: false, fleetHost: false };
+  assert.equal(shouldAutoImportHistory(display), false);
+  assert.equal(shouldAutoImportHistory({ ...display, paired: false }), true);
+  assert.equal(shouldAutoImportHistory({ ...display, codingNode: true }), true);
+  assert.equal(shouldAutoImportHistory({ ...display, fleetHost: true }), true);
+  assert.equal(shouldAutoImportHistory({ ...display, enabled: true }), true);
+  assert.equal(shouldAutoImportHistory({ ...display, codingNode: true, enabled: true, disabled: true }), false);
+});
 
 test('standalone node waits for fixer shutdown on SIGTERM and SIGINT', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coding-node-shutdown-'));

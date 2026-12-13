@@ -7,16 +7,16 @@ import { _resetDataDirCache } from "../src/data-dir.js";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
 
-const ENV_KEYS = ["OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
+const ENV_KEYS = ["CODEX_CLI_BIN", "CODEX_HOME", "OPENAGI_FALLBACK_PROVIDERS", "OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
 
-async function withApp(t) {
+async function withApp(t, options = {}) {
   const saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   for (const key of ENV_KEYS) delete process.env[key];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-ws-"));
   process.env.OPENAGI_DATA_DIR = dir;
   _resetDataDirCache();
   const runtime = createDurableRuntime({ dataDir: dir });
-  const app = createHostedInterface(runtime, { host: "127.0.0.1", port: 0, tickerMs: 0, dataDir: dir, authToken: "owner" });
+  const app = createHostedInterface(runtime, { host: "127.0.0.1", port: 0, tickerMs: 0, dataDir: dir, authToken: "owner", ...options });
   const listened = await app.listen();
   t.after(async () => {
     await app.close();
@@ -62,6 +62,76 @@ test("model settings: keys are saved to .env, applied live, and never returned",
   // Native on-device models are supported by Mac and phone apps.
   assert.equal((await call("POST", "/settings/models", { preference: "on-device" })).status, process.platform === "darwin" ? 200 : 400);
   assert.equal((await call("POST", "/settings/models", { openaiKey: "has space" })).status, 400);
+});
+
+test("plan fallback requires explicit consent for the current primary and survives readback", async t => {
+  const { dir, call } = await withApp(t);
+  process.env.CODEX_HOME = dir;
+  process.env.CODEX_CLI_BIN = path.join(dir, "codex");
+  fs.writeFileSync(process.env.CODEX_CLI_BIN, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify({ tokens: { access_token: "fixture" } }));
+  const update = body => call("POST", "/settings/models", body);
+  const read = () => call("GET", "/settings/models");
+  const preference = "codex-cli";
+  assert.deepEqual((await update({ preference, openaiKey: "test-key" })).body.active.fallbacks, []);
+  assert.equal((await update({ preference, apiFallback: "anthropic" })).status, 400);
+  assert.equal((await update({ preference: "chatgpt", apiFallback: "openai" })).status, 409);
+  assert.deepEqual((await read()).body.active.fallbacks, []);
+  for (const choice of ["openai", "none", "openai"]) {
+    const expected = choice === "none" ? [] : [choice];
+    assert.deepEqual((await update({ preference, apiFallback: choice })).body.active.fallbacks, expected);
+    assert.deepEqual((await read()).body.active.fallbacks, expected);
+    assert.match(fs.readFileSync(path.join(dir, ".env"), "utf8"), new RegExp("OPENAGI_FALLBACK_PROVIDERS=" + choice));
+  }
+  await update({ preference: "openai" });
+  assert.equal((await update({ preference, apiFallback: "openai" })).status, 409);
+  assert.deepEqual((await update({ preference })).body.active.fallbacks, []);
+});
+
+test("a missing Codex login cannot save a paid route as a subscription", async (t) => {
+  const { dir, runtime, call } = await withApp(t);
+  await call("POST", "/settings/models", { preference: "openai", openaiKey: "test-key" });
+  const before = fs.readFileSync(path.join(dir, ".env"), "utf8");
+  for (const route of ["/settings/models", "/admin/provider", "/setup/save"]) {
+    const response = await call("POST", route, { preference: "codex-cli", OPENAGI_PROVIDER: "codex-cli", setupModel: true });
+    assert.equal(response.status, 400);
+    assert.match(response.body.message, /codex login/);
+  }
+  assert.equal(fs.readFileSync(path.join(dir, ".env"), "utf8"), before);
+  assert.equal(runtime.agentHost.modelProvider.constructor.name, "OpenAIResponsesProvider");
+});
+
+test("model verification tests only the primary and reports the answering provider", async (t) => {
+  const { runtime, call } = await withApp(t);
+  const { CodexCliProvider, FailoverModelProvider } = await import("../src/model-provider.js");
+  const primary = new CodexCliProvider({ bin: "/stub/codex" });
+  let paidCalls = 0;
+  primary.generate = async () => { throw Object.assign(new Error("overloaded"), { status: 503 }); };
+  runtime.agentHost.modelProvider = new FailoverModelProvider(primary, [{
+    generate: async () => { paidCalls += 1; return { text: "OK", provider: "openai" }; }
+  }]);
+  assert.equal((await call("POST", "/settings/models/test", {})).body.ok, false);
+  assert.equal(paidCalls, 0);
+  primary.generate = async () => ({ text: "", provider: "codex-cli" });
+  assert.equal((await call("POST", "/settings/models/test", {})).body.ok, false);
+  primary.generate = async () => ({ text: "OK", provider: "codex-cli" });
+  const result = await call("POST", "/settings/models/test", {});
+  assert.equal(result.body.ok, true);
+  assert.equal(result.body.provider, "codex-cli");
+});
+
+test("a provider that ignores cancellation cannot hang the model test", { timeout: 4000 }, async (t) => {
+  const { runtime, call } = await withApp(t, { modelProbeTimeoutMs: 20 });
+  const { CodexCliProvider } = await import("../src/model-provider.js");
+  const primary = new CodexCliProvider({ bin: "/stub/codex" });
+  let signal;
+  primary.generate = ({ context }) => {
+    signal = context.signal;
+    return new Promise(() => {});
+  };
+  runtime.agentHost.modelProvider = primary;
+  assert.equal((await call("POST", "/settings/models/test", {})).body.ok, false);
+  assert.equal(signal.aborted, true);
 });
 
 test("workspace: persona read and replace", async (t) => {

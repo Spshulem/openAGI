@@ -252,6 +252,41 @@ test("a scoped node credential is persisted before the enrollment request can lo
   } finally { await app.close(); }
 });
 
+test("an old enrollment response cannot overwrite a pairing repaired while the daemon is running", async t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-hb-repair-"));
+  const remote = "http://127.0.0.1:1";
+  writeNodeConfig({ remote, token: "enrollment" }, dataDir);
+  const repaired = { remote, token: null, nodeToken: "r".repeat(43),
+    ownerProxyToken: "p".repeat(43), nodeEnrollmentConfirmed: true };
+  let enrollments = 0;
+  const heartbeat = Promise.withResolvers();
+  const app = createHostedInterface(createDurableRuntime({ dataDir }), {
+    host: "127.0.0.1", port: 0, tickerMs: 0, dataDir, heartbeatIntervalMs: 20,
+    codingNodeEnabled: false, nodeControlEnabled: false,
+    nodeControlFetch: async (url, options) => {
+      if (url.endsWith("/nodes/enroll")) {
+        if (++enrollments === 1) {
+          await new Promise(resolve => setTimeout(resolve, 85)); // span several heartbeat ticks
+          writeNodeConfig(repaired, dataDir);
+        }
+        return Response.json({ enrolled: true });
+      }
+      if (url.endsWith("/nodes/heartbeat")) heartbeat.resolve(options.headers.authorization);
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  await app.listen();
+  const timeout = setTimeout(() => heartbeat.reject(new Error("No heartbeat after repair")), 3000);
+  t.after(() => clearTimeout(timeout));
+  assert.equal(await heartbeat.promise, "Bearer " + repaired.nodeToken);
+  assert.equal(enrollments, 1);
+  assert.deepEqual(readNodeConfig(dataDir), repaired);
+});
+
 test("an unpaired instance never starts the heartbeat sender", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-hb-unpaired-"));
   const runtime = createDurableRuntime({ dataDir });

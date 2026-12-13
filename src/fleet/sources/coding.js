@@ -3,7 +3,8 @@
 
 import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
-import { parsePrRef, prRefKey } from "../contracts.js";
+import { parsePrRef, prRefKey, redactSecrets } from "../contracts.js";
+import { classifyErrorText, isWorkerFailure } from "../errors.js";
 import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
 
 export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
@@ -390,14 +391,33 @@ export function listCodingFleetThreads(
     let lastUserAt = null;
     let lastAgentText = "";
     let lastAgentFull = "";
+    let lastAgentPreviewOnly = false;
     let lastAgentAt = null;
+    let terminalError = null;
     const recentTexts = [];
     const assistantTexts = [];
 
     try {
       const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
       for (const ev of tail) {
+        // A provider handoff keeps the original transcript. Never charge the
+        // new provider with a previous runner's terminal error or nudge on it.
+        if (Number.isSafeInteger(ev?.seq) && ev.seq <= (chat.metadata?.failoverThroughSeq ?? -1)
+            && (ev.type === "error" || (ev.role === "assistant" && isWorkerFailure(ev.text)))) {
+          terminalError = null;
+          lastAgentText = lastAgentFull = "";
+          lastAgentAt = null;
+          continue;
+        }
+        if (ev?.type === "error" && ev.text) {
+          terminalError = { text: ev.text, at: ev.ts ?? ev.at };
+          continue;
+        }
         if (!ev || ev.type !== "message" || !ev.text) continue;
+        if (ev.role === "user" || ev.role === "assistant") {
+          terminalError = ev.role === "assistant" && isWorkerFailure(ev.text)
+            ? { text: ev.text, at: ev.ts ?? ev.at } : null;
+        }
         if (ev.role === "user" && isSystemPreambleUserMessage(ev.text)) continue;
         const cleanText = cleanTranscriptMessageText(ev.text);
         if (!cleanText) continue;
@@ -415,13 +435,14 @@ export function listCodingFleetThreads(
       }
     } catch { /* non-fatal */ }
 
-    if (!lastAgentText && !lastUserText && chat.lastMessagePreview) {
+    if (!lastAgentText && !lastUserText && chat.lastMessagePreview && !isWorkerFailure(chat.lastMessagePreview)) {
       const cleanPreview = isSystemPreambleUserMessage(chat.lastMessagePreview)
         ? ""
         : cleanTranscriptMessageText(chat.lastMessagePreview);
       if (cleanPreview) {
         lastAgentText = cleanPreview;
         lastAgentFull = cleanPreview;
+        lastAgentPreviewOnly = true;
         lastAgentAt = chat.updatedAt ?? chat.createdAt ?? null;
         recentTexts.push(cleanPreview);
       }
@@ -438,8 +459,7 @@ export function listCodingFleetThreads(
     const prRefs = [...new Set([...explicitPrRefs, ...scannedPrRefs])].slice(0, 8);
     const createdPrRefs = extractCreatedCodingPrRefs(assistantTexts.reverse(), repo);
 
-    const isRunning = activeSet.has(chat.chatId) || chat.status === "running";
-    const latestMessageAt = [lastAgentAt, lastUserAt]
+    const latestMessageAt = [lastAgentAt, lastUserAt, terminalError?.at]
       .filter((ts) => typeof ts === "string" && ts && Number.isFinite(Date.parse(ts)))
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
     // Prefer real conversation activity timestamps over chat.updatedAt, because
@@ -450,6 +470,20 @@ export function listCodingFleetThreads(
       ?? chat.metadata?.lastActivityAt
       ?? (chat.executionBinding?.transferredFrom ? (chat.createdAt ?? chat.updatedAt) : (chat.updatedAt ?? chat.createdAt))
       ?? null;
+    // Never let an imported or crashed chat with stale `status: "running"` and
+    // NO live runner in `activeSet` impersonate a running agent forever (which
+    // blinds the Supervisor from nudging stalled threads).
+    const lastActivityMs = lastActivityAt ? Date.parse(lastActivityAt) : NaN;
+    const staleRunningGhost = !activeSet.has(chat.chatId)
+      && chat.status === "running"
+      && Number.isFinite(lastActivityMs)
+      && (Date.now() - lastActivityMs) > 30 * 60_000;
+    const isRunning = activeSet.has(chat.chatId) || (chat.status === "running" && !staleRunningGhost);
+    // Surface the failure on the single owned chat, never the transferred copy.
+    const error = !isRunning && !chat.archivedAt && chat.status !== "closed" && terminalError
+      ? { ...(classifyErrorText(terminalError.text, new Date(terminalError.at)) ?? { kind: "other" }),
+          at: terminalError.at, text: redactSecrets(terminalError.text).slice(0, 800) }
+      : null;
 
     threads.push({
       key: `coding:${chat.chatId}`,
@@ -461,7 +495,8 @@ export function listCodingFleetThreads(
       repo,
       branch,
       cwd,
-      agentStatus: isRunning ? "running" : "idle",
+      agentStatus: isRunning ? "running" : error ? "error" : "idle",
+      ...(error ? { error } : {}),
       live: !chat.archivedAt,
       archived: Boolean(chat.archivedAt),
       prRefs,
@@ -470,6 +505,7 @@ export function listCodingFleetThreads(
       lastUserAt,
       lastAgentText,
       lastAgentFull,
+      ...(lastAgentPreviewOnly ? { lastAgentPreviewOnly } : {}),
       lastAgentAt,
       lastActivityAt,
       meta: {

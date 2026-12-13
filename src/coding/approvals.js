@@ -88,9 +88,20 @@ export class CodingApprovalStore {
     return { ...card };
   }
 
-  list({ chatId = null, status = null } = {}) {
+  liveCodexCommands() {
+    // Saved pending records survive restart; their callbacks do not.
+    return [...this.handlers.keys()].flatMap(id => {
+      const c = this.cards.get(id);
+      return c?.status === "pending" && c.sourceKind === "direct:codex"
+        && c.kind === "command" && !c.readOnlyExternal && !this.inFlight.has(id) ? [{ ...c }] : [];
+    });
+  }
+
+  list({ chatId = null, status = null, requireDirectHandler = false } = {}) {
     return [...this.cards.values()]
       .filter((c) => (!chatId || c.chatId === chatId) && (!status || c.status === status))
+      .filter(c => !requireDirectHandler || !c.sourceKind?.startsWith("direct:") || c.readOnlyExternal
+        || this.handlers.has(c.approvalId) || this.inFlight.has(c.approvalId))
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
       .map((c) => ({ ...c }));
   }

@@ -285,7 +285,9 @@ final class HubImageLoader {
     }
 
     let urlSession = self.session
-    let task = Task<NSImage?, Never> {
+    // Decode image off the main actor so scrolling/jumping past inline
+    // screenshots never stalls the UI thread.
+    let task = Task.detached(priority: .userInitiated) { () -> NSImage? in
       do {
         let (data, response) = try await urlSession.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {

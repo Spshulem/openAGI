@@ -1319,6 +1319,32 @@ test("Codex round-4 fixes: post-merge deploy stays actionable, queued attachment
   assert.equal(process.env.OPENAI_REASONING_EFFORT_TASK_CHAT, undefined);
 });
 
+test("set_provider revokes previous plan's API fallback before installing the live provider", async (t) => {
+  const dir = makeTmpDir(t, "plan-swap-");
+  const env = {
+    OPENAGI_PROVIDER: "codex-cli",
+    OPENAGI_FALLBACK_PROVIDERS: "openai",
+    OPENAI_API_KEY: "sk-test-fake-key-1234567890"
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  fs.writeFileSync(path.join(dir, ".env"), "OPENAGI_PROVIDER=codex-cli\nOPENAGI_FALLBACK_PROVIDERS=openai\n");
+  fs.writeFileSync(path.join(dir, "chatgpt-auth.json"), JSON.stringify({
+    accessToken: "test", expiresAt: Date.now() + 60000, planScopeGranted: true
+  }));
+  const runtime = { dataDir: dir, agentHost: { modelProvider: null }, budget: null };
+  const registry = new ToolRegistry();
+  registerCoreTools(registry, runtime);
+  const switched = await registry.invoke("set_provider", { preference: "chatgpt" }, { sessionId: "devices:supervisor:main" });
+  assert.equal(switched.result?.ok, true, switched.result?.error);
+  assert.equal(process.env.OPENAGI_FALLBACK_PROVIDERS, "none");
+  assert.match(fs.readFileSync(path.join(dir, ".env"), "utf8"), /^OPENAGI_FALLBACK_PROVIDERS=none$/m);
+  assert.equal(runtime.agentHost.modelProvider.constructor.name, "ChatGPTPlanProvider");
+});
+
 test("Codex round-5 fixes: queued drain redirects to failover replacement and claimTask throws on blocked reuse", async (t) => {
   const dir = makeTmpDir(t, "failover-drain-");
   const deliveredKeys = [];

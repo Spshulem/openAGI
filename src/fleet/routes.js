@@ -13,7 +13,7 @@ import { summarizeSupervisorActivity } from "./activity-summary.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
-import { getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
+import { latestMorningBrief, getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
 import { runDayOneBootstrap } from "./bootstrap.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
@@ -694,6 +694,15 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
       }
+      if (parts.length === 1 && parts[0] === "morning-brief") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const store = resolveRuntime()?.agentHost?.store;
+        if (!store?.getSession) return fail(503, "Supervisor history is unavailable.");
+        const sessionId = "devices:supervisor:main";
+        const session = store.getSession(sessionId);
+        const older = store.archivedMessages?.(sessionId) ?? [];
+        return ok({ brief: latestMorningBrief([...older, ...session.messages]) });
+      }
       if (parts.length === 1 && parts[0] === "brief-schedule") {
         const cronScheduler = resolveCron();
         if (!cronScheduler) {
@@ -991,6 +1000,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (!body) return fail(400, "Send a JSON object describing the outcome, project, or customer to track.");
           try {
             const tracked = await supervisor.trackWork(body);
+            // The broker attaches current state and Active Work once. Repeating
+            // them in the receipt can exceed the wire limit after a saved write.
+            if (remote) return ok(tracked);
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
             return ok({ ...tracked, activeWork, state: state() });
           } catch (err) {
@@ -1012,7 +1024,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               resetCursor: body.resetCursor === true
             });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
-            return ok({ pass, activeWork, state: state() });
+            return ok(remote ? { pass } : { pass, activeWork, state: state() });
           } catch (err) {
             return safeActiveWorkError(err, "Active Work inventory scan failed.");
           }
@@ -1033,7 +1045,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ownerConfirmedDone: body.ownerConfirmedDone === true
             });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
-            return ok({ result, activeWork, state: state() });
+            return ok(remote ? { result } : { result, activeWork, state: state() });
           } catch (err) {
             return safeActiveWorkError(err, "Could not verify goal progress.");
           }
@@ -1051,6 +1063,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           try {
             const result = await supervisor.actActiveWork(parts[1], body, sendOptions);
             if (!result) return fail(404, "No Active Work item or proposal with that id.");
+            if (remote) return ok({ result });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
             return ok({ result, activeWork, state: state() });
           } catch (err) {
@@ -2035,7 +2048,25 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 ? supervisor.threadDetail(threadKey, convOptions)
                 : supervisor.threadDetail(threadKey))) ?? initialThread
             : initialThread;
-          return ok({ thread: conversation ? { ...thread, conversation } : thread });
+          const detail = conversation ? { ...thread, conversation } : thread;
+          // Older workers append every failed/queued send after the latest
+          // answer. Place receipts by time without reordering real events or
+          // moving the pagination cursor onto a synthetic message.
+          const messages = detail.conversation?.messages;
+          if (threadKey.startsWith("coding:") && Array.isArray(messages)) {
+            const receipt = m => /^(?:coding-queue|queued):/.test(m?.id ?? "");
+            const queued = messages.filter(receipt);
+            if (queued.length) {
+              const ordered = messages.filter(m => !receipt(m));
+              for (const item of queued) {
+                const index = ordered.findIndex(m => Date.parse(m.at) > Date.parse(item.at));
+                if (index < 0) ordered.push(item);
+                else ordered.splice(index, 0, item);
+              }
+              return ok({ thread: { ...detail, conversation: { ...detail.conversation, messages: ordered } } });
+            }
+          }
+          return ok({ thread: detail });
         }
         if (parts[2] === "settings") {
           if (method === "GET") {

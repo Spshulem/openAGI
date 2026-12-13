@@ -220,8 +220,9 @@ export function createCodingRoute({
           if (method !== "POST") return fail(405, "Use POST.");
           const approvalId = decodeURIComponent(parts[1]);
           const body = (await readBody?.()) ?? {};
+          if (typeof body.decision !== "string" || !body.decision.trim()) return fail(400, "An explicit decision is required.");
           const res = await approvalStore.resolve(approvalId, {
-            decision: body.decision ?? "approve",
+            decision: body.decision,
             answer: body.answer ?? null,
             decidedBy: body.decidedBy ?? actor ?? "owner",
             expectedRevision: body.expectedRevision ?? null
@@ -693,7 +694,12 @@ export function createCodingRoute({
             : rawSup;
         }
 
-        const merged = [...codingHits, ...supervisorHits]
+        const codingCap = Math.min(codingHits.length, limit - Math.min(supervisorHits.length, Math.floor(limit / 2)));
+        const supCap = limit - codingCap;
+        const merged = [
+          ...codingHits.slice(0, codingCap),
+          ...supervisorHits.slice(0, supCap)
+        ]
           .sort((a, b) => String(b.at ?? b.ts ?? "").localeCompare(String(a.at ?? a.ts ?? "")))
           .slice(0, limit);
         return ok({ query, hits: merged });

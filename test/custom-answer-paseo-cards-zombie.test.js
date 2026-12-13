@@ -40,7 +40,6 @@ function makeSupervisor(t, { now = makeClock(), threads = [], prs = new Map(), a
   const dir = tempDir(t);
   const supervisor = new FleetSupervisor({
     dataDir: dir,
-    now,
     config: {
       mode: "auto",
       ownerName: "Spencer",
@@ -49,6 +48,7 @@ function makeSupervisor(t, { now = makeClock(), threads = [], prs = new Map(), a
     },
     runtime,
     deps: {
+      now,
       listCodexThreads: async () => [],
       listClaudeThreads: async () => [],
       listConductorThreads: async () => [],
@@ -533,6 +533,7 @@ test("transfer dedup preserves live Paseo question cards, and handoff watch repo
   });
 
   // 1. Tick suppresses quiet transferred Paseo thread (count === 1) while preserving the transferred Paseo thread with live pendingCard!
+  now.advance(49 * 60 * 60_000); // the same unresolved question is still returned by Paseo
   await supervisor.tick("test-transfer-preserve");
   assert.equal(supervisor.lastSuppressedPaseoCount, 1, "quiet transferred Paseo thread is suppressed, live card thread is preserved");
   assert.ok(supervisor.lastThreads.has("paseo:local.explora-1"));

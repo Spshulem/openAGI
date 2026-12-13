@@ -2942,7 +2942,11 @@ export async function startNativeCodingSession(supervisor, {
   const prefHost = typeof ownerPreferences?.defaultAgentHost === "string" && ownerPreferences.defaultAgentHost.trim()
     ? ownerPreferences.defaultAgentHost.trim()
     : null;
-  const resolvedHostNodeId = explicitHostNodeId ?? target.fromHostNodeId ?? prefHost ?? localNodeId ?? "local";
+  const requestedHost = explicitHostNodeId ?? target.fromHostNodeId ?? prefHost ?? localNodeId ?? "local";
+  // The two daemons have independent IDs. Never guess that a remote
+  // Paseo host is local, even if its workspace path also exists here.
+  const resolvedHostNodeId = requestedHost === supervisor?.config?.paseo?.localServerId
+    ? localNodeId ?? "local" : requestedHost;
   const resolvedRepo = target.repo;
   const projectName = target.projectName;
   const workspaceLabel = target.workspaceLabel;
@@ -3130,7 +3134,9 @@ export async function startNativeCodingSession(supervisor, {
       || hasExplicitModel
     );
     let proxyHealth = null;
-    if (!hasExplicitModel) {
+    if ((supervisor?.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1" && !hasExplicitProviderOrModel) {
+      agentSettings = { ...agentSettings, provider: "codex", model: ownerPreferences?.defaultModels?.codex ?? "gpt-6.2-sol" };
+    } else if (!hasExplicitModel) {
       try {
         proxyHealth = await probeProxyAvailableProviders({
           env: supervisor?.deps?.env ?? process.env,
@@ -4258,6 +4264,7 @@ export async function batchActCards(supervisor, {
     else halted += 1;
     results.push({
       cardId: card.id,
+      threadKey: card.threadKey ?? null,
       headline: clampText(card.headline ?? card.id, 100),
       prRef: card.prRef ?? null,
       ok: itemOk,

@@ -6,6 +6,51 @@ import path from "node:path";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { OutreachStore } from "../src/outreach-store.js";
+import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
+import { PendingActionStore } from "../src/pending-actions.js";
+import { registerActiveWorkTools } from "../src/fleet/active-work.js";
+import { trackedRecheckTarget } from "../src/scheduled-prompt.js";
+
+test("a two-app checkpoint may select one original session on page two, never another chat", async () => {
+  const source = { createdBy: "owner", prompt: "Verify coding:chat_tiles and coding:chat_titan; maintain a bounded checkpoint." };
+  const items = Array.from({ length: 201 }, (_, i) => ({
+    id: "tw_" + i, state: "active", owner: { threadKey: i === 200 ? "coding:chat_tiles" : "coding:chat_other" }
+  }));
+  const fleet = { getActiveWork: ({ limit, offset }) => ({ items: items.slice(offset, offset + limit), totalMatching: items.length }) };
+  const find = prompt => trackedRecheckTarget(fleet, source, { prompt });
+  assert.equal(await find("Recheck coding:chat_tiles"), "tw_200");
+  assert.equal(await find("Check both"), null);
+  assert.equal(await find("Recheck coding:chat_other"), null);
+  items[199].owner.threadKey = "coding:chat_tiles";
+  assert.equal(await find("Recheck coding:chat_tiles"), null);
+});
+
+test("an owner monitoring job falls back only to one scoped recheck under the existing approval policy", async () => {
+  const { supervisor } = fixture();
+  const { item } = supervisor.trackWork({ project: "TileNews", goal: "Verify review disposition", doneCriteria: "Apple confirms" });
+  const input = { project: "TileNews", prompt: "Monitor Apple review", createdBy: "owner" };
+  const runtime = { fleetSupervisor: supervisor, cron: { listJobs: () => [{ task: "prompt", id: "check", input }] } };
+  const registry = new ToolRegistry();
+  registry.bindPendingActions(new PendingActionStore({ dir: path.join(supervisor.dataDir, "pending") }));
+  registerCoreTools(registry, runtime);
+  registerActiveWorkTools(registry, supervisor);
+  const ctx = { sessionId: "fixture", origin: "cron", ownerSchedule: true, scheduledJobId: "check", runtime };
+  const attempt = (args = {}, context = ctx) => registry.invoke("schedule_message", { prompt: "Check again", delaySeconds: 60, ...args }, context);
+  supervisor.updatePreferences({ autoApproveCategories: { active_work: "auto" } });
+  assert.equal((await attempt({}, { ...ctx, ownerSchedule: false })).ok, false);
+  assert.equal((await attempt({ intervalSeconds: 3600 })).ok, false);
+  assert.equal((await attempt({ project: "Other" })).ok, false);
+  assert.equal((await attempt({}, { ...ctx, __allowedTools: ["schedule_message"] })).ok, false);
+  assert.equal(supervisor.listActiveWorkRechecks().length, 0);
+  const first = await attempt();
+  assert.equal(first.result?.status, "scheduled", JSON.stringify(first));
+  assert.equal(first.result.recheck.itemId, item.id);
+  assert.equal((await attempt()).result.status, "reused");
+  supervisor.trackWork({ project: "TileNews", theme: "Android", goal: "Verify Android availability", doneCriteria: "Play confirms" });
+  assert.equal((await attempt()).ok, false);
+  const restarted = new FleetSupervisor({ dataDir: supervisor.dataDir, config: { enabled: false } });
+  assert.equal(restarted.listActiveWorkRechecks({ status: "pending" }).length, 1);
+});
 
 function fixture() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-followthrough-"));
@@ -26,6 +71,18 @@ function fixture() {
   });
   return { supervisor, outreach, advance(seconds) { now += seconds * 1000; } };
 }
+
+test("a reachable native chat only counts as running during an actual turn", () => {
+  const { supervisor } = fixture();
+  const threadKey = "coding:chat_inbox";
+  const thread = { key: threadKey, kind: "coding", id: "chat_inbox", title: "Release", live: true, agentStatus: "idle" };
+  supervisor.lastThreads.set(threadKey, thread);
+  supervisor.trackWork({ project: "News", threadKey, goal: "Verify release", doneCriteria: "App is live" });
+  for (const status of ["idle", "running", "error"]) {
+    thread.agentStatus = status;
+    assert.equal(supervisor.getActiveWork().items[0].owner.sessionStatus, status);
+  }
+});
 
 test("Active Work accepts a valid one-shot recheck, rejects conflicting timing, and dedupes after restart", () => {
   const { supervisor } = fixture();
@@ -75,7 +132,13 @@ test("a due recheck proactively emits one verified outcome or one actionable blo
   assert.equal(pass.recheckNotification.type, "verified_outcome");
   assert.equal(outreach.filter((entry) => entry.type === "fleet-active-work-recheck").length, 1, "one bounded proactive notification per pass");
   assert.equal(supervisor.listActiveWorkRechecks({ status: "notified" }).length, 1);
-  assert.equal(supervisor.listActiveWorkRechecks({ status: "checked" }).length, 1);
+  assert.deepEqual(supervisor.listActiveWorkRechecks({ status: "pending" }).map(r => r.itemId), [blocked.item.id]);
+  const next = await supervisor.scanActiveWork({ pageSize: 10, maxRepoChecks: 0, maxPromptsPerPass: 0 });
+  assert.equal(next.recheckNotification.type, "actionable_blocker");
+  assert.equal(next.recheckNotification.itemId, blocked.item.id);
+  const last = await supervisor.scanActiveWork({ pageSize: 10, maxRepoChecks: 0, maxPromptsPerPass: 0 });
+  assert.equal(last.recheckNotification, null);
+  assert.equal(supervisor.listActiveWorkRechecks({ status: "notified" }).length, 2);
 });
 
 // Morning Brief #10604 (2026-11-29): the owner's staging-only authorization
@@ -270,7 +333,8 @@ test("a pending recheck's verified item survives tracked-work churn past the cap
   supervisor.scheduleActiveWorkRecheck(verified.item.id, { delaySeconds: 30 });
   await supervisor.actActiveWork(verified.item.id, { op: "confirm_done" });
   for (let i = 0; i < 405; i += 1) supervisor.trackWork({ project: "Churn", theme: "Load", goal: `Churn goal ${i}`, doneCriteria: `Churn ${i} done` });
-  assert.ok(supervisor.activeWork.state.items.length <= 400, "the tracked-work cap still holds");
+  assert.equal(supervisor.activeWork.state.items.length, 406, "the history cap never evicts an unfinished owner goal");
+  assert.equal(supervisor.activeWork.state.items[1].goal, "Churn goal 0");
   assert.ok(supervisor.activeWork.state.items.some((item) => item.id === verified.item.id), "the recheck's item was not evicted");
   advance(31);
   const pass = await supervisor.scanActiveWork({ pageSize: 10, maxRepoChecks: 0, maxPromptsPerPass: 0, resetCursor: true });
@@ -278,6 +342,16 @@ test("a pending recheck's verified item survives tracked-work churn past the cap
   assert.equal(pass.recheckNotification?.itemId, verified.item.id);
   assert.equal(outreach.filter((entry) => entry.type === "fleet-active-work-recheck").length, 1);
   assert.equal(supervisor.listActiveWorkRechecks({ status: "notified" }).length, 1);
+});
+
+test("a full live inventory refuses new commitments without deleting earlier ones", () => {
+  const { supervisor } = fixture();
+  const first = supervisor.trackWork({ project: "QA", goal: "Verify launch" }).item;
+  supervisor.activeWork.state.items = Array.from({ length: 2000 }, (_, i) =>
+    ({ ...first, id: "tw_" + i, dedupeKey: "pinned:" + i }));
+  assert.throws(() => supervisor.trackWork({ project: "More", goal: "Next task" }), /capacity is full/);
+  assert.equal(supervisor.activeWork.state.items.length, 2000);
+  assert.equal(supervisor.activeWork.state.items[0].id, "tw_0");
 });
 
 test("a recheck notice on a coding node reaches the hosted hub's outreach exactly once", async () => {

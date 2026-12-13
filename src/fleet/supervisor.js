@@ -12,6 +12,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { readThreadConversation, unavailableConversation } from "./conversation.js";
+import { sourceTurn } from "../coding/source-turn.js";
 import { catchUpActionsAfter } from "./catch-up.js";
 import os from "node:os";
 import { SelfFixHub } from "./remote.js";
@@ -35,7 +36,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, resolveCanonicalCardProject } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, needsOwnerDecision, noticeHoldScope, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -54,7 +55,7 @@ import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio
 import { RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
-import { mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
+import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collapseDuplicateSearchRows, collectArchiveThreads, computeSearchRankingAdjustment, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
@@ -85,12 +86,14 @@ import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
   GoalContractStore,
+  isServiceTurn,
   evaluateGoalCompletion,
   goalDigestForText,
   goalExcludesSeparateDeploy,
   hasAffirmativeDeployAuthorization,
   inspectPrVerificationStatus,
   isAlreadyDeployedAndVerified,
+  contradictsDeployMerge,
   isDeployApprovalGoalGate,
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
@@ -562,13 +565,13 @@ const ITEM_ANSWER_MAX = 1200;
 function isMultiQuestionAsk(question) {
   if (Array.isArray(question?.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2) return true;
   if (!["agent-ask", "stuck"].includes(String(question?.kind ?? ""))) return false;
-  return questionItemsFor([question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
+  return questionItemsFor([question.originalMessage, question.contextSnapshot?.agentSummary, question.askContext, question.body]).length >= 2;
 }
 
 const PR_APPROVAL_QUESTION_RE = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|al|als|ing)|review(?:er|ers|s)?|ship\s+it|land\s+(?:it|this|the\s+pr)|ready\s+to\s+merge|checks?\s+(?:are\s+)?green|both\s+checks)\b/i;
 const NON_PR_ASK_TOPIC_RE = /\b(?:prod(?:uction)?|credentials?|password|api\s+key|oauth|2fa|billing|migration|sudo|admin[- ]merge)\b|--admin\b/i;
 function isPrMergeOrApprovalQuestion(question) {
-  if (!question || question.kind !== "agent-ask") return false;
+  if (!question || question.kind !== "agent-ask" || hasFollowupChoice(question)) return false;
   const headlineText = [question.title, question.body].filter(Boolean).join(" ");
   const text = [headlineText, question.askContext].filter(Boolean).join(" ");
   if (/--admin\b|\badmin[- ]merge\b/i.test(text)) return false;
@@ -590,7 +593,7 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   );
   const askedAt = Number.isFinite(effectiveAskedAt) ? effectiveAskedAt : Date.parse(question.createdAt ?? "");
   if (question.kind === "ready" && prMissing) return "PR not found";
-  if (pr && SETTLED_PR_STATES.has(pr.state)) {
+  if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
     // OR the PR settled >48h ago with no fresh agent activity in the last 48h (merged-PR ghost).
@@ -789,10 +792,11 @@ export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
       thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null,
       { knownRepos: allKnownRepos }
     );
+    const inherited = decision.question.prRef ?? thread?.prRefs?.[0] ?? null;
     return {
       ...decision.question,
       threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
-      prRef: explicitPrRef ?? decision.question.prRef ?? thread?.prRefs?.[0] ?? null,
+      prRef: explicitPrRef ?? (prOnlyInRecoveryContext(decision.question, inherited) ? null : inherited),
       playbook: decision.playbook
     };
   };
@@ -1324,6 +1328,36 @@ const QUEUED_SENDING_MS = 15 * 60_000;
 // paused-nudge alert has told the owner why by then.
 const QUEUED_ANSWER_MS = 24 * 60 * 60_000;
 
+// A narrow, deterministic exception for an agent asking whether to run
+// the local checks its owner already requested. Never answer "yes": send
+// a bounded verification instruction through the normal nudge pipeline.
+export function requestedLocalCheck(question, thread, goal, contract) {
+  if (!question || question.kind !== "agent-ask" || question.mergeAsk || question.risky
+    || question.meta?.ownerGate || question.meta?.wall || question.meta?.ownerBlocker
+    || question.meta?.cardId || question.ownerBlocker || question.threadKeys?.length
+    || !thread?.key || question.threadKey !== thread.key || thread.agentStatus !== "idle"
+    || thread.archived || thread.excluded || thread.watchOnly || thread.error || thread.meta?.watchOnly
+    || thread.meta?.activeTurn || thread.meta?.pendingCard || thread.meta?.pendingPermission
+    || thread.meta?.blockedOnOwner || thread.meta?.queued || thread.meta?.queueDepth > 0
+    || !thread.lastAgentAt || thread.lastAgentAt !== question.agentAskedAt
+    || goal?.owner?.threadKey !== thread.key || goal.state !== "active" || goal.permittedNudges !== "resume_owner"
+    || contract?.threadKey !== thread.key || contract.status !== "active" || !contract.autoContinue
+    || contract.checkpoint !== "finish_in_scope" || contract.reportOnly || contract.skipTests
+    || contract.ownerStoppedContinuation || contract.continuationCount > 0 || contract.missingOwnerGoal
+    || isServiceTurn(goal.goal) || checkHardRedLine(question).blocked) return false;
+  const permission = /^(?:should i|shall i|would you like me to|do you want me to)\s+(?:run|rerun|re-run)\s+(?:the )?(?:local )?(?:unit tests|typecheck|lint checks)\s*(?:now)?\s*\?$/i;
+  const reply = String(thread.lastAgentFull || thread.lastAgentText || "").trim();
+  if (!permission.test(reply) || !permission.test(String(question.body ?? "").trim())
+    || !Array.isArray(question.options) || question.options.length !== 2
+    || !question.options.every((o) => /^(?:yes|no)$/i.test(o))) return false;
+  const target = reply.match(/unit tests|typecheck|lint checks/i)[0].toLowerCase();
+  const instruction = String(goal.goal ?? "").trim().toLowerCase();
+  if (checkHardRedLine({ body: instruction }).blocked
+    || /\b(?:ask|before|unless|after|until|only if|do not|never|don't|don’t|skip|without|hold|pause|stop|no|approval|permission|if)\b/i.test(instruction)) return false;
+  return new RegExp("\\b(?:run|rerun|re-run) (?:the )?(?:local )?" + target + "\\b").test(instruction)
+    && question.body.toLowerCase().includes(target);
+}
+
 function ownerDelivery(answer) {
   // Options are fixed strings chosen by policy, never agent text.
   return `Owner answer: ${answer}. Continue with that.`;
@@ -1349,7 +1383,17 @@ const TRANSIENT_MODEL_STUCK_ERR_RE = /\b400\b[^\n]{0,40}\bunknown provider for m
 export function isTransientModelErrorStuckQuestion(question, thread = null) {
   if (!question || question.kind !== "stuck") return false;
   if (isFailoverHold(question)) return false;
-  if (question.meta?.ownerBlocker === true || question.meta?.ownerBlocker === "true") return false;
+  if (question.meta?.wall || question.meta?.ownerGate || question.meta?.goalContractId || question.mergeAsk) return false;
+  if (question.meta?.ownerBlocker === true || question.meta?.ownerBlocker === "true") {
+    // Older workers marked *every* exhausted generic tool retry as
+    // owner-only, including a bare model routing failure. Only concede
+    // that exact generated card with fresh, single-error evidence.
+    return question.playbook === "unblock-snag" && question.meta?.blockerKind === "env-or-tool-snag"
+      && thread?.key === question.threadKey
+      && !thread?.meta?.pendingPermission && !thread?.meta?.pendingCard && !thread?.meta?.blockedOnOwner
+      && (thread.error?.kind === "model-limit" || thread.error?.kind === "provider-auth")
+      && /^API Error:\s*(?:400\s+unknown provider for model\s+[\w./:-]+|503\s+auth_(?:unavailable|not_found)\b[^\n?]*)$/i.test(String(thread?.lastAgentFull || thread?.lastAgentText || "").trim());
+  }
   const text = [
     question.title,
     question.body,
@@ -1365,6 +1409,14 @@ export function isTransientModelErrorStuckQuestion(question, thread = null) {
   if (!isTransientModelLimit) return false;
   const opts = Array.isArray(question.options) ? question.options.map((o) => String(o ?? "").trim().toLowerCase()) : [];
   return opts.length === 0 || opts.some((o) => /^(?:keep going|stop|retry|later|dismiss)$/.test(o));
+}
+
+// An unanswered live permission can be days old. Match its identity, not just
+// the chat: a new prompt must not keep an earlier, answered card alive.
+function stillPendingInPaseo(question, thread) {
+  if (thread?.kind !== "paseo" || thread.archived || thread.excluded) return false;
+  const id = question?.meta?.paseoPermissionId;
+  return Boolean(id && (id === thread.meta?.pendingCard?.requestId || id === thread.meta?.pendingPermission?.id));
 }
 
 function isPromptOrTriageQuestion(question) {
@@ -1934,6 +1986,8 @@ export class FleetSupervisor {
     // (e.g. `spshulem/ai-seo#376` when title explicitly says `bb-website #376`)
     // never overrides the explicitly named repository.
     const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos });
+    // Existing cards can have persisted a PR inferred from an appended note.
+    if (prOnlyInRecoveryContext(question, question.prRef ?? knownThread?.prRefs?.[0])) return explicitDirect;
     if (question.prRef && parsePrRef(question.prRef)) {
       if (hasConflictingNamedRepoPr(question, question.prRef)) {
         return explicitDirect ?? null;
@@ -1952,6 +2006,7 @@ export class FleetSupervisor {
     const ledger = this.store.terminalPrs();
     for (const question of this.store.openQuestions()) {
       const known = question.threadKey ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null) : null;
+      if (hasFollowupChoice(question)) continue;
       const inferredRef = this.inferQuestionPrRef(question, known);
       if (isGoalGateQuestion(question)) {
         const prInfo = this.resolveKnownPrForQuestion(question, known, inferredRef);
@@ -3881,9 +3936,9 @@ export class FleetSupervisor {
       // 2. Auto-reap open ready / agent-ask / stuck questions whose linked PR
       //    is already MERGED or CLOSED in livePrs or terminalPrs.
       if (q.kind === "ready" || q.kind === "agent-ask" || q.kind === "stuck") {
-        const ref = this.inferQuestionPrRef(q, known) || q.prRef || null;
+        const ref = this.inferQuestionPrRef(q, known);
         const settled = ref ? settledPrs.get(String(ref).trim().toLowerCase()) : null;
-        if (settled) {
+        if (settled && !hasFollowupChoice(q)) {
           let keepPostMerge = false;
           if (q.kind === "agent-ask" && settled.state === "MERGED") {
             const replyText = known?.lastAgentFull || known?.lastAgentText || q.askContext || "";
@@ -3935,7 +3990,7 @@ export class FleetSupervisor {
             Date.parse(known?.lastUserAt ?? "") || 0
           );
           const hasLivePrompt = Boolean(known?.meta?.pendingPermission || known?.meta?.pendingCard);
-          const hasFreshReRaise = Boolean(hasLivePrompt && threadActivityMs > 0 && (nowMs - threadActivityMs) <= STALE_PROMPT_TRIAGE_MAX_AGE_MS);
+          const hasFreshReRaise = stillPendingInPaseo(q, known) || Boolean(hasLivePrompt && threadActivityMs > 0 && (nowMs - threadActivityMs) <= STALE_PROMPT_TRIAGE_MAX_AGE_MS);
           const movedOn = Boolean(known && threadAgentMs > createdMs + 2000 && !hasLivePrompt);
           const idleTooLong = !known
             || Boolean(known.archived || known.excluded)
@@ -3955,14 +4010,58 @@ export class FleetSupervisor {
     return reaped;
   }
 
+  nativeApprovalHandoffs() {
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const live = runner?.approvalStore?.liveCodexCommands?.() ?? [];
+    if (!live.length) return [];
+    const chats = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+    return live.flatMap(card => {
+      const chat = chats?.getChat?.(card.chatId);
+      if (!chat || chat.archivedAt) return [];
+      const label = redactSecrets(chat.title || "OpenAGI chat");
+      const threadKey = `coding:${chat.chatId}`;
+      const goal = this.activeWork?.findActiveGoalForThread?.(threadKey, null);
+      const priority = goal?.urgency === "asap" ? "P0" : goal?.urgency === "high" || goal?.pinned ? "P1" : "quiet";
+      return [{
+        id: `native-codex:${card.approvalId}`, kind: "native-command-handoff", status: "open",
+        threadKey, threadKeys: [threadKey], title: `Codex command approval: ${label}`,
+        body: `Review this individual request in the owning coding chat.
+${card.title}
+Command preview: ${card.command ?? "(not supplied)"}`,
+        options: [], createdAt: card.createdAt, agentAskedAt: card.createdAt,
+        meta: { approvalId: card.approvalId, revision: card.revision, app: "coding", priority },
+        openChat: openChatFor({ kind: "coding", id: chat.chatId, title: label, meta: { provider: "codex" } })
+      }];
+    });
+  }
+
+  // Presentation only. A shared PR or the first of several assignments
+  // isn't evidence that its goal belongs on this particular question.
+  decisionGoal(key, prRef) {
+    if (!key) return null;
+    const tracked = this.activeWork.findActiveGoalForThread(key, prRef);
+    if (tracked?.owner?.threadKey === key) {
+      const matches = this.activeWork.state.items.filter((item) => item.owner?.threadKey === key
+        && !item.outcomeVerified && item.state !== "done"
+        && (!prRef || !item.prRef || item.prRef.toLowerCase() === prRef.toLowerCase()));
+      if (matches.length !== 1 || isServiceTurn(matches[0].goal)) return null;
+      return matches[0];
+    }
+    const contract = this.goalContracts.get(key);
+    if (!contract || contract.missingOwnerGoal || isServiceTurn(contract.goal)
+      || (contract.prRef && prRef && contract.prRef.toLowerCase() !== prRef.toLowerCase())) return null;
+    return { goal: contract.goal, doneCriteria: contract.doneCriteria };
+  }
+
   getState() {
     const store = this.store;
     const now = this.now();
-    const allOpen = store.openQuestions();
+    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()];
     // Snoozed (the owner's Later): off the questions, cards and every count
     // built from them below, and back on the first read after the snooze.
     const open = allOpen.filter((question) => {
       if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
       const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
       return !keys.length || keys.some((key) => !store.mutedUntil(key));
     });
@@ -4108,7 +4207,7 @@ export class FleetSupervisor {
       threadAssignments,
       knownRepos: this.knownRepoSlugs(),
       activeGoalResolver: (tKey, prRef) => {
-        try { return this.activeWork.findActiveGoalForThread(tKey, prRef); }
+        try { return this.decisionGoal(tKey, prRef); }
         catch (error) { degrade("active-goal", error, tKey); return null; }
       },
       onCardError: (question, error) => degrade("card", error, question?.id)
@@ -4296,6 +4395,15 @@ export class FleetSupervisor {
         items: overdueItems
       };
     }
+
+  ownerDecisionProject(question, thread, organization) {
+    const project = resolveCanonicalCardProject(question, {
+      organizationProjects: organization.projects, thread,
+      projectAliases: organization.projectAliases,
+      orgOverride: organization.threadAssignments?.[question.threadKey]
+    });
+    return organization.projects.find((p) => p.name === project) ?? null;
+  }
 
   enrichQuestionView(questionView, rows, blockingResolver, { organizationProjects = null } = {}) {
     const key = questionView?.threadKey ?? null;
@@ -4563,7 +4671,7 @@ export class FleetSupervisor {
       }
       return null;
     };
-    const openChat = question.threadKey ? chatOf(question.threadKey) : null;
+    const openChat = question.openChat ?? (question.threadKey ? chatOf(question.threadKey) : null);
     const chats = (question.threadKeys ?? []).map((key) => ({ threadKey: key, ...(chatOf(key) ?? { app: null, url: null, label: key, note: null }) }));
     const options = question.options ?? [];
     const isPaseoThread = Boolean(parsePaseoThreadKey(question.threadKey));
@@ -4574,7 +4682,7 @@ export class FleetSupervisor {
         || openChat?.app === "workbench" || question.meta?.app === "workbench" || String(question.threadKey ?? "").startsWith("workbench:")
         || openChat?.app === "coding" || question.meta?.app === "coding" || isCodingThread
       );
-    const inApp = (question.kind === "agent-card" && !isInlineAppCard)
+    const inApp = question.kind === "native-command-handoff" || (question.kind === "agent-card" && !isInlineAppCard)
       || (!isPaseoThread && !isCodingThread && !options.some((option) => !APP_ONLY_OPTIONS.has(option)));
     const prRef = question.prRef ?? null;
     const prUrl = question.prUrl
@@ -4832,6 +4940,9 @@ export class FleetSupervisor {
   // (live same-provider model switch or clean cross-provider handoff).
   async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null, forceCrossProvider = false } = {}) {
     const keyStr = String(threadKey ?? "").trim();
+    if (keyStr.startsWith("coding:") && (this.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1") {
+      return { ok: false, detail: "Automatic proxy failover is disabled for ChatGPT-only coding." };
+    }
     const proxyHealth = await probeProxyAvailableProviders({
       env: this.deps?.env ?? process.env,
       fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch
@@ -5159,7 +5270,7 @@ export class FleetSupervisor {
       }
       else blocked += 1;
     }
-    return { status: blocked || late || !sent ? "blocked" : "sent", route: null, detail: `${sent} resumed, ${blocked} not reachable${late ? `, ${late} not sent (out of time)` : ""}; open the thread and retry if needed` };
+    return { status: blocked || late || !sent ? "blocked" : "sent", route: null, detail: `${sent} resume request${sent === 1 ? "" : "s"} accepted, ${blocked} not reachable${late ? `, ${late} not sent (out of time)` : ""}; open the thread and retry if needed` };
   }
 
   // When each nudge first waited on computer use (Auto only: the other modes
@@ -5623,6 +5734,7 @@ export class FleetSupervisor {
       return true;
     }
     if (isDeployGateQuestion) {
+      if (contradictsDeployMerge(question, prInfo)) return true;
       if (prInfo.state === "CLOSED") return true;
       if (prInfo.state === "MERGED" && isNonDeployPrTitle(prInfo.title)) return true;
       const fallbackReply = primaryThread?.lastAgentFull || primaryThread?.lastAgentText || question.askContext || "";
@@ -5648,6 +5760,10 @@ export class FleetSupervisor {
         }
       }
       if (currentContract) {
+        // The goal wording may stay identical as a QA thread changes targets.
+        // An approval for the previous PR must never authorize its replacement.
+        if (isDeployGateQuestion && question.prRef && currentContract.prRef
+          && mergeAttemptKey(question.prRef) !== mergeAttemptKey(currentContract.prRef)) return true;
         if (isDeployGateQuestion && goalExcludesSeparateDeploy(currentContract.rawGoal || currentContract.goal)) {
           return true;
         }
@@ -5817,7 +5933,7 @@ export class FleetSupervisor {
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6396,7 +6512,7 @@ export class FleetSupervisor {
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6671,7 +6787,7 @@ export class FleetSupervisor {
         delivery: {
           status: "blocked",
           route: null,
-          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+          detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
     }
@@ -6769,7 +6885,7 @@ export class FleetSupervisor {
     if (this.isStaleGoalGateQuestion(question)) {
       this.resolveOutreach(question, "dismiss", "superseded");
       const dismissed = this.dismissQuestion(id);
-      const detail = "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent.";
+      const detail = "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent.";
       return {
         ok: false,
         status: "blocked",
@@ -7061,25 +7177,32 @@ export class FleetSupervisor {
       if (byRepo) return byRepo;
     }
 
+    // Project matchers are words, not substrings of transport IDs or paths
+    // (e.g. "SEO" matched every "paseo:" key and /home/dev/paseo/...).
     const hay = [
       resolvedThread?.project,
       resolvedThread?.repo,
       resolvedThread?.title,
       resolvedThread?.workspace,
-      resolvedThread?.cwd,
-      cleanKey
+      resolvedThread?.cwd
     ].filter(Boolean).join(" ").toLowerCase();
     if (!hay) return null;
+    const matches = (term) => {
+      const escaped = term.replace(/[.*+?^$(){|}[\]\\]/g, "\\$&");
+      return new RegExp("(?:^|[^\\p{L}\\p{N}])" + escaped + "(?:$|[^\\p{L}\\p{N}])", "u").test(hay);
+    };
+    const exact = projects.find((p) => p?.name && p.name.trim().toLowerCase() === String(resolvedThread?.project ?? "").trim().toLowerCase());
+    if (exact) return exact;
 
     for (const p of projects) {
       const matchers = Array.isArray(p?.matchers)
         ? p.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
         : [];
-      if (matchers.some((m) => hay.includes(m))) return p;
+      if (matchers.some(matches)) return p;
     }
     for (const p of projects) {
       const nameLower = String(p?.name ?? "").trim().toLowerCase();
-      if (nameLower && nameLower.length >= 3 && hay.includes(nameLower)) return p;
+      if (nameLower && nameLower.length >= 3 && matches(nameLower)) return p;
     }
     return null;
   }
@@ -8116,7 +8239,7 @@ export class FleetSupervisor {
       if (entry.questionId) {
         const linkedQ = this.store.question(entry.questionId);
         if (linkedQ && this.isStaleGoalGateQuestion(linkedQ, effectiveKey)) {
-          const detail = "Stale goal-gate question: the session's goal changed before the queued approval drained; nothing was sent.";
+          const detail = "Stale goal-gate question: the goal or PR changed while the approval was queued; nothing was sent.";
           this.store.removeQueuedOwnerMessage(entry.id);
           this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-answer", questionId: entry.questionId, status: "blocked", route: "paseo-queue", detail });
           results.push({ id: entry.id, threadKey: entry.threadKey, status: "dropped-stale-goal" });
@@ -8286,7 +8409,7 @@ export class FleetSupervisor {
     return watch;
   }
 
-  async postSupervisorChatUpdate(content, { dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
+  async postSupervisorChatUpdate(content, { alreadyPersistedLocally = false, dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
     const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
     let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
     if (!cleanContent) return { posted: false, reason: "empty" };
@@ -8373,7 +8496,7 @@ export class FleetSupervisor {
     // serialized `hubProactiveGuard` used by paired-node appends, committing
     // dedupe/cooldown ONLY after conversation persistence succeeds.
     let agentReviewed = false;
-    let deliveredLocal = false;
+    let deliveredLocal = alreadyPersistedLocally;
     // OpenAGI's model budget is spent: a proactive update that would be
     // reviewed by a model (hub guard or local review) waits until it resets.
     const reviewedByModel = proactive && ((!remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function")
@@ -8656,6 +8779,10 @@ export class FleetSupervisor {
 
     const nowMs = this.now();
     const waitingOfflineKeys = new Set((this.handoffs?.waiting?.() ?? []).map((entry) => entry.threadKey));
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    // A native command pauses a real turn. Its own live handoff card owns
+    // the decision; don't enqueue a stall nudge or treat it as progress.
+    const waitingCommands = new Set((runner?.approvalStore?.liveCodexCommands?.() ?? []).map(card => "coding:" + card.chatId));
     const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
     const transferredRefs = this.lastTransferredRefs ?? (codingStore ? getTransferredPaseoRefs(codingStore) : null);
     const allCandidateThreads = [];
@@ -8733,6 +8860,7 @@ export class FleetSupervisor {
     for (const watch of active) {
       const thread = resolveWatchedThread(watch.threadKey);
       const targetKey = thread?.key || watch.threadKey;
+      if (waitingCommands.has(targetKey) || waitingCommands.has(watch.threadKey)) continue;
       if (waitingOfflineKeys.has(watch.threadKey) && waitingOfflineKeys.has(targetKey)) continue;
       const project = this.resolveProjectForThread(targetKey, thread);
       const decision = evaluateHandoffWatch({ watch, thread, project, ownerName, now: nowMs });
@@ -8953,51 +9081,37 @@ export class FleetSupervisor {
     const enforceCooldown = Boolean(this.timer)
       || notifyPrefs.checkinCooldownMinutes != null
       || Number(this.config?.proactiveCooldownMs) > 0;
+    let cooling = false;
     if (enforceCooldown) {
       const cooldownMs = Number.isFinite(Number(this.config?.proactiveCooldownMs)) && Number(this.config.proactiveCooldownMs) >= 0
         ? Number(this.config.proactiveCooldownMs)
         : effectiveCheckinCooldownMs(notifyPrefs);
       const lastChatMs = Date.parse(this.store.lastProactiveChatAt?.() ?? "");
       if (cooldownMs > 0 && Number.isFinite(lastChatMs) && nowMs - lastChatMs < cooldownMs) {
-        return { posted: false, reason: "cooldown" };
+        cooling = true;
       }
     }
 
-    const pinnedProjects = (this.store.organizationState?.()?.projects ?? []).filter(
-      (p) => p && (p.pinned === true || ["asap", "high"].includes(String(p.priority ?? "").toLowerCase()))
-    );
-    const matchPinnedProject = (q) => {
-      if (!pinnedProjects.length || !q) return null;
-      const t = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
-      const hay = [
-        q.title, q.body, q.prRef, q.contextSnapshot?.project, q.contextSnapshot?.repo,
-        t?.project, t?.repo, t?.title, t?.workspace
-      ].filter(Boolean).join(" ").toLowerCase();
-      if (!hay) return null;
-      for (const p of pinnedProjects) {
-        const name = String(p.name ?? "").trim().toLowerCase();
-        const repo = String(p.repo ?? "").trim().toLowerCase();
-        const matchers = Array.isArray(p.matchers) ? p.matchers.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean) : [];
-        if ((repo && hay.includes(repo)) || (name && name.length >= 3 && hay.includes(name)) || matchers.some((m) => hay.includes(m))) {
-          return p;
-        }
-      }
-      return null;
-    };
-
+    const organization = this.store.organization();
+    const pinnedProjects = organization.projects.filter((p) => p.pinned || ["asap", "high"].includes(p.priority));
+    const urgentIds = new Set();
     const contexts = new Map();
     const openQs = this.store.openQuestions();
     // FYIs and session errors are never part of a check-in.
     const openActionable = openQs.filter((q) => {
       if (!q || q.status !== "open" || classifyAsk(q) !== "decision") return false;
-      if (this.awaitingReview.has(q.id)) return false;
       // The owner chose Later on it (snoozed now, or back from a snooze): it is
       // no news for a check-in; when it comes back it simply reappears.
       if (q.snoozedAt) return false;
-      const pinnedProj = matchPinnedProject(q);
-      const effectiveQ = pinnedProj
-        ? { ...q, pinnedProject: true, priority: pinnedProj.priority ?? q.priority ?? "high" }
-        : q;
+      const ownerThread = q.threadKey ? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) : null;
+      const project = this.ownerDecisionProject(q, ownerThread, organization);
+      const priority = project?.priority ?? q.meta?.projectPriority;
+      const urgent = priority === "asap" || priority === "high";
+      if (urgent) urgentIds.add(q.id);
+      if (this.awaitingReview.has(q.id) && !urgent) return false;
+      if (cooling && !urgent) return false;
+      if (notifyPrefs.cadence === "quiet_until_ready" && ["normal", "low"].includes(priority)) return false;
+      const effectiveQ = project ? { ...q, priority, pinnedProject: urgent } : q;
       if (isSuppressedFromProactiveChat(effectiveQ, notifyPrefs)) return false;
       const keys = q.threadKeys ?? (q.threadKey ? [q.threadKey] : []);
       if (keys.length && keys.every((key) => this.store.mutedUntil(key))) return false;
@@ -9016,7 +9130,7 @@ export class FleetSupervisor {
       const thread = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
       if (isClosedOrContradictoryDecision(q, thread, ctx)) return false;
       // Still waiting on its owning agent for context: not surfaced yet.
-      if (shouldHoldForContext(q, ctx, nowMs)) return false;
+      if (!urgent && shouldHoldForContext(q, ctx, nowMs)) return false;
       return true;
     });
 
@@ -9033,6 +9147,7 @@ export class FleetSupervisor {
     });
     const { deltas: rawDeltas } = this.store.diffSurfacedDecisions(verified, { now: started });
     if (!rawDeltas.length) {
+      if (cooling) return { posted: false, reason: "cooldown" };
       if (notifyPrefs.cadence !== "off" && pinnedProjects.length > 0) {
         const alertRes = await this.emitPinnedProjectWatchAlert(pinnedProjects, { nowMs });
         if (alertRes?.posted) return alertRes;
@@ -9044,7 +9159,7 @@ export class FleetSupervisor {
     // asks, then tool permissions; newest change first within each.
     const rank = (q) => (q.kind === "ready" || q.mergeAsk ? 0 : (q.kind === "prompt" ? 2 : 1));
     const changedAt = (q) => Date.parse(q.updatedAt ?? q.createdAt ?? "") || 0;
-    const sortedDeltas = [...rawDeltas].sort((a, b) => rank(a.question) - rank(b.question) || changedAt(b.question) - changedAt(a.question));
+    const sortedDeltas = [...rawDeltas].sort((a, b) => Number(urgentIds.has(b.question.id)) - Number(urgentIds.has(a.question.id)) || rank(a.question) - rank(b.question) || changedAt(b.question) - changedAt(a.question));
     // Collapse duplicate sessions targeting the exact same project/title or PR
     // so identical items never appear back-to-back in one check-in.
     const deltas = dedupeDecisionDeltas(sortedDeltas, (q) => contexts.get(q.id));
@@ -9097,9 +9212,12 @@ export class FleetSupervisor {
         deltaCount: shownDeltas.length,
         decisionKeys: shownDeltas.map((d) => d.decisionKey),
         decisionTokens: shownDeltas.map((d) => `${d.decisionKey}:${d.materialHash || ""}`),
-        decisionKinds: shownDeltas.map((d) => (d.question?.mergeAsk || d.question?.kind === "ready"
-          ? "ready"
-          : (d.question?.risky ? "risky" : String(d.question?.kind ?? "agent-ask"))))
+        decisionKinds: shownDeltas.map(({ question }) => {
+          if (question.mergeAsk || question.kind === "ready") return "ready";
+          if (question.risky) return "risky";
+          if (urgentIds.has(question.id)) return "urgent-project";
+          return question.kind ?? "agent-ask";
+        })
       }
     });
     // Only what was shown, and only once it reached the owner's copy (or was
@@ -9431,14 +9549,20 @@ export class FleetSupervisor {
     let threads = this._collectIndexThreads(state);
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
-    // Keep remote embedding backfill off the lexical search critical path so a slow/unavailable
-    // embedding endpoint never delays search responses; backfill runs asynchronously in the background.
+    // Keep remote embedding backfill off the lexical search critical path, and skip
+    // blocking sync re-indexing when the index was already synced within 60s so
+    // Command-K Deep Search returns immediately instead of hanging for seconds.
     const activeWork = this._activeWorkItems();
-    await this.sessionIndex.indexThreads(threads, {
-      cards: state?.cards ?? [],
-      activeWork,
-      embedBudget: 0
-    });
+    const lastSearchSyncAgeMs = Date.now() - (this._lastSearchIndexSyncAt ?? 0);
+    const shouldSyncInline = forceDeep || lastSearchSyncAgeMs > 60_000 || !this._lastSearchIndexSyncAt;
+    if (shouldSyncInline) {
+      await this.sessionIndex.indexThreads(threads, {
+        cards: state?.cards ?? [],
+        activeWork,
+        embedBudget: 0
+      });
+      this._lastSearchIndexSyncAt = Date.now();
+    }
     void this._refreshSessionIndexBackground();
 
     // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.
@@ -9553,7 +9677,9 @@ export class FleetSupervisor {
     const isClaude = providerRaw.includes("claude");
     const isAntigravity = providerRaw.includes("antigravity") || providerRaw === "agy";
     const curModel = String(binding.model ?? chat.model ?? "").trim() || null;
-    const curEffort = String(binding.effort ?? binding.reasoningEffort ?? "medium").trim() || "medium";
+    const curEffort = String(binding.effort ?? binding.reasoningEffort ?? chat.metadata?.thinkingOptionId ?? "medium").trim() || "medium";
+    const directCodex = binding.runner === "direct" && providerRaw === "codex";
+    const tier = directCodex ? binding.serviceTier ?? "default" : null;
     const curPerms = String(binding.modeId ?? binding.permissions ?? (isClaude ? "bypassPermissions" : "full-access")).trim();
 
     const defaultModels = isAntigravity
@@ -9570,11 +9696,10 @@ export class FleetSupervisor {
             { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
           ]
         : [
+            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
             { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
             { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
-            { id: "gpt-6-luna", label: "GPT-6 Luna" },
-            { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
-            { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
+            { id: "gpt-6-luna", label: "GPT-6 Luna" }
           ];
     const modelChoices = defaultModels.map((m) => ({ ...m, selectable: true }));
     if (curModel && !modelChoices.some((m) => m.id === curModel)) {
@@ -9603,33 +9728,42 @@ export class FleetSupervisor {
     if (curPerms && !permissionChoices.some((p) => p.id === curPerms)) {
       permissionChoices.unshift({ id: curPerms, label: curPerms, selectable: true });
     }
-    const busy = String(chat.status ?? "").toLowerCase() === "running";
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending", requireDirectHandler: true })?.length ?? 0;
+    const sourceBusy = sourceTurn(chat)?.fresh === true;
+    const busy = sourceBusy || String(chat.status ?? "").toLowerCase() === "running"
+      || runner?.status?.()?.activeTurnChatIds?.includes(cid) === true;
     return {
       ok: true,
       settings: {
-        status: busy ? "busy" : "ready",
+        status: pending ? "pending" : busy ? "busy" : "ready",
         provider: providerRaw || "direct",
         serverId: chat.hostNodeId ?? "local",
         agentId: cid,
         updatedAt: chat.updatedAt ?? null,
-        targetFingerprint: `coding:${cid}:${chat.updatedAt ?? ""}:${curModel ?? ""}:${curEffort}:${curPerms}`,
+        targetFingerprint: `coding:${cid}:${chat.updatedAt ?? ""}:${providerRaw}:${curModel ?? ""}:${curEffort}:${curPerms}:${tier ?? ""}`,
         authoritative: true,
         current: {
           model: curModel,
           reasoningEffort: curEffort,
           permissions: curPerms,
-          serviceTier: null
+          serviceTier: tier
         },
         supported: {
           model: modelChoices,
           reasoningEffort: effortChoices,
           permissions: permissionChoices,
-          serviceTier: []
+          serviceTier: directCodex ? [
+            { id: "default", label: "Normal" },
+            { id: "priority", label: "Fast" },
+            { id: "ultrafast", label: "Ultrafast" }
+          ] : []
         },
-        unavailable: {},
-        pendingPermissionCount: 0,
+        unavailable: directCodex ? {} : { serviceTier: "Speed is only available for native Codex sessions." },
+        pendingPermissionCount: pending,
         activeTurn: null,
-        takesEffect: busy
+        takesEffect: sourceBusy ? "Paseo is still running this conversation. Wait for the current turn before switching."
+          : busy
           ? "Changes take effect on the next OpenAGI native turn."
           : "The next OpenAGI native turn uses the confirmed settings."
       }
@@ -9646,8 +9780,20 @@ export class FleetSupervisor {
     if (typeof codingStore.updateChat !== "function") {
       return { ok: false, status: "unavailable", detail: "Coding store cannot update session settings." };
     }
+    const before = this._codingSessionSettings(rawKey).settings;
+    if (body.targetFingerprint && body.targetFingerprint !== before.targetFingerprint) {
+      return { ok: false, status: "stale-target", detail: "Session changed; refresh settings before applying changes." };
+    }
+    if (before.status !== "ready") return { ok: false, status: before.status, detail: "Finish the active turn or pending approval before updating settings." };
     const binding = { ...(chat.executionBinding ?? {}) };
     const changed = [];
+    if (body.serviceTier !== undefined) {
+      if (!before.supported.serviceTier.some(({ id }) => id === body.serviceTier)) {
+        return { ok: false, status: "unsupported", detail: "Speed tier unavailable for this session." };
+      }
+      binding.serviceTier = body.serviceTier;
+      changed.push(`speed=${binding.serviceTier}`);
+    }
     if (typeof body.model === "string" && body.model.trim()) {
       binding.model = body.model.trim();
       changed.push(`model=${binding.model}`);
@@ -9670,6 +9816,11 @@ export class FleetSupervisor {
       ...(binding.model ? { model: binding.model } : {})
     }, { preserveUpdatedAt: true });
     const refreshed = this._codingSessionSettings(rawKey);
+    if (changed.length && (refreshed?.settings?.current?.serviceTier !== (binding.serviceTier ?? before.current.serviceTier)
+      || (body.model && refreshed?.settings?.current?.model !== binding.model)
+      || (body.reasoningEffort && refreshed?.settings?.current?.reasoningEffort !== binding.effort))) {
+      return { ok: false, status: "unconfirmed", detail: "Could not confirm the requested settings." };
+    }
     return {
       ok: true,
       settings: refreshed?.settings ?? null,
@@ -9917,12 +10068,44 @@ export class FleetSupervisor {
     // thread is not an orphan either.
     const nowMs = this.now();
     const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
+    const decisionCards = new Map();
+    // Reuse the deck's presentation rules, not getState() (which can
+    // refresh model health and wake questions). A collapsed duplicate or
+    // context hold must not reappear in Projects as a new owner decision.
+    if (openQuestions.length) {
+      const failed = new Set();
+      try {
+        const eligible = openQuestions.filter((q) => !heldIds.has(q.id));
+        const deck = buildSupervisorDeck({ snapshot: mergedSnapshot, questions: eligible, organization }, {
+          preferences: this.store.preferences(), now: nowMs,
+          threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
+          prsByKey: this.lastPrs, knownRows: this.knownRows,
+          projectAliases: this.store.projectAliases?.(),
+          activeGoalResolver: (key, ref) => this.decisionGoal(key, ref),
+          onCardError: (q) => failed.add(q.id)
+        });
+        const actionable = new Map(deck.cards.filter((c) => c.needsYou !== false).map((c) => [c.questionId, c]));
+        for (const q of eligible) {
+          if (!failed.has(q.id) && !actionable.has(q.id)) heldIds.add(q.id);
+          const card = actionable.get(q.id);
+          if (card) decisionCards.set(q.id, card);
+        }
+      } catch { /* Preserve all potential decisions if deck construction fails. */ }
+    }
     const terminalPrs = typeof this.store?.terminalPrs === "function"
       ? this.store.terminalPrs()
       : (this.store?.state?.terminalPrs ?? null);
     const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
-      openQuestions,
+      openQuestions: openQuestions.map(q => {
+        const card = decisionCards.get(q.id);
+        if (!card) return q;
+        // Use the same source and decision as the app without mutating stored questions.
+        return { ...q, decisionView: card.decisionView, boundPrRef: card.prRef,
+          checked: card.decisionContext?.verified,
+          title: card.headline, originalMessage: card.originalMessage,
+          originalMessageTruncated: card.originalMessageTruncated, questionItems: card.questionItems };
+      }),
       allQuestions,
       awaitingReviewIds: heldIds,
       followupReminderHours,
@@ -10330,7 +10513,8 @@ export class FleetSupervisor {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const indexedSession = !existingContract ? resolveIndexedSession(thread.key) : null;
+      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isServiceTurn(existingContract.goal)
+        ? resolveIndexedSession(thread.key) : null;
       const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {
         try { return this.activeWork.findActiveGoalForThread(thread.key, fallbackPrRef); }
@@ -10351,8 +10535,12 @@ export class FleetSupervisor {
       if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
       const hasNonGenericSend = decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action) && d.playbook !== "goal-continuation");
       if (hasNonGenericSend) continue;
-      const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
-      if (hasRealAsk) continue;
+      const liveAsks = asks.filter((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
+      const localCheck = liveAsks.length === 1 && requestedLocalCheck(liveAsks[0].question, thread, activeGoal, contract)
+        && this.activeWork.state.items.filter((g) => g.owner?.threadKey === thread.key && g.state !== "done").length === 1
+        && !store.openQuestions().some((q) => (q.threadKey === thread.key || q.threadKeys?.includes(thread.key))
+          && (q.dedupeKey !== liveAsks[0].question.dedupeKey || isQuestionSnoozed(q, started)));
+      if (liveAsks.length && !localCheck) continue;
 
       // Honor linked ActiveWork item nudge permissions, snooze, and completion state
       // (including recently owner-verified completed items that findActiveGoalForThread filters out).
@@ -10474,7 +10662,19 @@ export class FleetSupervisor {
       }
 
       const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !effectivePr));
-      const verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
+      let verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
+      if (localCheck) {
+        if (prUnreadable || verdict.scopeRestricted || verdict.staleReport || verdict.peerWait
+          || !["waiting", "continue_goal"].includes(verdict.verdict) || activeGoal.awaitingFollowup
+          || !goalAcceptsAutoContinuation(activeGoal, started)) continue;
+        const check = thread.lastAgentText?.match(/unit tests|typecheck|lint checks/i)?.[0];
+        if (!check) continue;
+        verdict = {
+          verdict: "continue_goal", nextStage: "implement_and_verify",
+          reason: "owner already requested local verification",
+          continuationMessage: SUPERVISOR_PREFIX + " Run the requested local " + check + " once, in the existing isolated workspace. Report the result and evidence. Do not change permissions, install dependencies, modify shared data, spend, publish, merge, deploy, or send external messages. If blocked, give the exact missing prerequisite."
+        };
+      }
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
         resolveOpenDeployApprovalGates(thread.key, "goal verified complete");
@@ -10576,6 +10776,7 @@ export class FleetSupervisor {
         if (repeatsLastSend(thread, ledger, messageHash) || recentSameGoalNudges.length >= 2) {
           continue;
         }
+        if (localCheck) asks.splice(asks.indexOf(liveAsks[0]), 1);
         decisions.push({
           threadKey: thread.key,
           state: classified.state,
@@ -10763,8 +10964,8 @@ export class FleetSupervisor {
               : verdict.ownerGate === "store_submit"
                 ? `Submit for store review? ${label}`
                 : `Owner unblock needed: ${label}`;
-        const progressSummary = clampText(redactSecrets(thread.lastAgentText || thread.lastAgentFull || ""), 100);
-        const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 140);
+        const progressSummary = clampText(redactSecrets(thread.lastAgentFull || thread.lastAgentText || ""), 480);
+        const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 250);
         const body = clampText(
           redactSecrets(
             `Blocked on: ${blockerSummary}`
@@ -10795,10 +10996,12 @@ export class FleetSupervisor {
             ),
             agentAskedAt: thread.lastAgentAt ?? null,
             reviewBrief: {
-              context: clampText(redactSecrets(contract.goal || label), 220) || null,
+              context: clampText(redactSecrets("Goal: " + (contract.goal || label)), 240),
               whatChanged: progressSummary || blockerSummary || null,
               decision: blockerSummary || null,
-              recommendation: options[0] ? `Review blocker and choose "${options[0]}" or reply directly.` : null,
+              recommendation: contract.checkpoint === "review_first"
+                ? "You asked to review this step first. Check the result before allowing it to proceed."
+                : "Check the evidence against the goal. Only authorize the named step if it is in scope.",
               suggestedReplies: options.slice(0, 3),
               deterministic: true
             },
@@ -11090,6 +11293,38 @@ export class FleetSupervisor {
 
   async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "codex", "antigravity"], reason = null, linked = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (cleanKey.startsWith("coding:")) {
+      if (preferredProviders?.length !== 1 || preferredProviders[0] !== "codex") {
+        return { ok: false, status: "unsupported", detail: "Select Codex explicitly for a native handoff." };
+      }
+      const read = this._codingSessionSettings(cleanKey);
+      if (!read?.ok) return read;
+      const { agentId: id, provider, status } = read.settings;
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const chat = store.getChat(id);
+      const binding = chat?.executionBinding;
+      if (chat?.executionState !== "direct_owned" || binding?.runner !== "direct" || chat.archivedAt || chat.status === "closed") {
+        return { ok: false, status: "unsupported", detail: "Only open, directly managed chats can be moved in place." };
+      }
+      const queue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.();
+      if (status !== "ready" || queue?.list?.(id)?.some(item => ["queued", "editing", "dispatching", "streaming", "waiting_for_host"].includes(item.status))) {
+        return { ok: false, status: status === "pending" ? "pending" : "busy", detail: "Resolve the pending turn or approval before switching." };
+      }
+      if (provider === "codex") return { ok: true, status: "unchanged", inPlace: true, newKey: cleanKey, provider };
+      if (!["claude", "claude-code", "antigravity", "agy"].includes(provider) || [binding.modeId, chat.metadata?.modeId].includes("plan")) {
+        return { ok: false, status: "unsupported", detail: "This provider or planning mode cannot be moved automatically." };
+      }
+      const model = this.store?.preferences?.()?.defaultModels?.codex ?? "gpt-6.2-sol";
+      const brief = buildRedactedHandoffBrief(store, id);
+      const updated = store.updateChat(id, {
+        provider: "codex", model, status: "idle",
+        executionBinding: { ...binding, provider: "codex", model, nativeSessionId: null, externalRef: id, resumeCommand: null, handoffBrief: brief },
+        metadata: { ...chat.metadata, provider: "codex", model, nativeHandle: null, nativeSessionId: null, resumeCommand: null,
+          failoverFromProvider: provider, failoverFromModel: chat.model, failoverThroughSeq: chat.lastSeq ?? 0, lastStatus: "idle" }
+      });
+      if (updated?.executionBinding?.provider !== "codex") return { ok: false, status: "unconfirmed", detail: "Could not confirm the Codex binding." };
+      return { ok: true, status: "prepared", inPlace: true, newKey: cleanKey, provider: "codex", model, detail: "Same chat, Codex on the next turn. No prompt sent." };
+    }
     const parsed = parsePaseoThreadKey(cleanKey);
     if (!parsed) {
       return { ok: false, status: "unsupported", detail: "Only Paseo coding sessions (`paseo:<serverId>.<agentId>`) support automatic provider failover." };
@@ -14110,7 +14345,7 @@ export class FleetSupervisor {
     const pr = Number(/#(\d+)$/.exec(prRef ?? "")?.[1]);
     const label = ownerLabel(thread, pr > 0 ? pr : null, parsePrRef(prRef ?? "")?.repo);
     const limits = this.config.limits ?? DEFAULTS;
-    const isMergeVerdict = asksToMerge(verdict.question);
+    const isMergeVerdict = asksToMerge(verdict.question) && !hasFollowupChoice({ ...verdict.question, askContext: reply.text });
     if (isMergeVerdict && this.mode === "auto" && item.pr?.state === "OPEN") {
       const fixable = agentFixablePrBlockers(item.pr);
       const maxAttempts = limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress;
@@ -15744,7 +15979,9 @@ export class FleetSupervisor {
       if (idxStore) {
         try { await idxStore.ready; } catch { /* best effort */ }
         for (const { thread } of items) {
-          if (!thread?.key || this.goalContracts.get(thread.key)) continue;
+          if (!thread?.key) continue;
+          const existing = this.goalContracts.get(thread.key);
+          if (existing && !existing.missingOwnerGoal && !isServiceTurn(existing.goal)) continue;
           try {
             const rec = typeof idxStore.getSessionSync === "function"
               ? idxStore.getSessionSync(thread.key)
@@ -15978,6 +16215,7 @@ export class FleetSupervisor {
       }
     }
 
+    const scanOrganization = store.organization();
     for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
       // A send failure says whether any member's send may have landed, from
       // each chat's own ledger: the question's prose is shortened when it is
@@ -16021,7 +16259,7 @@ export class FleetSupervisor {
       }
       // Do not re-open stale (>48h) un-pinned prompt / triage / agent-card ghosts
       // when the underlying thread has been idle >48h without re-raising.
-      if (isPromptOrTriageQuestion(fields)) {
+      if (isPromptOrTriageQuestion(fields) && !stillPendingInPaseo(fields, askThread)) {
         const existingOpen = store.openQuestions().find((q) => q.dedupeKey === fields.dedupeKey) ?? null;
         if (existingOpen?.pinned !== true) {
           const askedMs = Date.parse(String(fields.agentAskedAt ?? existingOpen?.createdAt ?? ""));
@@ -16057,7 +16295,12 @@ export class FleetSupervisor {
         }
       }
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
-      const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
+      const project = this.ownerDecisionProject(fields, askThread, scanOrganization);
+      const originTime = fields.agentAskedAt;
+      const originalMessage = ["agent-ask", "agent-card"].includes(fields.kind) && originTime && originTime === askThread?.lastAgentAt && !askThread.lastAgentPreviewOnly
+        ? askThread.lastAgentFull : null;
+      const question = store.upsertQuestion({ ...fields, originalMessage,
+        meta: project ? { ...fields.meta, projectPriority: project.priority } : fields.meta, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
       asked.add(question.dedupeKey);
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
@@ -16153,6 +16396,7 @@ export class FleetSupervisor {
       const autoExpectedHeadSha = askPr?.headOid ?? askPr?.headSha ?? null;
       const askCombinedText = `${fields.title ?? ""}\n${fields.body ?? ""}`;
       const isSoleMergeOrReviewAsk = (() => {
+        if (hasFollowupChoice(fields)) return false;
         if (fields.kind === "ready" || fields.mergeAsk) return true;
         if (!["agent-ask", "agent-card"].includes(fields.kind)) return false;
         // Reject multi-question asks or compound questions combining review/merge
@@ -16946,6 +17190,7 @@ export class FleetSupervisor {
       for (const openQ of store.openQuestions()) {
         if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick) break;
         if (String(openQ.dedupeKey ?? "").startsWith("held:")) continue;
+        if (hasFollowupChoice(openQ)) continue;
         if (!(openQ.kind === "ready" || openQ.mergeAsk === true || isPrMergeOrApprovalQuestion(openQ))) continue;
         if (!openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true" || openQ.meta?.ownerBlocker === true) continue;

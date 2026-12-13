@@ -93,6 +93,7 @@ const EXACT = new Set([
   "GET /fleet/api/workspaces",
   "GET /fleet/api/hierarchy",
   "GET /fleet/api/portfolio",
+  "GET /fleet/api/morning-brief",
   "GET /fleet/api/requests",
   "GET /fleet/api/ask-supervisor",
   "GET /fleet/api/active-work",

@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,11 +10,34 @@ import {
   CodexCliProvider,
   claudeCliStatus,
   codexCliStatus,
+  verifyCodexCliStatus,
   findCliBinary
 } from "../src/cli-subscription-providers.js";
 import { createModelProvider, DeterministicModelProvider } from "../src/model-provider.js";
 import { createDefaultRuntime, createHostedInterface } from "../src/index.js";
 import { _resetDataDirCache } from "../src/data-dir.js";
+
+test("cold Codex primary awaits the login probe before an opted-in API fallback", async t => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-primary-probe-"));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const bin = makeExec(path.join(homeDir, "bin", "codex"));
+  fs.mkdirSync(path.join(homeDir, ".codex"));
+  fs.writeFileSync(path.join(homeDir, ".codex", "config.toml"), 'cli_auth_credentials_store = "auto"');
+  fs.writeFileSync(bin, '#!/bin/sh\necho "Logged in using ChatGPT" >&2\n');
+  let apiCalls = 0;
+  const chain = createModelProvider({
+    homeDir, env: { HOME: homeDir, PATH: "/usr/bin:/bin", OPENAI_API_KEY: "mock" },
+    preferred: "codex-cli", fallbackProviders: ["openai"], mobile: false,
+    codexCli: { bin, run: async (_, args) => {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({ reply: "from plan", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    } }
+  });
+  chain.fallbacks[0].generate = async () => { apiCalls++; return { text: "paid" }; };
+  assert.equal(chain.primary.isConfigured(), false);
+  assert.equal((await chain.generate({ input: "ping", messages: [] })).text, "from plan");
+  assert.equal(apiCalls, 0);
+});
 
 function makeExec(filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -79,8 +103,8 @@ test("findCliBinary discovers ~/.claude/local, Volta, Bun, and newest NVM Node v
 });
 
 test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user bins, and binPath dir", async () => {
-  const homeDir = "/Users/example";
-  const nvmCodexBin = "/Users/example/.nvm/versions/node/v22.14.0/bin/codex";
+  const homeDir = codexPlanHome();
+  const nvmCodexBin = path.join(homeDir, ".nvm/versions/node/v22.14.0/bin/codex");
   const childEnv = buildCliChildEnv({
     env: {
       PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -116,7 +140,7 @@ test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user
 
   // ClaudeCliProvider and CodexCliProvider forward binPath to buildCliChildEnv
   let claudePathSeen = "";
-  const claudeBin = "/Users/example/.claude/local/claude";
+  const claudeBin = path.join(homeDir, ".claude/local/claude");
   const claudeProvider = new ClaudeCliProvider({
     bin: claudeBin,
     env: { PATH: "/usr/bin:/bin", HOME: homeDir },
@@ -148,7 +172,7 @@ test("buildCliChildEnv enriches minimal macOS GUI PATH with node, Homebrew, user
   assert.equal(codexPathSeen.split(path.delimiter)[0], path.dirname(nvmCodexBin));
 });
 
-test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions and expose installed/signedIn/bin", (t) => {
+test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions and expose installed/signedIn/bin", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-keychain-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -210,9 +234,32 @@ test("claudeCliStatus and codexCliStatus detect macOS Keychain-backed sessions a
   assert.equal(xSt.signedIn, false);
   assert.equal(xSt.available, false);
 
-  // Non-empty ~/.codex/sessions (macOS keyring credential store) -> signedIn: true, available: true
   fs.mkdirSync(path.join(codexHome, ".codex", "sessions", "2026"), { recursive: true });
-  xSt = codexCliStatus({ env: { PATH: "/usr/bin:/bin" }, homeDir: codexHome });
+  assert.equal(codexCliStatus({ env: { PATH: "/usr/bin:/bin" }, homeDir: codexHome }).available, false);
+  fs.writeFileSync(path.join(codexHome, ".codex", "config.toml"), 'cli_auth_credentials_store = "keyring"');
+  fs.writeFileSync(codexBin, '#!/bin/sh\necho check >> "$HOME/probes"\n[ "$*" = "login status" ] && echo "Logged in using ChatGPT" >&2\n');
+  const opts = { env: { PATH: "/usr/bin:/bin", HOME: codexHome }, homeDir: codexHome };
+  // Sync health reads return before the subprocess can deliver its result.
+  for (let i = 0; i < 4; i++) assert.equal(codexCliStatus(opts).available, false);
+  const chain = createModelProvider({
+    ...opts, preferred: "openai", openai: { apiKey: "mock" }, mobile: false,
+    fallbackProviders: ["codex-cli"], budgetGuard: { enabled: true }
+  });
+  assert.equal(chain.fallbacks[0].isConfigured(), false);
+  assert.equal(chain.budgetGuard, null);
+  xSt = await verifyCodexCliStatus(opts);
+  assert.equal(chain.fallbacks[0].isConfigured(), true);
+  chain.primary.generate = async () => { throw Object.assign(new Error("Daily budget reached"), { code: "BUDGET_EXCEEDED" }); };
+  chain.fallbacks[0].generate = async () => ({ text: "via plan" });
+  assert.equal((await chain.generate({ input: "ping" })).text, "via plan");
+  assert.equal(codexCliStatus(opts).available, true);
+  assert.equal(fs.readFileSync(path.join(codexHome, "probes"), "utf8"), "check\n");
+  fs.writeFileSync(codexBin, '#!/bin/sh\necho "Logged in using an API key" >&2\n');
+  let attempts = 0;
+  const provider = new CodexCliProvider({ ...opts, bin: codexBin, run: () => { attempts++; } });
+  await assert.rejects(provider.generate({}), { code: "codex-login-required" });
+  assert.equal(attempts, 0);
+  assert.equal(codexCliStatus(opts).available, false);
   assert.equal(xSt.installed, true);
   assert.equal(xSt.bin, codexBin);
   assert.equal(xSt.signedIn, true);
@@ -305,7 +352,7 @@ test("AgentHost lazily hot-upgrades _autoFallback DeterministicModelProvider whe
   const codexRuntime = createDefaultRuntime({ modelProvider: initialDetForCodex });
   // Simulate user completing `codex login` while OpenAGI is running
   fs.mkdirSync(path.join(codexHome, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(codexHome, ".codex", "auth.json"), JSON.stringify({ token: "ok" }));
+  fs.writeFileSync(path.join(codexHome, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "ok" } }));
 
   const codexTurn = await codexRuntime.agentHost.handleMessage({
     text: "Hello after codex login",

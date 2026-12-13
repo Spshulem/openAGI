@@ -182,6 +182,8 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
       };
     },
     getActiveWork: () => ({ items: [] }),
+    threadDetail: (key) => ({ key, kind: "coding" }),
+    threadConversation: (_key, page) => ({ messages: [{ id: page.before ?? "latest" }], limit: page.limit }),
     getHierarchy: async () => {
       hierarchyCalls += 1;
       return { ok: true, projects: [{ name: "BuildBetter" }], call: hierarchyCalls };
@@ -191,6 +193,8 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
       return { ok: true, accounts: [{ id: "acc1" }], call: lbCalls };
     },
     upsertProject: async (input) => ({ ok: true, project: input }),
+    paseoSessionSettings: async (threadKey) => ({ ok: true, settings: { threadKey, model: "before" } }),
+    updatePaseoSessionSettings: async (threadKey, input) => ({ ok: true, settings: { threadKey, model: input.model } }),
     onCodingTurnSettled: async (event) => {
       hookCalls.push(event);
       return { ok: true, handled: true, threadKey: event.threadKey };
@@ -224,6 +228,30 @@ test("createFleetCapability lightweight mode + RemoteFleetSupervisor SWR caches 
   assert.equal("state" in directLightweight, false);
   assert.equal("activeWork" in directLightweight, false);
   assert.equal(stateCalls, 0, "lightweight call must never serialize supervisor.getState()");
+
+  const threadKey = "coding:chat_settings";
+  for (const before of [undefined, "seq:10"]) {
+    const { conversation } = await remote.threadDetail(threadKey, { limit: 8, before });
+    assert.equal(conversation.limit, 8);
+    assert.equal(conversation.messages[0].id, before ?? "latest");
+    assert.equal(stateCalls, 0, "paging a chat must not ship the entire fleet");
+  }
+  mockWorkerSupervisor.threadConversation = () => ({
+    oldestMessageId: "seq:40",
+    messages: [
+      { id: "seq:40", at: "2026-12-12T20:00:00Z" },
+      { id: "coding-queue:failed", at: "2026-12-08T15:00:00Z" },
+      { id: "queued:next", at: "2026-12-12T21:00:00Z" }
+    ]
+  });
+  const page = (await remote.threadDetail(threadKey, { limit: 8 })).conversation;
+  assert.deepEqual(page.messages.map(m => m.id), ["coding-queue:failed", "seq:40", "queued:next"]);
+  assert.equal(page.oldestMessageId, "seq:40");
+  const read = await remote.paseoSessionSettings(threadKey);
+  const updated = await remote.updatePaseoSessionSettings(threadKey, { confirmed: true, model: "after" });
+  assert.deepEqual(read.settings, { threadKey, model: "before" });
+  assert.deepEqual(updated.settings, { threadKey, model: "after" });
+  assert.equal(stateCalls, 0, "reading and updating one chat must not serialize the worker's entire fleet");
 
   // 2. Remote getHierarchy uses lightweight + SWR cache; upsertProject invalidates cache.
   const h1 = await remote.getHierarchy({});

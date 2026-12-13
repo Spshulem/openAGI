@@ -9,6 +9,7 @@
 import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
+import { decisionSource } from "./decision-context.js";
 import { buildChiefOfStaffBriefPrompt } from "./brief.js";
 
 const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -1392,24 +1393,27 @@ export function buildCanonicalPortfolio({
     return raw ? clampText(redactSecrets(raw), 180) : null;
   };
   const formatPortfolioQuestion = (q, { bucket, thread = null, prRef = null } = {}) => {
-    const rawBody = q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
-    const rawRec = q.reviewBrief?.recommendation || q.recommendation || null;
-    const opts = Array.isArray(q.options)
-      ? q.options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
+    const fromCard = Object.hasOwn(q, "boundPrRef");
+    const rawBody = fromCard ? q.decisionView?.decision?.question
+      : q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
+    const rawRec = fromCard ? q.decisionView?.recommendation?.why
+      : q.reviewBrief?.recommendation || q.recommendation || null;
+    const options = fromCard ? q.decisionView?.decision?.options?.map(o => o.label) : q.options;
+    const opts = Array.isArray(options)
+      ? options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
       : [];
-    const resolvedPrRef = q.prRef ?? prRef ?? null;
-    const resolvedGoal = resolveGoalContext(bucket, { thread, prRef: resolvedPrRef, threadKey: q.threadKey ?? thread?.key ?? null });
+    const resolvedPrRef = fromCard ? q.boundPrRef : q.prRef ?? prRef ?? null;
+    const resolvedGoal = fromCard ? q.decisionView?.goal?.text ?? null
+      : resolveGoalContext(bucket, { thread, prRef: resolvedPrRef, threadKey: q.threadKey ?? thread?.key ?? null });
+    const origin = decisionSource(q, thread);
+    const prMatches = thread?.pr && (!fromCard || (resolvedPrRef && thread.pr.ref === resolvedPrRef));
     const agentTexts = [
-      q.askContext,
-      q.body,
-      q.reviewBrief?.whatChanged,
-      q.reviewBrief?.context,
-      thread?.lastAgentFull,
-      thread?.lastAgentText,
-      thread?.lastAgentTail
+      origin?.originalMessage,
+      ...(!fromCard ? [q.askContext, q.body, q.reviewBrief?.whatChanged, q.reviewBrief?.context,
+        thread?.lastAgentFull, thread?.lastAgentText, thread?.lastAgentTail] : [])
     ].filter((t) => typeof t === "string" && t.trim()).map((t) => redactSecrets(t));
 
-    const prContext = thread?.pr
+    const prContext = prMatches
       ? {
           ref: thread.pr.ref ?? resolvedPrRef,
           title: thread.pr.title ?? null,
@@ -1427,7 +1431,7 @@ export function buildCanonicalPortfolio({
             goal: resolvedGoal,
             status: rawBody,
             changed: q.reviewBrief?.whatChanged ?? null,
-            verified: q.reviewBrief?.context ?? null,
+            verified: null,
             decision: q.reviewBrief?.decision ?? q.body ?? null,
             sources: Array.isArray(q.evidence) ? q.evidence : []
           },
@@ -1443,11 +1447,11 @@ export function buildCanonicalPortfolio({
       existing: [...(Array.isArray(decisionView?.evidence) ? decisionView.evidence : []), ...(Array.isArray(q.evidence) ? q.evidence : [])],
       texts: agentTexts,
       prRef: resolvedPrRef,
-      prUrl: thread?.pr?.url ?? null,
-      extraUrls: [thread?.previewUrl, thread?.liveUrl, q.previewUrl, q.liveUrl]
+      prUrl: prMatches ? thread.pr.url : null,
+      extraUrls: fromCard ? [q.previewUrl, q.liveUrl] : [thread?.previewUrl, thread?.liveUrl, q.previewUrl, q.liveUrl]
     });
     const media = collectMediaItems({
-      existing: [...(Array.isArray(q.media) ? q.media : []), ...(Array.isArray(decisionView?.media) ? decisionView.media : []), ...(Array.isArray(thread?.media) ? thread.media : [])],
+      existing: [...(Array.isArray(q.media) ? q.media : []), ...(Array.isArray(decisionView?.media) ? decisionView.media : []), ...(!fromCard && Array.isArray(thread?.media) ? thread.media : [])],
       texts: agentTexts
     });
     if (decisionView && typeof decisionView === "object") {
@@ -1470,6 +1474,10 @@ export function buildCanonicalPortfolio({
       threadKey: q.threadKey ?? thread?.key ?? null,
       prRef: resolvedPrRef,
       createdAt: q.createdAt ?? null,
+      agentAskedAt: q.agentAskedAt ?? null,
+      ...(q.checked ? { checked: clampText(redactSecrets(q.checked), 900) } : {}),
+      ...origin,
+      ...(q.questionItems?.length ? { questionItems: q.questionItems } : {}),
       decisionView,
       evidence,
       media
@@ -1886,6 +1894,46 @@ export function buildCanonicalPortfolio({
     bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
     bucket.headline = deriveProjectHeadline(bucket, cfgMeta?.goal ?? null);
+
+    // Honest unmet-goal / dropped-ball tracking: a pinned project with an
+    // explicit goal that is not verified done and currently has 0 running
+    // agents (or has failing CI / stalled work with 0 running) must NEVER be
+    // silently treated as "we're good" in briefs or audits.
+    const hasFailingCiPr = Array.isArray(bucket.openPrs)
+      && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+    const isUnmetInactiveGoal = Boolean(
+      bucket.pinned === true
+      && bucket.hasExplicitGoal
+      && bucket.stage === "idle"
+      && (bucket.counts?.running ?? 0) === 0
+      && (bucket.counts?.waitingCi ?? 0) === 0
+    );
+    const isStalledOrRedNoAgent = Boolean(
+      !bucket.blockedItems?.some((item) => isActivelyAutoRecoveringItem(item, nowMs))
+      && (bucket.counts?.running ?? 0) === 0
+      && (bucket.counts?.waitingCi ?? 0) === 0
+      && (hasFailingCiPr || (bucket.counts?.blocked ?? 0) > 0 || (bucket.counts?.stalled ?? 0) > 0)
+    );
+    bucket.goalStatus = bucket.stage === "done"
+      ? "verified_done"
+      : !bucket.hasExplicitGoal
+        ? "no_goal"
+        : (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+          ? "unmet_inactive"
+          : "active";
+    bucket.needsFollowUp = Boolean(
+      bucket.pinned === true && (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+    );
+    bucket.unmetGoalSummary = bucket.needsFollowUp
+      ? clampText(
+          redactSecrets(
+            isStalledOrRedNoAgent && bucket.stageReason && bucket.stageReason !== "Quiet — no active work or pending decisions"
+              ? bucket.stageReason
+              : `Unmet goal (0 agents running): ${bucket.goal || bucket.name}`
+          ),
+          160
+        )
+      : null;
   }
 
   const matchingProjects = [...buckets.values()].filter((p) => {
@@ -1982,6 +2030,17 @@ export function buildCanonicalPortfolio({
   const missingGoalProjects = missingGoalAudit
     .slice(0, 30)
     .map((p) => p.name);
+  const overduePinnedGoals = matchingProjects
+    .filter((p) => p.pinned === true && p.needsFollowUp === true)
+    .map((p) => ({
+      name: p.name,
+      priority: p.priority ?? "normal",
+      goal: p.goal ?? null,
+      reason: p.unmetGoalSummary ?? p.stageReason ?? "Unmet goal with 0 agents running",
+      openPrCount: Array.isArray(p.openPrs) ? p.openPrs.length : 0,
+      latestActivityAt: p.latestActivityAt ?? null
+    }))
+    .slice(0, 30);
   const summary = {
     pinnedProjects: pinnedProjectNames.length,
     totalProjects: matchingProjects.length,
@@ -1989,7 +2048,9 @@ export function buildCanonicalPortfolio({
     autoUnblockingCount,
     shippedLast24hCount: scopedShippedLast24h.length,
     missingGoalCount: missingGoalAudit.length,
-    missingGoalProjects
+    missingGoalProjects,
+    overduePinnedGoalCount: overduePinnedGoals.length,
+    overduePinnedGoals
   };
   const briefPrompt = buildChiefOfStaffBriefPrompt({
     cadence: "live",

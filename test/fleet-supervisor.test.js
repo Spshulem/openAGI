@@ -1666,7 +1666,7 @@ test("a grouped resume starts no member past the caller's deadline: the rest are
   const result = await supervisor.answerQuestion(group.id, "added", { deadlineAt: Date.now() + DEADLINE_MARGIN_MS + 30 });
   assert.equal(delivered.length, 1, "no member started after the deadline");
   assert.equal(result.delivery.status, "blocked");
-  assert.equal(result.delivery.detail, "1 resumed, 0 not reachable, 2 not sent (out of time); open the thread and retry if needed");
+  assert.equal(result.delivery.detail, "1 resume request accepted, 0 not reachable, 2 not sent (out of time); open the thread and retry if needed");
   assert.equal(result.question.status, "open", "still actionable");
 });
 

@@ -262,6 +262,7 @@ public struct SupervisorWalkthrough: Decodable, Sendable, Equatable {
 public struct FleetSnapshot: Codable, Sendable, Equatable {
     public var at: Date?
     public var threads: [FleetThread]
+    public var migratedRecents: [String] = []
     public var sourceErrors: [String: JSONValue]
 
     // Only sources that actually carry a message; an empty entry is not a failure.
@@ -275,12 +276,13 @@ public struct FleetSnapshot: Codable, Sendable, Equatable {
         self.sourceErrors = sourceErrors
     }
 
-    private enum CodingKeys: String, CodingKey { case at, threads, sourceErrors }
+    private enum CodingKeys: String, CodingKey { case at, threads, sourceErrors, migratedRecents }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         at = c.lenient(Date.self, .at)
         threads = c.lenientList(FleetThread.self, .threads)
+        migratedRecents = c.lenient([String].self, .migratedRecents) ?? []
         sourceErrors = c.lenient([String: JSONValue].self, .sourceErrors) ?? [:]
     }
 }
@@ -335,13 +337,15 @@ public struct FleetConversation: Codable, Sendable, Equatable {
 public typealias FleetThreadConversation = FleetConversation
 
 public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiable {
+    public var archiveSeq: Int?
     public var id: String
     public var role: String
     public var text: String
     public var at: Date?
     public var actor: String?
 
-    public init(id: String, role: String, text: String, at: Date? = nil, actor: String? = nil) {
+    public init(id: String, role: String, text: String, at: Date? = nil, actor: String? = nil, archiveSeq: Int? = nil) {
+        self.archiveSeq = archiveSeq
         self.id = id
         self.role = role
         self.text = text
@@ -349,7 +353,7 @@ public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiab
         self.actor = actor
     }
 
-    private enum CodingKeys: String, CodingKey { case id, role, text, at, actor }
+    private enum CodingKeys: String, CodingKey { case id, role, text, at, actor, archiveSeq }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -357,6 +361,7 @@ public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiab
         role = c.lenient(String.self, .role) ?? "assistant"
         text = c.lenient(String.self, .text) ?? ""
         at = c.lenient(Date.self, .at)
+        archiveSeq = c.lenient(Int.self, .archiveSeq)
         actor = c.lenient(String.self, .actor)
     }
 }
@@ -1680,6 +1685,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var suggestedReplies: [String]
     public var canReply: Bool
     public var agentSummary: String?
+    public var originalMessage: String?
+    public var originalMessageTruncated: Bool?
     public var recommendation: String?
     public var threadKey: String?
     public var threadKeys: [String]
@@ -1808,7 +1815,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, questionId, adminMergeEligible, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, recommendation
+        case id, questionId, adminMergeEligible, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, originalMessage, originalMessageTruncated, recommendation
         case threadKey, threadKeys, repo, branch, workspace, prRef, prUrl, prNumber, headSha
         case ciState, mergeState, noticedAt, risky, options, primaryAction, secondaryAction, extraActions
         case prContext, recentMessages, timeline, resources, openChat, project, plan
@@ -1839,6 +1846,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         brief = c.lenient(SupervisorCardBrief.self, .brief)
         suggestedReplies = c.lenientList(String.self, .suggestedReplies)
         agentSummary = c.lenient(String.self, .agentSummary)
+        originalMessage = c.lenient(String.self, .originalMessage)
+        originalMessageTruncated = c.lenient(Bool.self, .originalMessageTruncated)
         recommendation = c.lenient(String.self, .recommendation)
         threadKey = c.lenient(String.self, .threadKey)
         threadKeys = c.lenientList(String.self, .threadKeys)

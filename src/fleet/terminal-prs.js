@@ -143,12 +143,25 @@ export function reconcileTerminalRead(ref, entry, read) {
   return read;
 }
 
+// A single sentence can ask for a merge and a separate choice of work.
+export function followupChoice(fields) {
+  if (!fields || fields.kind === "ready") return null;
+  for (const text of [fields.askContext, fields.body, fields.title, fields.headline, fields.contextSnapshot?.agentSummary]) {
+    if (typeof text !== "string") continue;
+    const match = /\bmerge\b[^?\n]{0,180}?\b(?:and|then)\s+([^?\n]{0,100}?\b(?:next step|start|kick off|choose|pick)\b[^?\n]{0,180}?\bor\b[^?\n]{1,180})(?:\?|$)/i.exec(text);
+    if (match) return match[1].trim();
+  }
+  return null;
+}
+
+export const hasFollowupChoice = fields => Boolean(followupChoice(fields));
+
 // A merge card (a "ready" card or an agent's merge ask) about a PR already
 // verified merged: never opened again.
 export function mergeCardBlocked(ledger, fields) {
   if (!fields?.prRef) return null;
   const mergeCard = fields.kind === "ready" || fields.mergeAsk === true;
-  if (!mergeCard) return null;
+  if (!mergeCard || hasFollowupChoice(fields)) return null;
   const entry = terminalEntry(ledger, fields.prRef);
   return entry?.state === "MERGED" ? entry : null;
 }

@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -94,6 +95,7 @@ test("CliTurnRunner retries with tools enabled when hop 0 returns empty reply an
   const seenPrompts = [];
   let calls = 0;
   const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/usr/local/bin/codex-stub",
     model: "gpt-6.2-sol",
     env: { PATH: "/usr/bin:/bin", HOME: "/tmp" },

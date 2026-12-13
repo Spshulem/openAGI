@@ -3,7 +3,7 @@ import { toolSignal } from "./message-turns.js";
 import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
 import { explainEmptyMcpLookup, oauthLoginNote } from "./mcp-diagnosis.js";
-import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt } from "./scheduled-prompt.js";
+import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt, trackedRecheckTarget } from "./scheduled-prompt.js";
 import {
   intentCovers,
   intentFamilies,
@@ -1101,6 +1101,24 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args, context) => {
       if (!runtime.cron) throw new Error("Cron scheduler is not available.");
+      // A scheduled turn may try to chain a reminder while monitoring an
+      // existing goal. Only recheck the owner's original, unambiguous target.
+      // Never store the new prompt, start a model turn or transfer approval.
+      if (context.origin === "cron" && context.ownerSchedule === true && context.scheduledJobId
+          && !context.__confirmed && Number.isSafeInteger(args.delaySeconds)
+          && args.delaySeconds >= 30 && args.delaySeconds <= 31536000
+          && !["intervalSeconds", "dailyAt", "days", "channel", "target"].some(k => args[k] != null)) {
+        const job = runtime.cron.listJobs().find(j => j.id === context.scheduledJobId && j.task === "prompt");
+        const id = await trackedRecheckTarget(runtime.fleetSupervisor, job?.input, args);
+        if (id) {
+          const result = await registry.invoke("fleet_act_active_work", {
+            op: "schedule_recheck", id, delaySeconds: args.delaySeconds
+          }, context);
+          if (!result.ok) throw new Error(result.error || "Active Work recheck was not scheduled.");
+          if (!result.result?.recheck?.dueAt) throw new Error("No recheck receipt; do not report this as scheduled.");
+          return { ...result.result, kind: "active_work_recheck", note: "One tracked outcome will be checked. No reminder was created." };
+        }
+      }
       const spec = scheduledPromptSpec(args, context);
       const existing = runtime.cron.listJobs().find(job => sameScheduledPrompt(job, spec));
       if (existing && !existing.enabled && isScheduleOwner(context)) {
@@ -1854,19 +1872,20 @@ export function registerCoreTools(registry, runtime) {
       additionalProperties: false
     },
     handler: async (args = {}, context = {}) => {
-      const { claudeCliStatus, codexCliStatus } = await import("./cli-subscription-providers.js");
-      const { status: chatgptStatus } = await import("./chatgpt-auth.js");
+      const { claudeCliStatus, codexCliStatus, verifyCodexCliStatus } = await import("./cli-subscription-providers.js");
+      const { saveEnv, shouldResetFallback } = await import("./setup-wizard.js");
+      if (typeof args.preference === "string" && args.preference.trim().toLowerCase() === "codex-cli") {
+        await verifyCodexCliStatus();
+      }
+      const { isPlanUsable } = await import("./chatgpt-auth.js");
       const resolvedDataDir = runtime?.dataDir ?? resolveDataDir();
-      const safeChatgptSignedIn = () => {
-        try { return Boolean(chatgptStatus?.({ dataDir: resolvedDataDir })?.signedIn); } catch { return false; }
-      };
       const safeCliAvailable = (fn) => {
         try { return Boolean(fn?.()?.available); } catch { return false; }
       };
       const configuredProviders = {
         openai: Boolean(process.env.OPENAI_API_KEY),
         anthropic: Boolean(process.env.ANTHROPIC_API_KEY),
-        chatgpt: safeChatgptSignedIn(),
+        chatgpt: isPlanUsable(resolvedDataDir),
         codexCli: safeCliAvailable(codexCliStatus),
         claudeCli: safeCliAvailable(claudeCliStatus)
       };
@@ -2024,6 +2043,7 @@ export function registerCoreTools(registry, runtime) {
       // without leaking unsupported settings into process.env or .env.
       const prevEnvSnapshot = {
         OPENAGI_PROVIDER: process.env.OPENAGI_PROVIDER,
+        OPENAGI_FALLBACK_PROVIDERS: process.env.OPENAGI_FALLBACK_PROVIDERS,
         OPENAI_REASONING_EFFORT_TASK_CHAT: process.env.OPENAI_REASONING_EFFORT_TASK_CHAT,
         ...(modelEnvKey ? { [modelEnvKey]: process.env[modelEnvKey] } : {}),
         ...(taskChatPinKey ? { [taskChatPinKey]: process.env[taskChatPinKey] } : {})
@@ -2036,6 +2056,10 @@ export function registerCoreTools(registry, runtime) {
       };
 
       if (inferredPref) {
+        if (shouldResetFallback(prevEnvSnapshot.OPENAGI_PROVIDER, inferredPref)) {
+          process.env.OPENAGI_FALLBACK_PROVIDERS = "none";
+          envUpdates.OPENAGI_FALLBACK_PROVIDERS = "none";
+        }
         process.env.OPENAGI_PROVIDER = inferredPref;
         envUpdates.OPENAGI_PROVIDER = inferredPref;
       }
@@ -2049,7 +2073,7 @@ export function registerCoreTools(registry, runtime) {
       }
 
       const { createModelProvider } = await import("./model-provider.js");
-      const candidateProvider = createModelProvider({ budgetGuard: runtime.budget });
+      const candidateProvider = createModelProvider({ dataDir: resolvedDataDir, budgetGuard: runtime.budget });
       const candidateModel = candidateProvider?.resolveModel?.({ task: "chat" }) ?? candidateProvider?.model ?? null;
 
       // Validate reasoningEffort against the selected provider & model BEFORE
@@ -2091,13 +2115,12 @@ export function registerCoreTools(registry, runtime) {
 
       // Rebuild provider with the validated effort env var in place.
       const finalProvider = (normalizedEffort || clearedEffort)
-        ? createModelProvider({ budgetGuard: runtime.budget })
+        ? createModelProvider({ dataDir: resolvedDataDir, budgetGuard: runtime.budget })
         : candidateProvider;
       // Persist to .env BEFORE finalizing success so restart persistence is
       // verified rather than silently dropped.
       if (Object.keys(envUpdates).length > 0 || envClears.length > 0) {
         try {
-          const { saveEnv } = await import("./setup-wizard.js");
           saveEnv({ dataDir: runtime?.dataDir, values: envUpdates, clear: envClears });
         } catch (err) {
           restoreEnvSnapshot();

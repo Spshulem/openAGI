@@ -129,7 +129,38 @@ final class AppModel {
     // In-memory cache of coding thread transcripts and session settings so
     // switching sibling tabs or reopening a thread renders instantly without
     // a blank loading state.
-    var cachedThreadDetails: [String: FleetThreadDetail] = [:]
+    var cachedThreadDetails: [String: FleetThreadDetail] = [:] {
+        didSet { saveRecentChats() }
+    }
+
+    private func saveRecentChats() {
+        let chats = recentThreadKeys.prefix(8).map { key in
+            var conv = cachedThreadDetails[key]?.conversation
+            if let messages = conv?.messages, messages.count > 8 {
+                conv?.messages = Array(messages.suffix(8))
+                let oldest = messages[messages.count - 8]
+                conv?.oldestMessageId = oldest.archiveSeq.map { "archive:\($0)" } ?? oldest.id
+                conv?.hasOlder = true
+                conv?.truncated = true
+            }
+            return WorkspaceCache.RecentChat(key: key, conversation: conv)
+        }
+        try? workspaceCache.saveRecents(chats)
+    }
+    private(set) var recentThreadKeys: [String] = []
+
+    func visitThread(_ key: String) {
+        guard recentThreadKeys.first != key else { return }
+        recentThreadKeys.removeAll { $0 == key }
+        recentThreadKeys.insert(key, at: 0)
+        if recentThreadKeys.count > 40 {
+            let evicted = recentThreadKeys.removeLast()
+            cachedThreadDetails.removeValue(forKey: evicted)
+            cachedThreadSettings.removeValue(forKey: evicted)
+        }
+        saveRecentChats()
+    }
+
     var cachedThreadSettings: [String: FleetSessionSettings] = [:]
 
     private(set) var pendingActionsCount = 0
@@ -313,6 +344,9 @@ final class AppModel {
         self.workspaceCache = workspaceCache
         let cachedWorkspace = workspaceCache.load()
         self.workspace = cachedWorkspace
+        let recents = workspaceCache.loadRecents()
+        self.recentThreadKeys = recents.map(\.key)
+        self.cachedThreadDetails = Dictionary(recents.map { ($0.key, FleetThreadDetail(key: $0.key, conversation: $0.conversation)) }, uniquingKeysWith: { first, _ in first })
         self.latestFleetState = cachedWorkspace.fleetState
         self.latestFleetHierarchy = cachedWorkspace.fleetHierarchy
         self.latestFleetPortfolio = cachedWorkspace.fleetPortfolio

@@ -249,6 +249,29 @@ test("classifyQuestionSlice and MemoryCondenser bridge routine CI/review agent-c
   assert.equal(afterVeto.updatedSlices.length, 0, "vetoed slice stays blocked from re-graduating");
 });
 
+test("repeated dispatches to an archived owner keep one blocker without sending or creating another chat", async () => {
+  const items = [];
+  const targetKey = "paseo:srv.retired";
+  const target = { key: targetKey, kind: "paseo", archived: true };
+  const supervisor = {
+    activeWork: { state: { items } },
+    lastThreads: new Map([[targetKey, target]]),
+    trackWork(input) {
+      const item = input.id ? items.find(x => x.id === input.id) : { id: "w" + items.length };
+      if (!input.id) items.push(item);
+      return { item: Object.assign(item, input) };
+    },
+    sendOwnerMessage() { assert.fail("must not resend to archived owner"); }
+  };
+  for (const goal of ["Check the scorecard", "Check the scorecard", "Verify a different receipt"]) {
+    const result = await dispatchManagerGoal(supervisor, { goal, project: "Ads", targetKey, mode: "execute" });
+    assert.equal(result.status, "blocked");
+    assert.equal(result.matchedSession.state, "archived");
+  }
+  assert.equal(items.length, 2);
+  assert.match(items[0].nextAction, /active successor/);
+});
+
 test("dispatchManagerGoal inherits preferences.defaultPermittedNudges instead of hardcoding none", async () => {
   const trackedInputs = [];
   const supervisor = {

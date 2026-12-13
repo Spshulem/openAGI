@@ -4,6 +4,10 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private extension FleetConversationMessage {
+    var isReceipt: Bool { id.hasPrefix("coding-queue:") || id.hasPrefix("queued:") }
+}
+
 enum FleetConversationMerge {
     static func prependOlder(
         existing: FleetConversation,
@@ -74,9 +78,11 @@ struct FleetConversationView: View {
     @State private var activeThread: FleetThread
     @State private var detail: FleetThreadDetail?
     @State private var loading = false
+    @State private var olderRequestID = UUID()
     @State private var loadingOlder = false
     @State private var olderLoadError: String?
-    @State private var suppressBottomScroll = false
+    @State private var followingTail = true
+    @State private var polling = false
     @State private var error: String?
     @State private var errorDetail: String?
     @State private var requestID = UUID()
@@ -320,10 +326,13 @@ struct FleetConversationView: View {
                     .onAppear {
                         proxy.scrollTo("conversation-bottom", anchor: .bottom)
                     }
-                    .onChange(of: detail?.conversation?.messages.count) { _, _ in
-                        if suppressBottomScroll {
-                            suppressBottomScroll = false
-                        } else {
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        geometry.contentSize.height - geometry.visibleRect.maxY < 80
+                    } action: { _, nearBottom in
+                        followingTail = nearBottom
+                    }
+                    .onChange(of: detail?.conversation?.messages.last) { _, _ in
+                        if followingTail {
                             proxy.scrollTo("conversation-bottom", anchor: .bottom)
                         }
                     }
@@ -402,17 +411,34 @@ struct FleetConversationView: View {
         }
         .task(id: activeThread.key + "|" + model.credentials.server.absoluteString) {
             dictation.stop()
+            followingTail = true
+            polling = false
             error = nil
             errorDetail = nil
             olderLoadError = nil
+            olderRequestID = UUID()
             loadingOlder = false
             settingsNote = nil
             // Hydrate immediately from cache so reopening or switching tabs never blanks.
+            model.visitThread(activeThread.key)
             detail = model.cachedThreadDetails[activeThread.key]
             sessionSettings = model.cachedThreadSettings[activeThread.key]
             async let transcriptLoad: Void = load()
             async let settingsLoad: Void = loadSettings()
             _ = await (transcriptLoad, settingsLoad)
+        }
+        .task(id: activeThread.key + "|" + String(scenePhase == .active)) {
+            guard scenePhase == .active else { return }
+            let key = activeThread.key
+            while !Task.isCancelled {
+                let awaitingReply = detail?.conversation?.messages.last?.role == "user"
+                let running = (activeThread.agentStatus ?? activeThread.state) == "running"
+                do { try await Task.sleep(for: .seconds(awaitingReply || running ? 3 : 10)) }
+                catch { return }
+                guard !Task.isCancelled, activeThread.key == key else { return }
+                guard !loading, !polling, !loadingOlder, !sendingReply else { continue }
+                await load(silent: true)
+            }
         }
     }
 
@@ -537,7 +563,7 @@ struct FleetConversationView: View {
 
     private var messageListContent: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
-            if Self.shouldShowInlineTranscriptRetry(
+            if (error != nil && hasFullTranscript && !loading) || Self.shouldShowInlineTranscriptRetry(
                 loadError: error,
                 isLoading: loading,
                 hasFullTranscript: hasFullTranscript,
@@ -1155,24 +1181,33 @@ struct FleetConversationView: View {
         sendingReply = true
         sendNote = nil
         let attachments = draftAttachments
+        let target = activeThread.key
+        let originalDraft = replyText
         defer { sendingReply = false }
         do {
             let res = try await model.client.fleetSendMessage(
-                threadKey: activeThread.key,
+                threadKey: target,
                 message: trimmed,
                 images: attachments
             )
+            guard target == activeThread.key else { return }
             let note = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to coding session.")
             sendNote = note
             if !note.isAlert {
-                replyText = ""
-                draftAttachments = []
-                await load()
+                if replyText == originalDraft { replyText = "" }
+                if draftAttachments == attachments { draftAttachments = [] }
+                followingTail = true
                 proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                Task {
+                    guard activeThread.key == target else { return }
+                    await load(silent: true)
+                }
             }
         } catch let err as DaemonError {
+            guard target == activeThread.key else { return }
             sendNote = SupervisorFormat.failureNote(err)
         } catch {
+            guard target == activeThread.key else { return }
             sendNote = .init(text: "Couldn't reach OpenAGI.", isAlert: true)
         }
     }
@@ -1216,9 +1251,9 @@ struct FleetConversationView: View {
         }
     }
 
-    private func loadCodingArchiveFallback(chatId: String, targetKey: String) async -> FleetThreadDetail? {
+    private func loadCodingArchiveFallback(chatId: String, targetKey: String, beforeSeq: Int? = nil) async -> FleetThreadDetail? {
         guard !chatId.isEmpty else { return nil }
-        guard let res = try? await model.client.codingChatEvents(chatId: chatId, beforeSeq: nil, limit: 50) else {
+        guard let res = try? await model.client.codingChatEvents(chatId: chatId, beforeSeq: beforeSeq, limit: 50) else {
             return nil
         }
         let fractionalFormatter = ISO8601DateFormatter()
@@ -1236,7 +1271,7 @@ struct FleetConversationView: View {
                 role: ev.role,
                 text: ev.text,
                 at: parsedDate,
-                actor: ev.executedBy
+                actor: ev.executedBy, archiveSeq: ev.seq
             )
         }
         let conv = FleetConversation(
@@ -1244,7 +1279,7 @@ struct FleetConversationView: View {
             truncated: res.hasMore,
             unavailableReason: mapped.isEmpty ? "This coding chat has no recorded transcript messages." : nil,
             hasOlder: res.hasMore,
-            oldestMessageId: res.oldestSeq.map(String.init),
+            oldestMessageId: res.oldestSeq.map { "archive:\($0)" },
             totalCount: mapped.count
         )
         let lastAssistant = mapped.last(where: { $0.role.lowercased() != "user" })
@@ -1256,34 +1291,53 @@ struct FleetConversationView: View {
         )
     }
 
-    private func load() async {
+    private func load(silent: Bool = false) async {
         let request = UUID()
         let targetKey = activeThread.key
         requestID = request
-        loading = true
-        error = nil
-        errorDetail = nil
-        defer { if requestID == request { loading = false } }
+        polling = silent
+        loading = !silent
+        if !silent { error = nil; errorDetail = nil }
+        defer { if requestID == request { loading = false; polling = false } }
         let codingChatId = targetKey.hasPrefix("coding:") ? String(targetKey.dropFirst("coding:".count)) : nil
         do {
-            let fresh = try await model.client.fleetThreadDetail(key: targetKey, limit: 30)
+            var fresh = try await model.client.fleetThreadDetail(key: targetKey, limit: 8)
             try Task.checkCancellation()
             guard requestID == request, activeThread.key == targetKey else { return }
             let hasMessages = !(fresh.conversation?.messages.isEmpty ?? true)
+            if hasMessages { error = nil; errorDetail = nil }
+            if !hasMessages && hasFullTranscript { return }
             if !hasMessages, let codingChatId,
                let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey),
                !(fallback.conversation?.messages.isEmpty ?? true) {
+                guard requestID == request, activeThread.key == targetKey, !Task.isCancelled else { return }
                 detail = fallback
                 model.cachedThreadDetails[targetKey] = fallback
             } else {
+                guard requestID == request, activeThread.key == targetKey, !Task.isCancelled else { return }
+                if !hasMessages, !(detail?.conversation?.messages.isEmpty ?? true) { return }
+                if let old = detail?.conversation, let latest = fresh.conversation,
+                   let first = latest.messages.first(where: { !$0.isReceipt }), !first.id.isEmpty,
+                   let split = old.messages.firstIndex(where: { $0.id == first.id }), split > 0 {
+                    var merged = latest
+                    let latestIDs = Set(latest.messages.map(\.id))
+                    merged.messages = old.messages[..<split].filter { !$0.isReceipt && !latestIDs.contains($0.id) } + latest.messages
+                    merged.oldestMessageId = old.oldestMessageId
+                    merged.hasOlder = old.hasOlder
+                    merged.truncated = old.truncated
+                    fresh.conversation = merged
+                }
+                if silent && detail?.conversation == fresh.conversation { return }
                 detail = fresh
                 model.cachedThreadDetails[targetKey] = fresh
             }
         } catch is CancellationError {
         } catch let failure as DaemonError {
-            guard requestID == request, activeThread.key == targetKey else { return }
+            guard requestID == request, activeThread.key == targetKey, !Task.isCancelled else { return }
+            if hasFullTranscript { error = "Showing saved messages. Reconnecting…"; return }
             if let codingChatId,
-               let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey) {
+               let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey), !(fallback.conversation?.messages.isEmpty ?? true) {
+                guard requestID == request, activeThread.key == targetKey, !Task.isCancelled else { return }
                 detail = fallback
                 model.cachedThreadDetails[targetKey] = fallback
                 return
@@ -1297,9 +1351,11 @@ struct FleetConversationView: View {
                 errorDetail = copy.detail
             }
         } catch {
-            if requestID == request, activeThread.key == targetKey {
+            if requestID == request, activeThread.key == targetKey, !Task.isCancelled {
+                if hasFullTranscript { self.error = "Showing saved messages. Reconnecting…"; return }
                 if let codingChatId,
-                   let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey) {
+                   let fallback = await loadCodingArchiveFallback(chatId: codingChatId, targetKey: targetKey), !(fallback.conversation?.messages.isEmpty ?? true) {
+                    guard requestID == request, activeThread.key == targetKey, !Task.isCancelled else { return }
                     detail = fallback
                     model.cachedThreadDetails[targetKey] = fallback
                     return
@@ -1315,13 +1371,23 @@ struct FleetConversationView: View {
         let targetKey = activeThread.key
         let cursor = currentConversation.oldestMessageId
             ?? currentConversation.messages.first(where: { !$0.id.isEmpty })?.id
+        guard let cursor, !cursor.isEmpty else { return }
         loadingOlder = true
         olderLoadError = nil
-        defer { loadingOlder = false }
+        let pageRequest = UUID()
+        olderRequestID = pageRequest
+        defer { if olderRequestID == pageRequest { loadingOlder = false } }
         do {
-            let olderDetail = try await model.client.fleetThreadDetail(key: targetKey, limit: 40, before: cursor)
+            let olderDetail: FleetThreadDetail
+            if targetKey.hasPrefix("coding:"), cursor.hasPrefix("archive:"),
+               let seq = Int(cursor.dropFirst("archive:".count)) {
+                guard let page = await loadCodingArchiveFallback(chatId: String(targetKey.dropFirst("coding:".count)), targetKey: targetKey, beforeSeq: seq) else { throw URLError(.cannotLoadFromNetwork) }
+                olderDetail = page
+            } else {
+                olderDetail = try await model.client.fleetThreadDetail(key: targetKey, limit: 40, before: cursor)
+            }
             try Task.checkCancellation()
-            guard activeThread.key == targetKey else { return }
+            guard olderRequestID == pageRequest, activeThread.key == targetKey, let currentDetail = detail, let currentConversation = currentDetail.conversation else { return }
             guard let olderConversation = olderDetail.conversation else {
                 var updated = currentDetail
                 updated.conversation?.hasOlder = false
@@ -1331,14 +1397,13 @@ struct FleetConversationView: View {
                 return
             }
             let merged = FleetConversationMerge.prependOlder(existing: currentConversation, olderPage: olderConversation)
-            suppressBottomScroll = true
             var updated = currentDetail
             updated.conversation = merged.conversation
             detail = updated
             model.cachedThreadDetails[targetKey] = updated
         } catch is CancellationError {
         } catch {
-            if activeThread.key == targetKey {
+            if olderRequestID == pageRequest, activeThread.key == targetKey {
                 olderLoadError = "Couldn't load earlier messages."
             }
         }

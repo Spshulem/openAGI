@@ -108,6 +108,13 @@ export function retryHintAt(text, now = new Date()) {
   return new Date(new Date(now).getTime() + ms).toISOString();
 }
 
+// Only accept an actual failure envelope, not a successful report quoting
+// diagnostics from an earlier attempt.
+export function isWorkerFailure(text) {
+  if (/^API Error:\s*400\s+unknown provider for model\s+[\w./:-]+\s*$/i.test(String(text ?? "").trim())) return true;
+  return /^(?:\[System Error\]|⚠️?\s*Individual quota reached|unexpected status 50[0234]\b|(?:API )?Error:\s*(?:503\b|auth_(?:not_found|unavailable)\b|Codex app-server exited)|Codex app-server exited with code)/i.test(String(text ?? "").trim());
+}
+
 export function classifyErrorText(text, now = new Date()) {
   const source = plainQuotes(text);
   if (!source.trim()) return null;
