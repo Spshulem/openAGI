@@ -53,4 +53,19 @@ test("a transferred chat cannot switch or fork a writer while its original agent
   assert.deepEqual(sent, ["One", "Two"]);
   assert.equal((await sup.paseoSessionSettings("coding:one")).settings.status, "ready");
   assert.equal((await router.preflight(chat)).runnerKey, "direct");
+  // Re-import relabels the original. The stored transfer reference, not
+  // an unrelated primary or the current role, identifies the source.
+  chat.provenance[0].role = "transcript_backfill";
+  Object.assign(chat.executionBinding, {
+    transferredFrom: "paseo", transferredExternalRef: "local.agent",
+    provider: "antigravity", nativeSessionId: "native-thread"
+  });
+  fs.writeFileSync(file, JSON.stringify({
+    id: "agent", provider: "agy", lastStatus: "running", lastActivityAt: new Date().toISOString(),
+    persistence: { sessionId: "plugin:" + JSON.stringify({ data: { conversationId: "native-thread" } }) }
+  }));
+  assert.equal((await sup.paseoSessionSettings("coding:one")).settings.status, "busy");
+  await assert.rejects(router.preflight(chat), e => e.code === "source_turn_active");
+  chat.executionBinding.transferredExternalRef = "local.unrelated";
+  assert.equal((await router.preflight(chat)).runnerKey, "direct");
 });

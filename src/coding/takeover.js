@@ -42,7 +42,7 @@ export function resumeCommandFor(provider, nativeSessionId) {
   return `codex resume ${nativeSessionId}`;
 }
 
-function cleanNativeHandle(raw, provider) {
+export function cleanNativeHandle(raw, provider) {
   const s = String(raw ?? "").trim();
   if (!s) return null;
   if (s.startsWith("plugin:")) {
