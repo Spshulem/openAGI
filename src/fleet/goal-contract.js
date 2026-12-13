@@ -72,6 +72,16 @@ export function isDeployApprovalGoalGate(question) {
     || /:deploy_approval(?::|$)/.test(String(question?.dedupeKey ?? ""));
 }
 
+// A preview may legitimately target an open PR. Only disqualify a gate
+// whose own merge premise is contradicted by that same PR's state.
+export function contradictsDeployMerge(question, pr) {
+  return isDeployApprovalGoalGate(question)
+    && pr?.state === "OPEN"
+    && Boolean(question.prRef && pr.ref)
+    && question.prRef.trim().toLowerCase() === pr.ref.trim().toLowerCase()
+    && /^(?:Blocked on:\s*)?PR merged(?: for\b|\.)/i.test(String(question.body ?? "").trim());
+}
+
 export function isNonDeployGoalGate(question) {
   if (!isGoalGateQuestion(question)) return false;
   if (isDeployApprovalGoalGate(question)) return false;
