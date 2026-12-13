@@ -139,9 +139,9 @@ export function buildChiefOfStaffBriefPrompt({
   const pinnedList = Array.isArray(pinnedProjects)
     ? pinnedProjects.map((p) => String(p ?? "").trim()).filter(Boolean)
     : [];
-  const totalCount = Number.isFinite(Number(totalProjects))
+  const totalCount = totalProjects != null && Number.isFinite(Number(totalProjects))
     ? Number(totalProjects)
-    : (Number.isFinite(Number(summary?.totalProjects)) ? Number(summary.totalProjects) : null);
+    : (summary?.totalProjects != null && Number.isFinite(Number(summary.totalProjects)) ? Number(summary.totalProjects) : null);
 
   const snapshotLines = [];
   if (summary && typeof summary === "object") {
@@ -161,6 +161,8 @@ export function buildChiefOfStaffBriefPrompt({
     );
   } else if (totalCount !== null) {
     snapshotLines.push(`Total projects to reconcile: ${totalCount}.`);
+  } else {
+    snapshotLines.push("Read the current project count from fleet_portfolio. A missing or partial result is not an empty portfolio.");
   }
 
   return [

@@ -23,6 +23,14 @@ import { AbiRuntime } from "../src/abi-runtime.js";
 import { MediaStore } from "../src/media-store.js";
 import { FileBackedAgentStore } from "../src/agent-store.js";
 
+test("recurring brief distinguishes an unknown project count from a measured zero", () => {
+  for (const cadence of ["morning", "midday", "evening"]) {
+    assert.doesNotMatch(buildChiefOfStaffBriefPrompt({ cadence }), /Total projects to reconcile: 0/);
+  }
+  assert.match(buildChiefOfStaffBriefPrompt({ summary: { totalProjects: 70 } }), /Total projects to reconcile: 70/);
+  assert.match(buildChiefOfStaffBriefPrompt({ totalProjects: 0 }), /Total projects to reconcile: 0/);
+});
+
 test("buildChiefOfStaffBriefPrompt enforces 4 human Chief-of-Staff sections, banned jargon, limit 100, visuals, and Hard Red Lines", () => {
   const prompt = buildChiefOfStaffBriefPrompt({
     cadence: "morning",
