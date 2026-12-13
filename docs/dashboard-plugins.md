@@ -22,4 +22,5 @@ OpenAGI also bundles four local skills under **Tools & advanced → Skills**:
 [Supervisor triage](../examples/skills/openagi-supervisor-triage/SKILL.md),
 and [advisor](../examples/skills/openagi-advisor/SKILL.md).
 The skills use OpenAGI's registered tools and are available independently of
-whether the dashboard views are on.
+whether the dashboard views are on. In chat, the agent can find them with
+`list_skills` and run them by name with `run_skill`.

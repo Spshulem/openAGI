@@ -1,6 +1,7 @@
 ---
 name: openagi-handoff
 description: "Prepare or deliver a handoff to a specific OpenAGI-managed coding session, and verify whether the handoff landed."
+metadata: {"exposeTool": false}
 ---
 
 # Hand off work to a coding session

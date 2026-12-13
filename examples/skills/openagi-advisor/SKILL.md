@@ -1,6 +1,7 @@
 ---
 name: openagi-advisor
 description: "Ask a read-only OpenAGI subagent for a bounded second opinion, then reconcile its findings without delegating implementation."
+metadata: {"exposeTool": false}
 ---
 
 # Get a second opinion

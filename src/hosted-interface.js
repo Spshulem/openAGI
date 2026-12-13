@@ -13008,7 +13008,12 @@ setInterval(() => {
 
 // Honor ?tab=X in URL on first load — notifications + Mac tray menu deep-link
 // to specific tabs and we need to land on them. Defaults to chat.
-const VALID_TABS = new Set(["chat","get-started","supervisor","tasks","review","approvals","memory","cron","skills","mcp","integrations","agents","coding-agents","nodes","channels","budget","outcomes","scrutiny","health","activity","suggestions","computer-use","today","plugins",...${JSON.stringify(dashboardPlugins.map(plugin => plugin.id))}]);
+const VALID_TABS = new Set(${JSON.stringify([
+  "chat", "get-started", "supervisor", "tasks", "review", "approvals", "memory", "cron",
+  "skills", "mcp", "integrations", "agents", "coding-agents", "nodes", "channels",
+  "budget", "outcomes", "scrutiny", "health", "activity", "suggestions", "computer-use",
+  "today", "plugins", ...dashboardPlugins.map((plugin) => plugin.id)
+])});
 const initialTab = (() => {
   try {
     const t = new URLSearchParams(window.location.search).get("tab");
