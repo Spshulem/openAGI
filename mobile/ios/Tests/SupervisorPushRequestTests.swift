@@ -337,6 +337,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(StubProtocol.lastRequest?.url?.path, "/mobile/push/status")
     }
 
+    @MainActor
     func testNotificationPreferencesDefaultToActionablePrivateDelivery() {
         let defaults = UserDefaults(suiteName: "push-preferences-\(UUID().uuidString)")!
         let preferences = PushRegistrar.preferences(defaults: defaults)
