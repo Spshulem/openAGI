@@ -688,6 +688,7 @@ export class CodingChatQueue {
               requestId: next.requestId,
               text: next.text,
               senderDevice: next.senderDevice,
+              deferredTarget: next.deferredTarget,
               activeTurnBehavior: next.priority > 0 ? "interrupt" : "queue",
               signal: controller.signal
             });
@@ -723,14 +724,18 @@ export class CodingChatQueue {
               this._emit(chatId);
               if (!this.closed) this._scheduleHostRetry(chatId);
               break;
-            } else if (err?.code === "lease_held" || (err instanceof WriteRouteRefusedError && err.code === "source_turn_active")) {
+            } else if (err?.code === "lease_held" || (err instanceof WriteRouteRefusedError &&
+              (err.code === "source_turn_active" || (err.code === "writer_locked" && err.retryable === true && err.detail?.target)))) {
+              // Only a same-session preflight refusal is safe to defer.
+              // A conflicting transfer or any post-submission error stays terminal.
+              if (err.code === "writer_locked") next.deferredTarget ??= err.detail.target;
               next.status = "queued";
               next.error = err.message;
               next.revision += 1;
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
-              if (!this.closed) this._scheduleLeaseRetry(chatId, err.code === "source_turn_active" ? 10_000 : undefined);
+              if (!this.closed) this._scheduleLeaseRetry(chatId, err.code === "lease_held" ? undefined : 10_000);
               break;
             } else if (err instanceof LeaseConflictError) {
               // Mid-execution lease loss (lease_lost / stale_fencing_token): side effects may
