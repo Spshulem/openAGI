@@ -40,6 +40,33 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     Get-ChildItem -LiteralPath $source -Force | Copy-Item -Destination $stage -Recurse
     Copy-Item -LiteralPath (Join-Path $template 'Assets') -Destination $stage -Recurse -Force
+    # A Store install has package identity; on Windows 10 1809 the EXE's
+    # registration-free WinRT manifest alone cannot activate WinUI. Carry
+    # the registrations emitted by the actual self-contained SDK into MSIX.
+    $mt = Join-Path $tool.Directory.FullName 'mt.exe'
+    $embedded = Join-Path $scratch 'embedded.xml'
+    & $mt -nologo "-inputresource:$stage\OpenAGI.exe;#1" "-out:$embedded"
+    if ($LASTEXITCODE) { throw 'Could not read WinUI activation manifest' }
+    $assembly = [xml]::new()
+    $assembly.Load($embedded)
+    $ns = $xml.DocumentElement.NamespaceURI
+    $extensions = $xml.DocumentElement.AppendChild($xml.CreateElement('Extensions', $ns))
+    $registrations = 0
+    foreach ($file in $assembly.SelectNodes("//*[local-name()='file'][*[local-name()='activatableClass']]")) {
+        $dll = $file.GetAttribute('name')
+        if (-not (Test-Path -LiteralPath (Join-Path $stage $dll) -PathType Leaf)) { throw "Missing WinRT server: $dll" }
+        $extension = $extensions.AppendChild($xml.CreateElement('Extension', $ns))
+        $extension.SetAttribute('Category', 'windows.activatableClass.inProcessServer')
+        $server = $extension.AppendChild($xml.CreateElement('InProcessServer', $ns))
+        $server.AppendChild($xml.CreateElement('Path', $ns)).InnerText = $dll
+        foreach ($entry in $file.SelectNodes("*[local-name()='activatableClass']")) {
+            $class = $server.AppendChild($xml.CreateElement('ActivatableClass', $ns))
+            $class.SetAttribute('ActivatableClassId', $entry.GetAttribute('name'))
+            $class.SetAttribute('ThreadingModel', $entry.GetAttribute('threadingModel'))
+            $registrations++
+        }
+    }
+    if (-not $registrations) { throw 'No embedded WinRT registrations were found' }
     $xml.Save((Join-Path $stage 'AppxManifest.xml'))
     & $tool.FullName pack /d $stage /p $package /o
     if ($LASTEXITCODE) { throw 'MSIX packaging or manifest validation failed' }
@@ -47,6 +74,11 @@ try {
     if ($LASTEXITCODE) { throw 'MSIX extraction failed' }
 
     [xml]$result = Get-Content -LiteralPath (Join-Path $check 'AppxManifest.xml') -Raw
+    $classes = $result.SelectNodes("//*[local-name()='ActivatableClass']")
+    if ($classes.Count -ne $registrations -or -not ($classes.ActivatableClassId -like 'Microsoft.UI.Xaml.*')) {
+        throw 'MSIX is missing WinUI class registrations'
+    }
+    Write-Host "Verified $registrations packaged WinRT classes"
     $actual = $result.Package.Identity
     foreach ($field in 'Name','Publisher','Version','ProcessorArchitecture') {
         if ($actual.GetAttribute($field) -cne $identity.GetAttribute($field)) { throw "Incorrect MSIX $field" }
