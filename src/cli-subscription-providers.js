@@ -20,8 +20,8 @@ import {
 } from "./context-trim.js";
 import { isTransientProviderError } from "./agent-failure.js";
 import { recordModelTransientFailure } from "./fleet/proxy-health.js";
-import { DEFAULT_ANTHROPIC_MODEL, reasoningEffortsForModel } from "./model-router.js";
-import { codexDefaultModel } from "./cli-model-catalog.js";
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
+import { codexConfiguredModel } from "./cli-model-catalog.js";
 import { providerFailureStop } from "./model-provider.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
@@ -38,7 +38,8 @@ const LIGHTWEIGHT_CLI_TASKS = Object.freeze(new Set([
 const DEFAULT_CLAUDE_CLI_FAST_MODEL = "haiku";
 const DISABLED_FAST_MODEL_VALUES = new Set(["none", "off", "false", "0", "base", "default"]);
 // What the CLI's config accepts AND the target model takes.
-const codexEffortsForModel = (model) => reasoningEffortsForModel(model).filter((e) => CODEX_CLI_EFFORTS.includes(e));
+const codexEffortsForModel = (model) => reasoningEffortsForModel(model === "auto" ? DEFAULT_OPENAI_MODEL : model)
+  .filter((e) => CODEX_CLI_EFFORTS.includes(e));
 const claudeEffortsForModel = (model) => {
   const id = String(model ?? "").trim().toLowerCase();
   if (!id) return [...CLAUDE_CLI_EFFORTS];
@@ -330,7 +331,7 @@ function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl
     installed: Boolean(bin),
     bin: bin ?? null,
     signedIn,
-    model: codexDefaultModel({ env, homeDir, fs: fsImpl })
+    model: codexConfiguredModel({ env, homeDir, fs: fsImpl }) ?? DEFAULT_OPENAI_MODEL
   });
   if (store === "file") {
     const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
@@ -1099,7 +1100,7 @@ export class CodexCliProvider {
     this.name = "codex-cli";
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
-    this.model = options.model ?? codexDefaultModel({ env: this.env, homeDir: this.homeDir });
+    this.modelOverride = options.model ?? codexConfiguredModel({ env: this.env, homeDir: this.homeDir });
     this.fastModel = options.fastModel !== undefined
       ? options.fastModel
       : (String(this.env?.CODEX_CLI_FAST_MODEL ?? "").trim() || null);
@@ -1112,6 +1113,12 @@ export class CodexCliProvider {
     this.run = options.run ?? defaultRunCli;
     this.bin = options.bin ?? null;
   }
+
+  // Keep the current OpenAGI recommendation for clients that read the model
+  // field, while allowing an unpinned CLI to use its own account default.
+  get model() { return this.modelOverride ?? DEFAULT_OPENAI_MODEL; }
+
+  set model(value) { this.modelOverride = value; }
 
   resolveBinary() {
     return this.bin ?? findCliBinary("codex", { env: this.env, homeDir: this.homeDir });
@@ -1141,7 +1148,7 @@ export class CodexCliProvider {
         }
       }
     }
-    return this.model;
+    return this.modelOverride ?? "auto";
   }
 
   _configuredEffort(model, task = "chat") {
