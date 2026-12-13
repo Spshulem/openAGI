@@ -598,6 +598,9 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   );
   const askedAt = Number.isFinite(effectiveAskedAt) ? effectiveAskedAt : Date.parse(question.createdAt ?? "");
   if (question.kind === "ready" && prMissing) return "PR not found";
+  if (question.kind === "ready" && pr?.state === "OPEN" && pr.stackParent && !hasFollowupChoice(question)) {
+    return `Waiting for parent PR ${pr.stackParent}`;
+  }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
@@ -16241,7 +16244,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         // Never synthesize a "CI is green" ready card purely from stale ActiveWork
         // fields when live GitHub state is missing, non-OPEN, draft, or non-SUCCESS.
-        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.ci?.state !== "SUCCESS") continue;
+        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.stackParent || livePr.ci?.state !== "SUCCESS") continue;
         const parsedPr = parsePrRef(aw.prRef);
         if (!parsedPr) continue;
         asks.push({
@@ -16753,6 +16756,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && !this.githubThrottle.blocking({ background: true, now: started })
         && askPrRef
         && askPr
+        && !askPr.stackParent
         && !this.ownerDirective({ threadKey: fields.threadKey, prRef: askPrRef }, "act")
         && !this.questionDirective(question, "act")
         && autoExpectedHeadSha

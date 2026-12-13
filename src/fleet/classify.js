@@ -525,6 +525,7 @@ export function prReadiness(pr, localGit) {
   if (pr.codexReview?.reviewedHead === false) blockers.push("Codex review not on head");
   if (pr.qa?.required === true && pr.qa?.freshOnHead !== true) blockers.push("UI QA missing");
   if (pr.isDraft) blockers.push("draft");
+  if (pr.stackParent) blockers.push(`waiting for parent PR ${pr.stackParent}`);
 
   const onlyHumanLeft = blockers.length === 0 && (pr.reviewDecision === "REVIEW_REQUIRED" || pr.mergeState === "BLOCKED");
   return { ready: blockers.length === 0 && !onlyHumanLeft, blockers, onlyHumanLeft, progressMark };

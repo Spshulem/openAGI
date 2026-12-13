@@ -1959,6 +1959,25 @@ test("a ready question stays open while its thread's state flickers, and closes 
   assert.deepEqual(calls, [["resolve", "out_1", "resolved", "dismissed"]]);
 });
 
+test("a newly discovered parent retires a stale ready card without approving or completing the child", async t => {
+  let now = NOW;
+  let pr = makePr({ ci: { state: "SUCCESS", failing: [], pending: [] }, unresolvedThreads: 0, mergeState: "CLEAN" });
+  const { supervisor } = fixture(t, { now: () => now, deps: { fetchPrStates: async () => new Map([["acme/app#7", pr]]) } });
+  await supervisor.tick();
+  const [ready] = supervisor.getState().questions;
+  assert.equal(ready.kind, "ready");
+  pr = { ...pr, baseRef: "release/candidate", stackParent: "acme/app#5" };
+  now += 20 * MIN;
+  await supervisor.tick();
+  assert.equal(supervisor.getState().questions.length, 0);
+  assert.match(supervisor.store.question(ready.id).resolveReason, /#5/);
+  assert.ok(!supervisor.store.question(ready.id).answer);
+  pr = { ...pr, baseRef: "main", stackParent: null };
+  now += 20 * MIN;
+  await supervisor.tick();
+  assert.equal(supervisor.getState().questions.filter(q => q.kind === "ready").length, 1, "retargeting restores normal review");
+});
+
 test("a ready question closes once the PR head moves past the asked head", async (t) => {
   let now = NOW;
   let pr = makePr({ ci: { state: "SUCCESS", failing: [], pending: [] }, unresolvedThreads: 0, mergeState: "CLEAN" });

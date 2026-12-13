@@ -43,6 +43,7 @@ const ciRunning = (blocker) => blocker === "CI running" || / (?:pending|unread)$
 // The BuildBot3 full run publishes the verification certificate: while that
 // run is still pending, its red certificate check is the same wait.
 const passiveAmong = (blockers) => (blocker) => PASSIVE_BLOCKERS.has(blocker) || ciRunning(blocker)
+  || blocker.startsWith("waiting for parent PR ")
   || (blocker === "CI red: verification-certificate" && blockers.some((item) => /^BuildBot3 full run (?:pending|unread)$/.test(item)));
 const LB_ALARM_KINDS = new Set(["no-accounts", "auth", "connection", "unavailable"]);
 // A single dropped stream or timeout in one chat is routine, not an outage,
