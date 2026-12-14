@@ -174,6 +174,55 @@ test("a Codex plan limit is neither an API budget error nor a transient retry", 
   assert.equal(attempts, 1);
 });
 
+test("Codex tool receipts fail over to Claude without replaying the completed tool", async () => {
+  let codexHops = 0;
+  let claudeCalls = 0;
+  const codex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
+    bin: "/stub/codex",
+    retryDelayMs: 0,
+    run: async (_bin, args) => {
+      codexHops += 1;
+      if (codexHops === 1) {
+        fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({
+          reply: "",
+          tool_calls: [{ name: "read_state", arguments_json: '{"id":"item-1"}' }]
+        }));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "ERROR: HTTP 429 usage_limit_reached: You've hit your usage limit." };
+    }
+  });
+  const claude = new ClaudeCliProvider({
+    bin: "/stub/claude",
+    run: async () => {
+      claudeCalls += 1;
+      return {
+        code: 0,
+        stdout: JSON.stringify({ subtype: "success", structured_output: { reply: "Finished from the existing receipt.", tool_calls: [] } }),
+        stderr: ""
+      };
+    }
+  });
+  let toolCalls = 0;
+  const result = await new FailoverModelProvider(codex, [claude]).generate({
+    input: "Read the item and report back.",
+    toolRegistry: {
+      invoke: async () => {
+        toolCalls += 1;
+        return { ok: true, result: { status: "ready" } };
+      }
+    }
+  });
+  assert.equal(result.provider, "claude-cli");
+  assert.equal(result.failoverFrom, "codex-cli");
+  assert.equal(codexHops, 2);
+  assert.equal(claudeCalls, 1);
+  assert.equal(toolCalls, 1);
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0].name, "read_state");
+});
+
 test("an explicit subscription never silently selects paid API keys", async () => {
   const env = { OPENAI_API_KEY: "test-key", ANTHROPIC_API_KEY: "test-key", HOME: "/missing", PATH: "" };
   for (const preferred of ["codex-cli", "chatgpt"]) {
