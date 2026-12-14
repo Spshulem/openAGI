@@ -1015,6 +1015,13 @@ export class FailoverModelProvider {
     let budgetError = null;
     let sawStreamedDelta = false;
     let budgetOnly = false;
+    // A CLI provider can safely return a structured stop after tools have
+    // already run.  Keep those receipts while allowing a later provider to
+    // write the final answer.  The continuation deliberately has no tool
+    // registry, so failover can never replay a side effect.
+    let completedToolCalls = [];
+    let safeContinuation = null;
+    let providerFailureStop = null;
 
     const throwPreservingBudget = (fallbackError, failedCandidate = null) => {
       if (!budgetError || fallbackError === budgetError) throw fallbackError;
@@ -1067,16 +1074,39 @@ export class FailoverModelProvider {
         // When failing over to a secondary provider (index > 0), drop any
         // primary-specific model override so e.g. `claude-sonnet-5-5` is never
         // forwarded to `codex-cli` or `openai`; let the fallback pick its own model.
+        const baseCandidateArgs = safeContinuation ?? args;
         const candidateArgs = index > 0
-          ? { ...args, model: undefined }
-          : { ...args };
+          ? { ...baseCandidateArgs, model: undefined }
+          : { ...baseCandidateArgs };
         const result = await candidate.generate({
           ...candidateArgs,
-          ...(args.toolRegistry ? { toolRegistry } : {}),
+          ...(args.toolRegistry && !safeContinuation ? { toolRegistry } : {}),
           ...(onTextDelta ? { onTextDelta } : {})
         });
+        if (result?.stoppedAtProviderFailure) {
+          providerFailureStop ??= result;
+          completedToolCalls = [...completedToolCalls, ...(Array.isArray(result.toolCalls) ? result.toolCalls : [])];
+          const remaining = this.providers.slice(index + 1).filter(canAttemptFallback);
+          const nextProvider = remaining[0];
+          if (!nextProvider) return result;
+          safeContinuation = buildSafeProviderContinuation(baseCandidateArgs, result);
+          notifyProgress(args.onProgress, {
+            stage: "model-failover",
+            fromProvider: providerTag(candidate),
+            toProvider: providerTag(nextProvider),
+            model: nextProvider.model ?? null,
+            reason: result.stoppedAtProviderFailure
+          });
+          continue;
+        }
         if (index > 0 && result && typeof result === "object") {
-          return { ...result, failoverFrom: providerTag(this.primary) };
+          return {
+            ...result,
+            ...(completedToolCalls.length > 0
+              ? { toolCalls: [...completedToolCalls, ...(Array.isArray(result.toolCalls) ? result.toolCalls : [])] }
+              : {}),
+            failoverFrom: providerTag(this.primary)
+          };
         }
         return result;
       } catch (error) {
@@ -1084,7 +1114,10 @@ export class FailoverModelProvider {
         lastCandidate = candidate;
         if (invokedTool || args.context?.signal?.aborted) throw error;
         const remaining = this.providers.slice(index + 1).filter(canAttemptFallback);
-        if (remaining.length === 0) throwPreservingBudget(error, candidate);
+        if (remaining.length === 0) {
+          if (providerFailureStop) return providerFailureStop;
+          throwPreservingBudget(error, candidate);
+        }
 
         if (isBudgetFailure(error)) {
           if (!budgetError) budgetError = error;
@@ -1117,9 +1150,23 @@ export class FailoverModelProvider {
       }
     }
 
+    if (providerFailureStop) return providerFailureStop;
     if (budgetError) throwPreservingBudget(lastError ?? budgetError, lastCandidate);
     throw lastError ?? new Error("No configured model provider available.");
   }
+}
+
+function buildSafeProviderContinuation(args, stoppedResult) {
+  const { toolRegistry: _toolRegistry, tools: _tools, ...withoutTools } = args ?? {};
+  const originalInput = String(withoutTools.input ?? "");
+  const receipt = typeof stoppedResult?.text === "string" ? stoppedResult.text : "";
+  return {
+    ...withoutTools,
+    input: `${originalInput}\n\n[Runtime note: the previous provider stopped after completing the tool calls below. Do not repeat them. Finish this reply from the receipts; if more action is needed, describe it for a later owner turn.]\n${receipt}`,
+    tools: [],
+    toolRegistry: undefined,
+    attachments: []
+  };
 }
 
 const DEFAULT_FALLBACK_ORDER = Object.freeze(["anthropic", "openai", "chatgpt", "claude-cli", "codex-cli", "local"]);

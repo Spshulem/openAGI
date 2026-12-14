@@ -257,6 +257,48 @@ test("FailoverModelProvider NEVER replays tool side effects if primary fails aft
   assert.equal(fallbackCalled, false);
 });
 
+test("FailoverModelProvider continues a tool-complete provider stop without replaying tools", async () => {
+  let fallbackArgs = null;
+  const completed = { name: "read_state", arguments: { id: "item-1" }, result: { ok: true, result: { status: "ready" } } };
+  const primary = {
+    name: "codex-cli",
+    model: "gpt-6.2-sol",
+    isConfigured: () => true,
+    async generate() {
+      return {
+        provider: "codex-cli",
+        model: "gpt-6.2-sol",
+        stoppedAtProviderFailure: "provider-rate-limit",
+        text: "The tool call completed: read_state (ok). Do not repeat it.",
+        toolCalls: [completed]
+      };
+    }
+  };
+  const fallback = {
+    name: "claude-cli",
+    model: "claude-sonnet-5-5",
+    isConfigured: () => true,
+    async generate(args) {
+      fallbackArgs = args;
+      return { provider: "claude-cli", model: "claude-sonnet-5-5", text: "Finished from the existing receipt.", toolCalls: [] };
+    }
+  };
+
+  const result = await new FailoverModelProvider(primary, [fallback]).generate({
+    input: "Inspect the item and report back.",
+    tools: [{ type: "function", name: "read_state" }],
+    toolRegistry: { invoke: async () => { throw new Error("must not be invoked"); } }
+  });
+
+  assert.equal(result.provider, "claude-cli");
+  assert.equal(result.failoverFrom, "codex-cli");
+  assert.deepEqual(result.toolCalls, [completed]);
+  assert.equal(fallbackArgs.toolRegistry, undefined);
+  assert.deepEqual(fallbackArgs.tools, []);
+  assert.match(fallbackArgs.input, /Do not repeat them/);
+  assert.match(fallbackArgs.input, /read_state/);
+});
+
 test("FailoverModelProvider fails over on BUDGET_EXCEEDED only to zero-API-cost fallbacks and skips metered ones", async () => {
   const budgetErr = Object.assign(new Error("Daily budget reached"), { code: "BUDGET_EXCEEDED" });
   const fakeGuard = { check() { throw budgetErr; } };
