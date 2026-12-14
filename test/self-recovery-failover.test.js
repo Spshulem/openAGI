@@ -147,6 +147,28 @@ test("probeProxyAvailableProviders & pickHealthyProviderAndModel select codex wh
   clearProxyHealthCache();
 });
 
+test("private proxy health prefers pool credentials over ambient public API keys", async () => {
+  clearProxyHealthCache();
+  let authorization = null;
+  const health = await probeProxyAvailableProviders({
+    env: {
+      ANTHROPIC_BASE_URL: "http://100.99.3.113:8318",
+      ANTHROPIC_API_KEY: "invalid-public-key",
+      ANTHROPIC_AUTH_TOKEN: "private-pool-token",
+      CODEX_LB_API_KEY: "private-pool-token"
+    },
+    fetchImpl: async (_url, options) => {
+      authorization = options.headers.Authorization;
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: "gpt-6.3-astra" }] }) };
+    },
+    forceRefresh: true
+  });
+  assert.equal(authorization, "Bearer private-pool-token");
+  assert.equal(health.checked, true);
+  assert.deepEqual(health.providerModels.codex, ["gpt-6.3-astra"]);
+  clearProxyHealthCache();
+});
+
 test("policy.js enables Switch model with modelUnavailable metadata for BOTH coding:* and paseo:* threads", () => {
   const now = Date.parse("2026-12-09T01:00:00.000Z");
   const playbooks = loadPlaybooks();

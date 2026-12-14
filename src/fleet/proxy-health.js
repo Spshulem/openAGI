@@ -119,8 +119,11 @@ export function isPrivateProxyUrl(rawUrl) {
 
 function resolveProxyConfig(env = process.env) {
   const candidates = [
-    { url: env?.ANTHROPIC_BASE_URL, key: env?.ANTHROPIC_API_KEY || env?.ANTHROPIC_AUTH_TOKEN || env?.CODEX_LB_API_KEY },
-    { url: env?.OPENAI_BASE_URL, key: env?.CODEX_LB_API_KEY || env?.OPENAI_API_KEY || env?.ANTHROPIC_API_KEY }
+    // A private proxy must use its pool credential. Generic API keys may be
+    // present in the daemon's ambient environment and are often invalid at
+    // the private proxy, which would make a healthy pool look unavailable.
+    { url: env?.ANTHROPIC_BASE_URL, key: env?.ANTHROPIC_AUTH_TOKEN || env?.CODEX_LB_API_KEY || env?.ANTHROPIC_API_KEY },
+    { url: env?.OPENAI_BASE_URL, key: env?.CODEX_LB_API_KEY || env?.OPENAI_API_KEY || env?.ANTHROPIC_AUTH_TOKEN || env?.ANTHROPIC_API_KEY }
   ];
   for (const c of candidates) {
     if (isPrivateProxyUrl(c.url)) {
