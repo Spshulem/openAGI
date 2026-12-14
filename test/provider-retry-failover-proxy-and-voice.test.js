@@ -390,6 +390,24 @@ test("isUnmeteredProxyBaseUrl & isUnmeteredProxy detect loopback, RFC1918, Tails
   assert.equal(isUnmeteredProxy({ baseUrl: "https://api.openai.com/v1", env: { OPENAGI_DAILY_USD_LIMIT: "0" } }), true);
 });
 
+test("Anthropic subscription proxy can authenticate from ANTHROPIC_AUTH_TOKEN without enabling public API auth", () => {
+  const privateProxy = new AnthropicProvider({
+    env: {
+      ANTHROPIC_BASE_URL: "http://100.99.3.113:8318",
+      ANTHROPIC_AUTH_TOKEN: "proxy-token"
+    }
+  });
+  assert.equal(privateProxy.isConfigured(), true);
+
+  const publicEndpoint = new AnthropicProvider({
+    env: {
+      ANTHROPIC_BASE_URL: "https://api.anthropic.com/v1",
+      ANTHROPIC_AUTH_TOKEN: "must-not-be-used"
+    }
+  });
+  assert.equal(publicEndpoint.isConfigured(), false);
+});
+
 test("cli-proxy-api on Tailscale IP skips BudgetGuard & per-turn $2 cap and strips Anthropic trailing slashes", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-proxy-unmetered-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

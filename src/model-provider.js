@@ -473,7 +473,14 @@ export class OpenAIResponsesProvider {
 export class AnthropicProvider {
   constructor(options = {}) {
     const env = options.env ?? process.env;
-    this.apiKey = options.apiKey ?? env.ANTHROPIC_API_KEY;
+    const configuredBase = options.baseUrl ?? env.ANTHROPIC_BASE_URL;
+    // The private subscription proxy authenticates with the pool token exposed
+    // as ANTHROPIC_AUTH_TOKEN (or CODEX_LB_API_KEY). Accept it only for a
+    // private endpoint; never send an OAuth/pool token to api.anthropic.com.
+    const proxyKey = isUnmeteredProxyBaseUrl(configuredBase)
+      ? (env.ANTHROPIC_AUTH_TOKEN ?? env.CODEX_LB_API_KEY)
+      : undefined;
+    this.apiKey = options.apiKey ?? env.ANTHROPIC_API_KEY ?? proxyKey;
     const autoAnthropicDefault = resolveLatestDefaultModel("anthropic", DEFAULT_ANTHROPIC_MODEL, {
       dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
