@@ -7,6 +7,7 @@ import { clampText, redactSecrets, shortHash } from "./contracts.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
 import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
+import { priorityModelFor, priorityOrder } from "./provider-priority.js";
 
 const active = new Set();
 
@@ -496,7 +497,10 @@ export async function failoverPaseoSessionProvider({
   thread,
   reason = "provider usage limit",
   goalContext = null,
-  preferredProviders = ["claude", "antigravity", "codex"],
+  // null: the `providerPriority` preference decides the order (explicit lists
+  // come from an owner-picked switch).
+  preferredProviders = null,
+  preferences = null,
   factory,
   permissionMode = "bypass",
   allowCreate = true,
@@ -612,7 +616,10 @@ export async function failoverPaseoSessionProvider({
 
     if (!chosen) {
       const orderedAlternates = [];
-      for (const pref of preferredProviders) {
+      const providerOrder = Array.isArray(preferredProviders) && preferredProviders.length
+        ? preferredProviders
+        : priorityOrder(preferences);
+      for (const pref of providerOrder) {
         const match = readyAlternates.find((e) => String(e.provider).toLowerCase() === String(pref).toLowerCase());
         if (match && !orderedAlternates.includes(match)) orderedAlternates.push(match);
       }
@@ -621,11 +628,7 @@ export async function failoverPaseoSessionProvider({
       }
       for (const candidate of orderedAlternates) {
         const candProviderLower = String(candidate?.provider ?? "").toLowerCase();
-        const defaultPreferredModel = candProviderLower === "claude"
-          ? "claude-opus-5-5"
-          : candProviderLower === "codex"
-            ? "gpt-6.2-sol"
-            : null;
+        const defaultPreferredModel = priorityModelFor(preferences, candProviderLower);
         const model = selectPreferredModel(candidate, usageCounts, defaultPreferredModel, {
           excludeModelIds: excludedModelsFor(candProviderLower)
         });
@@ -840,21 +843,22 @@ export async function failoverPaseoSessionProvider({
   }, factory);
 }
 
-async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEntries, text, images, serverId, permissionMode = "bypass" }) {
+async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEntries, text, images, serverId, permissionMode = "bypass", preferences = null }) {
   const cwd = String(agent?.cwd ?? thread?.meta?.paseoCwd ?? "").trim();
   if (!cwd || typeof api?.providers?.waitForReady !== "function" || typeof api?.agents?.create !== "function") {
     return null;
   }
   const snap = await api.providers.waitForReady({ cwd, timeoutMs: 8000 });
   const entries = Array.isArray(snap?.entries) ? snap.entries : [];
-  const ready = entries.find((e) => e?.status === "ready" && e?.provider === "claude")
-    ?? entries.find((e) => e?.status === "ready" && e?.provider === "codex")
+  const ready = priorityOrder(preferences)
+    .map((prov) => entries.find((e) => e?.status === "ready" && String(e?.provider ?? "").toLowerCase() === prov))
+    .find(Boolean)
     ?? entries.find((e) => e?.status === "ready");
   const usageCounts = await readHostModelUsageCounts(api);
   const readyProvLower = String(ready?.provider ?? "").toLowerCase();
   const model = selectBestPaseoModel(ready, {
     usageCounts,
-    preferredModelId: readyProvLower === "claude" ? "claude-opus-5-5" : readyProvLower === "codex" ? "gpt-6.2-sol" : null
+    preferredModelId: priorityModelFor(preferences, readyProvLower)
   });
   if (!ready?.provider || !model?.id) return null;
 
@@ -1669,6 +1673,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           }
           const recovered = await recoverDisconnectedPaseoSession({
             permissionMode: ownerPermissionMode(store),
+            preferences: store?.preferences?.() ?? null,
             api,
             agent,
             thread,
@@ -1716,6 +1721,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
         if (ownerInitiated && recoverDisconnected && !noPermissionReply && isPermanentlyDisconnectedRuntimeError(turnOutcome.systemError)) {
           const recovered = await recoverDisconnectedPaseoSession({
             permissionMode: ownerPermissionMode(store),
+            preferences: store?.preferences?.() ?? null,
             api,
             agent,
             thread,

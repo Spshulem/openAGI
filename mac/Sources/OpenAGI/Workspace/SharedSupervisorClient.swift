@@ -1413,6 +1413,7 @@ private struct ModelSettingsResponse: Decodable {
   struct Active: Decodable {
     let provider: String?
     let model: String?
+    let fallbacks: [String]?
   }
   struct KeyProvider: Decodable {
     let configured: Bool
@@ -1712,6 +1713,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var hubTurns: [HubTurnProgress] = []
   /// Whether main answered the last history read.
   @Published private(set) var hubLink: HubLink = .reachable(lastSync: nil)
+  private var localRelayRefused = false
   private var turnPoll: Task<Void, Never>?
   private var outstandingPoll: Task<Void, Never>?
   /// The current stream got main's answer (a 2xx event stream): from then
@@ -1728,6 +1730,7 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var liveTurnSteps: [SupervisorLiveStep] = []
   @Published private(set) var activeModelId: String? = nil
   @Published private(set) var activeProvider: String? = nil
+  @Published private(set) var modelFallbacks: [String]? = nil
   @Published private(set) var modelPreference: String = "auto"
   @Published private(set) var claudeCliAvailable = false
   @Published private(set) var claudeCliInstalled = false
@@ -1752,13 +1755,22 @@ final class SharedSupervisorClient: ObservableObject {
   private var lastBudgetRefreshAt: Date? = nil
   @Published private(set) var lastError: String? = nil
 
+  var usesCodexPlan: Bool {
+    activeProvider == "codex-cli" || activeProvider == "chatgpt"
+  }
+
   var activeModelLabel: String {
     let base = MacModelOption.displayName(for: activeModelId)
     switch activeProvider {
     case "claude-cli":
       return activeModelId == nil ? "Claude Code CLI" : "Claude CLI · \(base)"
     case "codex-cli":
-      return activeModelId == nil ? "Codex CLI" : "Codex CLI · \(base)"
+      guard codexCliAvailable else { return "Codex · Sign in on hub" }
+      return activeModelId == nil ? "Codex plan" : "Codex plan · \(base)"
+    case "openai":
+      return "OpenAI API · \(base)"
+    case "anthropic":
+      return "Claude API · \(base)"
     case "chatgpt":
       return activeModelId == nil ? "ChatGPT Plan" : "ChatGPT · \(base)"
     case "local":
@@ -2466,6 +2478,7 @@ final class SharedSupervisorClient: ObservableObject {
   private func applyModelSettings(_ decoded: ModelSettingsResponse) {
     modelPreference = decoded.preference ?? "auto"
     activeProvider = decoded.active?.provider
+    modelFallbacks = decoded.active?.fallbacks
     activeModelId = decoded.active?.model
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
     claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
@@ -2506,8 +2519,10 @@ final class SharedSupervisorClient: ObservableObject {
       try AppState.ensureOK(response, data)
       let decoded = try JSONDecoder().decode(ModelSettingsResponse.self, from: data)
       applyModelSettings(decoded)
-      if activeProvider == nil { activeProvider = preference }
-      if activeModelId == nil, let modelId { activeModelId = modelId }
+      guard preference == "auto" || activeProvider == preference else {
+        lastError = "The hub couldn’t switch providers. Still using \(activeModelLabel)."
+        return
+      }
       lastError = nil
       await refreshReasoningEffort()
     } catch {
@@ -2829,11 +2844,28 @@ final class SharedSupervisorClient: ObservableObject {
   /// Client/validation 4xx responses prove the hub answered and must never
   /// mark the Supervisor unreachable.
   nonisolated static func shouldMarkHubUnreachable(for error: Error) -> Bool {
+    if error is CancellationError || error is DecodingError { return false }
     let nsError = error as NSError
+    if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return false }
     if nsError.domain == "OpenAGI", (400..<500).contains(nsError.code) {
       return false
     }
     return true
+  }
+
+  nonisolated static func isLocalRelayRefusal(_ error: Error, baseURL: URL) -> Bool {
+    let failure = error as NSError
+    return baseURL.host == "127.0.0.1" && failure.domain == NSURLErrorDomain
+      && failure.code == NSURLErrorCannotConnectToHost
+  }
+
+  private func historyReadFailed(_ error: Error) {
+    guard Self.shouldMarkHubUnreachable(for: error) else { return }
+    localRelayRefused = Self.isLocalRelayRefusal(error, baseURL: baseURL)
+    if case let .reachable(lastSync) = hubLink {
+      hubLink = .unreachable(since: Date(), lastSync: lastSync)
+    }
+    pollWhileTurnsRun()
   }
 
   func loadEarlierMessages() async {
@@ -2867,10 +2899,7 @@ final class SharedSupervisorClient: ObservableObject {
       hubLink = .reachable(lastSync: Date())
       if lastError != nil { lastError = nil }
     } catch {
-      if Self.shouldMarkHubUnreachable(for: error) {
-        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-        pollWhileTurnsRun()
-      }
+      historyReadFailed(error)
     }
   }
 
@@ -2925,12 +2954,7 @@ final class SharedSupervisorClient: ObservableObject {
     } catch {
       // Keep cached transcript cleanly when daemon is restarting, and say
       // main is out of reach only on transport / 5xx failures (never 4xx).
-      if Self.shouldMarkHubUnreachable(for: error) {
-        if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-        // Retry while main is out of reach, idle conversation included: the
-        // poller's own guard covers "unreachable", so "retrying" is true.
-        pollWhileTurnsRun()
-      }
+      historyReadFailed(error)
     }
   }
 
@@ -2989,7 +3013,11 @@ final class SharedSupervisorClient: ObservableObject {
 
   /// The line under the conversation: where the current turn stands.
   func turnStatus(now: Date = Date()) -> SupervisorTurnStatus {
-    SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+    var status = SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+    if hubUnreachable && localRelayRefused {
+      status.headline = "Reconnecting to OpenAGI on this Mac…"
+    }
+    return status
   }
 
   /// What the queued messages wait behind, for the queue's header.

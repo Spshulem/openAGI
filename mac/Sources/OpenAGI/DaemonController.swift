@@ -221,9 +221,7 @@ final class DaemonController {
   /// daemon it was asked to replace. That same nil handle is why Quit leaves the
   /// orphan behind, which is how the state perpetuates itself.
   ///
-  /// Opt-in rather than the default because AppDelegate restarts on
-  /// wake-from-sleep off a single 2s probe; a daemon merely slow to answer as
-  /// the machine wakes should be adopted once it responds, not killed.
+  /// Wake probes leave recovery to the regular health poller.
   @discardableResult
   func restart(force: Bool = false) -> Bool {
     // Stamp attempts too, so automatic recovery does not hammer an external
@@ -269,17 +267,32 @@ final class DaemonController {
     }
   }
 
-  /// Async probe: is the daemon actually responding on /health right now?
-  /// Returns false on connection refused, timeout, or any non-200.
+  // Isolate loopback health from saturated chat/fleet connections. Cached
+  // responses, cookies and credentials must not affect the bare probe.
+  static let healthSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.urlCache = nil
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.httpCookieStorage = nil
+    config.urlCredentialStorage = nil
+    return URLSession(configuration: config)
+  }()
+
+  private struct Liveness: Decodable { let ok: Bool }
+  static func isHealthy(_ data: Data, response: URLResponse) -> Bool {
+    (response as? HTTPURLResponse)?.statusCode == 200 &&
+      (try? JSONDecoder().decode(Liveness.self, from: data))?.ok == true
+  }
+
+  /// Bare /health avoids materializing the authenticated runtime inventory.
   @MainActor
   func probeHealth() async -> Bool {
     guard let url = URL(string: "http://127.0.0.1:43210/health") else { return false }
     var req = URLRequest(url: url)
     req.timeoutInterval = 2.0
     do {
-      let (_, resp) = try await URLSession.shared.data(for: req)
-      if let http = resp as? HTTPURLResponse { return http.statusCode == 200 }
-      return false
+      let (data, resp) = try await Self.healthSession.data(for: req)
+      return Self.isHealthy(data, response: resp)
     } catch {
       return false
     }
@@ -315,12 +328,10 @@ final class DaemonController {
     var found = false
     var req = URLRequest(url: url)
     req.timeoutInterval = 1.0
-    let task = URLSession.shared.dataTask(with: req) { data, _, _ in
+    let task = Self.healthSession.dataTask(with: req) { data, response, _ in
       defer { semaphore.signal() }
-      guard let data = data,
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let ok = json["ok"] as? Bool, ok else { return }
-      found = true
+      guard let data, let response else { return }
+      found = Self.isHealthy(data, response: response)
     }
     task.resume()
     _ = semaphore.wait(timeout: .now() + 1.5)
@@ -333,7 +344,7 @@ final class DaemonController {
   private static func pidListeningOnPort(_ port: UInt16) -> Int32? {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-    proc.arguments = ["-ti", "tcp:\(port)", "-sTCP:LISTEN"]
+    proc.arguments = ["-nP", "-ti", "tcp:\(port)", "-sTCP:LISTEN"]
     let pipe = Pipe()
     proc.standardOutput = pipe
     proc.standardError = Pipe()

@@ -4,6 +4,8 @@
 // accounts under quota guard) is temporarily disabled on the proxy while
 // another provider family (such as Codex / gpt-6.2-sol) remains healthy.
 
+import { defaultPriorityModels, priorityModelFor, priorityOrder } from "./provider-priority.js";
+
 const PROXY_HEALTH_TTL_MS = 20_000;
 const PROXY_HEALTH_TIMEOUT_MS = 1_500;
 const MODEL_FAILURE_WINDOW_MS = 10 * 60_000;
@@ -12,22 +14,14 @@ const MODEL_FAILURE_MAX_KEYS = 200;
 
 export const MODEL_UNAVAILABLE_ERROR_RE = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\bprovider (?:is )?(?:disabled|unavailable)\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\bserver_overloaded\b|\bserver_is_overloaded\b|\bservice_unavailable_error\b|503\s+Service\s+Unavailable|Our servers are currently overloaded|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
 
-export const DEFAULT_FALLBACK_MODELS = Object.freeze({
-  claude: "claude-opus-5-5",
-  codex: "gpt-6.2-sol",
-  antigravity: "gemini-4-carbon-high"
-});
+export const DEFAULT_FALLBACK_MODELS = Object.freeze(defaultPriorityModels());
 
+// Extra models to try after the configured one when the proxy cannot be listed.
+// The provider order itself comes from the `providerPriority` preference.
 const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
-  codex: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+  codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
   claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
-  antigravity: ["gemini-4-carbon-high"]
-});
-
-const PROVIDER_FALLBACK_ORDER = Object.freeze({
-  claude: ["codex", "antigravity"],
-  codex: ["claude", "antigravity"],
-  antigravity: ["codex", "claude"]
+  antigravity: ["gemini-4-neon", "gemini-4-carbon-high"]
 });
 
 const cacheByBaseUrl = new Map();
@@ -227,7 +221,9 @@ export async function probeProxyAvailableProviders({
 function baseRankModelForProvider(provider, modelId) {
   const m = String(modelId ?? "").toLowerCase();
   if (provider === "codex") {
+    if (m === "gpt-6.3-astra") return 520;
     if (m === "gpt-6.2-sol") return 500;
+    if (/gpt-6\.3/.test(m) && !/image/.test(m)) return 480;
     if (/gpt-6\.2/.test(m) && !/image/.test(m)) return 460;
     if (/gpt-6\.1/.test(m) && !/image/.test(m)) return 420;
     if (/gpt-6/.test(m) && !/image/.test(m)) return 380;
@@ -244,6 +240,7 @@ function baseRankModelForProvider(provider, modelId) {
     return 200;
   }
   if (provider === "antigravity") {
+    if (/gemini-4-neon/.test(m)) return 500;
     if (/gemini-4-carbon-high/.test(m)) return 500;
     if (/gemini-4-carbon/.test(m)) return 450;
     if (/gemini-4/.test(m)) return 400;
@@ -273,17 +270,18 @@ export function pickHealthyProviderAndModel({
   preferences = null,
   allowedProviders = ["claude", "codex", "antigravity"],
   forceCrossProvider = false,
+  exhaustedProviders = [],
   now = Date.now()
 } = {}) {
+  const exhausted = new Set((exhaustedProviders instanceof Set ? [...exhaustedProviders] : (Array.isArray(exhaustedProviders) ? exhaustedProviders : []))
+    .map((p) => String(p ?? "").trim().toLowerCase()).filter(Boolean));
   const normFailedProv = String(failedProvider ?? inferProviderFamilyFromModel(failedModel) ?? "").trim().toLowerCase() || null;
   const normFailedModel = String(failedModel ?? "").trim().toLowerCase() || null;
   const allowed = new Set((allowedProviders ?? []).map((p) => String(p).trim().toLowerCase()).filter(Boolean));
   const checked = Boolean(proxyHealth?.checked);
 
   const pickBestModel = (prov, excludeFailed = false) => {
-    const prefModel = typeof preferences?.defaultModels?.[prov] === "string" && preferences.defaultModels[prov].trim()
-      ? preferences.defaultModels[prov].trim()
-      : DEFAULT_FALLBACK_MODELS[prov];
+    const prefModel = priorityModelFor(preferences, prov) ?? DEFAULT_FALLBACK_MODELS[prov];
     if (checked && (prov === "claude" || prov === "codex")) {
       const liveModels = (proxyHealth.providerModels?.[prov] ?? [])
         .filter((m) => !excludeFailed || !normFailedModel || m.toLowerCase() !== normFailedModel)
@@ -309,9 +307,9 @@ export function pickHealthyProviderAndModel({
   }
 
   // 2. Otherwise fail over to a healthy alternate provider family.
-  const order = PROVIDER_FALLBACK_ORDER[normFailedProv] ?? ["codex", "claude", "antigravity"];
+  const order = priorityOrder(preferences);
   for (const candidateProv of order) {
-    if (!allowed.has(candidateProv) || candidateProv === normFailedProv) continue;
+    if (!allowed.has(candidateProv) || candidateProv === normFailedProv || exhausted.has(candidateProv)) continue;
     const chosenModel = pickBestModel(candidateProv, false);
     if (chosenModel) {
       return { provider: candidateProv, model: chosenModel, sameProvider: false };

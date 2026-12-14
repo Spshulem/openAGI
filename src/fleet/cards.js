@@ -3017,6 +3017,9 @@ export function buildSupervisorDeck(
       defaultPermissionMode: prefs.defaultPermissionMode,
       defaultEffort: prefs.defaultEffort,
       defaultModels: { ...prefs.defaultModels },
+      providerPriority: (prefs.providerPriority ?? []).map((e) => ({ ...e })),
+      paseoFailoverOwner: prefs.paseoFailoverOwner,
+      providerSwitchBackDwellMinutes: prefs.providerSwitchBackDwellMinutes,
       autoSlices: { ...prefs.autoSlices }
     },
     autonomy,

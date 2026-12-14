@@ -316,6 +316,9 @@ test("waiting messages survive a hub restart and run afterwards; the one that wa
   assert.deepEqual(second.calls, ["phone after restart", "mac after restart"], "queued work ran in order; the cut-off turn did not rerun");
   const replies = second.stored().filter(([role]) => role === "assistant").map(([, text]) => text);
   assert.ok(replies.includes("Ack: phone after restart") && replies.includes("Ack: mac after restart"));
+  const cutReplies = second.stored().filter(([role, , id]) => role === "assistant" && id === "ios-cut-0000001");
+  assert.equal(cutReplies.length, 1);
+  assert.match(cutReplies[0][1], /restarted before saving a reply/);
   assert.equal((await second.queue("mac")).body.items.length, 0);
 });
 

@@ -206,6 +206,16 @@ function requestedPatch(body) {
   return patch;
 }
 
+// Tool clients sometimes echo the whole form. A read-only current value is
+// not necessarily a selectable value (especially on custom Codex profiles).
+export function changedPaseoSettings(patch, current = {}) {
+  const changingModel = patch.model !== undefined && patch.model !== current?.model;
+  return Object.fromEntries(Object.entries(patch).filter(([key, value]) =>
+    typeof value !== "string" || !value || value !== current?.[key]
+    || (key === "reasoningEffort" && changingModel)
+  ));
+}
+
 function validatePatch(patch, settings) {
   const errors = [];
   for (const [name, value] of Object.entries(patch)) {
@@ -360,8 +370,8 @@ async function invokeMutation(api, ref, agentId, patch, permissionFeatureId, { s
 export async function applyPaseoSessionSettings(config, { serverId, agentId, body, factory } = {}) {
   if (body?.confirmed !== true) return { ok: false, status: "unauthorized", detail: "An explicit owner confirmation is required." };
   if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
-  const patch = requestedPatch(body);
-  if (!Object.keys(patch).length) return { ok: false, status: "invalid", detail: "Choose a model, reasoning effort, speed tier, or permission setting." };
+  const requested = requestedPatch(body);
+  if (!Object.keys(requested).length) return { ok: false, status: "invalid", detail: "Choose a model, reasoning effort, speed tier, or permission setting." };
   try {
   return await withPaseo(boundedSettingsConfig(config), async (client) => {
     const api = await withBoundedTimeout(hostApi(client, serverId), SETTINGS_STEP_TIMEOUT_MS, "Paseo host lookup timed out.");
@@ -370,6 +380,8 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
     if (body.targetFingerprint && body.targetFingerprint !== before.settings.targetFingerprint) return { ok: false, status: "stale-target", detail: "The session changed since it was read. Refresh before changing settings." };
     if (before.settings.status === "pending") return { ok: false, status: "pending", settings: before.settings, detail: "A pending permission request must be answered in its card; settings cannot clear or approve it." };
     if (before.settings.status === "busy") return { ok: false, status: "busy", settings: before.settings, detail: "The session has an active turn. Settings take effect after it finishes; no restart was performed." };
+    const patch = changedPaseoSettings(requested, before.settings.current);
+    if (!Object.keys(patch).length) return { ok: true, status: "unchanged", settings: before.settings, detail: "The requested settings are already active." };
     let validationSettings = before.settings;
     if (patch.model !== undefined && patch.reasoningEffort !== undefined) {
       const requestedModel = providerModelCatalog(before.providerSnapshot, before.agent.provider)

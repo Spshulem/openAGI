@@ -249,7 +249,7 @@ test("paseoThread detects [System Error] usage-limit on running sessions and swi
       deps: { paseoFactory: fakeFactory },
       skip: { bb3: true, github: true }
     });
-    askSup.store.savePreferences({ ...askSup.store.preferences(), defaultPermissionMode: "ask" });
+    askSup.store.savePreferences({ ...askSup.store.preferences(), defaultPermissionMode: "ask", paseoFailoverOwner: "openagi" });
     askSup.knownThreads.set(mapped.key, mapped);
     createdSpec = null;
     const viaSupervisor = await askSup.switchPaseoProvider(mapped.key, { reason: mapped.error.text });
@@ -265,6 +265,8 @@ test("paseoThread detects [System Error] usage-limit on running sessions and swi
       deps: { paseoFactory: fakeFactory },
       skip: { bb3: true, github: true }
     });
+    // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+    sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
     sup.knownThreads.set(mapped.key, mapped);
     const tracked = sup.trackWork({
       project: "BuildBetter",
@@ -526,11 +528,16 @@ test("resolvePaseoAgentConfig & selectBestPaseoModel pick Opus 5.5 (never stale 
     }
   };
 
-  // Default call with zero args: picks claude/claude-opus-5-5 + bypassPermissions!
+  // Default call with zero args follows providerPriority (codex first) + full-access.
   const defaultCfg = await resolvePaseoAgentConfig(mockApi, "/home/dev/buildbetter");
-  assert.equal(defaultCfg.provider, "claude/claude-opus-5-5");
-  assert.equal(defaultCfg.model, "claude-opus-5-5");
-  assert.equal(defaultCfg.modeId, "bypassPermissions");
+  assert.equal(defaultCfg.provider, "codex/gpt-6.2-sol");
+  assert.equal(defaultCfg.modeId, "full-access");
+
+  // Claude first in providerPriority: picks claude/claude-opus-5-5 + bypassPermissions!
+  const claudeFirstCfg = await resolvePaseoAgentConfig(mockApi, "/home/dev/buildbetter", { preferences: { providerPriority: [{ provider: "claude" }, { provider: "codex" }] } });
+  assert.equal(claudeFirstCfg.provider, "claude/claude-opus-5-5");
+  assert.equal(claudeFirstCfg.model, "claude-opus-5-5");
+  assert.equal(claudeFirstCfg.modeId, "bypassPermissions");
 
   // Explicit codex provider: picks gpt-6.2-sol + full-access!
   const codexCfg = await resolvePaseoAgentConfig(mockApi, "/home/dev/buildbetter", { provider: "codex" });
@@ -553,18 +560,18 @@ test("resolvePaseoAgentConfig fallback after failed discovery honors the default
       snapshot: async () => ({ entries: [] })
     }
   };
-  const antigravityDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { preferences: { defaultProvider: "antigravity" } });
-  assert.equal(antigravityDefault.provider, "antigravity/gemini-4-carbon-high");
-  assert.equal(antigravityDefault.model, "gemini-4-carbon-high");
+  const antigravityDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { preferences: { providerPriority: [{ provider: "antigravity" }] } });
+  assert.equal(antigravityDefault.provider, "antigravity/gemini-4-neon");
+  assert.equal(antigravityDefault.model, "gemini-4-neon");
 
-  const claudeOnCodexDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { model: "claude-sonnet-4-6", preferences: { defaultProvider: "codex" } });
+  const claudeOnCodexDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { model: "claude-sonnet-4-6", preferences: { providerPriority: [{ provider: "codex" }] } });
   assert.equal(claudeOnCodexDefault.provider, "claude/claude-sonnet-4-6");
 
   const gptOnClaudeDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { model: "gpt-6.2-sol" });
   assert.equal(gptOnClaudeDefault.provider, "codex/gpt-6.2-sol");
 
-  const codexDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { preferences: { defaultProvider: "codex" } });
-  assert.equal(codexDefault.provider, "codex/gpt-6.2-sol");
+  const codexDefault = await resolvePaseoAgentConfig(failedApi, "/home/dev/x", { preferences: { providerPriority: [{ provider: "codex" }] } });
+  assert.equal(codexDefault.provider, "codex/gpt-6.3-astra");
 });
 
 test("groupQuestions and supervisor.act handle orphan ActiveWork ready PRs (threadKey: null) without throwing startsWith on null", async () => {

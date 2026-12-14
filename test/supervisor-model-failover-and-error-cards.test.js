@@ -134,6 +134,8 @@ test("400 unknown provider for model claude-opus-5-5 classifies as model-limit, 
     config: { paseo: { enabled: true, url: "ws://127.0.0.1:1", timeoutMs: 5000 } },
     deps: { paseoFactory }
   });
+  // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   t.after(() => sup.stop?.());
   sup.lastThreads.set(thread.key, thread);
 
@@ -177,6 +179,8 @@ test("overloaded capacity errors back off first and auto-fail over once retries 
     enableWatcher: false,
     config: { paseo: { enabled: true, url: "ws://127.0.0.1:1", timeoutMs: 5000 } }
   });
+  // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   t.after(() => sup.stop?.());
   sup.lastThreads.set(thread.key, thread);
   sup.linkedFailoverContinuation = async () => ({ status: "none" });

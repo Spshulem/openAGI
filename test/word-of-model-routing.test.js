@@ -357,7 +357,7 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
     resolveSmartModelForTask({
       provider: "codex",
       prompt: "Deep dive race condition investigation",
-      preferences: smartPrefs,
+      preferences: { ...smartPrefs, defaultModels: { ...smartPrefs.defaultModels, codex: "gpt-6.2-sol" } },
       availableModels: ["gpt-6.2-sol", "gpt-6.1-sol"],
       wordOfModelSnapshot: snapshot
     }),

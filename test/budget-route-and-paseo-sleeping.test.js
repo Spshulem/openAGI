@@ -112,6 +112,24 @@ test("GET /budget and POST /budget are mobile-scoped, main-routed, update live r
   assert.equal(initial.exceeded, true);
   assert.equal(initial.dailyUsdLimit, 10);
 
+  const original = runtime.agentHost.modelProvider;
+  runtime.agentHost.modelProvider = { primary: { name: "codex-cli" } };
+  const subscription = await fetch(`${baseUrl}/budget`, { headers }).then(response => response.json());
+  assert.equal(subscription.exceeded, false);
+  assert.equal(subscription.appliesToChat, false);
+  assert.equal(subscription.apiBudgetExceeded, true);
+  assert.equal(subscription.spentUsd, initial.spentUsd);
+  const owner = { authorization: "Bearer test-owner-token-budget-12345" };
+  const forwarded = await fetch(`${baseUrl}/budget`, {
+    headers: { ...owner, "x-openagi-main-hop": "1" }
+  }).then(response => response.json());
+  assert.equal(forwarded.exceeded, false);
+  assert.equal(forwarded.apiBudgetExceeded, true);
+  const ledger = await fetch(`${baseUrl}/budget`, { headers: owner }).then(response => response.json());
+  assert.equal(ledger.exceeded, true);
+  assert.throws(() => runtime.budget.check(), { code: "BUDGET_EXCEEDED" });
+  runtime.agentHost.modelProvider = original;
+
   const badRes = await fetch(`${baseUrl}/budget`, {
     method: "POST",
     headers,

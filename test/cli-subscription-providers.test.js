@@ -31,7 +31,7 @@ test("claudeCliStatus and codexCliStatus detect host binary and account config s
   fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }));
   fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fixture" } }));
 
   const cStatus = claudeCliStatus({ env: { PATH: binDir, CLAUDE_CLI_MODEL: "claude-opus-4-7" }, homeDir: dir });
   assert.equal(cStatus.available, true);
@@ -118,6 +118,9 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
     },
     run: async (_bin, args) => {
       hop += 1;
+      assert.ok(args.includes("--ignore-user-config"));
+      assert.ok(args.includes('model_provider="openai"'));
+      assert.ok(args.includes('forced_login_method="chatgpt"'));
       const outIdx = args.indexOf("-o");
       assert.ok(outIdx >= 0);
       const outFile = args[outIdx + 1];
@@ -146,7 +149,39 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
   assert.equal(res.text, "Pong from Codex account.");
   assert.equal(res.toolCalls.length, 1);
   assert.equal(capturedEnv.OPENAI_API_KEY, undefined);
-  assert.equal(capturedEnv.CODEX_LB_API_KEY, "lb-pass");
+  assert.equal(capturedEnv.CODEX_LB_API_KEY, undefined);
+});
+
+test("a Codex plan limit is neither an API budget error nor a transient retry", async () => {
+  let attempts = 0;
+  const provider = new CodexCliProvider({
+    bin: "/stub/codex",
+    retryDelayMs: 0,
+    run: async () => {
+      attempts += 1;
+      return { code: 1, stderr: "ERROR: HTTP 429 usage_limit_reached: You've hit your usage limit." };
+    }
+  });
+  await assert.rejects(provider.generate({ input: "test" }), error => {
+    const failure = classifyAgentFailure(error);
+    assert.equal(failure.code, "provider-rate-limit");
+    assert.match(failure.message, /Codex subscription limit/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+});
+
+test("an explicit subscription never silently selects paid API keys", async () => {
+  const env = { OPENAI_API_KEY: "test-key", ANTHROPIC_API_KEY: "test-key", HOME: "/missing", PATH: "" };
+  for (const preferred of ["codex-cli", "chatgpt"]) {
+    const provider = createModelProvider({ env, preferred, mobile: false, dataDir: "/missing" });
+    assert.equal(provider.name, preferred);
+    assert.equal(provider.isConfigured(), false);
+    assert.equal(provider.fallbacks, undefined);
+    await assert.rejects(provider.generate({ input: "test" }), /login|sign.in/i);
+  }
+  const optedIn = createModelProvider({ env, preferred: "codex-cli", fallbackProviders: ["openai"], mobile: false });
+  assert.equal(optedIn.fallbacks.length, 1);
 });
 
 test("createModelProvider selects claude-cli and codex-cli when preferred and configured", (t) => {
@@ -159,7 +194,7 @@ test("createModelProvider selects claude-cli and codex-cli when preferred and co
   fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }));
   fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), "{}");
+  fs.writeFileSync(path.join(dir, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: "fixture" } }));
 
   const c = createModelProvider({ preferred: "claude-cli", mobile: false, claudeCli: { env: { PATH: binDir }, homeDir: dir } });
   assert.equal(c.name, "claude-cli");

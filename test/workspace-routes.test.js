@@ -64,6 +64,38 @@ test("model settings: keys are saved to .env, applied live, and never returned",
   assert.equal((await call("POST", "/settings/models", { openaiKey: "has space" })).status, 400);
 });
 
+test("a missing Codex login cannot save a paid route as a subscription", async (t) => {
+  const { dir, runtime, call } = await withApp(t);
+  await call("POST", "/settings/models", { preference: "openai", openaiKey: "test-key" });
+  const before = fs.readFileSync(path.join(dir, ".env"), "utf8");
+  for (const route of ["/settings/models", "/admin/provider", "/setup/save"]) {
+    const response = await call("POST", route, { preference: "codex-cli", OPENAGI_PROVIDER: "codex-cli", setupModel: true });
+    assert.equal(response.status, 400);
+    assert.match(response.body.message, /codex login/);
+  }
+  assert.equal(fs.readFileSync(path.join(dir, ".env"), "utf8"), before);
+  assert.equal(runtime.agentHost.modelProvider.constructor.name, "OpenAIResponsesProvider");
+});
+
+test("model verification tests only the primary and reports the answering provider", async (t) => {
+  const { runtime, call } = await withApp(t);
+  const { CodexCliProvider, FailoverModelProvider } = await import("../src/model-provider.js");
+  const primary = new CodexCliProvider({ bin: "/stub/codex" });
+  let paidCalls = 0;
+  primary.generate = async () => { throw Object.assign(new Error("overloaded"), { status: 503 }); };
+  runtime.agentHost.modelProvider = new FailoverModelProvider(primary, [{
+    generate: async () => { paidCalls += 1; return { text: "OK", provider: "openai" }; }
+  }]);
+  assert.equal((await call("POST", "/settings/models/test", {})).body.ok, false);
+  assert.equal(paidCalls, 0);
+  primary.generate = async () => ({ text: "", provider: "codex-cli" });
+  assert.equal((await call("POST", "/settings/models/test", {})).body.ok, false);
+  primary.generate = async () => ({ text: "OK", provider: "codex-cli" });
+  const result = await call("POST", "/settings/models/test", {});
+  assert.equal(result.body.ok, true);
+  assert.equal(result.body.provider, "codex-cli");
+});
+
 test("workspace: persona read and replace", async (t) => {
   const { call } = await withApp(t);
   const put = await call("PUT", "/workspace/persona", { markdown: "# Pip\n\nName: Pip\n\nKeep answers short." });

@@ -34,6 +34,8 @@ import { createCanonicalId } from "../coding/store.js";
 import { AGENT_LOCATIONS, DEFAULT_PASEO_MODELS, PASEO_EFFORT_LEVELS, ROUTINE_PASEO_MODELS } from "./preferences.js";
 import { canonicalizeProjectName, extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
 import { pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
+import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
+import { pickPriorityEntry, priorityModelFor, priorityModelMap, rankProvidersForSelection } from "./provider-priority.js";
 import { getCachedWordOfModelSnapshot, inferTaskType, rankCandidatesWithWordOfModel } from "./word-of-model.js";
 
 const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
@@ -1596,6 +1598,20 @@ function matchThinkingOptionId(modelObj, effort) {
   return fuzzy?.id ?? norm;
 }
 
+// Providers whose quota is exhausted right now (lb-status), so a new chat starts
+// on the first provider in `providerPriority` that still has capacity. Fails open.
+async function readUnavailableProviders(supervisor) {
+  const read = supervisor?.deps?.readExhaustedProviders
+    ?? (process.env.NODE_TEST_CONTEXT ? null : () => readExhaustedLoadBalancerProviders());
+  if (typeof read !== "function") return [];
+  try {
+    const list = await read();
+    return Array.isArray(list) ? list : (list instanceof Set ? [...list] : []);
+  } catch {
+    return [];
+  }
+}
+
 export async function resolvePaseoAgentConfig(api, cwd, {
   provider = null,
   model = null,
@@ -1607,7 +1623,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   ownerRules = [],
   dataDir = null,
   wordOfModelSnapshot = null,
-  store = null
+  store = null,
+  exhaustedProviders = []
 } = {}) {
   const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, title, preferences, ownerRules });
   const explicitEffortNorm = normalizeEffortId(effort);
@@ -1615,13 +1632,10 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   const rawProv = typeof provider === "string" ? provider.trim() : "";
   const rawModel = typeof model === "string" ? model.trim() : "";
   const KNOWN_PROVIDERS = new Set(["codex", "claude", "antigravity", "opencode", "gemini", "cursor"]);
-  const prefDefaultProvider = String(preferences?.defaultProvider ?? "claude").toLowerCase();
+  // New chats start on the first provider in `providerPriority` that is not out of quota.
+  const prefDefaultProvider = pickPriorityEntry(preferences, { unavailable: exhaustedProviders })?.provider ?? "claude";
   const prefPermissionMode = String(preferences?.defaultPermissionMode ?? "bypass").toLowerCase();
-  const prefDefaultModels = preferences?.defaultModels ?? {
-    claude: "claude-opus-5-5",
-    codex: "gpt-6.2-sol",
-    antigravity: "gemini-4-carbon-high"
-  };
+  const prefDefaultModels = priorityModelMap(preferences);
 
   let explicitFamily = null;
   let modelQuery = rawModel || null;
@@ -1648,8 +1662,9 @@ export async function resolvePaseoAgentConfig(api, cwd, {
 
   const entries = Array.isArray(snap?.entries) ? snap.entries.filter((e) => e?.status === "ready") : [];
   if (entries.length > 0) {
-    const primaryDefault = prefDefaultProvider === "codex" ? "codex" : prefDefaultProvider === "antigravity" ? "antigravity" : "claude";
-    const secondaryDefault = primaryDefault === "claude" ? "codex" : "claude";
+    const providerRank = rankProvidersForSelection(preferences, { unavailable: exhaustedProviders });
+    const primaryDefault = providerRank[0] ?? "claude";
+    const secondaryDefault = providerRank[1] ?? (primaryDefault === "claude" ? "codex" : "claude");
     const orderedEntries = explicitFamily
       ? [
           ...entries.filter((e) => String(e.provider ?? "").toLowerCase() === explicitFamily),
@@ -1760,7 +1775,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   // Discovery failed: an explicit provider wins, then the family the
   // requested model names, then the configured default provider, so a
   // Claude model is never paired with Codex (or an Antigravity default lost).
-  const BUILTIN_DEFAULT_MODELS = { claude: "claude-opus-5-5", codex: "gpt-6.2-sol", antigravity: "gemini-4-carbon-high" };
+  const BUILTIN_DEFAULT_MODELS = priorityModelMap(null);
   const modelFamily = !modelQuery ? null
     : /claude|opus|sonnet|haiku/i.test(modelQuery) ? "claude"
       : /gpt|sol|astra|codex/i.test(modelQuery) ? "codex"
@@ -2553,6 +2568,7 @@ function inferProviderFromModelName(rawModel) {
 }
 
 function resolveNativeAgentSettings({
+  exhaustedProviders = [],
   provider = null,
   model = null,
   effort = null,
@@ -2579,7 +2595,7 @@ function resolveNativeAgentSettings({
   if (rawProvPart && rawProvPart.toLowerCase() !== "auto" && !explicitProv) {
     throw new Error(`Unsupported OpenAGI native provider "${clampText(rawProvPart, 40)}". Use 'claude', 'codex', or 'antigravity'.`);
   }
-  const prefProv = normalizeNativeProvider(preferences?.defaultProvider);
+  const prefProv = normalizeNativeProvider(pickPriorityEntry(preferences, { unavailable: exhaustedProviders })?.provider);
   const modelInferredProv = explicitModel ? inferProviderFromModelName(explicitModel) : null;
   const resolvedProvider = explicitProv
     ?? modelInferredProv
@@ -2942,7 +2958,11 @@ export async function startNativeCodingSession(supervisor, {
   const prefHost = typeof ownerPreferences?.defaultAgentHost === "string" && ownerPreferences.defaultAgentHost.trim()
     ? ownerPreferences.defaultAgentHost.trim()
     : null;
-  const resolvedHostNodeId = explicitHostNodeId ?? target.fromHostNodeId ?? prefHost ?? localNodeId ?? "local";
+  const requestedHost = explicitHostNodeId ?? target.fromHostNodeId ?? prefHost ?? localNodeId ?? "local";
+  // The two daemons have independent IDs. Never guess that a remote
+  // Paseo host is local, even if its workspace path also exists here.
+  const resolvedHostNodeId = requestedHost === supervisor?.config?.paseo?.localServerId
+    ? localNodeId ?? "local" : requestedHost;
   const resolvedRepo = target.repo;
   const projectName = target.projectName;
   const workspaceLabel = target.workspaceLabel;
@@ -3109,6 +3129,7 @@ export async function startNativeCodingSession(supervisor, {
     const wordOfModelDataDir = supervisor?.dataDir ?? null;
     const wordOfModelSnapshot = supervisor?.deps?.wordOfModelSnapshot ?? null;
     let agentSettings = resolveNativeAgentSettings({
+      exhaustedProviders: await readUnavailableProviders(supervisor),
       provider,
       model,
       effort,
@@ -3130,7 +3151,9 @@ export async function startNativeCodingSession(supervisor, {
       || hasExplicitModel
     );
     let proxyHealth = null;
-    if (!hasExplicitModel) {
+    if ((supervisor?.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1" && !hasExplicitProviderOrModel) {
+      agentSettings = { ...agentSettings, provider: "codex", model: priorityModelFor(ownerPreferences, "codex") };
+    } else if (!hasExplicitModel) {
       try {
         proxyHealth = await probeProxyAvailableProviders({
           env: supervisor?.deps?.env ?? process.env,
@@ -3834,7 +3857,8 @@ async function startPaseoSessionDirect(supervisor, {
           ownerRules,
           dataDir: supervisor?.dataDir ?? null,
           wordOfModelSnapshot: supervisor?.deps?.wordOfModelSnapshot ?? null,
-          store: supervisor?.store ?? null
+          store: supervisor?.store ?? null,
+          exhaustedProviders: await readUnavailableProviders(supervisor)
         });
         signal.throwIfAborted();
         createAttempted = true;

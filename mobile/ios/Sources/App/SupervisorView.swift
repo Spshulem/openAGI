@@ -1533,7 +1533,7 @@ struct SupervisorView: View {
         var list: [TopBanner] = []
         let unreachable = loadError.map { state == nil || SupervisorFormat.isUnavailable($0) } ?? false
         if unreachable { list.append(.unreachable) }
-        if budgetStatus?.isExceeded == true { list.append(.budget) }
+        if budgetStatus?.isExceeded == true, modelSettings?.active.usesCodexPlan != true { list.append(.budget) }
         if let statusNote { list.append(statusNote.isAlert ? .statusAlert : .statusNote) }
         if !unreachable, let state {
             if SupervisorFormat.warning(state) != nil { list.append(.warning) }
@@ -1611,7 +1611,7 @@ struct SupervisorView: View {
                     }
                 }
             }
-            if showsBanner(.budget), let budget = budgetStatus, budget.isExceeded {
+            if showsBanner(.budget), modelSettings?.active.usesCodexPlan != true, let budget = budgetStatus, budget.isExceeded {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Image(systemName: "dollarsign.circle.fill")
@@ -1953,15 +1953,14 @@ struct SupervisorView: View {
         }
     }
 
-    @ViewBuilder
     private var modelActiveLabel: String {
         if isSwitchingModel { return "Switching…" }
-            switch modelSettings?.active.provider {
-            case "claude-cli": return "Claude CLI"
-            case "codex-cli": return "Codex CLI"
-            case "chatgpt": return "ChatGPT Plan"
-            case "anthropic": return modelSettings?.active.model ?? "Claude"
-            case "openai": return modelSettings?.active.model ?? "OpenAI"
+        switch modelSettings?.active.provider {
+        case "claude-cli": return "Claude CLI"
+        case "codex-cli": return modelSettings?.providers.codexCli?.available == true ? "Codex plan" : "Codex · Sign in on hub"
+        case "chatgpt": return "ChatGPT plan"
+        case "anthropic": return "Claude API"
+        case "openai": return "OpenAI API"
         default: return modelSettings?.active.model ?? "Model"
         }
     }
@@ -1978,9 +1977,9 @@ struct SupervisorView: View {
             }
             if modelSettings?.providers.codexCli?.available == true {
                 Button {
-                    Task { await selectModelPreference(preference: "codex-cli", codexCliModel: "gpt-6.2-sol") }
+                    Task { await selectModelPreference(preference: "codex-cli") }
                 } label: {
-                    modelMenuRow("Codex Account (Pass-Through)", selected: modelSettings?.active.provider == "codex-cli")
+                    modelMenuRow("Codex subscription", selected: modelSettings?.active.provider == "codex-cli")
                 }
             }
             if modelSettings?.providers.chatgpt?.signedIn == true {
@@ -2645,10 +2644,15 @@ struct SupervisorView: View {
             codexCliModel: codexCliModel
         )
         do {
-            modelSettings = try await model.client.updateModelSettings(update)
+            let saved = try await model.client.updateModelSettings(update)
+            modelSettings = saved
+            guard preference == "auto" || saved.active.provider == preference else {
+                showToast("The hub couldn’t switch providers. Check Model settings.", isError: true)
+                return
+            }
             statusNote = nil
             await model.refreshSupervisorReasoningEffort()
-            showToast("Switched model to \(modelSettings?.active.model ?? preference)")
+            showToast("Switched to \(saved.active.provider ?? preference) · \(saved.active.model ?? "Default")")
         } catch let error as DaemonError {
             statusNote = SupervisorFormat.failureNote(error)
             showToast(SupervisorFormat.failureNote(error).text, isError: true)

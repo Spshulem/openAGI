@@ -161,6 +161,8 @@ test("same-provider model failover updates the existing Paseo session IN-PLACE w
     config: { paseo: { enabled: true, url: "ws://127.0.0.1:1", timeoutMs: 5000 } },
     deps: { paseoFactory: makeFactory(api) }
   });
+  // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   t.after(() => sup.stop?.());
   sup.lastThreads.set(thread.key, thread);
 
@@ -247,6 +249,8 @@ test("readExhaustedLoadBalancerProviders detects 0/N active accounts and failove
       readExhaustedProviders: async () => readExhaustedLoadBalancerProviders({ homeDir })
     }
   });
+  // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   t.after(() => sup.stop?.());
 
   const thread = {

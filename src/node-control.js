@@ -3,7 +3,8 @@ import crypto from "node:crypto";
 const DEFAULT_ONLINE_MS = 90_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_MS = 20_000;
-const MAX_RESULT_BYTES = 16 * 1024 * 1024;
+// The hub limits the complete POST body, including node and command IDs.
+export const MAX_NODE_RESULT_BYTES = 12 * 1024 * 1024;
 const MAX_COMMAND_BYTES = 256 * 1024;
 const MAX_POLL_RESPONSE_BYTES = 256 * 1024;
 const MAX_QUEUED_COMMANDS = 20;
@@ -489,9 +490,9 @@ export function createNodeControlWorker({
         if (commandExpiry <= Date.now()) {
           throw Object.assign(new Error("node command expired during execution"), { code: "node-command-expired" });
         }
-        if (Buffer.byteLength(JSON.stringify(result ?? {})) > MAX_RESULT_BYTES) {
+        if (Buffer.byteLength(JSON.stringify({ nodeId, commandId: command.id, result })) > MAX_NODE_RESULT_BYTES) {
           throw Object.assign(new Error("node command result exceeded the transport limit"), {
-            nodeSequenceConsumed: true
+            code: "node-result-too-large", nodeSequenceConsumed: true
           });
         }
       } catch (caught) {
@@ -618,11 +619,22 @@ export function createNodeControlWorker({
           try { await delivered.body?.cancel?.(); } catch { /* the ACK body is intentionally ignored */ }
           return outcome;
         });
+        if (status === 413 && !envelope.error) {
+          // A proxy or an older hub can have a lower limit. Deliver a small
+          // terminal error for this command without ever repeating its work.
+          const failure = { nodeId, commandId: envelope.commandId, error: "node-result-too-large" };
+          rememberCompleted(envelope.commandId, failure);
+          resultQueue[0] = failure;
+          continue;
+        }
         if (!accepted) throw new Error(`control result rejected: ${status}`);
         resultQueue.shift();
         queuedResultIds.delete(envelope.commandId);
       } catch (error) {
         if (stopped) break;
+        // Results are matched by command ID. A stalled upload must not block
+        // every other reply (including stop acknowledgements) on this node.
+        if (resultQueue.length > 1) resultQueue.push(resultQueue.shift());
         await sleep(retryMs);
       }
     }

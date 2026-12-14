@@ -241,6 +241,7 @@ test("linkedFailoverContinuation expires stale >15m pending intent and deduplica
       deps: { now: () => nowMs },
       config: resolveFleetConfig({ OPENAGI_FLEET_MODE: "auto" })
     });
+    sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
     const key = "paseo:srv_local.agent-stuck";
     // Fresh pending intent (2m old) stays unconfirmed.
     sup.store.setFailoverIntent(key, { status: "pending", detail: "creating continuation" });

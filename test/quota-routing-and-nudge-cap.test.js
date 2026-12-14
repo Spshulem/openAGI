@@ -117,14 +117,14 @@ function makeNativeHarness() {
 test("preferences.js exports ROUTINE_PASEO_MODELS and validates smartModelRouting & maxNudgesPerThreadPerDay", () => {
   assert.deepEqual(ROUTINE_PASEO_MODELS, {
     claude: "claude-sonnet-5-5",
-    codex: "gpt-6.1-sol",
-    antigravity: "gemini-4-carbon-high"
+    codex: "gpt-6.3-astra",
+    antigravity: "gemini-4-neon"
   });
   assert.equal(Object.isFrozen(ROUTINE_PASEO_MODELS), true);
   assert.deepEqual(DEFAULT_PASEO_MODELS, {
     claude: "claude-opus-5-5",
-    codex: "gpt-6.2-sol",
-    antigravity: "gemini-4-carbon-high"
+    codex: "gpt-6.3-astra",
+    antigravity: "gemini-4-neon"
   });
 
   const defs = defaultPreferences({});
@@ -179,11 +179,11 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "codex", prompt: "Update README badge link", preferences: smartPrefs }),
-    "gpt-6.1-sol"
+    "gpt-6.3-astra"
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "antigravity", prompt: "Tweak card spacing", preferences: smartPrefs }),
-    "gemini-4-carbon-high"
+    "gemini-4-neon"
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "claude", prompt: "Root-cause architecture refactor of auth", preferences: smartPrefs }),
@@ -191,7 +191,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "codex", prompt: "Deep dive race condition investigation", preferences: smartPrefs }),
-    "gpt-6.2-sol"
+    "gpt-6.3-astra"
   );
   // Explicit model always wins
   assert.equal(
@@ -210,7 +210,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "codex", prompt: "Fix typo", preferences: disabledPrefs }),
-    "gpt-6.2-sol"
+    "gpt-6.3-astra"
   );
 
   // Effort routing
@@ -238,6 +238,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
             status: "ready",
             modes: [{ id: "full-access" }],
             models: [
+              { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "xhigh" }] },
               { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "xhigh" }] },
               { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "xhigh" }] }
             ]
@@ -249,6 +250,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   };
 
   const paseoRoutineClaude = await resolvePaseoAgentConfig(mockPaseoApi, "/home/dev/openAGI", {
+    provider: "claude",
     prompt: "Update footer copyright year",
     preferences: smartPrefs
   });
@@ -260,10 +262,11 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Rename button label",
     preferences: smartPrefs
   });
-  assert.equal(paseoRoutineCodex.model, "gpt-6.1-sol");
+  assert.equal(paseoRoutineCodex.model, "gpt-6.3-astra");
   assert.equal(paseoRoutineCodex.thinkingOptionId, "medium");
 
   const paseoComplexClaude = await resolvePaseoAgentConfig(mockPaseoApi, "/home/dev/openAGI", {
+    provider: "claude",
     prompt: "Root-cause architecture refactor of fleet coordinator",
     preferences: smartPrefs
   });
@@ -289,7 +292,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Update copy text",
     preferences: smartPrefs
   });
-  assert.equal(fallbackRoutine.model, "gpt-6.1-sol");
+  assert.equal(fallbackRoutine.model, "gpt-6.3-astra");
   assert.equal(fallbackRoutine.thinkingOptionId, "medium");
 
   // End-to-end startNativeCodingSession
@@ -313,7 +316,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Fix unused import in helper.js",
     forceNew: true
   });
-  assert.equal(nativeRoutineCodex.model, "gpt-6.1-sol");
+  assert.equal(nativeRoutineCodex.model, "gpt-6.3-astra");
   assert.equal(nativeRoutineCodex.effort, "medium");
 
   const nativeComplexClaude = await startNativeCodingSession(h.supervisor, {

@@ -2118,7 +2118,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             ? body.preferredProviders.filter((p) => typeof p === "string").slice(0, 3)
             : undefined;
           const reason = typeof body.reason === "string" ? body.reason.slice(0, 240) : null;
-          const result = await supervisor.switchPaseoProvider(threadKey, { preferredProviders, reason });
+          const result = await supervisor.switchPaseoProvider(threadKey, { preferredProviders, reason, manual: true });
           if (!result?.ok) {
             return fail(400, result?.detail ?? "Could not switch Paseo provider.", { status: result?.status ?? "blocked", state: state() });
           }

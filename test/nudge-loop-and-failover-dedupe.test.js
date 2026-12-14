@@ -418,6 +418,8 @@ test("auto-failover skips stale >24h historical error sessions and adopts existi
       executor: { deliver: async (a) => ({ status: "sent", route: a.route, detail: "ok" }), inFlight: () => [], whenIdle: async () => {} }
     }
   });
+  // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
 
   await sup._tick("timer");
   assert.equal(created.length, 0, "neither the stale 15-day-old session nor the already-continued session spawns a new chat");

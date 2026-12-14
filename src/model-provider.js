@@ -1130,7 +1130,7 @@ function parseFallbackProviderOrder(raw, primaryKey) {
   if (text) {
     return [...new Set(text.split(/[\s,]+/).map((entry) => entry.trim()).filter((entry) => entry && entry !== primaryKey))];
   }
-  if (["local", "on-device", "deterministic"].includes(primaryKey)) return [];
+  if (["local", "on-device", "deterministic", "codex-cli", "chatgpt"].includes(primaryKey)) return [];
   return DEFAULT_FALLBACK_ORDER.filter((key) => key !== primaryKey);
 }
 
@@ -1221,13 +1221,10 @@ export function createModelProvider(options = {}) {
     const claudeCli = getProvider("claude-cli");
     if (claudeCli.isConfigured()) return cloud(claudeCli, "claude-cli");
   }
-  if (preference === "codex-cli") {
-    const codexCli = getProvider("codex-cli");
-    if (codexCli.isConfigured()) return cloud(codexCli, "codex-cli");
-  }
+  if (preference === "codex-cli") return cloud(getProvider("codex-cli"), "codex-cli");
   // Sign in with ChatGPT: billed to the owner's plan, so no budget guard.
   const chatgpt = getProvider("chatgpt");
-  if (preference === "chatgpt" && chatgpt.isConfigured()) return cloud(chatgpt, "chatgpt");
+  if (preference === "chatgpt") return cloud(chatgpt, "chatgpt");
 
   // auto: anthropic first if configured, then openai, then ChatGPT sign-in,
   // then on-device on a phone, then a configured local server, then signed-in

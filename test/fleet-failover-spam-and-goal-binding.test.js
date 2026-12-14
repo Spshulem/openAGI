@@ -381,6 +381,8 @@ test("FleetSupervisor auto-failover stops after 2 hops in 6h instead of spawning
     config: { paseo: { enabled: true, url: "ws://127.0.0.1:1", timeoutMs: 5000 } },
     deps: { paseoFactory: makePaseoFactory(fakeApi, "srv1") }
   });
+  // These tests cover OpenAGI-owned Paseo failover (the default owner is the auto-resume plugin).
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   t.after(() => sup.stop?.());
   sup.lastThreads.set(thread.key, thread);
 

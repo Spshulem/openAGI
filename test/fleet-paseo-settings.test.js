@@ -432,6 +432,7 @@ test("Supervisor tools fleet_session_settings and fleet_update_session_settings 
   assert.equal(matchesActionTargetBinding(nonPermBinding, "fleet_update_session_settings", permPrepared), false, "non-permission approval cannot be widened to change permissions");
 
   // Combined model + reasoningEffort normalizes label against target model's thinkingOptions and rejects unsupported effort early.
+  state.model = "gpt-6.2-sol";
   const comboPrepared = await updateTool.prepareApprovalArgs({ key, model: "gpt-6.2-astra", reasoningEffort: "Extra high" });
   assert.equal(comboPrepared.model, "gpt-6.2-astra");
   assert.equal(comboPrepared.reasoningEffort, "xhigh");
@@ -480,6 +481,23 @@ test("Supervisor tools fleet_session_settings and fleet_update_session_settings 
     () => updateTool.prepareApprovalArgs({ key, serviceTier: "turbo-max" }),
     /not supported.*priority \(Fast\)/i
   );
+
+  // The subscription profile can report an effort and permissions while
+  // exposing no selectable efforts. Echoing that form must only set speed.
+  state.model = "gpt-no-think";
+  state.options.permission_mode = "ask";
+  const echoed = { key, serviceTier: "ultrafast", model: state.model, reasoningEffort: "xhigh", permissions: "ask" };
+  const speedOnly = await updateTool.prepareApprovalArgs(echoed);
+  assert.equal(speedOnly.permissions, undefined);
+  assert.equal(speedOnly.reasoningEffort, undefined);
+  assert.equal(speedOnly.model, undefined);
+  const beforeSpeed = mutations.length;
+  assert.equal((await updateTool.handler(speedOnly, { __confirmed: true })).ok, true);
+  assert.deepEqual(mutations.slice(beforeSpeed), [["options", { service_tier: "ultrafast" }]]);
+  const repeated = await updateTool.handler(await updateTool.prepareApprovalArgs(echoed), { __confirmed: true });
+  assert.equal(repeated.status, "unchanged");
+  assert.equal(mutations.length, beforeSpeed + 1);
+  await assert.rejects(() => updateTool.prepareApprovalArgs({ ...echoed, reasoningEffort: "high", serviceTier: "priority" }), /reasoningEffort/);
 
   // Busy session rejected early before touching Paseo.
   state.status = "running";

@@ -65,6 +65,7 @@ import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
+import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priority.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
@@ -4832,6 +4833,9 @@ export class FleetSupervisor {
   // (live same-provider model switch or clean cross-provider handoff).
   async recoverUnavailableModelSession(threadKey, failedModel = null, { thread = null, forceCrossProvider = false } = {}) {
     const keyStr = String(threadKey ?? "").trim();
+    if (keyStr.startsWith("coding:") && (this.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1") {
+      return { ok: false, detail: "Automatic proxy failover is disabled for ChatGPT-only coding." };
+    }
     const proxyHealth = await probeProxyAvailableProviders({
       env: this.deps?.env ?? process.env,
       fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch
@@ -9553,7 +9557,9 @@ export class FleetSupervisor {
     const isClaude = providerRaw.includes("claude");
     const isAntigravity = providerRaw.includes("antigravity") || providerRaw === "agy";
     const curModel = String(binding.model ?? chat.model ?? "").trim() || null;
-    const curEffort = String(binding.effort ?? binding.reasoningEffort ?? "medium").trim() || "medium";
+    const curEffort = String(binding.effort ?? binding.reasoningEffort ?? chat.metadata?.thinkingOptionId ?? "medium").trim() || "medium";
+    const directCodex = binding.runner === "direct" && providerRaw === "codex";
+    const tier = directCodex ? binding.serviceTier ?? "default" : null;
     const curPerms = String(binding.modeId ?? binding.permissions ?? (isClaude ? "bypassPermissions" : "full-access")).trim();
 
     const defaultModels = isAntigravity
@@ -9570,11 +9576,11 @@ export class FleetSupervisor {
             { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
           ]
         : [
+            { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
+            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
             { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
             { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
-            { id: "gpt-6-luna", label: "GPT-6 Luna" },
-            { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
-            { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
+            { id: "gpt-6-luna", label: "GPT-6 Luna" }
           ];
     const modelChoices = defaultModels.map((m) => ({ ...m, selectable: true }));
     if (curModel && !modelChoices.some((m) => m.id === curModel)) {
@@ -9603,31 +9609,38 @@ export class FleetSupervisor {
     if (curPerms && !permissionChoices.some((p) => p.id === curPerms)) {
       permissionChoices.unshift({ id: curPerms, label: curPerms, selectable: true });
     }
-    const busy = String(chat.status ?? "").toLowerCase() === "running";
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const pending = runner?.approvalStore?.list?.({ chatId: cid, status: "pending" })?.length ?? 0;
+    const busy = String(chat.status ?? "").toLowerCase() === "running"
+      || runner?.status?.()?.activeTurnChatIds?.includes(cid) === true;
     return {
       ok: true,
       settings: {
-        status: busy ? "busy" : "ready",
+        status: pending ? "pending" : busy ? "busy" : "ready",
         provider: providerRaw || "direct",
         serverId: chat.hostNodeId ?? "local",
         agentId: cid,
         updatedAt: chat.updatedAt ?? null,
-        targetFingerprint: `coding:${cid}:${chat.updatedAt ?? ""}:${curModel ?? ""}:${curEffort}:${curPerms}`,
+        targetFingerprint: `coding:${cid}:${chat.updatedAt ?? ""}:${providerRaw}:${curModel ?? ""}:${curEffort}:${curPerms}:${tier ?? ""}`,
         authoritative: true,
         current: {
           model: curModel,
           reasoningEffort: curEffort,
           permissions: curPerms,
-          serviceTier: null
+          serviceTier: tier
         },
         supported: {
           model: modelChoices,
           reasoningEffort: effortChoices,
           permissions: permissionChoices,
-          serviceTier: []
+          serviceTier: directCodex ? [
+            { id: "default", label: "Normal" },
+            { id: "priority", label: "Fast" },
+            { id: "ultrafast", label: "Ultrafast" }
+          ] : []
         },
-        unavailable: {},
-        pendingPermissionCount: 0,
+        unavailable: directCodex ? {} : { serviceTier: "Speed is only available for native Codex sessions." },
+        pendingPermissionCount: pending,
         activeTurn: null,
         takesEffect: busy
           ? "Changes take effect on the next OpenAGI native turn."
@@ -9646,8 +9659,20 @@ export class FleetSupervisor {
     if (typeof codingStore.updateChat !== "function") {
       return { ok: false, status: "unavailable", detail: "Coding store cannot update session settings." };
     }
+    const before = this._codingSessionSettings(rawKey).settings;
+    if (body.targetFingerprint && body.targetFingerprint !== before.targetFingerprint) {
+      return { ok: false, status: "stale-target", detail: "Session changed; refresh settings before applying changes." };
+    }
+    if (before.status !== "ready") return { ok: false, status: before.status, detail: "Finish the active turn or pending approval before updating settings." };
     const binding = { ...(chat.executionBinding ?? {}) };
     const changed = [];
+    if (body.serviceTier !== undefined) {
+      if (!before.supported.serviceTier.some(({ id }) => id === body.serviceTier)) {
+        return { ok: false, status: "unsupported", detail: "Speed tier unavailable for this session." };
+      }
+      binding.serviceTier = body.serviceTier;
+      changed.push(`speed=${binding.serviceTier}`);
+    }
     if (typeof body.model === "string" && body.model.trim()) {
       binding.model = body.model.trim();
       changed.push(`model=${binding.model}`);
@@ -9670,6 +9695,11 @@ export class FleetSupervisor {
       ...(binding.model ? { model: binding.model } : {})
     }, { preserveUpdatedAt: true });
     const refreshed = this._codingSessionSettings(rawKey);
+    if (changed.length && (refreshed?.settings?.current?.serviceTier !== (binding.serviceTier ?? before.current.serviceTier)
+      || (body.model && refreshed?.settings?.current?.model !== binding.model)
+      || (body.reasoningEffort && refreshed?.settings?.current?.reasoningEffort !== binding.effort))) {
+      return { ok: false, status: "unconfirmed", detail: "Could not confirm the requested settings." };
+    }
     return {
       ok: true,
       settings: refreshed?.settings ?? null,
@@ -11088,11 +11118,49 @@ export class FleetSupervisor {
     };
   }
 
-  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "codex", "antigravity"], reason = null, linked = null } = {}) {
+  // `manual: true` marks an owner-initiated switch (route/tool); automatic callers leave it unset.
+  async switchPaseoProvider(threadKey, { preferredProviders = null, reason = null, linked = null, manual = false } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (cleanKey.startsWith("coding:")) {
+      if (preferredProviders?.length !== 1 || preferredProviders[0] !== "codex") {
+        return { ok: false, status: "unsupported", detail: "Select Codex explicitly for a native handoff." };
+      }
+      const read = this._codingSessionSettings(cleanKey);
+      if (!read?.ok) return read;
+      const { agentId: id, provider, status } = read.settings;
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const chat = store.getChat(id);
+      const binding = chat?.executionBinding;
+      if (chat?.executionState !== "direct_owned" || binding?.runner !== "direct" || chat.archivedAt || chat.status === "closed") {
+        return { ok: false, status: "unsupported", detail: "Only open, directly managed chats can be moved in place." };
+      }
+      const queue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.();
+      if (status !== "ready" || queue?.list?.(id)?.some(item => ["queued", "editing", "dispatching", "streaming", "waiting_for_host"].includes(item.status))) {
+        return { ok: false, status: status === "pending" ? "pending" : "busy", detail: "Resolve the pending turn or approval before switching." };
+      }
+      if (provider === "codex") return { ok: true, status: "unchanged", inPlace: true, newKey: cleanKey, provider };
+      if (!["claude", "claude-code", "antigravity", "agy"].includes(provider) || [binding.modeId, chat.metadata?.modeId].includes("plan")) {
+        return { ok: false, status: "unsupported", detail: "This provider or planning mode cannot be moved automatically." };
+      }
+      const model = priorityModelFor(this.store?.preferences?.(), "codex");
+      const brief = buildRedactedHandoffBrief(store, id);
+      const updated = store.updateChat(id, {
+        provider: "codex", model, status: "idle",
+        executionBinding: { ...binding, provider: "codex", model, nativeSessionId: null, externalRef: id, resumeCommand: null, handoffBrief: brief },
+        metadata: { ...chat.metadata, provider: "codex", model, nativeHandle: null, nativeSessionId: null, resumeCommand: null,
+          failoverFromProvider: provider, failoverFromModel: chat.model, providerSwitchedAt: new Date().toISOString(), lastStatus: "idle" }
+      });
+      if (updated?.executionBinding?.provider !== "codex") return { ok: false, status: "unconfirmed", detail: "Could not confirm the Codex binding." };
+      return { ok: true, status: "prepared", inPlace: true, newKey: cleanKey, provider: "codex", model, detail: "Same chat, Codex on the next turn. No prompt sent." };
+    }
     const parsed = parsePaseoThreadKey(cleanKey);
     if (!parsed) {
       return { ok: false, status: "unsupported", detail: "Only Paseo coding sessions (`paseo:<serverId>.<agentId>`) support automatic provider failover." };
+    }
+    // The Paseo auto-resume plugin switches providers inside the same chat; two
+    // systems must never switch one chat. Owner-initiated switches still run.
+    if (manual !== true && autoResumeOwnsPaseoFailover(this.store.preferences())) {
+      return { ok: false, status: "skipped", skippedByOwner: true, detail: "Paseo auto-resume owns provider failover for Paseo sessions (paseoFailoverOwner=auto-resume)." };
     }
     const matchingOpen = this.store.openQuestions().find((q) => q.threadKey === cleanKey || (q.threadKeys ?? []).includes(cleanKey)) ?? null;
     const thread = this.lastThreads.get(cleanKey)
@@ -11203,9 +11271,8 @@ export class FleetSupervisor {
         thread,
         reason: failoverReason,
         goalContext,
-        preferredProviders: Array.isArray(preferredProviders) && preferredProviders.length
-          ? preferredProviders
-          : ["claude", "codex", "antigravity"],
+        preferredProviders: Array.isArray(preferredProviders) && preferredProviders.length ? preferredProviders : null,
+        preferences: this.store.preferences(),
         factory: this.deps.paseoFactory,
         permissionMode: this.store.preferences()?.defaultPermissionMode ?? "bypass",
         // An earlier create whose answer never came back may have made a
@@ -14957,6 +15024,9 @@ export class FleetSupervisor {
           && !isCodexUltrafastAuth
           && !canAutoFailoverProviderAuth
         ) continue;
+        // Paseo auto-resume owns provider switching for Paseo chats (same chat,
+        // no continuation); only the in-place Ultrafast tier downgrade stays here.
+        if (thread.kind === "paseo" && !isCodexUltrafastAuth && autoResumeOwnsPaseoFailover(store.preferences())) continue;
 
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;

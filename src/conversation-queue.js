@@ -90,7 +90,7 @@ export class ConversationQueue {
   // Loads every saved queue and starts what was waiting. An item that was
   // already running when the hub stopped is not run again: its own records
   // (or their absence) say how it ended.
-  restore() {
+  restore({ onInterrupted } = {}) {
     if (!this.dir) return;
     for (const name of fs.readdirSync(this.dir).filter((entry) => entry.endsWith(".json"))) {
       const saved = readJsonFile(path.join(this.dir, name), null);
@@ -103,7 +103,12 @@ export class ConversationQueue {
         // their absence) say how it ended, so it is not run again. One that
         // was dispatched but still waiting behind another turn never began,
         // so it waits again.
-        if (item.state === "running" && item.started) continue;
+        if (item.state === "running" && item.started) {
+          // Never replay an operation whose side effects are unknown. Let
+          // the transcript owner reconcile its durable request ID instead.
+          onInterrupted?.(saved.sessionId, item.requestId);
+          continue;
+        }
         const principal = this.mintPrincipal(item.principal);
         if (!principal && item.principal) {
           this.tombstone(state, item.requestId, "not_run", UNPAIRED_TEXT);

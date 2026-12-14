@@ -511,7 +511,11 @@ test("4. startNativeCodingSession auto-switches default claude -> codex (gpt-6.2
     await h.cleanup();
   });
 
-  // 1. Default spawn (no explicit provider/model) falls back from claude -> codex / gpt-6.2-sol.
+  // 1. Claude-first priority: a default spawn falls back from claude -> codex / gpt-6.2-sol.
+  h.supervisor.store.savePreferences({
+    ...h.supervisor.store.preferences(),
+    providerPriority: [{ provider: "claude", model: "claude-opus-5-5" }, { provider: "codex", model: "gpt-6.3-astra" }, { provider: "antigravity", model: "gemini-4-neon" }]
+  });
   const autoRes = await startNativeCodingSession(h.supervisor, {
     workspace: "BuildBetter",
     cwd: h.bbDir,

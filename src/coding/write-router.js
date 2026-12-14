@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
 import { isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "../fleet/proxy-health.js";
 import { buildRedactedHandoffBrief } from "./failover.js";
+import { normalizePriorityProvider, planSwitchBack } from "../fleet/provider-priority.js";
 import { LeaseConflictError } from "./leases.js";
 import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
 import { provenanceKey } from "./store.js";
@@ -35,7 +36,9 @@ export class CodingWriteRouter {
     env = process.env,
     fetchImpl = globalThis.fetch,
     autoFailoverOnModelUnavailable = true,
-    onTurnSettled = null
+    onTurnSettled = null,
+    getPreferences = null,
+    readExhaustedProviders = null
   } = {}) {
     if (!store) throw new Error("CodingWriteRouter requires store.");
     if (!leaseManager) throw new Error("CodingWriteRouter requires leaseManager.");
@@ -51,6 +54,9 @@ export class CodingWriteRouter {
     this.fetchImpl = fetchImpl;
     this.autoFailoverOnModelUnavailable = autoFailoverOnModelUnavailable !== false;
     this.onTurnSettled = typeof onTurnSettled === "function" ? onTurnSettled : null;
+    // Provider priority (preferences.providerPriority) and live quota state.
+    this.getPreferences = typeof getPreferences === "function" ? getPreferences : () => null;
+    this.readExhaustedProviders = typeof readExhaustedProviders === "function" ? readExhaustedProviders : null;
     this.inFlightRequests = new Map();
   }
 
@@ -179,6 +185,76 @@ export class CodingWriteRouter {
     }
   }
 
+  async _readExhausted() {
+    if (!this.readExhaustedProviders) return [];
+    try {
+      const list = await this.readExhaustedProviders();
+      return Array.isArray(list) ? list : (list instanceof Set ? [...list] : []);
+    } catch {
+      return [];
+    }
+  }
+
+  // Switch-back at a turn boundary: a native chat that was moved down the
+  // provider priority list returns to a higher provider once that provider is
+  // no longer exhausted (after the minimum dwell). Explicitly chosen providers
+  // (no failover/switch history) are never moved. Returns the context brief to
+  // prepend to the runner prompt when the chat moved, else null.
+  async _maybeSwitchBack(chat, requestId) {
+    if (this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1") return null;
+    if (chat?.executionBinding?.runner !== "direct" || chat.executionState !== "direct_owned" || chat.archivedAt) return null;
+    const meta = chat.metadata ?? {};
+    if (!meta.failoverFromProvider && !meta.providerSwitchedAt) return null;
+    const preferences = this.getPreferences();
+    if (!preferences) return null;
+    const switchedAtMs = Date.parse(meta.providerSwitchedAt ?? "");
+    const { target } = planSwitchBack({
+      preferences,
+      currentProvider: chat.provider,
+      unavailable: await this._readExhausted(),
+      switchedAtMs: Number.isFinite(switchedAtMs) ? switchedAtMs : null
+    });
+    if (!target) return null;
+    const fromProvider = normalizePriorityProvider(chat.provider) ?? String(chat.provider ?? "");
+    const fromModel = String(chat.model ?? chat.executionBinding?.model ?? "").trim() || null;
+    const brief = buildRedactedHandoffBrief(this.store, chat.chatId ?? chat.id);
+    const id = chat.chatId ?? chat.id;
+    await this.store.appendEvent(id, {
+      type: "failover_handoff",
+      role: "system",
+      text: `Switched back in-place from ${fromProvider}/${fromModel || "unknown"} to ${target.provider}/${target.model}: the higher-priority provider has capacity again.`,
+      executedBy: "openagi:provider-priority",
+      sourceEventKey: `openagi:${id}:${requestId}:switch-back`
+    }, { dedupe: true });
+    this.store.updateChat(id, {
+      provider: target.provider,
+      model: target.model,
+      executionBinding: {
+        ...(chat.executionBinding ?? {}),
+        kind: "direct_runner",
+        mode: "direct_owned",
+        runner: "direct",
+        provider: target.provider,
+        model: target.model,
+        externalRef: id,
+        nativeSessionId: null,
+        resumeCommand: null
+      },
+      metadata: {
+        ...meta,
+        provider: target.provider,
+        model: target.model,
+        nativeSessionId: null,
+        resumeCommand: null,
+        failoverFromProvider: fromProvider,
+        failoverFromModel: fromModel,
+        providerSwitchedAt: new Date().toISOString()
+      }
+    });
+    this.onEvent("coding-event", { op: "failover", chatId: id, requestId, fromProvider, fromModel, toProvider: target.provider, toModel: target.model, switchBack: true });
+    return { brief, fromProvider, fromModel, toProvider: target.provider, toModel: target.model };
+  }
+
   async _executeTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
     let chat = this.store.getChat(chatId);
     let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
@@ -251,6 +327,14 @@ export class CodingWriteRouter {
       if (bindingChanged) {
         chat = freshChat;
         ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
+      }
+      let runnerText = text;
+      const switchedBack = await this._maybeSwitchBack(chat, requestId);
+      if (switchedBack) {
+        chat = this.store.getChat(chatId) ?? chat;
+        if (switchedBack.brief) {
+          runnerText = `[Context before switching back from ${switchedBack.fromProvider}/${switchedBack.fromModel || "previous model"} to ${switchedBack.toProvider}/${switchedBack.toModel}]\n${switchedBack.brief}\n\n[Continue user request]\n${text}`;
+        }
       }
       let userProviderNorm = String(
         chat.provider
@@ -371,11 +455,12 @@ export class CodingWriteRouter {
 
       let result;
       try {
-        result = await invokeRunnerTurn(chat, text);
+        result = await invokeRunnerTurn(chat, runnerText);
       } catch (err) {
         if (
           runnerKey === "direct"
           && this.autoFailoverOnModelUnavailable
+          && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1"
           && !emittedSubstantiveDelta
           && !turnController.signal.aborted
           && !leaseLostError
@@ -390,7 +475,9 @@ export class CodingWriteRouter {
           const picked = pickHealthyProviderAndModel({
             failedProvider: fromProvider,
             failedModel: fromModel,
-            proxyHealth
+            proxyHealth,
+            preferences: this.getPreferences(),
+            exhaustedProviders: await this._readExhausted()
           });
           if (picked) {
             let retryText = text;
@@ -445,7 +532,8 @@ export class CodingWriteRouter {
                   nativeSessionId: null,
                   resumeCommand: null,
                   failoverFromProvider: fromProvider,
-                  failoverFromModel: fromModel
+                  failoverFromModel: fromModel,
+                  providerSwitchedAt: new Date().toISOString()
                 }
               });
               if (brief) {

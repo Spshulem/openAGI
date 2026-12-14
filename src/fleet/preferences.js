@@ -7,6 +7,16 @@
 
 import { randomUUID } from "node:crypto";
 import { clampText, clampTextLines, redactSecrets } from "./contracts.js";
+import {
+  DEFAULT_PASEO_FAILOVER_OWNER,
+  DEFAULT_SWITCH_BACK_DWELL_MINUTES,
+  MAX_SWITCH_BACK_DWELL_MINUTES,
+  PASEO_FAILOVER_OWNERS,
+  defaultPriorityModels,
+  defaultProviderPriority,
+  normalizeProviderPriority,
+  promoteProvider
+} from "./provider-priority.js";
 
 export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves", "auto_admin_when_green"]);
 export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resume_owner"]);
@@ -15,15 +25,13 @@ export const AGENT_LOCATIONS = Object.freeze(["openagi", "paseo"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
 export const PASEO_PERMISSION_MODES = Object.freeze(["bypass", "auto", "ask"]);
 export const PASEO_EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
-export const DEFAULT_PASEO_MODELS = Object.freeze({
-  claude: "claude-opus-5-5",
-  codex: "gpt-6.2-sol",
-  antigravity: "gemini-4-carbon-high"
-});
+// Derived from the default `providerPriority` so there is one place that names
+// the default model per provider (see provider-priority.js).
+export const DEFAULT_PASEO_MODELS = Object.freeze(defaultPriorityModels());
 export const ROUTINE_PASEO_MODELS = Object.freeze({
   claude: "claude-sonnet-5-5",
-  codex: "gpt-6.1-sol",
-  antigravity: "gemini-4-carbon-high"
+  codex: "gpt-6.3-astra",
+  antigravity: "gemini-4-neon"
 });
 const DEFAULT_MAX_NUDGES_PER_THREAD_PER_DAY = 6;
 const MAX_NUDGES_PER_THREAD_PER_DAY_UPPER = 50;
@@ -344,6 +352,9 @@ export function defaultPreferences(env = process.env) {
     defaultPermissionMode: "bypass",
     defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
+    providerPriority: defaultProviderPriority(),
+    paseoFailoverOwner: DEFAULT_PASEO_FAILOVER_OWNER,
+    providerSwitchBackDwellMinutes: DEFAULT_SWITCH_BACK_DWELL_MINUTES,
     smartModelRouting,
     wordOfModelEnabled,
     maxNudgesPerThreadPerDay,
@@ -413,6 +424,21 @@ export function normalizePreferences(raw) {
       }
     }
   }
+  // providerPriority is the single source of truth for provider order and model.
+  // Without a saved list it is built from defaultModels (so a legacy
+  // defaultModels.codex still applies); with one, defaultModels mirrors it.
+  const savedPriority = normalizeProviderPriority(raw.providerPriority, defaultModels);
+  const providerPriority = savedPriority ?? defaultProviderPriority(defaultModels);
+  if (savedPriority) {
+    for (const entry of savedPriority) defaultModels[entry.provider] = entry.model;
+  }
+  const paseoFailoverOwner = PASEO_FAILOVER_OWNERS.includes(raw.paseoFailoverOwner)
+    ? raw.paseoFailoverOwner
+    : base.paseoFailoverOwner;
+  const rawDwell = raw.providerSwitchBackDwellMinutes;
+  const providerSwitchBackDwellMinutes = rawDwell !== null && rawDwell !== undefined && rawDwell !== "" && Number.isFinite(Number(rawDwell)) && Number(rawDwell) >= 0
+    ? Math.min(MAX_SWITCH_BACK_DWELL_MINUTES, Math.round(Number(rawDwell)))
+    : base.providerSwitchBackDwellMinutes;
   const smartModelRouting = typeof raw.smartModelRouting === "boolean"
     ? raw.smartModelRouting
     : base.smartModelRouting;
@@ -494,6 +520,9 @@ export function normalizePreferences(raw) {
     defaultPermissionMode,
     defaultEffort,
     defaultModels,
+    providerPriority,
+    paseoFailoverOwner,
+    providerSwitchBackDwellMinutes,
     smartModelRouting,
     wordOfModelEnabled,
     maxNudgesPerThreadPerDay,
@@ -878,6 +907,8 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   }
   if (PASEO_PROVIDERS.includes(patch.defaultProvider)) {
     prefs.defaultProvider = patch.defaultProvider;
+    // The first provider in providerPriority is what new chats use.
+    if (patch.defaultProvider !== "auto") prefs.providerPriority = promoteProvider(prefs.providerPriority, patch.defaultProvider);
   }
   if (PASEO_PERMISSION_MODES.includes(patch.defaultPermissionMode)) {
     prefs.defaultPermissionMode = patch.defaultPermissionMode;
@@ -900,6 +931,34 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
         prefs.defaultModels[key] = clampText(patch.defaultModels[key].trim(), 120);
       }
     }
+  }
+  if (typeof patch.defaultModel === "string" || isObject(patch.defaultModels)) {
+    // Keep the priority entries in step with a direct default-model patch.
+    for (const entry of prefs.providerPriority) {
+      if (prefs.defaultModels[entry.provider]) entry.model = prefs.defaultModels[entry.provider];
+    }
+  }
+  if (patch.providerPriority === null) {
+    prefs.providerPriority = defaultProviderPriority(prefs.defaultModels);
+  } else if (Array.isArray(patch.providerPriority)) {
+    const next = normalizeProviderPriority(patch.providerPriority, prefs.defaultModels);
+    if (next) {
+      prefs.providerPriority = next;
+      for (const entry of next) prefs.defaultModels[entry.provider] = entry.model;
+    }
+  }
+  if (PASEO_FAILOVER_OWNERS.includes(patch.paseoFailoverOwner)) {
+    prefs.paseoFailoverOwner = patch.paseoFailoverOwner;
+  }
+  if (patch.providerSwitchBackDwellMinutes === null) {
+    prefs.providerSwitchBackDwellMinutes = DEFAULT_SWITCH_BACK_DWELL_MINUTES;
+  } else if (
+    patch.providerSwitchBackDwellMinutes !== undefined
+    && patch.providerSwitchBackDwellMinutes !== ""
+    && Number.isFinite(Number(patch.providerSwitchBackDwellMinutes))
+    && Number(patch.providerSwitchBackDwellMinutes) >= 0
+  ) {
+    prefs.providerSwitchBackDwellMinutes = Math.min(MAX_SWITCH_BACK_DWELL_MINUTES, Math.round(Number(patch.providerSwitchBackDwellMinutes)));
   }
   if (typeof patch.smartModelRouting === "boolean") {
     prefs.smartModelRouting = patch.smartModelRouting;
